@@ -262,6 +262,21 @@ class ApproxTopKSuite extends SharedSparkSession {
     )
   }
 
+  test("SPARK-62804: drop an item whose lower bound equals the maximum error") {
+    // One partition keeps the row order: 0, 0, 0, 3, 4, ..., 9.
+    val input = "SELECT IF(id < 3, 0, id) AS expr FROM range(0, 10, 1, 1)"
+    // maxItemsTracked 5 leaves room for 6 items, so item 8 drops the items with count 1 and the
+    // maximum error becomes 1. Item 9 then has lower bound 1, so a dropped item can tie it.
+    checkAnswer(sql(s"SELECT approx_top_k(expr, 5, 5) FROM ($input)"), Row(Seq(Row(0, 3))))
+    checkAnswer(
+      sql(s"SELECT approx_top_k_estimate(approx_top_k_accumulate(expr, 5), 5) FROM ($input)"),
+      Row(Seq(Row(0, 3))))
+    // With room for every item there is no purge, so the maximum error is 0 and all items stay.
+    checkAnswer(
+      sql(s"SELECT sort_array(approx_top_k(expr, 10, 10)) FROM ($input)"),
+      Row(Row(0, 3) +: (3 to 9).map(Row(_, 1))))
+  }
+
   /////////////////////////////////
   // approx_top_k_accumulate and
   // approx_top_k_estimate tests

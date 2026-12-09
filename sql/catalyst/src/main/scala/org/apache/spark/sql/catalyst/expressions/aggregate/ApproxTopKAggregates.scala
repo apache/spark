@@ -445,8 +445,11 @@ class ApproxTopKAggregateBuffer[T](val sketch: ItemsSketch[T], private var nullC
    * The result is sorted by frequency in descending order.
    */
   def eval(k: Int, sketchItemType: DataType, outputItemType: DataType): GenericArrayData = {
-    // frequent items from sketch
-    val frequentItems = sketch.getFrequentItems(ErrorType.NO_FALSE_POSITIVES)
+    // An untracked item's count is at most the maximum error, so keep only lower bounds above it.
+    // datasketches-java 6.2.0 keeps lower bound >= threshold, so + 1 makes the check strict.
+    // TODO(SPARK-62804): remove + 1 on datasketches-java 9.2.0 (apache/datasketches-java#821).
+    val frequentItems =
+      sketch.getFrequentItems(sketch.getMaximumError + 1, ErrorType.NO_FALSE_POSITIVES)
     // total number of frequent items (including null, if any)
     val itemsLength = frequentItems.length + (if (nullCount > 0) 1 else 0)
     // actual number of items to return
