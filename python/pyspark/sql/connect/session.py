@@ -864,16 +864,32 @@ class SparkSession:
         args: Optional[Union[Dict[str, Any], List[Any]]] = None,
         **kwargs: Any,
     ) -> "ParentDataFrame":
+        from pyspark.sql.connect.column import Column as ConnectColumn
+        from pyspark.sql.connect.expressions import LiteralExpression
+
+        def has_ndarray(value: Any) -> bool:
+            if isinstance(value, np.ndarray):
+                return True
+            return isinstance(value, list) and any(has_ndarray(v) for v in value)
+
         def to_arg(value: Any) -> "Column":
-            # `lit` turns a 1-dim NumPy array into a cast of `array(...)`, which `sql()` does
-            # not accept as an argument. Leave out the cast, as each element is already a
-            # literal of the array's type.
+            # `lit` turns a 1-dim NumPy array into a cast of `array(...)`, also when the array
+            # is in a list, and `sql()` does not accept a cast in an argument. Build these
+            # arrays here without the cast, as each element is already a literal of the
+            # array's type. An empty array has no element to carry its type, so send it as
+            # a typed literal.
+            if isinstance(value, np.ndarray) and value.ndim == 1:
+                dt = _from_numpy_type(value.dtype)
+                if dt is not None:
+                    if len(value) == 0:
+                        return ConnectColumn(LiteralExpression([], ArrayType(dt)))
+                    return F.array(*[F.lit(v) for v in value])
             if (
-                isinstance(value, np.ndarray)
-                and value.ndim == 1
-                and _from_numpy_type(value.dtype) is not None
+                isinstance(value, list)
+                and has_ndarray(value)
+                and not any(isinstance(v, ConnectColumn) for v in value)
             ):
-                return F.array(*[F.lit(v) for v in value])
+                return F.array(*[to_arg(v) for v in value])
             return F.lit(value)
 
         _args = []
