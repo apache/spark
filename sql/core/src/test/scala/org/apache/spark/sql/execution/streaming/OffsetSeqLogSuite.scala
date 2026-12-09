@@ -190,6 +190,20 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     assert(metadata.conf.get(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key).contains("1"))
   }
 
+  test("SPARK-62638: nested column aliasing keeps struct NULL checks for old checkpoints") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    assert(!metadata.conf.contains(SQLConf.NESTED_COLUMN_ALIASING_NULL_CHECKS.key))
+    assert(OffsetSeqMetadata.readValue(
+      metadata, SQLConf.NESTED_COLUMN_ALIASING_NULL_CHECKS) == "false")
+  }
+
+  test("SPARK-62638: new checkpoints record nested column aliasing of struct NULL checks") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(SQLConf.NESTED_COLUMN_ALIASING_NULL_CHECKS.key).contains("true"))
+  }
+
   test("SPARK-60885: avoidDoubleFilterEval defaults to false for checkpoints written " +
       "before Spark 4.2") {
     val key = SQLConf.AVOID_DOUBLE_FILTER_EVAL

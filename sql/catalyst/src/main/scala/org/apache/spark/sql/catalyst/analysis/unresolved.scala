@@ -854,7 +854,6 @@ case class UnresolvedStarExceptOrReplace(
           // does for DropField. Excluding every field is the exception: the result is an empty
           // struct, which carries nothing from the input, so it is produced unconditionally.
           // TODO(SPARK-62637): guard a struct that grouping analytics later makes nullable.
-          // TODO(SPARK-62638): let the optimizer see through the guard.
           val newCol = if (col.nullable && newFields.nonEmpty) {
             If(IsNull(col), Literal(null, newStruct.dataType), newStruct)
           } else {

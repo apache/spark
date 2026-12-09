@@ -216,7 +216,8 @@ object OffsetSeqMetadata extends Logging {
     LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS,
     REGEX_PATTERN_COST_ESTIMATE_VERSION,
     AVOID_DOUBLE_FILTER_EVAL,
-    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF
+    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF,
+    NESTED_COLUMN_ALIASING_NULL_CHECKS
   )
 
   /**
@@ -298,7 +299,8 @@ object OffsetSeqMetadata extends Logging {
     // A batch DataFrame as-of join on column names kept both key columns before this config.
     LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS.key -> "true",
     REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0",
-    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF.key -> "false"
+    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF.key -> "false",
+    NESTED_COLUMN_ALIASING_NULL_CHECKS.key -> "false"
   )
 
   /**
