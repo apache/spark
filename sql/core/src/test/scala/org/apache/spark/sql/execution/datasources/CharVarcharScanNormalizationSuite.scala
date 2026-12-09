@@ -19,22 +19,26 @@ package org.apache.spark.sql.execution.datasources
 
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 
 import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.{Column, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.DataFrameFunctionsSuite.CodegenFallbackExpr
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BloomFilterMightContain, Cast, Coalesce, Divide, EqualTo, Expression, ExprUtils, IsNotNull, Literal, Or, Upper}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BloomFilterMightContain, Cast, Coalesce, Divide, EqualTo, Expression, ExprUtils, IsNotNull, Literal, Or, UnaryExpression, UnsafeRow, Upper}
+import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
-import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, FilterExec, RowDataSourceScanExec}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, FilterExec, InputAdapter, RowDataSourceScanExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.DataType
 
 /**
  * Checks the file source scan that normalizes the CHAR and VARCHAR values it returns, which
@@ -1248,6 +1252,62 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("written and inferred null checks on a nested CHAR map column") {
+    withSQLConf(standardOff, SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true",
+        SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+      withTempDir { dir =>
+        val path = new File(dir, "data").getAbsolutePath
+        Seq(("0", Map("a" -> 1, "a " -> 2)), ("1", Map("z" -> 3))).toDF("k", "m")
+          .coalesce(1).write.parquet(path)
+        withTable("nested_map") {
+          sql("CREATE TABLE nested_map (k STRING, m MAP<CHAR(2), INT>) " +
+            s"USING parquet LOCATION '$path'")
+          // With the flag off, the null check written in the query evaluates the padded map, which
+          // fails on the first row before the cast rejects it. The null check that constraint
+          // propagation infers from element_at is over the raw map, so k = '1' rejects that row
+          // first.
+          val written = "SELECT m FROM nested_map WHERE m IS NOT NULL AND CAST(k AS INT) > 0"
+          val inferred = "SELECT m FROM nested_map WHERE k = '1' AND element_at(m, 'z ') = 3"
+          val writtenAndImplied = s"$written AND element_at(m, 'z ') = 3"
+          for (flag <- Seq(scanOff, scanOn); codegen <- Seq("false", "true");
+              inOrder <- Seq("false", "true")) {
+            withSQLConf(flag, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
+                SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder) {
+              val clue = s"$flag codegen=$codegen inOrder=$inOrder"
+              if (flag == scanOn) {
+                val scan = scanOf(sql(written))
+                assert(scan.normalization.exists(!_.isTopLevel), scan)
+              }
+              val e = intercept[SparkRuntimeException](sql(written).collect())
+              assert(e.getCondition === "DUPLICATED_MAP_KEY", clue)
+              checkAnswer(sql(inferred), Row(Map("z " -> 3)))
+              // If element_at also implies the written check, the scan treats it as a raw guard.
+              // The projection instead pads the map before the cast can discard the first row.
+              if (flag == scanOn) {
+                checkAnswer(sql(writtenAndImplied), Row(Map("z " -> 3)))
+              } else {
+                val err = intercept[SparkRuntimeException](sql(writtenAndImplied).collect())
+                assert(err.getCondition === "DUPLICATED_MAP_KEY", clue)
+              }
+              if (flag == scanOn) {
+                // The written null check ends the guards, and the inferred one does not.
+                val scan = scanOf(sql(written))
+                val guards = scan.preNormalizationFilters ++ scan.interpretedGuards.toSeq.flatten
+                assert(!guards.exists(_.exists(_.isInstanceOf[Cast])), s"$clue: $guards")
+                val inferredGuards = scanOf(sql(inferred)).preNormalizationFilters
+                assert(inferredGuards.exists(g =>
+                  !g.isInstanceOf[IsNotNull] && g.references.exists(_.name == "k")),
+                  s"$clue: $inferredGuards")
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Stores the raw values of the nested CHAR field s.c and of k in one row group, so that its
   // statistics cannot discard the first row for k > 0.
   private def withNestedRawTable(rows: Seq[(String, Int)])(f: => Unit): Unit = {
@@ -1306,6 +1366,42 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
               s"$clue: $guards\n${guarded.queryExecution.sparkPlan}")
           }
           checkAnswer(guarded, Row(Row("a  ")))
+        }
+      }
+    }
+  }
+
+  test("a written null check on a nested CHAR field ends the scan's raw guards") {
+    withNestedRawTable(Seq(("a", 1), ("b", 0))) {
+      val query = "SELECT s FROM nested WHERE s.c IS NOT NULL AND k = 1"
+      for (flag <- Seq(scanOff, scanOn); codegen <- Seq("false", "true")) {
+        withSQLConf(flag, standardOff, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+          val clue = s"$flag codegen=$codegen"
+          if (flag == scanOn) {
+            val scan = scanOf(sql(query))
+            assert(scan.normalization.exists(!_.isTopLevel), scan)
+            val guards = scan.preNormalizationFilters ++ scan.interpretedGuards.toSeq.flatten
+            assert(!guards.exists(_.exists(_.isInstanceOf[EqualTo])), s"$clue: $guards")
+          }
+          checkAnswer(sql(query), Row(Row("a  ")))
+        }
+      }
+    }
+  }
+
+  test("a null check on a top-level CHAR column stays a raw guard") {
+    val query = "SELECT k FROM t WHERE c IS NOT NULL AND k = 1"
+    // Each mode reads its own table.
+    for (standard <- Seq(standardOff, standardOn)) {
+      withRawFileTable(Seq((1, "a"), (2, "b")).toDF("k", "c"), "k INT, c CHAR(3)") {
+        withSQLConf(standard, scanOn, SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+          val scan = scanOf(sql(query))
+          assert(scan.normalization.exists(_.isTopLevel) && !scan.supportsColumnar, scan)
+          assert(scan.preNormalizationFilters.exists(_.exists {
+            case IsNotNull(a: Attribute) => a.name == "c"
+            case _ => false
+          }), (standard, scan.preNormalizationFilters))
+          checkAnswer(sql(query), Row(1))
         }
       }
     }
@@ -1799,6 +1895,79 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("a padding batch scan filters rows before copying them under a filter without codegen") {
+    withRawFileTable((0 until 100).map(i => (i, "x" + i)).toDF("k", "c"), "k INT, c CHAR(10)") {
+      // A condition without code generation keeps the filter out of whole-stage codegen, which
+      // compiles the transition below it into a stage of its own. It is the only conjunct, so it
+      // reads every row, as the optimizer moves such a conjunct after the others.
+      def query(): DataFrame = spark.table("t")
+        .where(Column(CountCopiedRows(expr("k = 5").expr)))
+        .select("c")
+      withSQLConf(standardOff, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        val expected = withSQLConf(scanOff) { query().collect().toSeq }
+        assert(expected === Seq(Row("x5        ")))
+        withSQLConf(scanOn) {
+          val plan = query().queryExecution.executedPlan
+          assert(plan.exists {
+            case FilterExec(_, WholeStageCodegenExec(t: ColumnarToRowExec)) =>
+              t.hasNormalizedFileInput
+            case _ => false
+          }, plan)
+          assert(scanOf(query()).supportsColumnar, plan)
+          // With the stage below the filter compiled, and when it falls back, the filter reads
+          // the row views of the batch, not the rows copied with every CHAR value padded.
+          for (limit <- Seq(SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.defaultValueString, "1")) {
+            withSQLConf(SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.key -> limit) {
+              CountCopiedRows.count.set(0)
+              checkAnswer(query(), expected)
+              assert(CountCopiedRows.count.get() === 0, s"hugeMethodLimit=$limit")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("standard semantics: a single-task row scan coalesces the input of its compiled guards") {
+    withTempDir { dir =>
+      val path = new File(dir, "data").getAbsolutePath
+      // Two files, each with a row that the filter keeps.
+      Seq((1, "a", 1), (2, "b", 1)).toDF("k", "c", "g").coalesce(1).write.parquet(path)
+      Seq((1, "a", 2), (3, "c", 2)).toDF("k", "c", "g").coalesce(1)
+        .write.mode("append").parquet(path)
+      withTable("t") {
+        sql(s"CREATE TABLE t (k INT, c CHAR(3), g INT) USING parquet LOCATION '$path'")
+        val query = "SELECT g, count(*) FROM t WHERE k = 1 AND c = 'a  ' GROUP BY g"
+        withSQLConf(standardOn, SQLConf.SINGLE_TASK_EXECUTION_ENABLED.key -> "true",
+            SQLConf.SINGLE_TASK_EXECUTION_MAX_NUM_FILES.key -> "2",
+            SQLConf.SINGLE_TASK_EXECUTION_MIN_NUM_BYTES.key -> "0",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+          val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+          assert(expected.toSet === Set(Row(1, 1), Row(2, 1)))
+          withSQLConf(scanOn) {
+            val plan = sql(query).queryExecution.executedPlan
+            val scan = plan.collectFirst { case s: FileSourceScanExec => s }
+              .getOrElse(fail(s"no file scan in:\n$plan"))
+            // The compiled filter reads the scan's compiled-guard input, which must coalesce the
+            // two files' partitions as the scan's own input does.
+            assert(scan.useSingleTaskExecution && scan.interpretedGuards.isDefined &&
+              !scan.supportsColumnar, scan)
+            assert(scan.inputRDD.getNumPartitions === 2, scan)
+            val input = FileSourceScanExec.compiledFilterInput(InputAdapter(scan))
+              .getOrElse(fail(s"no compiled filter input for $scan"))
+            assert(input.getNumPartitions === 1)
+            checkAnswer(sql(query), expected)
+          }
+        }
+      }
+    }
+  }
+
   test("standard semantics: a leading file metadata filter keeps a checking scan on rows") {
     withRawFileTable(Seq((1, "a"), (2, "toolong")).toDF("k", "c"), "k INT, c CHAR(3)") {
       withSQLConf(standardOn, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
@@ -1903,7 +2072,8 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
         }
       }
     }
-    // A scan that pads keeps its batches, and pads every value of the rows it reads.
+    // A scan that pads keeps its batches, and its filter reads each batch row before the row is
+    // copied.
     inTable {
       withSQLConf(standardOff) {
         val expected = withSQLConf(scanOff) { query().collect().toSeq }
@@ -2381,3 +2551,24 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
 
 // A format derived from Parquet can return batches with a different layout or row iterator.
 class CustomBatchParquetFileFormat extends ParquetFileFormat
+
+/**
+ * Evaluates its child without code generation and counts the rows it reads that are copies, as
+ * `UnsafeRow`s are, rather than the row views of a batch. Tests run in one JVM, so the count of
+ * the companion object sees the rows of every task.
+ */
+case class CountCopiedRows(child: Expression) extends UnaryExpression with CodegenFallback {
+  override def nullable: Boolean = child.nullable
+  override def dataType: DataType = child.dataType
+  override lazy val resolved = child.resolved
+  override def eval(input: InternalRow): Any = {
+    if (input.isInstanceOf[UnsafeRow]) CountCopiedRows.count.incrementAndGet()
+    child.eval(input)
+  }
+  override protected def withNewChildInternal(newChild: Expression): CountCopiedRows =
+    copy(child = newChild)
+}
+
+object CountCopiedRows {
+  val count = new AtomicInteger
+}

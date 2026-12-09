@@ -477,6 +477,26 @@ abstract class TextBasedFileFormat extends FileFormat with SessionStateHelper {
       sparkSession, dataSchema, partitionSchema, requiredSchema, filters, options, hadoopConf)
   }
 
+  // The `decompression` option's splittability for the options map it was last resolved for.
+  // `isSplitable` runs once per file while planning a read, always with the read's options map, so
+  // this parses the option and loads the codec class once per read rather than once per file.
+  // Several planning threads can read and replace this field at once, for example the two sides
+  // of a self-join planned on different threads, so it is volatile to publish each stored pair
+  // safely; a lost update only makes a later call recompute the same value.
+  @transient @volatile private var cachedDecompressionCodecSplittable
+    : (Map[String, String], Option[Boolean]) = _
+
+  private def decompressionCodecSplittable(options: Map[String, String]): Option[Boolean] = {
+    val cached = cachedDecompressionCodecSplittable
+    if (cached != null && (cached._1 eq options)) {
+      cached._2
+    } else {
+      val splittable = new FileSourceOptions(options).decompressionCodecSplittable
+      cachedDecompressionCodecSplittable = (options, splittable)
+      splittable
+    }
+  }
+
   /**
    * Whether the file at `path` can be split by its compression codec. When the `decompression`
    * read option is set, the splittability of that codec wins over the file name extension, so
@@ -486,7 +506,7 @@ abstract class TextBasedFileFormat extends FileFormat with SessionStateHelper {
       sparkSession: SparkSession,
       options: Map[String, String],
       path: Path): Boolean = {
-    new FileSourceOptions(options).decompressionCodecSplittable.getOrElse {
+    decompressionCodecSplittable(options).getOrElse {
       if (codecFactory == null) {
         codecFactory = new CompressionCodecFactory(getHadoopConf(sparkSession, options))
       }

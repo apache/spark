@@ -797,24 +797,30 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
  *                       subqueries, which `preparedStorageFilters` materializes on the driver.
  * @param normalization The normalization of the CHAR/VARCHAR values that the scan returns.
  * @param preNormalizationFilters Guards that a scan returning rows evaluates on raw values
- *                                before it normalizes them: the steps, conjuncts and null
- *                                checks, that the filter above the scan evaluates first, in the
- *                                order in which it evaluates them when the planner predicts that
- *                                it is compiled into the scan's whole-stage stage, or interpreted
- *                                otherwise (see `interpretedGuards`), up to the first step that
- *                                is nondeterministic, holds a subquery, or reads a normalized
- *                                value other than whether it is NULL. A scan that pads top-level
+ *                                before it normalizes them: the leading steps, conjuncts and null
+ *                                checks, of the filter above the scan, in the order in which that
+ *                                filter would evaluate them over the normalization computed below
+ *                                it, as without scan normalization. That is its whole-stage
+ *                                compiled order when the planner predicts that it compiles, and
+ *                                its written order otherwise (see `interpretedGuards`). The
+ *                                `FilterExec` above a row scan reads normalized columns, which
+ *                                cannot raise, so its own order can differ. The guards end at the
+ *                                first step that is nondeterministic, holds a subquery, or reads
+ *                                a normalized value. A null check on a normalized top-level
+ *                                column, or on a nested value that the other conjuncts imply,
+ *                                reads only the raw value. A scan that pads top-level
  *                                CHAR values also takes the later such steps on raw columns, past
  *                                steps that read a padded value, up to the first step that can
  *                                raise, is nondeterministic or holds a subquery. A guard that can
  *                                be NULL is wrapped so that a NULL drops the row only where the
  *                                filter would. A scan that returns batches ignores them. Only set
  *                                together with `normalization`.
- * @param filtersBeforeChecks Whether, among the leading conjuncts of the filter above the scan
- *                            that can be evaluated unconditionally, one on columns that
- *                            `normalization` does not normalize comes before the first one that
- *                            reads another column, so that a scan that checks top-level values
- *                            returns rows. See `FileSourceStrategy.hasFiltersBeforeChecks` and
+ * @param filtersBeforeChecks Whether the filter starts with a conjunct that can be evaluated
+ *                            unconditionally using only columns that `normalization` leaves raw.
+ *                            Null checks implied by another conjunct neither count as a raw
+ *                            filter nor end the run of raw filters. If `filtersBeforeChecks` is
+ *                            true, a scan that checks top-level values returns rows. See
+ *                            `FileSourceStrategy.hasFiltersBeforeChecks` and
  *                            `CharVarcharReadNormalization.supportsColumnar`.
  * @param filterCompiles Whether whole-stage code generation compiles the filter above the scan,
  *                       as predicted when the scan is planned. A scan that checks top-level

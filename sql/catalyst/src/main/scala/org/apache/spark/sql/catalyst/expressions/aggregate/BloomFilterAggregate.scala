@@ -37,13 +37,16 @@ import org.apache.spark.util.sketch.BloomFilter
  * @param child                     Child expression of Long values for creating a Bloom filter.
  * @param estimatedNumItemsExpression The number of estimated distinct items (optional).
  * @param numBitsExpression         The number of bits to use (optional).
+ * @param capped                    Whether the max numbers of items and bits of runtime bloom
+ *                                  filters cap the filter.
  */
 case class BloomFilterAggregate(
     child: Expression,
     estimatedNumItemsExpression: Expression,
     numBitsExpression: Expression,
     override val mutableAggBufferOffset: Int,
-    override val inputAggBufferOffset: Int)
+    override val inputAggBufferOffset: Int,
+    capped: Boolean = true)
   extends TypedImperativeAggregate[BloomFilter] with TernaryLike[Expression] {
 
   def this(child: Expression, estimatedNumItemsExpression: Expression,
@@ -93,7 +96,7 @@ case class BloomFilterAggregate(
             errorSubClass = "VALUE_OUT_OF_RANGE",
             messageParameters = Map(
               "exprName" -> "estimatedNumItems",
-              "valueRange" -> s"[0, positive]",
+              "valueRange" -> s"(0, ${Long.MaxValue}]",
               "currentValue" -> toSQLValue(estimatedNumItems, LongType)
             )
           )
@@ -111,14 +114,14 @@ case class BloomFilterAggregate(
             errorSubClass = "VALUE_OUT_OF_RANGE",
             messageParameters = Map(
               "exprName" -> "numBits",
-              "valueRange" -> s"[0, positive]",
+              "valueRange" -> s"(0, ${Long.MaxValue}]",
               "currentValue" -> toSQLValue(numBits, LongType)
             )
           )
         } else {
-          require(estimatedNumItems <=
+          require(!capped || estimatedNumItems <=
             SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS))
-          require(numBits <= SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
+          require(!capped || numBits <= SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
           TypeCheckSuccess
         }
       case _ =>
@@ -140,15 +143,20 @@ case class BloomFilterAggregate(
 
   override def prettyName: String = "bloom_filter_agg"
 
+  // `capped` is not a user argument; keep it out of EXPLAIN output.
+  override protected def stringArgs: Iterator[Any] = super.stringArgs.take(5)
+
   // Mark as lazy so that `estimatedNumItems` is not evaluated during tree transformation.
-  private lazy val estimatedNumItems: Long =
-    Math.min(estimatedNumItemsExpression.eval().asInstanceOf[Number].longValue,
-      SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS))
+  private lazy val estimatedNumItems: Long = {
+    val n = estimatedNumItemsExpression.eval().asInstanceOf[Number].longValue
+    if (capped) Math.min(n, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS)) else n
+  }
 
   // Mark as lazy so that `numBits` is not evaluated during tree transformation.
-  private lazy val numBits: Long =
-    Math.min(numBitsExpression.eval().asInstanceOf[Number].longValue,
-      SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
+  private lazy val numBits: Long = {
+    val n = numBitsExpression.eval().asInstanceOf[Number].longValue
+    if (capped) Math.min(n, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS)) else n
+  }
 
   // Mark as lazy so that `updater` is not evaluated during tree transformation.
   private lazy val updater: BloomFilterUpdater = child.dataType match {

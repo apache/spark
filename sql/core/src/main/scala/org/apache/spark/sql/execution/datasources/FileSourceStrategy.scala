@@ -37,7 +37,7 @@ import org.apache.spark.sql.classic.Strategy
 import org.apache.spark.sql.execution.{FileSourceScanExec, GeneratePredicateHelper, SparkPlan,
   WholeStageCodegenExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DoubleType, FloatType, StructType}
+import org.apache.spark.sql.types.{CharType, DoubleType, FloatType, StructType, VarcharType}
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.collection.BitSet
 
@@ -208,8 +208,7 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       p.deterministic && !p.containsPattern(PLAN_EXPRESSION) && p.references.subsetOf(rawOutput)
     val (leading, rest) =
       conjuncts.takeWhile(ExprUtils.canEvaluateUnconditionally).span(onRawColumns)
-    lazy val impliedNotNull = constructIsNotNullConstraints(
-      ExpressionSet(conjuncts.filterNot(_.isInstanceOf[IsNotNull])), Nil)
+    lazy val impliedNotNull = impliedNullChecks(conjuncts)
     def isImpliedNullCheck(p: Expression): Boolean =
       p.isInstanceOf[IsNotNull] && impliedNotNull.contains(p)
     (leading ++ rest.takeWhile {
@@ -217,6 +216,12 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       case p => onRawColumns(p)
     }).exists(p => onRawColumns(p) && !isImpliedNullCheck(p))
   }
+
+  // The null checks that the conjuncts other than null checks imply, as constraint propagation
+  // infers them.
+  private def impliedNullChecks(conjuncts: Seq[Expression]): ExpressionSet =
+    constructIsNotNullConstraints(
+      ExpressionSet(conjuncts.filterNot(_.isInstanceOf[IsNotNull])), Nil)
 
   // An attribute, or a field of a struct, or of the structs of an array, in it.
   @tailrec
@@ -235,8 +240,12 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
    * the same ones ran on the row in the same order. The order is taken from the filter itself,
    * see `GeneratePredicateHelper.filterEvaluation`, as with the flag off, where a conjunct that
    * reads a normalized value evaluates the normalization and can fail when it can. A null check on
-   * a normalized column, or on a field of one, reads only whether the raw value is NULL, which the
-   * normalization keeps, so the scan can evaluate it. Top-level padding cannot fail, so a scan
+   * a normalized top-level column reads only whether the raw value is NULL, which the
+   * normalization keeps, so the scan can evaluate it. So does a null check on a normalized nested
+   * value, or on a field of one, that the other conjuncts imply: with the flag off, constraint
+   * propagation infers it over the raw column. A null check written in the query on such a value
+   * evaluates its normalization with the flag off instead, which can fail, so it reads the
+   * normalized value, at its position in the filter. Top-level padding cannot fail, so a scan
    * that pads also takes the later raw steps that cannot raise, past steps that read a padded
    * value and cannot raise either, up to the first step that can raise.
    */
@@ -248,8 +257,16 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
     if (conjuncts.isEmpty) return Nil
     val output = AttributeSet(scanOutput)
     val normalized = AttributeSet(normalization.columns.map(column => scanOutput(column.ordinal)))
+    val topLevel = AttributeSet(normalization.columns.collect {
+      case column if column.rawType.isInstanceOf[CharType] ||
+          column.rawType.isInstanceOf[VarcharType] => scanOutput(column.ordinal)
+    })
+    lazy val impliedNotNull = impliedNullChecks(conjuncts)
+    // TODO(SPARK-62753): Distinguish written and inferred null checks on the same nested value.
+    // Treating both as raw guards can hide an error such as duplicate map keys after padding.
     def checksNullOnly(p: Expression): Boolean = p match {
-      case IsNotNull(e) => isExtractOnly(e)
+      case IsNotNull(a: Attribute) if topLevel.contains(a) => true
+      case IsNotNull(e) => isExtractOnly(e) && impliedNotNull.contains(p)
       case _ => false
     }
     def onOutput(p: Expression): Boolean =
@@ -262,10 +279,17 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
     def mayRaise(p: Expression): Boolean = !ExprUtils.canEvaluateUnconditionally(p) ||
       (canFail && p.references.exists(normalized.contains) && !checksNullOnly(p))
 
+    // The null checks on a normalized value that the filter evaluates as conjuncts, as it does
+    // with the flag off, where they are over the normalization.
+    val conjunctNullChecks = ExpressionSet(conjuncts.filter {
+      case p @ IsNotNull(e) =>
+        isExtractOnly(e) && p.references.exists(normalized.contains) && !checksNullOnly(p)
+      case _ => false
+    })
     val conf = SQLConf.get
     val condition = conjuncts.reduce(expressions.And)
-    val evaluation =
-      GeneratePredicateHelper.filterEvaluation(condition, scanOutput, compiled, conf, mayRaise)
+    val evaluation = GeneratePredicateHelper.filterEvaluation(
+      condition, scanOutput, compiled, conf, mayRaise, conjunctNullChecks)
     val (leading, rest) = evaluation.steps.span(step => onRawColumns(step.predicate))
     val guards = if (canFail) {
       leading
@@ -585,11 +609,11 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       // normalize the rows they reject. A batch scan ignores them and normalizes a value when it
       // is read: only the values the filter above it reads and, for the rows it keeps, the values
       // later operators read, when the filter is compiled into the scan's whole-stage stage, and
-      // also when that stage falls back at run time, since the filter then reads the rows of the
-      // batch before they are copied (see `ColumnarToRowExec.executeWithFilter`). When the filter
-      // is not compiled into that stage, a scan that checks values returns rows (see
-      // `filterCompiles`), and a scan that only pads pads every value, since the rows taken from
-      // the batch carry every column.
+      // also when that stage falls back at run time or the filter is not compiled into it, since
+      // the filter then reads the rows of the batch before they are copied (see
+      // `ColumnarToRowExec.executeWithFilter`). When the filter is not compiled into that stage, a
+      // scan that checks values returns rows (see `filterCompiles`), whose guards drop the rows
+      // an earlier conjunct rejects before it checks them.
       def guards(compiled: Boolean): Seq[Expression] = scanNormalization.toSeq.flatMap { norm =>
         preNormalizationGuards(scanFilters, outputAttributes, norm, compiled)
       }

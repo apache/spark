@@ -158,13 +158,13 @@ private[sql] case class CharVarcharReadNormalization(
    * to normalize is a top-level CHAR or VARCHAR column, which [[columnarFunctions]] normalizes one
    * value at a time. A nested column (a struct, array or map with CHAR or VARCHAR fields) needs
    * the expressions of [[normalizedExprs]]. A scan that checks values also uses the row path
-   * when, among the leading conjuncts of its filter that can be evaluated unconditionally, one on
-   * the columns it does not normalize comes before the first one that reads another column
-   * (`filtersBeforeChecks`, see `FileSourceStrategy.hasFiltersBeforeChecks`), or when whole-stage
-   * code generation does not compile its filter (not `filterCompiles`), so that it can explicitly
-   * apply the filter's conjuncts on raw values first. Padding cannot fail, so a scan that pads
-   * does not need that; under a filter that is not compiled, it then pads every value of the rows
-   * it reads.
+   * when its filter starts with a conjunct that can be evaluated unconditionally on raw columns
+   * (`filtersBeforeChecks`, see `FileSourceStrategy.hasFiltersBeforeChecks`). A null check that
+   * another conjunct implies neither counts as a raw filter nor ends the run of raw filters.
+   * A checking scan also uses rows when whole-stage code generation does not compile its filter
+   * (not `filterCompiles`), so it can apply the filter to raw values first. Top-level padding
+   * cannot fail, so a padding scan can still return batches. An uncompiled filter reads each
+   * batch row before it is copied; on rejected rows, only the values the filter reads are padded.
    */
   def supportsColumnar(filtersBeforeChecks: Boolean, filterCompiles: Boolean): Boolean = {
     isTopLevel &&
