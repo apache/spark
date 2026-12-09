@@ -167,13 +167,14 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   watermark, such a query failed at its first micro-batch. With a watermark on the as-of column, it
   ran, but held back rows for the watermark, dropped late rows, and never emitted some rows, such as
   the unmatched rows of a left join. Now it emits each row in the micro-batch that reads the row,
-  including late rows. As a result, an existing query with a watermark fails to restart with
+  including late rows. As a result, such a query with a watermark that was started before Spark 4.4
+  fails to restart from its checkpoint with
   `STREAMING_STATEFUL_OPERATOR_NOT_MATCH_IN_STATE_METADATA`. To recover, use a new checkpoint
-  location. To restart such a query from a checkpoint written before Spark 4.4 instead, set
-  `spark.sql.legacy.asOfJoin.rewriteStreamingLeftToSubquery` to `true` before building the query
-  on every restart, since the checkpoint does not record it. A new query does not need it. The
-  join keys are also checked during analysis as for the sort-merge as-of join. For example, a key
-  that does not reference its own input fails with `AS_OF_JOIN.KEY_REFERENCE`.
+  location. To restart it from that checkpoint instead, set
+  `spark.sql.legacy.asOfJoin.rewriteStreamingLeftToSubquery` to `true` before building the query on
+  every restart, since the checkpoint does not record it. A new query does not need it. The join
+  keys are also checked during analysis as for the sort-merge as-of join. For example, a key that
+  does not reference its own input fails with `AS_OF_JOIN.KEY_REFERENCE`.
 
 - Since Spark 4.4, a DataFrame as-of join on column names, such as PySpark `DataFrame._joinAsOf`
   with `on` set to column names, returns one column per name when both of its sides are batch
