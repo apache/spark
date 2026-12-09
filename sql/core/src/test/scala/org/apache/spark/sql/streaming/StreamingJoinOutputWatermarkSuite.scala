@@ -124,6 +124,75 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
+  private def windowSum(df: DataFrame): DataFrame =
+    df.groupBy(window($"t", "10 seconds")).agg(sum($"k").as("sum"))
+      .select($"window.start".cast("long"), $"sum")
+
+  // The later operator's time is read from a field of a struct, or an element of an array, that
+  // the query builds from both inputs, or is the start of a session window whose gap reads the
+  // other input, which can't make a row late, as the session ends after it starts. Each query
+  // runs with the batch answer on the bounded left input's time with a column of the right input
+  // next to it, and is rejected on the right time.
+  Seq[(String, (DataFrame, String, String) => DataFrame, Seq[Row], Seq[Row])](
+    ("a session window whose gap reads the other input", (joined, time, other) => joined
+      .groupBy($"leftKey",
+        session_window(col(time), when(col(other) === 1, "5 seconds").otherwise("10 seconds")))
+      .count().select($"leftKey", $"session_window.start".cast("long"), $"count"),
+      Seq(Row(1, 5L, 1L)), Seq(Row(2, 40L, 2L))),
+    ("explode of a struct of both inputs", (joined, time, other) => joined
+      .select(explode(array(struct(col(time), col(other)))).as("s"))
+      .select(col(s"s.$time").as("t"), col(s"s.$other").as("k")).transform(windowSum),
+      Seq(Row(0L, 1L)), Seq(Row(40L, 4L))),
+    ("explode of an array that a projection builds", (joined, time, other) => joined
+      .select(array(struct(col(time), col(other))).as("a")).select(explode($"a").as("s"))
+      .select(col(s"s.$time").as("t"), col(s"s.$other").as("k")).transform(windowSum),
+      Seq(Row(0L, 1L)), Seq(Row(40L, 4L))),
+    ("posexplode of an array that a projection builds", (joined, time, other) => joined
+      .select(array(struct(col(time), col(other))).as("a"))
+      .select(posexplode($"a").as(Seq("p", "s")))
+      .select(col(s"s.$time").as("t"), col(s"s.$other").as("k")).transform(windowSum),
+      Seq(Row(0L, 1L)), Seq(Row(40L, 4L))),
+    ("a struct of both inputs through a deduplication without an event time",
+      (joined, time, other) => joined
+        .select($"leftKey", struct(col(time), col(other)).as("payload"))
+        .dropDuplicates("leftKey").select(col(s"payload.$time").as("t"))
+        .groupBy(window($"t", "10 seconds")).count()
+        .select($"window.start".cast("long"), $"count"),
+      Seq(Row(0L, 1L)), Seq(Row(40L, 1L)))
+  ).foreach { case (shape, query, firstAnswer, secondAnswer) =>
+    test(s"a range join bounded on one side only before $shape") {
+      withJoinConf {
+        val (leftInput, left) = input("left")
+        val (rightInput, right) = input("right")
+        testStream(query(left.join(right, expr(oneSidedRange)), "leftTime", "rightKey"))(
+          MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), CheckNewAnswer(),
+          MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), CheckNewAnswer(),
+          AddData(rightInput, (2, 41L)), CheckNewAnswer(firstAnswer: _*),
+          MultiAddData(leftInput, (3, 100L))(rightInput, (3, 100L)), CheckNewAnswer(),
+          AddData(rightInput, (3, 101L)), CheckNewAnswer(secondAnswer: _*))
+        val (otherLeftInput, otherLeft) = input("left")
+        val (_, otherRight) = input("right")
+        testStream(query(otherLeft.join(otherRight, expr(oneSidedRange)), "rightTime", "leftKey"))(
+          AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
+      }
+    }
+  }
+
+  // An unwatermarked copy of the right time still reaches the window through a union with a
+  // watermarked stream, so the query is rejected.
+  test("a stream unioned with an unwatermarked copy of the unbounded time") {
+    withJoinConf {
+      val (leftInput, left) = input("left")
+      val (rightInput, right) = input("right")
+      val (_, other) = input("other")
+      val copied = left.join(right, expr(oneSidedRange))
+        .select($"leftKey", timestamp_seconds(unix_seconds($"rightTime")).as("copy"))
+      val result = other.union(copied).groupBy(window($"otherTime", "10 seconds")).count()
+      testStream(result)(
+        MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), expectRejected("right"))
+    }
+  }
+
   // The window reads the event-time column that transformWithState names, which Spark checks
   // against the watermark, so the query runs and counts every joined row.
   test("a range join bounded on one side only before transformWithState with an event-time " +

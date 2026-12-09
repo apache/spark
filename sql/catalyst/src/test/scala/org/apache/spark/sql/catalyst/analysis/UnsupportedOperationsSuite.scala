@@ -26,14 +26,14 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Cast, CreateArray, CreateNamedStruct, Explode, Expression, GetArrayItem, GetMapValue, GetStructField, Inline, Literal, MonotonicallyIncreasingID, NamedExpression, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval, UnixMicros}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayMax, Attribute, AttributeReference, Cast, CreateArray, CreateNamedStruct, Explode, Expression, GetArrayItem, GetArrayStructFields, GetMapValue, GetStructField, Greatest, Inline, Literal, MonotonicallyIncreasingID, NamedExpression, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval, UnixMicros}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Count
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{GroupStateTimeout, OutputMode, StatefulProcessor, TimeMode, TimerValues}
-import org.apache.spark.sql.types.{ArrayType, DayTimeIntervalType, DoubleType, IntegerType, LongType, MapType, Metadata, MetadataBuilder, StringType, StructType, TimestampType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, DayTimeIntervalType, DoubleType, IntegerType, LongType, MapType, Metadata, MetadataBuilder, StringType, StructField, StructType, TimestampType, YearMonthIntervalType}
 import org.apache.spark.unsafe.types.CalendarInterval
 
 /** A dummy command for testing unsupported operations. */
@@ -1257,6 +1257,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     ("transformWithStateInPandas in processing-time mode",
       pythonTransformWithState(_, ProcessingTime), false),
     ("dropDuplicatesWithinWatermark", DeduplicateWithinWatermark(Seq(leftKey), _), true),
+    ("a deduplication", Deduplicate(Seq(leftKey), _), true),
     ("a stream-stream join",
       Join(_, TestStreamingRelation(Seq(thirdKey, thirdTime)), Inner,
         Some(leftKey === thirdKey), JoinHint.NONE), true)
@@ -1275,17 +1276,17 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  // Each of these passes only because of one condition: the left semi join emits only its left
-  // input, an operator whose input has no event time filters no joined row, and a join input
-  // without an event time emits none. transformWithState in processing-time mode is a stateful
-  // operator through which the trace does not follow, so it isolates the first two conditions.
+  // Each of these is accepted although an input of its join has no cutoff: the right input of a
+  // left semi join, whose columns the join does not emit, under an aggregation on the left time
+  // that a range bounds; a key-only join under a deduplication whose input has no event-time
+  // column, so it drops no joined row as late; and a join of inputs without a watermarked column.
   Seq[(String, LogicalPlan)](
     "a left semi join bounded on its left input" -> Aggregate(Seq(leftTime), Seq(leftTime),
-      scalaTransformWithState(Join(TestStreamingRelation(Seq(leftKey, leftTime)),
+      Join(TestStreamingRelation(Seq(leftKey, leftTime)),
         TestStreamingRelation(Seq(rightKey, rightTime)), LeftSemi,
-        Some(leftKey === rightKey && leftTime > rightTime), JoinHint.NONE), ProcessingTime)),
+        Some(leftKey === rightKey && leftTime > rightTime), JoinHint.NONE)),
     "an operator whose input has no event time" ->
-      Deduplicate(Seq(att), scalaTransformWithState(keyOnlyJoin, ProcessingTime)),
+      Deduplicate(Seq(leftKey), Project(Seq(leftKey), keyOnlyJoin)),
     "a watermark above a join of inputs without one" -> {
       val (lt, rt) = (leftTime.withMetadata(Metadata.empty), rightTime.withMetadata(Metadata.empty))
       val watermarked = EventTimeWatermark(java.util.UUID.randomUUID(), lt,
@@ -1475,6 +1476,83 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       assert(e.getMessage.contains(
         "the state of the right input of a stream-stream join has no cutoff"), inline)
     }
+  }
+
+  private def rejectedOnRight(plan: LogicalPlan): Unit = {
+    val e = intercept[AnalysisException](
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan))
+    assert(e.getMessage.contains(
+      "the state of the right input of a stream-stream join has no cutoff"))
+  }
+
+  // A window on a time that a projection computes from a value that a lower projection builds
+  // over `join`.
+  private def windowOnBuiltValue(
+      join: LogicalPlan, value: Expression, read: Expression => Expression): LogicalPlan = {
+    val built = Alias(value, "v")()
+    val time = Alias(read(built.toAttribute), "t")(explicitMetadata = Some(watermarkMetadata))
+    Aggregate(Seq(time.toAttribute), Seq(time.toAttribute),
+      Project(Seq(time), Project(Seq(built), join)))
+  }
+  private def struct(values: Expression*): Expression =
+    CreateNamedStruct(values.zipWithIndex.flatMap { case (v, i) => Seq(Literal(s"f$i"), v) })
+  private def field(ordinal: Int)(value: Expression): Expression =
+    GetStructField(value, ordinal, None)
+  private def element(value: Expression): Expression = GetArrayItem(value, Literal(0))
+
+  // A time read from a field of a struct, or from an element of an array, that the query builds
+  // comes only from that field, or from the elements of the array, whichever element the index
+  // picks. So a struct of the left time and the right key is accepted, while a field that holds
+  // the right time, or an array that holds it at any position, is rejected.
+  test("join output watermark: a field or an element of a value that the query builds") {
+    val leftAndKey = struct(leftTime, rightKey)
+    val firstFields = (array: Expression) => element(GetArrayStructFields(
+      array, StructField("f0", TimestampType), 0, 2, containsNull = false))
+    Seq[(Expression, Expression => Expression)](
+      (leftAndKey, field(0)),
+      (CreateArray(Seq(leftAndKey)), array => field(0)(element(array))),
+      (CreateArray(Seq(leftAndKey)), firstFields)
+    ).foreach { case (value, read) =>
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
+        windowOnBuiltValue(oneSidedJoin, value, read))
+    }
+    Seq[(Expression, Expression => Expression)](
+      (struct(leftTime, rightTime), field(1)),
+      (CreateArray(Seq(leftTime, rightTime)), element),
+      (CreateArray(Seq(leftAndKey, struct(rightTime, leftKey))), array => field(0)(element(array))),
+      (CreateArray(Seq(leftAndKey, struct(rightTime, leftKey))), firstFields)
+    ).foreach { case (value, read) =>
+      rejectedOnRight(windowOnBuiltValue(oneSidedJoin, value, read))
+    }
+  }
+
+  // Where a computation reads a struct or an array that the query builds as a whole, the check
+  // cannot tell which of its values reach the time, so that path counts no input. A computation
+  // over the columns of the join, including a struct or array column of an input, still counts
+  // the inputs that output them.
+  test("join output watermark: a computation over a value that the query builds") {
+    val rightTimes = AttributeReference("rts", ArrayType(TimestampType))()
+    val join = joinOf(Seq(leftKey, leftTime), Seq(rightKey, rightTime, rightTimes),
+      leftKey === rightKey && rightTime <= leftTime)
+    UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
+      windowOnBuiltValue(join, CreateArray(Seq(leftTime, rightTime)), ArrayMax(_)))
+    rejectedOnRight(windowOnBuiltValue(join, rightTimes, ArrayMax(_)))
+    rejectedOnRight(windowOnBuiltValue(join, CreateArray(Seq(leftTime, rightTime)),
+      array => Greatest(Seq(element(array), rightTime))))
+  }
+
+  // The key warning for an input evicted by its event time plus a constant follows the same
+  // trace: it is logged when that event time reaches the later operator's time, and not when the
+  // time is read from another field of a struct that also holds it.
+  test("join output watermark: the key warning through a field of a struct") {
+    val shiftedJoin = joinOf(Seq(leftKey, leftTime), Seq(rightKey, rightTime),
+      leftKey === rightKey && leftTime === TimestampAddInterval(rightTime,
+        Literal(1000000L, DayTimeIntervalType()), Some("UTC")))
+    val warning = "The state of the right input of a stream-stream join is evicted by its join key"
+    def warnings(ordinal: Int): Seq[String] = joinOutputWatermarkWarnings(
+      windowOnBuiltValue(shiftedJoin, struct(leftTime, rightTime), field(ordinal)))
+    assert(!warnings(0).exists(_.contains(warning)))
+    assert(warnings(1).exists(_.contains(warning)))
   }
 
   // inline over an array of structs that the query builds generates each column only from the

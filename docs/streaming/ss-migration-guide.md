@@ -160,7 +160,8 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   column that the input computes from its event time, are not checked yet (see
   [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). Nor is an input whose event
   time reaches the later operator only through an operator that computes it, such as a typed map
-  or mapInPandas, or through a stateful operator that does not drop late rows by it, such as
+  or mapInPandas, through a computation over a struct or array that the query builds, such as a
+  UDF over a struct, or through a stateful operator that does not drop late rows by it, such as
   transformWithState or flatMapGroupsWithState without an event-time timeout (see
   [SPARK-62802](https://issues.apache.org/jira/browse/SPARK-62802)). Queries restarted from
   checkpoints written before Spark 4.5 only log a warning; to fix such a query, change it and start

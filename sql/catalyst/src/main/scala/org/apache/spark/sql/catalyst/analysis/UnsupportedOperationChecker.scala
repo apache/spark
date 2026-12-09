@@ -25,7 +25,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{ANALYSIS_ERROR, MESSAGE, QUERY_PLAN}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, CreateArray, CreateNamedStruct, CurrentDate, CurrentTimestampLike, Expression, GroupingSets, Inline, Literal, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, CreateArray, CreateNamedStruct, CurrentDate, CurrentTimestampLike, ElementAt, ExplodeBase, Expression, GetArrayItem, GetArrayStructFields, GetStructField, GroupingSets, Inline, Literal, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, TaggingExpression, TimestampAdd, TimestampAddInterval, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{GroupStateTimeout, OutputMode}
-import org.apache.spark.sql.types.{ArrayType, CalendarIntervalType, DataType, DayTimeIntervalType, MapType, StructType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, CalendarIntervalType, DataType, DayTimeIntervalType, MapType, StructType}
 import org.apache.spark.unsafe.types.CalendarInterval
 
 /**
@@ -254,11 +254,10 @@ object UnsupportedOperationChecker extends Logging {
   // not decided yet. Otherwise, a range condition that bounds the input
   // by the watermark of the other input gives it a cutoff, and the first input without one is
   // [[WithoutCutoff]]. Eviction only uses a top-level event-time column, so an input whose event
-  // time is only nested in a struct, array or map has no cutoff then. A left semi join only emits
-  // left rows.
+  // time is only nested in a struct, array or map has no cutoff then.
   private def joinInputFindings(
       join: Join, sources: => AttributeSet): Seq[JoinInputFinding] = join match {
-    case Join(left, right, joinType, condition, _) if left.isStreaming && right.isStreaming =>
+    case Join(left, right, _, condition, _) if left.isStreaming && right.isStreaming =>
       val evictionKeys = join match {
         case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) =>
           StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
@@ -277,7 +276,7 @@ object UnsupportedOperationChecker extends Logging {
       def nestsOnly(input: LogicalPlan) = !input.output.exists(hasEventTimeCol) &&
         input.output.exists(a => nestsEventTime(a.dataType))
       val inputs = Seq(("left", left, right, evictionKeys),
-        ("right", right, left, evictionKeys.map(_.swap))).take(if (joinType == LeftSemi) 1 else 2)
+        ("right", right, left, evictionKeys.map(_.swap)))
       inputs.flatMap {
         case (side, input, _, Some((key, otherKey))) =>
           aboveEventTime(key, otherKey, input).collect {
@@ -298,9 +297,9 @@ object UnsupportedOperationChecker extends Logging {
     case _ => Nil
   }
 
-  // The event-time column of `input` that `key` is, plus a positive constant, as the optimizer
-  // leaves the addition of an interval or a timestampadd quantity, and the condition with the
-  // shift on the side of `otherKey`. Any other key is not decided.
+  // The event-time column of `input` that `key` is, plus a positive constant of a fixed length,
+  // as the optimizer leaves the addition of an interval or a timestampadd quantity, and the
+  // condition with the shift on the side of `otherKey`. Any other key is not decided.
   private def aboveEventTime(
       key: Expression, otherKey: Expression, input: LogicalPlan): Option[(Attribute, String)] = {
     def eventTimeOf(e: Expression): Option[Attribute] = e match {
@@ -309,20 +308,18 @@ object UnsupportedOperationChecker extends Logging {
     }
     def isPositive(interval: Literal): Boolean = (interval.value, interval.dataType) match {
       case (micros: Long, _: DayTimeIntervalType) => micros > 0
-      case (months: Int, _: YearMonthIntervalType) => months > 0
+      // A calendar interval with months returns early below.
       case (c: CalendarInterval, CalendarIntervalType) =>
-        c.months >= 0 && c.days >= 0 && c.microseconds >= 0 &&
-          (c.months > 0 || c.days > 0 || c.microseconds > 0)
+        c.days >= 0 && c.microseconds >= 0 && (c.days > 0 || c.microseconds > 0)
       case _ => false
     }
-    // Spark adds months and days in the session time zone, and clamps to the end of a month, so
-    // the other side's condition with the negated shift can match other rows, and the check
-    // gives no rewrite for such a shift.
+    // Spark adds months, and days in a time zone whose offset changes, in the session time zone,
+    // and clamps to the end of a month, so moving such a shift, or a timestampadd quantity of a
+    // day or a longer unit, to the other input's side can match other rows. The check gives no
+    // warning for such a key (SPARK-62766).
     if (StreamingJoinHelper.hasCalendarInterval(key)) return None
     key match {
       case TimestampAddInterval(time, interval: Literal, _) if isPositive(interval) =>
-        eventTimeOf(time).map(t => t -> s"${otherKey.sql} - ${interval.sql} = ${t.sql}")
-      case TimestampAddYMInterval(time, interval: Literal, _) if isPositive(interval) =>
         eventTimeOf(time).map(t => t -> s"${otherKey.sql} - ${interval.sql} = ${t.sql}")
       case TimestampAdd(unit, Literal(quantity: Long, _), time, _) if quantity > 0 =>
         eventTimeOf(time).map { t =>
@@ -341,16 +338,80 @@ object UnsupportedOperationChecker extends Logging {
     case _ => false
   }
 
+  // The part of a traced value that a later operator's event time is read from: the struct
+  // fields, by ordinal, and the array elements, as `ElementStep`, that it is read through, from
+  // the outside in, and below them the whole value, or, when `whole` is false, a part of it that
+  // the check cannot tell.
+  private case class ValuePart(steps: List[Int], whole: Boolean) {
+    def under(step: Int): ValuePart = copy(steps = step :: steps)
+  }
+  private val ElementStep = -1
+  private val WholeValue = ValuePart(Nil, whole = true)
+  private val UnknownPart = ValuePart(Nil, whole = false)
+
+  private def isComplex(dataType: DataType): Boolean = dataType match {
+    case _: StructType | _: ArrayType | _: MapType => true
+    case _ => false
+  }
+
+  /**
+   * The columns, each with the part of its value, that `part` of the value of `e` is computed
+   * from:
+   *  - a read of a struct field or an array element goes on with the struct or the array, with
+   *    that field or element before `part`; the index of an element is not traced, as it only
+   *    picks the element;
+   *  - a struct or an array that `e` builds goes on with the value of the field, or of each
+   *    element, that `part` starts with, or with all of them for the whole value. For a part that
+   *    the check cannot tell, it goes on with none of them, as it cannot tell which reaches the
+   *    event time;
+   *  - the whole session window column goes on with its start only: Spark drops a row as late by
+   *    the end of its session window, and keeps only rows whose session ends after it starts;
+   *  - any other expression is computed from all of its inputs: a scalar input goes on whole, and
+   *    a struct, array or map input goes on with a part that the check cannot tell.
+   */
+  private def valueSources(e: Expression, part: ValuePart): Seq[(Attribute, ValuePart)] =
+    e match {
+      case a: Attribute => Seq(a -> part)
+      case a @ Alias(window, _) if part == WholeValue && isSessionWindow(a) =>
+        valueSources(window, ValuePart(List(0), whole = true))
+      case Alias(child, _) => valueSources(child, part)
+      case t: TaggingExpression => valueSources(t.child, part)
+      case GetStructField(struct, ordinal, _) => valueSources(struct, part.under(ordinal))
+      case GetArrayItem(array, _, _) => valueSources(array, part.under(ElementStep))
+      case ElementAt(array, _, _, _) if array.dataType.isInstanceOf[ArrayType] =>
+        valueSources(array, part.under(ElementStep))
+      case GetArrayStructFields(array, _, ordinal, _, _) =>
+        valueSources(array, ValuePart(ElementStep :: ordinal :: part.steps.drop(1), part.whole))
+      case struct: CreateNamedStruct => part.steps match {
+        case ordinal :: rest => valueSources(struct.valExprs(ordinal), ValuePart(rest, part.whole))
+        case Nil if part.whole => struct.valExprs.flatMap(valueSources(_, WholeValue))
+        case Nil => Nil
+      }
+      case CreateArray(elements, _) => part.steps match {
+        case ElementStep :: rest => elements.flatMap(valueSources(_, ValuePart(rest, part.whole)))
+        case Nil if part.whole => elements.flatMap(valueSources(_, WholeValue))
+        case _ => Nil
+      }
+      case other => other.children.flatMap { child =>
+        valueSources(child, if (isComplex(child.dataType)) UnknownPart else WholeValue)
+      }
+    }
+
+  private def isSessionWindow(alias: Alias): Boolean =
+    alias.metadata.contains(SessionWindow.marker) && alias.metadata.getBoolean(SessionWindow.marker)
+
   /**
    * Traces the event-time columns by which `operator` drops late rows, its `lateRowColumns` in
-   * each of its inputs, down to the output of `join`. Each node on a path is handled by the first
-   * rule that applies:
+   * each of its inputs, down to the output of `join`. With each traced column goes the part of
+   * its value that the event time is read from, which [[valueSources]] follows through
+   * expressions. Each node on a path is handled by the first rule that applies:
    *  - the join itself: the path ends at the traced columns;
    *  - a node that the path reaches with no traced column, or that does not contain the join: the
    *    path ends at no column;
    *  - a projection, the expansion of a sliding window, or a generator: the path goes on with the
-   *    columns that the traced columns are computed from; for inline over an array of structs
-   *    that it builds, a generated column comes only from the values at its position in them;
+   *    columns that the traced values are computed from. A column that explode, posexplode or
+   *    inline generates comes from an element of the array it reads, and for inline, from the
+   *    field at the column's position in that element;
    *  - a union: the path goes on into each of its inputs, with the columns at the same positions;
    *  - the event-time column that transformWithState names: the path ends there for that column,
    *    as Spark fails the query when transformWithState emits a row at or below the watermark;
@@ -377,54 +438,69 @@ object UnsupportedOperationChecker extends Logging {
       holds
     }
     markHolders(operator)
-    def traceAll(paths: Seq[(LogicalPlan, Seq[Attribute])]): AttributeSet =
-      paths.foldLeft(AttributeSet.empty) { case (sources, (plan, attrs)) =>
-        sources ++ trace(plan, AttributeSet(attrs))
+    type Traced = Seq[(Attribute, ValuePart)]
+    def traceAll(paths: Seq[(LogicalPlan, Traced)]): AttributeSet =
+      paths.foldLeft(AttributeSet.empty) { case (sources, (plan, traced)) =>
+        sources ++ trace(plan, traced.distinctBy { case (a, part) => (a.exprId, part) })
       }
-    def trace(plan: LogicalPlan, attrs: AttributeSet): AttributeSet = plan match {
-      case p if p eq join => attrs
-      case p if attrs.isEmpty || !holdsJoin.contains(p) => AttributeSet.empty
-      case Project(list, child) =>
-        trace(child, AttributeSet(list.filter(e => attrs.contains(e.toAttribute))
-          .flatMap(_.references)))
-      case Expand(projections, output, child) =>
-        trace(child, AttributeSet(output.indices.filter(i => attrs.contains(output(i)))
-          .flatMap(i => projections.flatMap(_(i).references))))
-      case g: Generate =>
-        val generated = g.generatorOutput
-        val read = g.generator match {
-          case Inline(CreateArray(elements, _))
-              if elements.forall(_.isInstanceOf[CreateNamedStruct]) =>
-            val structs = elements.collect { case s: CreateNamedStruct => s }
-            AttributeSet(generated.indices.filter(i => attrs.contains(generated(i)))
-              .flatMap(i => structs.flatMap(_.valExprs(i).references)))
-          case generator if generated.exists(attrs.contains) => generator.references
-          case _ => AttributeSet.empty
-        }
-        trace(g.child, (attrs -- generated) ++ read)
-      case u: Union =>
-        val positions = u.output.indices.filter(i => attrs.contains(u.output(i)))
-        traceAll(u.children.map(c => c -> positions.map(c.output)))
-      case UpdateEventTimeWatermarkColumn(eventTime, _, child)
-          if attrs.contains(eventTime) && isTransformWithStateOutput(child) =>
-        trace(child, attrs -- Seq(eventTime))
-      case p if dropsLateRows(p) && {
-          val own = AttributeSet(p.children.flatMap(lateRowColumns(p, _)))
-          attrs.forall { a =>
-            p match {
-              case agg: Aggregate => agg.aggregateExpressions.exists { e =>
-                e.toAttribute.exprId == a.exprId && e.references.nonEmpty &&
-                  e.references.subsetOf(own)
-              }
-              case _ => own.contains(a)
+    def defined(output: Seq[Attribute], traced: Traced): Seq[(Int, ValuePart)] =
+      traced.flatMap { case (a, part) =>
+        Some(output.indexWhere(_.exprId == a.exprId)).filter(_ >= 0).map(_ -> part)
+      }
+    def trace(plan: LogicalPlan, traced: Traced): AttributeSet = {
+      val attrs = AttributeSet(traced.map(_._1))
+      plan match {
+        case p if p eq join => attrs
+        case p if traced.isEmpty || !holdsJoin.contains(p) => AttributeSet.empty
+        case Project(list, child) =>
+          traceAll(Seq(child -> defined(list.map(_.toAttribute), traced).flatMap {
+            case (i, part) => valueSources(list(i), part)
+          }))
+        case Expand(projections, output, child) =>
+          traceAll(Seq(child -> defined(output, traced).flatMap { case (i, part) =>
+            projections.flatMap(projection => valueSources(projection(i), part))
+          }))
+        case g: Generate =>
+          val generated = g.generatorOutput
+          val read = defined(generated, traced).flatMap { case (i, part) =>
+            g.generator match {
+              case e: ExplodeBase if e.child.dataType.isInstanceOf[ArrayType] &&
+                  !(e.position && i == 0) =>
+                valueSources(e.child, part.under(ElementStep))
+              case Inline(array) =>
+                valueSources(array, ValuePart(ElementStep :: i :: part.steps, part.whole))
+              case generator => valueSources(generator, WholeValue)
             }
           }
-        } => AttributeSet.empty
-      case p if !isStatefulOperation(p) =>
-        traceAll(p.children.map(c => c -> c.output.filter(attrs.contains)))
-      case _ => AttributeSet.empty
+          traceAll(Seq(g.child ->
+            (traced.filterNot(t => generated.exists(_.exprId == t._1.exprId)) ++ read)))
+        case u: Union =>
+          // Read once: without lazy set operator output, each read merges the children's output.
+          val positions = defined(u.output, traced)
+          traceAll(u.children.map { c =>
+            c -> positions.map { case (i, part) => c.output(i) -> part }
+          })
+        case UpdateEventTimeWatermarkColumn(eventTime, _, child)
+            if attrs.contains(eventTime) && isTransformWithStateOutput(child) =>
+          traceAll(Seq(child -> traced.filterNot(_._1.exprId == eventTime.exprId)))
+        case p if dropsLateRows(p) && {
+            val own = AttributeSet(p.children.flatMap(lateRowColumns(p, _)))
+            attrs.forall { a =>
+              p match {
+                case agg: Aggregate => agg.aggregateExpressions.exists { e =>
+                  e.toAttribute.exprId == a.exprId && e.references.nonEmpty &&
+                    e.references.subsetOf(own)
+                }
+                case _ => own.contains(a)
+              }
+            }
+          } => AttributeSet.empty
+        case p if !isStatefulOperation(p) =>
+          traceAll(p.children.map(c => c -> traced.filter(t => c.outputSet.contains(t._1))))
+        case _ => AttributeSet.empty
+      }
     }
-    traceAll(operator.children.map(c => c -> lateRowColumns(operator, c)))
+    traceAll(operator.children.map(c => c -> lateRowColumns(operator, c).map(_ -> WholeValue)))
   }
 
   // The output of transformWithState, whose event-time column `UpdateEventTimeColumnExec` checks
