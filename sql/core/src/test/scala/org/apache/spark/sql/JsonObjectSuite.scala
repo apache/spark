@@ -300,6 +300,7 @@ class JsonObjectSuite extends QueryTest with SharedSparkSession {
       sql("SELECT json_object('id', 7, 'name')")
     }
     assert(e.getCondition == "WRONG_NUM_ARGS.WITHOUT_SUGGESTION")
+    assert(e.getSqlState == "42605")
   }
 
   test("mixing the VALUE/colon form and the comma form is a parse error") {
@@ -666,8 +667,9 @@ world'))"""))
         case other => fail(s"expected DataTypeMismatch for a spatial type in $dt, got $other")
       }
     }
-    // A spatial type appearing only as a MAP KEY is fine: JacksonGenerator writes map keys via
-    // toString, so the value-type guard must not over-reject it.
+    // A spatial type appearing only as a MAP KEY is fine: JacksonGenerator writes map keys as
+    // strings, a BINARY key in base64 and other keys with `toString`, so the value-type guard
+    // must not over-reject it.
     val ok = JsonObjectExpr(
       Seq((Literal("k"), Literal.create(null, MapType(GeometryType(4326), IntegerType)))),
       Seq(false), Seq(false), JsonConstructorNullBehavior.Null, StringType)
@@ -1695,6 +1697,7 @@ world'))"""))
     Seq("builtin.json_object", "system.builtin.json_object").foreach { func =>
       val e = intercept[AnalysisException](sql(s"SELECT $func('a', 1, 'b')"))
       assert(e.getCondition == "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", s"for $func")
+      assert(e.getSqlState == "42605", s"for $func")
     }
   }
 

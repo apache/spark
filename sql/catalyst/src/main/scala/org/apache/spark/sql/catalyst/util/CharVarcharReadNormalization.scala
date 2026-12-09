@@ -18,9 +18,10 @@
 package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringType, StructType, VarcharType}
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * The read-side normalization that a scan applies to the CHAR and VARCHAR values it returns.
@@ -79,11 +80,12 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *
  * A scan is meant to derive it from its output attributes and to apply it to the rows or the
  * columnar batches it returns, so that the scan keeps ordinary attributes in the logical plan,
- * without a normalization projection above it. No scan uses it yet: until the scan-side changes
- * of SPARK-62517 land, starting with FileSourceScanExec in SPARK-62526, ApplyCharTypePadding
- * still normalizes CHAR and VARCHAR values in a projection above the relation. The descriptor
- * holds no attributes, so it does not depend on the attribute IDs of the scan. It is only valid
- * for the output it was derived from, which a scan passes where the layout of its rows matters.
+ * without a normalization projection above it. FileSourceScanExec uses it (SPARK-62526) when
+ * spark.sql.charVarchar.readSideInScan.enabled is on, and only for V1 file source relations. With
+ * the setting off, and for DSv2, Hive table, other V1 and external lookup relations,
+ * ApplyCharTypePadding normalizes in a projection above the relation. The descriptor holds no
+ * attributes, so it does not depend on the attribute IDs of the scan. It is only valid for the
+ * output it was derived from, which a scan passes where the layout of its rows matters.
  *
  * @param mode the read-side normalization that applies to the columns
  * @param columns the columns to normalize, in ascending order of ordinal
@@ -145,6 +147,54 @@ private[sql] case class CharVarcharReadNormalization(
   def rowProjection(input: Seq[Attribute]): UnsafeProjection = {
     UnsafeProjection.create(normalizedExprs(input))
   }
+
+  /** All columns to normalize are CHAR or VARCHAR, not structs, arrays or maps containing them. */
+  def isTopLevel: Boolean =
+    columns.forall(c => c.rawType.isInstanceOf[CharType] || c.rawType.isInstanceOf[VarcharType])
+
+  /**
+   * Whether a scan can normalize its columnar batches as well as its rows. It can if each column
+   * to normalize is a top-level CHAR or VARCHAR column, which [[columnarFunctions]] normalizes one
+   * value at a time. A nested column (a struct, array or map with CHAR or VARCHAR fields) needs
+   * the expressions of [[normalizedExprs]]. A scan that checks values also uses the row path
+   * when its filter starts with a conjunct that can be evaluated unconditionally on raw columns
+   * (`filtersBeforeChecks`, see `FileSourceStrategy.hasFiltersBeforeChecks`). A null check that
+   * another conjunct implies neither counts as a raw filter nor ends the run of raw filters.
+   * A checking scan also uses rows when whole-stage code generation does not compile its filter
+   * (not `filterCompiles`), so it can apply the filter to raw values first. Top-level padding
+   * cannot fail, so a padding scan can still return batches. An uncompiled filter reads each
+   * batch row before it is copied; on rejected rows, only the values the filter reads are padded.
+   */
+  def supportsColumnar(filtersBeforeChecks: Boolean, filterCompiles: Boolean): Boolean = {
+    isTopLevel &&
+      (mode == CharVarcharReadMode.Padding || (!filtersBeforeChecks && filterCompiles))
+  }
+
+  /**
+   * The normalization of each column to normalize, as pairs of the ordinal of the column and the
+   * function that normalizes one of its non-null values. Every column must be top-level, see
+   * [[isTopLevel]]; otherwise it fails with an IllegalArgumentException. The caller decides with
+   * [[supportsColumnar]] whether the batch path applies, and handles nulls. The functions are the
+   * ones that the expressions of [[normalizedExprs]] call on a top-level column, so the batch and
+   * the row paths agree.
+   */
+  def columnarFunctions: Seq[(Int, UTF8String => UTF8String)] = {
+    require(isTopLevel, s"The columns to normalize are not top-level: $columns")
+    columns.map { column =>
+      val normalize: UTF8String => UTF8String = (column.rawType, mode) match {
+        case (c: CharType, CharVarcharReadMode.Padding) =>
+          value => CharVarcharCodegenUtils.readSidePadding(value, c.length)
+        case (c: CharType, CharVarcharReadMode.Check) =>
+          value => CharVarcharCodegenUtils.charTypeReadSideCheck(value, c.length)
+        case (v: VarcharType, CharVarcharReadMode.Check) =>
+          value => CharVarcharCodegenUtils.varcharTypeReadSideCheck(value, v.length)
+        case (rawType, _) =>
+          throw SparkException.internalError(
+            s"No read-side normalization of the type ${rawType.catalogString} under $mode")
+      }
+      column.ordinal -> normalize
+    }
+  }
 }
 
 private[sql] object CharVarcharReadNormalization {
@@ -171,6 +221,78 @@ private[sql] object CharVarcharReadNormalization {
       None
     } else {
       Some(CharVarcharReadNormalization(mode, columns))
+    }
+  }
+
+  /**
+   * The normalization of a file scan with output attributes `scanOutput`, given the output of its
+   * relation. The scan's attributes take their metadata from the file schema, which may lack the
+   * raw types that the relation output carries, so the raw types come from the relation attribute
+   * with the same exprId. A column that `isRead` rejects, such as a partition column that the
+   * query does not use, is left as it is: nothing consumes its value, so the scan does not pay
+   * for its normalization, or fail on its check.
+   */
+  def fromScanOutput(
+      mode: CharVarcharReadMode,
+      scanOutput: Seq[Attribute],
+      relationOutput: Seq[Attribute],
+      isRead: Attribute => Boolean = _ => true): Option[CharVarcharReadNormalization] = {
+    val relationAttrs = relationOutput.map(attr => attr.exprId -> attr).toMap
+    fromOutput(mode, scanOutput.map { attr =>
+      if (isRead(attr)) {
+        relationAttrs.get(attr.exprId).fold(attr)(src => attr.withMetadata(src.metadata))
+      } else {
+        attr.withMetadata(CharVarcharUtils.cleanMetadata(attr.metadata))
+      }
+    })
+  }
+
+  /**
+   * The normalization of the output of a relation with read mode `mode`, or None if the relation
+   * has no read mode or no column of its output needs it. A planning rule that sees the relation
+   * derives it once and passes it to [[normalizedAttributes]] and [[refNormalizer]].
+   */
+  def ofRelation(
+      mode: Option[CharVarcharReadMode],
+      output: Seq[Attribute]): Option[CharVarcharReadNormalization] = {
+    mode.flatMap(fromOutput(_, output))
+  }
+
+  /**
+   * The output attributes that `normalization` normalizes. It must have been derived from
+   * `output`, as [[ofRelation]] derives it.
+   */
+  def normalizedAttributes(
+      normalization: Option[CharVarcharReadNormalization],
+      output: Seq[Attribute]): Seq[Attribute] = {
+    normalization.map(_.columns.map(column => output(column.ordinal))).getOrElse(Nil)
+  }
+
+  /**
+   * Returns a function that replaces each column of `output` that `normalization` normalizes in a
+   * filter by its normalized value, the value the scan returns. `normalization` must have been
+   * derived from `output`, as [[ofRelation]] derives it. Partition pruning uses it, since the
+   * reader sees only the raw partition values. The normalized values are derived once, for all
+   * the filters of a relation.
+   */
+  def refNormalizer(
+      normalization: Option[CharVarcharReadNormalization],
+      output: Seq[Attribute]): Expression => Expression = {
+    val exprs: Map[ExprId, Expression] = (for {
+      n <- normalization.toSeq
+      column <- n.columns
+    } yield {
+      val attr = output(column.ordinal)
+      attr.exprId -> CharVarcharUtils.addPaddingForScan(attr, column.rawType, n.mode,
+        CharVarcharUtils.hasCharVarchar(attr.dataType))
+    }).toMap
+    if (exprs.isEmpty) {
+      identity
+    } else {
+      // transformUp: the replacement refers to the same attribute, so it must not be revisited.
+      _.transformUp {
+        case a: Attribute if exprs.contains(a.exprId) => exprs(a.exprId)
+      }
     }
   }
 

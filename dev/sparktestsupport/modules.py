@@ -117,6 +117,7 @@ ignored_file_patterns = (
     "/dev/merge_spark_pr.py",
     "/dev/next_version_candidates.py",
     "/dev/pr_merge_status.py",
+    "/dev/prmerge/",
     "/dev/protobuf-breaking-changes-check.sh",
     "/dev/py-cleanup",
     "/dev/requirements.txt",  # legacy, replaced in CI by pyproject.toml
@@ -135,10 +136,6 @@ ignored_file_patterns = (
     "/conf/",
     # Binder infra. CI does not test this.
     "/binder/",
-    # UI test harness files. UI tests are typically triggered by the
-    # `precondition` job regardless of modifications to these files. Nested
-    # files under `ui-test/` are not ignored because `lint-js` claims them.
-    "/ui-test/*",
 )
 
 
@@ -712,7 +709,7 @@ connect = Module(
 
 examples = Module(
     name="examples",
-    dependencies=[graphx, mllib, streaming, hive],
+    dependencies=[graph, graphx, mllib, streaming, hive],
     source_file_regexes=[
         # The Rust examples are tested by the rust-sdk module instead.
         "examples/(?!src/main/rust/)",
@@ -751,6 +748,7 @@ pyspark_core = Module(
         "pyspark.taskcontext",
         "pyspark.util",
         # unittests
+        "pyspark.tests.test_accumulators",
         "pyspark.tests.test_appsubmit",
         "pyspark.tests.test_broadcast",
         "pyspark.tests.test_conf",
@@ -876,6 +874,7 @@ pyspark_sql = Module(
         "pyspark.sql.tests.test_zip",
         "pyspark.sql.tests.test_subquery",
         "pyspark.sql.tests.test_types",
+        "pyspark.sql.tests.test_geo_utils",
         "pyspark.sql.tests.test_geographytype",
         "pyspark.sql.tests.test_geometrytype",
         "pyspark.sql.tests.test_python_worker_env",
@@ -960,6 +959,8 @@ pyspark_structured_streaming = Module(
         "python/pyspark/sql/streaming",
         "python/pyspark/sql/pandas",
         "python/pyspark/sql/worker",
+        # Tested by pyspark.sql.tests.test_python_datasource_lookup.
+        "examples/src/main/python/sql/streaming/structured_python_lookup_join.py",
     ],
     python_test_goals=[
         # doctests
@@ -968,12 +969,14 @@ pyspark_structured_streaming = Module(
         "pyspark.sql.streaming.listener",
         # unittests
         "pyspark.sql.tests.test_python_streaming_datasource",
+        "pyspark.sql.tests.test_python_datasource_lookup",
         "pyspark.sql.tests.streaming.test_streaming",
         "pyspark.sql.tests.streaming.test_streaming_foreach",
         "pyspark.sql.tests.streaming.test_streaming_foreach_batch",
         "pyspark.sql.tests.streaming.test_streaming_kafka_rtm",
         "pyspark.sql.tests.streaming.test_streaming_listener",
         "pyspark.sql.tests.streaming.test_streaming_offline_state_repartition",
+        "pyspark.sql.tests.streaming.test_streaming_query_validation",
         "pyspark.sql.tests.pandas.test_pandas_grouped_map_with_state",
         "pyspark.sql.tests.pandas.streaming.test_pandas_transform_with_state",
         "pyspark.sql.tests.pandas.streaming.test_pandas_transform_with_state_checkpoint_v2",
@@ -1537,6 +1540,7 @@ pyspark_structured_streaming_connect = Module(
     python_test_goals=[
         # unittests
         "pyspark.sql.tests.connect.test_parity_python_streaming_datasource",
+        "pyspark.sql.tests.connect.test_parity_python_datasource_lookup",
         "pyspark.sql.tests.connect.streaming.test_listener",
         "pyspark.sql.tests.connect.streaming.test_parity_streaming",
         "pyspark.sql.tests.connect.streaming.test_parity_listener",
@@ -1925,17 +1929,23 @@ rust_sdk = Module(
         "sql/native/rust/",
         "examples/src/main/rust/",
         r"sql/core/src/main/resources/org/apache/spark/sql/datasource/spark_datasource\.h",
+        r"dev/test-rust-sdk$",
     ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/test-rust-sdk")],
 )
 
 build = Module(
     name="build",
     dependencies=[],
     source_file_regexes=[
-        ".*pom.xml",
-        "dev/test-dependencies.sh",
-        # A new sbt version affects every test.
-        r"project/build\.properties$",
+        "build/",
+        "dev/deps/",
+        "project/",
+        "tools/",
+        r".*pom\.xml$",
+        r"\.mvn/",
+        r"\.sbtopts$",
+        r"dev/test-dependencies\.sh$",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/test-dependencies.sh")],
 )
@@ -1953,9 +1963,7 @@ lint_js = Module(
         r"dev/lint-js$",
         r"dev/eslint\.js$",
         r"dev/package(-lock)?\.json$",
-        # Broader than the lint targets so nested files do not fall through to
-        # the root module. Direct children of ui-test/ stay ignored above.
-        r"ui-test/",
+        r"ui-test/tests/.*\.js$",
         r"dev/spark-test-image/lint/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/lint-js")],
@@ -1982,6 +1990,19 @@ lint_java = Module(
         r"dev/spark-test-image/lint/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/lint-java")],
+)
+
+ui_test = Module(
+    name="ui-test",
+    dependencies=[],
+    source_file_regexes=[
+        r"ui-test/",
+        r"core/src/main/resources/org/apache/spark/ui/static/",
+        # csp-compliance.test.js scans every CSS and Scala file in the repo.
+        r".*\.css$",
+        r".*\.scala$",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("ui-test/run-tests")],
 )
 
 yarn = Module(

@@ -3178,7 +3178,7 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
         pythonExec = "python3",
         pythonVer = "3",
         broadcastVars = java.util.Collections.emptyList[Broadcast[PythonBroadcast]](),
-        accumulator = null))
+        accumulator = null), implementsLookupReader = false, implementsReader = false)
       session.dataSource.registerPython("installed_native_range", pythonDataSource)
       assert(DataSource.lookupDataSource("installed_native_range", conf) ==
         classOf[PythonDataSourceV2])

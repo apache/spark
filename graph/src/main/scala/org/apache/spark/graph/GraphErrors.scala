@@ -121,6 +121,56 @@ private[graph] object GraphErrors {
         Map("operation" -> operation, "methods" -> methods.map(m => s"`$m`").mkString(", ")))
   }
 
+  def duplicateAccumulatorNameError(name: String): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_INVALID_ACCUMULATOR_NAME.DUPLICATE",
+      messageParameters = Map("accumulatorName" -> quoteIdentifier(name)))
+  }
+
+  def reservedAccumulatorNameError(
+      name: String,
+      operation: String,
+      reservedNames: Seq[String]): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_INVALID_ACCUMULATOR_NAME.RESERVED",
+      messageParameters = Map(
+        "accumulatorName" -> quoteIdentifier(name),
+        "operation" -> operation,
+        "reservedNames" -> reservedNames.map(quoteIdentifier).mkString(", ")))
+  }
+
+  def accumulatorIsVertexColumnError(name: String): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_INVALID_ACCUMULATOR_NAME.VERTEX_COLUMN",
+      messageParameters = Map("accumulatorName" -> quoteIdentifier(name)))
+  }
+
+  def reservedColumnNameError(
+      dataFrameKind: String,
+      columnName: String,
+      operation: String,
+      reservedNames: Seq[String]): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_RESERVED_COLUMN_NAME",
+      messageParameters = Map(
+        "dataFrameKind" -> dataFrameKind,
+        "columnName" -> quoteIdentifier(columnName),
+        "operation" -> operation,
+        "reservedNames" -> reservedNames.map(quoteIdentifier).mkString(", ")))
+  }
+
+  def missingParameterError(
+      operation: String,
+      parameter: String,
+      methods: Seq[String]): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "GRAPH_MISSING_PARAMETER",
+      messageParameters = Map(
+        "operation" -> operation,
+        "parameter" -> parameter,
+        "methods" -> methods.map(m => s"`$m`").mkString(", ")))
+  }
+
   private def toSQLType(dataType: DataType): String = "\"" + dataType.sql + "\""
 
   def nullIdsError(dataFrameKind: String, columns: Seq[String]): SparkRuntimeException = {
