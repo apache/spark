@@ -24,6 +24,7 @@ import java.util.Random;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.stream.ChunkedStream;
 
 import org.junit.jupiter.api.Test;
@@ -150,5 +151,20 @@ public class EncryptedMessageWithHeaderSuite {
       EncryptedMessageWithHeader msg = new EncryptedMessageWithHeader(
         null, header, header, 4);
     });
+  }
+
+  @Test
+  public void testSslMessageEncoderReleasesByteBufBody() {
+    testSslMessageEncoderReleasesByteBufBody(Unpooled.copyLong(42));
+    testSslMessageEncoderReleasesByteBufBody(Unpooled.buffer(0));
+  }
+
+  private void testSslMessageEncoderReleasesByteBufBody(ByteBuf body) {
+    EmbeddedChannel channel = new EmbeddedChannel(SslMessageEncoder.INSTANCE);
+    channel.writeOutbound(new OneWayMessage(new NettyManagedBuffer(body)));
+    ByteBuf encoded = channel.readOutbound();
+    assertEquals(1, body.refCnt());
+    encoded.release();
+    assertEquals(0, body.refCnt());
   }
 }

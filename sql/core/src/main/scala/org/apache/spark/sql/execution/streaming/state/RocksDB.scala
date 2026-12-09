@@ -559,8 +559,12 @@ class RocksDB(
         logInfo(log"Loaded empty store at version ${MDC(LogKeys.VERSION_NUM, version)} " +
           log"with empty uniqueId")
       } else {
+        val lineageStart = currVersionLineage.headOption.map { item =>
+          log" starting at ${MDC(LogKeys.MIN_VERSION_NUM, item.version)}"
+        }.getOrElse(log"")
         logInfo(log"Loaded ${MDC(LogKeys.VERSION_NUM, version)} " +
-          log"with uniqueId ${MDC(LogKeys.UUID, stateStoreCkptId)}")
+          log"with uniqueId ${MDC(LogKeys.UUID, stateStoreCkptId)}, lineage of " +
+          log"${MDC(LogKeys.COUNT, currVersionLineage.length)} versions" + lineageStart)
       }
     } catch {
       case t: Throwable =>
@@ -735,7 +739,8 @@ class RocksDB(
    * @param initialLineage The lineage for the target version (may be enriched by
    *                       getAdditionalEligibleSnapshots during auto-repair)
    * @return The lineage array to assign to currVersionLineage. During auto-repair,
-   *         this may contain more entries than the initial sparse lineage.
+   *         this may contain more entries than the initial sparse lineage. With
+   *         truncateLineageOnLoad, it has no versions before the loaded snapshot.
    */
   private def loadSnapshotWithCheckpointId(
       versionToLoad: Long,
@@ -816,9 +821,16 @@ class RocksDB(
       }
     }
 
-    val (_, autoRepairCompleted) = snapshotLoader.loadSnapshot(versionToLoad)
+    val (loadedSnapshotVersion, autoRepairCompleted) = snapshotLoader.loadSnapshot(versionToLoad)
     performedSnapshotAutoRepair = autoRepairCompleted
-    workingLineage
+    if (conf.truncateLineageOnLoad) {
+      // The snapshot upload path truncates the lineage only in memory, so after a restart the
+      // lineage read from the changelog can still start before the loaded snapshot, and every
+      // new changelog would carry those versions until this instance uploads a snapshot.
+      workingLineage.filter(_.version >= loadedSnapshotVersion)
+    } else {
+      workingLineage
+    }
   }
 
   /**
@@ -2766,6 +2778,7 @@ case class RocksDBConf(
     compressionCodec: String,
     verifyNonEmptyFilesInZip: Boolean,
     checkStaleReusedFilesInSnapshot: Boolean,
+    truncateLineageOnLoad: Boolean,
     allowFAllocate: Boolean,
     compression: String,
     reportSnapshotUploadLag: Boolean,
@@ -2888,6 +2901,12 @@ object RocksDBConf {
   private val CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF =
     SQLConfEntry(CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF_KEY, "true")
 
+  // Kill switch for truncating the checkpoint v2 lineage to the loaded snapshot when a version
+  // is reloaded from the checkpoint location.
+  val TRUNCATE_LINEAGE_ON_LOAD_CONF_KEY = "truncateLineageOnLoad"
+  private val TRUNCATE_LINEAGE_ON_LOAD_CONF =
+    SQLConfEntry(TRUNCATE_LINEAGE_ON_LOAD_CONF_KEY, "true")
+
   // Configuration to set the merge operator version for backward compatibility.
   // Version 1 (default): Uses comma "," as delimiter for StringAppendOperator
   // Version 2: Uses empty string "" as delimiter (no delimiter, direct concatenation)
@@ -2989,6 +3008,7 @@ object RocksDBConf {
       storeConf.compressionCodec,
       getBooleanConf(VERIFY_NON_EMPTY_FILES_IN_ZIP_CONF),
       getBooleanConf(CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF),
+      getBooleanConf(TRUNCATE_LINEAGE_ON_LOAD_CONF),
       getBooleanConf(ALLOW_FALLOCATE_CONF),
       getStringConf(COMPRESSION_CONF),
       storeConf.reportSnapshotUploadLag,

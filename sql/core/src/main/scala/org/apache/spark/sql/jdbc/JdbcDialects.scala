@@ -18,7 +18,7 @@
 package org.apache.spark.sql.jdbc
 
 import java.sql.{Connection, Date, Driver, ResultSetMetaData, SQLException, Statement, Timestamp}
-import java.time.{Instant, LocalDate, LocalDateTime}
+import java.time.{Instant, LocalDate, LocalDateTime, ZoneId}
 import java.util
 import java.util.Locale
 import java.util.ServiceLoader
@@ -399,16 +399,24 @@ abstract class JdbcDialect extends Serializable with Logging {
       val timestampFormatter = TimestampFormatter.getFractionFormatter(
         DateTimeUtils.getZoneId(SQLConf.get.sessionLocalTimeZone))
       s"'${timestampFormatter.format(timestampValue)}'"
+    case timestampValue: Instant if JdbcUtils.legacySessionZoneTimestampLiteral =>
+      compileInstantInSessionZone(timestampValue)
     case timestampValue: Instant =>
-      val timestampFormatter = TimestampFormatter.getFractionFormatter(
-        DateTimeUtils.getZoneId(SQLConf.get.sessionLocalTimeZone))
-      s"'${timestampFormatter.format(timestampValue)}'"
+      // JVM-zone wall clock, the zone JDBC drivers use for zoneless values (as with java8API off).
+      // Aggregate, top-N and join SQL, and the cast-pushdown choice, use the driver's zone.
+      compileInstant(timestampValue, ZoneId.systemDefault())
     case dateValue: Date => "'" + dateValue + "'"
     case dateValue: LocalDate => s"'${DateFormatter().format(dateValue)}'"
     case arrayValue: Array[Any] => arrayValue.map(compileValue).mkString(", ")
     case binaryValue: Array[Byte] => binaryValue.map("%02X".format(_)).mkString("X'", "", "'")
     case _ => value
   }
+
+  private[jdbc] def compileInstantInSessionZone(value: Instant): String =
+    compileInstant(value, DateTimeUtils.getZoneId(SQLConf.get.sessionLocalTimeZone))
+
+  private def compileInstant(value: Instant, zoneId: ZoneId): String =
+    s"'${TimestampFormatter.getFractionFormatter(zoneId).format(value)}'"
 
   private[jdbc] class JDBCSQLBuilder extends V2ExpressionSQLBuilder {
     // SPARK-53454: Produce portable SQL for AlwaysTrue/AlwaysFalse predicates.
@@ -429,7 +437,36 @@ abstract class JdbcDialect extends Serializable with Logging {
               "funcName" -> e.name()))
         }
         inputToSQL(e.children()(0))
+      case e: GeneralScalarExpression if isLikeStringPredicate(e.name()) =>
+        buildLikeStringPredicate(e).getOrElse(visitUnexpectedExpr(e))
       case _ => super.build(expr)
+    }
+
+    protected def likeEscapeChar: Char = '\\'
+
+    override protected def escapeSpecialCharsForLikePattern(str: String): String =
+      str.flatMap {
+        case c @ ('_' | '%') => s"$likeEscapeChar$c"
+        case c if c == likeEscapeChar => s"$c$c"
+        case c => c.toString
+      }
+
+    private def buildLikeStringPredicate(e: GeneralScalarExpression): Option[String] = {
+      val children = e.children()
+      if (children.length != 2) return None
+      children(1) match {
+        case lit: Literal[_] if lit.value() != null && lit.dataType().isInstanceOf[StringType] =>
+          val escaped = escapeSpecialCharsForLikePattern(lit.value().toString)
+          val pattern = e.name() match {
+            case "STARTS_WITH" => escaped + "%"
+            case "ENDS_WITH" => "%" + escaped
+            case _ => "%" + escaped + "%"
+          }
+          val col = build(children(0))
+          val escape = compileValue(likeEscapeChar.toString)
+          Some(s"$col LIKE ${compileValue(pattern)} ESCAPE $escape")
+        case _ => None
+      }
     }
 
     // Some dialects do not support boolean type and this convenient util function is
@@ -466,6 +503,21 @@ abstract class JdbcDialect extends Serializable with Logging {
           toElement.isInstanceOf[NumericType] && !castsDatetimeToNumericLikeSpark) {
         cannotPushCast(exprDataType, dataType, "the dialect doesn't declare that the database " +
           "converts datetimes to numbers like Spark (JdbcDialect.castsDatetimeToNumericLikeSpark)")
+      }
+      def isSessionZoned(t: DataType): Boolean =
+        t == TimestampType || t.isInstanceOf[TimestampLTZNanosType]
+      // TODO: casts between TIMESTAMP and TIME are zone-dependent too, but are still pushed.
+      def isWallClock(t: DataType): Boolean = t match {
+        case _: StringType | DateType | TimestampNTZType | _: TimestampNTZNanosType => true
+        case _ => false
+      }
+      // TODO: session-zone literals beside such casts would keep them pushed. Also, the planning
+      // zone decides, not the one a cast was analyzed in, which the V2 Cast doesn't carry.
+      if ((isSessionZoned(fromElement) && isWallClock(toElement) ||
+          isWallClock(fromElement) && isSessionZoned(toElement)) &&
+          !JdbcUtils.wallClockToTimestampCastPushdown) {
+        cannotPushCast(exprDataType, dataType, "Spark evaluates the cast in the session time " +
+          "zone, but the database's cast uses no time zone")
       }
       if (!legacyIntegralCastPushdown && isFractionalToIntegral(exprDataType, dataType)) {
         val databaseTypeDefinition = mappedType.getOrElse(dataType match {

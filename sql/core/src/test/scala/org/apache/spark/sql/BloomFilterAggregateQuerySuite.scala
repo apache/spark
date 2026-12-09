@@ -122,7 +122,7 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
               condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
               parameters = Map(
                 "exprName" -> "estimatedNumItems",
-                "valueRange" -> "[0, positive]",
+                "valueRange" -> s"(0, ${Long.MaxValue}]",
                 "currentValue" -> toSQLValue(numEstimatedItems, LongType),
                 "sqlExpr" -> (s""""bloom_filter_agg(col, CAST($numEstimatedItems AS BIGINT), """ +
                   s"""CAST($numBits AS BIGINT))"""")),
@@ -147,7 +147,7 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
               condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
               parameters = Map(
                 "exprName" -> "numBits",
-                "valueRange" -> "[0, positive]",
+                "valueRange" -> s"(0, ${Long.MaxValue}]",
                 "currentValue" -> toSQLValue(numBits, LongType),
                 "sqlExpr" -> (s""""bloom_filter_agg(col, CAST($numEstimatedItems AS BIGINT), """ +
                   s"""CAST($numBits AS BIGINT))"""")),
@@ -373,6 +373,16 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
          |            null) null_value
          """.stripMargin),
       Row(null, null, null))
+  }
+
+  test("SPARK-62593: might_contain with a negative or NULL BIGINT literal value") {
+    // The scalar subquery keeps the call from folding, so the literal reaches codegen.
+    checkAnswer(
+      spark.sql(
+        """SELECT might_contain((SELECT bloom_filter_agg(id) FROM range(-5, 5)), -1L),
+          |  might_contain((SELECT bloom_filter_agg(id) FROM range(-5, 5)), CAST(NULL AS BIGINT))
+          |""".stripMargin),
+      Row(true, null))
   }
 
   test("Test that a query with bloom_filter_agg has partial aggregates") {

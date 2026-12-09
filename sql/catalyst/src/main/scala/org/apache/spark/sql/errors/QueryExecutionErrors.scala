@@ -169,6 +169,22 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       cause = null)
   }
 
+  def castToFileTypeNullUriError(sourceType: DataType): RuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "CAST_TO_FILE_TYPE.NULL_URI",
+      messageParameters = Map("sourceType" -> toSQLType(sourceType)))
+  }
+
+  def castToFileTypeDuplicateFieldError(
+      sourceType: DataType,
+      fieldName: String): RuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
+      messageParameters = Map(
+        "sourceType" -> toSQLType(sourceType),
+        "fieldName" -> toSQLId(fieldName)))
+  }
+
   def cannotParseDecimalError(): Throwable = {
     new SparkRuntimeException(
       errorClass = "CANNOT_PARSE_DECIMAL",
@@ -3932,6 +3948,25 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       summary = "")
   }
 
+  def invalidParseSqlContext(parameter: String, value: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" -> toSQLValue(value, StringType)))
+  }
+
+  /** A NULL element or field of a parse_sql context argument. The value is named as is. */
+  def invalidParseSqlContextNull(parameter: String, nullPart: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" -> nullPart))
+  }
+
   def parseSqlAnalyzeRequiresSession(): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "PARSE_SQL_ANALYZE_REQUIRES_SESSION",
@@ -3951,5 +3986,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     new SparkRuntimeException(
       errorClass = s"DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.$errorSubClass",
       messageParameters = Map("table" -> toSQLFreeFormId(table)) ++ messageParameters)
+  }
+
+  /**
+   * A failure of a Python data source while a task runs, with the error class of
+   * [[QueryCompilationErrors.pythonDataSourceError]], which reports one during planning.
+   */
+  def pythonDataSourceExecutionError(action: String, tpe: String, msg: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "PYTHON_DATA_SOURCE_ERROR",
+      messageParameters = Map("action" -> action, "type" -> tpe, "msg" -> msg))
   }
 }

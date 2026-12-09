@@ -29,7 +29,11 @@ class Word2VecSuite extends MLTest with DefaultReadWriteTest {
   import testImplicits._
 
   test("params") {
-    ParamsSuite.checkParams(new Word2Vec)
+    val w2v = new Word2Vec()
+    ParamsSuite.checkParams(w2v)
+    assert(w2v.getIntermediateStorageLevel === "MEMORY_ONLY")
+    w2v.setIntermediateStorageLevel("DISK_ONLY")
+    assert(w2v.getIntermediateStorageLevel === "DISK_ONLY")
     val model = new Word2VecModel("w2v", Map("a" -> 0), Array(0.0f))
     ParamsSuite.checkParams(model)
   }
@@ -71,7 +75,8 @@ class Word2VecSuite extends MLTest with DefaultReadWriteTest {
       .setInputCol("text")
       .setOutputCol("result")
       .setSeed(42L)
-    val model = w2v.fit(docDF)
+    val model = w2v.setIntermediateStorageLevel("DISK_ONLY").fit(docDF)
+    assert(model.getIntermediateStorageLevel === "DISK_ONLY")
 
     val transformed = model.transform(docDF)
     checkVectorSizeOnDF(transformed, "result", model.getVectorSize)
@@ -202,6 +207,7 @@ class Word2VecSuite extends MLTest with DefaultReadWriteTest {
       .setStepSize(0.01)
       .setVectorSize(100)
       .setMaxSentenceLength(500)
+      .setIntermediateStorageLevel("DISK_ONLY")
     testDefaultReadWrite(t)
   }
 

@@ -742,6 +742,11 @@ class FunctionResolution(
         if (agg.isInstanceOf[PythonUDAF] || agg.isInstanceOf[PythonAggregate]) {
           checkUnsupportedAggregateClause(agg.prettyName, unresolvedFunc)
         }
+        // `ResolveMetricView` replaces `measure()` with the measure's own aggregate expression,
+        // which would silently drop DISTINCT and FILTER, so reject them.
+        if (agg.isInstanceOf[Measure]) {
+          checkUnsupportedAggregateClause(agg.prettyName, unresolvedFunc)
+        }
         // After parse, the functions not set the ordering within group yet.
         val newAgg = agg match {
           case owg: SupportsOrderingWithinGroup
@@ -770,6 +775,12 @@ class FunctionResolution(
         }
         val aggFunc = resolveIgnoreNulls(newAgg, unresolvedFunc.ignoreNulls)
         aggFunc.toAggregateExpression(unresolvedFunc.isDistinct, unresolvedFunc.filter)
+      // An INTERPOLATE function always skips NULL values, so RESPECT NULLS is not allowed either.
+      case f: InterpolateFunction if unresolvedFunc.ignoreNulls.contains(false) =>
+        throw QueryCompilationErrors.functionWithUnsupportedSyntaxError(
+          f.prettyName,
+          "RESPECT NULLS"
+        )
       // This function is not an aggregate function, just return the resolved one.
       case other =>
         checkUnsupportedAggregateClause(other.prettyName, unresolvedFunc)
