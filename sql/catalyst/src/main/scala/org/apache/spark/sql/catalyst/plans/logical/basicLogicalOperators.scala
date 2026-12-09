@@ -1596,9 +1596,24 @@ case class Expand(
  * A logical offset, which may removing a specified number of rows from the beginning of the
  * output of child logical plan.
  *
- * A non-root offset is planned as a `GlobalLimitExec` over a single-partition shuffle. The
- * shuffle reader can fetch blocks in arbitrary order, so the child's output ordering is not
- * preserved.
+ * Offset reports no output ordering. Unless eliminated or planned with a limit and global sort as
+ * `TakeOrderedAndProjectExec`, a non-root offset uses `GlobalLimitExec`. For multiple input
+ * partitions, it gathers them into one, which does not generally preserve an order that holds
+ * only within each partition (such as SORT BY), whatever the fetch order. A global order is also
+ * not guaranteed through the gather. `InsertSortForLimitAndOffset` may restore it afterwards,
+ * but does so on a best-effort basis and can be disabled by `spark.sql.orderingAwareLimitOffset`.
+ * A root offset in the same cases uses `CollectLimitExec`, which preserves the child's order when
+ * collected but may lose it to a shuffle during distributed execution.
+ *
+ * TODO: Avoid extra work on already-correct ordered inputs:
+ * - A planned V1 partitioned write over OFFSET of a global sort by the partition columns in
+ *   descending or nulls-last order can add an ascending clustering sort. Accept the order restored
+ *   after the gather, when present, since it already clusters those columns.
+ * - A projection that renames a sort key below OFFSET can hide the order restored after the gather,
+ *   so a later sort on the alias runs again. Map the restored order through the aliases.
+ * - A local sort collected directly over ORDER BY ... OFFSET can replace a root `CollectLimitExec`
+ *   with `GlobalLimitExec` over a single-partition shuffle and a sort. Keep the root
+ *   `CollectLimitExec` and drop the redundant sort.
  */
 case class Offset(offsetExpr: Expression, child: LogicalPlan) extends UnaryNode {
   override def output: Seq[Attribute] = child.output
