@@ -1153,10 +1153,10 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
       withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> "20000") {
         assert(bloomFilters() == Seq(BloomFilter.create(2000L, 20000L)))
       }
-      // A version 2 bloom filter keeps the number of hash functions of the max number of items.
+      // A version 2 bloom filter gets the number of hash functions of all its expected items too.
       withSQLConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "2") {
         assert(bloomFilters() ==
-          Seq(BloomFilter.create(BloomFilter.Version.V2, 2000L, numBits, 0)))
+          Seq(BloomFilter.create(BloomFilter.Version.V2, 3000L, numBits, 0)))
       }
     }
   }

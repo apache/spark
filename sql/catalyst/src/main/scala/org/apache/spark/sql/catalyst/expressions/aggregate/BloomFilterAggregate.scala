@@ -244,10 +244,10 @@ object BloomFilterAggregate {
   /**
    * A bloom filter aggregate of `child` that expects `numItems` items. With `fpp`, it gets the
    * number of bits those items need for that false positive probability, and 1 at least. When
-   * those bits are within the max number of bits, a version 3 bloom filter also gets the number
-   * of hash functions of all those items, even over the max number of items. Without `fpp`, it
-   * gets `numBits`, or the number of bits that `BloomFilter.optimalNumOfBits` gives those items
-   * under the max number of items and bits.
+   * those bits are within the max number of bits, it also gets the number of hash functions of
+   * all those items, even over the max number of items. Without `fpp`, it gets `numBits`, or the
+   * number of bits that `BloomFilter.optimalNumOfBits` gives those items under the max number of
+   * items and bits.
    */
   def sized(
       child: Expression,
@@ -255,8 +255,7 @@ object BloomFilterAggregate {
       numBits: Option[Long],
       fpp: Option[Double]): BloomFilterAggregate = {
     val fppBits = fpp.map(BloomFilter.optimalNumOfBits(numItems, _).max(1L))
-    val capped = !fppBits.exists(_ <= SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS)) ||
-      SQLConf.get.getConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION) != 3
+    val capped = !fppBits.exists(_ <= SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
     fppBits.orElse(numBits).fold(new BloomFilterAggregate(child, numItems)) { bits =>
       new BloomFilterAggregate(child, Literal(numItems), Literal(bits), 0, 0, capped)
     }
