@@ -130,6 +130,94 @@ class XSDToSchemaSuite extends SharedSparkSession {
     assert(parsedSchema === expectedSchema)
   }
 
+  test("SPARK-56486: read with widenDecimals=false keeps current decimal inference") {
+    val path = new Path(testFile(resDir + "decimal-with-restriction.xsd"))
+    val expectedSchema = buildSchema(
+      field("decimal_type_3", DecimalType(12, 6), nullable = false),
+      field("decimal_type_1", DecimalType(38, 18), nullable = false),
+      field("decimal_type_2", DecimalType(38, 2), nullable = false)
+    )
+    assert(XSDToSchema.read(path) === expectedSchema)
+    assert(XSDToSchema.read(path, widenDecimals = false) === expectedSchema)
+  }
+
+  test("SPARK-56486: read with widenDecimals=true widens facet-derived decimals") {
+    val path = new Path(testFile(resDir + "decimal-with-restriction.xsd"))
+    // decimal_type_3 (12, 6) -> (18, 6). decimal_type_1 is a facet-less xs:decimal and
+    // decimal_type_2 has only a fractionDigits facet, so both stay at precision 38.
+    val expectedSchema = buildSchema(
+      field("decimal_type_3", DecimalType(18, 6), nullable = false),
+      field("decimal_type_1", DecimalType(38, 18), nullable = false),
+      field("decimal_type_2", DecimalType(38, 2), nullable = false)
+    )
+    assert(XSDToSchema.read(path, widenDecimals = true) === expectedSchema)
+  }
+
+  test("SPARK-56486: read with widenDecimals=true widens nested and array decimals") {
+    val xsdString =
+      """<?xml version="1.0" encoding="UTF-8" ?>
+        |<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        |  <xs:element name="root">
+        |    <xs:complexType>
+        |      <xs:sequence>
+        |        <xs:element name="nested">
+        |          <xs:complexType>
+        |            <xs:sequence>
+        |              <xs:element name="amount">
+        |                <xs:simpleType>
+        |                  <xs:restriction base="xs:decimal">
+        |                    <xs:totalDigits value="20"/>
+        |                    <xs:fractionDigits value="5"/>
+        |                  </xs:restriction>
+        |                </xs:simpleType>
+        |              </xs:element>
+        |            </xs:sequence>
+        |          </xs:complexType>
+        |        </xs:element>
+        |        <xs:element name="prices" maxOccurs="unbounded">
+        |          <xs:simpleType>
+        |            <xs:restriction base="xs:decimal">
+        |              <xs:totalDigits value="10"/>
+        |              <xs:fractionDigits value="2"/>
+        |            </xs:restriction>
+        |          </xs:simpleType>
+        |        </xs:element>
+        |      </xs:sequence>
+        |    </xs:complexType>
+        |  </xs:element>
+        |</xs:schema>
+        |""".stripMargin
+    assert(XSDToSchema.read(xsdString, widenDecimals = false) ===
+      XSDToSchema.read(xsdString))
+    val expectedSchema = StructType(StructField("root",
+      StructType(
+        StructField("nested",
+          StructType(StructField("amount", DecimalType(25, 5), false) :: Nil), false) ::
+        StructField("prices", ArrayType(DecimalType(12, 2)), false) :: Nil),
+      false) :: Nil)
+    assert(XSDToSchema.read(xsdString, widenDecimals = true) === expectedSchema)
+  }
+
+  test("SPARK-56486: read with widenDecimals=true caps at 38 and keeps the scale") {
+    val xsdString =
+      """<?xml version="1.0" encoding="UTF-8" ?>
+        |<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        |  <xs:element name="amount">
+        |    <xs:simpleType>
+        |      <xs:restriction base="xs:decimal">
+        |        <xs:totalDigits value="30"/>
+        |        <xs:fractionDigits value="10"/>
+        |      </xs:restriction>
+        |    </xs:simpleType>
+        |  </xs:element>
+        |</xs:schema>
+        |""".stripMargin
+    // 30 + 10 exceeds DecimalType.MAX_PRECISION, so the precision is capped at 38. The scale
+    // stays 10, leaving 38 - 10 = 28 integer digits.
+    val expectedSchema = buildSchema(field("amount", DecimalType(38, 10), nullable = false))
+    assert(XSDToSchema.read(xsdString, widenDecimals = true) === expectedSchema)
+  }
+
   test("Test ref attribute / Issue 617") {
     val parsedSchema = XSDToSchema.read(new Path(testFile(resDir + "ref-attribute.xsd")))
     val expectedSchema = buildSchema(
