@@ -65,6 +65,7 @@ from pyspark.util import PythonEvalType, is_remote_only
 _TRANSPILE_ON = {
     "spark.sql.experimental.optimizer.transpilePyUDFs": True,
     "spark.sql.ansi.enabled": True,
+    "spark.sql.shuffle.partitions": 5,  # Added for perf
 }
 
 # ANSI stays on for the interpreted side so a differential isolates the rewrite rather than
@@ -72,6 +73,7 @@ _TRANSPILE_ON = {
 _TRANSPILE_OFF = {
     "spark.sql.experimental.optimizer.transpilePyUDFs": False,
     "spark.sql.ansi.enabled": True,
+    "spark.sql.shuffle.partitions": 5,  # Added for perf
 }
 
 # A differential that silently falls back would compare interpreted against interpreted, so
