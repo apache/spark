@@ -144,6 +144,26 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   of 10 minutes. Queries restarted from checkpoints written by earlier Spark versions keep their
   previous behavior.
 
+- Since Spark 4.5, with artifact isolation on, a streaming query uses the artifacts of its own
+  session, a clone of the session that started it, as a batch query of the session does.
+  Artifact isolation is on by default in Spark Connect, and in Scala and Java sessions without
+  Hive support, except in spark-shell, which turns it off.
+  - The Python UDFs of the query, and the readers and writers of its Python data sources, now see
+    the files and Python files that the session added with `addArtifact` or `addArtifacts`.
+  - They no longer see files that are only in the default context, such as `--files` or
+    `spark.files` entries, or files added with `SparkContext.addFile`. Python files given with
+    `--py-files` or `spark.submit.pyFiles` stay importable, as the
+    [Core migration guide](../core-migration-guide.html) describes for
+    [SPARK-62000](https://issues.apache.org/jira/browse/SPARK-62000).
+  - Code on the stream thread outside the execution of a batch now resolves files to the folder
+    of that session. Examples are `SparkFiles.get` in a custom source or in the `onQueryStarted`
+    callback of a streaming query listener. The other callbacks of a listener keep the previous
+    behavior.
+  - To restore the previous behavior, set `spark.sql.streaming.propagateArtifactState.enabled` to
+    `false`.
+
+  (See [SPARK-61959](https://issues.apache.org/jira/browse/SPARK-61959) for more details.)
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
