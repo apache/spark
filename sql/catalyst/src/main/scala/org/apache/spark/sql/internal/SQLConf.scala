@@ -7841,6 +7841,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_ALLOW_KEYWORD_ALIAS_AFTER_PIVOT =
+    buildConf("spark.sql.legacy.allowKeywordAliasAfterPivot")
+      .internal()
+      .doc("When set to true, an unquoted keyword that is not a valid table alias elsewhere, " +
+        "such as LEFT, is still parsed as the table alias after PIVOT and UNPIVOT, as in " +
+        "Spark 4.4 and earlier. When set to false, a join keyword after PIVOT or UNPIVOT " +
+        "starts the join.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED =
     buildConf("spark.sql.legacy.allowNegativeScaleOfDecimal")
       .internal()
@@ -11982,6 +11993,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   override def legacyIdentifierClauseOnly: Boolean =
     getConf(SQLConf.LEGACY_IDENTIFIER_CLAUSE_ONLY)
+
+  override def legacyAllowKeywordAliasAfterPivot: Boolean =
+    getConf(SQLConf.LEGACY_ALLOW_KEYWORD_ALIAS_AFTER_PIVOT)
 
   def streamStatePollingInterval: Long = getConf(SQLConf.PIPELINES_STREAM_STATE_POLLING_INTERVAL)
 
