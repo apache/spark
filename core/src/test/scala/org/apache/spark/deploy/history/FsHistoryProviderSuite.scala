@@ -1460,6 +1460,9 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
               "confType" -> "boolean"))
         }
 
+        // The failed loads keep the app store of app1 on disk.
+        assert(new File(storeDir, "apps").list().exists(_.startsWith("app1")))
+
         // The app store of app1 is not in use anymore, so the app store of app2 evicts it.
         assert(provider.getAppUI("app2", None).isDefined)
         assert(!new File(storeDir, "apps").list().exists(_.startsWith("app1")))

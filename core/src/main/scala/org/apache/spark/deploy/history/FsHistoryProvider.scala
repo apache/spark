@@ -456,8 +456,8 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
         // onUIDetached() only cleans up a UI in activeUIs, so close the store and release it in
         // the disk manager here. Otherwise it stays open and leased, and later loads fail. This
         // also covers a LinkageError, e.g. from a plugin built for another Spark version.
-        kvstore.close()
-        diskManager.foreach(_.release(appId, attemptId))
+        Utils.tryLogNonFatalError(kvstore.close())
+        Utils.tryLogNonFatalError(diskManager.foreach(_.release(appId, attemptId)))
         throw e
     }
 
