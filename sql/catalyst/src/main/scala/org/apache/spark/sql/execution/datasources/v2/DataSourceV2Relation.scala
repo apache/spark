@@ -298,11 +298,11 @@ case class DataSourceV2ScanRelation(
 
   override protected[sql] lazy val knownDistinctKeys: Set[ExpressionSet] = {
     if (propagatesTableDistinctKeys) {
-      val relationDataTypes = AttributeMap(relation.output.map(a => a -> a.dataType))
-      DataSourceV2Relation.trustedPrimaryKeys(relation.table, output).filter { key =>
+      val outputDataTypes = AttributeMap(output.map(a => a -> a.dataType))
+      relation.knownDistinctKeys.filter { key =>
         key.forall {
           case attribute: Attribute =>
-            relationDataTypes.get(attribute).contains(attribute.dataType)
+            outputDataTypes.get(attribute).contains(attribute.dataType)
           case _ => false
         }
       }

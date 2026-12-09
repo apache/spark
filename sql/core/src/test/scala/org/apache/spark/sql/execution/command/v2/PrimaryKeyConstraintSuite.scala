@@ -16,9 +16,11 @@
  */
 package org.apache.spark.sql.execution.command.v2
 
-import org.apache.spark.sql.{AnalysisException, QueryTest}
+import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 import org.apache.spark.sql.execution.command.DDLCommandTestUtils
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.tags.DataSourceV2Test
 
 @DataSourceV2Test
@@ -148,6 +150,56 @@ class PrimaryKeyConstraintSuite extends QueryTest with CommandSuiteBase with DDL
       val optimizedPlan = sql(s"SELECT DISTINCT id FROM $t").queryExecution.optimizedPlan
 
       assert(optimizedPlan.exists(_.isInstanceOf[Aggregate]), optimizedPlan.toString)
+    }
+  }
+
+  test("composite RELY primary key eliminates DISTINCT only for the complete key") {
+    withSQLConf(SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true") {
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        sql(s"CREATE TABLE $t (tenant_id bigint, order_id bigint, data string, " +
+          s"CONSTRAINT pk PRIMARY KEY (tenant_id, order_id) RELY) $defaultUsing")
+        sql(s"INSERT INTO $t VALUES (1, 10, 'a'), (1, 11, 'b'), (2, 10, 'c')")
+
+        val complete = sql(s"SELECT DISTINCT tenant_id, order_id FROM $t")
+        val completePlan = complete.queryExecution.optimizedPlan
+        assert(!completePlan.exists(_.isInstanceOf[Aggregate]), completePlan.toString)
+        val scan = completePlan.collectFirst { case r: DataSourceV2ScanRelation => r }.get
+        assert(scan.distinctKeys.size == 1)
+        assert(scan.distinctKeys.head.size == 2)
+        checkAnswer(complete, Seq(Row(1L, 10L), Row(1L, 11L), Row(2L, 10L)))
+
+        Seq("tenant_id" -> Seq(Row(1L), Row(2L)),
+          "order_id" -> Seq(Row(10L), Row(11L))).foreach { case (column, expected) =>
+          val partial = sql(s"SELECT DISTINCT $column FROM $t")
+          val partialPlan = partial.queryExecution.optimizedPlan
+          assert(partialPlan.exists(_.isInstanceOf[Aggregate]), partialPlan.toString)
+          val scan = partialPlan.collectFirst { case r: DataSourceV2ScanRelation => r }.get
+          assert(scan.distinctKeys.isEmpty, partialPlan.toString)
+          checkAnswer(partial, expected)
+        }
+      }
+    }
+  }
+
+  test("case-sensitive primary key eliminates DISTINCT only for the key column") {
+    withSQLConf(
+        SQLConf.CASE_SENSITIVE.key -> "true",
+        SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true") {
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        sql(s"CREATE TABLE $t (id bigint, ID bigint, " +
+          s"CONSTRAINT pk PRIMARY KEY (id) RELY) $defaultUsing")
+        sql(s"INSERT INTO $t VALUES (1, 7), (2, 7)")
+
+        val key = sql(s"SELECT DISTINCT id FROM $t")
+        val keyPlan = key.queryExecution.optimizedPlan
+        assert(!keyPlan.exists(_.isInstanceOf[Aggregate]), keyPlan.toString)
+        checkAnswer(key, Seq(Row(1L), Row(2L)))
+
+        val nonKey = sql(s"SELECT DISTINCT ID FROM $t")
+        val nonKeyPlan = nonKey.queryExecution.optimizedPlan
+        assert(nonKeyPlan.exists(_.isInstanceOf[Aggregate]), nonKeyPlan.toString)
+        checkAnswer(nonKey, Seq(Row(7L)))
+      }
     }
   }
 }

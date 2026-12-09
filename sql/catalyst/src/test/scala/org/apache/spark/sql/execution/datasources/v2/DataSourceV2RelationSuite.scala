@@ -879,6 +879,77 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     assert(prunedScan.distinctKeys.isEmpty)
   }
 
+  test("primary key distinct keys respect case sensitivity before and after pruning") {
+    for {
+      caseSensitive <- Seq(true, false)
+      keyName <- Seq("id", "ID")
+    } {
+      withSQLConf(
+          SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString,
+          SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true") {
+        val primaryKey = Constraint.primaryKey("pk", Array(FieldReference.column(keyName)))
+          .enforced(false)
+          .validationStatus(ValidationStatus.VALID)
+          .build()
+        val schema = StructType(Seq(
+          StructField("id", IntegerType),
+          StructField("ID", IntegerType)))
+        val table = new FakeTableWithSchema(schema, Array(primaryKey))
+        val relation =
+          DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+        val key = relation.output.find(_.name == keyName).get
+        val expectedKeys = if (caseSensitive) {
+          Set(ExpressionSet(Seq(key)))
+        } else {
+          Set.empty[ExpressionSet]
+        }
+        assert(relation.distinctKeys === expectedKeys)
+
+        Seq(relation.output, relation.output.reverse,
+          relation.output.drop(1), relation.output.take(1),
+          relation.output.map(_.newInstance())).foreach { output =>
+          val scan = new Scan {
+            override def readSchema(): StructType = output.toStructType
+          }
+          val scanRelation = DataSourceV2ScanRelation(
+            relation, scan, output, propagatesTableDistinctKeys = true)
+          val expectedScanKeys = expectedKeys.filter(_.subsetOf(ExpressionSet(output)))
+          assert(scanRelation.distinctKeys === expectedScanKeys,
+            s"caseSensitive=$caseSensitive, key=$keyName, output=$output")
+        }
+      }
+    }
+  }
+
+  test("primary key distinct keys resolve differently cased references") {
+    Seq(true, false).foreach { caseSensitive =>
+      withSQLConf(
+          SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString,
+          SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true") {
+        val primaryKey = Constraint.primaryKey("pk", Array(FieldReference.column("ID")))
+          .enforced(false)
+          .validationStatus(ValidationStatus.VALID)
+          .build()
+        val table = new FakeTableWithSchema(tableConstraints = Array(primaryKey))
+        val relation =
+          DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+        val expectedKeys = if (caseSensitive) {
+          Set.empty[ExpressionSet]
+        } else {
+          Set(ExpressionSet(relation.output))
+        }
+        val scan = new Scan {
+          override def readSchema(): StructType = relation.schema
+        }
+        val scanRelation = DataSourceV2ScanRelation(
+          relation, scan, relation.output, propagatesTableDistinctKeys = true)
+
+        assert(relation.distinctKeys === expectedKeys)
+        assert(scanRelation.distinctKeys === expectedKeys)
+      }
+    }
+  }
+
   test("DataSourceV2ScanRelation does not propagate narrowed primary key columns") {
     val primaryKey = Constraint.primaryKey(
       "pk",
@@ -921,6 +992,12 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       val relation =
         DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
       assert(relation.distinctKeys.isEmpty)
+      val scan = new Scan {
+        override def readSchema(): StructType = relation.schema
+      }
+      val scanRelation = DataSourceV2ScanRelation(
+        relation, scan, relation.output, propagatesTableDistinctKeys = true)
+      assert(scanRelation.distinctKeys.isEmpty)
     }
   }
 
@@ -931,7 +1008,9 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     Seq(
       Array.empty[NamedReference],
       Array(null.asInstanceOf[NamedReference]),
-      Array(nullFieldNames)
+      Array(nullFieldNames),
+      Array(FieldReference.column("id"), FieldReference.column("missing")),
+      Array(FieldReference.column("id"), FieldReference.column("id"))
     ).foreach { columns =>
       val primaryKey = Constraint.primaryKey("pk", columns)
         .enforced(false)
