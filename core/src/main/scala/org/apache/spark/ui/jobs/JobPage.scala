@@ -109,6 +109,9 @@ private[ui] class JobPage(parent: JobsTab, store: AppStatusStore) extends WebUIP
     executors.sortBy { e =>
       e.removeTime.map(_.getTime).getOrElse(e.addTime.getTime)
     }.takeRight(MAX_TIMELINE_EXECUTORS).foreach { e =>
+      val escapedId = Utility.escape(e.id)
+      val jsEscapedIdForTooltip = StringEscapeUtils.escapeEcmaScript(Utility.escape(escapedId))
+      val jsEscapedIdForLabel = StringEscapeUtils.escapeEcmaScript(escapedId)
       val addedEvent =
         s"""
            |{
@@ -117,9 +120,9 @@ private[ui] class JobPage(parent: JobsTab, store: AppStatusStore) extends WebUIP
            |  'start': new Date(${e.addTime.getTime()}),
            |  'content': '<div class="executor-event-content"' +
            |    'data-toggle="tooltip" data-placement="top"' +
-           |    'data-title="Executor ${e.id}<br>' +
+           |    'data-title="Executor ${jsEscapedIdForTooltip}<br>' +
            |    'Added at ${UIUtils.formatDate(e.addTime)}"' +
-           |    'data-html="true">Executor ${e.id} added</div>'
+           |    'data-html="true">Executor ${jsEscapedIdForLabel} added</div>'
            |}
          """.stripMargin
       events += addedEvent
@@ -133,7 +136,7 @@ private[ui] class JobPage(parent: JobsTab, store: AppStatusStore) extends WebUIP
              |  'start': new Date(${removeTime.getTime()}),
              |  'content': '<div class="executor-event-content"' +
              |    'data-toggle="tooltip" data-placement="top"' +
-             |    'data-title="Executor ${e.id}<br>' +
+             |    'data-title="Executor ${jsEscapedIdForTooltip}<br>' +
              |    'Removed at ${UIUtils.formatDate(removeTime)}' +
              |    '${
                       e.removeReason.map { reason =>
@@ -141,7 +144,7 @@ private[ui] class JobPage(parent: JobsTab, store: AppStatusStore) extends WebUIP
                           Utility.escape(Utility.escape(reason.replace("\n", " "))))}"""
                       }.getOrElse("")
                    }"' +
-             |    'data-html="true">Executor ${e.id} removed</div>'
+             |    'data-html="true">Executor ${jsEscapedIdForLabel} removed</div>'
              |}
            """.stripMargin
           events += removedEvent
