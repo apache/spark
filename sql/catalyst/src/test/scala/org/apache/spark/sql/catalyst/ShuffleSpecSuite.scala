@@ -27,6 +27,60 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, LongType}
 
 class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
+  test("SPARK-62742: a bucket transform has no reducer onto a plain function") {
+    // A bucket-like reducible function: it implements only the bucket overload.
+    class FakeBucket extends ScalarFunction[java.lang.Long]
+        with ReducibleFunction[java.lang.Long, java.lang.Long] {
+      override def inputTypes(): Array[DataType] = Array(LongType)
+      override def resultType(): DataType = LongType
+      override def name(): String = "test.fakeBucket"
+      override def canonicalName(): String = name()
+      override def produceResult(input: InternalRow): java.lang.Long = input.getLong(0)
+      override def reducer(
+          thisNumBuckets: Int,
+          other: ReducibleFunction[_, _],
+          otherNumBuckets: Int): Reducer[java.lang.Long, java.lang.Long] =
+        null
+    }
+
+    // A plain reducible function: it implements only the one-argument overload, which the
+    // `ReducibleFunction` contract assigns to every other function.
+    class FakeDays extends ScalarFunction[java.lang.Long]
+        with ReducibleFunction[java.lang.Long, java.lang.Long] {
+      override def inputTypes(): Array[DataType] = Array(LongType)
+      override def resultType(): DataType = LongType
+      override def name(): String = "test.fakeDays"
+      override def canonicalName(): String = name()
+      override def produceResult(input: InternalRow): java.lang.Long = input.getLong(0)
+      override def reducer(
+          other: ReducibleFunction[_, _]): Reducer[java.lang.Long, java.lang.Long] = null
+    }
+
+    val a = $"a".long
+    val bucket = TransformExpression(new FakeBucket, Seq(a), Some(4))
+    val days = TransformExpression(new FakeDays, Seq(a), None)
+    // One side carries a bucket count and the other does not, so the dispatch asks the
+    // one-argument overload of the bucket function, which its contract leaves unimplemented.
+    assert(!bucket.isCompatible(days))
+    assert(!days.isCompatible(bucket))
+    assert(bucket.reducers(days).isEmpty)
+    assert(days.reducers(bucket).isEmpty)
+
+    // The count lives on the transform, so a plain function carrying one is the same class. Both
+    // sides then carry a count, and the dispatch asks the bucket overload, which a plain function
+    // does not implement. That is also no reducer, not a failed lookup.
+    val counted = TransformExpression(new FakeDays, Seq(a), Some(8))
+    assert(!bucket.isCompatible(counted))
+    assert(!counted.isCompatible(bucket))
+    assert(bucket.reducers(counted).isEmpty)
+    assert(counted.reducers(bucket).isEmpty)
+
+    // The same function on both sides with no count on either side: `isSameFunction` admits the
+    // pair, and `reducersBothWays` still asks for a reducer.
+    val unbucketed = TransformExpression(new FakeBucket, Seq(a), None)
+    assert(unbucketed.reducers(unbucketed).isEmpty)
+  }
+
   protected def checkCompatible(
       left: ShuffleSpec,
       right: ShuffleSpec,

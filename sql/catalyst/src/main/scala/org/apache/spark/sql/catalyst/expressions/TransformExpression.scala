@@ -17,6 +17,9 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.util.concurrent.ConcurrentHashMap
+
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, Reducer, ReducibleFunction, ScalarFunction}
@@ -104,12 +107,18 @@ case class TransformExpression(
       thisNumBucketsOpt: Option[Int],
       otherFunction: ReducibleFunction[_, _],
       otherNumBucketsOpt: Option[Int]): Option[Reducer[_, _]] = {
-    val res = (thisNumBucketsOpt, otherNumBucketsOpt) match {
-      case (Some(numBuckets), Some(otherNumBuckets)) =>
-        thisFunction.reducer(numBuckets, otherFunction, otherNumBuckets)
-      case _ => thisFunction.reducer(otherFunction)
+    try {
+      Option((thisNumBucketsOpt, otherNumBucketsOpt) match {
+        case (Some(numBuckets), Some(otherNumBuckets)) =>
+          thisFunction.reducer(numBuckets, otherFunction, otherNumBuckets)
+        case _ => thisFunction.reducer(otherFunction)
+      })
+    } catch {
+      // Both `reducer` overloads throw this by default, meaning no reducer.
+      case _: UnsupportedOperationException =>
+        TransformExpression.logNoReducer(thisFunction, otherFunction)
+        None
     }
-    Option(res)
   }
 
   override def dataType: DataType = function.resultType()
@@ -135,4 +144,21 @@ case class TransformExpression(
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
     throw QueryExecutionErrors.cannotGenerateCodeForExpressionError(this)
+}
+
+object TransformExpression extends Logging {
+  private val loggedNoReducer: java.util.Set[String] = ConcurrentHashMap.newKeySet[String]()
+
+  /** Logs that no reducer pairs two functions, once per pair of function classes. */
+  private def logNoReducer(
+      thisFunction: ReducibleFunction[_, _],
+      otherFunction: ReducibleFunction[_, _]): Unit = {
+    if (log.isDebugEnabled) {
+      val key = s"noreducer:${thisFunction.getClass.getName}:${otherFunction.getClass.getName}"
+      if (loggedNoReducer.add(key)) {
+        logDebug(s"No reducer between ${thisFunction.getClass.getName} and " +
+          s"${otherFunction.getClass.getName}")
+      }
+    }
+  }
 }
