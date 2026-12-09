@@ -359,13 +359,14 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * The steps of [[getStateWatermarkFromLessThenPredicate]] after it collects the terms of the
    * comparison: pick the term of leftTime and check its sign, put the watermark in for rightTime,
    * and evaluate. `usesUnixTimeFunction` is whether the comparison converts a time through a unix
-   * time function.
+   * time function. It is taken by name, so that the comparison is walked only when the last check
+   * reads it.
    */
   private def solveFromTerms(
       terms: Seq[Expression],
       inexactMicros: Double,
       floatRoundings: Int,
-      usesUnixTimeFunction: Boolean,
+      usesUnixTimeFunction: => Boolean,
       attributesToFindStateWatermarkFor: AttributeSet,
       attributesWithEventWatermark: AttributeSet,
       eventWatermark: Option[Long],

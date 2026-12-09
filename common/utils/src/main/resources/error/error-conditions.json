@@ -1067,7 +1067,7 @@
       },
       "NULL_URI" : {
         "message" : [
-          "The source value is missing the required `uri` field or it is NULL."
+          "The required `uri` field of the source value is missing or NULL."
         ]
       }
     },
@@ -4180,7 +4180,7 @@
   },
   "INTERPOLATE_ORDER_BY_TYPE_MISMATCH" : {
     "message" : [
-      "The ORDER BY expression of the window function <funcName> must be of type TIMESTAMP, TIMESTAMP_NTZ, or DATE. The expression <orderBy> has type <orderByType>."
+      "The ORDER BY expression <orderBy> of the window function <funcName> has type <orderByType>, but must be TIMESTAMP, TIMESTAMP_NTZ, or DATE."
     ],
     "sqlState" : "42K09"
   },
@@ -10104,7 +10104,7 @@
       },
       "INTERPOLATE_TIMESTAMP_NANOS" : {
         "message" : [
-          "The window function <funcName> with ORDER BY expression <orderBy> of type <orderByType>. It supports timestamps with at most microsecond precision. Cast the ORDER BY expression to TIMESTAMP or TIMESTAMP_NTZ."
+          "The window function <funcName> ordered by <orderBy> of type <orderByType>. Cast <orderBy> to TIMESTAMP or TIMESTAMP_NTZ."
         ]
       },
       "INTERPOLATE_WINDOW_FUNCTION" : {
@@ -10614,6 +10614,19 @@
       "A CHAR key must match the declared length exactly and a VARCHAR key must not exceed it; keys are never padded or trimmed. Use a STRING map key to accept any name."
     ],
     "sqlState" : "0A000"
+  },
+  "UNSUPPORTED_MERGE_ACTION_VALUE" : {
+    "message" : [
+      "MERGE operation contains an unsupported <actionName> value."
+    ],
+    "subClass" : {
+      "AGGREGATE" : {
+        "message" : [
+          "Aggregates are not allowed: <aggExpr>."
+        ]
+      }
+    },
+    "sqlState" : "42K0E"
   },
   "UNSUPPORTED_MERGE_CONDITION" : {
     "message" : [
@@ -11147,7 +11160,7 @@
   },
   "WINDOW_FUNCTION_FRAME_NOT_ALLOWED" : {
     "message" : [
-      "The window function <funcName> does not allow a window frame. Remove the frame from its window specification."
+      "The window function <funcName> does not allow this window frame. Remove the frame from its window specification."
     ],
     "sqlState" : "42601"
   },
