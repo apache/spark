@@ -474,6 +474,17 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT id, (id, 0) < (100000000000000000000, 0), (0, id) > (0, -100000000000000000000)
+FROM range(1) GROUP BY ROLLUP(id) ORDER BY id
+-- !query analysis
+Sort [id#xL ASC NULLS FIRST], true
++- Aggregate [id#xL, spark_grouping_id#xL], [id#xL, ((id#xL, 0) < (100000000000000000000, 0)) AS ((id, 0) < (100000000000000000000, 0))#x, ((0, id#xL) > (0, -100000000000000000000)) AS ((0, id) > (0, -100000000000000000000))#x]
+   +- Expand [[id#xL, id#xL, 0], [id#xL, null, 1]], [id#xL, id#xL, spark_grouping_id#xL]
+      +- Project [id#xL, id#xL AS id#xL]
+         +- Range (0, 1, step=1)
+
+
+-- !query
 SET spark.sql.ansi.enabled=false
 -- !query analysis
 SetCommand (spark.sql.ansi.enabled,Some(false))

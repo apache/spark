@@ -161,7 +161,10 @@ object RowValueComparison {
    * `comparison` of `l` and `r`, kept NULL when an integral one of them is NULL and the other is
    * a decimal literal beyond the BIGINT range. Type coercion folds such a comparison to TRUE or
    * FALSE without regard to NULL (see `DecimalPrecisionTypeCoercion`). The folded comparison no
-   * longer reads the field, so the field is still read once where it is always evaluated.
+   * longer reads the field, so the field is still read once where it is always evaluated. The
+   * guard does not depend on the field's nullability now: a field can become nullable later in
+   * analysis, as a grouping column under ROLLUP, CUBE or GROUPING SETS does, and the optimizer
+   * removes the guard of a field that stays non-nullable.
    */
   private def keepUnknown(l: Expression, r: Expression, comparison: Expression): Expression = {
     def beyondBigint(e: Expression): Boolean = e match {
@@ -169,11 +172,10 @@ object RowValueComparison {
         DecimalLiteral.largerThanLargestLong(v) || DecimalLiteral.smallerThanSmallestLong(v)
       case _ => false
     }
-    def nullableIntegral(e: Expression): Boolean =
-      e.dataType.isInstanceOf[IntegralType] && e.nullable
+    def integral(e: Expression): Boolean = e.dataType.isInstanceOf[IntegralType]
     val field = (l, r) match {
-      case (i, d) if nullableIntegral(i) && beyondBigint(d) => Some(i)
-      case (d, i) if nullableIntegral(i) && beyondBigint(d) => Some(i)
+      case (i, d) if integral(i) && beyondBigint(d) => Some(i)
+      case (d, i) if integral(i) && beyondBigint(d) => Some(i)
       case _ => None
     }
     field.map(f => If(IsNull(f), Literal.create(null, BooleanType), comparison))

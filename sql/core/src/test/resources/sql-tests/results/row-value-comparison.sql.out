@@ -467,6 +467,16 @@ struct<id:int,((w, b) < (100000000000000000000, 0)):boolean,((w, b) <= (1, 10000
 
 
 -- !query
+SELECT id, (id, 0) < (100000000000000000000, 0), (0, id) > (0, -100000000000000000000)
+FROM range(1) GROUP BY ROLLUP(id) ORDER BY id
+-- !query schema
+struct<id:bigint,((id, 0) < (100000000000000000000, 0)):boolean,((0, id) > (0, -100000000000000000000)):boolean>
+-- !query output
+NULL	NULL	NULL
+0	true	true
+
+
+-- !query
 SET spark.sql.ansi.enabled=false
 -- !query schema
 struct<key:string,value:string>

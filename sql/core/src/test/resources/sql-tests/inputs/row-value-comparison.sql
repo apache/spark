@@ -96,6 +96,9 @@ SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0),
 SELECT id, (w, b) < (100000000000000000000, 0), (w, b) <= (1, 100000000000000000000),
   (w, b) > (-100000000000000000000, 0)
 FROM row_values ORDER BY id;
+-- The same holds for a non-nullable column that grouping makes nullable: the grand-total row.
+SELECT id, (id, 0) < (100000000000000000000, 0), (0, id) > (0, -100000000000000000000)
+FROM range(1) GROUP BY ROLLUP(id) ORDER BY id;
 
 -- The equality of a leading pair is coerced like the ordering, here comparing strings.
 SET spark.sql.ansi.enabled=false;
