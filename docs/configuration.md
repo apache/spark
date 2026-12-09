@@ -205,7 +205,7 @@ of the most common options to set are:
     and <code>spark.driver.memory</code>. In Kubernetes driver-pod-only mode
     (e.g. <code>spark.kubernetes.driver.master=local[*]</code>), the sum also includes
     <code>spark.memory.offHeap.size</code> when <code>spark.memory.offHeap.enabled=true</code>,
-    so non-heap memory does not include off-heap memory.
+    so <code>spark.driver.memoryOverhead</code> does not need to include it.
   </td>
   <td>2.3.0</td>
 </tr>

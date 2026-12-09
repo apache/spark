@@ -80,18 +80,18 @@ private[spark] class BasicDriverFeatureStep(conf: KubernetesDriverConf)
       driverMinimumMemoryOverhead))
   // In driver-pod-only mode, the driver runs all tasks, so add off-heap memory like executor pods.
   private val offHeapMemoryMiB =
-    if (conf.get(KUBERNETES_DRIVER_MASTER_URL).startsWith("local")) {
+    if (KubernetesUtils.isDriverPodOnlyMode(conf.sparkConf)) {
       Utils.executorOffHeapMemorySizeAsMb(conf.sparkConf)
     } else {
       0
     }
-  private val driverMemoryWithOverheadMiB = driverMemoryMiB + memoryOverheadMiB + offHeapMemoryMiB
+  private val driverTotalMemoryMiB = driverMemoryMiB + memoryOverheadMiB + offHeapMemoryMiB
 
   override def configurePod(pod: SparkPod): SparkPod = {
     val driverCustomEnvs = KubernetesUtils.buildEnvVars(
       Seq(ENV_APPLICATION_ID -> conf.appId) ++ conf.environment)
     val driverCpuQuantity = new Quantity(driverCoresRequest)
-    val driverMemoryQuantity = new Quantity(s"${driverMemoryWithOverheadMiB}Mi")
+    val driverMemoryQuantity = new Quantity(s"${driverTotalMemoryMiB}Mi")
     val maybeCpuLimitQuantity = driverLimitCores.map { limitCores =>
       ("cpu", new Quantity(limitCores))
     }
