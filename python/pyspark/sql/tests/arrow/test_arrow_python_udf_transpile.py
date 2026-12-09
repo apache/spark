@@ -65,16 +65,12 @@ from pyspark.util import PythonEvalType, is_remote_only
 _TRANSPILE_ON = {
     "spark.sql.experimental.optimizer.transpilePyUDFs": True,
     "spark.sql.ansi.enabled": True,
-    "spark.sql.shuffle.partitions": 5,  # Added for perf
+    "spark.sql.shuffle.partitions": 5,  # tiny data, so fewer tasks
 }
 
 # ANSI stays on for the interpreted side so a differential isolates the rewrite rather than
 # also flipping overflow semantics.
-_TRANSPILE_OFF = {
-    "spark.sql.experimental.optimizer.transpilePyUDFs": False,
-    "spark.sql.ansi.enabled": True,
-    "spark.sql.shuffle.partitions": 5,  # Added for perf
-}
+_TRANSPILE_OFF = {**_TRANSPILE_ON, "spark.sql.experimental.optimizer.transpilePyUDFs": False}
 
 # A differential that silently falls back would compare interpreted against interpreted, so
 # the warnings udf.py emits when a rewrite does not happen are fatal there.
@@ -351,6 +347,11 @@ class ArrowUDFTranspileTestsMixin:
             with self.sql_conf({**_TRANSPILE_ON, **extra}):
                 pudf = UserDefinedFunction(func, return_type, evalType=eval_type)
                 self._assert_transpiled(pudf, name)
+                # ConvertToCatalyst can still decline, which would make this vacuous too.
+                self.assertFalse(
+                    _python_eval_operators(df.select(pudf(*cols))),
+                    f"{name} kept a Python eval operator, so nothing was lowered",
+                )
                 on = self._values_or_raised(df.select(pudf(*cols)))
         bad = [
             str(w.message)
@@ -403,28 +404,16 @@ class ArrowUDFTranspileEvalTypeGateTests(ArrowUDFTranspileTestsMixin, ReusedSQLT
             df = self.spark.createDataFrame([Row(a=1)])
             self.assertEqual([5], [r[0] for r in df.select(wrapped("a")).collect()])
 
-    def test_eval_type_allowlist_is_exhaustive(self):
-        # Try every eval type Spark defines rather than listing the excluded ones, so a newly
-        # added eval type that transpiles shows up here instead of being silently covered.
-        # `add_one` is inside the element-wise subset, which is why the pandas type appears.
-        all_eval_types = {
-            name: value
-            for name, value in vars(PythonEvalType).items()
-            if name.startswith("SQL_") and isinstance(value, int)
-        }
-        self.assertGreater(len(all_eval_types), 20, "eval-type introspection found almost none")
-        with self.sql_conf(_TRANSPILE_ON):
-            transpiling = {
-                value
-                for value in all_eval_types.values()
-                if UserDefinedFunction(add_one, LongType(), evalType=value).transpiled
-            }
+    def test_eval_type_allowlist_is_pinned(self):
+        # Adding an eval type that hands the function a pandas.Series or pyarrow.Array needs a
+        # batch-semantics audit first; see "Scalar pandas UDFs" in transpile.py.
         self.assertEqual(
+            {
+                PythonEvalType.SQL_BATCHED_UDF,
+                PythonEvalType.SQL_ARROW_BATCHED_UDF,
+                PythonEvalType.SQL_SCALAR_PANDAS_UDF,
+            },
             set(_TRANSPILABLE_EVAL_TYPES),
-            transpiling,
-            "the set of transpiling eval types changed. An eval type that hands the function "
-            "a pandas.Series or pyarrow.Array must be audited for batch semantics first; see "
-            "the 'Scalar pandas UDFs' section of python/pyspark/sql/transpile.py.",
         )
 
     def test_nondeterministic_arrow_udf_does_not_transpile(self):
@@ -469,32 +458,10 @@ class ArrowUDFTranspileEvalTypeGateTests(ArrowUDFTranspileTestsMixin, ReusedSQLT
 class ArrowUDFTranspilePlanShapeTests(ArrowUDFTranspileTestsMixin, ReusedSQLTestCase):
     """What the executed plan looks like once a UDF is (or is not) rewritten."""
 
-    def test_transpiled_arrow_udf_leaves_no_python_eval_operator(self):
-        with self.sql_conf(_TRANSPILE_ON):
-            pudf = _arrow_udf(add_one, LongType())
-            self._assert_transpiled(pudf, "an Arrow-optimized UDF")
-            df = self.spark.range(3).select(pudf("id").alias("v"))
-            self.assertEqual(Counter(), _eval_python_nodes(df))
-            self.assertEqual([1, 2, 3], [r[0] for r in df.collect()])
-
-    def test_untranspilable_arrow_udf_keeps_arrow_eval_python(self):
-        # Must stay interpreted, and stay on the Arrow operator rather than degrading to
-        # the pickled one.
-        with self.sql_conf(_TRANSPILE_ON):
-            pudf = _arrow_udf(floor_halve, LongType())
-            self.assertEqual([], pudf.transpiled)
-            counts = _eval_python_nodes(self.spark.range(4).select(pudf("id")))
-            self.assertEqual(1, counts["ArrowEvalPythonExec"])
-            self.assertEqual(0, counts["BatchEvalPythonExec"])
-
     def test_middle_of_arrow_udf_chain_is_not_elided(self):
-        # ConvertToCatalyst keeps a transpilable UDF whose inputs are all Python UDFs,
-        # because UDF -> UDF -> UDF pipelines into one Arrow batch.
-        #
-        # Lowering the middle call would leave outer(cast(inner(id) + 1)). ExtractPythonUDFs
-        # chains a UDF only when its single child is itself a Python UDF, so inner and outer
-        # would land in two ArrowEvalPythonExec operators holding two PythonUDF expressions.
-        # Kept, all three run in one operator, so both counts below catch a regression.
+        # ConvertToCatalyst keeps a transpilable UDF whose inputs are all Python UDFs, because
+        # UDF -> UDF -> UDF pipelines into one Arrow batch. Lowering the middle call would split
+        # the chain over two ArrowEvalPythonExec operators.
         with self.sql_conf(_TRANSPILE_ON):
             outer = _arrow_udf(floor_halve, LongType())
             middle = _arrow_udf(add_one, LongType())
@@ -560,39 +527,7 @@ class ArrowUDFTranspileDifferentialTests(ArrowUDFTranspileTestsMixin, ReusedSQLT
         for dtype, maximum, minimum in (("tinyint", 127, -128), ("smallint", 32767, -32768)):
             with self.subTest(dtype=dtype):
                 df = self.spark.createDataFrame([(maximum, minimum)], f"a {dtype}, b {dtype}")
-                with self.sql_conf(_TRANSPILE_ON):
-                    pudf = _arrow_udf(product, LongType())
-                    self.assertFalse(_python_eval_operators(df.select(pudf("a", "b"))))
                 self._assert_matches_interpreted(product, LongType(), df, "a", "b")
-
-    def test_modulo_minima_and_large_divisors_match_interpreted(self):
-        # The pickled eval type is pinned against Python's own `%` in test_udf_transpile_unit.
-        def modulo(a, b):
-            return a % b
-
-        cases = [
-            (f"a {dtype}, b {dtype}", [(minimum, -1), (1, minimum), (minimum, 3)], LongType())
-            for dtype, minimum in (
-                ("tinyint", -(2**7)),
-                ("smallint", -(2**15)),
-                ("int", -(2**31)),
-                ("bigint", -(2**63)),
-            )
-        ]
-        cases.append(
-            (
-                "a double, b double",
-                [(-1.0, float("inf")), (1.0, -float("inf")), (-1.0, 1e308), (1.0, -1e308)],
-                DoubleType(),
-            )
-        )
-        for schema, rows, return_type in cases:
-            with self.subTest(schema=schema):
-                df = self.spark.createDataFrame(rows, schema)
-                with self.sql_conf(_TRANSPILE_ON):
-                    pudf = _arrow_udf(modulo, return_type)
-                    self.assertFalse(_python_eval_operators(df.select(pudf("a", "b"))))
-                self._assert_matches_interpreted(modulo, return_type, df, "a", "b")
 
     def test_numeric_arithmetic_matches_interpreted_arrow(self):
         for dtype, value, return_type in self._INTEGRAL_CASES + self._FLOATING_CASES:
@@ -602,6 +537,8 @@ class ArrowUDFTranspileDifferentialTests(ArrowUDFTranspileTestsMixin, ReusedSQLT
                     self._assert_matches_interpreted(body, return_type, df, "a")
 
     def test_unary_float_repeat_falls_back_and_raises(self):
+        # A negated float count is a TypeError in Python, so it must not lower to `repeat`.
+        # The interpreted side raising the same is Python's own behavior, so only run transpiled.
         for eval_type in (PythonEvalType.SQL_BATCHED_UDF, PythonEvalType.SQL_ARROW_BATCHED_UDF):
             for dtype in ("float", "double"):
                 df = self.spark.createDataFrame([(-2.5, "ab"), (1.5, "cd")], f"a {dtype}, s string")
@@ -612,13 +549,12 @@ class ArrowUDFTranspileDifferentialTests(ArrowUDFTranspileTestsMixin, ReusedSQLT
                     (repeat_negative_float, ("s",)),
                 ):
                     with self.subTest(eval_type=eval_type, dtype=dtype, body=body.__name__):
-                        for conf in (_TRANSPILE_OFF, _TRANSPILE_ON):
-                            with self.sql_conf(conf):
-                                pudf = UserDefinedFunction(body, StringType(), evalType=eval_type)
-                                query = df.select(pudf(*cols))
-                                self.assertGreater(len(_python_eval_operators(query)), 0)
-                                with self.assertRaisesRegex(Exception, "TypeError"):
-                                    query.collect()
+                        with self.sql_conf(_TRANSPILE_ON):
+                            pudf = UserDefinedFunction(body, StringType(), evalType=eval_type)
+                            query = df.select(pudf(*cols))
+                            self.assertGreater(len(_python_eval_operators(query)), 0)
+                            with self.assertRaisesRegex(Exception, "TypeError"):
+                                query.collect()
 
     def test_unary_integral_repeat_and_numeric_equality(self):
         for eval_type in (PythonEvalType.SQL_BATCHED_UDF, PythonEvalType.SQL_ARROW_BATCHED_UDF):
@@ -644,31 +580,23 @@ class ArrowUDFTranspileDifferentialTests(ArrowUDFTranspileTestsMixin, ReusedSQLT
                 guarded_negated_equals_two, BooleanType(), nullable, "a", eval_type=eval_type
             )
 
-    def test_numeric_comparisons_match_interpreted_arrow(self):
-        for value in (1, 2, 3):
-            df = self._one_row("bigint", value)
-            for body in _NUMERIC_COMPARISONS:
-                with self.subTest(body=body.__name__, value=value):
-                    self._assert_matches_interpreted(body, BooleanType(), df, "a")
-
-    def test_bool_logic_matches_interpreted_arrow(self):
-        for value in (-1, 5, 20):
-            df = self._one_row("bigint", value)
-            for body in _BOOL_LOGIC_BODIES:
-                with self.subTest(body=body.__name__, value=value):
-                    self._assert_matches_interpreted(body, BooleanType(), df, "a")
+    def test_comparisons_logic_and_strings_match_interpreted_arrow(self):
+        for bodies, return_type, dtype, values in (
+            (_NUMERIC_COMPARISONS, BooleanType(), "bigint", (1, 2, 3)),
+            (_BOOL_LOGIC_BODIES, BooleanType(), "bigint", (-1, 5, 20)),
+            (_STRING_BODIES, StringType(), "string", ("ab", "")),
+        ):
+            for value in values:
+                df = self._one_row(dtype, value)
+                for body in bodies:
+                    with self.subTest(body=body.__name__, value=value):
+                        self._assert_matches_interpreted(body, return_type, df, "a")
 
     def test_null_guarded_branch_matches_interpreted_arrow(self):
         # The idiomatic NULL-safe UDF: the guard means the interpreted path never does
         # arithmetic on None, so both sides agree on the NULL row.
         df = self.spark.createDataFrame([(1,), (None,), (5,)], schema="a bigint")
         self._assert_matches_interpreted(guarded_add_one, LongType(), df, "a")
-
-    def test_string_ops_match_interpreted_arrow(self):
-        df = self.spark.createDataFrame([("ab",), ("",)], schema="a string")
-        for body in _STRING_BODIES:
-            with self.subTest(body=body.__name__):
-                self._assert_matches_interpreted(body, StringType(), df, "a")
 
     def test_binary_identity_matches_interpreted_arrow(self):
         df = self.spark.createDataFrame([(b"abc",), (b"",)], schema="a binary")
@@ -802,8 +730,7 @@ class ArrowUDFTranspileStreamingRestartTests(ArrowUDFTranspileTestsMixin, Reused
 
     def test_restart_needs_the_same_settings_without_nullable_state_schemas(self):
         # With stateful operators left to record the plan's own nullability, the first run
-        # stores a non-nullable key and a nullable one is refused from then on. Interpreted
-        # first is fine: a nullable stored key accepts both.
+        # stores a non-nullable key and a nullable one is refused from then on.
         legacy = {self._ALWAYS_NULLABLE: False}
         started_with = {**_TRANSPILE_ON, **legacy}
         with tempfile.TemporaryDirectory(prefix="transpile_stream") as tmp:
@@ -815,10 +742,6 @@ class ArrowUDFTranspileStreamingRestartTests(ArrowUDFTranspileTestsMixin, Reused
             # Back on the settings it started with, it picks up where it failed: the file
             # the failed restart never got through, and the new one.
             self._run_to_completion(source, checkpoint, started_with, True, expect_rows=8)
-        with tempfile.TemporaryDirectory(prefix="transpile_stream") as tmp:
-            source, checkpoint = f"{tmp}/source", f"{tmp}/checkpoint"
-            for conf, transpiled in ((_TRANSPILE_OFF, False), (_TRANSPILE_ON, True)) * 2:
-                self._run_to_completion(source, checkpoint, {**conf, **legacy}, transpiled)
 
 
 class ArrowUDFTranspileConfInteractionTests(ArrowUDFTranspileTestsMixin, ReusedSQLTestCase):

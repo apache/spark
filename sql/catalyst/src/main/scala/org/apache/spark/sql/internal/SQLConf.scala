@@ -705,8 +705,10 @@ object SQLConf {
         "transpiler falls back to interpreted Python and a warning is logged at " +
         "UDF construction. Transpiled UDFS attempt to match the Python functionality but " +
         "may not be 100% equivalent. Some known differences include: overflows from input types " +
-        "(you can precast to decimal to avoid), type coercion on comparison, and implicit " +
-        "returns. Applies to regular Python UDFs, Arrow-optimized or not, except under " +
+        "(you can precast to decimal to avoid), type coercion on comparison, implicit " +
+        "returns, and operand errors: a binary operator skips its other operand when one " +
+        "is NULL, so an error Python would raise there is not raised. Applies to regular " +
+        "Python UDFs, Arrow-optimized or not, except under " +
         "spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled=true, which " +
         "disables it for Arrow-optimized UDFs. Scalar pandas UDFs are transpiled only for " +
         "element-wise bodies built from `+` `-` `*` `%`, unary `+`/`-` and " +

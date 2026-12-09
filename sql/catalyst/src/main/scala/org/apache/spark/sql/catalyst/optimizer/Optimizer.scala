@@ -1520,8 +1520,8 @@ object ConvertToCatalyst extends Rule[LogicalPlan] with PredicateHelper {
           // NOTE: the substituted option is used as-is, with no cast back to the
           // UDF's declared return type. The built-in transpiler guarantees each
           // option's dataType already matches; a custom transpiler MUST do the
-          // same (or insert its own Cast), or it will silently change the output
-          // schema.
+          // same (or insert its own Cast). One that doesn't is refused below, since a
+          // wrong-typed column would be read as the declared type.
           s.transpiledOptions.headOption match {
             case None =>
               keepPython
@@ -1557,8 +1557,16 @@ object ConvertToCatalyst extends Rule[LogicalPlan] with PredicateHelper {
                   Option.when(mustPreEvaluate(args, option).isEmpty)(
                     TranspiledUDFParameter.substitute(option, args))
               }
-              // None from either arm means we can't keep that promise here, so don't transpile.
-              substituted.getOrElse(keepPython)
+              substituted match {
+                case Some(e) if e.dataType != s.dataType =>
+                  logWarning(log"Skipping Python UDF transpilation: the transpiled option " +
+                    log"${MDC(LogKeys.EXPR, e)} returns " +
+                    log"${MDC(LogKeys.COLUMN_DATA_TYPE_SOURCE, e.dataType)}, not the UDF's " +
+                    log"declared ${MDC(LogKeys.COLUMN_DATA_TYPE_TARGET, s.dataType)}.")
+                  keepPython
+                // None from either arm means we can't keep that promise here, so don't transpile.
+                case other => other.getOrElse(keepPython)
+              }
           }
         } else {
           // We should avoid converting a UDF node where that could break pipelining.

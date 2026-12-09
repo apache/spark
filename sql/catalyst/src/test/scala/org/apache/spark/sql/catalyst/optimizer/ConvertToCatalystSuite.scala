@@ -363,6 +363,15 @@ class ConvertToCatalystSuite extends PlanTest {
     }
   }
 
+  test("keeps the Python UDF when the option's dataType is not the declared one") {
+    transpileOn {
+      val tpudf = makeTPUDF(makePyUDF(), Literal("not_a_long"))
+      val result = ConvertToCatalyst.applyExpr(tpudf, parentIsUdf = false)
+      assert(result.isInstanceOf[PythonUDF])
+      assert(!result.isInstanceOf[TranspiledPythonUDF])
+    }
+  }
+
   // ---- UDAF cases (post-fromUDFExpr shape) ----
   //
   // After UserDefinedPythonFunction.fromUDFExpr lifts a PythonUDAF inside a

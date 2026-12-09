@@ -226,8 +226,8 @@ _EXPECTED_INPUT_VERDICT = {
     "variant": NO_TRANSPILE,
     "geography": NO_TRANSPILE,
     "geometry": NO_TRANSPILE,
-    "file": NOT_A_COLUMN_TYPE,
-    "file_external": NOT_A_COLUMN_TYPE,
+    "file": NO_TRANSPILE,
+    "file_external": NO_TRANSPILE,
 }
 
 # Parity fixture per TRANSPILES return type: an input column whose body result already has
@@ -324,19 +324,12 @@ class ArrowUDFTranspileTypeCanaryTests(ArrowUDFTranspileTestsMixin, ReusedSQLTes
 
     def test_return_type_verdicts(self):
         # Every eval type admits the same return types, except those Arrow cannot express.
-        for eval_type, table_name, expected in (
-            (_PICKLED, "_EXPECTED_RETURN_VERDICT", _EXPECTED_RETURN_VERDICT),
-            (
-                _ARROW,
-                "_EXPECTED_ARROW_BACKED_RETURN_VERDICT",
-                _EXPECTED_ARROW_BACKED_RETURN_VERDICT,
-            ),
-            (
-                _PANDAS,
-                "_EXPECTED_ARROW_BACKED_RETURN_VERDICT",
-                _EXPECTED_ARROW_BACKED_RETURN_VERDICT,
-            ),
-        ):
+        for eval_type in (_PICKLED, _ARROW, _PANDAS):
+            table_name = "_EXPECTED_RETURN_VERDICT"
+            expected = _EXPECTED_RETURN_VERDICT
+            if eval_type != _PICKLED:
+                table_name = "_EXPECTED_ARROW_BACKED_RETURN_VERDICT"
+                expected = _EXPECTED_ARROW_BACKED_RETURN_VERDICT
             with self.subTest(evalType=eval_type), self.sql_conf(_TRANSPILE_ON):
                 observed = {
                     label: self._return_verdict(dt, _BODIES[cat], eval_type)

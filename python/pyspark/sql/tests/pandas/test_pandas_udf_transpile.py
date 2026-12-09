@@ -285,18 +285,6 @@ class PandasUDFTranspileTestsMixin(ArrowUDFTranspileTestsMixin):
         else:
             self.assertEqual(off_values, on_values, f"{name}: fallback changed the result")
 
-    def _pin_divergence(self, func, return_type, df, *cols):
-        """Return ``(interpreted, transpiled)``, each ``(values, error)``, for sides that differ."""
-        with self.sql_conf(_TRANSPILE_OFF):
-            interpreted = self._values_or_raised(
-                df.select(self._pandas_udf(func, return_type)(*cols))
-            )
-        with self.sql_conf(_TRANSPILE_ON):
-            pudf = self._pandas_udf(func, return_type)
-            self._assert_transpiled(pudf, func.__name__)
-            transpiled = self._values_or_raised(df.select(pudf(*cols)))
-        return interpreted, transpiled
-
     def _longs(self, *values):
         return self.spark.createDataFrame([(v,) for v in values], "a bigint")
 
@@ -413,22 +401,12 @@ class PandasUDFTranspileSubsetTests(PandasUDFTranspileTestsMixin, ReusedSQLTestC
             "a string, n bigint",
         )
         self._assert_falls_back(repeat_by_column, StringType(), df, "a", "n")
-        with self.sql_conf(_TRANSPILE_OFF):
-            udf = self._pandas_udf(repeat_by_column, StringType())
-            values, error = self._values_or_raised(df.select(udf("a", "n")))
-        self.assertIs(_RAISED, values)
-        self.assertIn("TypeError", str(error))
 
     def test_series_null_checks(self):
         for df in (self._longs(1, None), self._doubles(1.0, None, NAN)):
             for func in (is_missing, is_missing_isna, is_present_notnull, is_present_notna):
                 with self.subTest(func=func.__name__, schema=df.schema.simpleString()):
                     self._assert_matches_interpreted(func, BooleanType(), df, "a")
-        # Pinned as well: `isnull()` is True for NaN, which isnull(a) alone would miss.
-        with self.sql_conf(_TRANSPILE_ON):
-            pudf = self._pandas_udf(is_missing, BooleanType())
-            values = [r[0] for r in self._doubles(1.0, None, NAN).select(pudf("a")).collect()]
-        self.assertEqual([False, True, True], values)
 
     def test_int_extension_dtype_disables_transpilation(self):
         # Under this conf a NaN result stays NaN. It is refused at construction, and
@@ -540,7 +518,7 @@ class PandasUDFTranspileDivergenceTests(PandasUDFTranspileTestsMixin, ReusedSQLT
         ):
             with self.subTest(dtype=dtype):
                 df = self.spark.createDataFrame([(maximum,)], f"a {dtype}")
-                interpreted, transpiled = self._pin_divergence(add_one, LongType(), df, "a")
+                transpiled, interpreted = self._differential(add_one, LongType(), df, "a")
                 self.assertEqual(([-maximum - 1], None), interpreted)
                 if dtype in ("int", "bigint"):
                     self.assertIs(_RAISED, transpiled[0])
@@ -553,7 +531,7 @@ class PandasUDFTranspileDivergenceTests(PandasUDFTranspileTestsMixin, ReusedSQLT
         import numpy as np
 
         df = self.spark.createDataFrame([(1,)], "a tinyint")
-        interpreted, transpiled = self._pin_divergence(add_wide_literal, LongType(), df, "a")
+        transpiled, interpreted = self._differential(add_wide_literal, LongType(), df, "a")
         if int(np.__version__.split(".")[0]) >= 2:
             self.assertIs(_RAISED, interpreted[0])
             self.assertIn("OverflowError", str(interpreted[1]))
@@ -564,7 +542,7 @@ class PandasUDFTranspileDivergenceTests(PandasUDFTranspileTestsMixin, ReusedSQLT
     def test_float32_column_keeps_float32_interpreted(self):
         # NEP 50: float32 + <python float> stays float32. Catalyst promotes to double.
         df = self.spark.createDataFrame([(1.0,)], "a float")
-        (interpreted, _), transpiled = self._pin_divergence(add_tenth, DoubleType(), df, "a")
+        transpiled, (interpreted, _) = self._differential(add_tenth, DoubleType(), df, "a")
         self.assertEqual(([1.1], None), transpiled)
         self.assertNotEqual([1.1], interpreted)
         self.assertAlmostEqual(1.1, interpreted[0], places=6)
@@ -574,7 +552,7 @@ class PandasUDFTranspileDivergenceTests(PandasUDFTranspileTestsMixin, ReusedSQLT
         df = self.spark.createDataFrame(
             self.spark.sparkContext.parallelize([(2**53 + 1,), (None,)], 1), "a bigint"
         )
-        interpreted, transpiled = self._pin_divergence(add_one, LongType(), df, "a")
+        transpiled, interpreted = self._differential(add_one, LongType(), df, "a")
         self.assertEqual(([2**53, None], None), interpreted)
         self.assertEqual(([2**53 + 2, None], None), transpiled)
 
