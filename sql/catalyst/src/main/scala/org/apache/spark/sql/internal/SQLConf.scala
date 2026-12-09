@@ -5340,7 +5340,7 @@ object SQLConf {
         "input may stop advancing its watermark, but another input can still advance the " +
         "global watermark under the max policy. A state format 4 join can need a new " +
         "checkpoint when its indexed field changes.")
-      .version("4.5.0")
+      .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(true)
@@ -7588,7 +7588,7 @@ object SQLConf {
       .doc("Allow PropagateEmptyRelation to remove the empty children of a streaming Union, " +
         "such as a source without data in a micro-batch. This flag is to restore prior " +
         "behavior for streaming queries whose checkpoint was written with it.")
-      .version("4.5.0")
+      .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -7600,7 +7600,7 @@ object SQLConf {
         "join below a streaming Union, which plans one stateful join per Union child. This " +
         "flag restores the prior behavior: a streaming query restarted from a checkpoint " +
         "written before this flag existed reads it as true.")
-      .version("4.5.0")
+      .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)

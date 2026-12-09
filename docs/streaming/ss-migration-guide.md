@@ -36,62 +36,6 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   to start with fresh state, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`
   to bypass these schema compatibility errors for the query.
 
-- Since Spark 4.5, a watermark defined on a window column, such as
-  `df.select(window($"time", "10 minutes").as("w")).withWatermark("w", "10 minutes")`, tracks the
-  end of the window, and `dropDuplicatesWithinWatermark` keeps a key until the end of its window
-  plus the delay. The end of the window is the first field named `end`; `withWatermark` requires it
-  to be a timestamp for a struct column. By default, state eviction also reads that field instead of
-  the second field of the struct. With stream-stream join state format 4, a watermarked struct whose
-  `end` field is not second or that has more than 64 fields can have a different time index after an
-  upgrade with the default setting or a change to the flag. A NULL `end` can also change its index
-  on upgrade or after a flag change. Rows kept under an old index may no longer match; restart
-  the join from a new checkpoint. State format 4 now keeps a row whose `end` is NULL, as formats 2
-  and 3 do.
-  Previously, format 4 could index it at time 0 and evict it in the micro-batch that stored it.
-  The watermark and expiry previously used the internal layout of the
-  window struct instead of its end. That gave a meaningless time
-  near 1970, so the watermark and event time statistics in `StreamingQueryProgress` stayed near
-  1970: state was not evicted, append mode aggregations did not emit, and late rows were not
-  dropped. With the `max` multiple watermark policy and another watermarked input, the window
-  input's watermark now counts. The global watermark can move ahead, so more rows of the other
-  inputs can be dropped as late. The shift is at most the window length only when the inputs have
-  the same delay and latest event time. For `dropDuplicatesWithinWatermark` on a window column
-  derived from a watermarked timestamp column, keys were removed at the end of each micro-batch, so
-  duplicates in later micro-batches were emitted; they are now dropped. Existing queries use the end
-  of the window after a restart: the first micro-batch after the restart computes the watermark from
-  the latest window end minus the delay, and the next micro-batch uses it. Rows older than that are
-  then dropped as late, windows kept in state are emitted and evicted, and event time timers and
-  timeouts fire. Keys that `dropDuplicatesWithinWatermark` kept before the upgrade expire at that
-  point too, so a later duplicate of such a key is emitted once more. To keep the previous behavior,
-  set `spark.sql.streaming.watermark.readWindowEnd` to `false` before the query first runs with the
-  fix. The conf is not recorded in the checkpoint. Changing it later does not move an advanced
-  watermark back. The window input may stop advancing its watermark, so append mode aggregations and
-  event time timers may stop making progress; with the `max` policy, another input can still advance
-  the global watermark. A `dropDuplicatesWithinWatermark` key keeps its stored expiry, so duplicates
-  depend on that expiry and the global watermark after the flag changes.
-
-- Since Spark 4.5, a new streaming query plans a stream-stream join over a streaming union as
-  one join. Earlier versions planned one join per union input for a left semi join, and, with
-  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, for an inner or left outer join whose
-  right side is broadcast. Each of those joins keeps its own state, so the query could fail
-  with `CANNOT_LOAD_STATE_STORE` when the number of joins changed between micro-batches or
-  restarts, for example when an input had no data in a micro-batch.
-  - Watermarks: as for other stateful operators over a union, the union's columns carry the
-    watermark definition of the first union input only. So when the first input has a watermark,
-    the join drops late rows of every union input by the query's watermark, even rows of an input
-    without its own watermark. When the first input has no watermark, late rows are not dropped,
-    and unless the watermark of the other side is on a join key, the join evicts no state, even
-    for inputs that have a watermark. To bound the state, put an input that has a watermark
-    first in the union. A watermark on the union itself works only when no union input has one.
-  - Shuffles: union inputs that are already partitioned on the join keys, for example because
-    they were aggregated or deduplicated on those keys, are shuffled again with the other inputs.
-  - To keep one join per union input for a new query, set
-    `spark.sql.optimizer.canPushStatefulJoinThroughStreamingUnion` to `true` before starting it.
-  - Queries restarted from checkpoints written by earlier Spark versions keep their previous
-    behavior, including the cases above in which the number of joins can change, and
-    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
-    the single join for such a query, start it from a new checkpoint location.
-
 - Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
   batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,
   padded with NULLs, when it comes from a side the join preserves, and drops it otherwise. This
@@ -161,14 +105,59 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
+- Since Spark 4.4, a watermark defined on a window column, such as
+  `df.select(window($"time", "10 minutes").as("w")).withWatermark("w", "10 minutes")`, tracks the
+  end of the window, and `dropDuplicatesWithinWatermark` keeps a key until the end of its window
+  plus the delay. The end of the window is the first field named `end`; `withWatermark` requires it
+  to be a timestamp for a struct column. State eviction also reads that field instead of
+  the second field of the struct. With stream-stream join state format 4, a watermarked struct whose
+  `end` field is not second or that has more than 64 fields can have a different time index after an
+  upgrade. A NULL `end` can also change its index on upgrade. Rows kept under an old index may no
+  longer match; restart the join from a new checkpoint. State format 4 now keeps a row whose `end`
+  is NULL, as formats 2 and 3 do.
+  Previously, format 4 could index it at time 0 and evict it in the micro-batch that stored it.
+  The watermark and expiry previously used the internal layout of the
+  window struct instead of its end. That gave a meaningless time
+  near 1970, so the watermark and event time statistics in `StreamingQueryProgress` stayed near
+  1970: state was not evicted, append mode aggregations did not emit, and late rows were not
+  dropped. With the `max` multiple watermark policy and another watermarked input, the window
+  input's watermark now counts. The global watermark can move ahead, so more rows of the other
+  inputs can be dropped as late. The shift is at most the window length only when the inputs have
+  the same delay and latest event time. For `dropDuplicatesWithinWatermark` on a window column
+  derived from a watermarked timestamp column, keys were removed at the end of each micro-batch, so
+  duplicates in later micro-batches were emitted; they are now dropped. Existing queries use the end
+  of the window after a restart: the first micro-batch after the restart computes the watermark from
+  the latest window end minus the delay, and the next micro-batch uses it. Rows older than that are
+  then dropped as late, windows kept in state are emitted and evicted, and event time timers and
+  timeouts fire. Keys that `dropDuplicatesWithinWatermark` kept before the upgrade expire at that
+  point too, so a later duplicate of such a key is emitted once more.
+
+- Since Spark 4.4, a new streaming query plans a stream-stream join over a streaming union as
+  one join. Earlier versions planned one join per union input for a left semi join, and, with
+  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, for an inner or left outer join whose
+  right side is broadcast. Each of those joins keeps its own state, so the query could fail
+  with `CANNOT_LOAD_STATE_STORE` when the number of joins changed between micro-batches or
+  restarts, for example when an input had no data in a micro-batch.
+  - Watermarks: as for other stateful operators over a union, the union's columns carry the
+    watermark definition of the first union input only. So when the first input has a watermark,
+    the join drops late rows of every union input by the query's watermark, even rows of an input
+    without its own watermark. When the first input has no watermark, late rows are not dropped,
+    and unless the watermark of the other side is on a join key, the join evicts no state, even
+    for inputs that have a watermark. To bound the state, put an input that has a watermark
+    first in the union. A watermark on the union itself works only when no union input has one.
+  - Shuffles: union inputs that are already partitioned on the join keys, for example because
+    they were aggregated or deduplicated on those keys, are shuffled again with the other inputs.
+  - Queries restarted from checkpoints written by earlier Spark versions keep their previous
+    behavior, including the cases above in which the number of joins can change, and
+    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
+    the single join for such a query, start it from a new checkpoint location.
+
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
   can retain watermarked timestamp columns even when they are not selected. This applies when
   the optimizer sees no unexpanded CTEs, the join condition contains only equality keys after
   predicate pushdown, and each input has at most one watermarked column, which must be a
   timestamp. Eligible joins use the timestamps to filter late input rows and store them in join
   state. Checkpoints from earlier Spark versions keep their previous behavior.
-  To keep the previous behavior for a new query, set
-  `spark.sql.streaming.join.preserveEventTimeColumns.enabled` to `false` before starting it.
   On restart, editing the join condition or a filter that compares the two inputs can change
   whether the join qualifies and which columns it stores. An incompatible schema can fail
   with `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` or
@@ -193,12 +182,14 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   watermark, such a query failed at its first micro-batch. With a watermark on the as-of column, it
   ran, but held back rows for the watermark, dropped late rows, and never emitted some rows, such as
   the unmatched rows of a left join. Now it emits each row in the micro-batch that reads the row,
-  including late rows. As a result, an existing query with a watermark fails to restart with
+  including late rows. As a result, such a query with a watermark that was started before Spark 4.4
+  fails to restart from its checkpoint with
   `STREAMING_STATEFUL_OPERATOR_NOT_MATCH_IN_STATE_METADATA`. To recover, use a new checkpoint
-  location, or set `spark.sql.legacy.asOfJoin.rewriteStreamingLeftToSubquery` to `true` before
-  building the query to restore the previous behavior. The join keys are also checked during
-  analysis as for the sort-merge as-of join. For example, a key that does not reference its own
-  input fails with `AS_OF_JOIN.KEY_REFERENCE`.
+  location. To restart it from that checkpoint instead, set
+  `spark.sql.legacy.asOfJoin.rewriteStreamingLeftToSubquery` to `true` before building the query on
+  every restart, since the checkpoint does not record it. A new query does not need it. The join
+  keys are also checked during analysis as for the sort-merge as-of join. For example, a key that
+  does not reference its own input fails with `AS_OF_JOIN.KEY_REFERENCE`.
 
 - Since Spark 4.4, a DataFrame as-of join on column names, such as PySpark `DataFrame._joinAsOf`
   with `on` set to column names, returns one column per name when both of its sides are batch
