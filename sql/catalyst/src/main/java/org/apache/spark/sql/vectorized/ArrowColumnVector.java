@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.vectorized;
 
+import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.vector.*;
 import org.apache.arrow.vector.complex.*;
 import org.apache.arrow.vector.holders.NullableIntervalMonthDayNanoHolder;
@@ -27,6 +28,7 @@ import org.apache.spark.SparkUnsupportedOperationException;
 import org.apache.spark.annotation.DeveloperApi;
 import org.apache.spark.sql.util.ArrowUtils;
 import org.apache.spark.sql.types.*;
+import org.apache.spark.unsafe.Platform;
 import org.apache.spark.unsafe.types.CalendarInterval;
 import org.apache.spark.unsafe.types.UTF8String;
 
@@ -49,6 +51,10 @@ public class ArrowColumnVector extends ColumnVector {
   @Override
   public int numNulls() {
     return accessor.getNullCount();
+  }
+
+  boolean hasNull(int rowId, int count) {
+    return accessor.hasNull(rowId, count);
   }
 
   @Override
@@ -220,6 +226,39 @@ public class ArrowColumnVector extends ColumnVector {
 
     final int getNullCount() {
       return vector.getNullCount();
+    }
+
+    final boolean hasNull(int rowId, int count) {
+      if (count == 0) {
+        return false;
+      }
+      ArrowBuf validity = vector.getValidityBuffer();
+      int end = rowId + count - 1;
+      int first = rowId >> 3;
+      int last = end >> 3;
+      validity.checkBytes(first, last + 1);
+      long address = validity.memoryAddress();
+      int firstMask = (0xFF << (rowId & 7)) & 0xFF;
+      int lastMask = 0xFF >> (7 - (end & 7));
+      if (first == last) {
+        int mask = firstMask & lastMask;
+        return (Platform.getByte(null, address + first) & mask) != mask;
+      }
+      if ((Platform.getByte(null, address + first) & firstMask) != firstMask) {
+        return true;
+      }
+      int i = first + 1;
+      for (; i + 8 <= last; i += 8) {
+        if (Platform.getLong(null, address + i) != -1L) {
+          return true;
+        }
+      }
+      for (; i < last; i++) {
+        if (Platform.getByte(null, address + i) != (byte) -1) {
+          return true;
+        }
+      }
+      return (Platform.getByte(null, address + last) & lastMask) != lastMask;
     }
 
     final void close() {
