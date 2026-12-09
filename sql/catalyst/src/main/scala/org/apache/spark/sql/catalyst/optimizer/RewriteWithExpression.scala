@@ -21,10 +21,12 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.planning.PhysicalAggregation
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Call, Command, CreateVariable, ExternalLookupJoin, LogicalPlan, MergeRows, PlanHelper, Project, ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, CURRENT_LIKE, WITH_EXPRESSION}
+import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
 
@@ -380,14 +382,21 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
 
   /**
    * Whether a definition in a lambda function is better substituted at each of its references than
-   * kept in a `With`: it is deterministic and not `expensive`, such as `x + 1`, while a Scala or
-   * Python UDF is `expensive`. A kept definition is `Unevaluable`, which stops
+   * kept in a `With`: it is deterministic, not `expensive` and calls no user-defined function, such
+   * as `x + 1`. Unlike a Scala or Python UDF, a Hive UDF or a DSv2 function, applied directly or
+   * through its magic method, is not `expensive`. A kept definition is `Unevaluable`, which stops
    * `EliminateOuterJoin`, `canEvaluateWithinJoin` and `ConvertToLocalRelation` from rewriting plans
    * that hold one. A substituted one is evaluated at each reference reached, and the copies
    * compound where `With`s nest. Purity is asked only through `deterministic`, as in
    * `canSubstitute`, so an `aes_encrypt` with no IV is duplicated too.
    */
-  private def isCheapToDuplicate(e: Expression): Boolean = e.deterministic && !e.expensive
+  private def isCheapToDuplicate(e: Expression): Boolean =
+    e.deterministic && !e.expensive && !e.exists {
+      case _: UserDefinedExpression => true
+      case i: StaticInvoke => i.scalarFunction.isDefined
+      case Invoke(Literal(_: ScalarFunction[_], _), _, _, _, _, _, _, _) => true
+      case _ => false
+    }
 
   /** `w` with the definitions `toInline` selects substituted at their references. */
   private def inlineDefs(w: With)(toInline: CommonExpressionDef => Boolean): Expression = {

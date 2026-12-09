@@ -22,6 +22,7 @@ import scala.collection.mutable
 import org.apache.spark.SparkException
 import org.apache.spark.rdd.{EmptyRDD, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.analysis.StoredExpressionFunctions
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CommonExpressionDef, Expression, ExpressionWithRandomSeed, InterpretedMutableProjection, Literal, NamedExpression, Unevaluable}
 import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation.hasUnevaluableExpr
 import org.apache.spark.sql.catalyst.plans.QueryPlan
@@ -100,10 +101,9 @@ case class UnionLoopExec(
     conf.getConf(SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION)
 
   /**
-   * `hasUnevaluableExpr`, except that a `With` definition is looked through to its child: `With`
-   * binds it to a cell and evaluates it there. `ConvertToLocalRelation` keeps the stricter check
-   * because a filter above the projection may remove a row before it is evaluated. Here the
-   * projection is the whole optimized plan of a level, which evaluates it on every row anyway.
+   * Looks through the `Unevaluable` marker on a `With` definition, whose child is evaluated by
+   * `With` itself. Only do this for a level's final projection. In `ConvertToLocalRelation`, a
+   * filter above the projection may still eliminate rows before their expressions run.
    */
   private def hasUnevaluableExprBesidesWith(expr: Expression): Boolean = {
     def check(e: Expression): Boolean = e match {
@@ -113,6 +113,10 @@ case class UnionLoopExec(
     }
     check(expr)
   }
+
+  // A nondeterministic expression can depend on its partition, and a UDF can need TaskContext.
+  private def requiresTaskContext(e: Expression): Boolean =
+    !e.deterministic || StoredExpressionFunctions.findUserDefinedFunctionCall(e).isDefined
 
   /**
    * This function executes the plan (optionally with appended limit node) and caches the result,
@@ -133,19 +137,24 @@ case class UnionLoopExec(
         (df, l.data.length.toLong)
       case Project(projectList, _: OneRowRelation) =>
         if (localRelationLimit != 0 && !projectList.exists(hasUnevaluableExprBesidesWith)) {
-          val projection = new InterpretedMutableProjection(projectList, Nil)
-          projection.initialize(0)
-          val local = LocalRelation(projectList.map(_.toAttribute),
-            Seq(projection(InternalRow.empty)))
+          val output = projectList.map(_.toAttribute)
+          val local = if (projectList.exists(hasUnevaluableExpr) &&
+              projectList.exists(requiresTaskContext)) {
+            // Materialize this single row on a task before reusing it in the recursive term.
+            LocalRelation.fromExternalRows(output, df.collect().toIndexedSeq)
+          } else {
+            val projection = new InterpretedMutableProjection(projectList, Nil)
+            projection.initialize(0)
+            LocalRelation(output, Seq(projection(InternalRow.empty)))
+          }
           (Dataset.ofRows(session, local), 1.toLong)
         } else {
           (df, 1.toLong)
         }
-      // `ConvertToLocalRelation` refuses a projection over a `LocalRelation` only for a `With`, so
-      // it is converted here as that rule would, instead of running a job.
+      // Convert a small level when `With` is the only blocker and its projection can run locally.
       case Project(projectList, l: LocalRelation)
-          if projectList.exists(hasUnevaluableExpr) &&
-            !projectList.exists(hasUnevaluableExprBesidesWith) =>
+          if l.data.length <= localRelationLimit && projectList.exists(hasUnevaluableExpr) &&
+            !projectList.exists(e => hasUnevaluableExprBesidesWith(e) || requiresTaskContext(e)) =>
         val freshProjectList = projectList.map(
           _.freshCopyIfContainsStatefulExpression().asInstanceOf[NamedExpression])
         val projection = new InterpretedMutableProjection(freshProjectList, l.output)

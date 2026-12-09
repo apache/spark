@@ -27,7 +27,8 @@ import org.apache.hadoop.io.{LongWritable, Text}
 import org.apache.hadoop.mapreduce.lib.input.{TextInputFormat => NewTextInputFormat}
 import org.scalatest.matchers.should.Matchers._
 
-import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException}
+import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException,
+  TaskContext}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.UpdateFieldsBenchmark._
 import org.apache.spark.sql.catalyst.expressions.{GetStructField, InSet, Literal, NamedExpression,
@@ -1223,13 +1224,47 @@ class ColumnExpressionSuite extends SharedSparkSession {
     }
   }
 
+  gridTest("SPARK-62323: a recursive CTE evaluates a task-dependent UDF in a task")(
+      Seq("anchor", "step")) { location =>
+    withUserDefinedFunction("task_only_inc" -> true) {
+      spark.udf.register("task_only_inc", (i: Int) => {
+        require(TaskContext.get() != null)
+        i + 1
+      })
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
+        SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+        SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key -> "100") {
+        val lambda = "x -> IF(x > 0, nullif(task_only_inc(x), 0), 0)"
+        val anchor = if (location == "anchor") {
+          s"transform(array(1, 2), $lambda)"
+        } else {
+          "array(1, 2)"
+        }
+        val step = if (location == "anchor") "arr" else s"transform(arr, $lambda)"
+        val query =
+          s"""WITH RECURSIVE r(n, arr) AS (
+             |  SELECT 1, $anchor
+             |  UNION ALL
+             |  SELECT n + 1, $step FROM r WHERE n < 3)
+             |SELECT * FROM r""".stripMargin
+        val expected = (1 to 3).map { n =>
+          val increase = if (location == "anchor") 1 else n - 1
+          Row(n, Seq(1 + increase, 2 + increase))
+        }
+        checkAnswer(spark.sql(query), expected)
+      }
+    }
+  }
+
   test("SPARK-62323: a recursive CTE level that holds a With runs no extra job") {
     // `ConvertToLocalRelation` refuses a level's projection that holds a `With`, and
     // `UnionLoopExec` converts it instead, so the query runs as many jobs as without NULLIF.
-    def jobsAndRows(step: String): (Int, Seq[Row]) = {
+    def jobsAndRows(
+        step: String,
+        anchor: String = "SELECT 1, array(1, 2, 3)"): (Int, Seq[Row]) = {
       val query =
         s"""WITH RECURSIVE r(n, arr) AS (
-           |  SELECT 1, array(1, 2, 3)
+           |  $anchor
            |  UNION ALL
            |  SELECT n + 1, transform(arr, x -> $step) FROM r WHERE n < 5)
            |SELECT * FROM r""".stripMargin
@@ -1248,15 +1283,29 @@ class ColumnExpressionSuite extends SharedSparkSession {
       }
     }
     withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
-      SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+      SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key -> "100") {
       // `array_join` is expensive, so the definition keeps its `With`; for a one-digit `x` the
       // step adds 1, as the plain one does.
-      val (jobs, rows) =
-        jobsAndRows("nullif(x + length(array_join(array(cast(x as string)), '-')), 0)")
+      val step = "nullif(x + length(array_join(array(cast(x as string)), '-')), 0)"
+      val (jobs, rows) = jobsAndRows(step)
       val (plainJobs, plainRows) = jobsAndRows("x + 1")
       assert(rows == plainRows)
       assert(rows.last == Row(5, Seq(5, 6, 7)))
       assert(jobs == plainJobs, s"$jobs jobs with NULLIF, $plainJobs without")
+
+      val anchor = "SELECT * FROM VALUES (1, array(1, 2)), (1, array(2, 3))"
+      val limit = SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key
+      val (localJobs, localRows) = withSQLConf(limit -> "2") {
+        jobsAndRows(step, anchor)
+      }
+      val (distributedJobs, distributedRows) = withSQLConf(limit -> "1") {
+        jobsAndRows(step, anchor)
+      }
+      assert(distributedRows.toSet == localRows.toSet)
+      assert(distributedRows.length == localRows.length)
+      assert(distributedJobs > localJobs,
+        s"$distributedJobs jobs above the row limit, $localJobs at the limit")
     }
   }
 

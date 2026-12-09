@@ -28,15 +28,16 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
-import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
+import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{CreateVariable, DefaultValueExpression, DeleteFromTable, ExternalLookupCacheOptions, ExternalLookupJoin, LocalRelation, LogicalPlan, MergeRows, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.catalog.{DefaultCatalogManager, Identifier}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
+import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DateType, IntegerType, StringType, StructType, TimestampNTZType, TimestampType, TimeType}
+import org.apache.spark.sql.types.{DataType, DateType, IntegerType, ObjectType, StringType, StructType, TimestampNTZType, TimestampType, TimeType}
 
 class RewriteWithExpressionSuite extends PlanTest {
 
@@ -846,6 +847,24 @@ class RewriteWithExpressionSuite extends PlanTest {
     comparePlans(
       Optimizer.execute(select(transform(arr, With(invoked) { case Seq(ref) => ref * ref }))),
       select(transform(arr, invoked * invoked)))
+
+    // A user-defined function that is deterministic and not expensive keeps its `With`, whether it
+    // is a `UserDefinedExpression`, such as a Hive UDF, or a DSv2 function's magic method.
+    val identity = new ScalarFunction[Integer] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "identity"
+      override def produceResult(input: InternalRow): Integer = input.getInt(0)
+    }
+    val applied = ApplyFunctionExpression(identity, Seq(a))
+    val staticMagic = StaticInvoke(classOf[java.lang.Math], IntegerType, "abs", Seq(a),
+      Seq(IntegerType), scalarFunction = Some(identity))
+    val magic = Invoke(Literal.create(identity, ObjectType(identity.getClass)), "invoke",
+      IntegerType, Seq(a), Seq(IntegerType))
+    Seq(applied, staticMagic, magic).foreach { udf =>
+      val keptUdf = select(transform(arr, With(udf) { case Seq(ref) => ref * ref }))
+      comparePlans(Optimizer.execute(keptUdf), keptUdf)
+    }
 
     // A `With` in a conditional branch of an always-evaluated argument is left for the main
     // rewrite to hoist where it can, not duplicated here.
