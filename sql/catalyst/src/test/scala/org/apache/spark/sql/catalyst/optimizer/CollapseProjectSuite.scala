@@ -21,7 +21,7 @@ import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, Collate, CreateArray, Expression, GetArrayItem, Literal, PythonUDF, Rand, ResolvedCollation, Substring, UpdateFields}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Collate, CreateArray, CreateNamedStruct, Expression, GetArrayItem, GetStructField, If, IsNull, Literal, PythonUDF, Rand, ResolvedCollation, Substring, UpdateFields}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -376,5 +376,28 @@ class CollapseProjectSuite extends PlanTest {
     val nonCheap = Substring(col, Literal(1), Literal(5))
     assert(!CollapseProject.isCheap(nonCheap))
     assert(!CollapseProject.isCheap(Collate(nonCheap, ResolvedCollation("UTF8_LCASE"))))
+  }
+
+  test("SPARK-62638: collapse project with a NULL-guarded struct") {
+    val structRelation = LocalRelation($"s".struct($"x".int, $"y".int), $"a".int)
+    val Seq(s, a) = structRelation.output
+    val x = GetStructField(s, 0, Some("x"))
+    val rebuilt = CreateNamedStruct(Seq(Literal("x"), x, Literal("a_plus_1"), a + 1))
+    val guarded = If(IsNull(s), Literal(null, rebuilt.dataType), rebuilt)
+    val baseQuery = structRelation.select(guarded.as("struct"))
+
+    // Can collapse as there is only one non-cheap access: `struct`. `struct.x` reads `s.x`
+    // under the guard, which SimplifyConditionals later drops.
+    val query1 = baseQuery.select($"struct".getField("x"), $"struct").analyze
+    val optimized1 = Optimize.execute(query1)
+    val expected1 = structRelation
+      .select(If(IsNull(s), Literal(null, IntegerType), x).as("struct.x"), guarded.as("struct"))
+      .analyze
+    comparePlans(optimized1, expected1)
+
+    // Cannot collapse as there are two non-cheap accesses: `struct.a_plus_1` and `struct`
+    val query2 = baseQuery.select($"struct".getField("a_plus_1"), $"struct").analyze
+    val optimized2 = Optimize.execute(query2)
+    comparePlans(optimized2, query2)
   }
 }
