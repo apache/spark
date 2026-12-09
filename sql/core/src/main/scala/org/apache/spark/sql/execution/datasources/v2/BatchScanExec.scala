@@ -209,8 +209,8 @@ case class BatchScanExec(
             sparkContext, filteredPartitions, readerFactory, supportsColumnar, customMetrics,
             checkedOutputWidth, aggregate.execute(), bloomPartitions,
             aggregate.output.indexWhere(_.exprId == filter.bloomFilter.exprId),
-            (storageFilterCondition.toSeq :+ filter.check).reduce(And),
-            filter.bloomFilter, scanOutput, longMetric("numSkippedSplits")))
+            storageFilterCondition, filter.check, filter.bloomFilter, scanOutput,
+            longMetric("numSkippedSplits")))
         case _ if filteredPartitions.isEmpty => None
         case _ =>
           logWarning("Reading a scan without its per-partition bloom filters, since the " +

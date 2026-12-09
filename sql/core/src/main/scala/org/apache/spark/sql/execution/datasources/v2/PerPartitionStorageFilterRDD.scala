@@ -24,7 +24,7 @@ import scala.collection.mutable
 import org.apache.spark.{Dependency, NarrowDependency, Partition, SparkContext, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, Literal, Or}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, Expression, Literal, Or}
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReaderFactory, StorageFilterRequest}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.connector.{StorageFilterImpl, StorageFilterRequestImpl}
@@ -40,13 +40,15 @@ private class PerPartitionStorageFilterPartition(
 
 /**
  * The [[DataSourceRDD]] of a [[BatchScanExec]] with a per-partition bloom filter. The readers of
- * each split get `condition` once for each bloom filter of the split's partitions of `blooms`, with
- * that bloom filter in place of `bloomFilter`, and the copies ORed. Splits of one key have the
- * same partitions of `blooms`, so a task that reads those splits one after another reads them
- * once.
+ * each split get `storageFilterCondition` ANDed with `check` once for each bloom filter of the
+ * split's partitions of `blooms`, with that bloom filter in place of `bloomFilter`, and the copies
+ * ORed. Splits of one key have the same partitions of `blooms`, so a task that reads those splits
+ * one after another reads them once.
  *
  * @param bloomPartitions for each split, the partitions of `blooms` that report its key
  * @param bloomOrdinal the position of the bloom filter column in the rows of `blooms`
+ * @param storageFilterCondition the other storage filters of the scan, ANDed
+ * @param check the check of a row against `bloomFilter`
  */
 private class PerPartitionStorageFilterRDD(
     sc: SparkContext,
@@ -58,7 +60,8 @@ private class PerPartitionStorageFilterRDD(
     @transient private val blooms: RDD[InternalRow],
     @transient private val bloomPartitions: Array[Array[Int]],
     bloomOrdinal: Int,
-    condition: Expression,
+    storageFilterCondition: Option[Expression],
+    check: Expression,
     bloomFilter: Attribute,
     scanOutput: Seq[Attribute],
     numSkippedSplits: SQLMetric)
@@ -121,14 +124,16 @@ private class PerPartitionStorageFilterRDD(
           .map(_.getBinary(bloomOrdinal))
           .toSeq
       }
-      // A row passes when one of the bloom filters keeps it, so each gets a copy of `condition`.
-      // With folding, the aggregate folds each to its own size, so they cannot merge into one.
+      // A row passes when one of the bloom filters keeps it, so each gets a copy of `check`, and
+      // the other storage filters come once, before them. With folding, the aggregate folds each
+      // bloom filter to its own size, so they cannot merge into one.
       Option.when(bytes.nonEmpty) {
-        val filter = bytes.map { bloom =>
-          condition.transformUp {
+        val checks = bytes.map { bloom =>
+          check.transformUp {
             case a: Attribute if a.exprId == bloomFilter.exprId => Literal(bloom, BinaryType)
           }
         }.reduce(Or)
+        val filter = (storageFilterCondition.toSeq :+ checks).reduce(And)
         StorageFilterRequestImpl(StorageFilterImpl(filter, scanOutput),
           checkedOutputWidth.isDefined)
       }

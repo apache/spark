@@ -271,7 +271,7 @@ object BloomFilterAggregate {
    * `BloomFilterFolding.foldableNumBits` rounds them within the max number of bits. It gets about
    * the number of hash functions that `fpp` needs, which a fold keeps. When `share`, an even share
    * of the items, overfills those bits for `fpp`, it gets the hash functions of `share` items
-   * instead, as it does without folding.
+   * instead.
    */
   def forFolding(
       child: Expression,

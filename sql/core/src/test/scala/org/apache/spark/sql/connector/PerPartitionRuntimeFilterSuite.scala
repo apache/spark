@@ -1433,18 +1433,21 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
           RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.01",
           RUNTIME_BLOOM_FILTER_PER_PARTITION_FOLD_ENABLED.key -> "true",
           LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "3",
+          CBO_ENABLED.key -> "false",
           RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS.key -> "1000") {
         withoutGlobalBloomFilter("dim") {
           checkAnswer(join(), expectedRows)
-          // Ids of bucket 1 that `dim` does not hold. About 1% of them pass the bloom filter of
-          // the group of 1 and 9. One bloom filter of all the ids at the size of the one of 5
-          // would keep all of them.
+          // Ids of bucket 1 that `dim` does not hold. About 1% of them pass the folded bloom
+          // filter of the group of 1, 9 and the 100 more ids, and none would pass it unfolded.
+          // One bloom filter of all of them at the size of the one of 5 would keep all of them.
           val present = Seq(1L, 5L, 9L) ++ more
           val absent = (0 until 1000).map(i => 100001L + 4 * i)
           val (_, _, probed) = factReadsOf(join(), probes = present ++ absent)
           val kept = probed.collect { case ("1", p) => p }
-          assert(kept.nonEmpty && kept.forall(p =>
-            present.forall(p.contains) && p.count(absent.contains[Any]) < 100), probed)
+          assert(kept.nonEmpty && kept.forall { p =>
+            val passed = p.count(absent.contains[Any])
+            present.forall(p.contains) && passed > 0 && passed < 100
+          }, probed)
         }
       }
     }

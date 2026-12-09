@@ -104,7 +104,7 @@ case class SizePerPartitionStorageFilters(
       def share(n: Long): Long = Math.ceilDiv(n, keys).max(1L)
       sizing.fpp match {
         // No partition key has more items than the whole creation side. `sizing.numItems` is its
-        // row count, or an estimate without one. The aggregate folds the result of each key.
+        // row count, or an estimate without one. The aggregate folds the result of each group.
         case Some(fpp) if sizing.folds =>
           BloomFilterAggregate.forFolding(_, sizing.numItems, share(sizing.numItems), fpp)
         case _ =>
