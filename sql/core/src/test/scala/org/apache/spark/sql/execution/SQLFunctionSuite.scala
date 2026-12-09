@@ -24,7 +24,8 @@ import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.SQLFunctionExpression
 import org.apache.spark.sql.catalyst.catalog.SQLFunction
-import org.apache.spark.sql.catalyst.expressions.{Explode, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Exists, Explode, Literal, SubExprUtils}
+import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -322,6 +323,52 @@ class SQLFunctionSuite extends SharedSparkSession {
           |""".stripMargin)
       checkAnswer(sql("SELECT bar()"), Row(8))
       checkAnswer(sql("SELECT bar(1)"), Row(2))
+    }
+  }
+
+  test("Outer aggregates in a HAVING subquery of an aggregation that calls a SQL function") {
+    // A SQL function call in the SELECT list or in the HAVING condition puts a Project between the
+    // HAVING Filter and the Aggregate. An aggregate of the outer query in a correlated subquery of
+    // the HAVING condition must still be resolved, so that every query returns the rows of the
+    // same query with its function calls written out.
+    withUserDefinedFunction("plus_one" -> true) {
+      sql("CREATE TEMPORARY FUNCTION plus_one(x INT) RETURNS INT RETURN x + 1")
+      val data = "VALUES (1, 10), (1, 20), (2, 30), (3, 40), (3, 50) AS data(k, v)"
+      val exists = "EXISTS (SELECT 1 FROM VALUES (15), (35) AS s(x) WHERE s.x > max(data.v))"
+      Seq(
+        // (query, the query with its function calls written out, result)
+        (s"SELECT k, plus_one(k) AS pk FROM $data GROUP BY k HAVING $exists",
+          s"SELECT k, k + 1 AS pk FROM $data GROUP BY k HAVING $exists",
+          Row(1, 2) :: Row(2, 3) :: Nil),
+        (s"SELECT k, count(*) AS cnt FROM $data GROUP BY k " +
+          s"HAVING plus_one(count(*)) > 2 AND $exists",
+          s"SELECT k, count(*) AS cnt FROM $data GROUP BY k HAVING count(*) + 1 > 2 AND $exists",
+          Row(1, 2) :: Nil)
+      ).foreach { case (query, writtenOut, expected) =>
+        checkAnswer(sql(writtenOut), expected)
+        checkAnswer(sql(query), expected)
+      }
+    }
+  }
+
+  test("Outer reference to a grouping expression in a HAVING subquery of an aggregation that " +
+    "calls a SQL function") {
+    // The SQL function call puts Projects between the HAVING Filter and the Aggregate, which carry
+    // the column k10 that the Aggregate computes as `k * 10`. The outer reference `data.k * 10` is
+    // pointed at k10, so the subquery must also record k10 as an outer attribute, so that column
+    // pruning keeps k10 when an enclosing query does not select it.
+    withUserDefinedFunction("plus_one" -> true) {
+      sql("CREATE TEMPORARY FUNCTION plus_one(x INT) RETURNS INT RETURN x + 1")
+      def query(item: String): String =
+        s"SELECT k FROM (SELECT k, k * 10 AS k10, plus_one(k) AS pk, $item AS r " +
+          "FROM VALUES (1, 10), (1, 20), (2, 30), (3, 40) AS data(k, v) " +
+          "GROUP BY k, k * 10 HAVING EXISTS " +
+          "(SELECT 1 FROM VALUES (10), (20) AS s(x) WHERE s.x = data.k * 10))"
+      checkAnswer(sql(query("count(*) * rand()")), Row(1) :: Row(2) :: Nil)
+      val df = sql(query("count(*) > 1"))
+      checkAnswer(df, Row(1) :: Row(2) :: Nil)
+      val exists = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+      assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
     }
   }
 
