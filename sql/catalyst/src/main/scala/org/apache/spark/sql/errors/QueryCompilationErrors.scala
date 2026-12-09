@@ -21,10 +21,10 @@ import java.util.Locale
 
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkException, SparkThrowable, SparkUnsupportedOperationException}
+import org.apache.spark.{SPARK_DOC_ROOT, SparkException, SparkIllegalArgumentException, SparkThrowable, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, FunctionIdentifier, InternalRow, QualifiedTableName, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, FunctionAlreadyExistsException, NamedRelation, NamespaceAlreadyExistsException, NoSuchFunctionException, NoSuchNamespaceException, NoSuchPartitionException, NoSuchTableException, Star, TableAlreadyExistsException, UnresolvedRegex}
+import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, FunctionAlreadyExistsException, NamedRelation, NamespaceAlreadyExistsException, NoSuchFunctionException, NoSuchNamespaceException, NoSuchPartitionException, NoSuchTableException, Star, TableAlreadyExistsException, UnresolvedPlanId, UnresolvedRegex}
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, InvalidUDFClassException}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, CreateMap, CreateStruct, Expression, GroupingID, NamedExpression, SortOrder, SpecifiedWindowFrame, WindowFrame, WindowFunction, WindowSpecDefinition}
@@ -32,13 +32,13 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AnyValue
 import org.apache.spark.sql.catalyst.plans.JoinType
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, InputParameter, Join, LogicalPlan, SerdeInfo, Window}
 import org.apache.spark.sql.catalyst.trees.{Origin, TreeNode}
-import org.apache.spark.sql.catalyst.util.{quoteIdentifier, ParseMode}
+import org.apache.spark.sql.catalyst.util.{quoteIdentifier, FileTypeColumnUsage, ParseMode}
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
-import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, UnboundFunction}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.LEGACY_CTE_PRECEDENCE_POLICY
+import org.apache.spark.sql.internal.StaticSQLConf
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.streaming.OutputMode
 import org.apache.spark.sql.types._
@@ -81,6 +81,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "index" -> index.toString,
         "numParams" -> numParams.toString)
     )
+  }
+
+  def charVarcharNotSupportedInPython(feature: String, dataType: String): Throwable = {
+    new AnalysisException(
+      errorClass = "CHAR_VARCHAR_NOT_SUPPORTED_IN_PYTHON",
+      messageParameters = Map("feature" -> feature, "data_type" -> dataType))
   }
 
   def positionalAndNamedArgumentDoubleReference(
@@ -249,6 +255,24 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "invalidValue" -> toSQLExpr(invalidValue)))
   }
 
+  def invalidParseSqlMode(mode: Expression): Throwable = {
+    invalidParameter("PARSE_SQL_MODE", "parse_sql", "mode", mode)
+  }
+
+  def cannotEvaluateParameterError(
+      functionName: String,
+      parameter: String,
+      invalidValue: Expression,
+      cause: Throwable): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_PARAMETER_VALUE.EVALUATION_ERROR",
+      messageParameters = Map(
+        "functionName" -> toSQLId(functionName),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" -> toSQLExpr(invalidValue)),
+      cause = Some(cause))
+  }
+
   def unorderablePivotColError(pivotCol: Expression): Throwable = {
     new AnalysisException(
       errorClass = "INCOMPARABLE_PIVOT_COLUMN",
@@ -327,6 +351,69 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "UNSUPPORTED_FEATURE.BIN_BY",
       messageParameters = Map.empty)
+  }
+
+  def gapFillNotSupportedError(): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.GAP_FILL",
+      messageParameters = Map.empty)
+  }
+
+  def interpolateFunctionNotSupportedError(funcName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
+      messageParameters = Map("funcName" -> toSQLId(funcName)))
+  }
+
+  def windowFunctionRequiresSingleOrderByError(
+      funcName: String,
+      count: Int,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY",
+      messageParameters = Map("funcName" -> toSQLId(funcName), "count" -> count.toString),
+      origin = origin)
+  }
+
+  def interpolateOrderByTypeMismatchError(
+      funcName: String,
+      orderBy: Expression,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "INTERPOLATE_ORDER_BY_TYPE_MISMATCH",
+      messageParameters = Map(
+        "funcName" -> toSQLId(funcName),
+        "orderBy" -> toSQLExpr(orderBy),
+        "orderByType" -> toSQLType(orderBy.dataType)),
+      origin = origin)
+  }
+
+  def interpolateTimestampNanosNotSupportedError(
+      funcName: String,
+      orderBy: Expression,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.INTERPOLATE_TIMESTAMP_NANOS",
+      messageParameters = Map(
+        "funcName" -> toSQLId(funcName),
+        "orderBy" -> toSQLExpr(orderBy),
+        "orderByType" -> toSQLType(orderBy.dataType)),
+      origin = origin)
+  }
+
+  def interpolateStreamingNotSupportedError(funcName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "INTERPOLATE_STREAMING_NOT_SUPPORTED",
+      messageParameters = Map("funcName" -> toSQLId(funcName)),
+      origin = origin)
+  }
+
+  def restrictedModeFeatureError(feature: String): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.SQL_RESTRICTED_MODE",
+      messageParameters = Map(
+        "feature" -> feature,
+        "config" -> toSQLConf(StaticSQLConf.RESTRICTED_MODE_ENABLED.key)))
   }
 
   def binByRequiresTopLevelColumnError(reference: Expression): Throwable = {
@@ -430,6 +517,17 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map(
         "colName" -> toSQLId(variantCol.name),
         "dataType" -> toSQLType(variantCol.dataType)
+      ),
+      origin = origin
+    )
+  }
+
+  def unsupportedSetOperationOnFileType(fileCol: Attribute, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.SET_OPERATION_ON_FILE_TYPE",
+      messageParameters = Map(
+        "colName" -> toSQLId(fileCol.name),
+        "dataType" -> toSQLType(fileCol.dataType)
       ),
       origin = origin
     )
@@ -987,10 +1085,11 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = aggregateExpr.origin)
   }
 
-  def cannotSpecifyWindowFrameError(prettyName: String): Throwable = {
+  def cannotSpecifyWindowFrameError(funcName: String, origin: Origin): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1035",
-      messageParameters = Map("prettyName" -> prettyName))
+      errorClass = "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+      messageParameters = Map("funcName" -> toSQLId(funcName)),
+      origin = origin)
   }
 
   def windowFrameNotMatchRequiredFrameError(
@@ -1021,6 +1120,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "_LEGACY_ERROR_TEMP_1040",
       messageParameters = Map("dt" -> dt.toString))
+  }
+
+  def duplicateAssignmentsError(nameList: String): Throwable = {
+    new AnalysisException(
+      errorClass = "DUPLICATE_ASSIGNMENTS",
+      messageParameters = Map("nameList" -> nameList))
   }
 
   def unresolvedVariableError(
@@ -1106,6 +1211,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("functionName" -> toSQLId(functionName)))
   }
 
+  /**
+   * The documentation root used by the `WRONG_NUM_ARGS.WITHOUT_SUGGESTION` error to point users
+   * at the SQL built-in functions reference (`<docroot>/sql-ref-functions.html`).
+   */
+  def sqlFunctionsDocumentationRoot: String = "https://spark.apache.org/docs/latest"
+
   def wrongNumArgsError(
       name: String,
       validParametersCount: Seq[Any],
@@ -1127,7 +1238,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
           "functionName" -> toSQLId(name),
           "expectedNum" -> expectedNumberOfParameters,
           "actualNum" -> actualNumber.toString,
-          "docroot" -> SPARK_DOC_ROOT))
+          "docroot" -> sqlFunctionsDocumentationRoot))
     } else {
       new AnalysisException(
         errorClass = "WRONG_NUM_ARGS.WITH_SUGGESTION",
@@ -1238,6 +1349,10 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def unsupportedBatchReadError(table: Table): Throwable = {
     unsupportedTableOperationError(table.name(), "batch scan")
+  }
+
+  def unsupportedTableOperationError(table: Table, operation: String): Throwable = {
+    unsupportedTableOperationError(table.name(), operation)
   }
 
   def unsupportedBatchWriteError(table: Table): Throwable = {
@@ -1372,8 +1487,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def cannotUsePreservedDatabaseAsCurrentDatabaseError(database: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1068",
-      messageParameters = Map("database" -> database))
+      errorClass = "CANNOT_USE_RESERVED_DATABASE_AS_CURRENT",
+      messageParameters = Map("database" -> toSQLId(database)))
   }
 
   def createExternalTableWithoutLocationError(): Throwable = {
@@ -1393,7 +1508,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def cannotRetrieveTableOrViewNotInSameDatabaseError(
       qualifiedTableNames: Seq[QualifiedTableName]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1072",
+      errorClass = "TABLES_OR_VIEWS_NOT_IN_SAME_DATABASE",
       messageParameters = Map("qualifiedTableNames" -> qualifiedTableNames.toString()))
   }
 
@@ -1427,6 +1542,17 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new FunctionAlreadyExistsException(func.nameParts)
   }
 
+  def cannotInstantiateFunctionClassError(
+      className: String, func: FunctionIdentifier, cause: Throwable): Throwable = {
+    new AnalysisException(
+      errorClass = "CANNOT_INSTANTIATE_FUNCTION_CLASS",
+      messageParameters = Map(
+        "className" -> className,
+        "functionName" -> toSQLId(func.toString),
+        "msg" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = Some(cause))
+  }
+
   def cannotLoadClassWhenRegisteringFunctionError(
       className: String, func: FunctionIdentifier): Throwable = {
     new AnalysisException(
@@ -1438,13 +1564,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def resourceTypeNotSupportedError(resourceType: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1079",
+      errorClass = "UNSUPPORTED_RESOURCE_TYPE_FOR_FUNCTION",
       messageParameters = Map("resourceType" -> resourceType))
   }
 
   def tableNotSpecifyDatabaseError(identifier: TableIdentifier): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1080",
+      errorClass = "TABLE_DATABASE_NOT_SPECIFIED",
       messageParameters = Map("identifier" -> identifier.toString))
   }
 
@@ -1456,7 +1582,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def partitionNotSpecifyLocationUriError(specString: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1082",
+      errorClass = "PARTITION_LOCATION_URI_NOT_SPECIFIED",
       messageParameters = Map("specString" -> specString))
   }
 
@@ -1952,6 +2078,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "operation" -> operation))
   }
 
+  def streamStreamJoinRepeatedTimeColumnError(
+      joinType: JoinType, comparison: Expression, column: Attribute): AnalysisException = {
+    new AnalysisException(
+      errorClass = "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN",
+      messageParameters = Map(
+        "joinType" -> joinType.toString,
+        "comparison" -> toSQLExpr(comparison),
+        "column" -> toSQLId(Seq(column.name))))
+  }
+
   def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable = {
     new AnalysisException(
       errorClass = "_LEGACY_ERROR_TEMP_1132",
@@ -2003,6 +2139,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       errorClass = "FAILED_TO_CREATE_PLAN_FOR_DIRECT_QUERY",
       messageParameters = Map("dataSourceType" -> dataSourceType),
       cause = Some(cause))
+  }
+
+  def nativeDataSourcePackageConflictError(name: String, packages: Seq[String]): Throwable = {
+    new AnalysisException(
+      errorClass = "NATIVE_DATA_SOURCE_PACKAGE_CONFLICT",
+      messageParameters = Map("name" -> name, "packages" -> packages.mkString(", ")))
   }
 
   def findMultipleDataSourceError(provider: String, sourceNames: Seq[String]): Throwable = {
@@ -2197,6 +2339,18 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "existingPartCols" -> existingPartCols))
   }
 
+  def fileStreamSinkPartitioningMismatchError(
+      tableName: String,
+      expectedPartCols: Seq[String],
+      recordedPartCols: Seq[String]): Throwable = {
+    new AnalysisException(
+      errorClass = "STREAMING_FILE_SINK_PARTITIONING_MISMATCH",
+      messageParameters = Map(
+        "tableName" -> tableName,
+        "expectedPartCols" -> expectedPartCols.mkString(", "),
+        "recordedPartCols" -> recordedPartCols.mkString(", ")))
+  }
+
   def mismatchedTableBucketingError(
       tableName: String,
       specifiedBucketString: String,
@@ -2225,6 +2379,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "_LEGACY_ERROR_TEMP_1165",
       messageParameters = Map.empty)
+  }
+
+  def specifyWriteOrderingNotAllowedWhenTableSchemaNotDefinedError(origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "SPECIFY_WRITE_ORDERING_IS_NOT_ALLOWED",
+      messageParameters = Map.empty,
+      origin = origin)
   }
 
   def bucketingColumnCannotBePartOfPartitionColumnsError(
@@ -2361,6 +2522,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "tableName" -> toSQLId(tableName),
         "capturedTableId" -> capturedTableId,
         "currentTableId" -> currentTableId))
+  }
+
+  def changelogChangedAfterAnalysis(
+      tableName: String,
+      changedProperties: Seq[String]): Throwable = {
+    new AnalysisException(
+      errorClass = "INCOMPATIBLE_TABLE_CHANGE_AFTER_ANALYSIS.CHANGELOG_METADATA_MISMATCH",
+      messageParameters = Map(
+        "tableName" -> toSQLId(tableName),
+        "changedProperties" -> changedProperties.mkString(", ")))
   }
 
   def columnsChangedAfterAnalysis(
@@ -2738,27 +2909,28 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def functionCannotProcessInputError(
-      unbound: UnboundFunction,
+      functionName: String,
       arguments: Seq[Expression],
       unsupported: UnsupportedOperationException): Throwable = {
     new AnalysisException(
       errorClass = "_LEGACY_ERROR_TEMP_1198",
       messageParameters = Map(
-        "unbound" -> unbound.name,
+        "unbound" -> functionName,
         "arguments" -> arguments.map(_.dataType.simpleString).mkString(", "),
         "unsupported" -> unsupported.getMessage),
       cause = Some(unsupported))
   }
 
   def v2FunctionInvalidInputTypeLengthError(
-      bound: BoundFunction,
-      args: Seq[Expression]): Throwable = {
+      functionName: String,
+      argsLength: Int,
+      inputTypesLength: Int): Throwable = {
     new AnalysisException(
       errorClass = "_LEGACY_ERROR_TEMP_1199",
       messageParameters = Map(
-        "bound" -> bound.name(),
-        "argsLen" -> args.length.toString,
-        "inputTypesLen" -> bound.inputTypes().length.toString))
+        "bound" -> functionName,
+        "argsLen" -> argsLength.toString,
+        "inputTypesLen" -> inputTypesLength.toString))
   }
 
   def cannotResolveColumnNameAmongAttributesError(
@@ -3008,6 +3180,24 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "UNSUPPORTED_FEATURE.PYTHON_UDF_IN_ON_CLAUSE",
       messageParameters = Map("joinType" -> toSQLStmt(joinType.sql)))
+  }
+
+  def useExternalUDFInJoinConditionUnsupportedError(joinType: JoinType): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.EXTERNAL_UDF_IN_ON_CLAUSE",
+      messageParameters = Map("joinType" -> toSQLStmt(joinType.sql)))
+  }
+
+  def externalUDFsDisabledError(config: String): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "UNSUPPORTED_FEATURE.EXTERNAL_UDF",
+      messageParameters = Map("config" -> toSQLConf(config)))
+  }
+
+  def externalUDFWithMultipleChildrenUnsupportedError(udf: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.EXTERNAL_UDF_WITH_MULTIPLE_CHILDREN",
+      messageParameters = Map("funcName" -> toSQLExpr(udf)))
   }
 
   def conflictingAttributesInJoinConditionError(
@@ -3670,6 +3860,18 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "dataType" -> column.dataType.catalogString))
   }
 
+  def invalidJdbcPartitionBoundError(
+      optionName: String,
+      value: String,
+      dataType: DataType): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "INVALID_JDBC_PARTITION_BOUND",
+      messageParameters = Map(
+        "option" -> toDSOption(optionName),
+        "value" -> toSQLConfVal(value),
+        "dataType" -> toSQLType(dataType)))
+  }
+
   def tableOrViewAlreadyExistsError(name: String): Throwable = {
     new AnalysisException(
       errorClass = "_LEGACY_ERROR_TEMP_1288",
@@ -4198,6 +4400,14 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "cond" -> toSQLExpr(cond)))
   }
 
+  def aggregationNotAllowedInMergeValue(actionName: String, aggExpr: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+      messageParameters = Map(
+        "actionName" -> actionName,
+        "aggExpr" -> toSQLExpr(aggExpr)))
+  }
+
   def defaultReferencesNotAllowedInDataSource(
       statementType: String, dataSource: String): Throwable = {
     new AnalysisException(
@@ -4500,6 +4710,49 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "docroot" -> SPARK_DOC_ROOT))
   }
 
+  def materializedCTEWithOuterReferenceError(reference: NamedExpression): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_WITH_OUTER_REFERENCE",
+      messageParameters = Map("colName" -> toSQLId(reference.name)),
+      origin = reference.origin)
+  }
+
+  def materializedCTEAlwaysInlinedError(cteName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_ALWAYS_INLINED",
+      messageParameters = Map("cteName" -> toSQLId(cteName)),
+      origin = origin)
+  }
+
+  def materializedCTEInCorrelatedSubqueryError(cteName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_CORRELATED_SUBQUERY",
+      messageParameters = Map("cteName" -> toSQLId(cteName)),
+      origin = origin)
+  }
+
+  def optionalReferenceInDmlNotSupportedError(statement: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
+      messageParameters = Map("context" -> toSQLStmt(statement)),
+      origin = origin)
+  }
+
+  def optionalReferenceInDdlNotSupportedError(clause: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DDL",
+      messageParameters = Map("context" -> toSQLStmt(clause)),
+      origin = origin)
+  }
+
+  def unusedSqlParameterValuesError(numMarkers: Int, numValues: Int): Throwable = {
+    new AnalysisException(
+      errorClass = "UNUSED_SQL_PARAMETER_VALUES",
+      messageParameters = Map(
+        "numMarkers" -> numMarkers.toString,
+        "numValues" -> numValues.toString))
+  }
+
   def ambiguousLateralColumnAliasError(name: String, numOfMatches: Int): Throwable = {
     new AnalysisException(
       errorClass = "AMBIGUOUS_LATERAL_COLUMN_ALIAS",
@@ -4560,6 +4813,80 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "NULLABLE_ROW_ID_ATTRIBUTES",
       messageParameters = Map("nullableRowIdAttrs" -> nullableRowIdAttrs.mkString(", ")))
+  }
+
+  private def columnSQLId(parts: Seq[String]): String =
+    if (parts.isEmpty) "<empty>" else toSQLId(parts)
+
+  private def columnSQLIds(columns: Seq[Seq[String]]): String =
+    columns.map(columnSQLId).mkString("[", ", ", "]")
+
+  def duplicateRequiredDataAttributeError(
+      connectorClass: String,
+      duplicateAttributes: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_DUPLICATE_REQUIRED_DATA_ATTRIBUTE",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "duplicateAttributes" -> columnSQLIds(duplicateAttributes)))
+  }
+
+  def metadataRequiredDataAttributeError(
+      connectorClass: String,
+      metadataAttributes: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_METADATA_REQUIRED_DATA_ATTRIBUTE",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "metadataAttributes" -> columnSQLIds(metadataAttributes)))
+  }
+
+  def nestedRequiredDataAttributeError(
+      connectorClass: String,
+      nestedAttributes: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_NESTED_REQUIRED_DATA_ATTRIBUTE",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "nestedAttributes" -> columnSQLIds(nestedAttributes)))
+  }
+
+  def requiredDataAttributesMissingUpdatedColumnsError(
+      connectorClass: String,
+      missingColumns: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_REQUIRED_DATA_ATTRIBUTES_MISSING_UPDATED_COLUMNS",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "missingColumns" -> columnSQLIds(missingColumns)))
+  }
+
+  def unknownRequiredDataAttributeError(
+      connectorClass: String,
+      unknownAttributes: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_UNKNOWN_REQUIRED_DATA_ATTRIBUTE",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "unknownAttributes" -> columnSQLIds(unknownAttributes)))
+  }
+
+  /**
+   * `columns` holds the name parts of each column with, when resolving it failed with an error
+   * instead of finding no column, that error's condition.
+   */
+  def undeclaredWriteRequirementColumnsError(
+      connectorClass: String,
+      columns: Seq[(Seq[String], Option[String])]): Throwable = {
+    val names = columns.map {
+      case (parts, Some(condition)) => s"${toSQLId(parts)} ($condition)"
+      case (parts, _) => columnSQLId(parts)
+    }
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_UNDECLARED_WRITE_REQUIREMENT_COLUMNS",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "columns" -> names.mkString("[", ", ", "]")))
   }
 
   def cannotRenameTableAcrossSchemaError(): Throwable = {
@@ -4680,6 +5007,19 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       None)
   }
 
+  def fullyPushedDataSourceRuntimeFilterAttributeNotFilterableError(
+      attribute: Array[String],
+      scanClass: String,
+      relationOutput: StructType): AnalysisException = {
+    invalidDataSourceRuntimeFilterAttributeError(
+      attribute,
+      "fullyPushedFilterAttributes()",
+      scanClass,
+      relationOutput,
+      "NOT_IN_FILTER_ATTRIBUTES",
+      None)
+  }
+
   private def invalidDataSourceRuntimeFilterAttributeError(
       attribute: Array[String],
       method: String,
@@ -4695,6 +5035,39 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "scanClass" -> scanClass,
         "relationOutput" -> toSQLType(relationOutput)),
       cause = cause)
+  }
+
+  def invalidExternalLookupHintError(
+      errorSubClass: String,
+      messageParameters: Map[String, String] = Map.empty): Throwable = {
+    new AnalysisException(
+      errorClass = s"INVALID_EXTERNAL_LOOKUP_HINT.$errorSubClass",
+      messageParameters = messageParameters)
+  }
+
+  def invalidExternalLookupOptionError(
+      option: String,
+      errorSubClass: String,
+      messageParameters: Map[String, String] = Map.empty): Throwable = {
+    invalidExternalLookupHintError(
+      errorSubClass, Map("option" -> toDSOption(option)) ++ messageParameters)
+  }
+
+  def unsupportedExternalLookupJoinError(
+      errorSubClass: String,
+      messageParameters: Map[String, String] = Map.empty): Throwable = {
+    new AnalysisException(
+      errorClass = s"EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.$errorSubClass",
+      messageParameters = messageParameters)
+  }
+
+  def invalidDataSourceExternalLookupError(
+      table: String,
+      errorSubClass: String,
+      messageParameters: Map[String, String] = Map.empty): Throwable = {
+    new AnalysisException(
+      errorClass = s"DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.$errorSubClass",
+      messageParameters = Map("table" -> toSQLFreeFormId(table)) ++ messageParameters)
   }
 
   def foundMultipleXMLDataSourceError(provider: String,
@@ -4718,7 +5091,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def invalidUDFClassError(invalidClass: String): Throwable = {
     new InvalidUDFClassException(
       errorClass = "_LEGACY_ERROR_TEMP_2450",
-      messageParameters = Map("invalidClass" -> invalidClass))
+      messageParameters = Map("clazz" -> invalidClass))
   }
 
   def cannotInstantiateHiveFunctionError(clazz: String, e: Throwable): Throwable = {
@@ -4786,6 +5159,14 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       errorClass = "CANNOT_RESOLVE_DATAFRAME_COLUMN",
       messageParameters = Map("name" -> toSQLExpr(e)),
       origin = e.origin
+    )
+  }
+
+  def subqueryPlanNotAttached(u: UnresolvedPlanId): Throwable = {
+    new AnalysisException(
+      errorClass = "CONNECT_INVALID_PLAN.SUBQUERY_PLAN_NOT_ATTACHED",
+      messageParameters = Map("planId" -> u.planId.toString),
+      origin = u.origin
     )
   }
 
@@ -5078,6 +5459,45 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "errors" -> errors.mkString("- ", "\n- ", "")))
   }
 
+  def unsupportedFileTypeError(): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FILE_TYPE",
+      messageParameters = Map.empty)
+  }
+
+  def fileTypeMissingQualifierError(colPath: Seq[String], dataType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "FILE_TYPE_MISSING_QUALIFIER",
+      messageParameters = Map("colName" -> toSQLId(colPath), "dataType" -> toSQLType(dataType)))
+  }
+
+  def fileTypeUnknownWriteError(colPaths: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "FILE_TYPE_UNKNOWN_WRITE",
+      messageParameters = Map("colNames" -> colPaths.map(toSQLId).mkString("[", ", ", "]")))
+  }
+
+  def fileTypeUnsupportedColumnUsageError(
+      colPath: Seq[String],
+      dataType: DataType,
+      usage: FileTypeColumnUsage): Throwable = {
+    new AnalysisException(
+      errorClass = s"FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.${usage.errorSubClass}",
+      messageParameters = Map("colName" -> toSQLId(colPath), "dataType" -> toSQLType(dataType)))
+  }
+
+  def fileTypeInRoutineSignatureUnsupportedQualifierError(routineName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
+      messageParameters = Map("routineName" -> routineName))
+  }
+
+  def fileTypeInRoutineSignatureUnsupportedMapKeyError(routineName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
+      messageParameters = Map("routineName" -> routineName))
+  }
+
   def unsupportedTimeTypeError(): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_TIME_TYPE",
@@ -5089,6 +5509,14 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       expr2: Expression): Throwable = {
     new AnalysisException(
       errorClass = "ASOF_JOIN_MATCH_CONDITION_TABLE_REFERENCE",
+      messageParameters = Map(
+        "refs1" -> toSQLExpr(expr1),
+        "refs2" -> toSQLExpr(expr2)))
+  }
+
+  def asOfJoinKeyReferenceError(expr1: Expression, expr2: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "AS_OF_JOIN.KEY_REFERENCE",
       messageParameters = Map(
         "refs1" -> toSQLExpr(expr1),
         "refs2" -> toSQLExpr(expr2)))
@@ -5111,5 +5539,18 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "STATEFUL_CHILDREN_NOT_SUPPORTED_IN_SEQUENTIAL_STREAMING_UNION",
       messageParameters = Map.empty)
+  }
+
+  def unresolvableCheckConstraintError(
+      constraintName: String,
+      condition: String,
+      cause: AnalysisException): Throwable = {
+    new AnalysisException(
+      errorClass = "UNRESOLVABLE_CHECK_CONSTRAINT",
+      messageParameters = Map(
+        "constraintName" -> constraintName,
+        "checkCondition" -> condition,
+        "cause" -> cause.getSimpleMessage),
+      cause = Some(cause))
   }
 }

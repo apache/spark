@@ -1,7 +1,6 @@
 ---
 layout: global
 title: XML Files
-displayTitle: XML Files
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -110,6 +109,13 @@ Data source options of XML can be set via:
       <td>(none)</td>
       <td>If specified, the entire XML record is parsed and stored as a single column of <code>VariantType</code> with the given column name, instead of being split into individual fields. When writing, if the schema consists solely of this column, the Variant value is written directly under the row tag.</td>
       <td>read/write</td>
+  </tr>
+
+  <tr>
+      <td><code>variantPrimitivesAsString</code></td>
+      <td><code>true</code> if <code>inferSchema</code> is <code>false</code>, otherwise <code>false</code></td>
+      <td>When reading into a <code>VARIANT</code> (see <code>singleVariantColumn</code>, or a <code>VariantType</code> column in the schema), stores element text, attribute values and value tags as strings holding their text from the input, instead of a type inferred from that text (boolean, long or decimal). For example, <code>007</code> is kept as the string <code>"007"</code> instead of the integer <code>7</code>. Surrounding spaces are still trimmed when <code>ignoreSurroundingSpaces</code> is enabled, and null values, including those matching <code>nullValue</code>, remain variant nulls. When the option is not set, values are kept as strings only if <code>inferSchema</code> is <code>false</code>; when it is set, it applies regardless of <code>inferSchema</code>, so set it to <code>false</code> to get inferred types with <code>inferSchema</code> set to <code>false</code>. XML built-in functions such as <code>from_xml</code> also observe this option.</td>
+      <td>read</td>
   </tr>
 
   <tr>
@@ -247,6 +253,12 @@ Data source options of XML can be set via:
     <td><code>none</code></td>
     <td>Compression codec to use when saving to file. This can be one of the known case-insensitive shortened names (none, bzip2, gzip, lz4, snappy and deflate). XML built-in functions ignore this option.</td>
     <td>write</td>
+  </tr>
+  <tr>
+    <td><code>decompression</code></td>
+    <td>(none)</td>
+    <td>Compression codec used to decompress the input files, instead of inferring it from each file name extension. This can be one of the known case-insensitive short names (<code>none</code>, <code>uncompressed</code>, <code>bzip2</code>, <code>deflate</code>, <code>gzip</code>, <code>lz4</code>, <code>snappy</code>, <code>zstd</code>, <code>zstandard</code> and <code>zst</code>) or a fully qualified Hadoop <code>CompressionCodec</code> class name. <code>none</code> and <code>uncompressed</code> read the files as-is, even when the file name carries a compression extension. The codec applies to every file read. When archive reading is enabled (<code>spark.sql.files.archive.reader.enabled</code>), setting it when the input includes an archive file (<code>.tar</code>, <code>.tar.gz</code>, <code>.tgz</code>, <code>.zip</code> or <code>.7z</code>) is not supported and fails the query. Unlike the write option <code>compression</code>, which is ignored on read, it does not affect writes. XML built-in functions ignore this option.</td>
+    <td>read</td>
   </tr>
   <tr>
     <td><code>indent</code></td>

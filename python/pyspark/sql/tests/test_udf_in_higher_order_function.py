@@ -20,7 +20,14 @@ import unittest
 from pyspark.errors import AnalysisException
 from pyspark.sql import functions as sf
 from pyspark.sql.functions import udf
-from pyspark.sql.types import ArrayType, DoubleType, IntegerType, StringType
+from pyspark.sql.types import (
+    ArrayType,
+    DoubleType,
+    IntegerType,
+    StringType,
+    TimestampNTZType,
+    TimestampType,
+)
 from pyspark.testing.sqlutils import ReusedSQLTestCase
 from pyspark.testing.utils import (
     assertDataFrameEqual,
@@ -152,6 +159,36 @@ class UDFInHigherOrderFunctionTestsMixin:
             df.select(sf.transform("values", lambda x: times_ten(-plus_one(x))).alias("r")),
             df.select(sf.transform("values", lambda x: (-(x + 1)) * 10).alias("r")),
         )
+        # Reads the index and the inner result, but not the element itself.
+        assertDataFrameEqual(
+            df.select(sf.transform("values", lambda x, i: times_ten(plus_one(x) + i)).alias("r")),
+            df.select(sf.transform("values", lambda x, i: ((x + 1) + i) * 10).alias("r")),
+        )
+
+    def test_nested_udf_two_levels_inside_composite_argument(self):
+        # `f(g(h(x)) + 1)`: the composite argument of `f` holds the lifted call `g(h(x))`, which
+        # itself holds the lifted call `h(x)`. `g(h(x))` must be substituted whole; a raw `g` left
+        # behind could not be lifted again over a nondeterministic `h` and failed at runtime.
+        import random
+
+        df = self.spark.createDataFrame([([1, 2, 3],)], "values array<int>")
+        plus_one = udf(lambda x: x + 1, IntegerType())
+        times_ten = udf(lambda x: x * 10, IntegerType())
+        # Nondeterministic, but returns its input unchanged so the expected result is known.
+        same = udf(lambda x: x + 0 * random.randint(0, 1), IntegerType()).asNondeterministic()
+
+        assertDataFrameEqual(
+            df.select(
+                sf.transform("values", lambda x: times_ten(plus_one(plus_one(x)) + 1)).alias("r")
+            ),
+            df.select(sf.transform("values", lambda x: ((x + 2) + 1) * 10).alias("r")),
+        )
+        assertDataFrameEqual(
+            df.select(
+                sf.transform("values", lambda x: times_ten(plus_one(same(x)) + 1)).alias("r")
+            ),
+            df.select(sf.transform("values", lambda x: ((x + 1) + 1) * 10).alias("r")),
+        )
 
     def test_udf_with_outer_column_argument(self):
         # A non-element argument must be broadcast to every element of its row.
@@ -249,6 +286,38 @@ class UDFInHigherOrderFunctionTestsMixin:
             ),
             [([3, 2, 1],), ([],), (None,)],
         )
+
+    def test_array_sort_with_nondeterministic_udf_key(self):
+        # A per-element key is computed once per element, even by a nondeterministic UDF, so that
+        # an element has the same key on either side of a comparison. With a draw per call, the
+        # comparator would be inconsistent and the sort could fail with "Comparison method
+        # violates its general contract!".
+        import random
+
+        # Nondeterministic, but returns its input negated so the expected order is known.
+        negate = udf(lambda x: -x + 0 * random.randint(0, 1), IntegerType()).asNondeterministic()
+        keep = udf(lambda x: x, IntegerType())
+        df = self.spark.createDataFrame([([3, 1, 2],)], "values array<int>")
+        assertDataFrameEqual(
+            df.select(
+                sf.array_sort("values", lambda a, b: keep(negate(a)) - keep(negate(b))).alias("r")
+            ),
+            [([3, 2, 1],)],
+        )
+
+        # A random key: any order is valid, but the sort must succeed and keep every element.
+        key = udf(lambda x: random.randint(0, 1_000_000), IntegerType()).asNondeterministic()
+        values = list(range(1000))
+        df = self.spark.createDataFrame([(values,)], "values array<int>")
+        row = df.select(
+            sf.array_sort(
+                "values",
+                lambda a, b: sf.when(key(a) < key(b), sf.lit(-1))
+                .when(key(a) > key(b), sf.lit(1))
+                .otherwise(sf.lit(0)),
+            ).alias("r")
+        ).collect()[0]
+        self.assertEqual(sorted(row["r"]), values)
 
     def test_array_sort_pairwise_comparator(self):
         # One UDF call receiving both elements has no per-element key, so the UDF is precomputed
@@ -353,6 +422,32 @@ class UDFInHigherOrderFunctionTestsMixin:
         ).collect()[0]
         # If the two calls were deduplicated, every element would be exactly 0.
         self.assertTrue(any(v != 0 for v in row["r"]), row["r"])
+
+    def test_deterministic_udf_over_nondeterministic_udf_calls_are_distinct(self):
+        # `keep` is deterministic, but each `keep(draw(x))` wraps its own independent draw, so the
+        # two sides must not be collapsed into one call compared with itself. The same holds when
+        # the calls are re-lifted out of a nested lambda.
+        import uuid
+
+        draw = udf(lambda x: uuid.uuid4().hex, StringType()).asNondeterministic()
+        keep = udf(lambda s: s, StringType())
+
+        df = self.spark.createDataFrame([([1, 2, 3],)], "values array<int>")
+        assertDataFrameEqual(
+            df.select(sf.transform("values", lambda x: keep(draw(x)) == keep(draw(x))).alias("r")),
+            [([False, False, False],)],
+        )
+
+        nested = self.spark.createDataFrame([([[1, 2], [3]],)], "values array<array<int>>")
+        assertDataFrameEqual(
+            nested.select(
+                sf.transform(
+                    "values",
+                    lambda a: sf.transform(a, lambda x: keep(draw(x)) == keep(draw(x))),
+                ).alias("r")
+            ),
+            [([[False, False], [False]],)],
+        )
 
     def test_fused_transforms_with_different_lengths(self):
         # SPARK-27052: two transforms over arrays of different per-row lengths and null layouts get
@@ -548,6 +643,80 @@ class UDFInHigherOrderFunctionTestsMixin:
                 native,
             )
 
+    def test_udf_in_nested_lambda_over_udf_result(self):
+        # SPARK-60509: in `transform(docs, d -> transform(tokenize(d), t -> normalize(t)))`,
+        # `tokenize(d)` is the inner function's argument, so it lifts one array level deep over
+        # `docs`, while `normalize` lifts two levels deep over `tokenize`'s result. The two must
+        # not be chained into one worker function, which would flatten `docs` two levels.
+        # Compared against the equivalent native expression for the row-at-a-time, pandas and
+        # Arrow flavors.
+        import pandas as pd
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        from pyspark.sql.functions import arrow_udf, pandas_udf
+
+        df = self.spark.createDataFrame(
+            [(["Hello World", "Foo"],), ([],), (None,), ([None, "A b"],)], "docs array<string>"
+        )
+
+        @pandas_udf(ArrayType(StringType()))
+        def tokenize_pandas(s: pd.Series) -> pd.Series:
+            return s.str.split(" ")
+
+        @pandas_udf(StringType())
+        def normalize_pandas(s: pd.Series) -> pd.Series:
+            return s.str.lower()
+
+        @arrow_udf(ArrayType(StringType()))
+        def tokenize_arrow(a: pa.Array) -> pa.Array:
+            return pc.split_pattern(a, " ")
+
+        @arrow_udf(StringType())
+        def normalize_arrow(a: pa.Array) -> pa.Array:
+            return pc.utf8_lower(a)
+
+        native = df.select(
+            sf.transform(
+                "docs", lambda d: sf.transform(sf.split(d, " "), lambda t: sf.lower(t))
+            ).alias("r")
+        )
+        for tokenize, normalize in (
+            (
+                udf(lambda d: None if d is None else d.split(" "), ArrayType(StringType())),
+                udf(lambda t: t.lower(), StringType()),
+            ),
+            (tokenize_pandas, normalize_pandas),
+            (tokenize_arrow, normalize_arrow),
+        ):
+            assertDataFrameEqual(
+                df.select(
+                    sf.transform(
+                        "docs", lambda d: sf.transform(tokenize(d), lambda t: normalize(t))
+                    ).alias("r")
+                ),
+                native,
+            )
+
+    def test_udf_in_nested_lambda_over_udf_result_of_array_element(self):
+        # SPARK-60509: as above, but the outer element is itself an array. A chained call would
+        # pass the leaves to `repeat` instead of each row; `a + a` also runs on an int, so the
+        # query would silently return wrong values rather than fail.
+        df = self.spark.createDataFrame(
+            [([[1, 2], [3]],), ([[], None],), (None,)], "values array<array<int>>"
+        )
+        repeat = udf(lambda a: None if a is None else a + a, ArrayType(IntegerType()))
+        plus_one = udf(lambda y: y + 1, IntegerType())
+
+        assertDataFrameEqual(
+            df.select(
+                sf.transform(
+                    "values", lambda row: sf.transform(repeat(row), lambda y: plus_one(y))
+                ).alias("r")
+            ),
+            [([[2, 3, 2, 3], [4, 4]],), ([[], None],), (None,)],
+        )
+
     def test_nested_lambda_with_nondeterministic_inner_argument_fails(self):
         # The inner iterated argument is nondeterministic, so the rewrite - which references it more
         # than once - would evaluate it independently and misalign the results. It must keep failing
@@ -714,6 +883,59 @@ class UDFInHigherOrderFunctionTestsMixin:
         # (1+1)+(2+1) + (3+1) = 9
         assertDataFrameEqual(grouped, [(9,)])
 
+    def test_udf_in_lambda_over_aggregate_result(self):
+        # Once lifted out of the lambda, the UDF reads the aggregate's result, so it must be
+        # evaluated above the aggregate. Below it, neither an aggregate function nor the grouped
+        # value of a grouping key exists, and the query failed at runtime.
+        df = self.spark.createDataFrame([(1, 1), (1, 2), (2, 3)], "k int, v int")
+        plus_one = udf(lambda x: x + 1, IntegerType())
+
+        assertDataFrameEqual(
+            df.groupBy("k").agg(
+                sf.sort_array(sf.transform(sf.collect_list("v"), lambda x: plus_one(x))).alias("r")
+            ),
+            [(1, [2, 3]), (2, [4])],
+        )
+        assertDataFrameEqual(
+            df.groupBy("k").agg(
+                sf.transform(sf.array(sf.sum("v")), lambda x: plus_one(x)).alias("r")
+            ),
+            [(1, [4]), (2, [4])],
+        )
+
+        arrays = self.spark.createDataFrame([([1, 2],), ([1, 2],), ([3],)], "values array<int>")
+        assertDataFrameEqual(
+            arrays.groupBy("values").agg(sf.transform("values", lambda x: plus_one(x)).alias("r")),
+            [([1, 2], [2, 3]), ([3], [4])],
+        )
+
+    def test_udf_in_lambda_in_outer_join_condition(self):
+        # A left outer join keeps a predicate over only its left side in the join condition. Once
+        # lifted, the UDF reads only the left side and is evaluated there, like a plain UDF.
+        left = self.spark.createDataFrame([(1, [1, 2]), (2, [3])], "k int, values array<int>")
+        right = self.spark.createDataFrame([(1, "a"), (2, "b")], "k int, v string")
+        plus_one = udf(lambda x: x + 1, IntegerType())
+
+        joined = left.join(
+            right,
+            (left.k == right.k) & sf.exists(left["values"], lambda x: plus_one(x) > 3),
+            "left_outer",
+        ).select(left.k, right.v)
+        assertDataFrameEqual(joined, [(1, None), (2, "b")])
+
+    def test_udf_in_lambda_in_inner_join_condition(self):
+        # The predicate reads both sides, so it stays in the join condition. Once lifted, the UDF
+        # reads only the left side and is evaluated there, as a plain one-side UDF is.
+        left = self.spark.createDataFrame([(1, [1, 2]), (2, [3])], "k int, values array<int>")
+        right = self.spark.createDataFrame([(1, 3), (2, 3), (2, 5)], "k int, t int")
+        plus_one = udf(lambda x: x + 1, IntegerType())
+
+        joined = left.join(
+            right,
+            (left.k == right.k) & sf.exists(left["values"], lambda x: plus_one(x) > right.t),
+        ).select(left.k, right.t)
+        assertDataFrameEqual(joined, [(2, 3)])
+
     def test_mixed_with_plain_python_udf(self):
         df = self.spark.createDataFrame([([1, 2],)], "values array<int>")
         plus_one = udf(lambda x: x + 1, IntegerType())
@@ -856,6 +1078,92 @@ class UDFInHigherOrderFunctionTestsMixin:
             df.select(sf.transform("values", lambda x: plus_one_arrow_iter(x)).alias("r")),
             [([2, 3, 4],), ([],), (None,), ([11, 21],), ([6],)],
         )
+
+    def test_scalar_arrow_udf_result_cast_is_safe(self):
+        # A lifted Arrow UDF casts its result to the declared type safely, as the same UDF does
+        # outside a lambda, whatever spark.sql.execution.pandas.convertToArrowArraySafely says
+        # (that setting applies to pandas UDFs and Arrow-optimized Python UDFs, not to Arrow
+        # UDFs). A value that does not fit the declared type raises instead of silently
+        # overflowing or being truncated.
+        from typing import Iterator
+
+        import pyarrow as pa
+
+        from pyspark.errors import PythonException
+        from pyspark.sql.functions import arrow_udf
+
+        conf = "spark.sql.execution.pandas.convertToArrowArraySafely"
+        df = self.spark.createDataFrame([([1, 2],)], "values array<long>")
+
+        @arrow_udf(IntegerType())
+        def add_max_int(a: pa.Array) -> pa.Array:
+            return pa.compute.add(a, 2147483647)
+
+        @arrow_udf(IntegerType())
+        def add_max_int_iter(it: Iterator[pa.Array]) -> Iterator[pa.Array]:
+            for a in it:
+                yield pa.compute.add(a, 2147483647)
+
+        @arrow_udf(IntegerType())
+        def add_half(a: pa.Array) -> pa.Array:
+            return pa.compute.add(a, 0.5)
+
+        # With the setting off, the same UDF raises outside a lambda, so the lifted one must raise
+        # too. The base Arrow UDF paths ignore the setting, so the outside query runs only here.
+        with self.sql_conf({conf: False}):
+            for f in [add_max_int, add_max_int_iter, add_half]:
+                with self.subTest(safecheck=False, udf=f.__name__):
+                    with self.assertRaisesRegex(PythonException, "RESULT_COLUMN_TYPES_MISMATCH"):
+                        df.select(f(df.values[0])).collect()
+                    with self.assertRaisesRegex(PythonException, "RESULT_COLUMN_TYPES_MISMATCH"):
+                        df.select(sf.transform("values", lambda x: f(x))).collect()
+        with self.sql_conf({conf: True}):
+            for f in [add_max_int, add_max_int_iter]:
+                with self.subTest(safecheck=True, udf=f.__name__):
+                    with self.assertRaisesRegex(PythonException, "RESULT_COLUMN_TYPES_MISMATCH"):
+                        df.select(sf.transform("values", lambda x: f(x))).collect()
+
+    def test_scalar_pandas_udf_result_cast_follows_setting(self):
+        # A lifted pandas UDF casts its result to the declared type as the same UDF does outside
+        # a lambda, following spark.sql.execution.pandas.convertToArrowArraySafely: with the
+        # setting off, a value that does not fit the declared type overflows in both places, and
+        # with it on, both raise.
+        from typing import Iterator
+
+        import pandas as pd
+
+        from pyspark.errors import PythonException
+        from pyspark.sql.functions import pandas_udf
+
+        conf = "spark.sql.execution.pandas.convertToArrowArraySafely"
+        df = self.spark.createDataFrame([([1, 2],)], "values array<long>")
+
+        @pandas_udf(IntegerType())
+        def add_max_int(s: pd.Series) -> pd.Series:
+            return s + 2147483647
+
+        @pandas_udf(IntegerType())
+        def add_max_int_iter(it: Iterator[pd.Series]) -> Iterator[pd.Series]:
+            for s in it:
+                yield s + 2147483647
+
+        error = "with type 'int64' to Arrow type 'int32'. It can be caused by overflows"
+        for f in [add_max_int, add_max_int_iter]:
+            # Each query is built under its setting, so that no planned query is reused.
+            with self.subTest(safecheck=False, udf=f.__name__):
+                with self.sql_conf({conf: False}):
+                    # 1 + 2147483647 and 2 + 2147483647 wrap around in int.
+                    assertDataFrameEqual(df.select(f(df.values[0])), [(-2147483648,)])
+                    assertDataFrameEqual(
+                        df.select(sf.transform("values", lambda x: f(x))),
+                        [([-2147483648, -2147483647],)],
+                    )
+            with self.subTest(safecheck=True, udf=f.__name__):
+                with self.sql_conf({conf: True}):
+                    with self.assertRaisesRegex(PythonException, error):
+                        df.select(f(df.values[0])).collect()
+                    with self.assertRaisesRegex(PythonException, error):
+                        df.select(sf.transform("values", lambda x: f(x))).collect()
 
     def test_scalar_pandas_iter_udf_multiple_arguments_differ_in_type(self):
         # A two-argument iterator UDF whose arguments have different element types: the array
@@ -1119,6 +1427,263 @@ class UDFInHigherOrderFunctionTestsMixin:
             df.select(sf.transform("values", lambda x: to_str(x)).alias("r")),
             [(["v1", "v2"],), (None,)],
         )
+
+    # A UDF called inside a lambda must return what it returns at top level on the same element, for
+    # each flavor of row-at-a-time UDF: the lift runs it on a different path, which has to keep the
+    # type conversions of the one it replaced. The helpers compute both sides for a UDF.
+
+    def _in_lambda(self, df, column, udf_, hof="transform"):
+        """Per-``id`` result of ``udf_`` applied inside a lambda over array column ``column``."""
+        if hof == "transform":
+            result = sf.transform(column, lambda x: udf_(x))
+        else:
+            result = sf.filter(column, lambda x: udf_(x))
+        return {r["id"]: r["r"] for r in df.select("id", result.alias("r")).collect()}
+
+    def _at_top_level(self, df, column, udf_, hof="transform"):
+        """The same, applying ``udf_`` to each element of the exploded column instead."""
+        rows = (
+            df.select("id", sf.posexplode(column).alias("pos", "x"))
+            .select("id", "pos", "x", udf_("x").alias("r"))
+            .orderBy("id", "pos")
+            .collect()
+        )
+        result = {}
+        for row in rows:
+            values = result.setdefault(row["id"], [])
+            if hof == "transform":
+                values.append(row["r"])
+            elif row["r"]:
+                values.append(row["x"])
+        return result
+
+    def _result_or_error(self, query):
+        """The result of ``query()``, or ``"error"`` if the UDF made the query fail."""
+        try:
+            return query()
+        except Exception:
+            return "error"
+
+    def test_arrow_optimized_udf_timestamps_match_top_level(self):
+        import datetime
+
+        # Arrow-optimized UDFs see timestamps as the process-local wall clock, or, with the legacy
+        # pandas conversion, in the session time zone. Either way a lambda must not change that.
+        df = self.spark.createDataFrame(
+            [
+                (1, ["2024-01-15 23:00:00", "2024-07-15 08:00:00"]),
+                (2, ["2024-01-15 06:30:00", "2024-07-15 18:00:00", None]),
+                (3, None),
+                (4, []),
+            ],
+            "id int, s array<string>",
+        )
+        legacy_conf = "spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled"
+        # Two session time zones, so that the legacy case differs from the worker's own zone
+        # whichever host runs the test.
+        for legacy, time_zone in [
+            (False, "America/Los_Angeles"),
+            (True, "America/Los_Angeles"),
+            (True, "Asia/Tokyo"),
+        ]:
+            with (
+                self.subTest(legacy=legacy, time_zone=time_zone),
+                self.sql_conf({"spark.sql.session.timeZone": time_zone, legacy_conf: legacy}),
+            ):
+                ts_df = df.select(
+                    "id",
+                    sf.transform("s", lambda x: sf.to_timestamp(x)).alias("ts"),
+                    sf.transform("s", lambda x: sf.to_timestamp_ntz(x)).alias("ntz"),
+                )
+                hour = udf(lambda t: None if t is None else t.hour, IntegerType(), useArrow=True)
+                plus_hour = udf(
+                    lambda t: None if t is None else t + datetime.timedelta(hours=1),
+                    TimestampType(),
+                    useArrow=True,
+                )
+                plus_hour_ntz = udf(
+                    lambda t: None if t is None else t + datetime.timedelta(hours=1),
+                    TimestampNTZType(),
+                    useArrow=True,
+                )
+                is_evening = udf(lambda t: t is not None and t.hour >= 12, "boolean", useArrow=True)
+                cases = [
+                    ("ts", hour, "transform"),
+                    ("ts", plus_hour, "transform"),
+                    ("ts", is_evening, "filter"),
+                    ("ntz", hour, "transform"),
+                    ("ntz", plus_hour_ntz, "transform"),
+                    ("ntz", is_evening, "filter"),
+                ]
+                for column, f, hof in cases:
+                    with self.subTest(column=column, hof=hof, udf=f.returnType):
+                        expected = self._at_top_level(ts_df, column, f, hof)
+                        # Nulls and empty arrays are not in the explode, so they are not compared.
+                        actual = self._in_lambda(ts_df, column, f, hof)
+                        for key, values in expected.items():
+                            self.assertEqual(actual[key], values)
+                        self.assertIsNone(actual[3])
+                        self.assertEqual(actual[4], [])
+
+                if legacy:
+                    # The strings are parsed in the session time zone, which is what the UDF sees.
+                    self.assertEqual(
+                        self._in_lambda(ts_df, "ts", hour),
+                        {1: [23, 8], 2: [6, 18, None], 3: None, 4: []},
+                    )
+
+    def _mismatched_result_cases(self):
+        """``(name, python function, return type)``: results of a type the declared one does not
+        fit, over the integers 1, 2, 3."""
+        from decimal import Decimal
+
+        return [
+            ("float for int", lambda x: x + 0.5, "int"),
+            ("nan for int", lambda x: float("nan"), "int"),
+            ("str for int", lambda x: "s%d" % x, "int"),
+            ("bool for int", lambda x: x > 1, "int"),
+            ("int for double", lambda x: x + 1, "double"),
+            ("str for double", lambda x: "1.5", "double"),
+            ("float for boolean", lambda x: float(x), "boolean"),
+            ("int for boolean", lambda x: x, "boolean"),
+            ("int beyond int", lambda x: x + 2**31, "int"),
+            ("int beyond long", lambda x: x + 2**40, "int"),
+            ("int beyond byte", lambda x: x + 300, "tinyint"),
+            ("int beyond short", lambda x: x + 70000, "smallint"),
+            ("int beyond 64 bits", lambda x: x + 2**70, "bigint"),
+            ("int for decimal", lambda x: x, "decimal(10,2)"),
+            ("float for decimal", lambda x: x + 0.5, "decimal(10,2)"),
+            ("decimal for decimal", lambda x: Decimal("1.005") * x, "decimal(10,2)"),
+            ("int for string", lambda x: x, "string"),
+            ("float for string", lambda x: x * 1e7 + 0.5, "string"),
+            ("bool for string", lambda x: x > 1, "string"),
+            ("str for binary", lambda x: "b%d" % x, "binary"),
+            ("int for binary", lambda x: x, "binary"),
+            ("str for array", lambda x: "abc", "array<int>"),
+            ("mismatched array elements", lambda x: [x, x + 0.5, "z", None], "array<int>"),
+            ("mismatched map values", lambda x: {"a": x, "b": "z"}, "map<string,int>"),
+            ("int for map", lambda x: x, "map<string,int>"),
+            ("mismatched struct fields", lambda x: (x + 0.5, x), "struct<a:int,b:string>"),
+            ("dict for struct", lambda x: {"a": x, "b": x}, "struct<a:int,b:string>"),
+            ("nested mismatch", lambda x: [(x, [x + 0.5])], "array<struct<a:int,b:array<int>>>"),
+        ]
+
+    def test_pickled_udf_result_type_mismatch_matches_top_level(self):
+        # A pickled UDF gives NULL for a result of the wrong type and wraps an integer that is too
+        # wide, whatever spark.sql.execution.pandas.convertToArrowArraySafely says: it is the JVM
+        # that converts the pickled result.
+        df = self.spark.createDataFrame(
+            [(1, [1, 2, 3]), (2, None), (3, [])], "id int, v array<int>"
+        )
+        for safe in (True, False):
+            with self.sql_conf({"spark.sql.execution.pandas.convertToArrowArraySafely": safe}):
+                for name, fn, return_type in self._mismatched_result_cases():
+                    with self.subTest(case=name, safecheck=safe):
+                        f = udf(fn, return_type, useArrow=False)
+                        expected = self._result_or_error(lambda: self._at_top_level(df, "v", f))
+                        actual = self._result_or_error(lambda: self._in_lambda(df, "v", f))
+                        self.assertNotEqual(expected, "error")
+                        # Only the elements the UDF is applied to are in `expected`.
+                        self.assertEqual(actual[1], expected[1])
+                        self.assertIsNone(actual[2])
+                        self.assertEqual(actual[3], [])
+
+        # The conversions above are not all the identity, so the comparison is not vacuous.
+        f = udf(lambda x: x + 0.5, "int", useArrow=False)
+        self.assertEqual(self._in_lambda(df, "v", f)[1], [None, None, None])
+        f = udf(lambda x: x + 2**40, "int", useArrow=False)
+        self.assertEqual(self._in_lambda(df, "v", f)[1], [1, 2, 3])
+        f = udf(lambda x: x > 1, "string", useArrow=False)
+        self.assertEqual(self._in_lambda(df, "v", f)[1], ["false", "true", "true"])
+
+    def test_pickled_udf_result_type_mismatch_in_filter_matches_top_level(self):
+        df = self.spark.createDataFrame([(1, [1, 2, 3]), (2, [])], "id int, v array<int>")
+        for name, fn in [
+            ("int", lambda x: x),
+            ("str", lambda x: "true"),
+            ("float", lambda x: float(x > 1)),
+            ("bool", lambda x: x > 1),
+        ]:
+            with self.subTest(case=name):
+                f = udf(fn, "boolean", useArrow=False)
+                self.assertEqual(
+                    self._in_lambda(df, "v", f, "filter"),
+                    self._at_top_level(df, "v", f, "filter") | {2: []},
+                )
+
+    def test_arrow_optimized_udf_result_type_mismatch_matches_top_level(self):
+        # An Arrow-optimized UDF follows Arrow's casting, so a mismatched result is cast or fails
+        # as it does at top level, and the safecheck and legacy conversion settings apply to both.
+        df = self.spark.createDataFrame(
+            [(1, [1, 2, 3]), (2, None), (3, [])], "id int, v array<int>"
+        )
+        legacy_conf = "spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled"
+        for legacy in (False, True):
+            for safe in (True, False):
+                conf = {
+                    legacy_conf: legacy,
+                    "spark.sql.execution.pandas.convertToArrowArraySafely": safe,
+                }
+                with self.sql_conf(conf):
+                    for name, fn, return_type in self._mismatched_result_cases():
+                        with self.subTest(case=name, legacy=legacy, safecheck=safe):
+                            f = udf(fn, return_type, useArrow=True)
+                            expected = self._result_or_error(lambda: self._at_top_level(df, "v", f))
+                            actual = self._result_or_error(lambda: self._in_lambda(df, "v", f))
+                            if expected == "error":
+                                self.assertEqual(actual, "error")
+                            else:
+                                self.assertEqual(actual[1], expected[1])
+                                self.assertIsNone(actual[2])
+                                self.assertEqual(actual[3], [])
+
+    def test_pickled_udf_timestamps_match_top_level(self):
+        import datetime
+
+        # A pickled UDF sees timestamps as the process-local wall clock, in or out of a lambda.
+        df = self.spark.createDataFrame(
+            [(1, ["2024-01-15 23:00:00", "2024-07-15 08:00:00"]), (2, [None])],
+            "id int, s array<string>",
+        )
+        with self.sql_conf({"spark.sql.session.timeZone": "America/Los_Angeles"}):
+            ts_df = df.select("id", sf.transform("s", lambda x: sf.to_timestamp(x)).alias("ts"))
+            hour = udf(lambda t: None if t is None else t.hour, IntegerType(), useArrow=False)
+            plus_hour = udf(
+                lambda t: None if t is None else t + datetime.timedelta(hours=1),
+                TimestampType(),
+                useArrow=False,
+            )
+            for f in (hour, plus_hour):
+                self.assertEqual(
+                    self._in_lambda(ts_df, "ts", f), self._at_top_level(ts_df, "ts", f)
+                )
+
+    def test_vectorized_udf_timestamps_match_top_level(self):
+        import datetime
+
+        import pandas as pd
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        from pyspark.sql.functions import arrow_udf, pandas_udf
+
+        df = self.spark.createDataFrame(
+            [(1, ["2024-01-15 23:00:00", "2024-07-15 08:00:00"]), (2, [None])],
+            "id int, s array<string>",
+        )
+        with self.sql_conf({"spark.sql.session.timeZone": "America/Los_Angeles"}):
+            ts_df = df.select("id", sf.transform("s", lambda x: sf.to_timestamp(x)).alias("ts"))
+            pandas_hour = pandas_udf(lambda s: s.dt.hour, "int")
+            pandas_plus_hour = pandas_udf(lambda s: s + pd.Timedelta(hours=1), "timestamp")
+            arrow_hour = arrow_udf(lambda a: pc.hour(a), "int")
+            arrow_plus_hour = arrow_udf(
+                lambda a: pc.add(a, pa.scalar(datetime.timedelta(hours=1))), "timestamp"
+            )
+            for f in (pandas_hour, pandas_plus_hour, arrow_hour, arrow_plus_hour):
+                with self.subTest(udf=f.returnType):
+                    self.assertEqual(
+                        self._in_lambda(ts_df, "ts", f), self._at_top_level(ts_df, "ts", f)
+                    )
 
 
 class UDFInHigherOrderFunctionTests(UDFInHigherOrderFunctionTestsMixin, ReusedSQLTestCase):

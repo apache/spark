@@ -58,7 +58,10 @@ class CoGroupedArrowPythonRunner(
   override protected def runnerConf: Map[String, String] = super.runnerConf ++ pythonRunnerConf
 
   override val envVars: util.Map[String, String] = {
-    val envVars = new util.HashMap(funcs.head._1.funcs.head.envVars)
+    // Installed at worker launch, so a cached plan cannot pin an older environment.
+    val envVars =
+      PythonWorkerEnvironment.mergeValidated(funcs.head._1.funcs.head.envVars, SQLConf.get)
+    // Applied after the session's environment, so a session cannot override a Spark-owned name.
     sessionUUID.foreach { uuid =>
       envVars.put("PYSPARK_SPARK_SESSION_UUID", uuid)
     }
@@ -91,7 +94,7 @@ class CoGroupedArrowPythonRunner(
   private def createUnloader(root: VectorSchemaRoot): VectorUnloader = {
     val codec = ArrowCompressionUtils.createCompressionCodec(
       compressionCodecName, SQLConf.get.arrowZstdCompressionLevel)
-    new VectorUnloader(root, true, codec, true)
+    ArrowCompressionUtils.createVectorUnloader(root, codec)
   }
 
   protected def newWriter(
@@ -102,6 +105,8 @@ class CoGroupedArrowPythonRunner(
       context: TaskContext): Writer = {
 
     new Writer(env, worker, inputIterator, partitionIndex, context) {
+
+      private val arrowInput = new ArrowWriterWrapper.InputWriter(context)
 
       private var nextBatchInLeftGroup: Iterator[InternalRow] = null
       private var nextBatchInRightGroup: Iterator[InternalRow] = null
@@ -117,6 +122,12 @@ class CoGroupedArrowPythonRunner(
        * small batches contain at most `arrowMaxRecordsPerBatch` records.
        */
       override def writeNextInputToStream(dataOut: DataOutputStream): Boolean = {
+        arrowInput.withInputWrite {
+          writeNextBatch(dataOut)
+        }
+      }
+
+      private def writeNextBatch(dataOut: DataOutputStream): Boolean = {
         val startData = dataOut.size()
         // We use null checks for nextBatchInLeftGroup and nextBatchInRightGroup as a way
         // to indicate that the iterator has been consumed.
@@ -142,9 +153,9 @@ class CoGroupedArrowPythonRunner(
         var numRowsInBatch: Int = 0
         if (nextBatchInLeftGroup != null) {
           if (leftGroupArrowWriter == null) {
-            leftGroupArrowWriter = ArrowWriterWrapper.createAndStartArrowWriter(leftSchema,
+            leftGroupArrowWriter = arrowInput.createAndStartArrowWriter(leftSchema,
               timeZoneId, pythonExec + " (left)",
-              largeVarTypes, dataOut, context)
+              largeVarTypes, dataOut)
             // Set the unloader with compression after creating the writer
             leftGroupArrowWriter.unloader = createUnloader(leftGroupArrowWriter.root)
           }
@@ -165,9 +176,9 @@ class CoGroupedArrowPythonRunner(
           }
         } else if (nextBatchInRightGroup != null) {
           if (rightGroupArrowWriter == null) {
-            rightGroupArrowWriter = ArrowWriterWrapper.createAndStartArrowWriter(rightSchema,
+            rightGroupArrowWriter = arrowInput.createAndStartArrowWriter(rightSchema,
               timeZoneId, pythonExec + " (right)",
-              largeVarTypes, dataOut, context)
+              largeVarTypes, dataOut)
             // Set the unloader with compression after creating the writer
             rightGroupArrowWriter.unloader = createUnloader(rightGroupArrowWriter.root)
           }

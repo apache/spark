@@ -69,6 +69,18 @@ trait ShuffleExchangeLike extends Exchange {
    */
   def shuffleOrigin: ShuffleOrigin
 
+  /**
+   * Whether this shuffle was inserted to guarantee CTE (subplan) reuse.
+   *
+   * When true, shuffle-planning rules must treat this exchange as immutable so that all
+   * references to the same CTE stay canonically equal and dedup into a single
+   * `ReusedExchangeExec`. In particular `EnsureRequirements` must not rewrite its
+   * partitioning in place; a consumer needing a different partitioning wraps it in a new
+   * shuffle instead. A shuffle qualifies when it carries the `LOCAL_SHUFFLE_FOR_CTE`
+   * origin, which is only produced for CTE reuse.
+   */
+  def isCreatedForSubplanReuse: Boolean = shuffleOrigin.isInstanceOf[LOCAL_SHUFFLE_FOR_CTE]
+
   @transient
   private lazy val promise = Promise[MapOutputStatistics]()
 
@@ -184,6 +196,12 @@ case object REBALANCE_PARTITIONS_BY_COL extends ShuffleOrigin
 // change it.
 case object REQUIRED_BY_STATEFUL_OPERATOR extends ShuffleOrigin
 
+// Indicates that the shuffle operator facilitates CTE reuse. The `cteId` is the plan-reuse id of
+// the shared body, which every reference of one sealed definition carries. Sealed definitions
+// whose deterministic bodies are canonically equal share it, and so does a sealed definition whose
+// body only selects another sealed definition. It is not the CTERelationDef id that plans print.
+case class LOCAL_SHUFFLE_FOR_CTE(cteId: Long) extends ShuffleOrigin
+
 /**
  * Performs a shuffle that will result in the desired partitioning.
  */
@@ -206,9 +224,8 @@ case class ShuffleExchangeExec(
 
   override def nodeName: String = "Exchange"
 
-  // `pipelined` is only meaningful for a Real-Time Mode plan, and the default arg string is
-  // positional, so printing it unconditionally would add a bare `false` to every shuffle in every
-  // plan. Show it only when set, and name it when shown.
+  // The default arg string is positional, so printing `pipelined` unconditionally would add a bare
+  // `false` to every shuffle in every plan. Show it only when set, and name it when shown.
   override def stringArgs: Iterator[Any] = {
     // `pipelined` is the last field, so drop it positionally rather than by value; argString drops
     // the child on its own. Exchange's `[plan_id=...]` suffix is re-appended here.
@@ -307,15 +324,18 @@ object ShuffleExchangeExec {
    * @param partitioner the partitioner for the shuffle
    * @return true if rows should be copied before being shuffled, false otherwise
    */
-  private def needToCopyObjectsBeforeShuffle(partitioner: Partitioner): Boolean = {
+  private def needToCopyObjectsBeforeShuffle(
+      partitioner: Partitioner,
+      pipelined: Boolean): Boolean = {
+    if (pipelined) {
+      return SparkEnv.get.pipelinedShuffleManager.requiresDetachedRecords
+    }
     // Note: even though we only use the partitioner's `numPartitions` field, we require it to be
     // passed instead of directly passing the number of partitions in order to guard against
     // corner-cases where a partitioner constructed with `numPartitions` partitions may output
     // fewer partitions (like RangePartitioner, for example).
     val conf = SparkEnv.get.conf
-    // This decision concerns the regular (materialized) shuffle path only. A pipelined shuffle is
-    // served by a separate pipelined manager (see SparkEnv.shuffleManagerFor) and does not go
-    // through here, so inspect the blocking manager's type directly.
+    // The remaining cases concern the regular shuffle manager.
     val shuffleManager = SparkEnv.get.blockingShuffleManager
     val sortBasedShuffleOn = shuffleManager.isInstanceOf[SortShuffleManager]
     val bypassMergeThreshold = conf.get(config.SHUFFLE_SORT_BYPASS_MERGE_THRESHOLD)
@@ -411,10 +431,9 @@ object ShuffleExchangeExec {
         // wrapped through the same `InternalRowComparableWrapper` factory over this
         // partitioning's expression data types, so map lookups share the exact equivalence
         // (`RowOrdering`, e.g. binary keys by content, -0.0 == 0.0, NaNs equal) that grouped and
-        // de-duplicated `partitionKeys`. Re-wrapping the stored keys matters: `KeyedShuffleSpec
-        // .createPartitioning` substitutes this side's expressions but retains the other side's
-        // `partitionKeys`, whose wrappers may carry a schema that differs in struct field names,
-        // which wrapper equality would reject.
+        // de-duplicated `partitionKeys`. Re-wrapping the stored keys, which were built at
+        // `keyDataTypes`, is what makes the two type lists agree, and a mismatch is silent:
+        // `KeyGroupedPartitioner.getPartition` answers a miss with the key's hash (SPARK-59054).
         val wrapperFactory = InternalRowComparableWrapper
           .getInternalRowComparableWrapperFactory(k.expressionDataTypes)
         val valueMap = k.partitionKeys.map(key => wrapperFactory(key.row)).zipWithIndex
@@ -563,7 +582,7 @@ object ShuffleExchangeExec {
       // would reject a chain of round-robin repartitions rather than protect anything.
       val isOrderSensitive = (isRoundRobin || isNullAwareHashPartitioning) &&
         !SQLConf.get.sortBeforeRepartition && !pipelined
-      if (needToCopyObjectsBeforeShuffle(part)) {
+      if (needToCopyObjectsBeforeShuffle(part, pipelined)) {
         newRdd.mapPartitionsWithIndexInternal((_, iter) => {
           val getPartitionKey = getPartitionKeyExtractor()
           iter.map { row => (part.getPartition(getPartitionKey(row)), row.copy()) }
@@ -617,10 +636,7 @@ object ShuffleExchangeExec {
     dependency
   }
 
-  /**
-   * Create a customized [[ShuffleWriteProcessor]] for SQL which wrap the default metrics reporter
-   * with [[SQLShuffleWriteMetricsReporter]] as new reporter for [[ShuffleWriteProcessor]].
-   */
+  /** Create the SQL shuffle metrics reporter shared by both shuffle transports. */
   def createShuffleWriteProcessor(metrics: Map[String, SQLMetric]): ShuffleWriteProcessor = {
     new ShuffleWriteProcessor {
       override protected def createMetricsReporter(

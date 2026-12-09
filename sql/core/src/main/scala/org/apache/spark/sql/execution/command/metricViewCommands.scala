@@ -24,11 +24,13 @@ import org.apache.spark.sql.catalyst.analysis.{ResolvedIdentifier, SchemaUnsuppo
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, HiveTableRelation, SessionCatalog}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
+import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.connector.catalog.CatalogV2Util
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.MetricView
 import org.apache.spark.sql.metricview.util.MetricViewPlanner
 import org.apache.spark.sql.types.StructType
@@ -77,12 +79,24 @@ case class CreateMetricViewCommand(
     // `where`) into the user-supplied properties so v1 DESCRIBE TABLE EXTENDED surfaces the
     // same descriptor rows as the v2 path in `DataSourceV2Strategy`.
     val mergedProps = properties ++ metricView.getProperties
-    catalog.createTable(
-      ViewHelper.prepareTable(
-        sparkSession, name, Some(originalText), analyzed, userSpecifiedColumns,
-        mergedProps, SchemaUnsupported, comment,
-        None, isMetricView = true),
-      ignoreIfExists = allowExisting)
+    // Built before an existing view is dropped, so a definition it rejects leaves the view intact.
+    val newTable = ViewHelper.prepareTable(
+      sparkSession, name, Some(originalText), analyzed, userSpecifiedColumns,
+      mergedProps, SchemaUnsupported, comment,
+      None, isMetricView = true)
+    if (replace && catalog.tableExists(name)) {
+      // Handles `CREATE OR REPLACE VIEW ... WITH METRICS` on an existing view, the same way
+      // `CreateViewCommand` does: nothing is retained from the old view, so drop and recreate.
+      val existing = catalog.getTableMetadata(name)
+      if (!existing.isViewLike) {
+        throw QueryCompilationErrors.unsupportedCreateOrReplaceViewOnTableError(
+          name.nameParts, replace)
+      }
+      ViewHelper.checkCyclicViewReference(analyzed, Seq(existing.fullIdent), existing.fullIdent)
+      CommandUtils.uncacheTableOrView(sparkSession, existing.identifier)
+      catalog.dropTable(existing.identifier, ignoreIfNotExists = false, purge = false)
+    }
+    catalog.createTable(newTable, ignoreIfExists = allowExisting)
     Seq.empty
   }
 
@@ -193,9 +207,24 @@ object MetricViewHelper {
     // property emission (e.g. `metric_view.*` keys) without keeping it on the placeholder.
     val (placeholder, metricView) = MetricViewPlanner.planWrite(
       tableMeta, viewText, session.sessionState.sqlParser)
-    val analyzed = analyzer.executeAndCheck(placeholder, new QueryPlanningTracker)
+    val (analyzed, referredTempVariablesUnderIdentifier) =
+      analyzer.executeAndCheckReferredTempVariablesUnderIdentifier(
+        placeholder, new QueryPlanningTracker)
+    // A variable read via an IDENTIFIER clause in the metric-view source is absent from the
+    // analyzed plan, so it is captured during analysis and passed to the validator explicitly,
+    // honoring `spark.sql.legacy.allowSessionVariableInPersistedView` like other persisted views.
+    val referredVarsUnderIdentifier =
+      if (session.sessionState.conf.getConf(SQLConf.VARIABLES_UNDER_IDENTIFIER_IN_VIEW)) {
+        Nil
+      } else {
+        referredTempVariablesUnderIdentifier
+      }
+    // The source is resolved in the metric view's own context when read, where temporary
+    // functions are not visible, so reject them as for a regular view. Dimension and measure
+    // expressions are resolved in the querying session and may still use them.
+    val referredTempFunctions = analyzer.referredTempFunctions(placeholder.child)
     ViewHelper.verifyTemporaryObjectsNotExists(
-      isTemporary = false, nameParts, analyzed, Seq.empty)
+      isTemporary = false, nameParts, analyzed, referredTempFunctions, referredVarsUnderIdentifier)
     (analyzed, metricView)
   }
 }

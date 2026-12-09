@@ -22,10 +22,11 @@ import socketserver
 import struct
 import sys
 import threading
+import time
 from typing import TYPE_CHECKING, Callable, Dict, Generic, Optional, Tuple, Type, TypeVar, Union
 
 from pyspark.errors import PySparkRuntimeError
-from pyspark.serializers import CPickleSerializer, read_int
+from pyspark.serializers import CloudPickleSerializer, CPickleSerializer, read_int
 
 if TYPE_CHECKING:
     from socketserver import BaseRequestHandler
@@ -39,6 +40,10 @@ T = TypeVar("T")
 U = TypeVar("U", bound=Union["SupportsIAdd", int, float, complex])
 
 pickleSer = CPickleSerializer()
+
+# Safe serializer for special accumulators. The client will unpickle the metrics from the server
+# unconditionally, so we need to restrict the allowed classes.
+specialAccumulatorSer = CloudPickleSerializer(allowed_names=[("pstats", "Stats")])
 
 # Holds accumulators registered on the current machine, keyed by ID. This is then used to send
 # the local accumulator updates back to the driver program at the end of a task.
@@ -266,7 +271,7 @@ class UpdateRequestHandler(socketserver.StreamRequestHandler):
 
         auth_token = self.server.auth_token
 
-        def poll(func: Callable[[], bool]) -> None:
+        def poll(func: Callable[[], bool], deadline: Optional[float] = None) -> None:
             poller = None
             if os.name == "posix":
                 # On posix systems use poll to avoid problems with file descriptor
@@ -275,6 +280,8 @@ class UpdateRequestHandler(socketserver.StreamRequestHandler):
                 poller.register(self.rfile, select.POLLIN)
 
             while not self.server.server_shutdown:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("Timed out waiting for the accumulator client.")
                 # Poll every 1 second for new data -- don't block in case of shutdown.
                 if poller is not None:
                     r = []
@@ -324,7 +331,10 @@ class UpdateRequestHandler(socketserver.StreamRequestHandler):
         # Unix Domain Socket does not need the auth.
         if auth_token is not None:
             # first we keep polling till we've received the authentication token
-            poll(authenticate_and_accum_updates)
+            auth_timeout = int(os.environ.get("SPARK_AUTH_SOCKET_TIMEOUT", 15))
+            self.connection.settimeout(auth_timeout)
+            poll(authenticate_and_accum_updates, deadline=time.monotonic() + auth_timeout)
+            self.connection.settimeout(None)
 
         # now we've authenticated, don't need to check for the token anymore
         poll(accum_updates)

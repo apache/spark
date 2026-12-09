@@ -177,6 +177,12 @@ abstract class SchemaPruningSuite
       Nil)
   }
 
+  testSchemaPruning("SPARK-58735: size of an array of structs reads a single nested field") {
+    val query = sql("select id, size(friends) from contacts where p=1")
+    checkScan(query, "struct<id:int,friends:array<struct<first:string>>>")
+    checkAnswer(query.orderBy("id"), Row(0, 1) :: Row(1, 0) :: Nil)
+  }
+
   testSchemaPruning("select a single complex field from a map entry and its parent map entry") {
     val query =
       sql("select relatives[\"brother\"].middle, relatives[\"brother\"] from contacts where p=1")
@@ -516,6 +522,27 @@ abstract class SchemaPruningSuite
 
     checkScan(query, "struct<friends:array<struct<first:string,middle:string,last:string>>>")
     checkAnswer(query, Row(true) :: Row(true) :: Nil)
+  }
+
+  testSchemaPruning("select ArrayAggregate over nested fields of array of struct") {
+    val query = spark.table("contacts")
+      .where("p = 1")
+      .selectExpr("aggregate(friends, name.middle, (acc, f) -> concat(acc, f.last), " +
+        "acc -> concat(name.first, acc))")
+
+    checkScan(query,
+      "struct<name:struct<first:string,middle:string>,friends:array<struct<last:string>>>")
+    checkAnswer(query, Row("JaneX.Smith") :: Row("JohnY.") :: Nil)
+  }
+
+  testSchemaPruning("do not prune ArrayAggregate when the whole element is used") {
+    val query = spark.table("contacts")
+      .where("p = 1")
+      .selectExpr("aggregate(friends, '', (acc, f) -> concat(acc, to_json(f)))")
+
+    checkScan(query, "struct<friends:array<struct<first:string,middle:string,last:string>>>")
+    checkAnswer(query,
+      Row("""{"first":"Susan","middle":"Z.","last":"Smith"}""") :: Row("") :: Nil)
   }
 
   testSchemaPruning("select nested field returned by ArrayFilter") {

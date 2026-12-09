@@ -625,6 +625,24 @@ class CheckpointStorageSuite extends SparkFunSuite with LocalSparkContext {
     }
   }
 
+  test("SPARK-62402: the largest preferred location expire time does not overflow") {
+    withTempDir { checkpointDir =>
+      val conf = new SparkConf()
+        .set(CACHE_CHECKPOINT_PREFERRED_LOCS_EXPIRE_TIME.key, Long.MaxValue.toString)
+        .set(UI_ENABLED.key, "false")
+      sc = new SparkContext("local", "test", conf)
+      sc.setCheckpointDir(checkpointDir.toString)
+      val rdd = sc.makeRDD(1 to 20, numSlices = 1)
+      rdd.checkpoint()
+      assert(rdd.collect().toSeq === (1 to 20))
+
+      val checkpointedRDD = rdd.firstParent.asInstanceOf[ReliableCheckpointRDD[_]]
+      val partition = checkpointedRDD.partitions(0)
+      val preferredLoc = checkpointedRDD.preferredLocations(partition)
+      assert(preferredLoc == checkpointedRDD.cachedPreferredLocations.get(partition))
+    }
+  }
+
   test("cache checkpoint preferred location") {
     withTempDir { checkpointDir =>
       val conf = new SparkConf()
@@ -747,6 +765,26 @@ class CheckpointStorageSuite extends SparkFunSuite with LocalSparkContext {
           "path" -> checkpointPath.toString,
           "expectedFileName" -> "part-00001",
           "fileName" -> "part-00002"))
+    }
+  }
+
+  test("SPARK-58881: ignore non-numeric part files in a checkpoint directory") {
+    withTempDir { checkpointDir =>
+      sc = new SparkContext("local", "test", new SparkConf().set(UI_ENABLED.key, "false"))
+      sc.setCheckpointDir(checkpointDir.toString)
+      val rdd = sc.makeRDD(1 to 20, numSlices = 4)
+      rdd.checkpoint()
+      assert(rdd.collect().toSeq === (1 to 20))
+
+      val checkpointPath = new Path(rdd.getCheckpointFile.get)
+      val fs = checkpointPath.getFileSystem(sc.hadoopConfiguration)
+      Seq("part-00000.bak", "part-backup", "part-").foreach { fileName =>
+        fs.create(new Path(checkpointPath, fileName)).close()
+      }
+
+      val recovered = sc.checkpointFile[Int](checkpointPath.toString)
+      assert(recovered.getNumPartitions === 4)
+      assert(recovered.collect().toSeq === (1 to 20))
     }
   }
 

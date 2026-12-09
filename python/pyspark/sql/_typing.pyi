@@ -69,6 +69,7 @@ SQLScalarPandasElementwiseUDFType = Literal[103]
 SQLScalarPandasIterElementwiseUDFType = Literal[104]
 SQLScalarArrowElementwiseUDFType = Literal[105]
 SQLScalarArrowIterElementwiseUDFType = Literal[106]
+SQLBatchedElementwiseUDFType = Literal[107]
 SQLTableUDFType = Literal[300]
 SQLArrowTableUDFType = Literal[301]
 SQLArrowUDTFType = Literal[302]
@@ -96,5 +97,6 @@ ProfileResults = Dict[Union[int, str], Tuple[Optional[pstats.Stats], Optional[Co
 class ProfileResult(TypedDict, total=False):
     perf: pstats.Stats
     memory: CodeMapDict
+    sampling: dict
 
 ProfileResultsV2 = Dict[Union[int, str], ProfileResult]

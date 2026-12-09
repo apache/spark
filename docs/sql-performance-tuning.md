@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Performance Tuning
-displayTitle: Performance Tuning
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -91,7 +90,7 @@ Configuration of in-memory caching can be done via `spark.conf.set` or by runnin
     <td>Default Parallelism</td>
     <td>
       The suggested (not guaranteed) minimum number of split file partitions. If not set, the default
-      value is `spark.sql.leafNodeDefaultParallelism`. This configuration is effective only when using file-based
+      value is <code>spark.sql.leafNodeDefaultParallelism</code>. This configuration is effective only when using file-based
       sources such as Parquet, JSON and ORC.
     </td>
     <td>3.1.0</td>
@@ -198,18 +197,48 @@ for the final aggregation to merge. Once pass-through is active the map is froze
 always comes before the passed-through rows: rows that collide with the frozen map are held in a
 queue behind it and flushed only after it drains, so a duplicate of a key already in the map still
 merges after that key's accumulated rows, keeping an order-sensitive aggregate such as
-`first`/`last` consistent with a run that never bypasses. The ratio is evaluated periodically, and
-again right before the aggregation map would spill, in which case the spill is skipped entirely.
+`first`/`last` consistent with a run that never bypasses. The SQL UI counts the passed-through rows
+in `number of pass-through output rows`. They are not timed: `time in aggregation build` covers the
+aggregation up to the point where pass-through starts, and preparing the aggregated map for output,
+which in a task that has spilled also writes the map to disk and merges it with the spilled data.
 
-Both evaluations use the cumulative rows and keys of the current map epoch and, once triggered,
-pass-through is not reversed for the rest of the task, so a skewed prefix biases the outcome in
-either direction. A favorable prefix can mask a later distinct-heavy tail, keeping the aggregation
-on until a spill restarts the accounting; conversely, a distinct-heavy prefix can trip the
-pass-through early and keep it tripped even where the rest of the input would aggregate well. To
+The ratio is evaluated periodically, every `minRows` rows, over the rows and keys of the current map
+epoch, against `minCompaction`. It is evaluated again right before the aggregation map would spill,
+against the larger of `minCompaction` and `minCompactionToSpill`. Keeping the aggregation at that
+point means aggregating the rest of the input through spills, which pays off only if that input
+keeps repeating keys, so this evaluation measures the recent rows, at least `minRows` and fewer than
+twice that many: those processed since the periodic evaluation before last, against the keys they
+added. When keys repeat across the input, more of the recent rows find their key already in the map
+as it fills, so their ratio climbs above the epoch's; when each key's rows arrive together, the two
+ratios match. The recent rows still only show how often keys repeat within the map: with keys spread
+evenly over the task, their ratio reflects how much of the task's distinct keys the map holds rather
+than how often each key repeats, so at the default threshold the aggregation is kept only when the
+map holds about half of the task's keys or more. Before the current map's second periodic
+evaluation, or with `minRows` set to `0`, the evaluation measures the whole map epoch instead, whose
+ratio is lower because an epoch's early rows add most of its keys, so it passes through more
+readily. If the ratio is below the threshold, the map is not spilled and the rest of the input is
+passed through. In a task that has already spilled, the frozen map is still written out and merged
+with the spilled data at the end, but no later epoch spills. Because pass-through cannot be
+reversed, the evaluation before a spill also waits until the current map has processed `minRows`
+rows, so a map that fills sooner spills as usual instead of committing the task on a small sample.
+
+Once triggered, pass-through is not reversed for the rest of the task, so a skewed prefix biases the
+outcome in either direction. A favorable prefix can mask a later distinct-heavy tail, keeping the
+aggregation on until a spill restarts the accounting; conversely, a distinct-heavy prefix can trip
+the pass-through early and keep it tripped even where the rest of the input would aggregate well. To
 catch the former without waiting for a spill, raise `minCompaction` so the cumulative ratio trips
 the threshold on a weaker late turn (a higher threshold also bypasses more readily on other inputs).
-To avoid committing the task to pass-through on the latter, raise `minRows` so the periodic
-evaluations start later.
+To avoid committing the task to pass-through on the latter, raise `minRows` so the evaluations start
+later, or, when the task commits at the evaluation before a spill, lower `minCompactionToSpill`.
+Raising `minRows` helps there only past the number of rows the map takes to fill, and also widens
+the sample of recent rows that the evaluation before a spill measures. Lowering
+`minCompactionToSpill` also keeps aggregating keys that repeat across a task whose map holds well
+under half of them; whether that pays off depends on how the cost of spilling the rest of the input
+compares with shuffling it. Pass-through also streams the later rows of keys the frozen map holds,
+so with a few hot keys each of them reaches the final aggregation row by row, on the one reducer
+that key hashes to. When one or two keys, such as a NULL or default value, hold a large share of the
+rows over many distinct ones, that reducer can receive a large share of all rows; setting
+`minCompactionToSpill` to `minCompaction` or below keeps such inputs aggregating through spills.
 
 <table class="spark-config">
   <thead><tr><th>Property Name</th><th>Default</th><th>Meaning</th><th>Since Version</th></tr></thead>
@@ -227,12 +256,16 @@ evaluations start later.
     <td><code>spark.sql.execution.aggregate.adaptivePartialAggregation.minRows</code></td>
     <td>100000</td>
     <td>
-      The number of rows between periodic compaction-ratio evaluations. Setting this to
-      <code>0</code> disables the periodic evaluation. The ratio may still be evaluated when the
-      aggregation map is about to spill. A larger value also delays the periodic evaluations, so
-      when one of them trips pass-through the frozen map tends to hold more rows; the frozen map
-      stays resident until its output is drained, so a larger value raises that transient memory
-      peak.
+      The number of rows between periodic compaction-ratio evaluations. The ratio is also evaluated
+      when the aggregation map is about to spill, but only once the current map has processed at
+      least this many rows, and over the rows since the periodic evaluation before last, so this
+      also sets how many recent rows that evaluation measures: at least this many and fewer than
+      twice that, or the whole map epoch when the map fills before its second periodic evaluation.
+      Setting this to <code>0</code> disables the periodic evaluation, leaving only the evaluation
+      when the map is about to spill, which then measures the whole map epoch. A larger value also
+      delays the evaluations, so when one of them trips pass-through the frozen map tends to hold
+      more rows; the frozen map stays resident until its output is drained, so a larger value raises
+      that transient memory peak.
     </td>
     <td>4.4.0</td>
   </tr>
@@ -240,10 +273,27 @@ evaluations start later.
     <td><code>spark.sql.execution.aggregate.adaptivePartialAggregation.minCompaction</code></td>
     <td>1.05</td>
     <td>
-      The minimum compaction ratio required to keep the partial aggregation. A ratio of 10 means the
-      partial aggregation collapses ten rows into one key; when an evaluation finds the ratio below
-      this value the partial aggregation is bypassed for the rest of the input. A larger value
-      bypasses more aggressively.
+      The minimum compaction ratio required to keep the partial aggregation at the periodic
+      evaluation. A ratio of 10 means the partial aggregation collapses ten rows into one key; when
+      the periodic evaluation finds the ratio below this value the partial aggregation is bypassed
+      for the rest of the input. A larger value bypasses more aggressively. The evaluation before a
+      spill demands at least this value too.
+    </td>
+    <td>4.4.0</td>
+  </tr>
+  <tr>
+    <td><code>spark.sql.execution.aggregate.adaptivePartialAggregation.minCompactionToSpill</code></td>
+    <td>2.0</td>
+    <td>
+      The minimum compaction ratio required to keep the partial aggregation when its map is about to
+      spill, measured over the rows processed since the periodic evaluation before last, or over the
+      whole map epoch before its second periodic evaluation. Keeping the aggregation then means
+      aggregating the rest of the input through spills, which pays off only if that input keeps
+      repeating keys. With keys spread evenly over the task, the default keeps aggregating only when
+      the map holds about half of the task's keys or more. When the ratio is below the larger of
+      this value and <code>minCompaction</code>, the map is not spilled and the rest of the input is
+      passed through. The evaluation runs only once the current map has processed
+      <code>minRows</code> rows.
     </td>
     <td>4.4.0</td>
   </tr>
@@ -309,13 +359,6 @@ spark.table("src").join(spark.table("records").hint("broadcast"), "key").show()
 spark.table("src").join(spark.table("records").hint("broadcast"), "key").show();
 ```
 </div>
-<div data-lang="r" markdown="1">
-```r
-src <- sql("SELECT * FROM src")
-records <- sql("SELECT * FROM records")
-head(join(src, hint(records, "broadcast"), src$key == records$key))
-```
-</div>
 <div data-lang="SQL" markdown="1">
 ```sql
 -- We accept BROADCAST, BROADCASTJOIN and MAPJOIN for broadcast hint
@@ -340,9 +383,9 @@ SELECT
 
 They are merged into one aggregate that computes `min` and `max` together, so `store_sales` is read once. In `EXPLAIN` output a merged subplan shows up as a subquery whose single output column is named `mergedValue`, and the sites that share it as `ReusedSubquery`.
 
-Two subplans are merged when their plans match node by node: `Project` lists are unioned, `Aggregate`s must have the same grouping and use the same aggregation implementation (so a `min` is not merged with a `collect_list`), `Filter`s must have the same condition, `Join`s must have the same type, condition and hints, and the leaves must read the same input. A V1 file relation whose rows depend on which columns the read asked for is merged only when both subplans read the same columns of it: `csv`, `json` and `xml`, whose parsers decide what counts as a malformed record from the required schema, `avro` read with `positionalFieldMatching`, which pairs a column with the Avro field at its position in that schema, and any file relation read with `spark.sql.files.ignoreCorruptFiles` enabled, as a read option or through the configuration, where a failure in a column only one side reads is swallowed together with the rest of that file's rows. `spark.sql.files.ignoreMissingFiles` counts too, not for that reason but because one predicate answers for both. Subplans that differ only in their `WHERE` conditions can be merged as well, by turning each side's condition into a boolean column and giving each side's aggregate expressions a `FILTER (WHERE ...)` clause. That is controlled by the configurations below. Queries that still contain a `WITH` clause when this rule runs (one that was not inlined) are skipped.
+Two subplans are merged when their plans match node by node: `Project` lists are unioned, `Aggregate`s must have the same grouping and use the same aggregation implementation (so a `min` is not merged with a `collect_list`), `Filter`s must have the same condition, `Join`s must have the same type, condition and hints, and the leaves must read the same input. A V1 file relation whose rows depend on which columns the read asked for is merged only when both subplans read the same columns of it: `csv`, `json` and `xml`, whose parsers decide what counts as a malformed record from the required schema, and any file relation read with `spark.sql.files.ignoreCorruptFiles` enabled, as a read option or through the configuration, where a failure in a column only one side reads is swallowed together with the rest of that file's rows. `spark.sql.files.ignoreMissingFiles` counts too, not for that reason but because one predicate answers for both. Subplans that differ only in their `WHERE` conditions can be merged as well, by turning each side's condition into a boolean column and giving each side's aggregate expressions a `FILTER (WHERE ...)` clause. That is controlled by the configurations below. Queries that still contain a `WITH` clause when this rule runs (one that was not inlined) are skipped.
 
-On the DataSource V2 read path the requirement that the leaves read the same input is relaxed for a source that declares the `SCAN_MERGING` table capability: two leaves that differ only in their projected columns merge into a single scan reading the union of those columns. Among the built-in file formats Parquet, ORC, text and Avro declare it; a format reaches its V2 read path only when it is removed from `spark.sql.sources.useV1SourceList`. A file table withholds the capability when `spark.sql.files.ignoreCorruptFiles` is true, because a read failure in a column that only the other subplan projects would then be swallowed along with the rest of that file's rows, and when `spark.sql.files.ignoreMissingFiles` is true, to match the strictness predicate the file reader uses. Avro withholds it under `positionalFieldMatching`, which resolves a column by its position in the projection.
+On the DataSource V2 read path the requirement that the leaves read the same input is relaxed for a source that declares the `SCAN_MERGING` table capability: two leaves that differ only in their projected columns merge into a single scan reading the union of those columns. Among the built-in file formats Parquet, ORC, text and Avro declare it; a format reaches its V2 read path only when it is removed from `spark.sql.sources.useV1SourceList`. A file table withholds the capability when `spark.sql.files.ignoreCorruptFiles` is true, because a read failure in a column that only the other subplan projects would then be swallowed along with the rest of that file's rows, and when `spark.sql.files.ignoreMissingFiles` is true, to match the strictness predicate the file reader uses.
 
 When only one of the two subplans has a filter, merging is always beneficial, because the unfiltered side reads all the data anyway. This case is on by default, unless the filter has to cross a `Join` to reach the aggregate, which needs the through-join configuration below. When both sides have a filter (the symmetric case), the merged scan filter becomes `OR(f1, f2)`, which is less selective than either original filter and can therefore read more data - for example when the filters prune partitions or Parquet row groups. That is why the symmetric case is disabled by default.
 
@@ -399,6 +442,27 @@ spark.sql.optimizer.excludedRules=org.apache.spark.sql.execution.planmerging.Mer
 ```
 
 Use exactly that name: the rule was called `MergeScalarSubqueries` before Spark 4.2 and sat in a different package before Spark 4.3, and unknown names in `spark.sql.optimizer.excludedRules` are silently ignored, so an older name carried over from a previous version does not turn the rule off. See the [SQL migration guide](sql-migration-guide.html) for the old names.
+
+## Whole-Stage Code Generation
+
+Whole-stage code generation combines operators into generated Java methods. On HotSpot JVMs with
+`-XX:+DontCompileHugeMethods` enabled (the default), methods larger than 8000 bytes are not JIT
+compiled. Spark logs `Generated method too long to be JIT compiled` when it encounters such a
+method.
+
+As an advanced tuning option, consider setting `spark.sql.codegen.hugeMethodLimit` to `8000`.
+This internal setting has no compatibility guarantee and may change in future releases. It limits
+the bytecode size of a compiled method generated by whole-stage code generation. If a method exceeds
+this limit, Spark runs that codegen stage without whole-stage code generation; stages above and
+below it can still use generated code. This setting does not change the JVM's JIT compilation limit.
+
+The default, `65535`, is the JVM's maximum valid method size, so this check only takes effect when
+the limit is lowered. A method beyond the JVM limit cannot be compiled into a class; compilation
+failure is handled separately by `spark.sql.codegen.fallback`.
+
+Compare performance on your workload before retaining a lower limit. Disabling whole-stage code
+generation can reduce performance, even when a generated method is too large for HotSpot to JIT
+compile.
 
 ## Adaptive Query Execution
 Adaptive Query Execution (AQE) is an optimization technique in Spark SQL that makes use of the runtime statistics to choose the most efficient query execution plan, which is enabled by default since Apache Spark 3.2.0. Spark SQL can turn on and off AQE by `spark.sql.adaptive.enabled` as an umbrella configuration.
@@ -622,6 +686,112 @@ You can control the details of how AQE works by providing your own cost evaluato
     </tr>
   </table>
 
+## DataSource V2 Scan Partition Packing
+
+A DataSource V2 batch scan runs one task per input partition the connector plans, and AQE cannot
+resize a scan stage, since it works from shuffle statistics. With
+`spark.sql.sources.v2.scanPartitionPacking.enabled`, Spark packs adjacent inputs of a scan into
+fewer tasks, by the sizes they report, where a shuffle reads the scan through projections, filters,
+sorts, partial aggregations or the streamed side of a broadcast hash join. It applies to keyed and
+unkeyed scans, with or without V2 bucketing. Other scans are left unchanged, for example: a scan
+that no shuffle reads, such as one that is collected, written, cached or checkpointed; a scan that a
+storage-partitioned join or an aggregation on its keys uses; a scan that reaches the shuffle through
+another operator, such as a union, a coalesce, the build side of a broadcast hash join, or an
+expand; and scans of file-based V2 sources, which `spark.sql.files.*` already sizes. Spark packs at
+the lowest point between the scan and the shuffle where no operator above relies on the scan's
+partitioning or ordering, or has a non-deterministic expression. That is directly above the scan,
+unless an operator on the path relies on the order or the partitioning the scan reports, such as a
+sort aggregation with no sort of its own or a global sort that a keyed scan's layout satisfies, or
+has a non-deterministic expression, such as `monotonically_increasing_id()` or a seeded `rand()`.
+Spark then packs above the highest such operator.
+
+When every input of a scan reports a non-negative `HasPartitionStatistics.sizeInBytes()`, Spark
+packs consecutive inputs into tasks as it packs files: a file joins the current task unless its size
+would take the task past the target, and an input joins only if all of the files it reports would.
+Each input adds its size plus an opening cost for each file it reports through
+`HasPartitionStatistics.filesCount()`, and at least one. Unlike files, which Spark sorts by size
+before packing, the inputs keep the order the scan reads them in. The suggested minimum count helps
+retain parallelism for small scans. Packing never divides a connector input, however large. Reported
+sizes are estimates, so this is not a bound on runtime memory or CPU. As with
+`spark.sql.files.maxPartitionNum`, when packing by size gives more tasks than
+`spark.sql.sources.v2.scanPartitionPacking.maxPartitionNum`, Spark packs the inputs again with a
+target of the scan's total size divided by that cap, ignoring
+`spark.sql.sources.v2.scanPartitionPacking.maxPartitionBytes`. Unlike for files, it packs them again
+only when that target is larger than the first one, since a target no larger could only give as many
+tasks or more. If any input of a scan reports no valid size, Spark leaves the scan's inputs as they
+are, unless `spark.sql.sources.v2.scanPartitionPacking.maxPartitionNum` is set. Then it groups all
+of the scan's inputs by count into at most that many tasks, which balances input counts, not bytes.
+This applies to any eligible V2 scan with such an input, such as a scan of a Python data source or
+of a connector whose inputs do not implement `HasPartitionStatistics`, but not to file-based V2
+sources. With `spark.python.worker.reuse` set to false, a task that packs the inputs of a Python
+data source keeps a Python worker for each of them until it ends. Spark plans the packing for every
+eligible scan before any input reports a size, so EXPLAIN shows its `PackScanPartitions` node, and a
+local shuffle read over the shuffle reports no keyed layout, even when no input gets packed.
+
+Spark decides the tasks when the shuffle's map stage runs, from the inputs that runtime filtering,
+such as dynamic partition pruning, leaves. An input that runtime filtering emptied joins the task of
+the input before it, or the first task when no input precedes it, even when Spark leaves the other
+inputs as they are. EXPLAIN shows a `PackScanPartitions` node between the scan and the shuffle, and
+its SQL metrics show the number of input partitions, the number of partitions it packed them into,
+and the largest number of input partitions in one partition. The operators above the node run once
+per packed task, so a partial aggregation there emits its rows per task. The operators below the
+node, if any, run as they do without packing, once per input. Built-in expressions that take the
+partition index, such as `spark_partition_id()`, `monotonically_increasing_id()` or a seeded
+`rand()`, are non-deterministic, so they stay below the node and see the input's index, as in other
+plans of the same scan. Code that reads `TaskContext.partitionId()`, such as a UDF, sees the packed
+task's index wherever it runs, and so does the shuffle, so a round-robin repartition can place rows
+differently. A task that packs several inputs prefers the host that more of them prefer than any
+other host or, when no host is ahead, the hosts of the first of them that reports any, so inputs
+that prefer other hosts can be read remotely. Packing can reduce useful parallelism, and fewer map
+tasks limit how finely AQE can split a skewed shuffle partition, for skew joins and rebalances
+alike. Under AQE, a local shuffle read with one mapper per task over a packed shuffle no longer
+reports the scan's keyed layout, so where an operator needs that layout, AQE keeps the full shuffle
+read. The default is off; connectors that already size their inputs need not enable it.
+
+<table class="spark-config">
+  <thead><tr><th>Property Name</th><th>Default</th><th>Meaning</th><th>Since Version</th></tr></thead>
+  <tr>
+    <td><code>spark.sql.sources.v2.scanPartitionPacking.enabled</code></td>
+    <td>false</td>
+    <td>
+      When true, pack the inputs of batch V2 scans that a shuffle reads into fewer tasks, by their
+      reported sizes.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
+    <td><code>spark.sql.sources.v2.scanPartitionPacking.maxPartitionBytes</code></td>
+    <td>128MB</td>
+    <td>
+      The maximum number of bytes to pack into a single task, as
+      <code>spark.sql.files.maxPartitionBytes</code> does for files. Spark never splits an input.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
+    <td><code>spark.sql.sources.v2.scanPartitionPacking.minPartitionNum</code></td>
+    <td>(none)</td>
+    <td>
+      Suggested minimum count of size-packed tasks. If not set, the default value is
+      <code>spark.sql.leafNodeDefaultParallelism</code>. The count is not guaranteed.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
+    <td><code>spark.sql.sources.v2.scanPartitionPacking.maxPartitionNum</code></td>
+    <td>(none)</td>
+    <td>
+      Suggested maximum count of packed tasks for a scan. As with
+      <code>spark.sql.files.maxPartitionNum</code>, if packing by size gives more tasks, Spark packs
+      the inputs again with a target of the scan's total size divided by this value, but unlike
+      for files only when that target is larger than the first. A scan with an input that reports
+      no valid size is grouped by count into at most this many tasks. Never applies to scans of
+      file-based V2 sources.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+</table>
+
 ## Storage Partition Join
 
 Storage Partition Join (SPJ) is an optimization technique in Spark SQL that makes use of the existing storage layout to avoid the shuffle phase.
@@ -652,9 +822,17 @@ The following SQL properties enable Storage Partition Join in different join que
       <td><code>spark.sql.requireAllClusterKeysForCoPartition</code></td>
       <td>true</td>
       <td>
-        When true, storage-partitioned join requires every join or MERGE key to be covered by some partition key (rather than matching the partition keys positionally) to eliminate shuffle. When the partition keys cover only part of the join or MERGE keys, set to <b>false</b> to eliminate shuffle, at the risk of data skew and reduced parallelism from the coarser storage partitioning.
+        When true, storage-partitioned join requires every join or MERGE key to be covered by some partition key (rather than matching the partition keys positionally) to eliminate shuffle. The same applies when <code>spark.sql.sources.v2.bucketing.shuffle.enabled</code> shuffles only one side onto the partition keys of the other. When the partition keys cover only part of the join or MERGE keys, set to <b>false</b> to eliminate shuffle, at the risk of data skew and reduced parallelism from the coarser storage partitioning. Storage-partitioned layouts read <code>spark.sql.sources.v2.bucketing.requireAllClusterKeysForCoPartition.enabled</code>, which defaults to this config. To keep the requirement for hash partitionings, set that one to <b>false</b> instead.
       </td>
       <td>3.3.0</td>
+    </tr>
+    <tr>
+      <td><code>spark.sql.sources.v2.bucketing.requireAllClusterKeysForCoPartition.enabled</code></td>
+      <td>(value of <code>spark.sql.requireAllClusterKeysForCoPartition</code>)</td>
+      <td>
+        When true, a storage-partitioned join, or the one-side shuffle of <code>spark.sql.sources.v2.bucketing.shuffle.enabled</code>, runs on the partition keys only if they cover every join, cogroup or MERGE key. Set to <b>false</b> to also allow partition keys that cover only some of those keys, at the risk of data skew and reduced parallelism from the coarser storage partitioning. Hash partitionings still follow <code>spark.sql.requireAllClusterKeysForCoPartition</code>.
+      </td>
+      <td>4.4.0</td>
     </tr>
     <tr>
       <td><code>spark.sql.sources.v2.bucketing.partiallyClusteredDistribution.enabled</code></td>
@@ -668,7 +846,7 @@ The following SQL properties enable Storage Partition Join in different join que
       <td><code>spark.sql.sources.v2.bucketing.allowKeysSubsetOfPartitionKeys.enabled</code></td>
       <td>false</td>
       <td>
-        When enabled, try to avoid shuffle if join or MERGE condition does not include all partition columns. This config requires both <code>spark.sql.sources.v2.bucketing.enabled</code> and <code>spark.sql.sources.v2.bucketing.pushPartValues.enabled</code> to be true.
+        When enabled, try to avoid shuffle if join or MERGE condition does not include all partition columns. This config requires <code>spark.sql.sources.v2.bucketing.enabled</code> to be true.
       </td>
       <td>4.0.0</td>
     </tr>
@@ -676,7 +854,7 @@ The following SQL properties enable Storage Partition Join in different join que
       <td><code>spark.sql.sources.v2.bucketing.allowCompatibleTransforms.enabled</code></td>
       <td>false</td>
       <td>
-        When enabled, try to avoid shuffle if partition transforms are compatible but not identical. This config requires both <code>spark.sql.sources.v2.bucketing.enabled</code> and <code>spark.sql.sources.v2.bucketing.pushPartValues.enabled</code> to be true.
+        When enabled, try to avoid shuffle if partition transforms are compatible but not identical. This config requires both <code>spark.sql.sources.v2.bucketing.enabled</code> and <code>spark.sql.sources.v2.bucketing.pushPartValues.enabled</code> to be true, and <code>spark.sql.sources.v2.bucketing.partiallyClusteredDistribution.enabled</code> to be false.
       </td>
       <td>4.0.0</td>
     </tr>
@@ -687,6 +865,46 @@ The following SQL properties enable Storage Partition Join in different join que
         When enabled, try to avoid shuffle on one side of the join, by recognizing the partitioning reported by a V2 data source on the other side.
       </td>
       <td>4.0.0</td>
+    </tr>
+    <tr>
+      <td><code>spark.sql.sources.v2.bucketing.partition.filter.enabled</code></td>
+      <td>true</td>
+      <td>
+        When enabled, key groups that cannot produce output for the join type may be skipped, instead of being filled with empty partitions on the side that does not hold them. For example, an inner join may scan only the key groups present on both sides. This config requires <code>spark.sql.sources.v2.bucketing.enabled</code> to be true, together with either <code>spark.sql.sources.v2.bucketing.pushPartValues.enabled</code> or <code>spark.sql.sources.v2.bucketing.allowKeysSubsetOfPartitionKeys.enabled</code>.
+      </td>
+      <td>4.0.0</td>
+    </tr>
+    <tr>
+      <td><code>spark.sql.sources.v2.bucketing.sorting.enabled</code></td>
+      <td>false</td>
+      <td>
+        When enabled, Spark satisfies a sort on the partition key expressions from the partitioning reported by a V2 data source, so no shuffle is added for that sort. The parallelism of the sorted output is then whatever the data source's partition layout provides, and there is no shuffle stage left for adaptive partition coalescing or skew splitting to balance. This config requires <code>spark.sql.sources.v2.bucketing.enabled</code> to be true.
+      </td>
+      <td>4.0.0</td>
+    </tr>
+    <tr>
+      <td><code>spark.sql.sources.v2.bucketing.partitionKeyOrdering.enabled</code></td>
+      <td>true</td>
+      <td>
+        When enabled, Spark derives the output ordering of a V2 scan from its partition key expressions, if the source reports a keyed partitioning and no ordering that Spark keeps for the scan output. For example, the source reports none, an empty one, or one that starts with a sort order on a column pruned from the scan output or on a partition transform and has no later sort order on a partition key other than a transform. All rows of such a partition share one key value, so the partition is trivially sorted by those expressions, and a sort Spark would otherwise add becomes unnecessary. Partition transforms such as <code>days(ts)</code> or <code>bucket(8, id)</code> are left out of the ordering. This config requires <code>spark.sql.sources.v2.bucketing.enabled</code> to be true.
+      </td>
+      <td>4.2.0</td>
+    </tr>
+    <tr>
+      <td><code>spark.sql.sources.v2.bucketing.preserveKeyOrderingOnCoalesce.enabled</code></td>
+      <td>true</td>
+      <td>
+        When enabled, <code>GroupPartitionsExec</code> reports sort orders over partition key expressions after coalescing several input partitions into one. The merged partitions share the same partition key value, so these orders still hold, while orders over other columns are lost by the concatenation. Sort orders over partition transforms such as <code>days(ts)</code> or <code>bucket(8, id)</code> are left out. No order is reported when the join reduced the partition keys onto a common key space (see <code>spark.sql.sources.v2.bucketing.allowCompatibleTransforms.enabled</code>), because the merged partitions then share only the reduced key. This config requires <code>spark.sql.sources.v2.bucketing.enabled</code> to be true.
+      </td>
+      <td>4.2.0</td>
+    </tr>
+    <tr>
+      <td><code>spark.sql.sources.v2.bucketing.preserveOrderingOnCoalesce.enabled</code></td>
+      <td>false</td>
+      <td>
+        When enabled, <code>GroupPartitionsExec</code> may preserve the child's full ordering through a sorted merge instead of concatenation, rather than only the orderings over partition key expressions that <code>spark.sql.sources.v2.bucketing.preserveKeyOrderingOnCoalesce.enabled</code> preserves. The sorted merge is selected only where a downstream ordering is otherwise unsatisfied and the merge is feasible, that is, the node coalesces partitions sharing a key, the child reports a non-empty ordering, and every operator below it is one Spark can drive from several partitions at once; otherwise the node concatenates. Where it applies, it removes a downstream sort when data is both partitioned and sorted, but a sorted merge costs more than concatenation, especially when merging many partitions, and it gives up columnar execution for the merged plan. This config requires <code>spark.sql.sources.v2.bucketing.enabled</code> to be true.
+      </td>
+      <td>4.2.0</td>
     </tr>
   </table>
 
@@ -724,7 +942,6 @@ ON t.dep = s.dep AND t.id = s.id
 SET 'spark.sql.sources.v2.bucketing.enabled' 'true'
 SET 'spark.sql.iceberg.planning.preserve-data-grouping' 'true'
 SET 'spark.sql.sources.v2.bucketing.pushPartValues.enabled' 'true'
-SET 'spark.sql.sources.v2.bucketing.partiallyClusteredDistribution.enabled' 'true'
 
 -- Plan with Storage Partition Join
 == Physical Plan ==
@@ -739,3 +956,8 @@ SET 'spark.sql.sources.v2.bucketing.partiallyClusteredDistribution.enabled' 'tru
          +- * ColumnarToRow (6)
             +- BatchScan (5)
 ```
+
+For skewed joins, consider enabling
+`spark.sql.sources.v2.bucketing.partiallyClusteredDistribution.enabled` and measuring its
+effect on your workload. This option replicates partitions from one side of the join and may
+increase the amount of data read; the example above leaves it at its default of `false`.

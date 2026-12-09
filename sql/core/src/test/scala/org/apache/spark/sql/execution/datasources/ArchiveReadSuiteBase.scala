@@ -19,10 +19,11 @@ package org.apache.spark.sql.execution.datasources
 
 import java.io.File
 import java.nio.file.Files
+import java.util.regex.Pattern
 
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.{SparkConf, SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.functions.{col, input_file_name, struct}
 import org.apache.spark.sql.internal.SQLConf
@@ -167,6 +168,27 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
    * override it to false.
    */
   protected def supportsSchemaMerge: Boolean = true
+
+  /**
+   * Whether this format accepts the `decompression` read option. It does not mean archives
+   * support the option: a format that accepts it must reject it for archive inputs, failing with
+   * `UNSUPPORTED_FEATURE.DECOMPRESSION_CODEC_FOR_ARCHIVE`, since an archive is always decoded based
+   * on its file name extension. Gates the shared tests that assert that rejection. CSV, JSON and
+   * XML set it true; formats that ignore the option (e.g. Parquet, ORC, Avro) keep the default,
+   * because their archive reads succeed with it set. Text has its own archive base,
+   * [[TextArchiveReadBase]], with the same test.
+   */
+  protected def supportsDecompressionCodec: Boolean = false
+
+  /**
+   * Read options that switch [[format]] from its default schema inference mode to the other one,
+   * e.g. `multiLine` to infer each file as one whole document instead of record by record. `None`
+   * when the format has no other mode, or when its default already infers whole documents (XML,
+   * whose `multiLine` defaults to true). The shared `decompression` inference test runs once more
+   * with them so both modes are covered. Whether the two modes take different code paths depends
+   * on the format: they do for JSON, while CSV checks archives in the same place for both.
+   */
+  protected def multiLineInferenceOptions: Option[Map[String, String]] = None
 
   /**
    * Whether default (non-merge) inference samples a single file rather than scanning every input.
@@ -746,6 +768,85 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
       assertArchiveMatchesDir(
         Seq(entryName(0) -> encodeFile(complexSampleDf)),
         schema = complexReadSchema)
+    }
+  }
+
+  // ----- shared `decompression` tests (run when `supportsDecompressionCodec`) -----
+
+  if (supportsDecompressionCodec) {
+    Seq(true, false).foreach { ignoreCorrupt =>
+      test("decompression is rejected for an archive " +
+          s"(ignoreCorruptFiles=$ignoreCorrupt)") {
+        archiveExtensions.foreach { ext =>
+          withArchiveFile(ext) { archive =>
+            writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice")))))
+            // Raised while planning the scan, so `ignoreCorruptFiles` cannot skip the archive.
+            withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> ignoreCorrupt.toString) {
+              checkError(
+                exception = intercept[SparkUnsupportedOperationException] {
+                  read(archive.getCanonicalPath, Map("decompression" -> "gzip")).collect()
+                },
+                condition = "UNSUPPORTED_FEATURE.DECOMPRESSION_CODEC_FOR_ARCHIVE",
+                sqlState = Some("0A000"),
+                parameters = Map(
+                  "option" -> "\"decompression\"",
+                  "path" -> s".*${Pattern.quote(archive.getName)}"),
+                matchPVals = true)
+            }
+          }
+        }
+      }
+    }
+
+    test("decompression is rejected for an archive among loose files") {
+      withTempDir { dir =>
+        writeArchive(
+          new File(dir, s"data.${archiveExtensions.head}"),
+          Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice")))))
+        Files.write(new File(dir, entryName(1)).toPath, encodeFile(sampleDf((2, "Bob"))))
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            read(dir.getCanonicalPath, Map("decompression" -> "none")).collect()
+          },
+          condition = "UNSUPPORTED_FEATURE.DECOMPRESSION_CODEC_FOR_ARCHIVE",
+          sqlState = Some("0A000"),
+          parameters = Map(
+            "option" -> "\"decompression\"",
+            "path" -> s".*${Pattern.quote(s"data.${archiveExtensions.head}")}"),
+          matchPVals = true)
+      }
+    }
+
+    if (supportsSchemaInference) {
+      // Covers the format's default inference mode and, when `multiLineInferenceOptions` is set,
+      // the other one. Each must reject the option on the driver.
+      val inferenceModes = Seq("" -> Map.empty[String, String]) ++
+        multiLineInferenceOptions.map(opts => s", ${opts.mkString(", ")}" -> opts)
+      inferenceModes.foreach { case (modeSuffix, modeOptions) =>
+        Seq(true, false).foreach { ignoreCorrupt =>
+          test("decompression is rejected for an archive during schema inference " +
+              s"(ignoreCorruptFiles=$ignoreCorrupt$modeSuffix)") {
+            withArchiveFile() { archive =>
+              writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice")))))
+              // Raised on the driver before any inference task opens the archive, so it is neither
+              // wrapped in a task failure nor skipped by `ignoreCorruptFiles`.
+              withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> ignoreCorrupt.toString) {
+                checkError(
+                  exception = intercept[SparkUnsupportedOperationException] {
+                    inferredSchema(
+                      Seq(archive.getCanonicalPath), modeOptions + ("decompression" -> "gzip"))
+                  },
+                  condition = "UNSUPPORTED_FEATURE.DECOMPRESSION_CODEC_FOR_ARCHIVE",
+                  sqlState = Some("0A000"),
+                  parameters = Map(
+                    "option" -> "\"decompression\"",
+                    "path" -> s".*${Pattern.quote(archive.getName)}"),
+                  matchPVals = true)
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

@@ -22,25 +22,27 @@ import java.nio.channels.Channels
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.arrow.compression.{Lz4CompressionCodec, ZstdCompressionCodec}
 import org.apache.arrow.flatbuf.{RecordBatch => FlatBufRecordBatch}
 import org.apache.arrow.memory.BufferAllocator
-import org.apache.arrow.vector.{TypeLayout, VectorLoader, VectorSchemaRoot, VectorUnloader}
-import org.apache.arrow.vector.compression.{CompressionCodec, NoCompressionCodec}
+import org.apache.arrow.vector.{TypeLayout, VectorLoader, VectorSchemaRoot}
+import org.apache.arrow.vector.compression.NoCompressionCodec
 import org.apache.arrow.vector.ipc.{ReadChannel, WriteChannel}
 import org.apache.arrow.vector.ipc.message.{ArrowBodyCompression, ArrowFieldNode}
 import org.apache.arrow.vector.ipc.message.{ArrowRecordBatch, MessageSerializer}
 import org.apache.arrow.vector.types.pojo.Field
 
-import org.apache.spark.{SparkException, TaskContext}
+import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.codegen.UnsafeRowWriter
+import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.columnar.{CachedBatch, SimpleMetricsCachedBatchSerializer}
 import org.apache.spark.sql.errors.ExecutionErrors
-import org.apache.spark.sql.execution.arrow.ArrowWriter
+import org.apache.spark.sql.execution.{ColumnarToRowExec, ColumnarToRowTransition, FileSourceScanExec, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.arrow.{ArrowCompressionUtils, ArrowWriter}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.ArrowUtils
@@ -81,6 +83,40 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
   // only real precondition for columnar input is that the plan can produce columnar output, which
   // InMemoryRelation already checks via cachedPlan.supportsColumnar before calling this.
   override def supportsColumnarInput(schema: Seq[Attribute]): Boolean = true
+
+  override def convertToColumnarPlanIfPossible(plan: SparkPlan): SparkPlan = {
+    // Without the CHAR/VARCHAR projection, a whole reader batch of widened values can reach
+    // the cache. Preserve the batching and statistics of the projected input.
+    def isNormalizingScan(p: SparkPlan): Boolean = p match {
+      case s: FileSourceScanExec => s.normalization.nonEmpty && s.supportsColumnar
+      case _ => false
+    }
+
+    plan match {
+      case a: AdaptiveSparkPlanExec if a.inputPlan.exists(isNormalizingScan) =>
+        // AQE requested columnar cache output even with the row projection. Retain the row
+        // boundary even for a scan below a join: replanning can eliminate the join and feed
+        // the scan directly into the cache.
+        val toRows = new Rule[SparkPlan] {
+          override def apply(p: SparkPlan): SparkPlan = p match {
+            case batchPlan if FileSourceScanExec.mayForwardNormalizedBatch(batchPlan) =>
+              // Keep a columnar operator's inputs columnar; convert its output instead.
+              val rows = ColumnarToRowExec(batchPlan)
+              rows.copyTagsFrom(batchPlan)
+              rows
+            case _: ColumnarToRowTransition => p
+            // AQE preparation can remove a redundant row operator above the scan.
+            case _ if !p.supportsColumnar => p.mapChildren(apply)
+            case _ => p
+          }
+        }
+        a.copy(inputPlan = toRows(a.inputPlan), preprocessingRules = a.preprocessingRules :+ toRows,
+          supportsColumnar = true)
+      case _ =>
+        val columnar = super.convertToColumnarPlanIfPossible(plan)
+        if (FileSourceScanExec.mayForwardNormalizedBatch(columnar)) plan else columnar
+    }
+  }
 
   override def convertInternalRowToCachedBatch(
       input: RDD[InternalRow],
@@ -262,25 +298,6 @@ private object ArrowCachedBatchSerializer {
       throw ExecutionErrors.unsupportedDataTypeError(attr.dataType)
     }
   }
-
-  // scalastyle:off caselocale
-  def createCompressionCodec(
-      codecName: String,
-      compressionLevel: Int): CompressionCodec = {
-    codecName.toLowerCase match {
-      case "none" => NoCompressionCodec.INSTANCE
-      // The codec instance must be constructed directly so that compressionLevel is honored:
-      // CompressionCodec.Factory.createCodec(codecType) ignores the level and builds a codec at
-      // the default level. The level only matters on the write side; the read side looks up the
-      // codec by the type recorded in the IPC message.
-      case "zstd" => new ZstdCompressionCodec(compressionLevel)
-      case "lz4" => new Lz4CompressionCodec()
-      case other =>
-        throw SparkException.internalError(
-          s"Unsupported Arrow compression codec: $other. Supported values: none, zstd, lz4")
-    }
-  }
-  // scalastyle:on caselocale
 
   def serializeBatch(batch: ArrowRecordBatch): Array[Byte] = {
     val out = new ByteArrayOutputStream()
@@ -1005,7 +1022,7 @@ private class InternalRowToArrowCachedBatchIterator(
     compressionCodecName: String,
     compressionLevel: Int) extends Iterator[ArrowCachedBatch] {
 
-  private val compressionCodec = ArrowCachedBatchSerializer.createCompressionCodec(
+  private val compressionCodec = ArrowCompressionUtils.createCompressionCodec(
     compressionCodecName,
     compressionLevel)
 
@@ -1018,7 +1035,7 @@ private class InternalRowToArrowCachedBatchIterator(
     sparkSchema, timeZoneId, false, false, losslessInternalTypes = true)
   private val root = VectorSchemaRoot.create(arrowSchema, allocator)
   private val arrowWriter = ArrowWriter.create(root)
-  private val unloader = new VectorUnloader(root, true, compressionCodec, true)
+  private val unloader = ArrowCompressionUtils.createVectorUnloader(root, compressionCodec)
 
   // Create statistics collectors for each column
   private val statsCollectors: Array[ColumnStats] = schema.map { attr =>
@@ -1112,7 +1129,7 @@ private class ColumnarBatchToArrowCachedBatchIterator(
     compressionCodecName: String,
     compressionLevel: Int) extends Iterator[ArrowCachedBatch] {
 
-  private val compressionCodec = ArrowCachedBatchSerializer.createCompressionCodec(
+  private val compressionCodec = ArrowCompressionUtils.createCompressionCodec(
     compressionCodecName,
     compressionLevel)
 
@@ -1197,7 +1214,7 @@ private class ColumnarBatchToArrowCachedBatchIterator(
 
     Utils.tryWithSafeFinally {
       // Use VectorUnloader to create compressed RecordBatch
-      val unloader = new VectorUnloader(root, true, compressionCodec, true)
+      val unloader = ArrowCompressionUtils.createVectorUnloader(root, compressionCodec)
       val recordBatch = unloader.getRecordBatch()
 
       Utils.tryWithSafeFinally {
@@ -1224,7 +1241,7 @@ private class ColumnarBatchToArrowCachedBatchIterator(
     // Convert columnar batch to rows, then to Arrow
     val root = VectorSchemaRoot.create(arrowSchema, allocator)
     val arrowWriter = ArrowWriter.create(root)
-    val unloader = new VectorUnloader(root, true, compressionCodec, true)
+    val unloader = ArrowCompressionUtils.createVectorUnloader(root, compressionCodec)
 
     Utils.tryWithSafeFinally {
       val rowIterator = batch.rowIterator().asScala

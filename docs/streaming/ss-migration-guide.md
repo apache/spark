@@ -1,7 +1,6 @@
 ---
 layout: global
 title: "Migration Guide: Structured Streaming"
-displayTitle: "Migration Guide: Structured Streaming"
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -22,6 +21,259 @@ license: |
 Note that this migration guide describes the items specific to Structured Streaming.
 Many items of SQL migration can be applied when migrating Structured Streaming to higher versions.
 Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-guide.html).
+
+## Upgrading from Structured Streaming 4.4 to 4.5
+
+- Since Spark 4.5, the results of `kll_sketch_get_quantile_bigint`, `kll_sketch_get_quantile_float`
+  and `kll_sketch_get_quantile_double` are nullable even for non-NULL inputs by default. A query
+  can fail to restart if its checkpoint records a previously non-nullable result in its state,
+  as can happen with checkpoints created before Spark 4.3. The query can report
+  `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE` for a state key, such as a grouping key, or
+  `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` for a state value, such as an input column retained
+  by a stream-stream join. To restore the previous nullability and the error when a getter
+  evaluates an empty sketch, set `spark.sql.legacy.kllSketchGetQuantile.failOnEmptySketch` to
+  `true` before analyzing the query on each restart. You can also use a new checkpoint location
+  to start with fresh state, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`
+  to bypass these schema compatibility errors for the query.
+
+- Since Spark 4.5, a watermark defined on a window column, such as
+  `df.select(window($"time", "10 minutes").as("w")).withWatermark("w", "10 minutes")`, tracks the
+  end of the window, and `dropDuplicatesWithinWatermark` keeps a key until the end of its window
+  plus the delay. The end of the window is the first field named `end`; `withWatermark` requires it
+  to be a timestamp for a struct column. By default, state eviction also reads that field instead of
+  the second field of the struct. With stream-stream join state format 4, a watermarked struct whose
+  `end` field is not second or that has more than 64 fields can have a different time index after an
+  upgrade with the default setting or a change to the flag. A NULL `end` can also change its index
+  on upgrade or after a flag change. Rows kept under an old index may no longer match; restart
+  the join from a new checkpoint. State format 4 now keeps a row whose `end` is NULL, as formats 2
+  and 3 do.
+  Previously, format 4 could index it at time 0 and evict it in the micro-batch that stored it.
+  The watermark and expiry previously used the internal layout of the
+  window struct instead of its end. That gave a meaningless time
+  near 1970, so the watermark and event time statistics in `StreamingQueryProgress` stayed near
+  1970: state was not evicted, append mode aggregations did not emit, and late rows were not
+  dropped. With the `max` multiple watermark policy and another watermarked input, the window
+  input's watermark now counts. The global watermark can move ahead, so more rows of the other
+  inputs can be dropped as late. The shift is at most the window length only when the inputs have
+  the same delay and latest event time. For `dropDuplicatesWithinWatermark` on a window column
+  derived from a watermarked timestamp column, keys were removed at the end of each micro-batch, so
+  duplicates in later micro-batches were emitted; they are now dropped. Existing queries use the end
+  of the window after a restart: the first micro-batch after the restart computes the watermark from
+  the latest window end minus the delay, and the next micro-batch uses it. Rows older than that are
+  then dropped as late, windows kept in state are emitted and evicted, and event time timers and
+  timeouts fire. Keys that `dropDuplicatesWithinWatermark` kept before the upgrade expire at that
+  point too, so a later duplicate of such a key is emitted once more. To keep the previous behavior,
+  set `spark.sql.streaming.watermark.readWindowEnd` to `false` before the query first runs with the
+  fix. The conf is not recorded in the checkpoint. Changing it later does not move an advanced
+  watermark back. The window input may stop advancing its watermark, so append mode aggregations and
+  event time timers may stop making progress; with the `max` policy, another input can still advance
+  the global watermark. A `dropDuplicatesWithinWatermark` key keeps its stored expiry, so duplicates
+  depend on that expiry and the global watermark after the flag changes.
+
+- Since Spark 4.5, a new streaming query plans a stream-stream join over a streaming union as
+  one join. Earlier versions planned one join per union input for a left semi join, and, with
+  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, for an inner or left outer join whose
+  right side is broadcast. Each of those joins keeps its own state, so the query could fail
+  with `CANNOT_LOAD_STATE_STORE` when the number of joins changed between micro-batches or
+  restarts, for example when an input had no data in a micro-batch.
+  - Watermarks: as for other stateful operators over a union, the union's columns carry the
+    watermark definition of the first union input only. So when the first input has a watermark,
+    the join drops late rows of every union input by the query's watermark, even rows of an input
+    without its own watermark. When the first input has no watermark, late rows are not dropped,
+    and unless the watermark of the other side is on a join key, the join evicts no state, even
+    for inputs that have a watermark. To bound the state, put an input that has a watermark
+    first in the union. A watermark on the union itself works only when no union input has one.
+  - Shuffles: union inputs that are already partitioned on the join keys, for example because
+    they were aggregated or deduplicated on those keys, are shuffled again with the other inputs.
+  - To keep one join per union input for a new query, set
+    `spark.sql.optimizer.canPushStatefulJoinThroughStreamingUnion` to `true` before starting it.
+  - Queries restarted from checkpoints written by earlier Spark versions keep their previous
+    behavior, including the cases above in which the number of joins can change, and
+    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
+    the single join for such a query, start it from a new checkpoint location.
+
+- Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
+  batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,
+  padded with NULLs, when it comes from a side the join preserves, and drops it otherwise. This
+  also applies to queries restarted from existing checkpoints, so a query whose earlier output
+  contained such matches returns different rows after the upgrade. Null-safe equality (`<=>`)
+  still matches NULL keys. To restore the previous behavior, set
+  `spark.sql.streaming.join.skipNullEqualityKeys.enabled` to `false`. (See
+  [SPARK-61382](https://issues.apache.org/jira/browse/SPARK-61382) for more details.)
+
+- Since Spark 4.5, a stream-stream join keeps each buffered row until no later row of the other
+  input can match it, also when its range condition adds whole days to a time or casts a time to
+  a number. Earlier versions counted a day as 24 hours, although Spark adds days in the session
+  time zone, where a day can last 23 or 25 hours, and counted a cast such as
+  `CAST(ts AS BIGINT)` as exact, although it drops the fraction of a second. Such a join could
+  remove a row too early, so it lost a match, and an outer join emitted the row with nulls
+  before the match arrived. Now the join keeps these rows longer:
+  - for each addition or subtraction of a day-time interval of 24 hours or more, such as
+    `INTERVAL 1 DAY`, `INTERVAL 24 HOURS` or `INTERVAL 36 HOURS`, or of a calendar interval
+    with days, by the range of UTC offsets of the session time zone: not at all in a zone with
+    a fixed offset, such as UTC, one hour in `America/Los_Angeles`, and at most 36 hours;
+  - one unit of the target type longer for each cast of a value with a fractional part, such as
+    a time, to an integral type, or to a DECIMAL with fewer fractional digits, such as one second
+    for `CAST(ts AS BIGINT)`; a cast from an integral type adds nothing;
+  - between 256 and 512 seconds longer for each cast to FLOAT, and each FLOAT addition or
+    subtraction, in a comparison of two times between 2004 and 2038, about 425 seconds for a
+    time in 2026, since FLOAT rounds such a time to a multiple of 128 seconds.
+
+  The join keeps more state, emits unmatched outer rows later, and its output watermark, which
+  later stateful operators use, can fall further behind, by up to the same amount. A condition
+  that adds the times of both inputs through casts, as in
+  `CAST(lt AS BIGINT) + CAST(rt AS BIGINT) > c`, still gets a cutoff that a later row far above
+  the watermark can undercut, so such a join can still lose matches. The checkpoint does not
+  record the session time zone, so a query restarted in another zone uses that zone's margin.
+  Queries restarted from checkpoints written by earlier Spark versions keep their previous
+  behavior.
+
+- Since Spark 4.5, a stream-stream join derives a state cutoff from a range condition through
+  `unix_seconds`, `unix_millis`, `unix_micros`, `unix_timestamp` and `to_unix_timestamp` of a
+  timestamp, as it does through a cast to a number. Earlier versions derived none, so an inner
+  join with such a condition kept its state without bound, and an outer or left semi join that
+  only such a condition bounds failed to start. Now the inner join evicts its state, and its output
+  watermark follows those cutoffs, so a stateful operator after it can emit later; the outer or
+  left semi join starts. A row stays one second or one millisecond longer for each call of the
+  functions other than `unix_micros`, since they round to their unit. A condition that adds the
+  times of both inputs, as in `unix_seconds(lt) + unix_seconds(rt) > c`, still gives no cutoff.
+  As with a cast, the join keeps the lowest cutoff of all the comparisons in its condition, so a
+  comparison through these functions that is looser than another one keeps rows as long as the
+  looser one needs: with both `lt >= rt - INTERVAL 10 MINUTES` and
+  `unix_seconds(lt) >= unix_seconds(rt) - 3600`, the join now keeps about an hour of state instead
+  of 10 minutes. Queries restarted from checkpoints written by earlier Spark versions keep their
+  previous behavior.
+
+## Upgrading from Structured Streaming 4.3 to 4.4
+
+- Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
+  can retain watermarked timestamp columns even when they are not selected. This applies when
+  the optimizer sees no unexpanded CTEs, the join condition contains only equality keys after
+  predicate pushdown, and each input has at most one watermarked column, which must be a
+  timestamp. Eligible joins use the timestamps to filter late input rows and store them in join
+  state. Checkpoints from earlier Spark versions keep their previous behavior.
+  To keep the previous behavior for a new query, set
+  `spark.sql.streaming.join.preserveEventTimeColumns.enabled` to `false` before starting it.
+  On restart, editing the join condition or a filter that compares the two inputs can change
+  whether the join qualifies and which columns it stores. An incompatible schema can fail
+  with `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` or
+  `STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED`.
+
+- Since Spark 4.4, streaming queries using `EXCEPT` with a streaming left input are rejected
+  because their optimizer rewrites introduce streaming aggregations after the initial
+  unsupported-operation checks. Existing queries can still restart from their persistent
+  checkpoints using the compatibility value recorded in the offset log.
+
+- Since Spark 4.4, `DataStreamWriter.toTable` writes to an existing V1 table with the partitioning
+  of the table. A query whose `partitionBy` does not match the partitioning of the table, including
+  the order of the columns, fails to start. A query that already committed files to the table in
+  another layout, for example without `partitionBy` to a partitioned table, fails to start with
+  `STREAMING_FILE_SINK_PARTITIONING_MISMATCH`. As a result, such existing queries fail to restart.
+  To recover, write to a new table location with a new checkpoint location, or rewrite the
+  committed files with the partition columns of the table.
+
+- Since Spark 4.4, a DataFrame as-of join with a streaming left side, such as PySpark
+  `DataFrame._joinAsOf` on a streaming DataFrame, runs with the stateless sort-merge as-of join.
+  Previously, its rewrite added a streaming aggregation and a stream-stream join. Without a
+  watermark, such a query failed at its first micro-batch. With a watermark on the as-of column, it
+  ran, but held back rows for the watermark, dropped late rows, and never emitted some rows, such as
+  the unmatched rows of a left join. Now it emits each row in the micro-batch that reads the row,
+  including late rows. As a result, an existing query with a watermark fails to restart with
+  `STREAMING_STATEFUL_OPERATOR_NOT_MATCH_IN_STATE_METADATA`. To recover, use a new checkpoint
+  location, or set `spark.sql.legacy.asOfJoin.rewriteStreamingLeftToSubquery` to `true` before
+  building the query to restore the previous behavior. The join keys are also checked during
+  analysis as for the sort-merge as-of join. For example, a key that does not reference its own
+  input fails with `AS_OF_JOIN.KEY_REFERENCE`.
+
+- Since Spark 4.4, a DataFrame as-of join on column names, such as PySpark `DataFrame._joinAsOf`
+  with `on` set to column names, returns one column per name when both of its sides are batch
+  DataFrames. A join with a streaming side keeps the key column of both sides, as before. When a
+  streaming query restarts from a checkpoint of an earlier version, a batch join used inside it,
+  such as the static side of a stream-static join on a condition or a cross join, gets both key
+  columns back where a deduplication of the query, such as `dropDuplicates()`, keeps them in its
+  state, so the state of the query keeps its schema. The output of the query keeps the columns of
+  the DataFrame. The key columns reach the stateful step only up to the first step with its own
+  column list, such as `select`, `withColumn`, `drop`, `withColumnRenamed`, `toDF`, `selectExpr`
+  or a regular join on column names. A stream-stream join above the join can still store its rows
+  with one key column. When two steps above the join, one above the other, each name a key of the
+  right side through the right DataFrame, such as two filters on `quotes("sym")` where `quotes` is
+  the right DataFrame, or one on `quotes("sym")` and one above it on `quotes("ex")`, the join still
+  keeps one column for the key that the upper step names. When one batch join on column names in
+  the query is under a union, `INTERSECT`, `EXCEPT` or CTE, no join in the query gets both key
+  columns back. In these cases an existing query whose state holds the key columns of the join
+  fails to restart with a state schema error such as `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To
+  recover, set
+  `spark.sql.legacy.asOfJoin.keepBothUsingColumns` to `true` before building the query, or use a
+  new checkpoint location. The config is read when the DataFrame is built. A new query also
+  records the value it starts with in its checkpoint, and when that value is `true`, the query
+  start gives the key columns back where a deduplication keeps them. The config helps with a
+  checkpoint of an earlier version, or one written with the config on. With a checkpoint that
+  Spark 4.4 wrote with the config off, a DataFrame built with the config keeps both key columns,
+  so a query whose state holds the key columns of the join fails to restart with a state schema
+  error such as `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`, and any other query restarts with the
+  output of the DataFrame as built. A restarted query keeps the value of the config from its
+  checkpoint, also in the session of its `foreachBatch` function. A positional rename with `toDF`
+  that lists both key columns of a batch join fails with `ASSIGNMENT_ARITY_MISMATCH` when the
+  DataFrame is built, before the query starts. To fix it, set the config before building the
+  DataFrame, or list the columns of the new output.
+
+- Since Spark 4.4, a column derived from a typed Scala UDF with a primitive parameter is nullable
+  when the input of the parameter can be null, as the UDF returns NULL for a NULL input.
+  Previously, some of these columns, for example the output of a generator such as `explode` over
+  an array of the UDF results, were non-nullable. As a result, an existing query started before
+  Spark 4.3 that keeps such a column in its state, for example as a grouping key of a streaming
+  aggregation, fails to restart with `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To recover, use a new
+  checkpoint location, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`. Note
+  that the state of such a query can hold wrong keys, such as `-1` or `0`, for NULL inputs. The
+  same holds for a query started on Spark 4.3 or later, which restarts and then puts new NULL
+  inputs under a separate NULL key. To drop such keys, use a new checkpoint location.
+
+- Since Spark 4.4, a column that `unpivot` (or `melt`) or `groupingSets` of the Dataset API
+  computes from a column that an outer join makes nullable, for example the value column of
+  `unpivot`, is nullable. Previously, such a column was non-nullable and returned a wrong value,
+  such as `-1` or `0`, instead of NULL. As a result, an existing query started before Spark 4.3
+  that keeps such a column in its state, for example as a grouping key of a streaming aggregation,
+  fails to restart with `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To recover, use a new checkpoint
+  location, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`. Note that the
+  state of such a query can hold the wrong keys. The same holds for a query started on Spark 4.3 or
+  later, which restarts and then puts new NULL values under a separate NULL key. To drop such keys,
+  use a new checkpoint location.
+
+- Since Spark 4.4, a struct field, an array element, or a map value that `unpivot` (or `melt`),
+  `rollup`, `cube`, or `groupingSets` of the Dataset API computes from a column that an outer join
+  makes nullable, for example the field of a struct value of `unpivot`, is nullable. Previously,
+  it was non-nullable and returned a wrong value, such as `0`, instead of NULL. As a result, an
+  existing query started before Spark 4.3 that keeps such a struct, array, or map in its state, for
+  example as a grouping key of a streaming aggregation, fails to restart with
+  `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To recover, use a new checkpoint location, or set
+  `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`. Note that the state of such a query
+  can hold the wrong keys.
+
+- Since Spark 4.4, the output column of a generator such as `explode` in the Dataset API, or a
+  struct field or an array element in it, is nullable when the input of the generator is computed
+  from a column that an outer join makes nullable, for example `explode(array(right("b")))` or
+  `explode(array(struct(right("b").as("x"))))` after a left outer join with `right`. Previously,
+  it was non-nullable and returned a wrong value, such as `-1` or `0`, instead of NULL. As a
+  result, an existing query started before Spark 4.3 that keeps such a value in its state, for
+  example as a grouping key of a streaming aggregation, fails to restart with
+  `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To recover, use a new checkpoint location, or set
+  `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`. Note that the state of such a
+  query can hold the wrong keys. The same holds for a query started on Spark 4.3 or later, which
+  restarts and then puts new NULL values under a separate NULL key. To drop such keys, use a new
+  checkpoint location.
+
+## Upgrading from Structured Streaming 4.2 to 4.3
+
+- Since Spark 4.3, in Spark Connect the DataFrame passed to a Python `foreachBatch` function is bound to the streaming query's own session, a clone of the session that started the query, matching classic `foreachBatch`. This runs the batch under the configuration the streaming engine pins on the clone rather than the root session's. As a result, the batch DataFrame can no longer be combined with the root session inside the function: a temporary view created from it is not visible to the root session, referencing it from `spark.sql` on the root session fails with `DATAFRAME_NOT_FOUND`, and joining it with a DataFrame captured from the root session fails with `SESSION_NOT_SAME`. Run such work through the batch DataFrame's own session (`batch_df.sparkSession`) instead, and pass results out through a table or a global temporary view rather than a session-local temporary view. To restore the previous behavior, set `spark.sql.connect.streaming.foreachBatch.useClonedSession` to `false`.
+
+- Since Spark 4.3, a streaming query with a file stream sink validates its partition columns at
+  start like batch file writes. The query fails with `INVALID_PARTITION_COLUMN_DATA_TYPE` if a
+  partition column has a type such as `ARRAY`, `MAP`, `STRUCT`, or a string with a non-default
+  collation like `UTF8_LCASE`, with `COLUMN_ALREADY_EXISTS` if the partition columns are
+  duplicated, and with `ALL_PARTITION_COLUMNS_NOT_ALLOWED` if all columns are partition columns.
+  As a result, existing queries with such partition columns fail to restart. For the first case,
+  change the type of the partition column without renaming it to keep the directory layout. For
+  the other cases, change the partition columns and use a new checkpoint location and output path.
 
 ## Upgrading from Structured Streaming 4.1 to 4.2
 

@@ -109,6 +109,8 @@ if TYPE_CHECKING:
 # even though there might be few exceptions for legacy or inevitable reasons.
 # If you are fixing other language APIs together, also please note that Scala side is not the case
 # since it requires making every single overridden definition.
+# Public function groups are defined by pyspark.sql.functions.__all__ and mirrored in the API
+# reference.
 
 
 def _get_jvm_function(name: str, sc: "SparkContext") -> Callable:
@@ -563,6 +565,58 @@ def sqrt(col: "ColumnOrName") -> Column:
 
 
 @_try_remote_functions
+def try_abs(col: "ColumnOrName") -> Column:
+    """
+    Returns the absolute value of `col` and the result is null on overflow or when a string
+    argument cannot be cast to a number. The acceptable input types are the same as for
+    :meth:`abs`.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col : :class:`~pyspark.sql.Column` or column name
+        A column that evaluates to a numeric or interval.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A column of the type that :meth:`abs` returns: the type of a numeric or interval
+        input, and DOUBLE for a string or NULL input.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.abs`
+
+    Examples
+    --------
+    Example 1: try_abs of integers.
+
+    >>> import pyspark.sql.functions as sf
+    >>> df = spark.createDataFrame([(-1,), (2,), (None,)], "a INT")
+    >>> df.select("*", sf.try_abs("a")).show()
+    +----+----------+
+    |   a|try_abs(a)|
+    +----+----------+
+    |  -1|         1|
+    |   2|         2|
+    |NULL|      NULL|
+    +----+----------+
+
+    Example 2: Overflow results in NULL
+
+    >>> import pyspark.sql.functions as sf
+    >>> spark.range(1).select(sf.try_abs(sf.lit(-sys.maxsize - 1))).show()
+    +-----------------------------+
+    |try_abs(-9223372036854775808)|
+    +-----------------------------+
+    |                         NULL|
+    +-----------------------------+
+    """
+    return _invoke_function_over_columns("try_abs", col)
+
+
+@_try_remote_functions
 def try_add(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
     Returns the sum of `left`and `right` and the result is null on overflow.
@@ -886,6 +940,58 @@ def try_multiply(left: "ColumnOrName", right: "ColumnOrName") -> Column:
 
 
 @_try_remote_functions
+def try_negative(col: "ColumnOrName") -> Column:
+    """
+    Returns the negated value of `col` and the result is null on overflow or when a string
+    argument cannot be cast to a number. The acceptable input types are the same as for
+    :meth:`negative`.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col : :class:`~pyspark.sql.Column` or column name
+        A column that evaluates to a numeric or interval.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A column of the type that :meth:`negative` returns: the type of a numeric or interval
+        input, and DOUBLE for a string or NULL input.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.negative`
+
+    Examples
+    --------
+    Example 1: try_negative of integers.
+
+    >>> import pyspark.sql.functions as sf
+    >>> df = spark.createDataFrame([(-1,), (2,), (None,)], "a INT")
+    >>> df.select("*", sf.try_negative("a")).show()
+    +----+---------------+
+    |   a|try_negative(a)|
+    +----+---------------+
+    |  -1|              1|
+    |   2|             -2|
+    |NULL|           NULL|
+    +----+---------------+
+
+    Example 2: Overflow results in NULL
+
+    >>> import pyspark.sql.functions as sf
+    >>> spark.range(1).select(sf.try_negative(sf.lit(-sys.maxsize - 1))).show()
+    +----------------------------------+
+    |try_negative(-9223372036854775808)|
+    +----------------------------------+
+    |                              NULL|
+    +----------------------------------+
+    """
+    return _invoke_function_over_columns("try_negative", col)
+
+
+@_try_remote_functions
 def try_subtract(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
     Returns `left`-`right` and the result is null on overflow. The acceptable input types are the
@@ -1056,6 +1162,12 @@ def abs(col: "ColumnOrName") -> Column:
     :class:`~pyspark.sql.Column`
         A new column object representing the absolute value of the input.
         Returns a column of the same type as the input.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -1693,6 +1805,12 @@ def sum(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.max`
     :meth:`pyspark.sql.functions.avg`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+
     Examples
     --------
     Example 1: Calculating the sum of values in a column
@@ -1758,6 +1876,12 @@ def avg(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.max`
     :meth:`pyspark.sql.functions.sum`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+
     Examples
     --------
     Example 1: Calculating the average age
@@ -1807,6 +1931,12 @@ def mean(col: "ColumnOrName") -> Column:
     :class:`~pyspark.sql.Column`
         the column for computed results.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+
     Examples
     --------
     Example 1: Calculating the average age
@@ -1845,7 +1975,7 @@ def median(col: "ColumnOrName") -> Column:
     ----------
     col : :class:`~pyspark.sql.Column` or column name
         target column to compute on.
-        A column that evaluates to a numeric, interval, or time.
+        A column that evaluates to a numeric, interval, time, or nanosecond-precision timestamp.
 
     Returns
     -------
@@ -1897,6 +2027,12 @@ def sumDistinct(col: "ColumnOrName") -> Column:
 
     .. deprecated:: 3.2.0
         Use :func:`sum_distinct` instead.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
     """
     warnings.warn("Deprecated in 3.2, use sum_distinct instead.", FutureWarning)
     return sum_distinct(col)
@@ -1921,6 +2057,12 @@ def sum_distinct(col: "ColumnOrName") -> Column:
     -------
     :class:`~pyspark.sql.Column`
         the column for computed results.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -2749,12 +2891,19 @@ def ceil(col: "ColumnOrName", scale: Optional[Union[Column, int]] = None) -> Col
     Returns
     -------
     :class:`~pyspark.sql.Column`
-        A column for the computed results.
-        Returns a column that evaluates to a long or decimal.
+        The smallest number not less than ``col``. Without ``scale`` the result is a
+        long, or a decimal when ``col`` is a decimal. When ``scale`` is given the result
+        is always a decimal, whatever the type of ``col``.
 
     See Also
     --------
     :meth:`pyspark.sql.functions.ceiling`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -2810,12 +2959,19 @@ def ceiling(col: "ColumnOrName", scale: Optional[Union[Column, int]] = None) -> 
     Returns
     -------
     :class:`~pyspark.sql.Column`
-        A column for the computed results.
-        Returns a column that evaluates to a long or decimal.
+        The smallest number not less than ``col``. Without ``scale`` the result is a
+        long, or a decimal when ``col`` is a decimal. When ``scale`` is given the result
+        is always a decimal, whatever the type of ``col``.
 
     See Also
     --------
     :meth:`pyspark.sql.functions.ceil`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -3233,8 +3389,15 @@ def floor(col: "ColumnOrName", scale: Optional[Union[Column, int]] = None) -> Co
     Returns
     -------
     :class:`~pyspark.sql.Column`
-        nearest integer that is less than or equal to given value.
-        Returns a column that evaluates to a long or decimal.
+        The largest number not greater than ``col``. Without ``scale`` the result is a
+        long, or a decimal when ``col`` is a decimal. When ``scale`` is given the result
+        is always a decimal, whatever the type of ``col``.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -3383,6 +3546,12 @@ def negative(col: "ColumnOrName") -> Column:
     :class:`~pyspark.sql.Column`
         negative value.
         Returns a column of the same type as the input.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -6617,6 +6786,10 @@ def pmod(dividend: Union["ColumnOrName", float], divisor: Union["ColumnOrName", 
     -----
     Supports Spark Connect.
 
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+
     Examples
     --------
     >>> from pyspark.sql import functions as sf
@@ -7601,6 +7774,10 @@ def count_min_sketch(
     ----------
     col : :class:`~pyspark.sql.Column` or column name
         target column to compute on.
+
+        .. versionchanged:: 4.4.0
+            Supports the TIME type for the ``col`` argument. A TIME column is counted by its
+            nanoseconds-of-day, so look it up in the resulting sketch by that value.
     eps : :class:`~pyspark.sql.Column` or float
         relative error, must be positive
 
@@ -8300,6 +8477,12 @@ def round(col: "ColumnOrName", scale: Optional[Union[Column, int]] = None) -> Co
         A column for the rounded value.
         Returns a column of the same type as the input.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+
     Examples
     --------
     Example 1: Compute the rounded of a column value
@@ -8419,6 +8602,12 @@ def bround(col: "ColumnOrName", scale: Optional[Union[Column, int]] = None) -> C
     :class:`~pyspark.sql.Column`
         A column for the rounded value.
         Returns a column of the same type as the input.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -9149,6 +9338,12 @@ def conv(col: "ColumnOrName", fromBase: int, toBase: int) -> Column:
         logariphm of given value.
         Returns a column that evaluates to a string.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+
     Examples
     --------
     >>> from pyspark.sql import functions as sf
@@ -9213,7 +9408,90 @@ def factorial(col: "ColumnOrName") -> Column:
     return _invoke_function_over_columns("factorial", col)
 
 
-# ---------------  Window functions ------------------------
+@_try_remote_functions
+def gcd(col1: "ColumnOrName", col2: "ColumnOrName") -> Column:
+    """
+    Computes the greatest common divisor of the two given values.
+    The result is non-negative, and is 0 when both values are 0.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col1 : :class:`~pyspark.sql.Column` or str
+        the first value.
+        A column that evaluates to an integral.
+    col2 : :class:`~pyspark.sql.Column` or str
+        the second value.
+        A column that evaluates to an integral.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        greatest common divisor of the given values.
+        Returns a column that evaluates to a long.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.lcm`
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> spark.range(1, 5).select("*", sf.gcd(sf.lit(12), 'id')).show()
+    +---+-----------+
+    | id|gcd(12, id)|
+    +---+-----------+
+    |  1|          1|
+    |  2|          2|
+    |  3|          3|
+    |  4|          4|
+    +---+-----------+
+    """
+    return _invoke_function_over_columns("gcd", col1, col2)
+
+
+@_try_remote_functions
+def lcm(col1: "ColumnOrName", col2: "ColumnOrName") -> Column:
+    """
+    Computes the least common multiple of the two given values.
+    The result is non-negative, and is 0 when either value is 0.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col1 : :class:`~pyspark.sql.Column` or str
+        the first value.
+        A column that evaluates to an integral.
+    col2 : :class:`~pyspark.sql.Column` or str
+        the second value.
+        A column that evaluates to an integral.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        least common multiple of the given values.
+        Returns a column that evaluates to a long.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.gcd`
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> spark.range(1, 5).select("*", sf.lcm(sf.lit(6), 'id')).show()
+    +---+----------+
+    | id|lcm(6, id)|
+    +---+----------+
+    |  1|         6|
+    |  2|         6|
+    |  3|         6|
+    |  4|        12|
+    +---+----------+
+    """
+    return _invoke_function_over_columns("lcm", col1, col2)
 
 
 @_try_remote_functions
@@ -9816,9 +10094,6 @@ def ntile(n: int) -> Column:
     return _invoke_function("ntile", int(_enum_to_value(n)))
 
 
-# ---------------------- Date/Timestamp functions ------------------------------
-
-
 @_try_remote_functions
 def curdate() -> Column:
     """
@@ -9838,6 +10113,12 @@ def curdate() -> Column:
     :meth:`pyspark.sql.functions.current_date`
     :meth:`pyspark.sql.functions.current_timestamp`
     :meth:`pyspark.sql.functions.localtimestamp`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -9875,6 +10156,12 @@ def current_date() -> Column:
     :meth:`pyspark.sql.functions.current_timestamp`
     :meth:`pyspark.sql.functions.localtimestamp`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     >>> from pyspark.sql import functions as sf
@@ -9903,6 +10190,12 @@ def current_timezone() -> Column:
     See Also
     --------
     :meth:`pyspark.sql.functions.convert_timezone`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -9962,6 +10255,12 @@ def current_time(precision: Optional[int] = None) -> Column:
     --------
     :meth:`pyspark.sql.functions.current_date`
     :meth:`pyspark.sql.functions.current_timestamp`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -10083,6 +10382,12 @@ def localtimestamp() -> Column:
     :meth:`pyspark.sql.functions.current_date`
     :meth:`pyspark.sql.functions.current_timestamp`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     >>> from pyspark.sql import functions as sf
@@ -10114,6 +10419,10 @@ def date_format(date: "ColumnOrName", format: str) -> Column:
 
     Notes
     -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+
     Whenever possible, use specialized functions like `year`.
 
     Parameters
@@ -10235,6 +10544,13 @@ def year(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.datepart`
     :meth:`pyspark.sql.functions.date_part`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     Example 1: Extract the year from a string column representing dates
@@ -10327,6 +10643,13 @@ def quarter(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.extract`
     :meth:`pyspark.sql.functions.datepart`
     :meth:`pyspark.sql.functions.date_part`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -10422,6 +10745,13 @@ def month(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.datepart`
     :meth:`pyspark.sql.functions.date_part`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     Example 1: Extract the month from a string column representing dates
@@ -10511,6 +10841,13 @@ def dayofweek(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.dayofmonth`
     :meth:`pyspark.sql.functions.weekofyear`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     Example 1: Extract the day of the week from a string column representing dates
@@ -10598,6 +10935,13 @@ def dayofmonth(col: "ColumnOrName") -> Column:
     :class:`~pyspark.sql.Column`
         day of the month for given date/timestamp as integer.
         Returns a column that evaluates to an integer.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -10694,6 +11038,13 @@ def day(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.date_part`
     :meth:`pyspark.sql.functions.weekday`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     Example 1: Extract the day of the month from a string column representing dates
@@ -10782,6 +11133,13 @@ def dayofyear(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.dayofmonth`
     :meth:`pyspark.sql.functions.weekofyear`
     :meth:`pyspark.sql.functions.dayofweek`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -10879,6 +11237,13 @@ def hour(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.datepart`
     :meth:`pyspark.sql.functions.date_part`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     Example 1: Extract the hours from a string column representing timestamp
@@ -10962,6 +11327,13 @@ def minute(col: "ColumnOrName") -> Column:
     :class:`~pyspark.sql.Column`
         minutes part of the timestamp as integer.
         Returns a column that evaluates to an integer.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -11047,6 +11419,13 @@ def second(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.datepart`
     :meth:`pyspark.sql.functions.date_part`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     Example 1: Extract the seconds from a string column representing timestamp
@@ -11124,6 +11503,13 @@ def weekofyear(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.dayofweek`
     :meth:`pyspark.sql.functions.dayofmonth`
     :meth:`pyspark.sql.functions.dayofyear`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -11211,6 +11597,13 @@ def weekday(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.dayofyear`
     :meth:`pyspark.sql.functions.dayofmonth`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     Example 1: Extract the day of the week from a string column representing dates
@@ -11294,6 +11687,13 @@ def monthname(col: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.month`
     :meth:`pyspark.sql.functions.dayname`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     Example 1: Extract the month name from a string column representing dates
@@ -11376,6 +11776,13 @@ def dayname(col: "ColumnOrName") -> Column:
     --------
     :meth:`pyspark.sql.functions.day`
     :meth:`pyspark.sql.functions.monthname`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -11469,6 +11876,13 @@ def extract(field: Column, source: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.datepart`
     :meth:`pyspark.sql.functions.date_part`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     >>> import datetime
@@ -11525,6 +11939,13 @@ def date_part(field: Column, source: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.second`
     :meth:`pyspark.sql.functions.datepart`
     :meth:`pyspark.sql.functions.extract`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -11583,6 +12004,13 @@ def datepart(field: Column, source: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.date_part`
     :meth:`pyspark.sql.functions.extract`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     >>> import datetime
@@ -11639,6 +12067,12 @@ def make_date(year: "ColumnOrName", month: "ColumnOrName", day: "ColumnOrName") 
     :meth:`pyspark.sql.functions.make_timestamp`
     :meth:`pyspark.sql.functions.make_timestamp_ltz`
     :meth:`pyspark.sql.functions.make_timestamp_ntz`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -12087,6 +12521,12 @@ def months_between(date1: "ColumnOrName", date2: "ColumnOrName", roundOff: bool 
         number of months between two dates.
         Returns a column that evaluates to a double.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     >>> import pyspark.sql.functions as sf
@@ -12157,6 +12597,13 @@ def to_date(col: "ColumnOrName", format: Optional[str] = None) -> Column:
     :meth:`pyspark.sql.functions.try_to_timestamp`
     :meth:`pyspark.sql.functions.date_format`
     :meth:`pyspark.sql.functions.try_to_date`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -12582,6 +13029,7 @@ def to_timestamp(col: "ColumnOrName", format: Optional[str] = None) -> Column:
     col : :class:`~pyspark.sql.Column` or column name
         column values to convert.
         A column that evaluates to a string, date, timestamp, or numeric.
+        If `format` is specified, a numeric input is cast to a string and parsed with `format`.
     format: literal string, optional
         format to use to convert timestamp values.
         A column that evaluates to a string.
@@ -12601,6 +13049,14 @@ def to_timestamp(col: "ColumnOrName", format: Optional[str] = None) -> Column:
     :meth:`pyspark.sql.functions.to_unix_timestamp`
     :meth:`pyspark.sql.functions.try_to_timestamp`
     :meth:`pyspark.sql.functions.date_format`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+    * ``spark.sql.timestampType``
 
     Examples
     --------
@@ -12728,6 +13184,7 @@ def try_to_timestamp(col: "ColumnOrName", format: Optional["ColumnOrName"] = Non
     col : :class:`~pyspark.sql.Column` or column name
         column values to convert.
         A column that evaluates to a string, date, timestamp, or numeric.
+        If `format` is specified, a numeric input is cast to a string and parsed with `format`.
     format: literal string, optional
         format to use to convert timestamp values.
         A column that evaluates to a string.
@@ -12740,6 +13197,13 @@ def try_to_timestamp(col: "ColumnOrName", format: Optional["ColumnOrName"] = Non
     :meth:`pyspark.sql.functions.date_format`
     :meth:`pyspark.sql.functions.try_to_date`
     :meth:`pyspark.sql.functions.try_to_time`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+    * ``spark.sql.timestampType``
 
     Examples
     --------
@@ -13199,6 +13663,12 @@ def date_trunc(format: str, timestamp: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.trunc`
     :meth:`pyspark.sql.functions.time_trunc`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     >>> from pyspark.sql import functions as sf
@@ -13248,6 +13718,12 @@ def next_day(date: "ColumnOrName", dayOfWeek: str) -> Column:
     :class:`~pyspark.sql.Column`
         the column of computed results.
         Returns a column that evaluates to a date.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -13349,6 +13825,12 @@ def from_unixtime(timestamp: "ColumnOrName", format: str = "yyyy-MM-dd HH:mm:ss"
     :meth:`pyspark.sql.functions.date_from_unix_date`
     :meth:`pyspark.sql.functions.unix_seconds`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     >>> spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
@@ -13407,6 +13889,13 @@ def unix_timestamp(
     :class:`~pyspark.sql.Column`
         unix time as long integer.
         Returns a column that evaluates to a long.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -13908,6 +14397,12 @@ def timestamp_diff(unit: str, start: "ColumnOrName", end: "ColumnOrName") -> Col
     :meth:`pyspark.sql.functions.date_diff`
     :meth:`pyspark.sql.functions.time_diff`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     >>> import datetime
@@ -13958,11 +14453,15 @@ def timestamp_add(unit: str, quantity: "ColumnOrName", ts: "ColumnOrName") -> Co
     unit : literal string
         This indicates the units of datetime that you want to add.
         Supported options are (case insensitive): "YEAR", "QUARTER", "MONTH", "WEEK",
-        "DAY", "HOUR", "MINUTE", "SECOND", "MILLISECOND" and "MICROSECOND".
+        "DAY", "HOUR", "MINUTE", "SECOND", "MILLISECOND", "MICROSECOND" and "NANOSECOND".
+        "NANOSECOND" is only valid for nanosecond-precision timestamp inputs
+        (TIMESTAMP_NTZ(p) / TIMESTAMP_LTZ(p), p in [7, 9]); the result is floored to the
+        input's precision.
     quantity : :class:`~pyspark.sql.Column` or column name
         The number of units of time that you want to add.
     ts : :class:`~pyspark.sql.Column` or column name
-        A timestamp to which you want to add.
+        A timestamp to which you want to add. A nanosecond-precision timestamp keeps its
+        sub-microsecond fraction; units of MICROSECOND or coarser leave the fraction unchanged.
 
     Returns
     -------
@@ -13973,6 +14472,12 @@ def timestamp_add(unit: str, quantity: "ColumnOrName", ts: "ColumnOrName") -> Co
     --------
     :meth:`pyspark.sql.functions.dateadd`
     :meth:`pyspark.sql.functions.date_add`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -14037,7 +14542,8 @@ def time_bucket(
         A day-time or year-month interval defining the bucket size. Must be positive
         and foldable.
     ts : :class:`~pyspark.sql.Column` or column name
-        A TIMESTAMP or TIMESTAMP_NTZ value to bucket.
+        A TIMESTAMP, TIMESTAMP_NTZ, or nanosecond-precision
+        (TIMESTAMP_LTZ(p) / TIMESTAMP_NTZ(p), p in [7, 9]) value to bucket.
     origin : :class:`~pyspark.sql.Column`, optional
         Alignment anchor. Defaults to 1970-01-01 00:00:00. Must be the same type as
         ``ts`` and must be foldable.
@@ -14046,6 +14552,12 @@ def time_bucket(
     -------
     :class:`~pyspark.sql.Column`
         The start of the bucket containing ``ts``, as the same type as ``ts``.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -14161,7 +14673,7 @@ def window(
     """
     from pyspark.sql.classic.column import _to_java_column
 
-    def check_string_field(field, fieldName):  # type: ignore[no-untyped-def]
+    def check_string_field(field: Any, fieldName: str) -> None:
         if not field or type(field) is not str:
             raise PySparkTypeError(
                 errorClass="NOT_EXPECTED_TYPE",
@@ -14358,6 +14870,13 @@ def to_unix_timestamp(
     :meth:`pyspark.sql.functions.to_timestamp_ntz`
     :meth:`pyspark.sql.functions.to_utc_timestamp`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     >>> spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
@@ -14412,7 +14931,7 @@ def to_timestamp_ltz(
 ) -> Column:
     """
     Parses the `timestamp` with the `format` to a timestamp with time zone.
-    Returns null with invalid input.
+    Returns null with invalid input when ANSI mode is disabled, or raises an error otherwise.
 
     .. versionadded:: 3.5.0
 
@@ -14421,6 +14940,7 @@ def to_timestamp_ltz(
     timestamp : :class:`~pyspark.sql.Column` or column name
         Input column or strings.
         A column that evaluates to a string, date, timestamp, or numeric.
+        If `format` is specified, a numeric input is cast to a string and parsed with `format`.
     format : :class:`~pyspark.sql.Column` or column name, optional
         format to use to convert type `TimestampType` timestamp values.
         A column that evaluates to a string.
@@ -14434,6 +14954,13 @@ def to_timestamp_ltz(
     :meth:`pyspark.sql.functions.to_unix_timestamp`
     :meth:`pyspark.sql.functions.date_format`
     :meth:`pyspark.sql.functions.try_to_timestamp`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -14485,7 +15012,7 @@ def to_timestamp_ntz(
 ) -> Column:
     """
     Parses the `timestamp` with the `format` to a timestamp without time zone.
-    Returns null with invalid input.
+    Returns null with invalid input when ANSI mode is disabled, or raises an error otherwise.
 
     .. versionadded:: 3.5.0
 
@@ -14507,6 +15034,13 @@ def to_timestamp_ntz(
     :meth:`pyspark.sql.functions.to_unix_timestamp`
     :meth:`pyspark.sql.functions.date_format`
     :meth:`pyspark.sql.functions.try_to_timestamp`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -14549,9 +15083,6 @@ def to_timestamp_ntz(
         return _invoke_function_over_columns("to_timestamp_ntz", timestamp, format)
     else:
         return _invoke_function_over_columns("to_timestamp_ntz", timestamp)
-
-
-# ---------------------------- misc functions ----------------------------------
 
 
 @_try_remote_functions
@@ -14911,6 +15442,41 @@ def xxh3_128(col: "ColumnOrName") -> Column:
 
 
 @_try_remote_functions
+def farm_fingerprint(col: "ColumnOrName") -> Column:
+    """Returns a 64-bit fingerprint of the argument, computed with the FarmHash Fingerprint64
+    algorithm.
+
+    The result matches ``FARM_FINGERPRINT`` in BigQuery / GoogleSQL and does not change across
+    Spark versions, so it is safe to persist. String input is hashed as its UTF-8 bytes.
+
+    .. versionadded:: 4.4.0
+
+    Parameters
+    ----------
+    col : :class:`~pyspark.sql.Column` or column name
+        The target column to fingerprint, which must have string or binary type.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        Returns a column that evaluates to a long.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.xxh3_64`
+    :meth:`pyspark.sql.functions.xxhash64`
+
+    Examples
+    --------
+    >>> import pyspark.sql.functions as sf
+    >>> df = spark.createDataFrame([('Spark',)], ['a'])
+    >>> df.select(sf.farm_fingerprint('a').alias('h')).collect()
+    [Row(h=-2743780590904673122)]
+    """
+    return _invoke_function_over_columns("farm_fingerprint", col)
+
+
+@_try_remote_functions
 def sha1(col: "ColumnOrName") -> Column:
     """Returns the hex string result of SHA-1.
 
@@ -15237,9 +15803,6 @@ def raise_error(errMsg: Union[Column, str]) -> Column:
     return _invoke_function_over_columns("raise_error", lit(errMsg))
 
 
-# ---------------------- String/Binary functions ------------------------------
-
-
 @_try_remote_functions
 def upper(col: "ColumnOrName") -> Column:
     """
@@ -15266,6 +15829,12 @@ def upper(col: "ColumnOrName") -> Column:
     --------
     :meth:`pyspark.sql.functions.lower`
     :meth:`pyspark.sql.functions.ucase`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.icu.caseMappings.enabled``
 
     Examples
     --------
@@ -15309,6 +15878,12 @@ def lower(col: "ColumnOrName") -> Column:
     --------
     :meth:`pyspark.sql.functions.upper`
     :meth:`pyspark.sql.functions.lcase`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.icu.caseMappings.enabled``
 
     Examples
     --------
@@ -15390,6 +15965,12 @@ def base64(col: "ColumnOrName") -> Column:
     --------
     :meth:`pyspark.sql.functions.unbase64`
     :meth:`pyspark.sql.functions.to_base32`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.chunkBase64String.enabled``
 
     Examples
     --------
@@ -17841,6 +18422,12 @@ def initcap(col: "ColumnOrName") -> Column:
         string with all first letters are uppercase in each word.
         Returns a column that evaluates to a string.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.icu.caseMappings.enabled``
+
     Examples
     --------
     >>> import pyspark.sql.functions as sf
@@ -18024,9 +18611,13 @@ def uniform(
 ) -> Column:
     """Returns a random value with independent and identically distributed (i.i.d.) values with the
     specified range of numbers. The random seed is optional. The provided numbers specifying the
-    minimum and maximum values of the range must be constant. If both of these numbers are integers,
-    then the result will also be an integer. Otherwise if one or both of these are floating-point
-    numbers, then the result will also be a floating-point number.
+    minimum and maximum values of the range must be constant. If both of these numbers have
+    integral types, then the result will be an integer drawn from the closed range between them,
+    given in either order, with each integer equally likely. Otherwise the bounds are converted
+    to DOUBLE and a value drawn between them is cast to the result type, so rounding can make the
+    result equal max or fall outside a bound that DOUBLE or the result type cannot represent, a
+    DECIMAL result type too narrow for the value overflows as a cast to it does, and a DOUBLE
+    result is not finite when the difference of the bounds overflows.
 
     .. versionadded:: 4.0.0
 
@@ -18061,15 +18652,15 @@ def uniform(
     |uniform(5, 105, 3)|
     +------------------+
     |                30|
-    |                71|
-    |                99|
-    |                77|
+    |                72|
+    |               100|
+    |                78|
     |                16|
     |                25|
-    |                89|
-    |                80|
+    |                90|
+    |                81|
     |                51|
-    |                83|
+    |                84|
     +------------------+
     """
     min = _enum_to_value(min)
@@ -18732,6 +19323,12 @@ def parse_url(
     :class:`~pyspark.sql.Column`
         A new column of strings, each representing the value of the extracted part from the URL.
         Returns a column that evaluates to a string.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -19514,6 +20111,12 @@ def elt(*inputs: "ColumnOrName") -> Column:
     inputs : :class:`~pyspark.sql.Column` or str
         Input columns or strings.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+
     Examples
     --------
     >>> df = spark.createDataFrame([(1, "scala", "java")], ['a', 'b', 'c'])
@@ -19692,6 +20295,12 @@ def lcase(str: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.ucase`
     :meth:`pyspark.sql.functions.upper`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.icu.caseMappings.enabled``
+
     Examples
     --------
     >>> import pyspark.sql.functions as sf
@@ -19723,6 +20332,12 @@ def ucase(str: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.upper`
     :meth:`pyspark.sql.functions.lcase`
     :meth:`pyspark.sql.functions.lower`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.icu.caseMappings.enabled``
 
     Examples
     --------
@@ -19939,9 +20554,6 @@ def quote(col: "ColumnOrName") -> Column:
     return _invoke_function_over_columns("quote", col)
 
 
-# ---------------------- Collection functions ------------------------------
-
-
 @overload
 def create_map(*cols: "ColumnOrName") -> Column: ...
 
@@ -19977,6 +20589,12 @@ def create_map(
     :class:`~pyspark.sql.Column`
         A new Column of Map type, where each value is a map formed from the corresponding
         key-value pairs provided in the input arguments.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.mapKeyDedupPolicy``
 
     Examples
     --------
@@ -20064,6 +20682,10 @@ def map_from_arrays(col1: "ColumnOrName", col2: "ColumnOrName") -> Column:
 
     Notes
     -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.mapKeyDedupPolicy``
+
     The input arrays for keys and values must have the same length and all elements
     in keys should not be null. If these conditions are not met, an exception will be thrown.
 
@@ -20878,6 +21500,10 @@ def element_at(col: "ColumnOrName", extraction: Any) -> Column:
 
     Notes
     -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+
     The position is not zero based, but 1 based index.
     If extraction is a string, :meth:`element_at` treats it as a literal string,
     while :meth:`try_element_at` treats it as a column name.
@@ -22722,6 +23348,21 @@ def from_json(
         a new column of complex type from given JSON object.
         Returns a column that evaluates to a struct, array, or map.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.columnNameOfCorruptRecord``
+    * ``spark.sql.session.timeZone``
+    * ``spark.sql.timestampType``
+    * ``spark.sql.charVarchar.standardSemantics.enabled`` (preview): CHAR
+      arguments are not rtrimmed. CHAR/VARCHAR in the schema is accepted when
+      types are first-class (this flag or
+      ``spark.sql.preserveCharVarcharTypeInfo``);
+      ``spark.sql.legacy.charVarcharAsString`` reads them as STRING; otherwise
+      ``UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING``. Map-key length checks require
+      ``spark.sql.charVarchar.standardSemantics.enabled``.
+
     Examples
     --------
     Example 1: Parsing JSON with a specified schema
@@ -23063,7 +23704,7 @@ def variant_delete(v: "ColumnOrName", *paths: Union[Column, str]) -> Column:
     Multiple paths are applied left to right. Returns NULL if `v` is NULL; NULL paths are
     skipped.
 
-    .. versionadded:: 5.0.0
+    .. versionadded:: 4.3.0
 
     Parameters
     ----------
@@ -23545,6 +24186,73 @@ def variant_strip_nulls(v: "ColumnOrName", include_arrays: bool = True) -> Colum
 
 
 @_try_remote_functions
+def variant_pick(v: "ColumnOrName", *paths: Union[Column, str]) -> Column:
+    """
+    Keeps only the fields or array elements of a variant at the given JSONPath locations, preserving
+    their enclosing structure; kept array elements are compacted into a new array in their
+    original order. If no path matches, an object or array input yields an empty object or array,
+    while a scalar or variant-null input is unchanged. Returns NULL if `v` is NULL; NULL paths are
+    skipped.
+
+    .. versionadded:: 4.4.0
+
+    Parameters
+    ----------
+    v : :class:`~pyspark.sql.Column` or str
+        a variant column or column name
+    paths : :class:`~pyspark.sql.Column` or str
+        one or more JSONPaths identifying substructures to keep. A `str` is a literal path; a
+        :class:`~pyspark.sql.Column` supplies the path at runtime. A valid path should start with
+        `$` and is followed by zero or more segments like `[123]`, `.name`, `['name']`, or
+        `["name"]`.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        a variant column keeping only the specified paths
+
+    Examples
+    --------
+    >>> from pyspark.sql.functions import lit, parse_json, to_json, variant_pick
+    >>> df = spark.createDataFrame([{
+    ...     'json': '''{ "a": {"b": 1, "c": 2}, "items": [10, 20, 30, 40] }''',
+    ...     'path': '$.a.b'
+    ... }])
+    >>> v = parse_json(df.json)
+    >>> df.select(to_json(variant_pick(v, "$.a.b")).alias("r")).collect()
+    [Row(r='{"a":{"b":1}}')]
+    >>> df.select(to_json(variant_pick(v, lit(None), "$.a.c", "$.items[0]")).alias("r")).collect()
+    [Row(r='{"a":{"c":2},"items":[10]}')]
+    >>> df.select(to_json(variant_pick(v, "$.items[0]", "$.items[2]")).alias("r")).collect()
+    [Row(r='{"items":[10,30]}')]
+    >>> df.select(to_json(variant_pick(v, df.path)).alias("r")).collect()
+    [Row(r='{"a":{"b":1}}')]
+    >>> df.select(to_json(variant_pick(v, "$.missing")).alias("r")).collect()
+    [Row(r='{}')]
+    >>> df.select(to_json(variant_pick(parse_json(lit('[1, 2, 3]')), "$[9]")).alias("r")).collect()
+    [Row(r='[]')]
+    >>> df.select(variant_pick(lit(None), "$.a").alias("r")).collect()
+    [Row(r=None)]
+    """
+    from pyspark.sql.classic.column import _to_java_column, _to_seq
+
+    if len(paths) == 0:
+        raise PySparkValueError(
+            errorClass="CANNOT_BE_EMPTY",
+            messageParameters={"item": "paths"},
+        )
+    sc = _get_active_spark_context()
+
+    path_cols = [p if isinstance(p, Column) else lit(p) for p in paths]
+    return _invoke_function(
+        "variant_pick",
+        _to_java_column(v),
+        _to_java_column(path_cols[0]),
+        _to_seq(sc, path_cols[1:], _to_java_column),
+    )
+
+
+@_try_remote_functions
 def variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str) -> Column:
     """
     Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to
@@ -23571,6 +24279,13 @@ def variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str) ->
     :class:`~pyspark.sql.Column`
         a column of `targetType` representing the extracted result
         Returns a column of the type given by `targetType`.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+    * ``spark.sql.timestampType``
 
     Examples
     --------
@@ -23622,6 +24337,13 @@ def try_variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str
     :class:`~pyspark.sql.Column`
         a column of `targetType` representing the extracted result
         Returns a column of the type given by `targetType`.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+    * ``spark.sql.timestampType``
 
     Examples
     --------
@@ -23738,6 +24460,13 @@ def to_json(col: "ColumnOrName", options: Optional[Mapping[str, str]] = None) ->
     :class:`~pyspark.sql.Column`
         JSON object as string column.
         Returns a column that evaluates to a string.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.jsonGenerator.ignoreNullFields``
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -23860,6 +24589,12 @@ def schema_of_json(json: Union[Column, str], options: Optional[Mapping[str, str]
     :class:`~pyspark.sql.Column`
         a string representation of a :class:`StructType` parsed from given JSON.
         Returns a column that evaluates to a string.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.timestampType``
 
     Examples
     --------
@@ -24021,6 +24756,23 @@ def from_xml(
         a new column of complex type from given XML object.
         Returns a column that evaluates to a struct.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.columnNameOfCorruptRecord``
+    * ``spark.sql.session.timeZone``
+    * ``spark.sql.timestampType``
+    * ``spark.sql.charVarchar.standardSemantics.enabled`` (preview): CHAR
+      arguments are not rtrimmed. CHAR/VARCHAR in the schema is accepted when
+      types are first-class (this flag or
+      ``spark.sql.preserveCharVarcharTypeInfo``);
+      ``spark.sql.legacy.charVarcharAsString`` reads them as STRING; otherwise
+      ``UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING``. With this flag, CHAR/VARCHAR
+      map keys are length-checked without padding or trimming; with only
+      ``spark.sql.preserveCharVarcharTypeInfo``, short CHAR keys are padded and
+      over-length keys raise ``EXCEED_LIMIT_LENGTH``.
+
     Examples
     --------
     Example 1: Parsing XML with a DDL-formatted string schema
@@ -24129,6 +24881,13 @@ def schema_of_xml(xml: Union[Column, str], options: Optional[Mapping[str, str]] 
         a string representation of a :class:`StructType` parsed from given XML.
         Returns a column that evaluates to a string.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.columnNameOfCorruptRecord``
+    * ``spark.sql.timestampType``
+
     Examples
     --------
     Example 1: Parsing a simple XML with a single element
@@ -24228,6 +24987,12 @@ def to_xml(col: "ColumnOrName", options: Optional[Mapping[str, str]] = None) -> 
         a XML string converted from given :class:`StructType`.
         Returns a column that evaluates to a string.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     >>> from pyspark.sql import Row
@@ -24283,6 +25048,15 @@ def schema_of_csv(csv: Union[Column, str], options: Optional[Mapping[str, str]] 
     :class:`~pyspark.sql.Column`
         A string representation of a :class:`StructType` parsed from the given CSV.
         Returns a column that evaluates to a string.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.timestampType``
+    * ``spark.sql.charVarchar.standardSemantics.enabled`` (preview): CHAR
+      arguments are not rtrimmed. When CHAR is first-class, padding can change
+      inferred field count and types.
 
     Examples
     --------
@@ -24376,6 +25150,12 @@ def to_csv(col: "ColumnOrName", options: Optional[Mapping[str, str]] = None) -> 
         A CSV string converted from the given :class:`StructType`.
         Returns a column that evaluates to a string.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     Example 1: Converting a simple StructType to a CSV string
@@ -24460,6 +25240,12 @@ def size(col: "ColumnOrName") -> Column:
     :class:`~pyspark.sql.Column`
         length of the array/map.
         Returns a column that evaluates to an integer.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -24764,6 +25550,12 @@ def cardinality(col: "ColumnOrName") -> Column:
     :class:`~pyspark.sql.Column`
         length of the array/map.
         Returns a column that evaluates to an integer.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -25465,6 +26257,12 @@ def map_from_entries(col: "ColumnOrName") -> Column:
     :class:`~pyspark.sql.Column`
         A map created from the given array of entries.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.mapKeyDedupPolicy``
+
     Examples
     --------
     Example 1: Basic usage of map_from_entries
@@ -25717,6 +26515,10 @@ def map_concat(
 
     Notes
     -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.mapKeyDedupPolicy``
+
     For duplicate keys in input maps, the handling is governed by `spark.sql.mapKeyDedupPolicy`.
     By default, it throws an exception. If set to `LAST_WIN`, it uses the last map's value.
 
@@ -25818,6 +26620,12 @@ def sequence(
         A new column that contains an array of sequence values.
         Returns a column that evaluates to an array.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     Example 1: Generating a sequence with default step
@@ -25896,6 +26704,20 @@ def from_csv(
     :class:`~pyspark.sql.Column`
         A column of parsed CSV values.
         Returns a column that evaluates to a struct.
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.columnNameOfCorruptRecord``
+    * ``spark.sql.session.timeZone``
+    * ``spark.sql.timestampType``
+    * ``spark.sql.charVarchar.standardSemantics.enabled`` (preview): CHAR
+      arguments are not rtrimmed. CHAR/VARCHAR in the schema is accepted when
+      types are first-class (this flag or
+      ``spark.sql.preserveCharVarcharTypeInfo``);
+      ``spark.sql.legacy.charVarcharAsString`` reads them as STRING; otherwise
+      ``UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING``.
 
     Examples
     --------
@@ -26552,6 +27374,12 @@ def transform_keys(col: "ColumnOrName", f: Callable[[Column, Column], Column]) -
         a new map of entries where new keys were calculated by applying given function to
         each key value argument.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.mapKeyDedupPolicy``
+
     Examples
     --------
     >>> df = spark.createDataFrame([(1, {"foo": -2.0, "bar": 2.0})], ("id", "data"))
@@ -26778,6 +27606,12 @@ def str_to_map(
         A new column of map type where each string in the original column is converted into a map.
         Returns a column that evaluates to a map.
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.mapKeyDedupPolicy``
+
     Examples
     --------
     Example 1: Using default delimiters
@@ -26846,9 +27680,6 @@ def str_to_map(
     if keyValueDelim is None:
         keyValueDelim = lit(":")
     return _invoke_function_over_columns("str_to_map", text, pairDelim, keyValueDelim)
-
-
-# ---------------------- Partition transform functions --------------------------------
 
 
 @_try_remote_functions
@@ -27059,6 +27890,12 @@ def convert_timezone(
     See Also
     --------
     :meth:`pyspark.sql.functions.current_timezone`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -27428,6 +28265,12 @@ def make_interval(
     :meth:`pyspark.sql.functions.make_dt_interval`
     :meth:`pyspark.sql.functions.make_ym_interval`
     :meth:`pyspark.sql.functions.try_make_interval`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -27877,6 +28720,14 @@ def make_timestamp(
     :meth:`pyspark.sql.functions.make_interval`
     :meth:`pyspark.sql.functions.try_make_interval`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+    * ``spark.sql.timestampType``
+
     Examples
     --------
     >>> spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
@@ -28112,6 +28963,13 @@ def try_make_timestamp(
     :meth:`pyspark.sql.functions.make_interval`
     :meth:`pyspark.sql.functions.try_make_interval`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
+    * ``spark.sql.timestampType``
+
     Examples
     --------
     >>> spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
@@ -28300,6 +29158,13 @@ def make_timestamp_ltz(
     :meth:`pyspark.sql.functions.make_interval`
     :meth:`pyspark.sql.functions.try_make_interval`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
+    * ``spark.sql.session.timeZone``
+
     Examples
     --------
     >>> spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
@@ -28404,6 +29269,12 @@ def try_make_timestamp_ltz(
     :meth:`pyspark.sql.functions.make_time`
     :meth:`pyspark.sql.functions.make_interval`
     :meth:`pyspark.sql.functions.try_make_interval`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.session.timeZone``
 
     Examples
     --------
@@ -28565,6 +29436,12 @@ def make_timestamp_ntz(
     :meth:`pyspark.sql.functions.make_time`
     :meth:`pyspark.sql.functions.make_interval`
     :meth:`pyspark.sql.functions.try_make_interval`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.ansi.enabled``
 
     Examples
     --------
@@ -28910,9 +29787,6 @@ def bucket(numBuckets: Union[Column, int], col: "ColumnOrName") -> Column:
     return partitioning.bucket(numBuckets, col)
 
 
-# Geospatial ST Functions
-
-
 @_try_remote_functions
 def st_asbinary(geo: "ColumnOrName", endianness: Optional["ColumnOrName"] = None) -> Column:
     """Returns the input GEOGRAPHY or GEOMETRY value in WKB format.
@@ -29078,9 +29952,6 @@ def st_srid(geo: "ColumnOrName") -> Column:
     [Row(st_srid(st_geomfromwkb(wkb, 0))=0)]
     """
     return _invoke_function_over_columns("st_srid", geo)
-
-
-# Call Functions
 
 
 @_try_remote_functions
@@ -29369,9 +30240,6 @@ def wrap_udt(col: "ColumnOrName", udt: "Union[UserDefinedType, Column]") -> Colu
     return _invoke_function("wrap_udt", _to_java_column(col), _to_java_column(udt_col))
 
 
-# ---------------------- Datasketch functions ------------------------------
-
-
 @_try_remote_functions
 def hll_sketch_agg(
     col: "ColumnOrName",
@@ -29383,10 +30251,13 @@ def hll_sketch_agg(
 
     .. versionadded:: 3.5.0
 
+    .. versionchanged:: 4.4.0
+        Supports the TIME type for the ``col`` argument.
+
     Parameters
     ----------
     col : :class:`~pyspark.sql.Column` or column name
-        A column that evaluates to an integer, long, string, or binary.
+        A column that evaluates to an integer, long, time, string, or binary.
     lgConfigK : :class:`~pyspark.sql.Column` or int, optional
         The log-base-2 of K, where K is the number of buckets or slots for the HllSketch.
         A column that evaluates to an integer.
@@ -30188,8 +31059,10 @@ def kll_merge_agg_bigint(
     """
     Aggregate function: merges binary KllLongsSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -30233,8 +31106,10 @@ def kll_merge_agg_float(
     """
     Aggregate function: merges binary KllFloatsSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -30278,8 +31153,10 @@ def kll_merge_agg_double(
     """
     Aggregate function: merges binary KllDoublesSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -30519,7 +31396,7 @@ def kll_sketch_get_n_double(col: "ColumnOrName") -> Column:
 @_try_remote_functions
 def kll_sketch_merge_bigint(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL bigint sketch buffers together into one.
+    Merges two KLL bigint sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -30554,7 +31431,7 @@ def kll_sketch_merge_bigint(left: "ColumnOrName", right: "ColumnOrName") -> Colu
 @_try_remote_functions
 def kll_sketch_merge_float(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL float sketch buffers together into one.
+    Merges two KLL float sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -30589,7 +31466,7 @@ def kll_sketch_merge_float(left: "ColumnOrName", right: "ColumnOrName") -> Colum
 @_try_remote_functions
 def kll_sketch_merge_double(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL double sketch buffers together into one.
+    Merges two KLL double sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -30645,6 +31522,15 @@ def kll_sketch_get_quantile_bigint(sketch: "ColumnOrName", rank: "ColumnOrName")
         Returns a column that evaluates to a long, or an array of longs if the rank
         argument is an array.
 
+    Notes
+    -----
+    A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_bigint`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
+    When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
+    the minimum quantile. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.
+
     Examples
     --------
     >>> from pyspark.sql import functions as sf
@@ -30684,6 +31570,15 @@ def kll_sketch_get_quantile_float(sketch: "ColumnOrName", rank: "ColumnOrName") 
         The quantile value(s).
         Returns a column that evaluates to a float, or an array of floats if the rank
         argument is an array.
+
+    Notes
+    -----
+    A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_float`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
+    When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
+    the minimum quantile. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.
 
     Examples
     --------
@@ -30725,6 +31620,15 @@ def kll_sketch_get_quantile_double(sketch: "ColumnOrName", rank: "ColumnOrName")
         Returns a column that evaluates to a double, or an array of doubles if the rank
         argument is an array.
 
+    Notes
+    -----
+    A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_double`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
+    When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
+    the minimum quantile. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.
+
     Examples
     --------
     >>> from pyspark.sql import functions as sf
@@ -30764,6 +31668,13 @@ def kll_sketch_get_rank_bigint(sketch: "ColumnOrName", quantile: "ColumnOrName")
         The rank value(s) (between 0.0 and 1.0).
         Returns a column that evaluates to a double, or an array of doubles if the quantile
         argument is an array.
+
+    Notes
+    -----
+    A NULL sketch, scalar NULL quantile, or NULL quantile array returns NULL.
+    When a quantile array already has element type BIGINT, NULL elements are treated as zero,
+    returning the rank of zero. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(3L, NULL)`` is accepted, but ``array(3, NULL)`` fails.
 
     Examples
     --------
@@ -30805,6 +31716,13 @@ def kll_sketch_get_rank_float(sketch: "ColumnOrName", quantile: "ColumnOrName") 
         Returns a column that evaluates to a double, or an array of doubles if the quantile
         argument is an array.
 
+    Notes
+    -----
+    A NULL sketch, scalar NULL quantile, or NULL quantile array returns NULL.
+    When a quantile array already has element type FLOAT, NULL elements are treated as zero,
+    returning the rank of zero. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(3.0F, NULL)`` is accepted, but ``array(3.0, NULL)`` fails.
+
     Examples
     --------
     >>> from pyspark.sql import functions as sf
@@ -30844,6 +31762,13 @@ def kll_sketch_get_rank_double(sketch: "ColumnOrName", quantile: "ColumnOrName")
         The rank value(s) (between 0.0 and 1.0).
         Returns a column that evaluates to a double, or an array of doubles if the quantile
         argument is an array.
+
+    Notes
+    -----
+    A NULL sketch, scalar NULL quantile, or NULL quantile array returns NULL.
+    When a quantile array already has element type DOUBLE, NULL elements are treated as zero,
+    returning the rank of zero. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(3.0D, NULL)`` is accepted, but ``array(3.0, NULL)`` fails.
 
     Examples
     --------
@@ -31915,9 +32840,6 @@ def tuple_union_theta_integer(
     return _invoke_function_over_columns(fn, col1, col2, _lgNomEntries, _mode)
 
 
-# ---------------------- Predicates functions ------------------------------
-
-
 @_try_remote_functions
 def ifnull(col1: "ColumnOrName", col2: "ColumnOrName") -> Column:
     """
@@ -32807,6 +33729,12 @@ def reflect(*cols: "ColumnOrName") -> Column:
     :meth:`pyspark.sql.functions.java_method`
     :meth:`pyspark.sql.functions.try_reflect`
 
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.reflect.allowList``
+
     Examples
     --------
     >>> import pyspark.sql.functions as sf
@@ -32841,6 +33769,12 @@ def java_method(*cols: "ColumnOrName") -> Column:
     --------
     :meth:`pyspark.sql.functions.reflect`
     :meth:`pyspark.sql.functions.try_reflect`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.reflect.allowList``
 
     Examples
     --------
@@ -32896,6 +33830,12 @@ def try_reflect(*cols: "ColumnOrName") -> Column:
     --------
     :meth:`pyspark.sql.functions.reflect`
     :meth:`pyspark.sql.functions.java_method`
+
+    Notes
+    -----
+    Affected by these public SQL configurations:
+
+    * ``spark.sql.reflect.allowList``
 
     Examples
     --------
@@ -33460,9 +34400,6 @@ def bitmap_xor_agg(col: "ColumnOrName") -> Column:
     +---------------------------------+
     """
     return _invoke_function_over_columns("bitmap_xor_agg", col)
-
-
-# ---------------------------- User Defined Function ----------------------------------
 
 
 def udaf(agg: "Aggregator") -> "UserDefinedFunctionLike":
@@ -34038,9 +34975,6 @@ def arrow_udtf(
         return _create_pyarrow_udtf(cls=cls, returnType=returnType)
 
 
-# ---------------------- Vector Functions ----------------------
-
-
 @_try_remote_functions
 def vector_cosine_similarity(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """Returns the cosine similarity between two float vectors.
@@ -34235,10 +35169,13 @@ def vector_avg(col: "ColumnOrName") -> Column:
 
 @_try_remote_functions
 def vector_sum(col: "ColumnOrName") -> Column:
-    """Aggregate function: returns the element-wise sum of float vectors in a group.
+    """Aggregate function: returns the element-wise sum of float or double vectors in a group.
     All vectors must have the same dimension.
 
     .. versionadded:: 4.3.0
+
+    .. versionchanged:: 4.4.0
+        Supports arrays of doubles.
 
     Parameters
     ----------
@@ -34248,7 +35185,8 @@ def vector_sum(col: "ColumnOrName") -> Column:
     Returns
     -------
     :class:`~pyspark.sql.Column`
-        the element-wise sum vector as an array of floats.
+        the element-wise sum vector as an array with the same element type as the input
+        (float or double).
 
     Examples
     --------

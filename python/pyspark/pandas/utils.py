@@ -40,8 +40,10 @@ from typing import (
     overload,
 )
 
+import numpy as np
 import pandas as pd
-from pandas.api.types import is_list_like
+from pandas.api.extensions import ExtensionDtype
+from pandas.api.types import DatetimeTZDtype, is_list_like, pandas_dtype
 
 from pyspark import pandas as ps
 from pyspark.errors import PySparkTypeError, UnsupportedOperationException
@@ -1061,7 +1063,8 @@ def _floor_divide_floating(c1: Column, c2: Column) -> Column:
         (remainder != 0) & ((remainder < 0) != (c2 < 0)), truncated - F.lit(1.0)
     ).otherwise(truncated)
     # The quotient is whole in exact arithmetic, but the division can leave it a few bits off, so
-    # round it back. F.floor cannot do this: it returns a bigint, which raises on an infinity.
+    # round it back. F.floor cannot do this: its bigint result raises on an infinity in ANSI mode
+    # and saturates otherwise.
     floor = quotient - F.pmod(quotient, F.lit(1.0))
     return (
         # An infinite quotient is its own floor, and has to be returned before the line above
@@ -1088,7 +1091,7 @@ def _floor_divide_integral(c1: Column, c2: Column) -> Column:
     truncated = F.call_function("div", c1_long, c2_long)
     remainder = F.try_mod(c1_long, c2_long)
     return F.when(
-        # The one quotient a long cannot hold, where NumPy wraps around and `div` would raise.
+        # Match NumPy 1.24+ for the one quotient a long cannot hold; `div` would raise.
         (c1_long == F.lit(-(2**63))) & (c2_long == F.lit(-1)),
         F.lit(float(-(2**63))),
     ).otherwise(
@@ -1102,6 +1105,7 @@ def _floor_divide_func(c1: Column, c2: Column) -> Column:
     c1_double = c1.cast("double")
     c2_double = c2.cast("double")
     integral_types = ["tinyint", "smallint", "int", "bigint"]
+    floating_result = _floor_divide_floating(c1_double, c2_double)
 
     return (
         # Null, nan and a zero divisor are handled the same way for every operand type.
@@ -1135,11 +1139,80 @@ def _floor_divide_func(c1: Column, c2: Column) -> Column:
             )
             # Dividing a zero dividend keeps its sign, so -0.0 // 3.0 is -0.0.
             .when(c1_double == 0, c1_double / c2_double)
-            .otherwise(_floor_divide_floating(c1_double, c2_double)),
+            .otherwise(floating_result),
         )
         # A decimal cannot be matched by name: typeof reports its precision, as in decimal(10,2).
-        .otherwise(_floor_divide_floating(c1_double, c2_double))
+        .otherwise(floating_result)
     )
+
+
+def infer_dtype_from_object(dtype: Any) -> type:
+    """
+    Get a numpy dtype.type-style object for a dtype object.
+
+    This is a port of ``pandas.core.dtypes.common.infer_dtype_from_object``, a private pandas
+    helper that pandas 3.1 removed. It only relies on public pandas and NumPy APIs.
+
+    If no dtype can be found, ``object`` is returned.
+
+    Parameters
+    ----------
+    dtype : dtype, type or str
+        The dtype object whose numpy dtype.type-style object we want to extract.
+
+    Returns
+    -------
+    type
+
+    Examples
+    --------
+    >>> infer_dtype_from_object("int64")
+    <class 'numpy.int64'>
+    >>> infer_dtype_from_object(np.dtype("float32"))
+    <class 'numpy.float32'>
+    >>> infer_dtype_from_object(np.number)
+    <class 'numpy.number'>
+    >>> infer_dtype_from_object("datetime")
+    <class 'numpy.datetime64'>
+    """
+    if isinstance(dtype, type) and issubclass(dtype, np.generic):
+        # Type object from a dtype
+        return dtype
+    elif isinstance(dtype, (np.dtype, ExtensionDtype)):
+        # dtype object
+        if isinstance(dtype, np.dtype) and dtype.kind in "mM":
+            unit = np.datetime_data(dtype)[0]
+            if unit not in ["generic", "ns"]:
+                raise ValueError(
+                    f"{repr(dtype.name)} is too specific of a frequency, "
+                    f"try passing {repr(dtype.type.__name__)}"
+                )
+        if hasattr(dtype, "numpy_dtype"):
+            return dtype.numpy_dtype.type
+        return dtype.type
+
+    try:
+        dtype = pandas_dtype(dtype)
+    except TypeError:
+        pass
+
+    if isinstance(dtype, ExtensionDtype):
+        return dtype.type
+    elif isinstance(dtype, str):
+        if dtype in ["datetimetz", "datetime64tz"]:
+            return DatetimeTZDtype.type
+        elif dtype in ["period"]:
+            raise NotImplementedError
+
+        if dtype in ["datetime", "timedelta"]:
+            dtype += "64"
+        try:
+            return infer_dtype_from_object(getattr(np, dtype))
+        except (AttributeError, TypeError):
+            # Handles Python objects that are valid dtypes, and type codes such as 'e'.
+            pass
+
+    return infer_dtype_from_object(np.dtype(dtype))
 
 
 def log_advice(message: str) -> None:

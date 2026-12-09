@@ -21,8 +21,10 @@ import java.util.Locale
 
 import org.scalatest.BeforeAndAfter
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.{DataFrame, Row}
-import org.apache.spark.sql.catalyst.expressions.{Expression, In, PredicateHelper, ScalaUDF}
+import org.apache.spark.sql.catalyst.expressions.{EqualTo, Expression, In, PredicateHelper, ScalaUDF}
+import org.apache.spark.sql.catalyst.optimizer.ConstantPropagation
 import org.apache.spark.sql.connector.catalog.BufferedRows
 import org.apache.spark.sql.connector.catalog.InMemoryEnhancedPartitionFilterTable
 import org.apache.spark.sql.connector.catalog.InMemoryTableEnhancedPartitionFilterCatalog
@@ -32,7 +34,9 @@ import org.apache.spark.sql.execution.ExplainUtils.stripAQEPlan
 import org.apache.spark.sql.execution.FilterExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.functions.udf
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.tags.DataSourceV2Test
 
 /**
  * Tests for enhanced partition filter pushdown with tables whose scan builder handles
@@ -52,6 +56,7 @@ import org.apache.spark.sql.test.SharedSparkSession
  * 9. Translated, Partition Filter, 1st Pass Accepted AND Returned (partial pushdown) ->
  *    Pushed Down in 1st pass, NOT re-derived in 2nd pass.
  */
+@DataSourceV2Test
 class DataSourceV2EnhancedPartitionFilterSuite
   extends SharedSparkSession with BeforeAndAfter with PredicateHelper {
 
@@ -403,6 +408,128 @@ class DataSourceV2EnhancedPartitionFilterSuite
     }
   }
 
+  test("SPARK-59572: a failed second-pass PartitionPredicate must not keep the partition") {
+    withTable(partFilterTableName) {
+      sql(s"CREATE TABLE $partFilterTableName (part_col string, data string) USING $v2Source " +
+        "PARTITIONED BY (part_col)")
+      sql(s"INSERT INTO $partFilterTableName VALUES ('hr', 'x'), ('1', 'y')")
+
+      spark.udf.register("to_int", (s: String) => s.toInt)
+
+      // `to_int('hr')` throws, so the filter is never true for that partition. The filter is
+      // untranslatable, so it is pushed as a PartitionPredicate and accepted, which removes it
+      // from the post-scan filters. The source is then its only evaluator, so reporting a failed
+      // evaluation as a match returns the 'hr' row. Optimizing is enough to raise it, which the
+      // fallback path cannot do: there the filter stays post-scan and only execution fails.
+      val e = intercept[SparkException] {
+        sql(s"SELECT * FROM $partFilterTableName WHERE to_int(part_col) = 1")
+          .queryExecution.optimizedPlan
+      }
+      assert(e.getCondition == "FAILED_EXECUTE_UDF")
+      assert(e.getCause.isInstanceOf[NumberFormatException])
+    }
+  }
+
+  test("mixed partitioning: second-pass PartitionPredicate on the identity field") {
+    withTable(partFilterTableName) {
+      sql(s"CREATE TABLE $partFilterTableName (part_col string, id int, data string) " +
+        s"USING $v2Source PARTITIONED BY (part_col, bucket(4, id))")
+      sql(s"INSERT INTO $partFilterTableName VALUES ('a', 1, 'x'), ('A', 2, 'y'), ('b', 3, 'z')")
+
+      spark.udf.register("my_upper", (s: String) =>
+        if (s == null) null else s.toUpperCase(Locale.ROOT))
+
+      // Untranslatable, Partition Filter on the identity field; 2nd Pass Accepted.
+      // The bucket field keeps ordinal 1 but is never referenced.
+      val df = sql(s"SELECT * FROM $partFilterTableName WHERE my_upper(part_col) = 'A'")
+      checkAnswer(df, Seq(Row("a", 1, "x"), Row("A", 2, "y")))
+      assertPushedPartitionPredicates(df, 1)
+      assertScanReturnsPartitionKeys(df, Set("a/1", "A/2"))
+      assertReferencedPartitionFieldOrdinals(df, Array(0), Array("part_col", "bucket(4, id)"))
+    }
+  }
+
+  test("mixed partitioning: filter on the source column of a bucket transform stays post-scan") {
+    withTable(partFilterTableName) {
+      sql(s"CREATE TABLE $partFilterTableName (part_col string, id int, data string) " +
+        s"USING $v2Source PARTITIONED BY (part_col, bucket(4, id))")
+      sql(s"INSERT INTO $partFilterTableName VALUES ('a', 1, 'x'), ('A', 2, 'y'), ('b', 3, 'z')")
+
+      spark.udf.register("my_upper", (s: String) =>
+        if (s == null) null else s.toUpperCase(Locale.ROOT))
+      spark.udf.register("my_plus1", (i: Int) => i + 1)
+
+      // Only the identity conjunct becomes a PartitionPredicate. Spark cannot evaluate the
+      // bucket conjunct against the partition key, so it is a data filter applied after the scan.
+      val df = sql(s"SELECT * FROM $partFilterTableName " +
+        "WHERE my_upper(part_col) = 'A' AND my_plus1(id) = 3")
+      checkAnswer(df, Seq(Row("A", 2, "y")))
+      assertPushedPartitionPredicates(df, 1)
+      assertScanReturnsPartitionKeys(df, Set("a/1", "A/2"))
+      assertReferencedPartitionFieldOrdinals(df, Array(0), Array("part_col", "bucket(4, id)"))
+      val postScanFilter = df.queryExecution.executedPlan.collectFirst {
+        case f: FilterExec => f
+      }.getOrElse(fail("Filter on the bucket source column should remain as a post-scan Filter"))
+      val referenced = postScanFilter.condition.references.map(_.name).toSet
+      assert(referenced.contains("id") && !referenced.contains("part_col"),
+        s"Post-scan Filter should reference id but not part_col, got $referenced")
+    }
+  }
+
+  test("bucket-only partitioning: no identity transform -> no PartitionPredicate") {
+    withTable(partFilterTableName) {
+      sql(s"CREATE TABLE $partFilterTableName (id int, data string) " +
+        s"USING $v2Source PARTITIONED BY (bucket(4, id))")
+      sql(s"INSERT INTO $partFilterTableName VALUES (1, 'x'), (2, 'y'), (3, 'z')")
+
+      spark.udf.register("my_plus1", (i: Int) => i + 1)
+
+      val df = sql(s"SELECT * FROM $partFilterTableName WHERE my_plus1(id) = 3")
+      checkAnswer(df, Seq(Row(2, "y")))
+      assertPushedPartitionPredicates(df, 0)
+      assertScanReturnsPartitionKeys(df, Set("1", "2", "3"))
+    }
+  }
+
+  test("mixed partitioning: identity field after a bucket transform -> ordinal 1") {
+    withTable(partFilterTableName) {
+      sql(s"CREATE TABLE $partFilterTableName (part_col string, id int, data string) " +
+        s"USING $v2Source PARTITIONED BY (bucket(4, id), part_col)")
+      sql(s"INSERT INTO $partFilterTableName VALUES ('a', 1, 'x'), ('A', 2, 'y'), ('b', 3, 'z')")
+
+      spark.udf.register("my_upper_second", (s: String) =>
+        if (s == null) null else s.toUpperCase(Locale.ROOT))
+
+      // The bucket field at ordinal 0 keeps its slot, so `part_col` binds to the second
+      // partition-key value and the reference reports ordinal 1.
+      val df = sql(s"SELECT * FROM $partFilterTableName WHERE my_upper_second(part_col) = 'A'")
+      checkAnswer(df, Seq(Row("a", 1, "x"), Row("A", 2, "y")))
+      assertPushedPartitionPredicates(df, 1)
+      assertScanReturnsPartitionKeys(df, Set("1/a", "2/A"))
+      assertReferencedPartitionFieldOrdinals(
+        df, Array(1), Array("bucket(4, id)", "part_col"))
+    }
+  }
+
+  test("mixed partitioning: cast from type coercion on the identity field is pruned by " +
+    "the second pass") {
+    withTable(partFilterTableName) {
+      sql(s"CREATE TABLE $partFilterTableName (dt string, id int, data string) " +
+        s"USING $v2Source PARTITIONED BY (dt, bucket(4, id))")
+      sql(s"INSERT INTO $partFilterTableName VALUES " +
+        "('2026-09-01', 1, 'x'), ('2026-09-02', 2, 'y'), ('2026-09-03', 3, 'z')")
+
+      // `dt = DATE'...'` is analyzed as `cast(dt AS DATE) = DATE'...'`. The source cannot
+      // evaluate a predicate over a cast and returns it in the first pass; the second pass
+      // evaluates it against the `dt` value of the full partition key.
+      val df = sql(s"SELECT * FROM $partFilterTableName WHERE dt = DATE'2026-09-02'")
+      checkAnswer(df, Seq(Row("2026-09-02", 2, "y")))
+      assertPushedPartitionPredicates(df, 1)
+      assertScanReturnsPartitionKeys(df, Set("2026-09-02/2"))
+      assertReferencedPartitionFieldOrdinals(df, Array(0), Array("dt", "bucket(4, id)"))
+    }
+  }
+
   test("non-deterministic partition filter not pushed as PartitionPredicate") {
     // Same checks as FileSourceStrategy/PruneFileSourcePartitions: non-deterministic
     // partition filters must not be pushed as PartitionPredicate; they are applied after scan.
@@ -434,32 +561,43 @@ class DataSourceV2EnhancedPartitionFilterSuite
     }
   }
 
-   test("all eight pushdown cases: translatable filters before untranslatable " +
-     "in post-scan Filter") {
-    // Cases 1, 3, 6, 7 end in post-scan (accept-partition-predicates=false).
-    // Post-scan filters are ordered with translatable first.
-    withTable(partFilterTableName) {
-      sql(s"CREATE TABLE $partFilterTableName (part_col string, data string) USING $v2Source " +
-        "PARTITIONED BY (part_col) TBLPROPERTIES('accept-partition-predicates' = 'false')")
-      sql(s"INSERT INTO $partFilterTableName VALUES " +
-        "('a', 'keep'), ('a', 'drop'), ('A', 'keep'), ('b', 'keep'), ('b', 'other')")
+  gridTest("all eight pushdown cases: post-scan Filter order")(Seq(false, true)) { preserveOrder =>
+    // ConstantPropagation moves equalities first before scan pushdown; isolate pushdown's ordering.
+    withSQLConf(
+        SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString,
+        SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantPropagation.ruleName) {
+      // Cases 1, 3, 6, 7 end in post-scan (accept-partition-predicates=false).
+      withTable(partFilterTableName) {
+        sql(s"CREATE TABLE $partFilterTableName (part_col string, data string) USING $v2Source " +
+          "PARTITIONED BY (part_col) TBLPROPERTIES('accept-partition-predicates' = 'false')")
+        sql(s"INSERT INTO $partFilterTableName VALUES " +
+          "('a', 'keep'), ('a', 'drop'), ('A', 'keep'), ('b', 'keep'), ('b', 'other')")
 
-      spark.udf.register("is_keep", (s: String) => s != null && s == "keep")
-      spark.udf.register("my_upper", (s: String) =>
-        if (s == null) null else s.toUpperCase(Locale.ROOT))
+        spark.udf.register("is_keep", (s: String) => s != null && s == "keep")
+        spark.udf.register("my_upper", (s: String) =>
+          if (s == null) null else s.toUpperCase(Locale.ROOT))
 
-      val df = sql(s"SELECT * FROM $partFilterTableName WHERE " +
-        "part_col IN ('a', 'A') AND data = 'keep' AND is_keep(data) AND my_upper(part_col) = 'A'")
-      checkAnswer(df, Seq(Row("a", "keep"), Row("A", "keep")))
-      assertScanReturnsPartitionKeys(df, Set("a", "A", "b"))
-      assertTranslatableBeforeUntranslatableInPostScan(df)
+        val df = sql(s"SELECT * FROM $partFilterTableName WHERE " +
+          "part_col IN ('a', 'A') AND data = 'keep' AND is_keep(data) AND my_upper(part_col) = 'A'")
+        checkAnswer(df, Seq(Row("a", "keep"), Row("A", "keep")))
+        assertScanReturnsPartitionKeys(df, Set("a", "A", "b"))
+        if (preserveOrder) {
+          assertPostScanPredicateOrder(df, Seq("data", "is_keep", "my_upper"))
+        } else {
+          assertTranslatableBeforeUntranslatableInPostScan(df)
+        }
 
-      // Reversed filter order in the query; post-scan order still translatable first.
-      val dfReversed = sql(s"SELECT * FROM $partFilterTableName WHERE " +
-        "my_upper(part_col) = 'A' AND is_keep(data) AND data = 'keep' AND part_col IN ('a', 'A')")
-      checkAnswer(dfReversed, Seq(Row("a", "keep"), Row("A", "keep")))
-      assertScanReturnsPartitionKeys(dfReversed, Set("a", "A", "b"))
-      assertTranslatableBeforeUntranslatableInPostScan(dfReversed)
+        // Reverse the query order to distinguish restoration from translated-first prioritization.
+        val dfReversed = sql(s"SELECT * FROM $partFilterTableName WHERE " +
+          "my_upper(part_col) = 'A' AND is_keep(data) AND data = 'keep' AND part_col IN ('a', 'A')")
+        checkAnswer(dfReversed, Seq(Row("a", "keep"), Row("A", "keep")))
+        assertScanReturnsPartitionKeys(dfReversed, Set("a", "A", "b"))
+        if (preserveOrder) {
+          assertPostScanPredicateOrder(dfReversed, Seq("my_upper", "is_keep", "data"))
+        } else {
+          assertTranslatableBeforeUntranslatableInPostScan(dfReversed)
+        }
+      }
     }
   }
 
@@ -607,12 +745,26 @@ class DataSourceV2EnhancedPartitionFilterSuite
     }
   }
 
-  private def assertTranslatableBeforeUntranslatableInPostScan(df: DataFrame): Unit = {
+  private def postScanPredicates(df: DataFrame): Seq[Expression] = {
     val postScanFilterExec = df.queryExecution.executedPlan.collect {
       case f @ FilterExec(_, _) if f.exists(_.isInstanceOf[BatchScanExec]) => f
     }.headOption.getOrElse(fail("Expected a post-scan FilterExec above BatchScanExec"))
 
-    val predicates = splitConjunctivePredicates(postScanFilterExec.condition)
+    splitConjunctivePredicates(postScanFilterExec.condition)
+  }
+
+  private def assertPostScanPredicateOrder(df: DataFrame, expected: Seq[String]): Unit = {
+    val order = postScanPredicates(df).flatMap { predicate =>
+      predicate.collectFirst { case udf: ScalaUDF => udf.udfName.get }.orElse {
+        Option.when(predicate.isInstanceOf[EqualTo] &&
+          predicate.references.exists(_.name == "data"))("data")
+      }
+    }
+    assert(order == expected)
+  }
+
+  private def assertTranslatableBeforeUntranslatableInPostScan(df: DataFrame): Unit = {
+    val predicates = postScanPredicates(df)
     // Untranslatable: UDFs and predicates that may be rejected by the scan (e.g. IN)
     def isUntranslatable(pred: Expression): Boolean =
       pred.exists(_.isInstanceOf[ScalaUDF]) || pred.exists(_.isInstanceOf[In])

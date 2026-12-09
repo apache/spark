@@ -230,6 +230,7 @@ class DataFrameTableValuedFunctionsSuite extends SharedSparkSession {
       spark.tvf.json_tuple(lit("""{"a":1,"b":2}""")).collect()
     }
     assert(ex.errorClass.get == "WRONG_NUM_ARGS.WITHOUT_SUGGESTION")
+    assert(ex.getSqlState == "42605")
     assert(ex.messageParameters("functionName") == "`json_tuple`")
   }
 
@@ -526,6 +527,30 @@ class DataFrameTableValuedFunctionsSuite extends SharedSparkSession {
         sql("SELECT t1.id, t.* FROM variant_table AS t1, LATERAL variant_explode_outer(v) AS t")
       )
     }
+  }
+
+  test("variant_explode - recursive") {
+    val nested = parse_json(lit("""{"a": [1, {"b": 2}]}"""))
+    val actual = spark.tvf.variant_explode(nested, recursive = true)
+    val expected = spark.sql(
+      """SELECT * FROM variant_explode(parse_json('{"a": [1, {"b": 2}]}'), true)""")
+    checkAnswer(actual, expected)
+
+    val nonRecursive = spark.tvf.variant_explode(nested, recursive = false)
+    assert(nonRecursive.schema.fieldNames.toSeq == Seq("pos", "key", "value"))
+    checkAnswer(nonRecursive, spark.tvf.variant_explode(nested))
+  }
+
+  test("variant_explode_outer - recursive") {
+    val actual = spark.tvf.variant_explode_outer(parse_json(lit("[]")), recursive = true)
+    val expected = spark.sql(
+      "SELECT * FROM variant_explode_outer(parse_json('[]'), true)")
+    checkAnswer(actual, expected)
+
+    val nested = parse_json(lit("""{"a": [1, {"b": 2}]}"""))
+    val nonRecursive = spark.tvf.variant_explode_outer(nested, recursive = false)
+    assert(nonRecursive.schema.fieldNames.toSeq == Seq("pos", "key", "value"))
+    checkAnswer(nonRecursive, spark.tvf.variant_explode_outer(nested))
   }
 
   test("explode with udf") {

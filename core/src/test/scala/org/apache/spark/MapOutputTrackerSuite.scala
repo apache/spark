@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.LongAdder
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
 
-import org.mockito.ArgumentMatchers.any
+import org.mockito.ArgumentMatchers.{any, isA}
 import org.mockito.Mockito._
 import org.mockito.invocation.InvocationOnMock
 import org.roaringbitmap.RoaringBitmap
@@ -136,6 +136,208 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
     rpcEnv.shutdown()
   }
 
+  test("SPARK-59138: executor loss skips reliably-stored shuffles but not local-disk ones") {
+    val rpcEnv = createRpcEnv("test")
+    val tracker = newTrackerMaster()
+    tracker.trackerEndpoint = rpcEnv.setupEndpoint(MapOutputTracker.ENDPOINT_NAME,
+      new MapOutputTrackerMasterEndpoint(rpcEnv, tracker, conf))
+
+    val size = MapStatus.compressSize(1000L)
+    // Shuffle 0: local-disk (not reliably stored). Shuffle 1: reliably stored off-executor.
+    tracker.registerShuffle(0, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES)
+    tracker.registerShuffle(1, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES,
+      isReliablyStored = true)
+    tracker.registerMapOutput(0, 0, MapStatus(BlockManagerId("a", "hostA", 1000), Array(size), 5))
+    tracker.registerMapOutput(1, 0, MapStatus(BlockManagerId("a", "hostA", 1000), Array(size), 6))
+
+    assert(tracker.isReliablyStored(0) === false)
+    assert(tracker.isReliablyStored(1) === true)
+
+    // Executor loss: skip reliably-stored shuffles. Shuffle 0 drops, shuffle 1 stays.
+    tracker.removeOutputsOnExecutor("a", respectReliablyStored = true)
+    assert(tracker.getNumAvailableOutputs(0) === 0)
+    assert(tracker.getNumAvailableOutputs(1) === 1)
+
+    // Only reliable output on the lost executor: nothing removed, so no epoch bump.
+    tracker.unregisterShuffle(0)
+    val epochBeforeNoOp = tracker.getEpoch
+    tracker.removeOutputsOnExecutor("a", respectReliablyStored = true)
+    assert(tracker.getEpoch === epochBeforeNoOp)
+
+    // respectReliablyStored = false removes the reliable output too, and bumps the epoch.
+    val epochBeforeRemoval = tracker.getEpoch
+    tracker.removeOutputsOnExecutor("a", respectReliablyStored = false)
+    assert(tracker.getNumAvailableOutputs(1) === 0)
+    assert(tracker.getEpoch > epochBeforeRemoval)
+
+    tracker.stop()
+    rpcEnv.shutdown()
+  }
+
+  test("SPARK-59138: hasUnreliablyStoredShuffle reflects active shuffle reliability") {
+    val rpcEnv = createRpcEnv("test")
+    val tracker = newTrackerMaster()
+    tracker.trackerEndpoint = rpcEnv.setupEndpoint(MapOutputTracker.ENDPOINT_NAME,
+      new MapOutputTrackerMasterEndpoint(rpcEnv, tracker, conf))
+
+    assert(!tracker.hasUnreliablyStoredShuffle)
+    tracker.registerShuffle(0, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES,
+      isReliablyStored = true)
+    assert(!tracker.hasUnreliablyStoredShuffle)
+    tracker.registerShuffle(1, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES)
+    assert(tracker.hasUnreliablyStoredShuffle)
+    tracker.unregisterShuffle(1)
+    assert(!tracker.hasUnreliablyStoredShuffle)
+
+    tracker.stop()
+    rpcEnv.shutdown()
+  }
+
+  test("SPARK-59138: host loss drops merge results but keeps reliably-stored map output") {
+    val pushConf = new SparkConf()
+    pushConf.set(PUSH_BASED_SHUFFLE_ENABLED, true)
+    pushConf.set(IS_TESTING, true)
+    pushConf.set(SERIALIZER, "org.apache.spark.serializer.KryoSerializer")
+    val rpcEnv = createRpcEnv("test")
+    val tracker = newTrackerMaster(pushConf)
+    tracker.trackerEndpoint = rpcEnv.setupEndpoint(MapOutputTracker.ENDPOINT_NAME,
+      new MapOutputTrackerMasterEndpoint(rpcEnv, tracker, pushConf))
+
+    val size = MapStatus.compressSize(1000L)
+    // Host loss keeps the reliable map output but drops the host's merge result.
+    tracker.registerShuffle(0, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES,
+      isReliablyStored = true)
+    tracker.registerMapOutput(0, 0, MapStatus(BlockManagerId("a", "hostA", 1000), Array(size), 5))
+    val bitmap = new RoaringBitmap()
+    bitmap.add(0)
+    tracker.registerMergeResult(0, 0, MergeStatus(BlockManagerId(
+      BlockManagerId.SHUFFLE_MERGER_IDENTIFIER, "hostA", 1000), 0, bitmap, 1000L))
+    assert(tracker.getNumAvailableOutputs(0) === 1)
+    assert(tracker.getNumAvailableMergeResults(0) === 1)
+
+    val epochBefore = tracker.getEpoch
+    tracker.removeOutputsOnHost("hostA", respectReliablyStored = true)
+    assert(tracker.getNumAvailableOutputs(0) === 1, "reliable map output must survive host loss")
+    assert(tracker.getNumAvailableMergeResults(0) === 0, "host-local merge result must be dropped")
+    assert(tracker.getEpoch > epochBefore, "dropping a merge result changes metadata")
+
+    tracker.stop()
+    rpcEnv.shutdown()
+  }
+
+  test("SPARK-59138: mixed executor loss that removes local output bumps the epoch") {
+    val rpcEnv = createRpcEnv("test")
+    val tracker = newTrackerMaster()
+    tracker.trackerEndpoint = rpcEnv.setupEndpoint(MapOutputTracker.ENDPOINT_NAME,
+      new MapOutputTrackerMasterEndpoint(rpcEnv, tracker, conf))
+
+    val size = MapStatus.compressSize(1000L)
+    tracker.registerShuffle(0, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES)
+    tracker.registerShuffle(1, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES,
+      isReliablyStored = true)
+    tracker.registerMapOutput(0, 0, MapStatus(BlockManagerId("a", "hostA", 1000), Array(size), 5))
+    tracker.registerMapOutput(1, 0, MapStatus(BlockManagerId("a", "hostA", 1000), Array(size), 6))
+
+    // Removing the local output changed metadata, so the epoch advances.
+    val epochBefore = tracker.getEpoch
+    tracker.removeOutputsOnExecutor("a", respectReliablyStored = true)
+    assert(tracker.getNumAvailableOutputs(0) === 0)
+    assert(tracker.getNumAvailableOutputs(1) === 1)
+    assert(tracker.getEpoch > epochBefore)
+
+    tracker.stop()
+    rpcEnv.shutdown()
+  }
+
+  test("SPARK-59138: losing an executor with no output for a reliable shuffle still bumps epoch") {
+    val rpcEnv = createRpcEnv("test")
+    val tracker = newTrackerMaster()
+    tracker.trackerEndpoint = rpcEnv.setupEndpoint(MapOutputTracker.ENDPOINT_NAME,
+      new MapOutputTrackerMasterEndpoint(rpcEnv, tracker, conf))
+
+    val size = MapStatus.compressSize(1000L)
+    // Reliable shuffle whose only map lives on executor "b", not on the lost executor "a".
+    tracker.registerShuffle(0, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES,
+      isReliablyStored = true)
+    tracker.registerMapOutput(0, 0, MapStatus(BlockManagerId("b", "hostB", 1000), Array(size), 5))
+
+    // Nothing was kept on "a", so this no-op loss still advances the epoch.
+    val epochBefore = tracker.getEpoch
+    tracker.removeOutputsOnExecutor("a", respectReliablyStored = true)
+    assert(tracker.getNumAvailableOutputs(0) === 1)
+    assert(tracker.getEpoch > epochBefore)
+
+    tracker.stop()
+    rpcEnv.shutdown()
+  }
+
+  test("SPARK-59138: restrictToFailedShuffle cleans only the failed shuffle, leaving co-located " +
+    "outputs intact") {
+    val rpcEnv = createRpcEnv("test")
+    val tracker = newTrackerMaster()
+    tracker.trackerEndpoint = rpcEnv.setupEndpoint(MapOutputTracker.ENDPOINT_NAME,
+      new MapOutputTrackerMasterEndpoint(rpcEnv, tracker, conf))
+
+    val size = MapStatus.compressSize(1000L)
+    // Reliable shuffle 0 (the failed one) and local shuffle 1, both with a map on executor "a".
+    tracker.registerShuffle(0, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES,
+      isReliablyStored = true)
+    tracker.registerShuffle(1, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES)
+    tracker.registerMapOutput(0, 0, MapStatus(BlockManagerId("a", "hostA", 1000), Array(size), 5))
+    tracker.registerMapOutput(1, 0, MapStatus(BlockManagerId("a", "hostA", 1000), Array(size), 6))
+
+    // The bypass clears only shuffle 0; co-located shuffle 1 survives.
+    tracker.removeOutputsOnExecutor("a", respectReliablyStored = true, Some(0),
+      restrictToFailedShuffle = true)
+    assert(tracker.getNumAvailableOutputs(0) === 0)
+    assert(tracker.getNumAvailableOutputs(1) === 1, "co-located shuffle must not be swept")
+
+    // A failed shuffle that was unregistered meanwhile removes nothing but still bumps the epoch.
+    val epochBefore = tracker.getEpoch
+    tracker.removeOutputsOnExecutor("a", respectReliablyStored = true, Some(5),
+      restrictToFailedShuffle = true)
+    assert(tracker.getNumAvailableOutputs(1) === 1)
+    assert(tracker.getEpoch > epochBefore)
+
+    tracker.stop()
+    rpcEnv.shutdown()
+  }
+
+  test("SPARK-59138: restrictToFailedShuffle on host loss cleans only the failed shuffle's map " +
+    "output and merge results") {
+    val pushConf = new SparkConf()
+    pushConf.set(PUSH_BASED_SHUFFLE_ENABLED, true)
+    pushConf.set(IS_TESTING, true)
+    pushConf.set(SERIALIZER, "org.apache.spark.serializer.KryoSerializer")
+    val rpcEnv = createRpcEnv("test")
+    val tracker = newTrackerMaster(pushConf)
+    tracker.trackerEndpoint = rpcEnv.setupEndpoint(MapOutputTracker.ENDPOINT_NAME,
+      new MapOutputTrackerMasterEndpoint(rpcEnv, tracker, pushConf))
+
+    val size = MapStatus.compressSize(1000L)
+    val merger = BlockManagerId(BlockManagerId.SHUFFLE_MERGER_IDENTIFIER, "hostA", 1000)
+    // Reliable shuffle 0 (the failed one) and local shuffle 1, each with a map and merge on hostA.
+    tracker.registerShuffle(0, 1, 1, isReliablyStored = true)
+    tracker.registerShuffle(1, 1, 1)
+    for (shuffleId <- 0 to 1) {
+      tracker.registerMapOutput(shuffleId, 0,
+        MapStatus(BlockManagerId("a", "hostA", 1000), Array(size), 5 + shuffleId))
+      val bitmap = new RoaringBitmap()
+      bitmap.add(0)
+      tracker.registerMergeResult(shuffleId, 0, MergeStatus(merger, 0, bitmap, 1000L))
+    }
+
+    tracker.removeOutputsOnHost("hostA", respectReliablyStored = true, Some(0),
+      restrictToFailedShuffle = true)
+    assert(tracker.getNumAvailableOutputs(0) === 0)
+    assert(tracker.getNumAvailableMergeResults(0) === 0)
+    assert(tracker.getNumAvailableOutputs(1) === 1)
+    assert(tracker.getNumAvailableMergeResults(1) === 1)
+
+    tracker.stop()
+    rpcEnv.shutdown()
+  }
+
   test("remote fetch") {
     val hostname = "localhost"
     val rpcEnv = createRpcEnv("spark", hostname, 0, new SecurityManager(conf))
@@ -206,6 +408,101 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
 
     masterTracker.stop()
     rpcEnv.shutdown()
+  }
+
+  // SPARK-60950: for the queued request kinds the endpoint only posts the request, so on both
+  // routes the handler runs, and throws, on a map-output-dispatcher MessageLoop thread. These
+  // tests post directly so they can drive the MessageLoop with mocked call contexts, including
+  // ones whose reply or sendFailure throws, without setting up an RpcEnv and endpoint.
+
+  /** Creates a master tracker that has shuffle 10 with a single registered map output. */
+  private def newTrackerMasterWithOneMapOutput(sparkConf: SparkConf): MapOutputTrackerMaster = {
+    val tracker = newTrackerMaster(sparkConf)
+    tracker.registerShuffle(10, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES)
+    tracker.registerMapOutput(10, 0, MapStatus(
+      BlockManagerId("88", "mph", 1000), createArray(10, 0L), 5))
+    tracker
+  }
+
+  /** Creates a mock call context; `name` shows up in Mockito verification failures. */
+  private def newCallContext(name: String): RpcCallContext = {
+    val context = mock(classOf[RpcCallContext], withSettings().name(name))
+    when(context.senderAddress).thenReturn(RpcAddress("localhost", 12345))
+    context
+  }
+
+  test("SPARK-60950: master replies with a failure when a map output request handler throws") {
+    val masterTracker = newTrackerMaster()
+    try {
+      // Shuffle 10 is not registered, so looking up its status throws NoSuchElementException.
+      val requests: Seq[(String, RpcCallContext => MapOutputTrackerMasterMessage)] = Seq(
+        ("GetMapOutputMessage", GetMapOutputMessage(10, _)),
+        ("GetMapAndMergeOutputMessage", GetMapAndMergeOutputMessage(10, _)))
+      requests.foreach { case (name, request) =>
+        val context = newCallContext(name)
+        masterTracker.post(request(context))
+        verify(context, timeout(30000)).sendFailure(isA(classOf[NoSuchElementException]))
+        verify(context, never()).reply(any())
+      }
+    } finally {
+      masterTracker.stop()
+    }
+  }
+
+  test("SPARK-60950: master replies with a failure when sending the reply throws") {
+    val masterTracker = newTrackerMasterWithOneMapOutput(conf)
+    try {
+      // Models a reply that cannot be delivered, e.g. one that fails to serialize.
+      val replyError = new IllegalStateException("injected reply failure")
+      val requests: Seq[(String, RpcCallContext => MapOutputTrackerMasterMessage)] = Seq(
+        ("GetMapOutputMessage", GetMapOutputMessage(10, _)),
+        ("GetShufflePushMergersMessage", GetShufflePushMergersMessage(10, _)))
+      requests.foreach { case (name, request) =>
+        val context = newCallContext(name)
+        doThrow(replyError).when(context).reply(any())
+        masterTracker.post(request(context))
+        verify(context, timeout(30000)).sendFailure(replyError)
+      }
+    } finally {
+      masterTracker.stop()
+    }
+  }
+
+  test("SPARK-60950: master replies with a failure when the handler throws a fatal error") {
+    val masterTracker = newTrackerMasterWithOneMapOutput(conf)
+    try {
+      // A fatal error is rethrown after the reply and ends the MessageLoop that handled it, so
+      // this test does not rely on that loop serving any later request.
+      val fatalError = new LinkageError("injected fatal reply failure")
+      val context = newCallContext("GetMapOutputMessage")
+      doThrow(fatalError).when(context).reply(any())
+      masterTracker.post(GetMapOutputMessage(10, context))
+      verify(context, timeout(30000)).sendFailure(fatalError)
+    } finally {
+      masterTracker.stop()
+    }
+  }
+
+  test("SPARK-60950: MessageLoop keeps serving requests when the failure reply also throws") {
+    // A single dispatcher thread, so the second request is served by the same MessageLoop that
+    // handled the failure.
+    val masterTracker = newTrackerMasterWithOneMapOutput(
+      new SparkConf().set(SHUFFLE_MAPOUTPUT_DISPATCHER_NUM_THREADS, 1))
+    try {
+      val failingContext = newCallContext("failingContext")
+      doThrow(new IllegalStateException("injected sendFailure failure"))
+        .when(failingContext).sendFailure(any())
+      // Shuffle 11 is not registered, so the handler throws and the loop calls sendFailure.
+      masterTracker.post(GetMapOutputMessage(11, failingContext))
+      verify(failingContext, timeout(30000)).sendFailure(any())
+
+      val context = newCallContext("context")
+      masterTracker.post(GetMapOutputMessage(10, context))
+      verify(context, timeout(30000)).reply(any())
+      verify(context, never()).sendFailure(any())
+    } finally {
+      masterTracker.stop()
+    }
   }
 
   test("min broadcast size exceeds max RPC message size") {
@@ -1124,7 +1421,7 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
       tracker.registerMapOutput(0, 0, MapStatus(BlockManagerId("exec-1", "hostA", 1000),
         Array(2L), 0))
       tracker.removeOutputsOnHost("hostA")
-      assert(tracker.shuffleStatuses(0).mapIdToMapIndex.filter(_._2 == 0).size == 0)
+      assert(tracker.shuffleStatuses(0).mapIdToMapIndex.filter(_._2 == 0).isEmpty)
     } finally {
       tracker.stop()
       rpcEnv.shutdown()
@@ -1141,7 +1438,7 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
       tracker.registerMapOutput(0, 0, MapStatus(BlockManagerId("exec-1", "hostA", 1000),
         Array(2L), 0))
       tracker.unregisterMapOutput(0, 0, BlockManagerId("exec-1", "hostA", 1000))
-      assert(tracker.shuffleStatuses(0).mapIdToMapIndex.filter(_._2 == 0).size == 0)
+      assert(tracker.shuffleStatuses(0).mapIdToMapIndex.filter(_._2 == 0).isEmpty)
     } finally {
       tracker.stop()
       rpcEnv.shutdown()

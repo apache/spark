@@ -24,8 +24,10 @@ __all__ = [
 import atexit
 import concurrent.futures
 import copy
+import functools
 import logging
 import os
+import pickle
 import platform
 import sys
 import threading
@@ -64,7 +66,7 @@ import pyspark
 import pyspark.sql.connect.proto as pb2
 import pyspark.sql.connect.proto.base_pb2_grpc as grpc_lib
 import pyspark.sql.connect.types as types
-from pyspark.accumulators import SpecialAccumulatorIds, pickleSer
+from pyspark.accumulators import SpecialAccumulatorIds, specialAccumulatorSer
 from pyspark.errors import (
     PySparkAssertionError,
     PySparkNotImplementedError,
@@ -86,7 +88,6 @@ from pyspark.sql.connect.client.retries import (
     RetryPolicy,
 )
 from pyspark.sql.connect.conversion import (
-    proto_to_remote_cached_dataframe,
     proto_to_storage_level,
     storage_level_to_proto,
 )
@@ -694,6 +695,16 @@ class PlanObservedMetrics(ObservedMetrics):
         }
 
 
+_ExecutePlanResponseItem = Union[
+    "pa.RecordBatch",
+    StructType,
+    PlanMetrics,
+    PlanObservedMetrics,
+    Dict[str, Any],
+    any_pb2.Any,
+]
+
+
 class AnalyzeResult:
     def __init__(
         self,
@@ -801,6 +812,81 @@ class ConfigResult:
 def _is_pyspark_source(filename: str) -> bool:
     """Check if the given filename is from the pyspark package."""
     return filename.startswith(PYSPARK_ROOT)
+
+
+# Packages that call into PySpark on behalf of user code when a notebook displays a cell
+# result. Some IPython versions wrap their display formatters with the `decorator` package.
+_NOTEBOOK_DISPLAY_MODULES = ("IPython", "ipykernel", "decorator")
+
+# Code that runs under a synthetic filename instead of a path, and that is never a line the user
+# wrote: decorator releases before 5.0 compile each wrapper as `<decorator-gen-N>`, and CPython
+# 3.11+ runs frozen standard library modules (runpy, os, codecs, the importlib bootstrap) as
+# `<frozen NAME>`, e.g. when a process starts with `python -m`.
+_SYNTHETIC_NON_USER_PREFIXES = ("<decorator-gen-", "<frozen ")
+
+# Names of the third-party package directories that may sit inside the standard library
+# directory, as in conda, pyenv or Docker images without a venv.
+_SITE_PACKAGES_DIR_NAMES = ("site-packages", "dist-packages")
+
+
+def _normalize_dir(path: str) -> str:
+    # `normcase` makes the comparisons case-insensitive where the filesystem is (Windows).
+    return os.path.join(os.path.normcase(path), "")
+
+
+@functools.lru_cache(maxsize=None)
+def _python_install_dirs() -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """
+    Return the standard library directories and the third-party package directories of this
+    interpreter, normalized and with a trailing separator.
+
+    Frames carry the path that modules were loaded from, which may differ from the configured
+    one when it goes through a symlink, so both are listed. They are computed on first use
+    because only the opt-in AnalyzePlan INFO record needs them.
+    """
+    import sysconfig
+
+    stdlib_dirs = {
+        _normalize_dir(os.path.dirname(os.__file__)),
+        _normalize_dir(sysconfig.get_path("stdlib")),
+    }
+    package_dirs = {_normalize_dir(sysconfig.get_path(name)) for name in ("purelib", "platlib")}
+    return tuple(stdlib_dirs), tuple(package_dirs)
+
+
+def _is_non_user_source(filename: str) -> bool:
+    """
+    Check if the given filename belongs to the Python standard library or to the notebook
+    display machinery, i.e. code that may call into PySpark but is not user application code.
+
+    Standard library code is recognized by its directory, except for frozen standard library
+    modules, which carry a synthetic `<frozen ...>` filename instead of a path and are treated
+    as standard library code too.
+    """
+    if filename.startswith(_SYNTHETIC_NON_USER_PREFIXES):
+        return True
+    path = os.path.normcase(filename)
+    stdlib_dirs, package_dirs = _python_install_dirs()
+    for stdlib_dir in stdlib_dirs:
+        if path.startswith(stdlib_dir):
+            # Third-party packages may be installed under the standard library directory, as in
+            # conda, pyenv or Docker images without a venv. Those are checked below.
+            top_level = path[len(stdlib_dir) :].split(os.sep, 1)[0]
+            if top_level not in _SITE_PACKAGES_DIR_NAMES and not path.startswith(package_dirs):
+                return True
+            break
+    for name in _NOTEBOOK_DISPLAY_MODULES:
+        module_file = getattr(sys.modules.get(name), "__file__", None)
+        if module_file is None:
+            continue
+        module_file = os.path.normcase(module_file)
+        if os.path.basename(module_file) == "__init__.py":
+            # A package: match every file under its directory.
+            if path.startswith(os.path.dirname(module_file) + os.sep):
+                return True
+        elif path == module_file:
+            return True
+    return False
 
 
 class SparkConnectClient(object):
@@ -1367,7 +1453,7 @@ class SparkConnectClient(object):
                 if descriptor.type == descriptor.TYPE_MESSAGE:
                     if allowed_recursion_depth == 0:
                         p2.ClearField(field_name)
-                    elif descriptor.label == descriptor.LABEL_REPEATED:
+                    elif descriptor.is_repeated:
                         p2.ClearField(field_name)
                         getattr(p2, field_name).extend(
                             [self._truncate(v, allowed_recursion_depth - 1) for v in value]
@@ -1378,14 +1464,14 @@ class SparkConnectClient(object):
                         )
 
                 elif descriptor.type == descriptor.TYPE_STRING:
-                    if descriptor.label == descriptor.LABEL_REPEATED:
+                    if descriptor.is_repeated:
                         p2.ClearField(field_name)
                         getattr(p2, field_name).extend([truncate_str(v) for v in value])
                     else:
                         setattr(p2, field_name, truncate_str(value))
 
                 elif descriptor.type == descriptor.TYPE_BYTES:
-                    if descriptor.label == descriptor.LABEL_REPEATED:
+                    if descriptor.is_repeated:
                         p2.ClearField(field_name)
                         getattr(p2, field_name).extend([truncate_bytes(v) for v in value])
                     else:
@@ -1447,9 +1533,11 @@ class SparkConnectClient(object):
 
     def execute_command_as_iterator(
         self, command: pb2.Command, observations: Optional[Dict[str, Observation]] = None
-    ) -> Iterator[Dict[str, Any]]:
+    ) -> Iterator[_ExecutePlanResponseItem]:
         """
-        Execute given command. Similar to execute_command, but the value is returned using yield.
+        Execute given command, yielding each decoded response as it arrives.
+
+        Callers are responsible for handling the response types relevant to their command.
         """
         if logger.isEnabledFor(logging.DEBUG):
             # inside an if statement to not incur a performance cost converting proto to string
@@ -1459,16 +1547,7 @@ class SparkConnectClient(object):
             )
         req = self._execute_plan_request_with_metadata()
         self._set_command_in_plan(req.plan, command)
-        for response in self._execute_and_fetch_as_iterator(req, observations or {}):
-            if isinstance(response, dict):
-                yield response
-            else:
-                raise PySparkValueError(
-                    errorClass="UNKNOWN_RESPONSE",
-                    messageParameters={
-                        "response": str(response),
-                    },
-                )
+        yield from self._execute_and_fetch_as_iterator(req, observations or {})
 
     def same_semantics(self, plan: pb2.Plan, other: pb2.Plan) -> bool:
         """
@@ -1670,6 +1749,10 @@ class SparkConnectClient(object):
                 },
             )
 
+        # Analyze RPCs are issued eagerly (e.g. by `DataFrame.schema` or `DataFrame.columns`)
+        # and each one is a round trip to the server, so log the duration and the user code
+        # that triggered it to help find and remove unnecessary analysis.
+        start_time = time.monotonic() if logger.isEnabledFor(logging.INFO) else None
         try:
             for attempt in self._retrying():
                 with attempt:
@@ -1683,6 +1766,39 @@ class SparkConnectClient(object):
             raise SparkConnectException("Invalid state during retry exception handling.")
         except Exception as error:
             self._handle_error(error)
+        finally:
+            if start_time is not None:
+                try:
+                    self._log_analyze_call(method, time.monotonic() - start_time)
+                except Exception:
+                    # The record is diagnostic only: never let it replace the result or the
+                    # error of the AnalyzePlan call.
+                    logger.debug("Failed to log the AnalyzePlan call", exc_info=True)
+
+    @classmethod
+    def _log_analyze_call(cls, method: str, duration_s: float) -> None:
+        """
+        Log an AnalyzePlan RPC together with its duration and the user code that triggered it.
+        """
+        stack_frames = cls._retrieve_stack_frames()
+        # The `function` of the last frame is the PySpark API that was called (e.g. `columns`).
+        # The last frame itself is not always user code: `functools.cached_property` APIs
+        # (e.g. `isStreaming`) are reached through functools.py, a notebook displaying a
+        # DataFrame calls in through IPython, ipykernel or the decorator package, and the
+        # client's own threads start in threading.py. So take the file and line from the
+        # nearest frame that is not standard-library or notebook display code, and fall back
+        # to `unknown call site` when there is none.
+        user_frame = next(
+            (f for f in reversed(stack_frames) if not _is_non_user_source(f.file)), None
+        )
+        if user_frame is not None:
+            api = stack_frames[-1].function
+            trigger = f"{api} at {user_frame.file}:{user_frame.linenum}"
+        else:
+            trigger = "unknown call site"
+        logger.info(
+            "AnalyzePlan(%s) took %.0f ms, triggered by %s", method, duration_s * 1000, trigger
+        )
 
     def _execute(self, req: pb2.ExecutePlanRequest) -> None:
         """
@@ -1749,15 +1865,7 @@ class SparkConnectClient(object):
         req: pb2.ExecutePlanRequest,
         observations: Dict[str, Observation],
         progress: Optional["Progress"] = None,
-    ) -> Iterator[
-        Union[
-            "pa.RecordBatch",
-            StructType,
-            PlanMetrics,
-            PlanObservedMetrics,
-            Dict[str, Any],
-        ]
-    ]:
+    ) -> Iterator[_ExecutePlanResponseItem]:
         if logger.isEnabledFor(logging.DEBUG):
             # inside an if statement to not incur a performance cost converting proto to string
             # when not at debug log level.
@@ -1772,16 +1880,7 @@ class SparkConnectClient(object):
 
         def handle_response(
             b: pb2.ExecutePlanResponse,
-        ) -> Iterator[
-            Union[
-                "pa.RecordBatch",
-                StructType,
-                PlanMetrics,
-                PlanObservedMetrics,
-                Dict[str, Any],
-                any_pb2.Any,
-            ]
-        ]:
+        ) -> Iterator[_ExecutePlanResponseItem]:
             nonlocal num_records
             # The session ID is the local session ID and should match what we expect.
             self._verify_response_integrity(b)
@@ -1808,7 +1907,15 @@ class SparkConnectClient(object):
                     else:
                         if observed_metrics.name == "__python_accumulator__":
                             for metric in observed_metrics.metrics:
-                                aid, update = pickleSer.loads(LiteralExpression._to_value(metric))
+                                try:
+                                    aid, update = specialAccumulatorSer.loads(
+                                        LiteralExpression._to_value(metric)
+                                    )
+                                except pickle.UnpicklingError as e:
+                                    # We found unexpected class/function in the accumulator metric.
+                                    # We will ignore this metric and continue.
+                                    logger.warning(f"Error unpickling accumulator metric: {e}")
+                                    continue
                                 if aid == SpecialAccumulatorIds.SQL_UDF_PROFIER_V2:
                                     self._profiler_collector._update(update)
                         elif observed_metrics.name in observations:
@@ -1927,9 +2034,7 @@ class SparkConnectClient(object):
                 yield {"create_resource_profile_command_result": profile_id}
             if b.HasField("checkpoint_command_result"):
                 yield {
-                    "checkpoint_command_result": proto_to_remote_cached_dataframe(
-                        b.checkpoint_command_result.relation
-                    )
+                    "checkpoint_command_result": (b.checkpoint_command_result.relation.relation_id)
                 }
             if b.HasField("ml_command_result"):
                 yield {"ml_command_result": b.ml_command_result}
@@ -2014,7 +2119,7 @@ class SparkConnectClient(object):
                     raise PySparkValueError(
                         errorClass="UNKNOWN_RESPONSE",
                         messageParameters={
-                            "response": response,
+                            "response": str(response),
                         },
                     )
 

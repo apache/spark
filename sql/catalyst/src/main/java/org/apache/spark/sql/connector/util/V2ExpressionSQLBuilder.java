@@ -90,9 +90,8 @@ public class V2ExpressionSQLBuilder {
    * The default returns the input unchanged: a standard SQL string literal is taken verbatim (the
    * single-quote doubling is already applied when the literal is rendered), so the {@code \} that
    * {@link #escapeSpecialCharsForLikePattern} uses as the LIKE escape character reaches the LIKE
-   * engine intact. A dialect whose string-literal syntax gives {@code \} a special meaning (e.g.
-   * MySQL, which treats {@code \} as an escape character inside string literals) must override this
-   * to double the backslash, so the LIKE pattern survives string-literal parsing unchanged.
+   * engine intact. JDBC dialects do not use this hook: the JDBC SQL builder renders
+   * STARTS_WITH, ENDS_WITH and CONTAINS patterns through {@code JdbcDialect.compileValue}.
    */
   protected String escapeStringLiteralForLikePattern(String str) {
     return str;
@@ -125,7 +124,9 @@ public class V2ExpressionSQLBuilder {
         case "IN" -> {
           Expression[] expressions = e.children();
           List<String> children = expressionsToStringList(expressions, 1, expressions.length - 1);
-          yield visitIn(build(expressions[0]), children);
+          // IN needs the same operand grouping as IS NULL: without it, NOT a IN (...)
+          // means NOT (a IN (...)) rather than (NOT a) IN (...).
+          yield visitIn(visitIsNullOperand(expressions[0]), children);
         }
         case "IS_NULL" -> visitIsNull(visitIsNullOperand(e.children()[0]));
         case "IS_NOT_NULL" -> visitIsNotNull(visitIsNullOperand(e.children()[0]));
@@ -220,6 +221,13 @@ public class V2ExpressionSQLBuilder {
     };
   }
 
+  protected boolean isLikeStringPredicate(String name) {
+    return switch (name) {
+      case "STARTS_WITH", "ENDS_WITH", "CONTAINS" -> true;
+      default -> false;
+    };
+  }
+
   // Operators whose rendered SQL is NOT a self-delimiting primary and therefore must be
   // parenthesized before a trailing IS [NOT] NULL: binary comparisons (per SPARK-57243) plus IN,
   // the boolean connectives, LIKE-family, and arithmetic. Function calls, CASE and CAST already
@@ -286,7 +294,10 @@ public class V2ExpressionSQLBuilder {
   }
 
   protected String inputToSQL(Expression input) {
-    if (input.children().length > 1) {
+    // NOT is unary, so the arity check alone misses it. Its lower precedence requires
+    // parentheses in comparisons and the IS NULL checks synthesized for null-safe equality.
+    if (input.children().length > 1 ||
+        (input instanceof GeneralScalarExpression e && e.name().equals("NOT"))) {
       return "(" + build(input) + ")";
     } else {
       return build(input);

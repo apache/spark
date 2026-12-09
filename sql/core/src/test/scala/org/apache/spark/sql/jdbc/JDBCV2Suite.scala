@@ -17,9 +17,13 @@
 
 package org.apache.spark.sql.jdbc
 
-import java.sql.{Connection, DriverManager}
-import java.util.{HexFormat, Properties}
+import java.lang.reflect.Proxy
+import java.sql.{Connection, DatabaseMetaData, DriverManager}
+import java.util.{HexFormat, Properties, TimeZone}
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 import test.org.apache.spark.sql.connector.catalog.functions.JavaStrLen.JavaStrLenStaticMagic
@@ -28,23 +32,26 @@ import org.apache.spark.{SparkConf, SparkException, SparkIllegalArgumentExceptio
 import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, IndexAlreadyExistsException, NoSuchIndexException}
+import org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, LocalLimit, Offset, Sort}
-import org.apache.spark.sql.connector.{IntegralAverage, StrLen}
+import org.apache.spark.sql.connector.{IntegralAverage, NondeterministicIntegralAverage, StrLen}
 import org.apache.spark.sql.connector.catalog.{Catalogs, Identifier, TableCatalog}
 import org.apache.spark.sql.connector.catalog.functions.{ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.connector.catalog.index.SupportsIndex
 import org.apache.spark.sql.connector.expressions.Expression
 import org.apache.spark.sql.execution.{FormattedMode, RowDataSourceScanExec}
-import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JDBCRDD}
+import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JDBCOptions, JDBCRDD}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanRelation, V1ScanWrapper}
 import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog
 import org.apache.spark.sql.functions.{abs, acos, asin, atan, atan2, avg, ceil, coalesce, cos, cosh, cot, count, count_distinct, degrees, exp, floor, lit, log => logarithm, log10, not, pow, radians, round, signum, sin, sinh, sqrt, sum, tan, tanh, udf, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, IntegerType, StringType}
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
 
+@DataSourceV2Test
 class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
   import testImplicits._
 
@@ -253,6 +260,7 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       stmt.executeUpdate()
     }
     h2Dialect.registerFunction("my_avg", IntegralAverage)
+    h2Dialect.registerFunction("my_nondeterministic_avg", NondeterministicIntegralAverage)
     h2Dialect.registerFunction("my_strlen", StrLen(CharLength))
     h2Dialect.registerFunction("my_strlen_magic", StrLen(CharLengthWithMagicMethod))
     h2Dialect.registerFunction(
@@ -263,6 +271,20 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     h2Dialect.clearFunctions()
     Utils.deleteRecursively(tempDir)
     super.afterAll()
+  }
+
+  test("COALESCE with Boolean cast pushes down") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("h2.test.boolean_cast_coalesce") {
+        sql("CREATE TABLE h2.test.boolean_cast_coalesce (c INT)")
+        sql("INSERT INTO h2.test.boolean_cast_coalesce VALUES (0), (1)")
+        val df = sql("SELECT c FROM h2.test.boolean_cast_coalesce " +
+          "WHERE COALESCE(NOT CAST(c AS BOOLEAN), false)")
+        checkFiltersRemoved(df)
+        checkPushedInfo(df, "PushedFilters: [COALESCE(NOT (CAST(c AS boolean)), FALSE)]")
+        checkAnswer(df, Seq(Row(0)))
+      }
+    }
   }
 
   test("simple scan") {
@@ -319,10 +341,12 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df, Seq(Row("amy"), Row("alex"), Row("cathy")))
   }
 
+  private def scanOf(df: DataFrame): DataSourceV2ScanRelation =
+    df.queryExecution.optimizedPlan.collectFirst { case r: DataSourceV2ScanRelation => r }
+      .getOrElse(fail(s"no scan in:\n${df.queryExecution.optimizedPlan}"))
+
   private def checkSchemaNames(df: DataFrame, names: Seq[String]): Unit = {
-    val scan = df.queryExecution.optimizedPlan.collectFirst {
-      case s: DataSourceV2ScanRelation => s
-    }.get
+    val scan = scanOf(df)
     assert(scan.schema.names.sameElements(names))
   }
 
@@ -997,6 +1021,50 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df2, Seq(Row(2, "david", 10000.00)))
   }
 
+  test("SPARK-61870: a scan with a pushed aggregate reads the same rows again") {
+    val agg = spark.read.table("h2.test.employee").groupBy("DEPT").sum("SALARY")
+    checkAggregateRemoved(agg)
+    val scan = scanOf(agg)
+    assert(scan.repeatableRead && !scan.onlyRowWisePushdowns)
+  }
+
+  test("SPARK-61870: a scan with a pushed aggregate function that is not deterministic does not " +
+    "read the same rows again") {
+    JdbcDialects.unregisterDialect(h2Dialect)
+    try {
+      JdbcDialects.registerDialect(testH2Dialect)
+      withTempPath { dir =>
+        val factPath = dir.getCanonicalPath
+        spark.range(10).selectExpr("id", "IF(id % 2 = 0, 'fred', 'mary') AS name")
+          .write.parquet(factPath)
+        // A JDBC scan reports no statistics, so a small default size lets it be a creation side.
+        withSQLConf(SQLConf.DEFAULT_SIZE_IN_BYTES.key -> "1000",
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1",
+            SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "false") {
+          Seq("my_avg" -> true, "my_nondeterministic_avg" -> false).foreach {
+            case (f, repeatable) =>
+              val df = sql(s"SELECT name, h2.$f(id) AS v FROM h2.test.people GROUP BY name")
+              checkAggregateRemoved(df)
+              assert(scanOf(df).isRepeatableRead == repeatable, f)
+              // `v > 0` keeps every group but is a selective `Filter` above the scan, and the
+              // bloom filter's subquery would read the scan again.
+              val joined = df.where("v > 0").join(spark.read.parquet(factPath), "name")
+              val plan = joined.queryExecution.optimizedPlan
+              val hasBloomFilter = plan.exists(_.expressions.exists(_.exists {
+                case _: BloomFilterMightContain => true
+                case _ => false
+              }))
+              assert(hasBloomFilter == repeatable, s"$f:\n$plan")
+          }
+        }
+      }
+    } finally {
+      JdbcDialects.unregisterDialect(testH2Dialect)
+      JdbcDialects.registerDialect(h2Dialect)
+    }
+  }
+
   test("scan with aggregate push-down, top N push-down and offset push-down") {
     val df1 = spark.read
       .table("h2.test.employee")
@@ -1017,6 +1085,8 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     val topN1 = df1.limit(1)
     checkSortRemoved(topN1)
     checkLimitRemoved(topN1)
+    // A pushed top N lets the source pick other rows on a second read.
+    assert(!scanOf(topN1).isRepeatableRead)
     checkPushedInfo(topN1,
       "PushedAggregates: [SUM(SALARY)]",
       "PushedGroupByExpressions: [DEPT]",
@@ -1471,6 +1541,12 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df18, Seq(Row("abc\\def@gmail.com")))
   }
 
+  test("SPARK-57500: startsWith with a column pattern is evaluated in Spark") {
+    val df = spark.table("h2.test.address").filter($"email".startsWith($"email"))
+    checkFiltersRemoved(df, false)
+    checkAnswer(df, spark.table("h2.test.address"))
+  }
+
   test("scan with filter push-down with ansi mode") {
     Seq(false, true).foreach { ansiMode =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiMode.toString) {
@@ -1568,6 +1644,145 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     }
   }
 
+  test("SPARK-58372: fractional to integral cast pushed down to H2 truncates like Spark") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      // Each value is between 1 and 2 (bonus / 800 up to 1.625, salary / 8000 up to 1.5), so
+      // truncation gives 1 everywhere while H2's own cast rounds some of them to 2.
+      Seq("bonus / 800", "salary / 8000").foreach { expr =>
+        val filtered = sql(s"SELECT name FROM h2.test.employee WHERE CAST($expr AS INT) = 1")
+        checkFiltersRemoved(filtered)
+        checkAnswer(filtered,
+          Seq(Row("amy"), Row("alex"), Row("cathy"), Row("david"), Row("jen")))
+
+        val aggregated = sql(s"SELECT SUM(CAST($expr AS INT)) FROM h2.test.employee")
+        checkAggregateRemoved(aggregated)
+        checkAnswer(aggregated, Seq(Row(5L)))
+      }
+    }
+  }
+
+  test("SPARK-58372: tasks compile pushed filters as pushdown did") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val allRows = Seq(Row("amy"), Row("alex"), Row("cathy"), Row("david"), Row("jen"))
+      val df = withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "false") {
+        val df = sql("SELECT name FROM h2.test.employee WHERE CAST(bonus / 800 AS INT) = 1")
+        checkFiltersRemoved(df)
+        checkAnswer(df, allRows)
+        df
+      }
+      // Recompiling in the tasks under the legacy conf would drop TRUNC, so H2 would round.
+      withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "true") {
+        checkAnswer(df, allRows)
+      }
+
+      // `inputFiles` pushes the filter down without planning the scan. Recompiling the filter
+      // without the legacy conf would refuse it, so it would drop out of the WHERE clause.
+      val datetimeDf =
+        withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "true") {
+          val df = sql("SELECT name FROM h2.test.datetime WHERE CAST(time1 AS BIGINT) < 0")
+          df.inputFiles
+          df
+        }
+      withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "false") {
+        // H2 rejects the legacy SQL, so the error shows the filter reached the database.
+        val e = intercept[SparkException](datetimeDf.collect())
+        assert(e.getMessage.contains("TIMESTAMP to BIGINT"))
+      }
+    }
+  }
+
+  test("SPARK-61543: casts between TIMESTAMP and wall-clock values are pushed only when the " +
+      "session and JVM zones have the same rules") {
+    withTable("h2.test.ts_cast") {
+      sql("CREATE TABLE h2.test.ts_cast (id INT, s VARCHAR(32), d DATE, ts TIMESTAMP)")
+      // Inserted in the America/Los_Angeles session; row 1's `ts` is already June 26 in UTC.
+      sql("INSERT INTO h2.test.ts_cast VALUES " +
+        "(1, '2026-06-25 18:00:00', DATE '2026-06-25', TIMESTAMP '2026-06-25 18:00:00'), " +
+        "(2, '2026-06-26 01:00:00', DATE '2026-06-26', TIMESTAMP '2026-06-26 01:00:00')")
+      val filters = Seq(
+        "s >= TIMESTAMP '2026-06-26 00:00:00'",
+        "d IN (TIMESTAMP '2026-06-26 00:00:00', TIMESTAMP '2026-06-27 00:00:00')",
+        "CAST(s AS TIMESTAMP_NTZ) IN " +
+          "(TIMESTAMP '2026-06-26 01:00:00', TIMESTAMP '2026-06-27 00:00:00')",
+        "CAST(ts AS DATE) = d")
+      def read(filter: String, pushDown: Boolean): DataFrame =
+        spark.read.option("pushDownPredicate", pushDown.toString).table("h2.test.ts_cast")
+          .where(filter).select("id")
+      def check(filter: String, pushed: Boolean): Unit = {
+        val df = read(filter, pushDown = true)
+        checkFiltersRemoved(df, removed = pushed)
+        val expected = read(filter, pushDown = false)
+        assert(!expected.isEmpty)
+        checkAnswer(df, expected)
+      }
+
+      // The test JVM zone is America/Los_Angeles; US/Pacific has the same rules.
+      for (sessionTz <- Seq("UTC", "America/Los_Angeles", "US/Pacific");
+           java8Api <- Seq(true, false); filter <- filters) {
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> sessionTz,
+            SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString) {
+          withClue(s"session=$sessionTz java8API=$java8Api filter=$filter") {
+            check(filter, pushed = sessionTz != "UTC")
+          }
+        }
+      }
+
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+        check("CAST(s AS TIMESTAMP_LTZ(9)) >= CAST('2026-06-26 00:00:00' AS TIMESTAMP_LTZ(9))",
+          pushed = false)
+      }
+
+      // The legacy flag writes session-zone literals, so it keeps the casts compared with them,
+      // but only when the Data Source V2 legacy conf also translates casts in another zone.
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          SQLConf.DATETIME_JAVA8API_ENABLED.key -> "true",
+          SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
+        filters.take(3).foreach { filter =>
+          withClue(s"legacy filter=$filter") { check(filter, pushed = false) }
+        }
+        withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true") {
+          filters.take(3).foreach { filter =>
+            withClue(s"legacy filter=$filter") { check(filter, pushed = true) }
+          }
+        }
+      }
+
+      // Tasks compile the pushed cast and its literal under the flag the scan was planned with.
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          SQLConf.DATETIME_JAVA8API_ENABLED.key -> "true") {
+        val df = withSQLConf(
+            SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true",
+            SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true") {
+          val df = read(filters.head, pushDown = true)
+          checkFiltersRemoved(df)
+          df
+        }
+        checkAnswer(df, Seq(Row(2)))
+      }
+
+      // Tasks running in another session time zone must not drop the cast the scan pushed.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val df = withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+          val df = sql(s"SELECT id FROM h2.test.ts_cast WHERE ${filters.head}")
+          checkFiltersRemoved(df)
+          df
+        }
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          checkAnswer(df, Seq(Row(2)))
+        }
+      }
+    }
+  }
+
   test("scan with filter push-down with date time functions") {
     val df1 = sql("SELECT name FROM h2.test.datetime WHERE " +
       "dayofyear(date1) > 100 AND dayofmonth(date1) > 10 ")
@@ -1648,6 +1863,44 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       "PushedTopN: ORDER BY [EXTRACT(DAY_OF_YEAR FROM DATE1) ASC NULLS FIRST] LIMIT 1,"
     checkPushedInfo(df9, expectedPlanFragment9)
     checkAnswer(df9, Seq(Row("alex")))
+  }
+
+  // time1 is midnight in the JVM default zone (America/Los_Angeles in tests), which is 21:00 of the
+  // previous day in Pacific/Honolulu. A zone-dependent field of a TIMESTAMP must be evaluated in
+  // the session time zone, not pushed to the source (which evaluates it in its own zone).
+  // ANSI is pinned because `dayofmonth(time1)` casts `time1` to DATE and only an ANSI cast is
+  // translated to a V2 cast: without it the cast is never pushed, whatever the time zone.
+  private def checkDatetimeFieldsInSessionTimeZone(fixed: Boolean): Unit = {
+    assert(TimeZone.getDefault.getID == "America/Los_Angeles")
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "Pacific/Honolulu",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      // hour(time1) is 21 for both rows in Honolulu (midnight LA -> 21:00 of the previous day).
+      val hour = sql("SELECT name FROM h2.test.datetime WHERE hour(time1) = 21")
+      checkFiltersRemoved(hour, removed = !fixed)
+      checkAnswer(hour, if (fixed) Seq(Row("amy"), Row("alex")) else Seq.empty)
+      // dayofmonth(time1) reads CAST(time1 AS DATE); in Honolulu amy -> 18, alex -> 17.
+      val day = sql("SELECT name FROM h2.test.datetime WHERE dayofmonth(time1) = 18")
+      checkFiltersRemoved(day, removed = !fixed)
+      checkAnswer(day, if (fixed) Seq(Row("amy")) else Seq(Row("alex")))
+      // date1 fields do not depend on the time zone: still pushed either way, same correct rows.
+      val date = sql("SELECT name FROM h2.test.datetime WHERE dayofmonth(date1) = 18")
+      checkFiltersRemoved(date, removed = true)
+      checkAnswer(date, Seq(Row("alex")))
+    }
+  }
+
+  test("SPARK-61560: datetime fields of a timestamp are evaluated in the session time zone") {
+    checkDatetimeFieldsInSessionTimeZone(fixed = true)
+  }
+
+  test("SPARK-61560: datetime fields of a timestamp are evaluated in the session time zone " +
+      "(gate off reproduces the bug)") {
+    // The JDBC dialect also refuses the TIMESTAMP to DATE cast unless its literals are legacy.
+    withSQLConf(
+        SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true",
+        SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
+      checkDatetimeFieldsInSessionTimeZone(fixed = false)
+    }
   }
 
   test("scan with filter push-down with misc functions") {
@@ -1899,6 +2152,23 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     }
   }
 
+  test("DataFrameWriterV2: truncate closes JDBC connections") {
+    JdbcDialects.unregisterDialect(h2Dialect)
+    try {
+      ConnectionTrackingH2Dialect.clearConnections()
+      JdbcDialects.registerDialect(ConnectionTrackingH2Dialect)
+      withTable("h2.test.abc") {
+        sql("CREATE TABLE h2.test.abc AS SELECT * FROM h2.test.people")
+        sql("SELECT 'bob' AS NAME, 4 AS ID").writeTo("h2.test.abc").overwrite(lit(true))
+        assert(ConnectionTrackingH2Dialect.hasTrackedConnections)
+        assert(ConnectionTrackingH2Dialect.allConnectionsClosed)
+      }
+    } finally {
+      JdbcDialects.unregisterDialect(ConnectionTrackingH2Dialect)
+      JdbcDialects.registerDialect(h2Dialect)
+    }
+  }
+
   private def checkAggregateRemoved(df: DataFrame, removed: Boolean = true): Unit = {
     val aggregates = df.queryExecution.optimizedPlan.collectFirst {
       case agg: Aggregate => agg
@@ -1982,6 +2252,141 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       "rpad(name, 5, '*') = 'jen**'")
     checkPushedInfo(df10, "[NAME IS NOT NULL, (RPAD(NAME, 5, '*')) = 'jen**']")
     checkAnswer(df10, Seq(Row(6, "jen", 12000, 1200, true)))
+  }
+
+  test("SPARK-60479: CHAR equality is pushed down with read-side padding") {
+    val table = "h2.test.char_pad"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, flag CHAR(5))")
+      // scalastyle:off nonascii
+      sql(s"INSERT INTO $table VALUES (1, 'Y'), (2, 'N'), (3, 'YES'), (4, NULL), (5, 'ä')")
+
+      val eq = sql(s"SELECT id FROM $table WHERE flag = 'Y'")
+      checkFiltersRemoved(eq)
+      checkPushedInfo(eq,
+        "PushedFilters: [flag IS NOT NULL, (CHAR_READ_SIDE_PADDING(flag, 5, ' ')) = 'Y    ']")
+      checkAnswer(eq, Seq(Row(1)))
+
+      val in = sql(s"SELECT id FROM $table WHERE flag IN ('Y', 'N')")
+      checkFiltersRemoved(in)
+      checkPushedInfo(in,
+        "PushedFilters: [CHAR_READ_SIDE_PADDING(flag, 5, ' ') IN ('Y    ', 'N    ')]")
+      checkAnswer(in, Seq(Row(1), Row(2)))
+
+      withSQLConf(SQLConf.OPTIMIZER_INSET_CONVERSION_THRESHOLD.key -> "2") {
+        val inSetQ = sql(s"SELECT id FROM $table WHERE flag IN ('Y', 'N', 'X')")
+        checkFiltersRemoved(inSetQ)
+        checkPushedInfo(inSetQ,
+          "CHAR_READ_SIDE_PADDING(flag, 5, ' ') IN",
+          "'Y    '",
+          "'N    '",
+          "'X    '")
+        checkAnswer(inSetQ, Seq(Row(1), Row(2)))
+      }
+
+      val isNull = sql(s"SELECT id FROM $table WHERE flag IS NULL")
+      checkFiltersRemoved(isNull)
+      checkPushedInfo(isNull, "PushedFilters: [flag IS NULL]")
+      checkAnswer(isNull, Seq(Row(4)))
+
+      val notIn = sql(s"SELECT id FROM $table WHERE flag NOT IN ('Y', 'N')")
+      checkFiltersRemoved(notIn)
+      checkPushedInfo(notIn,
+        "PushedFilters: [NOT (CHAR_READ_SIDE_PADDING(flag, 5, ' ') IN ('Y    ', 'N    '))]")
+      checkAnswer(notIn, Seq(Row(3), Row(5)))
+
+      val orPred = sql(s"SELECT id FROM $table WHERE flag = 'Y' OR flag = 'N'")
+      checkFiltersRemoved(orPred)
+      checkAnswer(orPred, Seq(Row(1), Row(2)))
+
+      val nseq = sql(s"SELECT id FROM $table WHERE flag <=> 'Y'")
+      checkFiltersRemoved(nseq)
+      checkPushedInfo(nseq,
+        "CHAR_READ_SIDE_PADDING(flag, 5, ' ')) = 'Y    '",
+        "IS NULL AND 'Y    ' IS NULL")
+      checkAnswer(nseq, Seq(Row(1)))
+
+      val notNseq = sql(s"SELECT id FROM $table WHERE NOT (flag <=> 'Y')")
+      checkFiltersRemoved(notNseq)
+      checkPushedInfo(notNseq,
+        "NOT ((((CHAR_READ_SIDE_PADDING(flag, 5, ' ')) IS NOT NULL",
+        "IS NULL AND 'Y    ' IS NULL")
+      checkAnswer(notNseq, Seq(Row(2), Row(3), Row(4), Row(5)))
+
+      val neq = sql(s"SELECT id FROM $table WHERE flag <> 'Y'")
+      checkFiltersRemoved(neq)
+      checkPushedInfo(neq,
+        "PushedFilters: [flag IS NOT NULL, " +
+          "NOT ((CHAR_READ_SIDE_PADDING(flag, 5, ' ')) = 'Y    ')]")
+      checkAnswer(neq, Seq(Row(2), Row(3), Row(5)))
+
+      val longLit = sql(s"SELECT id FROM $table WHERE flag = 'YYYYYY'")
+      checkFiltersRemoved(longLit, removed = false)
+      checkAnswer(longLit, Seq.empty)
+
+      val range = sql(s"SELECT id FROM $table WHERE flag > 'A'")
+      checkFiltersRemoved(range, removed = false)
+      checkAnswer(range, Seq(Row(1), Row(2), Row(3), Row(5)))
+
+      val likeFam = sql(s"SELECT id FROM $table WHERE flag LIKE 'Y%'")
+      checkFiltersRemoved(likeFam, removed = false)
+      checkAnswer(likeFam, Seq(Row(1), Row(3)))
+
+      val likeEq = sql(s"SELECT id FROM $table WHERE flag LIKE 'Y'")
+      checkFiltersRemoved(likeEq, removed = false)
+      checkAnswer(likeEq, Seq.empty)
+
+      val likeEnd = sql(s"SELECT id FROM $table WHERE flag LIKE '%Y'")
+      checkFiltersRemoved(likeEnd, removed = false)
+      checkAnswer(likeEnd, Seq.empty)
+
+      val vsCols = "h2.test.char_vs_vc"
+      withTable(vsCols) {
+        sql(s"CREATE TABLE $vsCols (flag CHAR(5), v VARCHAR(5))")
+        sql(s"INSERT INTO $vsCols VALUES ('Y', 'Y')")
+        val vsVarchar = sql(s"SELECT v FROM $vsCols WHERE flag = v")
+        checkFiltersRemoved(vsVarchar, removed = false)
+        checkAnswer(vsVarchar, Seq.empty)
+      }
+
+      val rpadNest = sql(s"SELECT id FROM $table WHERE rpad(flag, 10, 'x') = 'Y    xxxxx'")
+      checkFiltersRemoved(rpadNest, removed = false)
+      checkAnswer(rpadNest, Seq(Row(1)))
+
+      val cnt = sql(s"SELECT COUNT(flag) FROM $table")
+      checkAggregateRemoved(cnt, removed = false)
+      checkAnswer(cnt, Seq(Row(4)))
+
+      val caseSum = sql(
+        s"SELECT SUM(CASE WHEN flag = 'Y' THEN 1 ELSE 0 END) FROM $table")
+      checkAggregateRemoved(caseSum)
+      checkAnswer(caseSum, Seq(Row(1)))
+
+      val grp = sql(s"SELECT flag, COUNT(*) FROM $table GROUP BY flag")
+      checkAggregateRemoved(grp, removed = false)
+      checkAnswer(grp, Seq(
+        Row("Y    ", 1), Row("N    ", 1), Row("YES  ", 1), Row(null, 1), Row("ä    ", 1)))
+      // scalastyle:on nonascii
+
+      val topN = sql(s"SELECT id FROM $table WHERE flag IS NOT NULL ORDER BY flag LIMIT 1")
+      checkSortRemoved(topN, removed = false)
+      checkAnswer(topN, Seq(Row(2)))
+
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+        val padFalse = sql(s"SELECT id FROM $table WHERE flag = 'Y'")
+        checkFiltersRemoved(padFalse)
+        checkPushedInfo(padFalse,
+          "PushedFilters: [flag IS NOT NULL, (RPAD(flag, 5, ' ')) = 'Y    ']")
+        checkAnswer(padFalse, Seq(Row(1)))
+      }
+
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+        val std = sql(s"SELECT id FROM $table WHERE flag = CAST('Y' AS CHAR(5))")
+        checkFiltersRemoved(std, removed = false)
+        checkPushedInfo(std, "PushedFilters: [flag IS NOT NULL]")
+        checkAnswer(std, Seq(Row(1)))
+      }
+    }
   }
 
   test("scan with aggregate push-down: MAX AVG with filter and group by") {
@@ -3182,6 +3587,95 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     assertResult(expectedMetadata) { jdbcRdd.getDatabaseMetadata }
   }
 
+  test("SPARK-60507: JDBC read opens one driver connection") {
+    val driverConnections = new AtomicInteger()
+    val countingDialect = new H2Dialect() {
+      override def createConnectionFactory(options: JDBCOptions): Int => Connection = {
+        val factory = super.createConnectionFactory(options)
+        partitionId => {
+          if (partitionId == -1) driverConnections.incrementAndGet()
+          factory(partitionId)
+        }
+      }
+    }
+    JdbcDialects.unregisterDialect(h2Dialect)
+    try {
+      JdbcDialects.registerDialect(countingDialect)
+      val reads = Seq[(String, () => Unit)](
+        "v1" -> { () =>
+          val df = spark.read.jdbc(url, "\"test\".\"people\"", new Properties())
+          df.count()
+          df.collect()
+        },
+        "v2" -> (() => sql("SELECT * FROM h2.test.people").collect()))
+      reads.foreach { case (name, read) =>
+        driverConnections.set(0)
+        read()
+        assert(driverConnections.get() == 1, s"$name read opened ${driverConnections.get()}")
+      }
+    } finally {
+      JdbcDialects.unregisterDialect(countingDialect)
+      JdbcDialects.registerDialect(h2Dialect)
+    }
+  }
+
+  test("SPARK-60507: Per-read connection override reads its own database metadata") {
+    val overrideUrl = s"$url;IFEXISTS=TRUE"
+    val overrideMajorVersion = Int.box(42)
+    val metadataConnectionUrls = new ConcurrentLinkedQueue[String]()
+    val overrideDialect = new H2Dialect() {
+      private def delegatingProxy[T](
+          iface: Class[T],
+          target: T,
+          methodName: String,
+          value: AnyRef): T = {
+        Proxy.newProxyInstance(iface.getClassLoader, Array[Class[_]](iface), (_, method, args) =>
+          if (method.getName == methodName) {
+            value
+          } else {
+            method.invoke(target, Option(args).getOrElse(Array.empty[AnyRef]): _*)
+          }
+        ).asInstanceOf[T]
+      }
+
+      override def createConnectionFactory(options: JDBCOptions): Int => Connection = {
+        val factory = super.createConnectionFactory(options)
+        partitionId => {
+          if (partitionId == -1) metadataConnectionUrls.add(options.url)
+          val conn = factory(partitionId)
+          if (options.url != overrideUrl) {
+            conn
+          } else {
+            val metadata = delegatingProxy(classOf[DatabaseMetaData], conn.getMetaData,
+              "getDatabaseMajorVersion", overrideMajorVersion)
+            delegatingProxy(classOf[Connection], conn, "getMetaData", metadata)
+          }
+        }
+      }
+    }
+    def scanMetadata(df: DataFrame): JDBCDatabaseMetadata = {
+      df.collect()
+      df.queryExecution.executedPlan
+        .collect { case r: RowDataSourceScanExec => r }
+        .head.rdd.asInstanceOf[JDBCRDD].getDatabaseMetadata
+    }
+    JdbcDialects.unregisterDialect(h2Dialect)
+    try {
+      JdbcDialects.registerDialect(overrideDialect)
+      val sameConnection = spark.read.option("fetchsize", "10").table("h2.test.people")
+      assert(scanMetadata(sameConnection).databaseMajorVersion === Some(2))
+      assert(metadataConnectionUrls.asScala.toSeq === Seq(url))
+
+      metadataConnectionUrls.clear()
+      val overridden = spark.read.option("url", overrideUrl).table("h2.test.people")
+      assert(scanMetadata(overridden).databaseMajorVersion === Some(42))
+      assert(metadataConnectionUrls.asScala.toSeq === Seq(url, overrideUrl))
+    } finally {
+      JdbcDialects.unregisterDialect(overrideDialect)
+      JdbcDialects.registerDialect(h2Dialect)
+    }
+  }
+
   test("SPARK-58782: null literal in aggregate should render as NULL not 'null'") {
     val df = sql("SELECT NULLIF(s, '') AS g, COUNT(*) FROM h2.test.null_literal GROUP BY g")
 
@@ -3194,4 +3688,25 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df, Seq(Row("keep", 1), Row(null, 2)))
   }
 
+}
+
+private object ConnectionTrackingH2Dialect extends JdbcDialect {
+  private val connections = new ConcurrentLinkedQueue[Connection]()
+
+  def clearConnections(): Unit = connections.clear()
+
+  def hasTrackedConnections: Boolean = !connections.isEmpty
+
+  def allConnectionsClosed: Boolean = connections.asScala.forall(_.isClosed)
+
+  override def canHandle(url: String): Boolean = H2Dialect().canHandle(url)
+
+  override def createConnectionFactory(options: JDBCOptions): Int => Connection = {
+    val connectionFactory = H2Dialect().createConnectionFactory(options)
+    (partitionId: Int) => {
+      val connection = connectionFactory(partitionId)
+      connections.add(connection)
+      connection
+    }
+  }
 }

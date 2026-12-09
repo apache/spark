@@ -33,6 +33,16 @@ def print_header(text)
   puts banner_bar
 end
 
+def print_skip_flags
+  print_header "Skip flags enabled"
+  skip_flags = ENV.select { |name, value| name.start_with?('SKIP_') && value == '1' }.sort
+  if skip_flags.empty?
+    puts "None"
+  else
+    skip_flags.each { |name, value| puts "#{name}" }
+  end
+end
+
 def build_spark_if_necessary
   # If spark has already been compiled on the host, skip here.
   if ENV['SPARK_DOCS_IS_BUILT_ON_HOST'] == '1'
@@ -313,21 +323,6 @@ def build_python_docs
   cp_r("../python/docs/build/html/.", "api/python")
 end
 
-def build_r_docs
-  print_header "Building R API docs."
-  cd("#{SPARK_PROJECT_ROOT}/R")
-  system("./create-docs.sh") || raise("R doc generation failed")
-
-  puts "Moving back into docs dir."
-  cd("../docs")
-
-  puts "Making directory api/R"
-  mkdir_p "api/R"
-
-  puts "cp -r ../R/pkg/docs/. api/R"
-  cp_r("../R/pkg/docs/.", "api/R")
-end
-
 def build_sql_docs
   build_spark_if_necessary
 
@@ -356,6 +351,8 @@ def build_error_docs
   || raise("Error doc generation failed")
 end
 
+print_skip_flags
+
 if not (ENV['SKIP_ERRORDOC'] == '1')
   build_error_docs
 end
@@ -367,10 +364,6 @@ if not (ENV['SKIP_API'] == '1')
 
   if not (ENV['SKIP_PYTHONDOC'] == '1')
     build_python_docs
-  end
-
-  if not (ENV['SKIP_RDOC'] == '1')
-    build_r_docs
   end
 
   if not (ENV['SKIP_SQLDOC'] == '1')

@@ -109,6 +109,9 @@ private[ui] class JobPage(parent: JobsTab, store: AppStatusStore) extends WebUIP
     executors.sortBy { e =>
       e.removeTime.map(_.getTime).getOrElse(e.addTime.getTime)
     }.takeRight(MAX_TIMELINE_EXECUTORS).foreach { e =>
+      val escapedId = Utility.escape(e.id)
+      val jsEscapedIdForTooltip = StringEscapeUtils.escapeEcmaScript(Utility.escape(escapedId))
+      val jsEscapedIdForLabel = StringEscapeUtils.escapeEcmaScript(escapedId)
       val addedEvent =
         s"""
            |{
@@ -117,9 +120,9 @@ private[ui] class JobPage(parent: JobsTab, store: AppStatusStore) extends WebUIP
            |  'start': new Date(${e.addTime.getTime()}),
            |  'content': '<div class="executor-event-content"' +
            |    'data-bs-toggle="tooltip"' +
-           |    'data-bs-title="Executor ${e.id}<br>' +
+           |    'data-bs-title="Executor ${jsEscapedIdForTooltip}<br>' +
            |    'Added at ${UIUtils.formatDate(e.addTime)}"' +
-           |    'data-bs-html="true">Executor ${e.id} added</div>'
+           |    'data-bs-html="true">Executor ${jsEscapedIdForLabel} added</div>'
            |}
          """.stripMargin
       events += addedEvent
@@ -133,7 +136,7 @@ private[ui] class JobPage(parent: JobsTab, store: AppStatusStore) extends WebUIP
              |  'start': new Date(${removeTime.getTime()}),
              |  'content': '<div class="executor-event-content"' +
              |    'data-bs-toggle="tooltip"' +
-             |    'data-bs-title="Executor ${e.id}<br>' +
+             |    'data-bs-title="Executor ${jsEscapedIdForTooltip}<br>' +
              |    'Removed at ${UIUtils.formatDate(removeTime)}' +
              |    '${
                       e.removeReason.map { reason =>
@@ -141,7 +144,7 @@ private[ui] class JobPage(parent: JobsTab, store: AppStatusStore) extends WebUIP
                           Utility.escape(Utility.escape(reason.replace("\n", " "))))}"""
                       }.getOrElse("")
                    }"' +
-             |    'data-bs-html="true">Executor ${e.id} removed</div>'
+             |    'data-bs-html="true">Executor ${jsEscapedIdForLabel} removed</div>'
              |}
            """.stripMargin
           events += removedEvent
@@ -341,19 +344,23 @@ private[ui] class JobPage(parent: JobsTab, store: AppStatusStore) extends WebUIP
     val activeStagesTable =
       new StageTableBase(store, request, activeStages.toSeq, "active", "activeStage",
         parent.basePath, basePath, parent.isFairScheduler,
-        killEnabled = parent.killEnabled, isFailedStage = false)
+        killEnabled = parent.killEnabled, isFailedStage = false,
+        actionsViaGetEnabled = parent.actionsViaGetEnabled, csrfToken = parent.csrfToken)
     val pendingOrSkippedStagesTable =
       new StageTableBase(store, request, pendingOrSkippedStages.toSeq, pendingOrSkippedTableId,
         "pendingStage", parent.basePath, basePath, parent.isFairScheduler,
-        killEnabled = false, isFailedStage = false)
+        killEnabled = false, isFailedStage = false,
+        actionsViaGetEnabled = parent.actionsViaGetEnabled, csrfToken = parent.csrfToken)
     val completedStagesTable =
       new StageTableBase(store, request, completedStages.toSeq, "completed", "completedStage",
         parent.basePath, basePath, parent.isFairScheduler,
-        killEnabled = false, isFailedStage = false)
+        killEnabled = false, isFailedStage = false,
+        actionsViaGetEnabled = parent.actionsViaGetEnabled, csrfToken = parent.csrfToken)
     val failedStagesTable =
       new StageTableBase(store, request, failedStages.toSeq, "failed", "failedStage",
         parent.basePath, basePath, parent.isFairScheduler,
-        killEnabled = false, isFailedStage = true)
+        killEnabled = false, isFailedStage = true,
+        actionsViaGetEnabled = parent.actionsViaGetEnabled, csrfToken = parent.csrfToken)
 
     val shouldShowActiveStages = activeStages.nonEmpty
     val shouldShowPendingStages = !isComplete && pendingOrSkippedStages.nonEmpty

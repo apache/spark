@@ -486,6 +486,12 @@ object UnsupportedOperationChecker extends Logging {
             }
           }
 
+        // Allow stream-static ASOF joins: the streaming left side matches against the current
+        // snapshot of the static right side. Reject static-stream and stream-stream ASOF joins:
+        // a streaming right side would require state to account for future, better matches.
+        case j: AsOfJoin if j.right.isStreaming =>
+          throwError("ASOF join with a streaming DataFrame/Dataset on the right is not supported")
+
         case j @ Join(left, right, joinType, condition, _) =>
           if (left.isStreaming && right.isStreaming) {
             joinType match {
@@ -574,8 +580,12 @@ object UnsupportedOperationChecker extends Logging {
         case u: Union if u.children.map(_.isStreaming).distinct.size == 2 =>
           throwError("Union between streaming and batch DataFrames/Datasets is not supported")
 
-        case Except(left, right, _) if right.isStreaming =>
+        case Except(_, right, _) if right.isStreaming =>
           throwError("Except on a streaming DataFrame/Dataset on the right is not supported")
+
+        case Except(left, _, _) if left.isStreaming &&
+            !SQLConf.get.getConf(SQLConf.ALLOW_EXCEPT_ON_STREAMING_DATAFRAME) =>
+          throwError("Except on a streaming DataFrame/Dataset on the left is not supported")
 
         case Intersect(left, right, _) if left.isStreaming || right.isStreaming =>
           throwError("Intersect of streaming DataFrames/Datasets is not supported")
@@ -663,7 +673,8 @@ object UnsupportedOperationChecker extends Logging {
         // Block stateful operators before union
         u.foreachUp {
           case statefulOp @ (_: Aggregate | _: TransformWithState |
-               _: TransformWithStateInPySpark | _: Deduplicate) if statefulOp.isStateful =>
+               _: TransformWithStateInPySpark | _: Deduplicate |
+               _: DeduplicateWithinWatermark) if statefulOp.isStateful =>
             throwRealTimeError("STATEFUL_OPERATORS_BEFORE_UNION_NOT_SUPPORTED", Map.empty)
           case _ =>
         }
@@ -699,24 +710,41 @@ object UnsupportedOperationChecker extends Logging {
 
     // Check if the nullable side has a watermark, and there's a range condition which
     // implies a state value watermark on the first side.
+    // Only whether a cutoff exists matters here. It is the same whether or not inexact terms
+    // count as exact, but not for the unix time functions, so this check reads their rules as the
+    // run will apply them: StreamingQueryManager restores them from the checkpoint first.
+    val seesThroughUnixTimeFunctions = !SQLConf.get.getConf(
+      SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS)
+    def hasCutoff(stateSide: LogicalPlan, otherSide: LogicalPlan): Boolean =
+      StreamingJoinHelper.getStateValueWatermark(stateSide.outputSet, otherSide.outputSet,
+        join.condition, Some(1000000), inexactTermsAsExact = false,
+        seesThroughUnixTimeFunctions).isDefined
     val hasValidWatermarkRange = join.joinType match {
-      case LeftOuter | LeftSemi => StreamingJoinHelper.getStateValueWatermark(
-        join.left.outputSet, join.right.outputSet, join.condition, Some(1000000)).isDefined
-      case RightOuter => StreamingJoinHelper.getStateValueWatermark(
-        join.right.outputSet, join.left.outputSet, join.condition, Some(1000000)).isDefined
-      case FullOuter =>
-        Seq((join.left.outputSet, join.right.outputSet),
-          (join.right.outputSet, join.left.outputSet)).exists {
-          case (attributesToFindStateWatermarkFor, attributesWithEventWatermark) =>
-            StreamingJoinHelper.getStateValueWatermark(attributesToFindStateWatermarkFor,
-              attributesWithEventWatermark, join.condition, Some(1000000)).isDefined
-        }
+      case LeftOuter | LeftSemi => hasCutoff(join.left, join.right)
+      case RightOuter => hasCutoff(join.right, join.left)
+      case FullOuter => hasCutoff(join.left, join.right) || hasCutoff(join.right, join.left)
       case _ =>
         throwError(
           s"Join type ${join.joinType} is not supported with streaming DataFrame/Dataset")(join)
     }
 
     if (!watermarkInJoinKeys && !hasValidWatermarkRange) {
+      // Explain a range condition that would bound the state but for a repeated column.
+      val boundedInputs = join.joinType match {
+        case LeftOuter | LeftSemi => Seq((join.left.outputSet, join.right.outputSet))
+        case RightOuter => Seq((join.right.outputSet, join.left.outputSet))
+        case _ => Seq((join.left.outputSet, join.right.outputSet),
+          (join.right.outputSet, join.left.outputSet))
+      }
+      boundedInputs.iterator.flatMap { case (bounded, other) =>
+        StreamingJoinHelper.findComparisonWithRepeatedColumn(
+          bounded, other, join.condition, seesThroughUnixTimeFunctions)
+      }.nextOption().foreach { case (comparison, column) =>
+        throw new ExtendedAnalysisException(
+          QueryCompilationErrors.streamStreamJoinRepeatedTimeColumnError(
+            join.joinType, comparison, column),
+          plan = join)
+      }
       throwError(
         s"Stream-stream ${join.joinType} join between two streaming DataFrame/Datasets " +
           "is not supported without a watermark in the join keys, or a watermark on " +
