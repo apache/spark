@@ -63,11 +63,13 @@ import org.apache.spark.storage.StorageLevel
  *     message, and the update expressions are evaluated for it anyway.
  *   - All the update expressions of an iteration are evaluated together: they see the values of
  *     the previous iteration, not the updated values of each other.
- *   - Edges whose "src" or "dst" is not in `GraphFrame.vertices` send no messages, but invalid
- *     graphs are out of contract (see `GraphFrame.validate()`).
- *   - All the expressions are evaluated more than once in a run, so they must be deterministic:
- *     with `rand()`, for example, the result is undefined. The initial expressions are evaluated
- *     once per vertex.
+ *   - Edges whose "src" or "dst" is not in `GraphFrame.vertices` make the graph invalid,
+ *     which is out of contract (see `GraphFrame.validate()`): messages to such a vertex are
+ *     dropped, and whether such an edge sends its other messages depends on the vertex
+ *     columns that the messages reference and on `setSkipMessagesFromNonActiveVertices`.
+ *   - Spark may evaluate any of the expressions again on the same input, for example when it
+ *     recomputes lost data, so all of them must be deterministic: with `rand()`, for example,
+ *     the result is undefined.
  *
  * The run ends after `setMaxIter` iterations, or earlier:
  *   - with `setEarlyStopping`, when an iteration sends no message. That iteration does not update
@@ -82,7 +84,7 @@ import org.apache.spark.storage.StorageLevel
  *   val g: GraphFrame = ...
  *   val numVertices = g.vertices.count()
  *   val alpha = 0.15
- *   val ranks = GraphFrame(g.outDegrees, g.edges).pregel
+ *   val ranks = g.joinVertices(g.outDegrees).pregel
  *     .withVertexColumn(
  *       "rank",
  *       lit(1.0 / numVertices),
@@ -97,7 +99,9 @@ import org.apache.spark.storage.StorageLevel
  * only "id", the new vertex columns and the vertex columns that the expressions reference,
  * hash-partitioned by "id". So joining the source vertices with the edges shuffles neither side,
  * and an iteration shuffles only the messages for the aggregation. The destination vertices are
- * joined only if the messages reference their columns other than "id": that join shuffles all the
+ * joined only if the messages reference their columns other than "id", or if
+ * `setSkipMessagesFromNonActiveVertices` is set and some message goes to the source vertices,
+ * because that needs the active flags of the destination vertices: that join shuffles all the
  * edges in every iteration, so avoid referencing `Pregel.dst` columns if possible. For example,
  * to send messages in both directions from the source vertex state only, transform the graph with
  * `GraphFrame.asUndirected()` and use `sendMsgToDst` only. An iteration runs the Spark jobs that
