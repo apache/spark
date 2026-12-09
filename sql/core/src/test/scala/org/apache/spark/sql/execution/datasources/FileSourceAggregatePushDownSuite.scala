@@ -20,8 +20,12 @@ package org.apache.spark.sql.execution.datasources
 import java.sql.{Date, Timestamp}
 import java.time.LocalTime
 
+import org.apache.hadoop.fs.Path
+import org.apache.parquet.hadoop.ParquetOutputFormat
+
 import org.apache.spark.{SparkConf, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{DataFrame, ExplainSuiteHelper, Row}
+import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils.DEFAULT_PARTITION_NAME
 import org.apache.spark.sql.catalyst.optimizer.CollapseGroupedSumOfCount
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 import org.apache.spark.sql.execution.datasources.orc.OrcTest
@@ -851,6 +855,53 @@ class ParquetV2AggregatePushDownSuite extends ParquetAggregatePushDownSuite {
               exception = interceptAggPushDownError("SELECT count(i) FROM t"),
               condition = "PARQUET_AGGREGATE_PUSH_DOWN_UNSUPPORTED.NO_NUM_NULLS",
               parameters = Map("filePath" -> ".*", "config" -> aggPushDownEnabledKey))
+          }
+        }
+      }
+    }
+  }
+
+  // Aggregate push-down only happens with the DSv2 file source, and the row-group loop is
+  // Parquet-specific, so this test lives in the Parquet V2 suite.
+  test("SPARK-59607: aggregate push down over Parquet files with several row groups") {
+    import testImplicits._
+    withTempPath { dir =>
+      // One file per partition, 100 rows each, written in order as 5 row groups of 20 rows.
+      // Each partition puts its MIN(v) and MAX(v) in the middle row group, and has null v
+      // values in every row group, so each row group's null count must be subtracted.
+      val conf = spark.sessionState.newHadoopConf()
+      Seq("k0", "k1", DEFAULT_PARTITION_NAME).zipWithIndex.foreach { case (p, n) =>
+        val path = s"${dir.getCanonicalPath}/p=$p"
+        (1 to 100).map {
+          case i if i % 7 == 0 => None
+          case 50 => Some(-1 - n)
+          case 51 => Some(1000 + n)
+          case i => Some(i + n)
+        }.toDF("v").coalesce(1).write
+          .option(ParquetOutputFormat.BLOCK_ROW_COUNT_LIMIT, "20")
+          .parquet(path)
+        val blocks = readAllFootersWithoutSummaryFiles(new Path(path), conf)
+          .map(_.getParquetMetadata.getBlocks)
+        assert(blocks.map(_.size) == Seq(5), s"$path must have one file with 5 row groups")
+        val middle = blocks.head.get(2).getColumns.get(0)
+        assert(middle.getStatistics.minAsString == s"${-1 - n}")
+        assert(middle.getStatistics.maxAsString == s"${1000 + n}")
+      }
+      withTempView("tmp") {
+        spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("tmp")
+        val query = "SELECT MIN(v), MAX(v), COUNT(v), COUNT(*), COUNT(p) FROM tmp"
+        val expected = Seq(Row(-3, 1002, 258, 300, 200))
+        Seq("false", "true").foreach { enableVectorizedReader =>
+          withSQLConf(vectorizedReaderEnabledKey -> enableVectorizedReader) {
+            withSQLConf(aggPushDownEnabledKey -> "false") {
+              checkAnswer(sql(query), expected)
+            }
+            withSQLConf(aggPushDownEnabledKey -> "true") {
+              val df = sql(query)
+              checkKeywordsExistsInExplain(df,
+                "PushedAggregation: [MIN(v), MAX(v), COUNT(v), COUNT(*), COUNT(p)]")
+              checkAnswer(df, expected)
+            }
           }
         }
       }
