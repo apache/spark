@@ -2295,7 +2295,7 @@ Here are the details of all the sinks in Spark.
         By default it's disabled.
         <br/><br/>
         For file-format-specific options, see the related methods in DataFrameWriter
-        (<a href="../api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamWriter.html#pyspark.sql.streaming.DataStreamWriter">Python</a>/<a href="../api/scala/org/apache/spark/sql/DataFrameWriter.html">Scala</a>/<a href="../api/java/org/apache/spark/sql/DataFrameWriter.html">Java</a>).
+        (<a href="../api/python/reference/pyspark.sql/api/pyspark.sql.DataFrameWriter.html#pyspark.sql.DataFrameWriter">Python</a>/<a href="../api/scala/org/apache/spark/sql/DataFrameWriter.html">Scala</a>/<a href="../api/java/org/apache/spark/sql/DataFrameWriter.html">Java</a>).
         E.g. for "parquet" format options see <code>DataFrameWriter.parquet()</code>
     </td>
     <td>Yes (exactly-once)</td>
