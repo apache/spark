@@ -250,6 +250,10 @@ abstract class Optimizer(catalogManager: CatalogManager)
     // plan may contain nodes that do not report stats. Anything that uses stats must run after
     // this batch.
     Batch("Early Filter and Projection Push-Down", Once, earlyScanPushDownRules: _*),
+    // Retry joins over aggregates now that V2 scans can report statistics for the broadcast check.
+    Batch("Push Down Left Semi and Anti Joins", fixedPoint,
+      PushDownLeftSemiAntiJoin.afterScanPushDown,
+      PushLeftSemiLeftAntiThroughJoin.afterScanPushDown),
     Batch("Update CTE Relation Stats", Once, UpdateCTERelationStats),
     // Since join costs in AQP can change between multiple runs, there is no reason that we have an
     // idempotence enforcement on this batch. We thus make it FixedPoint(1) instead of Once.
