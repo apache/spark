@@ -8201,12 +8201,14 @@ object SQLConf {
         "reads of shredded Parquet variants, casts of arrays, structs and maps that hold " +
         "variants, Dataset.show and the spark-sql CLI output) write non-empty variant objects " +
         "and arrays, strings and binary with a writer that each thread reuses. The JSON text is " +
-        "the same either way. With this on, to_json, JSON_ARRAY, JSON_OBJECT and casts of " +
-        "variants to strings fail with JSON_TEXT_SIZE_LIMIT_EXCEEDED instead of an " +
-        "OutOfMemoryError when their text would pass the JVM's array size limit, and JSON " +
-        "generators fail with it when one variant's text would pass Int.MaxValue chars; casts " +
-        "of arrays, structs and maps that hold variants fail with it only when one variant's " +
-        "text would pass the limit, and otherwise with their existing limit error. " +
+        "the same either way. With this on, to_json, JSON_ARRAY and JSON_OBJECT of a value " +
+        "whose type contains a variant, and casts of variants to strings, fail with " +
+        "JSON_TEXT_SIZE_LIMIT_EXCEEDED instead of an OutOfMemoryError when their text would " +
+        "pass the JVM's array size limit (a JSON_ARRAY or JSON_OBJECT argument given as a " +
+        "nested JSON constructor or with FORMAT JSON is a string, so it does not count), and " +
+        "JSON generators fail with it when one variant's text would pass Int.MaxValue chars; " +
+        "casts of arrays, structs and maps that hold variants fail with it only when one " +
+        "variant's text would pass the limit, and otherwise with their existing limit error. " +
         "Dataset.toJSON in classic Spark and the spark-sql CLI output still fail with an " +
         "OutOfMemoryError as before (Dataset.toJSON in Spark Connect runs to_json and fails " +
         "with JSON_TEXT_SIZE_LIMIT_EXCEEDED). to_json, JSON_ARRAY and JSON_OBJECT keep at most " +
