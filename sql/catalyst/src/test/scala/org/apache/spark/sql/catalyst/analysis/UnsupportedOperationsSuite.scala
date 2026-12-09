@@ -646,6 +646,25 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
           "a column",
         alsoRepeated, OutputMode.Append())
     }
+
+    // SPARK-62622: so does a watermark in the join keys
+    val keyedAndRepeated = leftRelation.join(rightRelation, joinType = joinType,
+      condition = Some(attribute === timeWithWatermark &&
+        attribute + attribute > timeWithWatermark + 10))
+    if (joinType == FullOuter) {
+      // The left input has no watermark, so its later rows can match evicted right rows.
+      assertNotSupportedInStreamingPlan(
+        s"$joinType join with stream-stream relations, a watermark in the join keys and a " +
+          "range condition that repeats a column, with a watermark on one side",
+        keyedAndRepeated, OutputMode.Append(), Seq("without a watermark on the left input"),
+        condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE." +
+          "OTHER_INPUT_WITHOUT_WATERMARK")
+    } else {
+      assertSupportedInStreamingPlan(
+        s"$joinType join with stream-stream relations, a watermark in the join keys and a " +
+          "range condition that repeats a column",
+        keyedAndRepeated, OutputMode.Append())
+    }
   }
 
   // SPARK-62622: cases of the repeated-column error that the loop above does not cover
@@ -721,6 +740,29 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         }
       }
     }
+
+    // Through a unix time function, the check follows the legacy rule for them, as restored from
+    // the checkpoint: without them, writing each column once would not give a cutoff either.
+    Seq(false -> "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN", true -> "_LEGACY_ERROR_TEMP_3102")
+      .foreach { case (legacy, expected) =>
+        test(s"streaming plan - LeftOuter join with a range condition that repeats a column " +
+            s"through unix_seconds, with the legacy unix time function rule $legacy: " +
+            "not supported") {
+          val leftTime = AttributeReference("leftTime", TimestampType)()
+          val rightTime =
+            AttributeReference("rightTime", TimestampType)().withMetadata(watermarkMetadata)
+          withSQLConf(
+            SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key ->
+              legacy.toString) {
+            val e = check(new TestStreamingRelation(leftTime).join(
+              new TestStreamingRelation(rightTime), joinType = LeftOuter,
+              condition = Some(UnixSeconds(leftTime) + UnixSeconds(leftTime) >
+                UnixSeconds(rightTime) + 10)))
+            assert(e.getCondition == expected)
+            if (!legacy) assert(e.getMessageParameters.get("column") == "`leftTime`")
+          }
+        }
+      }
 
     Seq("event.time" -> "`event.time`", "t`1" -> "`t``1`").foreach { case (name, quoted) =>
       test(s"streaming plan - LeftOuter join with a range condition that repeats the column " +

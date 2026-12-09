@@ -9064,16 +9064,22 @@ object SQLConf {
       .internal()
       .doc("When true, a V1 file source scan normalizes the CHAR and VARCHAR values it returns, " +
         "instead of a projection above the scan. Other relations keep the projection. The " +
-        "read-side CHAR padding or checks apply as they do with the projection. The filters on " +
-        "the columns that the scan does not normalize run before the padding or checks, as " +
-        "with the projection, so a row that they discard is not checked. A filter that reads a " +
-        "normalized column, a non-deterministic filter, a filter with a subquery, and a filter " +
-        "that can fail written after one of those run after the padding or checks, so under " +
-        "standard CHAR/VARCHAR semantics an overlong value fails the query even if only such a " +
-        "filter would have discarded its row. A scan that normalizes a column returns rows " +
-        "instead of columnar batches, and is offered no storage filters, not even for a column " +
-        "it does not normalize. The metadata-only optimization does not answer from a " +
-        "normalized partition column.")
+        "built-in Parquet and ORC scans can return columnar batches when only top-level values " +
+        "need normalization. Batch values are normalized on access. Under standard semantics, " +
+        "an overlength value in a row rejected by a filter on another column may go unread. " +
+        "Whether it raises a length error depends on the physical plan, including whole-stage " +
+        "code generation. A batch scan can offer storage filters on columns it does not " +
+        "normalize. The scan returns rows when it normalizes nested values, or, under standard " +
+        "semantics, when it must evaluate filters before the length checks or whole-stage code " +
+        "generation is not planned for the filter above it, for example when whole-stage code " +
+        "generation is off or the filter holds an expression without code generation. In a row " +
+        "that the filter above a batch scan rejects, the scan normalizes only the values the " +
+        "filter reads: a compiled filter reads batch values on demand, and a filter that " +
+        "whole-stage code generation is not planned for reads each batch row before the row is " +
+        "copied. If a stage falls back at run time because its code fails to compile or exceeds " +
+        "spark.sql.codegen.hugeMethodLimit, the scan still returns batches. The filter reads " +
+        "each batch row before it is copied. The metadata-only optimization does not answer " +
+        "from a normalized partition column.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -9405,11 +9411,16 @@ object SQLConf {
   val OPTIONAL_REFERENCES_ENABLED =
     buildConf("spark.sql.optionalReferences.enabled")
       .internal()
-      .doc("When true, a `?` after an identifier of a column, field, or variable reference, or " +
-        "after a named parameter marker, makes that identifier optional: when no name matches " +
-        "the identifier, the reference evaluates to a NULL of type VOID instead of raising a " +
-        "not-found error. Ambiguous references and type errors are still raised. UPDATE, " +
-        "DELETE, MERGE, the REPLACE condition of INSERT, AUTO CDC flows, partition " +
+      .doc("When true, a `?` directly after an identifier of a column, field, or variable " +
+        "reference, or after a named parameter marker, makes that identifier optional: when no " +
+        "name matches the identifier, the reference evaluates to a NULL of type VOID instead of " +
+        "raising a not-found error. A `?` after whitespace or a comment is a positional " +
+        "parameter marker, and so is a `?` directly after ALL, AND, BETWEEN, DISTINCT, DIV, " +
+        "ELSE, FROM, HAVING, ILIKE, LIKE, LIMIT, OFFSET, OR, QUALIFY, RLIKE, SELECT, THEN, " +
+        "USING, VALUES, WHEN, or WHERE, which a positional parameter marker can follow; a " +
+        "column with the name of a keyword is quoted with backticks to be optional. " +
+        "Ambiguous references and type errors are still raised. " +
+        "UPDATE, DELETE, MERGE, the REPLACE condition of INSERT, AUTO CDC flows, partition " +
         "specifications, metric view definitions, and the DEFAULT, GENERATED ALWAYS AS, CHECK, " +
         "and OPTIONS clauses of table and function definitions reject optional references.")
       .version("4.5.0")
@@ -9723,6 +9734,18 @@ object SQLConf {
     .version("4.0.0")
     .booleanConf
     .createWithDefault(false)
+
+  val LEGACY_UNIFORM_INTEGRAL_TRUNCATE =
+    buildConf("spark.sql.legacy.uniformIntegralTruncate")
+      .internal()
+      .doc("When set to true, uniform(min, max) with integral bounds truncates a double drawn " +
+        "from [min, max) toward zero. This never returns a positive max or a negative min and " +
+        "returns zero twice as often as other values when the range spans zero. When false, " +
+        "each integer in the closed range [min, max] is equally likely.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
 
   val LEGACY_EVAL_CURRENT_TIME = buildConf("spark.sql.legacy.earlyEvalCurrentTime")
     .internal()
