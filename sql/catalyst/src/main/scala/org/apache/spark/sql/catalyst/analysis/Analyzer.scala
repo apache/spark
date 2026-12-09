@@ -572,6 +572,12 @@ class Analyzer(
 
   def getRelationResolution: RelationResolution = relationResolution
 
+  /** The first candidate that owns a scalar or table-valued reference, without binding it. */
+  private[sql] def lookupFunctionIdentity(
+      nameParts: Seq[String],
+      tableFunction: Boolean): Option[Seq[String]] =
+    functionResolution.lookupFunctionIdentity(nameParts, tableFunction)
+
   /** Whether a temporary function owns the unqualified built-in `name` under the SQL path. */
   private[sql] def unqualifiedFunctionResolvesToTemp(name: String): Boolean =
     functionResolution.unqualifiedFunctionResolvesToTemp(name)

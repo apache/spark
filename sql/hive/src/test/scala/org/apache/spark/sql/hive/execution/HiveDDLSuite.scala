@@ -2976,6 +2976,7 @@ class HiveDDLSuite
         .head().getString(0)
       val statements = parse(json).children
       assert(statements.map(_ \ "analyze_success") == List.fill(3)(JBool(true)), json)
+      assert(statements.head \ "select_list" == statements.last \ "select_list", json)
       val dataType = (statements.last \ "select_list")(0) \ "type"
       assert(dataType \ "element_type" \ "name" == JString("int"))
       assert(dataType \ "element_nullable" == JBool(false))

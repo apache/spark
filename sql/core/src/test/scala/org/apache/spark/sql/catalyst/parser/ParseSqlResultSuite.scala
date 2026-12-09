@@ -103,14 +103,15 @@ class ParseSqlResultSuite extends SparkFunSuite {
       Seq(JInt(1), JInt(sqlWithDroppedComment.lastIndexOf("SELECT 2") + 1)))
 
     val emoji = new String(Character.toChars(0x1F600))
-    val unicodeSql = s"SELECT '$emoji$emoji'; SELECT 2;"
+    val cjk = 0x6F22.toChar
+    val unicodeSql = s"SELECT '$emoji$emoji'; /* $cjk$emoji */; SELECT 2;"
     val unicodeStatements = objs(unicodeSql)
     val spans = unicodeStatements.map { statement =>
       val JInt(start) = statement \ "start"
       val JInt(length) = statement \ "length"
       (start.toInt, length.toInt)
     }
-    assert(spans === Seq((1, 11), (14, 8)))
+    assert(spans === Seq((1, 11), (24, 8)))
     assert(spans.map { case (start, length) =>
       sliceByCodePoints(unicodeSql, start, length)
     } === Seq(s"SELECT '$emoji$emoji'", "SELECT 2"))
@@ -198,6 +199,10 @@ class ParseSqlResultSuite extends SparkFunSuite {
 
     assert(targetTableRefs("CREATE TABLE x AS SELECT a FROM src") === Set(Seq("x")))
     assert(sourceTableRefs("CREATE TABLE x AS SELECT a FROM src") === Set(Seq("src")))
+
+    val like = "CREATE TABLE db.copy LIKE src"
+    assert(targetTableRefs(like) === Set(Seq("db", "copy")))
+    assert(sourceTableRefs(like) === Set(Seq("src")))
 
     assert(targetTableRefs("DROP TABLE t") === Set(Seq("t")))
     assert(sourceTableRefs("DROP TABLE t").isEmpty)

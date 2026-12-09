@@ -72,11 +72,11 @@ import org.apache.spark.unsafe.types.UTF8String
     fully qualifies resolved relations and routines, and reports analysis failures as JSON
     without aborting the batch. Later statements, including those in scripts, see the types
     of declared variables and the known schemas of created tables and views. DROP removes
-    only these or caller-supplied stand-ins. After IF or CASE only bindings shared by all
-    branches carry forward. Loops and handlers are analyzed without predicting how many times
-    they run. Other effects, including ALTER, USE, SET, and
-    effects of dynamic SQL, are not carried forward. Catalog-only DDL still resolves its
-    source or target against the real catalog.
+    only these or caller-supplied stand-ins; it does not hide a table or view that exists
+    in the catalog. After IF or CASE only bindings shared by all branches carry forward.
+    Loops and handlers are analyzed without predicting how many times they run. Other effects,
+    including ALTER, USE, SET, and effects of dynamic SQL, are not carried forward.
+    Catalog-only DDL still resolves its source or target against the real catalog.
     A SQL script (`BEGIN ... END`) lists its SQL statements and control-flow conditions in a
     `statements` array. Control-only constructs such as `LEAVE`, `ITERATE`, and condition
     declarations have no entry. In `ANALYZE` each listed statement sees the script
@@ -121,8 +121,9 @@ import org.apache.spark.unsafe.types.UTF8String
       * variables - Optional constant array of `named_struct('name', ..., 'type', ...)`
         entries. Each name is a variable that `ANALYZE` treats as declared with the DDL
         type: a session variable (`v`, `session.v`, or `system.session.v`) or a qualified
-        local such as a procedure parameter (`proc.p`). The variable is not created, and
-        the body of a view or SQL function still reads the real variable.
+        local such as a procedure parameter (`proc.p`). A supplied session variable shadows
+        one of the same name declared in the session. It does not create or change a variable,
+        and the body of a view or SQL function still reads the real variable.
       * relations - Optional constant array of `named_struct('name', ..., 'schema', ...)`
         entries. Each name is a relation that `ANALYZE` treats as existing with the DDL
         schema; nothing is created. Query sources and the targets of INSERT, UPDATE,

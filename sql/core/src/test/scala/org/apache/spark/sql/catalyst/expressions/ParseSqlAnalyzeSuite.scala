@@ -17,12 +17,13 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
-import java.util.Collections
+import java.util.{Collections, Locale}
 import java.util.concurrent.atomic.AtomicInteger
 
 import org.json4s._
 import org.json4s.jackson.JsonMethods.parse
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, SuppliedRelationRegistry}
@@ -165,7 +166,7 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val json = spark.sql(
         """SELECT parse_sql(
-          |  'SELECT 1 AS a',
+          |  sqlStmt => 'SELECT 1 AS a',
           |  mode => 'ANALYZE')""".stripMargin).head().getString(0)
       val analyzed = parse(json) match {
         case JArray(List(value: JObject)) => value
@@ -657,11 +658,14 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         s"""REPLACE TABLE $v2 (x INT) USING parquet;
            |CREATE OR REPLACE TABLE $v2 (x BIGINT) USING parquet;
            |SELECT * FROM $v2;
+           |REPLACE TABLE $v2 (z STRING) USING parquet;
+           |SELECT * FROM $v2;
            |REPLACE TABLE $v2 USING parquet AS SELECT true AS y;
            |SELECT * FROM $v2""".stripMargin)
       assert(errorClass(results.head) === JString("TABLE_OR_VIEW_NOT_FOUND"), results)
       assert(results(2) \ "select_list" === typedColumns("x" -> jsonBigint))
-      assert(results(4) \ "select_list" === typedColumns("y" -> jsonBoolean))
+      assert(results(4) \ "select_list" === typedColumns("z" -> jsonString))
+      assert(results(6) \ "select_list" === typedColumns("y" -> jsonBoolean))
       assert(!spark.catalog.tableExists(v2))
     }
   }
@@ -670,21 +674,27 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     withSQLConf(
         SQLConf.PARSE_SQL_ENABLED.key -> "true",
         SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
         SQLConf.CHAR_AS_VARCHAR.key -> "false") {
       withDatabase("parse_sql_carry_db") {
         sql("CREATE DATABASE parse_sql_carry_db")
-        val results = evalCall(
-          """SELECT parse_sql(
-            | 'CREATE TABLE t (c CHAR(3), v VARCHAR(8)) USING parquet;
-            |  CREATE VIEW v (x, y) AS SELECT c, v FROM t;
-            |  SELECT * FROM v',
-            | 'ANALYZE', `current_schema` => 'parse_sql_carry_db')""".stripMargin)
-        assert(results.forall(_ \ "analyze_success" == JBool(true)), results)
-        assert(results.last \ "source_table_references" ===
-          JArray(List(ref("spark_catalog", "parse_sql_carry_db", "v"))))
-        assert(results.last \ "select_list" === typedColumns(
-          "x" -> JObject("name" -> JString("char"), "length" -> JInt(3)),
-          "y" -> JObject("name" -> JString("varchar"), "length" -> JInt(8))))
+        for (standard <- Seq("false", "true")) {
+          withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard) {
+            val results = evalCall(
+              """SELECT parse_sql(
+                | 'CREATE TABLE t (c CHAR(3), v VARCHAR(8)) USING parquet;
+                |  INSERT INTO t VALUES (''a'', ''b'');
+                |  CREATE VIEW v (x, y) AS SELECT c, v FROM t;
+                |  SELECT * FROM v',
+                | 'ANALYZE', `current_schema` => 'parse_sql_carry_db')""".stripMargin)
+            assert(results.forall(_ \ "analyze_success" == JBool(true)), results)
+            assert(results.last \ "source_table_references" ===
+              JArray(List(ref("spark_catalog", "parse_sql_carry_db", "v"))))
+            assert(results.last \ "select_list" === typedColumns(
+              "x" -> JObject("name" -> JString("char"), "length" -> JInt(3)),
+              "y" -> JObject("name" -> JString("varchar"), "length" -> JInt(8))))
+          }
+        }
         assert(!spark.catalog.tableExists("parse_sql_carry_db.t"))
         assert(!spark.catalog.tableExists("parse_sql_carry_db.v"))
       }
@@ -722,12 +732,15 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         case (name, nullable) =>
           val results = evalBatch(
             s"""CREATE TABLE $name USING parquet AS
-               |  SELECT array(1) AS projected FROM VALUES (0) AS source(not_projected);
+               |  SELECT array(1) AS a, map(1, 2) AS m, struct(1 AS v) AS s
+               |  FROM VALUES (0) AS source(not_projected);
                |SELECT * FROM $name""".stripMargin)
           assert(results.forall(_ \ "analyze_success" == JBool(true)), results)
-          val col = (results.last \ "select_list")(0)
-          assert(col \ "name" === ref("projected"))
-          assert(col \ "type" \ "element_nullable" === JBool(nullable))
+          val cols = (results.last \ "select_list").children
+          assert(cols.map(_ \ "name") === List(ref("a"), ref("m"), ref("s")))
+          assert(cols(0) \ "type" \ "element_nullable" === JBool(nullable))
+          assert(cols(1) \ "type" \ "value_nullable" === JBool(nullable))
+          assert((cols(2) \ "type" \ "fields")(0) \ "nullable" === JBool(nullable))
       }
     }
   }
@@ -792,9 +805,11 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       spark.udf.register("parse_sql_identity", (s: String) => s)
       try {
-        val e = intercept[AnalysisException](
-          spark.sql("SELECT parse_sql(parse_sql_identity('SELECT 1'), 'ANALYZE')").collect())
-        assert(e.getCondition === "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT")
+        for (arg <- Seq("parse_sql_identity('SELECT 1')", "(SELECT 'SELECT 1')")) {
+          val e = intercept[AnalysisException](
+            spark.sql(s"SELECT parse_sql($arg, 'ANALYZE')").collect())
+          assert(e.getCondition === "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", arg)
+        }
         val folded = evalCall(
           "SELECT parse_sql('SELECT 1 AS a', 'ANALYZE', NULL, " +
             "concat(current_schema(), ''))")
@@ -891,6 +906,31 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
           assert(catalogHit \ "select_list" === JArray(List(
             JObject("name" -> JArray(List(JString("a"))), "type" -> jsonString))))
         }
+      }
+    }
+  }
+
+  test("ANALYZE matches temp view prefixes without folding case-sensitive object names") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true", SQLConf.CASE_SENSITIVE.key -> "true") {
+      val global = spark.sharedState.globalTempDB.toUpperCase(Locale.ROOT)
+      val reads =
+        s"""SELECT * FROM SYSTEM.SESSION.Mixed;
+           |SELECT * FROM $global.Mixed;
+           |SELECT * FROM SYSTEM.SESSION.mixed;
+           |SELECT * FROM $global.mixed""".stripMargin
+      val supplied = evalCall(
+        s"""SELECT parse_sql('$reads', 'ANALYZE', relations => array(
+           |  named_struct('name', 'session.Mixed', 'schema', 's INT'),
+           |  named_struct('name', '$global.Mixed', 'schema', 'g BIGINT')))""".stripMargin)
+      val carried = evalBatch(
+        s"""CREATE TEMP VIEW Mixed AS SELECT 1 AS s;
+           |CREATE GLOBAL TEMP VIEW Mixed AS SELECT 1L AS g;
+           |$reads""".stripMargin)
+      assert(carried.take(2).forall(_ \ "analyze_success" == JBool(true)), carried)
+      for (result <- Seq(supplied, carried.drop(2))) {
+        assert(result.head \ "select_list" === typedColumns("s" -> jsonInt))
+        assert(result(1) \ "select_list" === typedColumns("g" -> jsonBigint))
+        assert(result.drop(2).map(errorClass) === List.fill(2)(JString("TABLE_OR_VIEW_NOT_FOUND")))
       }
     }
   }
@@ -1111,13 +1151,96 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("ANALYZE keeps DDL target and source identities in batches and scripts") {
+    val cat = "parse_sql_ddl_cat"
+    val name = "parse_sql_like_name"
+    val table = ref("spark_catalog", "default", name)
+    val local = ref("system", "session", "v")
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        s"spark.sql.catalog.$cat" -> classOf[InMemoryCatalog].getName) {
+      withTempView(name) {
+        sql(s"CREATE TEMP VIEW $name AS SELECT 1L AS x")
+        val global = spark.sharedState.globalTempDB
+        val body =
+          s"""CREATE TABLE $name LIKE $name;
+             |SELECT * FROM default.$name;
+             |CREATE TEMP VIEW v AS SELECT 1 AS a;
+             |SELECT * FROM v;
+             |CREATE GLOBAL TEMP VIEW v AS SELECT 1;
+             |CREATE TEMP VIEW u (a INT) USING parquet;
+             |CREATE TABLE t USING parquet AS SELECT 1 AS a;
+             |CREATE OR REPLACE TABLE $cat.ns.t USING parquet AS SELECT 2 AS a;
+             |CREATE VIEW p AS SELECT 3 AS a""".stripMargin
+        val targets = List(table, local, ref("spark_catalog", global, "v"),
+          ref("system", "session", "u"), ref("spark_catalog", "default", "t"),
+          ref(cat, "ns", "t"), ref("spark_catalog", "default", "p"))
+        val script = evalStatement(s"BEGIN $body; END")
+        assert(script \ "target_table_references" === JArray(targets), script)
+        Seq(evalBatch(body), nested(script)).foreach { stmts =>
+          assert(stmts.forall(_ \ "analyze_success" == JBool(true)), stmts)
+          assert(stmts.flatMap(s => (s \ "target_table_references").children) === targets)
+          assert(stmts.head \ "source_table_references" === JArray(List(
+            ref("system", "session", name))))
+          assert(stmts(1) \ "source_table_references" === JArray(List(table)))
+          assert(stmts(1) \ "select_list" === typedColumns("x" -> jsonBigint))
+          assert(stmts(3) \ "source_table_references" === JArray(List(local)))
+        }
+        val failed = evalStatement(s"CREATE TABLE $name LIKE parse_sql_missing_source")
+        assert(failed \ "analyze_success" === JBool(false))
+        assert(failed \ "target_table_references" === JArray(List(table)))
+      }
+    }
+  }
+
+  test("ANALYZE read and INSERT identities follow the path across temp view collisions") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.STORE_ANALYZED_PLAN_FOR_VIEW.key -> "false",
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
+      val name = "parse_sql_path_collision"
+      withTable(s"default.$name") {
+        sql(s"CREATE TABLE default.$name (a INT) USING parquet")
+        withTempView(name) {
+          sql(s"CREATE TEMP VIEW $name AS SELECT 1L AS b")
+          val table = ref("spark_catalog", "default", name)
+          val view = ref("system", "session", name)
+          Seq(
+            ("spark_catalog.default, system.builtin", table),
+            ("spark_catalog.default, system.session, system.builtin", table),
+            ("system.session, spark_catalog.default, system.builtin", view)
+          ).foreach { case (path, id) =>
+            val stmts = evalCall(s"SELECT parse_sql('SELECT * FROM $name; " +
+              s"SELECT missing_col FROM $name; INSERT INTO $name VALUES (1); " +
+              s"CREATE TABLE dst LIKE $name; SELECT * FROM dst; " +
+              s"SELECT 1 FROM $name l CROSS JOIN default.$name r', 'ANALYZE', " +
+              s"current_path => '$path')")
+            assert(stmts.map(_ \ "analyze_success") ===
+              List(true, false, id == table, true, true, true).map(JBool(_)), stmts)
+            val columns =
+              if (id == table) typedColumns("a" -> jsonInt) else typedColumns("b" -> jsonBigint)
+            assert(stmts.head \ "select_list" === columns)
+            assert(stmts.take(2).forall(_ \ "source_table_references" == JArray(List(id))), stmts)
+            assert(stmts(2) \ "target_table_references" === JArray(List(id)))
+            // LIKE resolves a catalog object, temp view first, irrespective of the read path.
+            assert(stmts(3) \ "source_table_references" === JArray(List(view)))
+            assert(stmts(4) \ "select_list" === typedColumns("b" -> jsonBigint))
+            assert(stmts.last \ "source_table_references" === JArray(List(id, table).distinct))
+          }
+        }
+      }
+    }
+  }
+
   test("ANALYZE types session-catalog CTAS query columns") {
-    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
       withTable("parse_sql_ctas_t") {
-        val j = evalStatement(
-          "CREATE TABLE parse_sql_ctas_t USING parquet AS SELECT 1 AS a")
-        assert(j \ "analyze_success" === JBool(true))
-        assert(j \ "select_list" === typedColumns("a" -> jsonInt))
+        val ctas = "CREATE TABLE parse_sql_ctas_t USING parquet AS SELECT 1 AS a, 'x' AS b"
+        for (j <- Seq(evalStatement(ctas), nested(evalStatement(s"BEGIN $ctas; END")).head)) {
+          assert(j \ "analyze_success" === JBool(true), j)
+          assert(j \ "select_list" === typedColumns("a" -> jsonInt, "b" -> jsonString))
+        }
         assert(!spark.catalog.tableExists("parse_sql_ctas_t"))
       }
     }
@@ -1505,6 +1628,80 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         sql("DROP TEMPORARY FUNCTION IF EXISTS parse_sql_ord_f")
         sql("DROP FUNCTION IF EXISTS parse_sql_ord_f")
       }
+    }
+  }
+
+  test("ANALYZE reports the first routine owner even when it has the wrong kind") {
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second") {
+      def check(name: String, namespace: String, scalarOwner: Boolean): Unit = {
+        val scalar = evalStatement(s"SELECT $name(1)")
+        val table = evalStatement(s"SELECT * FROM $name(1)")
+        val owner = JArray(List(ref("system", namespace, name)))
+        assert(scalar \ "function_references" === owner, scalar)
+        assert(table \ "function_references" === owner, table)
+        assert(scalar \ "analyze_success" === JBool(scalarOwner), scalar)
+        assert(table \ "analyze_success" === JBool(!scalarOwner), table)
+        if (scalarOwner) {
+          assert(errorClass(table) === JString("NOT_A_TABLE_FUNCTION"))
+        } else {
+          assert(errorClass(scalar) === JString("NOT_A_SCALAR_FUNCTION"))
+        }
+      }
+
+      try {
+        sql("CREATE TEMPORARY FUNCTION range(x INT) RETURNS INT RETURN x")
+        sql("CREATE TEMPORARY FUNCTION abs(x INT) RETURNS TABLE(v INT) RETURN SELECT x")
+        check("range", "builtin", scalarOwner = false)
+        check("abs", "builtin", scalarOwner = true)
+        withSQLConf(SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "first") {
+          check("range", "session", scalarOwner = true)
+          check("abs", "session", scalarOwner = false)
+        }
+        val parsed = evalStatement("SELECT range(1) FROM range(1)", "PARSE")
+        assert(parsed \ "function_references" === JArray(List(ref("range"))))
+      } finally {
+        sql("DROP TEMPORARY FUNCTION IF EXISTS range")
+        sql("DROP TEMPORARY FUNCTION IF EXISTS abs")
+      }
+    }
+  }
+
+  test("ANALYZE reports the selected owner of two-part builtin names") {
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.PERSISTENT_CATALOG_FIRST.key -> "true") {
+      withDatabase("builtin") {
+        sql("CREATE DATABASE builtin")
+        sql("CREATE FUNCTION builtin.abs(x INT) RETURNS INT RETURN x")
+        sql("CREATE FUNCTION builtin.range(x INT) RETURNS TABLE(id INT) RETURN SELECT x")
+        for (persistentFirst <- Seq(true, false)) {
+          withSQLConf(SQLConf.PERSISTENT_CATALOG_FIRST.key -> persistentFirst.toString) {
+            val catalog = if (persistentFirst) "spark_catalog" else "system"
+            val result = evalStatement("SELECT builtin.abs(id) FROM builtin.range(1)")
+            assert(result \ "analyze_success" === JBool(true), result)
+            assert(result \ "function_references" === JArray(List(
+              ref(catalog, "builtin", "abs"), ref(catalog, "builtin", "range"))))
+          }
+        }
+      }
+    }
+  }
+
+  test("ANALYZE keeps scalar and table references distinct across a catalog without TVFs") {
+    val cat = "parse_sql_routine_cat"
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        s"spark.sql.catalog.$cat" -> classOf[InMemoryCatalog].getName) {
+      val result = evalCall(
+        "SELECT parse_sql('SELECT abs(1) FROM abs(1)', 'ANALYZE', " +
+          s"current_path => '$cat.ns, system.builtin')").head
+      // The scalar probe can continue after a miss; the TVF probe stops at the first catalog.
+      assert(errorClass(result) === JString("MISSING_CATALOG_ABILITY.TABLE_VALUED_FUNCTIONS"))
+      assert(result \ "function_references" === JArray(List(
+        ref("system", "builtin", "abs"), ref("abs"))))
     }
   }
 
@@ -2243,23 +2440,22 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         sql("CREATE OR REPLACE TEMP VIEW parse_sql_v AS SELECT 1 AS a")
         Seq("false", "true").foreach { singlePass =>
           withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
-            val source = spark.sql(
+            val sources = evalCall(
               """SELECT parse_sql(
-                |  'SELECT b FROM parse_sql_v',
+                |  'SELECT b FROM parse_sql_v;
+                |   SELECT b FROM session.parse_sql_v;
+                |   SELECT b FROM system.session.parse_sql_v',
                 |  'ANALYZE',
                 |  relations => array(named_struct(
                 |    'name', 'system.session.parse_sql_v',
-                |    'schema', 'b INT')))
-                |""".stripMargin).head().getString(0)
-            val sourceJson = parse(source) match {
-              case JArray(List(value: JObject)) => value
-              case other => fail(s"expected one statement object, got: $other")
+                |    'schema', 'b INT')))""".stripMargin)
+            assert(sources.size === 3)
+            sources.foreach { source =>
+              assert(source \ "analyze_success" === JBool(true), source)
+              assert(source \ "select_list" === typedColumns("b" -> jsonInt))
+              assert(source \ "source_table_references" ===
+                JArray(List(ref("system", "session", "parse_sql_v"))))
             }
-            assert(sourceJson \ "analyze_success" === JBool(true))
-            assert(sourceJson \ "select_list" === JArray(List(
-              JObject("name" -> JArray(List(JString("b"))), "type" -> jsonInt))))
-            assert(sourceJson \ "source_table_references" === JArray(List(JArray(List(
-              JString("system"), JString("session"), JString("parse_sql_v"))))))
           }
         }
         withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
@@ -2926,12 +3122,14 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
           |  EXECUTE IMMEDIATE 'SELECT x AS y';
           |  EXECUTE IMMEDIATE 'DECLARE OR REPLACE VARIABLE v INT';
           |  EXECUTE IMMEDIATE 'SELECT ? AS y' USING x;
+          |  EXECUTE IMMEDIATE 'DROP TEMPORARY VARIABLE IF EXISTS v';
           |END""".stripMargin)
       val stmts = nested(script)
       assert(stmts(1) \ "analyze_success" === JBool(false), stmts(1))
       assert(stmts(2) \ "analyze_success" === JBool(true), stmts(2))
       assert(stmts(3) \ "analyze_success" === JBool(true), stmts(3))
       assert(stmts(3) \ "select_list" === typedColumns("y" -> jsonInt), stmts(3))
+      assert(stmts(4) \ "analyze_success" === JBool(true), stmts(4))
     }
   }
 
@@ -3144,17 +3342,19 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
   }
 
   test("ANALYZE types an INSERT with a static partition or BY NAME on a supplied relation") {
-    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
-      val overlay = "relations => array(named_struct('name', 'parse_sql_part', " +
-        "'schema', 'a INT, b STRING'))"
-      val partition = evalCall(
-        s"SELECT parse_sql('INSERT INTO parse_sql_part PARTITION (b = ''x'') SELECT 1', " +
-          s"'ANALYZE', $overlay)")
-      assert(partition.head \ "analyze_success" === JBool(true), partition)
-      val byName = evalCall(
-        s"SELECT parse_sql('INSERT INTO parse_sql_part BY NAME SELECT ''y'' AS b, 1 AS a', " +
-          s"'ANALYZE', $overlay)")
-      assert(byName.head \ "analyze_success" === JBool(true), byName)
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> SQLConf.StoreAssignmentPolicy.ANSI.toString) {
+      val inserts = evalCall(
+        """SELECT parse_sql(
+          | 'INSERT INTO parse_sql_part PARTITION (a = 42) SELECT true;
+          |  INSERT INTO parse_sql_part BY NAME SELECT true AS b, 1 AS a',
+          | 'ANALYZE', relations => array(named_struct(
+          |   'name', 'parse_sql_part', 'schema', 'a BIGINT, b BOOLEAN')))""".stripMargin)
+      assert(inserts.size === 2)
+      inserts.foreach { insert =>
+        assert(insert \ "analyze_success" === JBool(true), insert)
+        assert(insert \ "select_list" === typedColumns("a" -> jsonBigint, "b" -> jsonBoolean))
+      }
     }
   }
 
@@ -3162,6 +3362,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val overlay = "relations => array(named_struct('name', 'parse_sql_tgt', 'schema', 'a INT'))"
       val statements = Seq(
+        "ALTER TABLE parse_sql_tgt RENAME COLUMN a TO b",
+        "ALTER TABLE parse_sql_tgt ALTER COLUMN a TYPE BIGINT",
+        "ALTER TABLE parse_sql_tgt DROP COLUMN IF EXISTS a",
+        "CREATE INDEX idx ON TABLE parse_sql_tgt (a)",
         "ALTER TABLE parse_sql_tgt ADD CONSTRAINT c CHECK (a > 0)",
         "CACHE TABLE parse_sql_tgt",
         "UNCACHE TABLE parse_sql_tgt")
@@ -3187,26 +3391,19 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("ANALYZE names a NULL context field without quotes") {
+  test("ANALYZE reports an invalid relation schema on each statement") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
-      val e = intercept[Exception] {
-        spark.sql("SELECT parse_sql('SELECT 1', 'ANALYZE', relations => array(" +
-          "named_struct('name', CAST(NULL AS STRING), 'schema', 'a INT')))").collect()
-      }
-      assert(e.getMessage.contains("but got NULL name"), e.getMessage)
-      assert(!e.getMessage.contains("'NULL name'"), e.getMessage)
-    }
-  }
-
-  test("ANALYZE reports a malformed relation schema on each statement") {
-    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
-      val result = evalCall(
-        "SELECT parse_sql('SELECT 1; SELECT 2', 'ANALYZE', " +
-          "relations => array(named_struct('name', 'parse_sql_bad', 'schema', 'a')))")
-      assert(result.length === 2, result)
-      result.foreach { j =>
-        assert(j \ "analyze_success" === JBool(false), j)
-        assert(errorClass(j) === JString("INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT"), j)
+      Seq("a", "INT", "STRUCT<>").foreach { schema =>
+        val result = evalCall(
+          "SELECT parse_sql('SELECT 1; SELECT 2', 'ANALYZE', " +
+            s"relations => array(named_struct('name', 'parse_sql_bad', 'schema', '$schema')))")
+        assert(result.length === 2, result)
+        result.foreach { j =>
+          assert(j \ "parse_success" === JBool(true), j)
+          assert(j \ "analyze_success" === JBool(false), j)
+          assert(errorClass(j) === JString("INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT"), j)
+          assert(j \ "error" \ "messageParameters" \ "invalidValue" === JString(s"'$schema'"))
+        }
       }
     }
   }
@@ -3578,15 +3775,19 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("ANALYZE with current_path does not check a current database dropped since USE") {
-    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+  test("ANALYZE overrides leave a current database dropped since USE unchanged") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true", SQLConf.PATH_ENABLED.key -> "false") {
       sql("CREATE DATABASE parse_sql_gone")
       sql("USE parse_sql_gone")
       sql("DROP DATABASE parse_sql_gone CASCADE")
       try {
-        val r = evalCall(
-          "SELECT parse_sql('SELECT 1', 'ANALYZE', current_path => 'system.builtin')").head
-        assert(r \ "analyze_success" === JBool(true), r)
+        val overrides = Seq("`current_path` => 'system.builtin'", "`current_schema` => 'default'")
+        for (context <- overrides) {
+          val r = evalCall(s"SELECT parse_sql('SELECT 1', 'ANALYZE', $context)").head
+          assert(r \ "analyze_success" === JBool(true), r)
+          assert(spark.catalog.currentDatabase === "parse_sql_gone")
+          assert(!spark.sessionState.conf.getConf(SQLConf.PATH_ENABLED))
+        }
       } finally {
         sql("USE default")
       }
@@ -3595,15 +3796,23 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
 
   test("ANALYZE fails the outer query for a NULL or blank context entry") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val nullString = "CAST(NULL AS STRING)"
       Seq(
-        "relations => array(named_struct('name', 't', 'schema', 'a INT'), NULL)",
-        "relations => array(named_struct('name', ' ', 'schema', 'a INT'))",
-        "relations => array(named_struct('name', 't', 'schema', ' '))"
-      ).foreach { overlay =>
-        val e = intercept[Exception] {
-          spark.sql(s"SELECT parse_sql('SELECT 1', 'ANALYZE', $overlay)").collect()
-        }
-        assert(e.getMessage.contains("PARSE_SQL_CONTEXT"), e.getMessage)
+        ("relations", "named_struct('name', 't', 'schema', 'a INT'), NULL", "NULL"),
+        ("relations", s"named_struct('name', $nullString, 'schema', 'a INT')", "NULL name"),
+        ("relations", "named_struct('name', ' ', 'schema', 'a INT')", "' '"),
+        ("relations", s"named_struct('name', 't', 'schema', $nullString)", "NULL schema"),
+        ("relations", "named_struct('name', 't', 'schema', ' ')", "' '"),
+        ("variables", s"named_struct('name', 'v', 'type', $nullString)", "NULL type"),
+        ("parameter_markers", "named_struct('name', 'p', 'type', ' ')", "' '")
+      ).foreach { case (param, entries, invalidValue) =>
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql(s"SELECT parse_sql('SELECT 1', 'ANALYZE', $param => array($entries))").collect()
+          },
+          condition = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+          parameters = Map("functionName" -> "`parse_sql`", "parameter" -> s"`$param`",
+            "invalidValue" -> invalidValue))
       }
     }
   }

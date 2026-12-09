@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   UncacheTable
 }
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{CatalogManager, LookupCatalog}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
@@ -46,6 +47,10 @@ private[sql] object SuppliedRelation {
   case object Unspecified extends Kind
   case object Table extends Kind
   case object View extends Kind
+
+  /** Normalize the schema once so every stand-in exposes the same types as a real relation. */
+  def apply(schema: Option[StructType], kind: Kind): SuppliedRelation =
+    new SuppliedRelation(schema.map(CharVarcharUtils.replaceCharVarcharWithStringInSchema), kind)
 }
 
 /**

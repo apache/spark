@@ -20,7 +20,6 @@ package org.apache.spark.sql.catalyst.parser
 import java.util.Locale
 
 import scala.collection.mutable
-import scala.util.Try
 
 import org.json4s._
 import org.json4s.jackson.JsonMethods.{compact, parse => parseJson, render}
@@ -29,7 +28,7 @@ import org.apache.spark.{
   ErrorMessageFormat, SparkRuntimeException, SparkThrowable, SparkThrowableHelper
 }
 import org.apache.spark.sql.{AnalysisException, SaveMode}
-import org.apache.spark.sql.catalyst.{FunctionIdentifier, SqlScriptingContextManager, TableIdentifier}
+import org.apache.spark.sql.catalyst.{SqlScriptingContextManager, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog.{HiveTableRelation, SessionCatalog}
 import org.apache.spark.sql.catalyst.expressions._
@@ -39,8 +38,8 @@ import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, CharVarcharUt
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.classic.{SparkSession => ClassicSparkSession}
 import org.apache.spark.sql.connector.catalog.{
-  AnalysisCatalogManager, CatalogManager, CatalogV2Util, FunctionCatalog, Identifier,
-  PathElement, SupportsNamespaces, TableCatalog, ViewCatalog
+  AnalysisCatalogManager, CatalogManager, CatalogV2Util, Identifier, PathElement,
+  SupportsNamespaces, TableCatalog, ViewCatalog
 }
 import org.apache.spark.sql.errors.{
   QueryCompilationErrors, QueryExecutionErrors, SqlScriptingErrors
@@ -203,8 +202,8 @@ object ParseSqlResult {
       }
     // Overlay names are canonicalized, and reported names qualified, by the catalog manager
     // the batch analyzes with.
-    val analysisMgr = analyzerOpt.map(_.catalogManager)
-      .getOrElse(session.sessionState.catalogManager)
+    val analyzer = analyzerOpt.getOrElse(session.sessionState.analyzer)
+    val analysisMgr = analyzer.catalogManager
     // A bad overlay spec is reported on every statement, like an analysis error.
     val overlays = try {
       val variables = context.variables.map(parseKnownVariable).map { case (name, dataType) =>
@@ -239,7 +238,7 @@ object ParseSqlResult {
     } catch {
       case e: SparkRuntimeException => scala.Left(e)
     }
-    val emptyScope = AnalysisScope(session, analysisMgr, Nil)
+    val emptyScope = AnalysisScope(session, analyzer, Nil)
     def statement(
         state: Either[SparkThrowable with Throwable, AnalyzeState],
         plan: LogicalPlan,
@@ -484,14 +483,8 @@ object ParseSqlResult {
     var lastUtf16 = 0
     var lastCp = 0
     statements.map { segment =>
-      val utf16 = math.max(0, math.min(segment.start, batch.length))
-      if (utf16 >= lastUtf16) {
-        lastCp += batch.codePointCount(lastUtf16, utf16)
-        lastUtf16 = utf16
-      } else {
-        lastCp = batch.codePointCount(0, utf16)
-        lastUtf16 = utf16
-      }
+      lastCp += batch.codePointCount(lastUtf16, segment.start)
+      lastUtf16 = segment.start
       val source = new StatementSource(segment.statement)
       StatementSpan(lastCp + 1, source.length, source)
     }
@@ -747,7 +740,8 @@ object ParseSqlResult {
         span: StatementSpan,
         scopes: List[LocalScope],
         isCondition: Boolean = false): (JObject, Option[LogicalPlan]) = {
-      val scope = AnalysisScope(session, mgr, relations.map(_._1))
+      val scope = AnalysisScope(session, analyzerOpt.getOrElse(session.sessionState.analyzer),
+        relations.map(_._1))
       val (analyzed, error) = CallAnalyzerRegistry.create(analyzerOpt).runWith {
         SuppliedVariableRegistry.create(variables).runWith {
           SuppliedRelationRegistry.create(relations).runWith {
@@ -863,8 +857,7 @@ object ParseSqlResult {
         id: Seq[String],
         schema: Option[StructType],
         kind: SuppliedRelation.Kind): Unit = {
-      val normalized = schema.map(CharVarcharUtils.replaceCharVarcharWithStringInSchema)
-      relations = (id -> SuppliedRelation(normalized, kind)) +:
+      relations = (id -> SuppliedRelation(schema, kind)) +:
         relations.filterNot(r => sameName(r._1, id))
     }
 
@@ -1195,8 +1188,7 @@ object ParseSqlResult {
         throw QueryExecutionErrors.invalidParseSqlContext("relations", schemaDdl)
     }
     dataType match {
-      case schema: StructType if schema.nonEmpty =>
-        (parts, CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema))
+      case schema: StructType if schema.nonEmpty => (parts, schema)
       case _ =>
         throw QueryExecutionErrors.invalidParseSqlContext("relations", schemaDdl)
     }
@@ -1283,33 +1275,24 @@ object ParseSqlResult {
   }
 
   /**
-   * The session, the catalog manager one ANALYZE call resolves names with, and the canonical
+   * The session, the analyzer one ANALYZE call resolves names with, and the canonical
    * identities of the relations the call supplies.
    */
   private case class AnalysisScope(
       session: ClassicSparkSession,
-      catalogManager: CatalogManager,
+      analyzer: Analyzer,
       suppliedIdentities: Seq[Seq[String]]) {
+    def catalogManager: CatalogManager = analyzer.catalogManager
     def catalog: SessionCatalog = catalogManager.v1SessionCatalog
 
-    /**
-     * Whether the bare name `name` is a supplied session relation, which a statement reads
-     * before any temp view of that name, as analysis does.
-     */
-    def isSuppliedSessionRelation(name: String): Boolean = {
-      val resolver = SQLConf.get.resolver
-      val identity = SuppliedNames.sessionIdentity(name)
-      suppliedIdentities.exists(SuppliedNames.sameName(_, identity, resolver))
-    }
+    def isSupplied(identity: Seq[String]): Boolean =
+      suppliedIdentities.exists(SuppliedNames.sameName(_, identity, SQLConf.get.resolver))
 
     /** Whether `parts` names a supplied global temp relation (`<global_temp>.<name>`). */
     def isSuppliedGlobalTempRelation(parts: Seq[String]): Boolean = {
       val globalTemp = SQLConf.get.getConf(StaticSQLConf.GLOBAL_TEMP_DATABASE)
-      parts.length == 2 && parts.head.equalsIgnoreCase(globalTemp) && {
-        val resolver = SQLConf.get.resolver
-        val identity = Seq(globalTemp, parts(1))
-        suppliedIdentities.exists(SuppliedNames.sameName(_, identity, resolver))
-      }
+      parts.length == 2 && parts.head.equalsIgnoreCase(globalTemp) &&
+        isSupplied(Seq(globalTemp, parts(1)))
     }
   }
 
@@ -1340,24 +1323,26 @@ object ParseSqlResult {
         val analyzedTargets = analyzedRefs.map(_.targetTables).getOrElse(Nil)
         val analyzedSources = analyzedRefs.map(_.sourceTables).getOrElse(Nil)
         val analysisSucceeded = analyzed.isDefined
+        def existing(parts: Seq[String]): Seq[String] =
+          qualifySource(parts, s, parseRefs.pathNames)
         (
           uniqueIdentities(
             qualifyParseIdentities(
               parseRefs.targetTables, analyzedTargets, analysisSucceeded, s,
-              qualifyTarget(_, plan, s)),
+              qualifyTarget(_, plan, s, existing)),
             s),
           uniqueIdentities(
             qualifyParseIdentities(
               parseRefs.sourceTables, analyzedSources, analysisSucceeded, s,
-              qualifySource(_, s)),
+              existing),
             s),
-          uniqueIdentities(parseRefs.functions.map(qualifyRoutine(_, s)), s)
+          uniqueIdentities(qualifyRoutines(parseRefs.routines, s), s)
         )
       }.getOrElse(
-        (parseRefs.targetTables, parseRefs.sourceTables, parseRefs.functions))
+        (parseRefs.targetTables, parseRefs.sourceTables, parseRefs.functionNames))
     } catch {
       case e: SparkThrowable with Throwable if !isInternalError(e) =>
-        (parseRefs.targetTables, parseRefs.sourceTables, parseRefs.functions)
+        (parseRefs.targetTables, parseRefs.sourceTables, parseRefs.functionNames)
     }
     if (targetTables.nonEmpty) {
       fields += "target_table_references" ->
@@ -1544,6 +1529,9 @@ object ParseSqlResult {
       case r: ReplaceTableAsSelect =>
         visitPlan(r.name, scope, TableRefRole.Target)(f)
         visitPlan(r.query, nextScope, TableRefRole.Source)(f)
+      case c: CreateTableLike =>
+        visitPlan(c.name, scope, TableRefRole.Target)(f)
+        visitPlan(c.source, scope, TableRefRole.Source)(f)
       case cv: CreateView =>
         visitPlan(cv.child, scope, TableRefRole.Target)(f)
         visitPlan(cv.query, nextScope, TableRefRole.Source)(f)
@@ -1654,11 +1642,16 @@ object ParseSqlResult {
     }
   }
 
+  private case class RoutineReference(parts: Seq[String], tableFunction: Boolean)
+
   private final case class PlanReferences(
       targetTables: Seq[Seq[String]],
       sourceTables: Seq[Seq[String]],
-      functions: Seq[Seq[String]],
-      parameterMarkers: Option[JObject])
+      pathNames: Set[String],
+      routines: Seq[RoutineReference],
+      parameterMarkers: Option[JObject]) {
+    def functionNames: Seq[Seq[String]] = routines.map(_.parts).distinct
+  }
 
   /**
    * Collect multipart table/view identifiers, function names, and parameter
@@ -1672,7 +1665,8 @@ object ParseSqlResult {
   private def collectPlanReferences(plan: LogicalPlan): PlanReferences = {
     val targetTables = mutable.LinkedHashSet.empty[Seq[String]]
     val sourceTables = mutable.LinkedHashSet.empty[Seq[String]]
-    val functions = mutable.LinkedHashSet.empty[Seq[String]]
+    val pathNames = mutable.HashSet.empty[String]
+    val routines = mutable.LinkedHashSet.empty[RoutineReference]
     // Targets of row-level rewrites. The rewritten query reads the target again in a
     // RewriteRead position, so that read is not a table the statement names. A subquery in the
     // same statement that reads the target is still a source.
@@ -1694,8 +1688,8 @@ object ParseSqlResult {
       }
     }
 
-    def addFunction(parts: Seq[String]): Unit = {
-      if (parts.nonEmpty) functions += parts
+    def addFunction(parts: Seq[String], tableFunction: Boolean = false): Unit = {
+      if (parts.nonEmpty) routines += RoutineReference(parts, tableFunction)
     }
 
     def visitExpr(e: Expression): Unit = e.foreach {
@@ -1716,7 +1710,11 @@ object ParseSqlResult {
       foreachExpressionDeep(p)(visitExpr)
       def add(parts: Seq[String]): Unit = addTable(parts, scope, role)
       p match {
-        case u: UnresolvedRelation => add(u.multipartIdentifier)
+        case u: UnresolvedRelation =>
+          val parts = u.multipartIdentifier
+          add(parts)
+          // Reads and DML search PATH; catalog commands (e.g. the source of LIKE) do not.
+          if (parts.length == 1 && !isCteName(parts, scope)) pathNames += parts.head
         case u: UnresolvedTable => add(u.multipartIdentifier)
         case u: UnresolvedView => add(u.multipartIdentifier)
         case u: UnresolvedTableOrView => add(u.multipartIdentifier)
@@ -1729,6 +1727,14 @@ object ParseSqlResult {
           addTarget(persistedTableParts(c.tableIdentifier))
         case c: CreateTableCommand =>
           addTarget(persistedTableParts(c.table.identifier))
+        case c: CreateTableLikeCommand =>
+          addTarget(persistedTableParts(c.targetTable))
+          val source = tableIdentifierParts(c.sourceTable)
+          if (source.length == 1 || CatalogManager.isSessionQualifiedViewName(source)) {
+            sourceTables += sessionIdent(source.last)
+          } else {
+            sourceTables += persistedTableParts(c.sourceTable)
+          }
         case c: DropTableCommand =>
           addTarget(tableIdentifierParts(c.tableName))
         case c: DropTempViewCommand =>
@@ -1739,7 +1745,7 @@ object ParseSqlResult {
           i.catalogTable.foreach(t => addTarget(persistedTableParts(t.identifier)))
         case i: InsertIntoDataSourceCommand =>
           i.logicalRelation.catalogTable.foreach(t => addTarget(persistedTableParts(t.identifier)))
-        case u: UnresolvedTableValuedFunction => addFunction(u.name)
+        case u: UnresolvedTableValuedFunction => addFunction(u.name, tableFunction = true)
         case w: ReplaceData => rewriteTargets ++= rewriteTargetParts(w.table)
         case w: WriteDelta => rewriteTargets ++= rewriteTargetParts(w.table)
         case w: InsertOnlyMerge => rewriteTargets ++= rewriteTargetParts(w.table)
@@ -1784,7 +1790,8 @@ object ParseSqlResult {
         if (unnamedCount > 0) markerFields += "unnamed_count" -> JInt(unnamedCount)
         Some(JObject(markerFields.toList))
       }
-    PlanReferences(targetTables.toSeq, sourceTables.toSeq, functions.toSeq, markers)
+    PlanReferences(
+      targetTables.toSeq, sourceTables.toSeq, pathNames.toSet, routines.toSeq, markers)
   }
 
   /**
@@ -1991,9 +1998,10 @@ object ParseSqlResult {
   private def qualifyTarget(
       parts: Seq[String],
       plan: LogicalPlan,
-      scope: AnalysisScope): Seq[String] = plan match {
+      scope: AnalysisScope,
+      existing: Seq[String] => Seq[String]): Seq[String] = plan match {
     case ExplainCommand(inner, _) =>
-      qualifyTarget(parts, inner, scope)
+      qualifyTarget(parts, inner, scope, existing)
     case c: CreateViewCommand if c.viewType == LocalTempView =>
       sessionIdent(parts.last)
     case c: CreateViewCommand if c.viewType == GlobalTempView =>
@@ -2002,21 +2010,53 @@ object ParseSqlResult {
       globalTempIdent(parts.last)
     case _: CreateTempViewUsing =>
       sessionIdent(parts.last)
-    case _: CreateTableAsSelect | _: ReplaceTableAsSelect | _: CreateTable |
+    case _: CreateTableAsSelect | _: ReplaceTableAsSelect | _: CreateTable | _: CreateTableLike |
          _: ReplaceTable | _: CreateView =>
       // Persistent DDL never names a temp view, even if one shares the name.
       qualifyWithCurrentNamespace(parts, scope)
     case _ =>
-      qualifySource(parts, scope)
+      existing(parts)
+  }
+
+  /** Best-effort identity when a read or DML target has no match in the analyzed plan. */
+  private def qualifyOnPath(name: String, scope: AnalysisScope): Seq[String] = {
+    val fallback = qualifyWithCurrentNamespace(Seq(name), scope)
+    val entries = scope.catalogManager.resolutionPathEntriesForAnalysis(None, Nil)
+      .filterNot(CatalogManager.isSystemBuiltinPathEntry)
+    // Probing the current namespace as the final entry cannot change the fallback.
+    val search = if (entries.lastOption.contains(fallback.init)) entries.dropRight(1) else entries
+    try {
+      search.iterator.flatMap { entry =>
+        if (CatalogManager.isSystemSessionPathEntry(entry)) {
+          val id = sessionIdent(name)
+          Option.when(scope.isSupplied(id) || scope.catalog.getRawTempView(name).isDefined)(id)
+        } else {
+          val id = SuppliedRelationRegistry.canonicalize(scope.catalogManager, entry :+ name)
+          if (scope.isSupplied(id)) {
+            Some(id)
+          } else {
+            scope.analyzer.getRelationResolution.lookupTableOrView(id).flatMap {
+              case ResolvedV1TableIdentifier(t) => Some(persistedTableParts(t))
+              case r => collectPlanReferences(r).sourceTables.headOption
+            }
+          }
+        }
+      }.nextOption().getOrElse(fallback)
+    } catch {
+      case e: SparkThrowable with Throwable if !isInternalError(e) => Seq(name)
+    }
   }
 
   private def qualifySource(
       parts: Seq[String],
-      scope: AnalysisScope): Seq[String] = {
-    if (CatalogManager.isSessionQualifiedViewName(parts)) {
+      scope: AnalysisScope,
+      pathNames: Set[String]): Seq[String] = {
+    if (parts.length == 1 && pathNames.contains(parts.head)) {
+      qualifyOnPath(parts.head, scope)
+    } else if (CatalogManager.isSessionQualifiedViewName(parts)) {
       // `session.v` and `system.session.v` name a temp view even when it does not exist.
       sessionIdent(parts.last)
-    } else if (parts.length == 1 && scope.isSuppliedSessionRelation(parts.head)) {
+    } else if (parts.length == 1 && scope.isSupplied(sessionIdent(parts.head))) {
       sessionIdent(parts.head)
     } else if (scope.isSuppliedGlobalTempRelation(parts)) {
       globalTempIdent(parts(1))
@@ -2033,80 +2073,28 @@ object ParseSqlResult {
     }
   }
 
-  private def qualifyRoutine(
-      parts: Seq[String],
-      scope: AnalysisScope): Seq[String] = {
-    val catalog = scope.catalog
-    def isTemp(name: String): Boolean =
-      catalog.isTemporaryFunction(FunctionIdentifier(name))
-    // The identity of routine `name` in path entry `entry`, spelled as the catalog spells it.
-    def persistentIn(entry: Seq[String], name: String): Option[Seq[String]] = entry match {
-      case Seq(cat, db) if cat.equalsIgnoreCase(CatalogManager.SESSION_CATALOG_NAME) =>
-        val ident = FunctionIdentifier(name, Some(db))
-        if (Try(catalog.isPersistentFunction(ident)).getOrElse(false)) {
-          catalog.qualifyIdentifier(ident).database
-            .map(Seq(CatalogManager.SESSION_CATALOG_NAME, _, name))
-        } else {
-          None
+  private def qualifyRoutines(
+      routines: Seq[RoutineReference],
+      scope: AnalysisScope): Seq[Seq[String]] = {
+    if (routines.isEmpty) return Nil
+    // Like the nested statement's analysis, use a fresh context. The caller's memoized PATH
+    // and view restrictions do not apply to a statement in the batch.
+    AnalysisContext.withNewAnalysisContext {
+      routines.map { ref =>
+        try {
+          scope.analyzer.lookupFunctionIdentity(ref.parts, ref.tableFunction).getOrElse {
+            if (ref.parts.length == 3 &&
+                ref.parts.head.equalsIgnoreCase(CatalogManager.SYSTEM_CATALOG_NAME)) {
+              ref.parts
+            } else {
+              qualifyWithCurrentNamespace(ref.parts, scope)
+            }
+          }
+        } catch {
+          // A catalog error stopped the search; do not claim a later candidate owns the name.
+          case e: SparkThrowable with Throwable if !isInternalError(e) => ref.parts
         }
-      case cat +: ns if ns.nonEmpty =>
-        Try(scope.catalogManager.catalog(cat)).toOption.collect {
-          case fc: FunctionCatalog
-              if Try(fc.functionExists(Identifier.of(ns.toArray, name))).getOrElse(false) =>
-            (fc.name() +: ns) :+ name
-        }
-      case _ => None
-    }
-    def isBuiltin(name: String): Boolean = {
-      val id = FunctionIdentifier(name)
-      FunctionRegistry.builtin.functionExists(id) ||
-        TableFunctionRegistry.builtin.functionExists(id)
-    }
-    def isSessionBuiltin(name: String): Boolean = {
-      val id = FunctionRegistry.builtinFunctionIdentifier(name)
-      !isTemp(name) && !isBuiltin(name) &&
-        (scope.session.sessionState.functionRegistry.functionExists(id) ||
-          scope.session.sessionState.tableFunctionRegistry.functionExists(id))
-    }
-    def builtinIdent(name: String): Seq[String] =
-      FunctionRegistry.builtinFunctionIdentifier(name).nameParts
-    def isSystemEntry(entry: Seq[String], ns: String): Boolean = entry match {
-      case Seq(cat, n) => cat.equalsIgnoreCase(CatalogManager.SYSTEM_CATALOG_NAME) &&
-        n.equalsIgnoreCase(ns)
-      case _ => false
-    }
-    // An unqualified name takes the first entry of the statement's path that has it, as in
-    // FunctionResolution. Without SET PATH the path is `spark.sql.defaultPath` when the path
-    // feature is on and that conf is set, and otherwise follows the session function order.
-    def onPath(name: String): Option[Seq[String]] = {
-      val entries = scope.catalogManager.resolutionPathEntriesForAnalysis(None, Nil)
-      // The current catalog and schema, which the fallback below qualifies with. A last entry
-      // equal to it would only repeat that fallback, so its metastore probe is skipped.
-      val fallback = scope.catalogManager.currentCatalog.name() +:
-        scope.catalogManager.currentNamespace.toSeq
-      entries.iterator.zipWithIndex.map { case (e, i) =>
-        if (isSystemEntry(e, CatalogManager.BUILTIN_NAMESPACE)) {
-          Option.when(isBuiltin(name) || isSessionBuiltin(name))(builtinIdent(name))
-        } else if (isSystemEntry(e, CatalogManager.SESSION_NAMESPACE)) {
-          Option.when(isTemp(name))(sessionIdent(name))
-        } else if (i == entries.size - 1 && e == fallback) {
-          None
-        } else {
-          persistentIn(e, name)
-        }
-      }.collectFirst { case Some(ident) => ident }
-    }
-    parts match {
-      case Seq(name) =>
-        onPath(name).getOrElse(qualifyWithCurrentNamespace(parts, scope))
-      case Seq(ns, name) if isSystemNamespace(ns) =>
-        Seq(CatalogManager.SYSTEM_CATALOG_NAME, ns.toLowerCase(Locale.ROOT), name)
-      case Seq(cat, ns, name)
-          if cat.equalsIgnoreCase(CatalogManager.SYSTEM_CATALOG_NAME) &&
-            isSystemNamespace(ns) =>
-        Seq(CatalogManager.SYSTEM_CATALOG_NAME, ns.toLowerCase(Locale.ROOT), name)
-      case other =>
-        qualifyWithCurrentNamespace(other, scope)
+      }
     }
   }
 
@@ -2137,10 +2125,6 @@ object ParseSqlResult {
       name == mgr.currentCatalog.name() ||
       scope.session.sessionState.conf.contains("spark.sql.catalog." + name)
   }
-
-  private def isSystemNamespace(ns: String): Boolean =
-    ns.equalsIgnoreCase(CatalogManager.BUILTIN_NAMESPACE) ||
-      ns.equalsIgnoreCase(CatalogManager.SESSION_NAMESPACE)
 
   private def primaryQueryPlan(plan: LogicalPlan): LogicalPlan = plan match {
     case UnresolvedWith(child, _, _) => primaryQueryPlan(child)
