@@ -287,6 +287,33 @@ object SerializerBuildHelper {
     expressions.Literal(fieldName) :: serializerForFieldValue :: Nil
   }
 
+  /** Serializes the fields of an external Row; shared by the STRUCT and OBJECT row encoders. */
+  private def serializerFieldsForRow(
+      input: Expression,
+      fields: Seq[AgnosticEncoders.EncoderField]): Seq[(String, Expression)] = {
+    fields.zipWithIndex.map { case (field, index) =>
+      val fieldValue = createSerializer(
+        field.enc,
+        ValidateExternalType(
+          GetExternalRowField(input, index, field.name),
+          field.enc.dataType,
+          lenientExternalDataTypeFor(field.enc)))
+
+      val convertedField = if (field.nullable) {
+        exprs.If(
+          Invoke(input, "isNullAt", BooleanType, exprs.Literal(index) :: Nil),
+          // Because we strip UDTs, `field.dataType` can be different from `fieldValue.dataType`.
+          // We should use `fieldValue.dataType` here.
+          exprs.Literal.create(null, fieldValue.dataType),
+          fieldValue
+        )
+      } else {
+        AssertNotNull(fieldValue)
+      }
+      field.name -> convertedField
+    }
+  }
+
   def createSerializerForObject(
       inputObject: Expression,
       fields: Seq[(String, Expression)]): Expression = {
@@ -304,6 +331,19 @@ object SerializerBuildHelper {
       nonNullOutput
     }
   }
+
+  /**
+   * Serializes a Row into a value of the declared OBJECT type. The struct-shape serializer is
+   * wrapped by the flag-neutral, internal [[exprs.CreateObjectValue]], so explicit-schema
+   * serializers keep OBJECT type identity instead of degrading to STRUCT. This must not reuse the
+   * flag-gated `object()` constructor, so that collecting, decoding and serializing pretyped
+   * OBJECT values also work while OBJECT creation is disabled.
+   */
+  def createSerializerForTypedObject(
+      inputObject: Expression,
+      fields: Seq[(String, Expression)],
+      objectType: SqlObjectType): Expression =
+    exprs.CreateObjectValue(createSerializerForObject(inputObject, fields), objectType)
 
   def createSerializerForUserDefinedType(
       inputObject: Expression,
@@ -429,28 +469,10 @@ object SerializerBuildHelper {
       createSerializerForObject(input, serializedFields)
 
     case AgnosticEncoders.RowEncoder(fields) =>
-      val serializedFields = fields.zipWithIndex.map { case (field, index) =>
-        val fieldValue = createSerializer(
-          field.enc,
-          ValidateExternalType(
-            GetExternalRowField(input, index, field.name),
-            field.enc.dataType,
-            lenientExternalDataTypeFor(field.enc)))
+      createSerializerForObject(input, serializerFieldsForRow(input, fields))
 
-        val convertedField = if (field.nullable) {
-          exprs.If(
-            Invoke(input, "isNullAt", BooleanType, exprs.Literal(index) :: Nil),
-            // Because we strip UDTs, `field.dataType` can be different from `fieldValue.dataType`.
-            // We should use `fieldValue.dataType` here.
-            exprs.Literal.create(null, fieldValue.dataType),
-            fieldValue
-          )
-        } else {
-          AssertNotNull(fieldValue)
-        }
-        field.name -> convertedField
-      }
-      createSerializerForObject(input, serializedFields)
+    case AgnosticEncoders.ObjectRowEncoder(fields, objectType) =>
+      createSerializerForTypedObject(input, serializerFieldsForRow(input, fields), objectType)
 
     case JavaBeanEncoder(_, fields) =>
       val serializedFields = fields.map { f =>

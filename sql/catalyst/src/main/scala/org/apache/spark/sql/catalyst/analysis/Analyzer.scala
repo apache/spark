@@ -4769,7 +4769,16 @@ class Analyzer(
         .transform((_, v) => v.map(_.ordinal).distinct.sorted)
 
       structChildToOrdinals.foreach { case (expr, ordinals) =>
-        val schema = expr.dataType.asInstanceOf[StructType]
+        // OBJECT children share the STRUCT layout, so validate against their fields too.
+        val schema = expr.dataType match {
+          case StructLike(fields) => StructType(fields)
+          // A FILE is physically a struct of FileType.FIELDS.
+          case _: FileType => FileType.asStruct
+          case other =>
+            throw SparkException.internalError(
+              s"GetStructField requires a StructType or FileType child, but got " +
+                s"${other.catalogString}.")
+        }
         if (ordinals != schema.indices) {
           fail(schema, ordinals.last)
         }

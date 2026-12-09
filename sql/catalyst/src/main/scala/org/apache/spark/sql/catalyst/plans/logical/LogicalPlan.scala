@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.MetadataColumnHelper
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, SqlObjectType, StructField, StructType}
 
 
 abstract class LogicalPlan
@@ -405,7 +405,16 @@ object LogicalPlanIntegrity {
           // e.g., outer references in `ExistenceJoin`.
           if (a.resolved) {
             val prevTypes = exprIds.getOrElseUpdate(a.exprId, mutable.HashSet.empty[DataType])
-            prevTypes += a.dataType.asNullable
+            // SPARK-62153: deduplicate on the original types instead of their `asNullable`
+            // normalization. `SqlObjectType.asNullable` rebuilds the OBJECT type, which re-runs
+            // its active-resolver attribute validation, so a pretyped OBJECT schema that is
+            // already analyzed under one session could not be bound under another. The
+            // structural comparison below ignores only nullability, exactly like the previous
+            // normalization, and keeps OBJECT vs STRUCT identity plus names, order, metadata and
+            // field types.
+            if (!prevTypes.exists(sameTypeIgnoreNullability(_, a.dataType))) {
+              prevTypes += a.dataType
+            }
           }
         }
       case _ =>
@@ -417,6 +426,28 @@ object LogicalPlanIntegrity {
           types.map(_.sql).mkString(", ") + ". The plan tree:\n" + plan.treeString
     }
   }
+
+  /** Structural type comparison that ignores only nullability, recursing into nested types. */
+  private def sameTypeIgnoreNullability(left: DataType, right: DataType): Boolean =
+    (left, right) match {
+      case (ArrayType(leftElement, _), ArrayType(rightElement, _)) =>
+        sameTypeIgnoreNullability(leftElement, rightElement)
+      case (MapType(leftKey, leftValue, _), MapType(rightKey, rightValue, _)) =>
+        sameTypeIgnoreNullability(leftKey, rightKey) &&
+          sameTypeIgnoreNullability(leftValue, rightValue)
+      case (StructType(leftFields), StructType(rightFields)) =>
+        sameFieldsIgnoreNullability(leftFields, rightFields)
+      case (SqlObjectType(leftFields), SqlObjectType(rightFields)) =>
+        sameFieldsIgnoreNullability(leftFields, rightFields)
+      case _ => left == right
+    }
+
+  private def sameFieldsIgnoreNullability(
+      left: Array[StructField], right: Array[StructField]): Boolean =
+    left.length == right.length && left.zip(right).forall { case (l, r) =>
+      l.name == r.name && l.metadata == r.metadata &&
+        sameTypeIgnoreNullability(l.dataType, r.dataType)
+    }
 
   /**
    * This method checks if reference `ExprId`s are not reused when assigning a new `ExprId`.

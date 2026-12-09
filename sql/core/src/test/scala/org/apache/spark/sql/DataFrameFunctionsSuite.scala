@@ -285,6 +285,76 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62153: explicit OBJECT schema createDataFrame and collect round trip") {
+    val objType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false),
+      StructField("b", StringType, nullable = true)))
+    val schema = StructType(Array(
+      StructField("id", LongType, nullable = false),
+      StructField("o", objType, nullable = true)))
+    val rows = java.util.Arrays.asList(Row(0L, Row(1L, "x")), Row(1L, null))
+    val df = spark.createDataFrame(rows, schema)
+    // The engine and encoder types keep OBJECT identity.
+    assert(df.schema == schema)
+    assert(df.schema("o").dataType == objType)
+    checkAnswer(df, Row(0L, Row(1L, "x")) :: Row(1L, null) :: Nil)
+    // The external nested value is a Row whose Row.schema stays STRUCT (O6).
+    val collected = df.collect()
+    assert(collected(0).getStruct(1).schema == new StructType()
+      .add("A", LongType, false).add("b", StringType))
+  }
+
+  test("SPARK-62153: explicit OBJECT schema serializes pretyped rows") {
+    val objType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false),
+      StructField("b", StringType, nullable = true)))
+    val schema = StructType(Array(StructField("o", objType, nullable = true)))
+    val rdd = spark.sparkContext.parallelize(Seq(Row(Row(1L, "x")), Row(null)))
+    val df = spark.createDataFrame(rdd, schema)
+    assert(df.schema == schema)
+    checkAnswer(df, Row(Row(1L, "x")) :: Row(null) :: Nil)
+  }
+
+  test("SPARK-62153: pretyped OBJECT round trips with creation disabled") {
+    // Built under a case-sensitive resolver; carried into a case-insensitive, creation-disabled
+    // session without revalidating the analyzed type instance.
+    val objType = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "true") {
+      SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = false),
+        StructField("a", IntegerType, nullable = false)))
+    }
+    val schema = StructType(Array(StructField("o", objType, nullable = false)))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val rows = java.util.Arrays.asList(Row(Row(1, 2)))
+      val df = spark.createDataFrame(rows, schema)
+      assert(df.schema("o").dataType == objType)
+      checkAnswer(df, Row(Row(1, 2)) :: Nil)
+      val rdd = spark.sparkContext.parallelize(Seq(Row(Row(3, 4))))
+      val serialized = spark.createDataFrame(rdd, schema)
+      checkAnswer(serialized, Row(Row(3, 4)) :: Nil)
+      // In-plan serialization/deserialization keeps the OBJECT type under both analyzers.
+      val mapped = serialized.map((r: Row) => r, serialized.encoder)
+      checkAnswer(mapped, Row(Row(3, 4)) :: Nil)
+      assert(mapped.schema("o").dataType == objType)
+    }
+  }
+
+  test("SPARK-62153: explicit OBJECT schema rejects invalid attribute names") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      intercept[AnalysisException] {
+        SqlObjectType(Array(
+          StructField("a", IntegerType, nullable = false),
+          StructField("a", IntegerType, nullable = false)))
+      }
+      intercept[AnalysisException] {
+        SqlObjectType(Array(StructField("", IntegerType, nullable = false)))
+      }
+    }
+  }
+
   test("array with column name") {
     val df = Seq((0, 1)).toDF("a", "b")
     val row = df.select(array("a", "b")).first()

@@ -228,8 +228,17 @@ case class GetStructField(child: Expression, ordinal: Int, name: Option[String] 
   override def inputTypes: Seq[AbstractDataType] =
     Seq(TypeCollection(StructType, FileType()), IntegralType)
 
+  // Layout support: OBJECT shares the STRUCT row layout, so a field can be read from an OBJECT
+  // child with STRUCT semantics. This widens the check without changing the reported input types
+  // of the original `TypeCollection`, whose error text other diagnostics rely on.
+  override def checkInputDataTypes(): TypeCheckResult = child.dataType match {
+    case StructLike(_) | _: FileType => TypeCheckResult.TypeCheckSuccess
+    case _ => super.checkInputDataTypes()
+  }
+
   lazy val childSchema = child.dataType match {
     case st: StructType => st
+    case o: SqlObjectType => StructType(o.fields)
     // A FILE is physically a struct of FileType.FIELDS.
     case _: FileType => FileType.asStruct
     case other =>

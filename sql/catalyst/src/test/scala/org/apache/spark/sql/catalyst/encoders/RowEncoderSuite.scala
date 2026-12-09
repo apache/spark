@@ -698,4 +698,97 @@ class RowEncoderSuite extends CodegenInterpretedPlanTest {
       assert(fromRow(encoder, row) === Row("ab   ", "cd"))
     }
   }
+
+  test("SPARK-62153: encode/decode explicit OBJECT schema") {
+    val objectType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false),
+      StructField("b", StringType, nullable = true)))
+    val schema = new StructType().add("o", objectType, nullable = false)
+    val encoder = ExpressionEncoder(schema).resolveAndBind()
+
+    // The encoder schema keeps the OBJECT type, while the external value is a Row whose
+    // Row.schema stays STRUCT (O6).
+    assert(encoder.schema("o").dataType == objectType)
+    val decoded = roundTrip(encoder, Row(Row(1L, "x")))
+    assert(decoded == Row(Row(1L, "x")))
+    assert(decoded.getStruct(0).schema.isInstanceOf[StructType])
+    assert(decoded.getStruct(0).schema == new StructType()
+      .add("A", LongType, false).add("b", StringType))
+
+    // The serializer output keeps the OBJECT layout under the declared type.
+    val serialized = toRow(encoder, Row(Row(1L, "x"))).getStruct(0, 2)
+    assert(serialized.getLong(0) == 1L)
+    assert(serialized.getUTF8String(1).toString == "x")
+  }
+
+  test("SPARK-62153: encode/decode nullable and nested OBJECT values") {
+    val inner = SqlObjectType(Array(StructField("a", IntegerType, nullable = false)))
+    val structOfObject = new StructType().add("s", inner, nullable = true)
+    val outer = SqlObjectType(Array(
+      StructField("n", structOfObject, nullable = true),
+      StructField("arr", ArrayType(inner, containsNull = true), nullable = true),
+      StructField("m", MapType(StringType, inner, valueContainsNull = true), nullable = true)))
+    val schema = new StructType()
+      .add("o", outer, nullable = true)
+      .add("empty", SqlObjectType(Array.empty[StructField]), nullable = true)
+
+    val encoder = ExpressionEncoder(schema).resolveAndBind()
+    assert(encoder.schema("o").dataType == outer)
+
+    val input = Row(
+      Row(Row(Row(1)), Seq(Row(2), null), Map("k" -> Row(3))),
+      Row.empty)
+    val decoded = roundTrip(encoder, input)
+    assert(decoded == input)
+    assert(decoded.getStruct(0).schema == new StructType()
+      .add("n", structOfObject, true)
+      .add("arr", ArrayType(inner, true))
+      .add("m", MapType(StringType, inner, true)))
+    // Null and empty values survive the round trip.
+    assert(roundTrip(encoder, Row(null, Row.empty)) == Row(null, Row.empty))
+  }
+
+  test("SPARK-62153: OBJECT encoder carries the validated type across resolvers") {
+    // Built under a case-sensitive resolver; binding under a case-insensitive session must not
+    // revalidate the already analyzed SqlObjectType instance, or the A/a attributes would be
+    // rejected as duplicates.
+    val objectType = withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = false),
+        StructField("a", IntegerType, nullable = false)))
+    }
+    val schema = new StructType().add("o", objectType, nullable = false)
+    val encoder = ExpressionEncoder(schema)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val bound = encoder.resolveAndBind(toAttributes(schema))
+      assert(bound.createDeserializer().apply(InternalRow(InternalRow(1, 2))) == Row(Row(1, 2)))
+    }
+  }
+
+  test("SPARK-62153: OBJECT encoder carries the validated type instance") {
+    // Built under a case-sensitive resolver. Rebuilding the type under the current resolver would
+    // reject A/a in a case-insensitive session, so identity proves the encoder carries the
+    // already validated SqlObjectType instead of reconstructing it.
+    val objectType = withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = false),
+        StructField("a", IntegerType, nullable = false)))
+    }
+    val schema = new StructType().add("o", objectType, nullable = false)
+    val fieldEnc = RowEncoder.encoderFor(schema).asInstanceOf[AgnosticEncoders.RowEncoder]
+      .fields.head.enc
+    assert(fieldEnc.asInstanceOf[AgnosticEncoders.ObjectRowEncoder].objectType eq objectType)
+
+    // Binding and round-tripping a pretyped schema under another session's resolver.
+    val plainType = withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = false),
+        StructField("b", IntegerType, nullable = false)))
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      val plainSchema = new StructType().add("o", plainType, nullable = false)
+      val bound = ExpressionEncoder(plainSchema).resolveAndBind(toAttributes(plainSchema))
+      assert(bound.createDeserializer().apply(InternalRow(InternalRow(1, 2))) == Row(Row(1, 2)))
+    }
+  }
 }

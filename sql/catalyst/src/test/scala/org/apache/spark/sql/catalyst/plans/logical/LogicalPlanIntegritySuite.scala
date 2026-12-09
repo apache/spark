@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference}
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, PlanTest}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, LongType, MapType, MetadataBuilder, SqlObjectType, StringType, StructField, StructType}
 
 class LogicalPlanIntegritySuite extends PlanTest {
   import LogicalPlanIntegrity._
@@ -51,6 +51,73 @@ class LogicalPlanIntegritySuite extends PlanTest {
     assert(hasUniqueExprIdsForOutput(OutputTestPlan(t, t.output.zipWithIndex.map {
       case (a, i) => AttributeReference(s"c$i", LongType)(a.exprId)
     })).isDefined)
+  }
+
+  test("SPARK-62153: nullability-only differences pass the output ExprId type check") {
+    val objType = SqlObjectType(Array(StructField("a", LongType, nullable = false)))
+    val structType = StructType(StructField("a", LongType, nullable = false) :: Nil)
+    val nested = StructType(StructField("o",
+      SqlObjectType(Array(StructField("x", LongType, nullable = false))), nullable = true) :: Nil)
+
+    // Same ExprId with a nullable top-level OBJECT must pass; the check must not rebuild the
+    // OBJECT type (whose construction validates names under the active resolver).
+    val objAttr = AttributeReference("o", objType, nullable = false)()
+    val nullableObj = AttributeReference("o", objType, nullable = true)(objAttr.exprId)
+    val objPlan = OutputTestPlan(LocalRelation(objAttr), Seq(objAttr, nullableObj))
+    assert(hasUniqueExprIdsForOutput(objPlan).isEmpty)
+
+    // Same for STRUCT and nested types: nullability anywhere is ignored, everything else must
+    // match.
+    val structAttr = AttributeReference("s", structType, nullable = false)()
+    val nullableStruct = AttributeReference("s", structType, nullable = true)(structAttr.exprId)
+    assert(hasUniqueExprIdsForOutput(
+      OutputTestPlan(LocalRelation(structAttr), Seq(structAttr, nullableStruct))).isEmpty)
+
+    val nestedAttr = AttributeReference("n", nested, nullable = true)()
+    val nestedNonNull = AttributeReference("n", nested, nullable = false)(nestedAttr.exprId)
+    assert(hasUniqueExprIdsForOutput(
+      OutputTestPlan(LocalRelation(nestedAttr), Seq(nestedAttr, nestedNonNull))).isEmpty)
+  }
+
+  test("SPARK-62153: the output ExprId type check still rejects different types") {
+    val objType = SqlObjectType(Array(StructField("a", LongType, nullable = false)))
+    val objNullableField = SqlObjectType(Array(StructField("a", LongType, nullable = true)))
+    val objIntField = SqlObjectType(Array(StructField("a", IntegerType, nullable = false)))
+    val objWithB = SqlObjectType(Array(StructField("b", LongType, nullable = false)))
+    val objWithBFirst = SqlObjectType(Array(
+      StructField("b", LongType, nullable = false), StructField("a", LongType, nullable = false)))
+    val objWithMetadata = SqlObjectType(Array(StructField("a", LongType, nullable = false,
+      new MetadataBuilder().putString("k", "v").build())))
+    val structSameFields = StructType(StructField("a", LongType, nullable = false) :: Nil)
+
+    def sameExprIdPair(left: DataType, right: DataType): OutputTestPlan = {
+      val attr = AttributeReference("v", left, nullable = false)()
+      OutputTestPlan(LocalRelation(attr),
+        Seq(attr, AttributeReference("v", right, nullable = false)(attr.exprId)))
+    }
+
+    // Field-nullability-only differences pass for OBJECT, like everywhere else.
+    assert(hasUniqueExprIdsForOutput(sameExprIdPair(objType, objNullableField)).isEmpty)
+    // OBJECT vs STRUCT kind.
+    assert(hasUniqueExprIdsForOutput(sameExprIdPair(objType, structSameFields)).isDefined)
+    // Different field types, names, order and metadata.
+    assert(hasUniqueExprIdsForOutput(sameExprIdPair(objType, objIntField)).isDefined)
+    assert(hasUniqueExprIdsForOutput(sameExprIdPair(objType, objWithB)).isDefined)
+    assert(hasUniqueExprIdsForOutput(sameExprIdPair(objType, objWithBFirst)).isDefined)
+    assert(hasUniqueExprIdsForOutput(sameExprIdPair(objType, objWithMetadata)).isDefined)
+    // Differences nested through ARRAY and MAP.
+    assert(hasUniqueExprIdsForOutput(
+      sameExprIdPair(ArrayType(objType), ArrayType(structSameFields))).isDefined)
+    assert(hasUniqueExprIdsForOutput(
+      sameExprIdPair(MapType(StringType, objType), MapType(StringType, structSameFields)))
+      .isDefined)
+    // Nested kind mismatch inside a STRUCT field.
+    val structOfObject = StructType(StructField("o", objType, nullable = true) :: Nil)
+    val structOfStruct = StructType(StructField("o", structSameFields, nullable = true) :: Nil)
+    assert(hasUniqueExprIdsForOutput(
+      sameExprIdPair(structOfObject, structOfStruct)).isDefined)
+    // Unchanged STRUCT behavior: identical STRUCTs pass.
+    assert(hasUniqueExprIdsForOutput(sameExprIdPair(structSameFields, structSameFields)).isEmpty)
   }
 
   test("Checks if reference ExprIds are not reused when assigning a new ExprId") {
