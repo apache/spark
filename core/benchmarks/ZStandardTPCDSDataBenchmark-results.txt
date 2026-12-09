@@ -3,47 +3,47 @@ Benchmark ZStandardCompressionCodec
 ================================================================================================
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V74 80-Core Processor
+AMD EPYC 7763 64-Core Processor
 Compression:                                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------------
-Compression 4 times at level 1 without buffer pool           2116           2120           6          0.0   529121470.3       1.0X
-Compression 4 times at level 2 without buffer pool           3329           3332           5          0.0   832205305.0       0.6X
-Compression 4 times at level 3 without buffer pool           4734           4738           6          0.0  1183542709.8       0.4X
-Compression 4 times at level 1 with buffer pool              2123           2123           0          0.0   530698303.7       1.0X
-Compression 4 times at level 2 with buffer pool              3332           3343          16          0.0   832901988.5       0.6X
-Compression 4 times at level 3 with buffer pool              4716           4731          21          0.0  1179071181.0       0.4X
+Compression 4 times at level 1 without buffer pool           2569           2571           2          0.0   642356056.3       1.0X
+Compression 4 times at level 2 without buffer pool           4135           4147          17          0.0  1033702582.3       0.6X
+Compression 4 times at level 3 without buffer pool           6171           6178           9          0.0  1542826706.0       0.4X
+Compression 4 times at level 1 with buffer pool              2553           2555           3          0.0   638217571.0       1.0X
+Compression 4 times at level 2 with buffer pool              4130           4136           8          0.0  1032437666.8       0.6X
+Compression 4 times at level 3 with buffer pool              6174           6200          37          0.0  1543463055.5       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V74 80-Core Processor
+AMD EPYC 7763 64-Core Processor
 Decompression:                                          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------------
-Decompression 4 times from level 1 without buffer pool            695            723          26          0.0   173814488.0       1.0X
-Decompression 4 times from level 2 without buffer pool            856            868          11          0.0   213927501.0       0.8X
-Decompression 4 times from level 3 without buffer pool           1056           1057           2          0.0   263901539.5       0.7X
-Decompression 4 times from level 1 with buffer pool               718            766          46          0.0   179573166.8       1.0X
-Decompression 4 times from level 2 with buffer pool               847            855           7          0.0   211724625.8       0.8X
-Decompression 4 times from level 3 with buffer pool              1014           1034          28          0.0   253401199.3       0.7X
+Decompression 4 times from level 1 without buffer pool            891            923          43          0.0   222650001.0       1.0X
+Decompression 4 times from level 2 without buffer pool           1094           1099           8          0.0   273435143.8       0.8X
+Decompression 4 times from level 3 without buffer pool           1312           1354          59          0.0   328005825.8       0.7X
+Decompression 4 times from level 1 with buffer pool               985           1020          49          0.0   246355182.3       0.9X
+Decompression 4 times from level 2 with buffer pool              1108           1149          59          0.0   276906286.8       0.8X
+Decompression 4 times from level 3 with buffer pool              1312           1359          66          0.0   327988810.0       0.7X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V74 80-Core Processor
+AMD EPYC 7763 64-Core Processor
 Parallel Compression at level 3:          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parallel Compression with 0 workers                1589           1595           9          0.0   397162628.0       1.0X
-Parallel Compression with 1 workers                1523           1527           5          0.0   380823881.0       1.0X
-Parallel Compression with 2 workers                 795            797           2          0.0   198719996.5       2.0X
-Parallel Compression with 4 workers                 617            632          14          0.0   154176027.5       2.6X
-Parallel Compression with 8 workers                 721            728           9          0.0   180290436.3       2.2X
-Parallel Compression with 16 workers                755            773          16          0.0   188715458.2       2.1X
+Parallel Compression with 0 workers                2095           2095           0          0.0   523700388.5       1.0X
+Parallel Compression with 1 workers                2069           2090          30          0.0   517300178.8       1.0X
+Parallel Compression with 2 workers                1062           1077          21          0.0   265487503.3       2.0X
+Parallel Compression with 4 workers                 779            792          11          0.0   194852782.8       2.7X
+Parallel Compression with 8 workers                 884            886           3          0.0   221081295.5       2.4X
+Parallel Compression with 16 workers                940            964          23          0.0   235054306.2       2.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V74 80-Core Processor
+AMD EPYC 7763 64-Core Processor
 Parallel Compression at level 9:          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parallel Compression with 0 workers                8000           8078         111          0.0  1999937616.5       1.0X
-Parallel Compression with 1 workers                6775           6935         226          0.0  1693672806.8       1.2X
-Parallel Compression with 2 workers                3640           3673          46          0.0   909927299.8       2.2X
-Parallel Compression with 4 workers                3274           3387         160          0.0   818491980.5       2.4X
-Parallel Compression with 8 workers                3890           3927          53          0.0   972405675.3       2.1X
-Parallel Compression with 16 workers               4237           4252          21          0.0  1059356848.7       1.9X
+Parallel Compression with 0 workers                9167           9174          10          0.0  2291802905.3       1.0X
+Parallel Compression with 1 workers                7849           7867          26          0.0  1962307409.8       1.2X
+Parallel Compression with 2 workers                4202           4212          13          0.0  1050603299.0       2.2X
+Parallel Compression with 4 workers                3996           4030          48          0.0   998998213.8       2.3X
+Parallel Compression with 8 workers                4263           4298          50          0.0  1065650995.5       2.2X
+Parallel Compression with 16 workers               4585           4742         222          0.0  1146282641.5       2.0X
 
 
