@@ -133,6 +133,7 @@ class TableLookupCacheSuite extends AnalysisTest with Matchers {
       AnalysisContext.withAnalysisContext(viewDesc) {
         assert(AnalysisContext.get.relationCache eq outer.relationCache)
         assert(AnalysisContext.get.tableCache eq outer.tableCache)
+        assert(AnalysisContext.get.v2ViewCache eq outer.v2ViewCache)
         assert(AnalysisContext.get.changelogCache eq outer.changelogCache)
       }
     }

@@ -457,22 +457,21 @@ class RelationResolution(
         // value of `spark.sql.legacy.keepCharVarcharTypesInV2Views` gets its own typing without
         // reloading the view from its catalog.
         val cached = if (writePrivileges == null) {
-          relationCache.get(key).map { plan =>
-            v2ViewCache.get(key) match {
-              case Some((rawView, bySchema)) =>
-                if (u.isStreaming) {
-                  createDataSourceV1Scan(ident, rawView, finalOptions, isStreaming = true)
-                } else {
-                  val schema = typeV2ViewSchema(rawView.schema)
-                  bySchema.getOrElseUpdate(schema, {
-                    val typed =
-                      if (schema eq rawView.schema) rawView else rawView.copy(schema = schema)
-                    createDataSourceV1Scan(ident, typed, finalOptions, isStreaming = false)
-                  })
-                }
-              case None => plan
+          v2ViewCache.get(key).map { entry =>
+            if (u.isStreaming) {
+              createDataSourceV1Scan(ident, entry.rawView, finalOptions, isStreaming = true)
+            } else {
+              entry.getOrElseUpdate(
+                conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS),
+                conf.charVarcharFirstClassTypes) {
+                val schema = typeV2ViewSchema(entry.rawView.schema)
+                val typed =
+                  if (schema eq entry.rawView.schema) entry.rawView
+                  else entry.rawView.copy(schema = schema)
+                createDataSourceV1Scan(ident, typed, finalOptions, isStreaming = false)
+              }
             }
-          }
+          }.orElse(relationCache.get(key))
         } else {
           None
         }
@@ -738,7 +737,11 @@ class RelationResolution(
         val typed = if (schema eq viewTable.schema) viewTable else viewTable.copy(schema = schema)
         val plan = createDataSourceV1Scan(ident, typed, options, isStreaming)
         if (!isStreaming && CharVarcharUtils.hasCharVarchar(viewTable.schema)) {
-          v2ViewCache.update(cacheKey, (viewTable, mutable.Map(schema -> plan)))
+          val entry = new CachedV2View(viewTable)
+          entry.getOrElseUpdate(
+            conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS),
+            conf.charVarcharFirstClassTypes)(plan)
+          v2ViewCache.update(cacheKey, entry)
         }
         plan
 
@@ -967,5 +970,23 @@ class RelationResolution(
       case None =>
         plan
     }
+  }
+}
+
+/**
+ * Per-query cache entry for a v2 view whose stored schema contains CHAR/VARCHAR columns.
+ * Retains the raw [[CatalogTable]] loaded from the catalog and caches the unexpanded view plan
+ * per CHAR/VARCHAR typing mode so later references under different settings are re-typed without
+ * reloading from the catalog.
+ */
+private[analysis] final class CachedV2View(val rawView: CatalogTable) {
+  private val byMode = mutable.Map.empty[(Boolean, Boolean), LogicalPlan]
+
+  def getOrElseUpdate(
+      keepV2Types: Boolean,
+      firstClassTypes: Boolean)(build: => LogicalPlan): LogicalPlan = {
+    // When keepV2Types is true, the raw schema is kept regardless of firstClassTypes.
+    val mode = (keepV2Types, !keepV2Types && firstClassTypes)
+    byMode.getOrElseUpdate(mode, build)
   }
 }

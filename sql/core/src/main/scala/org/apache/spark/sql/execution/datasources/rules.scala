@@ -27,7 +27,7 @@ import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{AnalysisException, SaveMode}
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog._
-import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, InputFileBlockLength, InputFileBlockStart, InputFileName, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Expression, InputFileBlockLength, InputFileBlockStart, InputFileName}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.datasources.{CreateTable => CreateTableV1}
 import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.InsertableRelation
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType}
 import org.apache.spark.sql.util.PartitioningUtils.normalizePartitionSpec
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
@@ -640,22 +640,10 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
         val redoSignature =
           viewSchemaMode == SchemaEvolution && viewFields.length != viewQueryFields.length
         val fieldNames = viewQuery.schema.fieldNames
-        // A TYPE EVOLUTION alias can carry stored metadata. Compare the body's own declaration.
-        val bodyMetadata: Int => Metadata = viewQuery match {
-          case Project(projectList, _)
-              if viewSchemaMode == SchemaTypeEvolution &&
-                projectList.length == viewQueryFields.length =>
-            lazy val indexedProjectList = projectList.toIndexedSeq
-            index => indexedProjectList(index) match {
-              case Alias(child: NamedExpression, _) => child.metadata
-              case other => other.metadata
-            }
-          case _ => index => viewQueryFields(index).metadata
-        }
 
         val redo = redoSignature || viewFields.zipWithIndex.exists { case (field, index) =>
           val planField = viewQueryFields(index)
-          (!sameType(field, planField.dataType, bodyMetadata(index)) ||
+          (!sameType(field, planField) ||
             field.nullable != planField.nullable ||
             (viewSchemaMode == SchemaEvolution && (
               field.getComment() != planField.getComment() ||
@@ -712,14 +700,11 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
   // column has depends on the configs its relation was typed under, which can differ between a
   // view's stored schema and its body, for example through a view's captured configs or a
   // relation that the per-query cache shares. Keep the existing comparison for equal types: a
-  // change to only the CHAR/VARCHAR annotation of a top-level STRING has never counted as a type
-  // change.
-  private def sameType(
-      stored: StructField,
-      bodyType: DataType,
-      bodyMetadata: => Metadata): Boolean = {
-    stored.dataType == bodyType ||
+  // change to only a column's top-level CHAR/VARCHAR annotation (when its physical DataType is
+  // unchanged) has never counted as a type change.
+  private def sameType(stored: StructField, body: StructField): Boolean = {
+    stored.dataType == body.dataType ||
       CharVarcharUtils.restoreCharVarcharTypes(stored.dataType, stored.metadata) ==
-        CharVarcharUtils.restoreCharVarcharTypes(bodyType, bodyMetadata)
+        CharVarcharUtils.restoreCharVarcharTypes(body.dataType, body.metadata)
   }
 }

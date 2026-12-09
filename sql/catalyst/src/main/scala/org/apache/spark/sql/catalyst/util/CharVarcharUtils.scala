@@ -302,19 +302,41 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     StructType(fields)
   }
 
+  private def applyCharAsVarchar(
+      field: StructField,
+      rawType: DataType,
+      conf: SQLConf): StructField = {
+    if (conf.getConf(SQLConf.CHAR_AS_VARCHAR)) {
+      field.copy(
+        dataType = replaceCharWithVarchar(rawType),
+        metadata = cleanMetadata(field.metadata))
+    } else {
+      field.copy(dataType = rawType)
+    }
+  }
+
   def getRawSchema(schema: StructType, conf: SQLConf): StructType = {
     val fields = schema.map { field =>
-      getRawType(field.dataType, field.metadata).map { dt =>
-        if (conf.getConf(SQLConf.CHAR_AS_VARCHAR)) {
-          val metadata = new MetadataBuilder().withMetadata(field.metadata)
-            .remove(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY).build()
-          field.copy(dataType = replaceCharWithVarchar(dt), metadata = metadata)
-        } else {
-          field.copy(dataType = dt)
-        }
-      }.getOrElse(field)
+      getRawType(field.dataType, field.metadata)
+        .map(applyCharAsVarchar(field, _, conf))
+        .getOrElse(field)
     }
     StructType(fields)
+  }
+
+  /**
+   * Like [[getRawSchema(StructType, SQLConf)]], but restores CHAR/VARCHAR lengths onto each
+   * field's physical type via `restoreCharVarcharTypes` so nested field comments and nullability
+   * are preserved.
+   */
+  private[sql] def restoreRawSchema(schema: StructType, conf: SQLConf): StructType = {
+    StructType(schema.map { field =>
+      if (getRawTypeString(field.metadata).isDefined) {
+        applyCharAsVarchar(field, restoreCharVarcharTypes(field.dataType, field.metadata), conf)
+      } else {
+        field
+      }
+    })
   }
 
   /**

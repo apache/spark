@@ -99,7 +99,8 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
           sql(s"CREATE VIEW $legacyEvolutionView WITH SCHEMA EVOLUTION AS SELECT c, v FROM $view")
           Seq(view, evolutionView, legacyEvolutionView).foreach(checkLegacyTypes)
         }
-        // A view keeps the legacy config it was created with.
+        // The config is SESSION-bound, so a reading session that leaves it unset still uses the
+        // value captured when the view was created (an explicit `false` overrides it).
         checkLegacyTypes(legacyEvolutionView)
         checkAnswer(spark.table(view), Row("ab   ", "xy"))
         checkAnswer(spark.table(evolutionView), Row("ab   ", "xy"))
@@ -216,7 +217,7 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
           sql(s"CREATE VIEW $stdView AS SELECT c FROM $view")
         }
         checkAnswer(sql(s"SELECT v.c FROM $stdView CROSS JOIN $view v"), Row("ab   "))
-        // Multiple references under the same settings still share one cached relation.
+        // Self-joining the same cached v2 view under matching settings works.
         checkAnswer(sql(s"SELECT v1.c, v2.c FROM $view v1 CROSS JOIN $view v2"),
           Row("ab   ", "ab   "))
       }
