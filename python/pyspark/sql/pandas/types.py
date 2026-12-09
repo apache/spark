@@ -994,6 +994,16 @@ def _to_corrected_pandas_ext_type(dt: DataType) -> Optional[Any]:
         return None
 
 
+def _is_whole_number(value: Any) -> bool:
+    """
+    Whether `value` is an int, or a float with no fractional part.
+
+    pyarrow converts an integer column that holds a null to floats, so the SRIDs of a spatial
+    column whose Arrow batch holds a null value arrive as floats.
+    """
+    return isinstance(value, int) or (isinstance(value, float) and value.is_integer())
+
+
 @functools.lru_cache(maxsize=64)
 def _create_converter_to_pandas(
     data_type: DataType,
@@ -1327,13 +1337,16 @@ def _create_converter_to_pandas(
             def convert_geography(value: Any) -> Any:
                 if value is None:
                     return None
+                elif isinstance(value, Geography):
+                    # Without Arrow, the values come from collect(), which returns objects.
+                    return value
                 elif (
                     isinstance(value, dict)
                     and all(key in value for key in ["wkb", "srid"])
                     and isinstance(value["wkb"], bytes)
-                    and isinstance(value["srid"], int)
+                    and _is_whole_number(value["srid"])
                 ):
-                    return Geography.fromWKB(value["wkb"], value["srid"])
+                    return Geography.fromWKB(value["wkb"], int(value["srid"]))
                 else:
                     raise PySparkValueError(errorClass="MALFORMED_GEOGRAPHY")
 
@@ -1344,13 +1357,16 @@ def _create_converter_to_pandas(
             def convert_geometry(value: Any) -> Any:
                 if value is None:
                     return None
+                elif isinstance(value, Geometry):
+                    # Without Arrow, the values come from collect(), which returns objects.
+                    return value
                 elif (
                     isinstance(value, dict)
                     and all(key in value for key in ["wkb", "srid"])
                     and isinstance(value["wkb"], bytes)
-                    and isinstance(value["srid"], int)
+                    and _is_whole_number(value["srid"])
                 ):
-                    return Geometry.fromWKB(value["wkb"], value["srid"])
+                    return Geometry.fromWKB(value["wkb"], int(value["srid"]))
                 else:
                     raise PySparkValueError(errorClass="MALFORMED_GEOMETRY")
 
