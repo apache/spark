@@ -24,6 +24,7 @@ inherited into the Spark Connect parity test class. The companion
 property-based suite lives in ``test_udf_transpile_hypothesis.py``.
 """
 
+import random
 import unittest
 
 from pyspark.sql import Row
@@ -1603,6 +1604,30 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
         self.assertTrue(u.transpiled, f"{func} produced no transpiled options: {reasons}")
         return u
 
+    @staticmethod
+    def _nondeterministic_udf_and_warnings(func, return_type):
+        """``UserDefinedFunction(func).asNondeterministic()``, with what that call warned.
+
+        Built the documented way. Construction warns on its own for a body that draws, since a
+        deterministic UDF does not lower one, so only ``asNondeterministic()``'s warnings are
+        returned. The caller must already be inside ``sql_conf(_TRANSPILE_ON)``.
+        """
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            u = UserDefinedFunction(func, return_type)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            u = u.asNondeterministic()
+        return u, " ".join(str(w.message) for w in caught)
+
+    def _drawing_udf(self, func, return_type=DoubleType()):
+        """A nondeterministic UDF asserted to have produced options, naming the reason if not."""
+        u, reasons = self._nondeterministic_udf_and_warnings(func, return_type)
+        self.assertTrue(u.transpiled, f"{func} produced no transpiled options: {reasons}")
+        return u
+
     def _vals(self, func, return_type, schema, rows, require_lowered=True):
         with self.sql_conf(_TRANSPILE_ON):
             u = self._transpiled_udf(func, return_type)
@@ -1698,12 +1723,12 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
         # was the right answer before the column too -- by accident, from an unrelated rule, and at
         # the cost of a second Python round trip (the dedup runs through an ExpressionSet, which
         # holds a nondeterministic expression once per add).
-        import random
-
         draw = lambda x: random.random()  # noqa: E731
         subtract_self = lambda a: a - a  # noqa: E731
-        with self.sql_conf(_TRANSPILE_ON):
+        # Built with transpilation off so it stays a Python UDF: on, its draw lowers to rand().
+        with self.sql_conf(_TRANSPILE_OFF_ANSI_ON):
             rand_udf = UserDefinedFunction(draw, DoubleType()).asNondeterministic()
+        with self.sql_conf(_TRANSPILE_ON):
             diff = UserDefinedFunction(subtract_self, DoubleType())
             self.assertTrue(diff.transpiled)
             df = self.spark.range(20).select(diff(rand_udf("id")))
@@ -2678,8 +2703,8 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
             self.assertTrue(UserDefinedFunction(lt_same, BooleanType()).transpiled)
 
     def test_udf_transpile_skips_nondeterministic(self):
-        # A nondeterministic UDF must not be transpiled: the optimizer could
-        # fold/reorder/duplicate the plain expression, dropping the barrier.
+        # A nondeterministic UDF that draws nothing must not be transpiled: the optimizer
+        # could fold/reorder/duplicate the plain expression, dropping the barrier.
         # Holds whether marked at construction or via asNondeterministic().
         plus_one = lambda x: x + 1  # noqa: E731
         with self.sql_conf(_TRANSPILE_ON):
@@ -2690,6 +2715,149 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
             self.assertFalse(
                 UserDefinedFunction(plus_one, LongType(), deterministic=False).transpiled
             )
+
+    def test_udf_transpile_random_draws(self):
+        # SPARK-57673: in a nondeterministic UDF, random.random() lowers to rand(). Values land in
+        # [x, x + 1) as Python's would and vary by row, and a draw in a condition lowers too.
+        def jitter(x):
+            return x + random.random()
+
+        coin = lambda x: x if random.random() < 0.5 else -x  # noqa: E731
+        with self.sql_conf(_TRANSPILE_ON):
+            u = self._drawing_udf(jitter)
+            df = self.spark.range(100).select("id", u("id").alias("r"))
+            self.assertEqual(0, self._eval_python_count(df), self._optimized_plan(df))
+            self.assertEqual(1, self._draw_count(df), self._optimized_plan(df))
+            rows = df.collect()
+            self.assertTrue(all(row.id <= row.r < row.id + 1 for row in rows), rows)
+            self.assertGreater(len({row.r - row.id for row in rows}), 1, rows)
+            c = self._drawing_udf(coin, LongType())
+            flips = self.spark.range(1, 101).select("id", c("id").alias("v"))
+            self.assertEqual(0, self._eval_python_count(flips), self._optimized_plan(flips))
+            pairs = [(row.id, row.v) for row in flips.collect()]
+            self.assertTrue(all(v in (i, -i) for i, v in pairs), pairs)
+            self.assertEqual({1, -1}, {v // i for i, v in pairs}, "both branches are taken")
+
+    def test_udf_transpile_random_import_forms(self):
+        # SPARK-57673: the call is found by what its name holds, not its spelling. A UDF built
+        # nondeterministic, as ``spark.udf.register`` rebuilds one, lowers too.
+        import random as rnd
+
+        def via_alias(x):
+            return x + rnd.random()
+
+        def make_via_name():
+            from random import random
+
+            def via_name(x):
+                return x + random()
+
+            return via_name
+
+        def via_module(x):
+            return x + random.random()
+
+        with self.sql_conf(_TRANSPILE_ON):
+            built = UserDefinedFunction(via_module, DoubleType(), deterministic=False)
+            self.assertTrue(built.transpiled, "a UDF built nondeterministic must lower too")
+            for u in [self._drawing_udf(via_alias), self._drawing_udf(make_via_name()), built]:
+                with self.subTest(func=u.func):
+                    df = self.spark.range(20).select("id", u("id").alias("r"))
+                    self.assertEqual(0, self._eval_python_count(df), self._optimized_plan(df))
+                    self.assertTrue(all(row.id <= row.r < row.id + 1 for row in df.collect()))
+
+    def test_udf_transpile_random_seeds_each_draw(self):
+        # SPARK-57673: each draw of each call gets its own seed. One shared seed would make two
+        # calls equal on every row, and `random.random() - random.random()` always zero.
+        def jitter(x):
+            return x + random.random()
+
+        gap = lambda x: random.random() - random.random()  # noqa: E731
+        with self.sql_conf(_TRANSPILE_ON):
+            u = self._drawing_udf(jitter)
+            df = self.spark.range(100).select(u("id").alias("p"), u("id").alias("q"))
+            self.assertEqual(0, self._eval_python_count(df), self._optimized_plan(df))
+            self.assertEqual(2, self._draw_count(df), self._optimized_plan(df))
+            self.assertTrue(any(row.p != row.q for row in df.collect()))
+            g = self._drawing_udf(gap)
+            gaps = self.spark.range(100).select(g("id"))
+            self.assertEqual(0, self._eval_python_count(gaps), self._optimized_plan(gaps))
+            self.assertEqual(2, self._draw_count(gaps), self._optimized_plan(gaps))
+            vals = [r[0] for r in gaps.collect()]
+            self.assertTrue(all(-1 < v < 1 for v in vals), vals)
+            self.assertTrue(any(v != 0 for v in vals), vals)
+
+    def test_udf_transpile_random_falls_back(self):
+        # SPARK-57673: only Python's own random.random(), with no arguments, in a nondeterministic
+        # UDF lowers. Everything else keeps the interpreted Python UDF and its barrier.
+        def jitter(x):
+            return x + random.random()
+
+        def plus_one(x):
+            return x + 1
+
+        def with_arg(x):
+            return x + random.random(1)
+
+        def uniform(x):
+            return x + random.uniform(0.0, 1.0)
+
+        class Dice:
+            def random(self):
+                return 0.25
+
+        def attribute_of(random):
+            def fake_module_draw(x):
+                return x + random.random()
+
+            return fake_module_draw
+
+        def called_bare(random):
+            def fake_bare_draw(x):
+                return x + random()
+
+            return fake_bare_draw
+
+        with self.sql_conf(_TRANSPILE_ON):
+            u, reasons = self._fallback_reason(jitter, DoubleType())
+            self.assertIn("asNondeterministic()", reasons)
+            self.assertEqual(1, self._eval_python_count(self.spark.range(5).select(u("id"))))
+            for func, rt in [
+                (plus_one, LongType()),
+                (with_arg, DoubleType()),
+                (uniform, DoubleType()),
+                (attribute_of(Dice()), DoubleType()),
+                (called_bare(lambda: 0.25), DoubleType()),
+            ]:
+                with self.subTest(func=func):
+                    u, reasons = self._nondeterministic_udf_and_warnings(func, rt)
+                    self.assertEqual([], u.transpiled)
+                    self.assertIn("only lowered when its body calls random.random()", reasons)
+                    df = self.spark.range(5).select(u("id"))
+                    self.assertEqual(1, self._eval_python_count(df), self._optimized_plan(df))
+
+    def test_udf_transpile_nondeterministic_skips_custom_transpilers(self):
+        # SPARK-57673: only the built-in transpiler checks that an option draws, so a custom one,
+        # which may hand back a plain rewrite, is not asked for a nondeterministic UDF.
+        from unittest.mock import patch
+
+        from pyspark.sql.functions import lit
+        from pyspark.sql.transpile import AbstractTranspiler
+
+        class Constant(AbstractTranspiler):
+            variety = "constant"
+
+            def _transpile_from_ast(self, *args, **kwargs):
+                return lit(0.5)
+
+        plus_one = lambda x: x + 1.0  # noqa: E731
+        conf = {**_TRANSPILE_ON, "spark.sql.experimental.optimizer.pyTranspilers": "constant"}
+        with patch.dict(AbstractTranspiler.varieties, {"constant": Constant}):
+            with self.sql_conf(conf):
+                self.assertTrue(UserDefinedFunction(plus_one, DoubleType()).transpiled)
+                u, reasons = self._nondeterministic_udf_and_warnings(plus_one, DoubleType())
+                self.assertEqual([], u.transpiled)
+                self.assertIn("not used for a nondeterministic UDF", reasons)
 
     def test_udf_transpile_bool_and_binary_params(self):
         # bool/bytes annotations map to the "bool"/"binary" categories and match

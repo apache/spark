@@ -47,6 +47,15 @@ each. A NULL operand raises, as the method call would on ``None`` in Python.
 Other methods, and the optional ``start``/``end`` arguments, stay interpreted
 Python.
 
+``random.random()`` with no arguments lowers to Catalyst ``rand()``, but only in a UDF
+marked nondeterministic with ``asNondeterministic()`` (SPARK-57673). ``rand`` is
+nondeterministic too, so the optimizer treats the lowered call as it would the Python UDF;
+a nondeterministic UDF that draws nothing, and a deterministic one that draws, stay
+interpreted Python. Both return doubles spread uniformly over [0.0, 1.0), but from a
+different generator and seeds, so the values differ from Python's run to run. Every draw
+in every call is seeded when the query is analyzed, so computing the same DataFrame again
+repeats its values, as ``rand()`` does, while interpreted Python draws new ones.
+
 A lambda is lowered only when its source names it directly and alone: bind it
 to a name (``f = lambda x: x + 1``, annotated if you like) and give it a line
 of its own. Passed straight to ``udf(...)``, wrapped in another call, returned
@@ -104,9 +113,11 @@ import ast
 import contextlib
 import inspect
 import itertools
+import random
 import sys
 import textwrap
 import threading
+import types
 import warnings
 from typing import TYPE_CHECKING, Any, Callable, Iterator, List, Optional, Tuple, Union
 
@@ -116,6 +127,7 @@ from pyspark.sql.functions import (
     abs as _abs,
 )
 from pyspark.sql.functions import (
+    call_function,
     coalesce,
     col,
     concat,
@@ -199,6 +211,21 @@ class AbstractTranspiler(object):
         pass
 
 
+# Python's own ``random.random``, read once, so that a later patch of the module attribute is not
+# mistaken for it (SPARK-57673).
+_PY_RANDOM = random.random
+
+
+class _Draw(ast.expr):
+    """A call to Python's own ``random.random()``, found by what its callee holds (SPARK-57673).
+
+    ``_mark_draws`` puts one in place of each such call before lowering, so the rules below match
+    the draw itself instead of resolving the call again.
+    """
+
+    _fields = ()
+
+
 def _is_definitely_basic_type(node: ast.AST) -> bool:
     """
     Return True when ``node`` is statically guaranteed to produce a Python
@@ -207,7 +234,7 @@ def _is_definitely_basic_type(node: ast.AST) -> bool:
     if/when we add free variables / closures to transpilation.
     """
     match node:
-        case ast.Constant():
+        case ast.Constant() | _Draw():
             return True
         case ast.BinOp(left=left, right=right):
             return _is_definitely_basic_type(left) and _is_definitely_basic_type(right)
@@ -341,6 +368,10 @@ class CatalystTranspiler(AbstractTranspiler):
         self._category_cache: dict[int, str] = {}
         self._nonnull_params: frozenset = frozenset()
         self._null_guard_emitted: bool = False
+        # Set by ``_transpile_func`` (SPARK-57673): the function a body's names resolve against,
+        # and whether the UDF is nondeterministic, which lets a draw lower and requires one.
+        self._udf_function: Optional[types.FunctionType] = None
+        self._draws_allowed: bool = False
 
     # TODO (SPARK-55218): handle implicit-None return bodies like
     # ``def f(x): x + x`` -- no return statement means return None;
@@ -368,10 +399,13 @@ class CatalystTranspiler(AbstractTranspiler):
         non-null when proven so by an enclosing ``is not None`` guard recorded
         in ``self._nonnull_params``. ``len(x)`` is non-null when ``x`` is non-null
         because ``length`` of a non-null string always returns a non-null integer.
+        A draw is never null: ``rand`` always returns a double.
         """
         match node:
             case ast.Constant(value=v):
                 return v is not None
+            case _Draw():
+                return True
             case ast.Name(id=name) if name in params:
                 return name in self._nonnull_params
             case ast.Call(func=ast.Name(id="len"), args=[arg], keywords=[]):
@@ -659,6 +693,9 @@ class CatalystTranspiler(AbstractTranspiler):
                     f"constant {v!r} ({type(v).__name__}) has no usable column "
                     "category; falling back to interpreted Python"
                 )
+            case _Draw():
+                # ``random.random()`` returns a float and ``rand`` a double (SPARK-57673).
+                return "float"
             case ast.Name(id=name) if name in params:
                 # ``params`` is the caller-facing list, so its indexes are already
                 # the ``_udf_param_N`` / category indexes -- see ``_transpile_func``.
@@ -1006,6 +1043,10 @@ class CatalystTranspiler(AbstractTranspiler):
             case ast.Constant(value=value):
                 # Avoid circular import issue.
                 return lit(value)
+            case _Draw():
+                # SPARK-57673: unseeded, so the analyzer seeds each draw of each call apart
+                # (functions.rand() fixes one seed); qualified, so a session rand can't shadow it.
+                return call_function("system.builtin.rand")
             case ast.Name(id=name, ctx=ast.Load()):
                 # Insert columns referencing the param indexes for children
                 if name in params:
@@ -1108,6 +1149,21 @@ class CatalystTranspiler(AbstractTranspiler):
                 "functions with more than one top-level statement are not "
                 "supported by the transpiler"
             )
+        # SPARK-57673: a draw lowers only in a UDF marked nondeterministic, and such a UDF lowers
+        # only with one, since ``rand`` is then what keeps the barrier the UDF asked for.
+        statement = _mark_draws(function_body[0], self._udf_function)
+        draws = any(isinstance(node, _Draw) for node in ast.walk(statement))
+        if draws and not self._draws_allowed:
+            raise UnsupportedOperationException(
+                "random.random() is only lowered in a UDF marked nondeterministic, since rand() "
+                "is nondeterministic; mark the UDF with asNondeterministic() to lower it"
+            )
+        if self._draws_allowed and not draws:
+            raise UnsupportedOperationException(
+                "a nondeterministic UDF is only lowered when its body calls random.random(); any "
+                "other lowering is a plain expression the optimizer may fold, reorder or "
+                "duplicate, dropping the nondeterminism barrier"
+            )
         # Refuse variants whose body category does not MATCH the declared
         # return type's category. Two distinct failure modes hide here:
         #
@@ -1134,7 +1190,7 @@ class CatalystTranspiler(AbstractTranspiler):
         # documented as the transpiled-cast behavior pinned by
         # test_udf_transpile_casts_to_return_type.
         if isinstance(returnType, DataType):
-            body_cat = self._safe_category(params, function_body[0])
+            body_cat = self._safe_category(params, statement)
             cast_ok = (
                 body_cat is None
                 or (
@@ -1154,7 +1210,7 @@ class CatalystTranspiler(AbstractTranspiler):
                     "convert (or fail), so the transpiler falls back to "
                     "interpreted Python"
                 )
-        converted = self._convert_chunk(params, function_body[0])
+        converted = self._convert_chunk(params, statement)
         if self._null_guard_emitted:
             warnings.warn(
                 "Python UDF transpiler: the transpiled UDF includes a NULL guard "
@@ -1297,6 +1353,95 @@ def _held_code(func: Callable) -> Any:
     """
     target = func if (inspect.isfunction(func) or inspect.ismethod(func)) else _call_dunder(func)
     return getattr(_call_impl(target), "__code__", None)
+
+
+def _held_function(func: Callable) -> Optional[types.FunctionType]:
+    """The plain function whose code runs when ``func`` is called, or ``None``.
+
+    The lookup ``_held_code`` does, stopping at the function, whose globals and closure cells are
+    what a name in the body reads (SPARK-57673). A bound method gives up the function inside it.
+    """
+    target = func if (inspect.isfunction(func) or inspect.ismethod(func)) else _call_dunder(func)
+    target = _call_impl(target)
+    if inspect.ismethod(target):
+        target = target.__func__
+    return target if inspect.isfunction(target) else None
+
+
+_UNRESOLVED = object()
+
+
+def _free_name_value(fn: Optional[types.FunctionType], name: str) -> Any:
+    """What ``name`` holds where the body of ``fn`` reads it, or ``_UNRESOLVED``.
+
+    Python's own order for a name the body does not bind: a closure cell, then the function's
+    globals. A local, a parameter included, has no value yet, and no builtin is
+    ``random.random``, so both stay unresolved. Only stored values are read; no user code runs.
+    """
+    if fn is None:
+        return _UNRESOLVED
+    code = fn.__code__
+    if name in code.co_varnames or name in code.co_cellvars:
+        return _UNRESOLVED
+    if name in code.co_freevars:
+        cells = fn.__closure__ or ()
+        try:
+            return cells[code.co_freevars.index(name)].cell_contents
+        except (IndexError, ValueError):  # no such cell, or one not filled yet
+            return _UNRESOLVED
+    if name not in code.co_names:
+        # The source read for ``fn`` names something its code does not: a file edited since
+        # import (see ``_get_src_ast_from_func``).
+        return _UNRESOLVED
+    return fn.__globals__.get(name, _UNRESOLVED)
+
+
+def _calls_py_random(fn: Optional[types.FunctionType], node: ast.AST) -> bool:
+    """True when ``node`` calls Python's own ``random.random()`` with no arguments.
+
+    Decided by what the callee holds where ``fn`` reads it, not by how it is spelled (SPARK-57673):
+    ``rnd.random()`` after ``import random as rnd`` and ``random()`` after ``from random import
+    random`` count, a user object named ``random`` does not. Only a module's attribute is read,
+    and statically, so no ``__getattr__`` or property runs.
+    """
+    match node:
+        case ast.Call(func=ast.Name(id=name), args=[], keywords=[]):
+            return _free_name_value(fn, name) is _PY_RANDOM
+        case ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr=attr), args=[], keywords=[]):
+            module = _free_name_value(fn, name)
+            if not inspect.ismodule(module):
+                return False
+            try:
+                return inspect.getattr_static(module, attr) is _PY_RANDOM
+            except AttributeError:
+                return False
+        case _:
+            return False
+
+
+def _mark_draws(node: ast.AST, fn: Optional[types.FunctionType]) -> ast.AST:
+    """``node`` with each call to Python's own ``random.random()`` replaced by a ``_Draw``.
+
+    Copies only the nodes above a draw and shares the rest, so the tree passed in, which other
+    transpilers get too, is left as it was, and a body without a draw comes back as is.
+    """
+    if fn is None:
+        return node
+    if _calls_py_random(fn, node):
+        return ast.copy_location(_Draw(), node)
+    changed: dict = {}
+    for field, value in ast.iter_fields(node):
+        if isinstance(value, ast.AST):
+            marked = _mark_draws(value, fn)
+            if marked is not value:
+                changed[field] = marked
+        elif isinstance(value, list):
+            marked_list = [_mark_draws(v, fn) if isinstance(v, ast.AST) else v for v in value]
+            if any(m is not v for m, v in zip(marked_list, value)):
+                changed[field] = marked_list
+    if not changed:
+        return node
+    return ast.copy_location(type(node)(**{**dict(ast.iter_fields(node)), **changed}), node)
 
 
 _WARNINGS_LOCK = threading.Lock()
@@ -1472,9 +1617,14 @@ def _transpile_func(
     session: "SparkSession",
     func: Callable[..., Any],
     returnType: "DataTypeOrString",
+    allow_draws: bool = False,
 ) -> Tuple[List[Column], List[str], List[str], List[List[str]], List[str]]:
     """
     An experimental internal function that attempts to transpile a callable function.
+
+    ``allow_draws`` is for a UDF marked nondeterministic (SPARK-57673): ``random.random()``
+    lowers to ``rand()``, and an option is kept only if it draws, since ``rand`` is then what
+    keeps the nondeterminism barrier. Only the built-in ``CatalystTranspiler`` is asked.
 
     Returns
     -------
@@ -1639,7 +1789,18 @@ def _transpile_func(
         combos = _param_category_combos(function_ast, public_params)
         # Maybe multiple transpilers (think CUDA, etc.).
         transpilers = _get_transpilers(session)
+        if allow_draws:
+            # A nondeterministic UDF keeps its barrier only through an option that draws, and only
+            # the built-in transpiler checks for one, so no other, subclass included, is asked.
+            skipped = [t.variety for t in transpilers if type(t) is not CatalystTranspiler]
+            if skipped:
+                errors.append(f"transpilers {skipped} are not used for a nondeterministic UDF")
+            transpilers = [t for t in transpilers if type(t) is CatalystTranspiler]
+        udf_function = _held_function(func)
         for transpiler in transpilers:
+            if isinstance(transpiler, CatalystTranspiler):
+                transpiler._udf_function = udf_function
+                transpiler._draws_allowed = allow_draws
             for combo in combos:
                 try:
                     transpiled_column = transpiler._transpile_from_ast(
