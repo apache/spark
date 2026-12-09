@@ -5467,6 +5467,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val LEGACY_JSON_BINARY_MAP_KEY_TO_STRING =
+    buildConf("spark.sql.legacy.json.binaryMapKeyToString.enabled")
+      .internal()
+      .doc("When true, JSON writers name BINARY map keys with the JVM identity of the byte " +
+        "array instead of base64. This restores the previous short representation for " +
+        "workloads affected by larger JSON output and memory usage, but does not preserve " +
+        "the key contents. BINARY values are still written in base64.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val JSON_EXPRESSION_OPTIMIZATION =
     buildConf("spark.sql.optimizer.enableJsonExpressionOptimization")
       .doc("Whether to optimize JSON expressions in SQL optimizer. It includes pruning " +
