@@ -25,7 +25,7 @@ import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.graph.IndexedGraph.{LONG_DST, LONG_ID, LONG_SRC}
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.classic.ExpressionUtils.{column, expression}
-import org.apache.spark.sql.functions.{array, coalesce, col, inline, least, min, struct}
+import org.apache.spark.sql.functions.{array, coalesce, col, greatest, inline, least, min, struct}
 import org.apache.spark.sql.graph.{GraphCheckpointer, ParquetCheckpointer}
 import org.apache.spark.sql.graph.expressions.PermuteLong
 import org.apache.spark.storage.StorageLevel
@@ -48,6 +48,9 @@ import org.apache.spark.storage.StorageLevel
  *   - The edges are not symmetrized: every edge sends the representative candidate to both of its
  *     vertices.
  *   - No `distinct` of the input edges: the first iteration removes duplicates.
+ *   - The contracted edges are stored once per unordered pair of representatives, as (smaller,
+ *     greater): the representatives do not depend on the direction of an edge, so an edge in both
+ *     directions only doubles the work of the following iterations.
  *
  * Storage: the representatives of every iteration and the edges of the current iteration are
  * Parquet files in the working directory, whatever "spark.graph.staticDataMode" is, because every
@@ -68,9 +71,9 @@ private[connectivity] object RandomizedContraction {
   // are the same (they depend on spark.sql.shuffle.partitions for non-integral IDs).
   private val SEED: Long = 42L
 
-  private val VERTEX: String = "_vertex"
+  private[connectivity] val VERTEX: String = "_vertex"
 
-  private val REPRESENTATIVE: String = "_representative"
+  private[connectivity] val REPRESENTATIVE: String = "_representative"
 
   private val CANDIDATE: String = "_candidate"
 
@@ -139,6 +142,31 @@ private[connectivity] object RandomizedContraction {
           throw e
       }
     }
+  }
+
+  /**
+   * The edges between the representatives of the vertices of `edges`, without self-loops, once
+   * per unordered pair: `SRC` is the smaller representative and `DST` the greater one.
+   *
+   * @param edges
+   *   the `SRC` and `DST` columns
+   * @param representatives
+   *   the `VERTEX` and `REPRESENTATIVE` columns, one row per vertex of `edges`
+   * @return
+   *   the `SRC` and `DST` columns
+   */
+  private[connectivity] def contractedEdges(
+      edges: DataFrame,
+      representatives: DataFrame): DataFrame = {
+    edges
+      .join(representatives, col(SRC) === col(VERTEX))
+      .select(col(REPRESENTATIVE).as(SRC), col(DST))
+      .join(representatives, col(DST) === col(VERTEX))
+      .filter(col(SRC) =!= col(REPRESENTATIVE))
+      .select(
+        least(col(SRC), col(REPRESENTATIVE)).as(SRC),
+        greatest(col(SRC), col(REPRESENTATIVE)).as(DST))
+      .distinct()
   }
 
   /** One run: the random keys and the stored data of every iteration. */
@@ -243,17 +271,6 @@ private[connectivity] object RandomizedContraction {
               struct(col(DST).as(VERTEX), col(CANDIDATE)))))
         .groupBy(col(VERTEX))
         .agg(min(col(CANDIDATE)).as(REPRESENTATIVE))
-    }
-
-    /** The edges between the representatives of the vertices of `edges`, without self-loops. */
-    private def contractedEdges(edges: DataFrame, representatives: DataFrame): DataFrame = {
-      edges
-        .join(representatives, col(SRC) === col(VERTEX))
-        .select(col(REPRESENTATIVE).as(SRC), col(DST))
-        .join(representatives, col(DST) === col(VERTEX))
-        .filter(col(SRC) =!= col(REPRESENTATIVE))
-        .select(col(SRC), col(REPRESENTATIVE).as(DST))
-        .distinct()
     }
 
     /**

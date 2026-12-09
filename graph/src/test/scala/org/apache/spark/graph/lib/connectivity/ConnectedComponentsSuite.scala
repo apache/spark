@@ -305,6 +305,34 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
     }
   }
 
+  test("contracted edges are stored once per unordered pair") {
+    import RandomizedContraction.{REPRESENTATIVE, VERTEX}
+    // 1 and 2 merge into 10, 3 and 4 into 20, 5 stays alone as 5.
+    val representatives =
+      Seq((1L, 10L), (2L, 10L), (3L, 20L), (4L, 20L), (5L, 5L)).toDF(VERTEX, REPRESENTATIVE)
+    // Both directions of 1-3, 2-4 and 4-5, a link inside 10, and a reversed pair 5-3.
+    val edges =
+      Seq((1L, 3L), (3L, 1L), (2L, 4L), (4L, 2L), (1L, 2L), (4L, 5L), (5L, 4L), (5L, 3L))
+        .toDF(SRC, DST)
+    checkAnswer(
+      RandomizedContraction.contractedEdges(edges, representatives),
+      Seq(Row(10L, 20L), Row(5L, 20L)))
+  }
+
+  test("both directions of the edges give the same component IDs") {
+    val random = new Random(23L)
+    val links = Seq.fill(1500)((random.nextInt(1000).toLong, random.nextInt(1000).toLong))
+    val vertices = (0L until 1000L).toDF(ID)
+    def componentIds(edges: Seq[(Long, Long)]): Set[Row] = {
+      var rows = Set.empty[Row]
+      withComponents(GraphFrame(vertices, edges.toDF(SRC, DST)).connectedComponents) {
+        components => rows = components.collect().toSet
+      }
+      rows
+    }
+    assert(componentIds(links) === componentIds(links ++ links.map(_.swap)))
+  }
+
   test("random graphs give the components of union-find") {
     val random = new Random(17L)
     Seq((500, 300), (500, 450), (2000, 2500)).foreach { case (numVertices, numEdges) =>
