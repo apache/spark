@@ -33,12 +33,16 @@ import org.apache.spark.storage.StorageLevel
  * The result has two columns only, "id" and "component", one row per vertex. Join the vertex
  * columns with `GraphFrame.joinVertices` when needed.
  *
- * "component" is a `LongType` label that is the same for all the vertices of a component and
- * distinct between components. The labels are pseudo-random and say nothing about the vertices.
- * With `setUseLabelsAsComponents(true)` the label is the minimal vertex ID of the component
- * instead, with the type of the vertex IDs, at the cost of one more aggregation and join. The
- * same graph gives the same labels in every run. With non-integral vertex IDs, the labels also
- * depend on "spark.sql.shuffle.partitions", which sets the long IDs of the vertices.
+ * By default, "component" is a `LongType` component ID that is the same for all the vertices of a
+ * component and distinct between components. The component IDs are pseudo-random and say nothing
+ * about the vertices, except for a graph without edges, where every vertex is its own component
+ * and its component ID is its long ID: the vertex ID itself for integral vertex IDs. The same
+ * graph gives the same component IDs in every run. With non-integral vertex IDs, they also depend
+ * on "spark.sql.shuffle.partitions", which sets the long IDs of the vertices.
+ *
+ * With `setUseLabelsAsComponents(true)`, the vertex IDs are the labels of the components:
+ * "component" is the minimal vertex ID of the component, with the type of the vertex IDs, at the
+ * cost of one more aggregation and join.
  *
  * Edges whose "src" or "dst" is not in the vertices make the graph invalid, which is not checked
  * (see `GraphFrame`). With integral vertex IDs, such an edge still links its existing vertices
@@ -46,14 +50,17 @@ import org.apache.spark.storage.StorageLevel
  *
  * Algorithms (`setAlgorithm`):
  *   - "randomized_contraction", the default: the randomized contraction from Boegeholz, Brand and
- *     Todor, "In-database connected component analysis", ICDE 2020. Every iteration relabels the
- *     vertices in a random order and merges every vertex with its neighbor of the minimal label,
- *     until no edge is left. It needs a working directory: see `setWorkDir`. The long IDs, the
- *     representatives of every iteration and the edges of the current iteration are always
- *     Parquet files there, whatever "spark.graph.staticDataMode" is. "spark.graph.checkpointMode"
- *     and "spark.graph.checkpointInterval" do not apply: the Parquet files cut the lineage in
- *     every iteration. Each iteration runs a few Spark jobs, and the expected number of
- *     iterations grows logarithmically with the number of vertices.
+ *     Todor, "In-database connected component analysis", ICDE 2020. Every iteration renumbers the
+ *     vertices in a random order and merges every vertex with its neighbor of the minimal new
+ *     number, until no edge is left. It needs a working directory: see `setWorkDir`. The
+ *     representatives of every iteration, the edges of the current iteration and, for
+ *     non-integral vertex IDs, the long IDs of the vertices are always Parquet files there,
+ *     whatever "spark.graph.staticDataMode" is. The iterations do not use
+ *     "spark.graph.checkpointMode" and "spark.graph.checkpointInterval": the Parquet files cut
+ *     the lineage in every iteration. "spark.graph.checkpointMode" only sets the default
+ *     checkpoint type of the result: see `setUseLocalCheckpoints`. Each iteration runs a few
+ *     Spark jobs, and the expected number of iterations grows logarithmically with the number of
+ *     vertices.
  *
  * The result is a checkpoint that the caller owns, as set with `setUseLocalCheckpoints` and
  * `setIntermediateStorageLevel`. A local checkpoint keeps its blocks on the executors until the
@@ -119,8 +126,9 @@ class ConnectedComponents private[graph] (private val graph: GraphFrame) {
   def getAlgorithm: String = algorithm
 
   /**
-   * Sets whether the component is the minimal vertex ID of the component instead of a `LongType`
-   * label (default: false). The minimal vertex ID costs one more aggregation and join.
+   * Sets whether the vertex IDs are the labels of the components (default: false). With true,
+   * "component" is the minimal vertex ID of the component, with the type of the vertex IDs,
+   * instead of a pseudo-random `LongType` component ID. It costs one more aggregation and join.
    *
    * @param value
    *   true for the minimal vertex ID

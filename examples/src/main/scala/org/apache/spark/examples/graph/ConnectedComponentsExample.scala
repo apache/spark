@@ -31,9 +31,10 @@ import org.apache.spark.sql.functions.{col, collect_set, count, sort_array}
  * share an email or a phone number. Records that are linked directly or through other records
  * are in the same connected component, so each component is one person.
  *
- * The example shows both kinds of component IDs: the default pseudo-random `LONG` labels, which
- * are enough as a person key in most entity resolution pipelines, and the minimal record ID of
- * each person, which is readable but costs one more aggregation and join.
+ * The example shows both kinds of components: the default pseudo-random `LONG` component IDs,
+ * which are enough as a person key in most entity resolution pipelines, and the record IDs as
+ * labels, i.e. the minimal record ID of each person, which is readable but costs one more
+ * aggregation and join.
  *
  * Run with
  * {{{
@@ -70,12 +71,12 @@ object ConnectedComponentsExample {
     val customers = GraphFrame(records, links)
 
     // One row per record with its component. By default the component is a pseudo-random LONG
-    // label: the same for all the records of a person and distinct between persons. The labels
-    // say nothing about the records, but they are enough as a person key, and they are the
-    // cheapest to compute. With string record IDs, the labels depend on
+    // component ID: the same for all the records of a person and distinct between persons. The
+    // component IDs say nothing about the records, but they are enough as a person key, and they
+    // are the cheapest to compute. With string record IDs, they depend on
     // spark.sql.shuffle.partitions (here the default, 200); with integral IDs they do not.
-    val labels = customers.connectedComponents.run()
-    people(customers, labels).show(truncate = false)
+    val componentIds = customers.connectedComponents.run()
+    people(customers, componentIds).show(truncate = false)
     // +--------------------+-------+--------------------+---------------------------------+
     // |person              |records|systems             |names                            |
     // +--------------------+-------+--------------------+---------------------------------+
@@ -84,7 +85,8 @@ object ConnectedComponentsExample {
     // |-413440551134617612 |2      |[CRM, Shop]         |[Bob Jones, Robert Jones]        |
     // +--------------------+-------+--------------------+---------------------------------+
 
-    // The minimal record ID of each person as the component, with the type of the record IDs.
+    // The record IDs as the labels of the components: the minimal record ID of each person, with
+    // the type of the record IDs.
     val minimalIds = customers.connectedComponents
       .setUseLabelsAsComponents(true)
       .run()

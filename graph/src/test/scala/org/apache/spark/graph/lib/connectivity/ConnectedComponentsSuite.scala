@@ -384,7 +384,7 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
     def numFiles: Int = Option(checkpointDir.list()).map(_.length).getOrElse(0)
 
     // The number of new persisted RDDs and of new checkpoint files that the result keeps.
-    def resultStorage(cc: ConnectedComponents): (Int, Int) = {
+    def resultStorage(cc: ConnectedComponents): (Int, Int) = assertNoPersistedDataLeak {
       val rddsBefore = spark.sparkContext.getPersistentRDDs.keySet.toSet
       val filesBefore = numFiles
       val components = cc.run()
@@ -404,14 +404,11 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
     withSQLConf(GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.LOCAL.toString) {
       assert(
         resultStorage(friends.connectedComponents.setUseLocalCheckpoints(false)) === ((0, 1)))
-      val components = friends.connectedComponents
-        .setIntermediateStorageLevel(StorageLevel.DISK_ONLY)
-        .run()
-      try {
-        val rdd = components.queryExecution.analyzed.asInstanceOf[LogicalRDD].rdd
-        assert(rdd.getStorageLevel === StorageLevel.DISK_ONLY)
-      } finally {
-        GraphCheckpointer.releaseResult(components)
+      withComponents(
+        friends.connectedComponents.setIntermediateStorageLevel(StorageLevel.DISK_ONLY)) {
+        components =>
+          val rdd = components.queryExecution.analyzed.asInstanceOf[LogicalRDD].rdd
+          assert(rdd.getStorageLevel === StorageLevel.DISK_ONLY)
       }
     }
   }
@@ -437,7 +434,7 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
 
   test("job descriptions") {
     val descriptions = jobDescriptions {
-      GraphCheckpointer.releaseResult(chain(50L).connectedComponents.run())
+      withComponents(chain(50L).connectedComponents)(_ => ())
     }
     val phases = descriptions.toSet
     assert(phases.contains("ConnectedComponents: preparing graph"))
@@ -448,8 +445,7 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
     assert(phases.forall(_.startsWith("ConnectedComponents: ")), phases)
 
     val custom = jobDescriptions {
-      GraphCheckpointer.releaseResult(
-        chain(5L).connectedComponents.setJobDescriptionPrefix("my run").run())
+      withComponents(chain(5L).connectedComponents.setJobDescriptionPrefix("my run"))(_ => ())
     }
     assert(custom.forall(_.startsWith("my run: ")), custom)
   }
@@ -458,10 +454,12 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
     val sc = spark.sparkContext
     sc.setJobDescription("caller")
     try {
-      GraphCheckpointer.releaseResult(friends.connectedComponents.run())
+      withComponents(friends.connectedComponents)(_ => ())
       assert(sc.getLocalProperty(SparkContext.SPARK_JOB_DESCRIPTION) === "caller")
-      intercept[Exception] {
-        friends.connectedComponents.setWorkDir("/dev/null/not-a-dir").run()
+      assertNoPersistedDataLeak {
+        intercept[Exception] {
+          friends.connectedComponents.setWorkDir("/dev/null/not-a-dir").run()
+        }
       }
       assert(sc.getLocalProperty(SparkContext.SPARK_JOB_DESCRIPTION) === "caller")
     } finally {
@@ -561,7 +559,9 @@ class ConnectedComponentsSuite extends QueryTest with GraphFrameTestBase {
         assert(dir.list().toSeq === Seq("file"))
       }
       withSQLConf(GraphConf.WORK_DIR.key -> valid) {
-        intercept[Exception](friends.connectedComponents.setWorkDir(invalid).run())
+        assertNoPersistedDataLeak {
+          intercept[Exception](friends.connectedComponents.setWorkDir(invalid).run())
+        }
       }
     }
     intercept[IllegalArgumentException](friends.connectedComponents.setWorkDir(""))
