@@ -641,6 +641,37 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(afterArray.forall(_ != null), "[1] did not go through the thread's writer")
   }
 
+  test("a cast fails a variant past the thread writer's byte limit, and then casts the next") {
+    val large = parse(s"""{"a":"${"x" * 200}"}""")
+    val small = parse("""{"b":[1,2]}""")
+    assert(large.toJson(ZoneOffset.UTC).length > 100)
+    // The thread's writer builds its UTF-8 writer with the JVM's array limit and exposes no way to
+    // lower it, so a 100-byte ChunkedUtf8Writer is set into its private field by reflection to
+    // stand in for that limit, as the test above reads the writer's private fields.
+    val field = classOf[VariantJsonWriter].getDeclaredField("utf8")
+    field.setAccessible(true)
+    val results = new AtomicReference[Try[(Throwable, UTF8String, Boolean)]]()
+    val thread = new Thread(() => results.set(Try {
+      val limited = new ChunkedUtf8Writer(100)
+      field.set(VariantJsonWriter.forCurrentThread(), limited)
+      val e = Try(VariantGet.toJsonUTF8String(large, ZoneOffset.UTC, true)).failed.toOption.orNull
+      val next = VariantGet.toJsonUTF8String(small, ZoneOffset.UTC, true)
+      // The cast went through the limited writer rather than one of its own.
+      (e, next, field.get(VariantJsonWriter.forCurrentThread()) eq limited)
+    }))
+    thread.start()
+    thread.join()
+    val (e, next, usedLimited) = results.get.get
+    assert(usedLimited, "the cast did not use the thread writer's UTF-8 writer")
+    e match {
+      case limit: SparkUnsupportedOperationException =>
+        checkError(limit, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.UTF8_BYTES",
+          sqlState = "54000", parameters = Map("sizeLimit" -> "100"))
+      case other => fail(s"expected JSON_TEXT_SIZE_LIMIT_EXCEEDED, got $other", other)
+    }
+    assert(next == UTF8String.fromString(small.toJson(ZoneOffset.UTC)))
+  }
+
   private def variants: Seq[VariantVal] = {
     val fromJson = Seq(
       "{\"a\":1,\"b\":\"x\u00e9\\\"\\n\",\"c\":[1,2,{\"d\":null}],\"e\":1.5e10," +
