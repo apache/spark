@@ -21,9 +21,9 @@ import org.scalactic.source.Position
 import org.scalatest.Tag
 
 import org.apache.spark.SparkRuntimeException
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, ExpressionSet}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Exists, ExpressionSet, SubExprUtils}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Project}
 import org.apache.spark.sql.catalyst.trees.TreePattern.OUTER_REFERENCE
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.internal.SQLConf
@@ -801,8 +801,8 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       sql(s"SELECT dept, count(*) AS cnt, cnt > 1 AS multi FROM $testTable GROUP BY dept " +
         s"HAVING EXISTS (SELECT 1 FROM VALUES (1), (6) AS s(d) WHERE s.d = $testTable.dept)"),
       Row(1, 2, true) :: Row(6, 1, false) :: Nil)
-    // A HAVING subquery without outer references, under a lateral alias that renames a lateral
-    // alias computed by the Project below it.
+    // An uncorrelated HAVING subquery compared with a lateral alias that renames a lateral alias
+    // computed by the Project below it.
     checkAnswer(
       sql(s"SELECT dept, count(*) AS cnt, cnt + 1 AS c1, c1 AS c2 FROM $testTable GROUP BY dept " +
         "HAVING c2 > (SELECT 2)"),
@@ -818,6 +818,27 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
         s"WHERE EXISTS (SELECT 1 FROM VALUES (1100) AS t(th) WHERE t.th > max($testTable.bonus))")
     }
     assert(e.getCondition == "INVALID_WHERE_CONDITION")
+  }
+
+  test("Outer reference to a grouping expression in a HAVING subquery with lateral column " +
+    "aliases") {
+    // The outer reference `employee.dept * 10` equals the grouping expression that the lateral
+    // alias d10 carries above the Aggregate, so it is pointed at d10. The subquery must then
+    // also record d10 as an outer attribute, so that column pruning keeps d10 when an enclosing
+    // query does not select it.
+    def query(item: String): String =
+      s"SELECT dept FROM (SELECT dept, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
+        s"FROM $testTable GROUP BY dept, dept * 10 HAVING EXISTS " +
+        s"(SELECT 1 FROM VALUES (10), (20) AS s(x) WHERE s.x = $testTable.dept * 10))"
+    // The single-pass analyzer does not point the outer reference at d10, so its plan differs.
+    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      // The nondeterministic item keeps the HAVING Filter above the Project that defines d10.
+      checkAnswer(sql(query("cnt * rand()")), Row(1) :: Row(2) :: Nil)
+      val df = sql(query("cnt > 1"))
+      checkAnswer(df, Row(1) :: Row(2) :: Nil)
+      val exists = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+      assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
+    }
   }
 
   test("Lateral alias chaining") {
