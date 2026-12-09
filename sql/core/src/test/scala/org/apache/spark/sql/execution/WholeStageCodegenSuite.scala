@@ -4101,6 +4101,33 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62527: a filter checks the columns of a conjunct in the order it mentions them") {
+    // Without `spark.sql.optimizer.evaluateNotNullChecksInOrder`, codegen generates the checks
+    // on z and a just before `z + a > 0`, the first conjunct that reads them, in the order in
+    // which it mentions them, not by name. The projection, which `rand()` keeps below the filter,
+    // computes its columns on demand, so a check on the cast's column raises the cast's error.
+    withTempPath { path =>
+      Seq(("bad", None: Option[Int])).toDF("s", "x").write.parquet(path.toString)
+      withTempView("t") {
+        spark.read.parquet(path.toString).createOrReplaceTempView("t")
+        def query(z: String, a: String): String =
+          s"SELECT * FROM (SELECT $z AS z, $a AS a, rand() AS r FROM t) " +
+            "WHERE z IS NOT NULL AND a IS NOT NULL AND z + a > 0"
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+            SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> "false") {
+          // z, which the conjunct mentions first, is NULL, so its check drops the row first.
+          checkAnswer(sql(query(z = "x", a = "CAST(s AS INT)")), Nil)
+          // z is the cast here, so its check, which comes first, raises the cast's error.
+          val e = intercept[SparkNumberFormatException] {
+            sql(query(z = "CAST(s AS INT)", a = "x")).collect()
+          }
+          assert(e.getCondition === "CAST_INVALID_INPUT")
+        }
+      }
+    }
+  }
+
   test("SPARK-60329: a check before a nondeterministic conjunct or a UDF") {
     withTable("r") {
       sql("CREATE TABLE r USING parquet AS " +
