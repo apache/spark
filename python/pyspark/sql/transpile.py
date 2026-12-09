@@ -1212,8 +1212,13 @@ class CatalystTranspiler(AbstractTranspiler):
                     case ast.Mod():
                         if _is_numeric_cat(lc) and _is_numeric_cat(rc):
                             # Python's remainder takes the divisor's sign. `lit(1) *` widens a
-                            # narrow integral operand to int, as the result was before.
-                            result = InternalFunction.mod(lit(1) * left_col, right_col)
+                            # narrow integral operand to int, as the result was before; on a
+                            # float it would also widen FloatType to Double, but NumPy keeps
+                            # float32 % float32 in float32, so series semantics skips it.
+                            widen = not (self._series_semantics and lc == "float")
+                            result = InternalFunction.mod(
+                                lit(1) * left_col if widen else left_col, right_col
+                            )
                             if self._series_semantics:
                                 return result  # a zero divisor gives NULL, as in pandas
                             # Python raises for a zero divisor; `1 % 0` raises under ANSI.

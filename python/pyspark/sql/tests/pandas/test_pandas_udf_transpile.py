@@ -342,6 +342,12 @@ class PandasUDFTranspileSubsetTests(PandasUDFTranspileTestsMixin, ReusedSQLTestC
                 [(-1.0, float("inf")), (1.0, -float("inf")), (-1.0, 1e308), (1.0, -1e308)],
                 DoubleType(),
             ),
+            # NumPy keeps float32 % float32 in float32; widening to double would diverge.
+            (
+                "a float, b float",
+                [(-1e-8, 1.0), (-1.0, 16777218.0), (5.5, 2.0), (None, 2.0)],
+                DoubleType(),
+            ),
         ]
         for dtype, minimum in (
             ("tinyint", -(2**7)),
