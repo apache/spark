@@ -114,6 +114,31 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-61494: a session that does not set the config can read views and call functions " +
+      "that were created with optional references") {
+    // A view and a SQL function capture the config when they are created. A session that sets
+    // the config itself decides for them, see `optional-references.sql`, so this unsets it, which
+    // the golden file cannot do in every test mode: RESET over JDBC keeps the value.
+    withTempView("captured_v") {
+      withUserDefinedFunction("captured_fn" -> true, "captured_table_fn" -> true) {
+        withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
+          sql("CREATE TEMPORARY VIEW captured_v AS SELECT 1 AS id, missing? AS m")
+          sql("CREATE TEMPORARY FUNCTION captured_fn() RETURNS INT RETURN coalesce(missing?, 10)")
+          sql("CREATE TEMPORARY FUNCTION captured_table_fn() RETURNS TABLE (m INT) " +
+            "RETURN SELECT coalesce(missing?, 10)")
+        }
+        assert(!spark.sessionState.conf.contains(SQLConf.OPTIONAL_REFERENCES_ENABLED.key))
+        checkError(
+          exception = intercept[ParseException](sql("SELECT id? FROM captured_v")),
+          condition = "PARSE_SYNTAX_ERROR",
+          parameters = Map("error" -> "'?'", "hint" -> ""))
+        checkAnswer(sql("SELECT * FROM captured_v"), Row(1, null))
+        checkAnswer(sql("SELECT captured_fn()"), Row(10))
+        checkAnswer(sql("SELECT * FROM captured_table_fn()"), Row(10))
+      }
+    }
+  }
+
   test("SPARK-61494: the SQL source of a metric view rejects optional references") {
     withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
       withTable("mv_source") {
