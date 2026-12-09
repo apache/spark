@@ -24,14 +24,12 @@ import scala.collection.mutable
 import org.apache.spark.{Dependency, NarrowDependency, Partition, SparkContext, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, Literal}
-import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, Literal, Or}
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReaderFactory, StorageFilterRequest}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.connector.{StorageFilterImpl, StorageFilterRequestImpl}
 import org.apache.spark.sql.types.BinaryType
 import org.apache.spark.util.ArrayImplicits._
-import org.apache.spark.util.sketch.BloomFilterFolding
 
 /** A split of a [[PerPartitionStorageFilterRDD]], with the partitions of its bloom filters. */
 private class PerPartitionStorageFilterPartition(
@@ -42,14 +40,13 @@ private class PerPartitionStorageFilterPartition(
 
 /**
  * The [[DataSourceRDD]] of a [[BatchScanExec]] with a per-partition bloom filter. The readers of
- * each split get `condition` with the bloom filters of the split's partitions of `blooms` in place
- * of `bloomFilter`, ORed into one. Splits of one key have the same partitions of `blooms`, so a
- * task that reads those splits one after another reads them once.
+ * each split get `condition` once for each bloom filter of the split's partitions of `blooms`, with
+ * that bloom filter in place of `bloomFilter`, and the copies ORed. Splits of one key have the
+ * same partitions of `blooms`, so a task that reads those splits one after another reads them
+ * once.
  *
  * @param bloomPartitions for each split, the partitions of `blooms` that report its key
  * @param bloomOrdinal the position of the bloom filter column in the rows of `blooms`
- * @param foldToFpp the expected false positive probability the bloom filter of a key folds to,
- *                  once those of its partitions of `blooms` are ORed into it
  */
 private class PerPartitionStorageFilterRDD(
     sc: SparkContext,
@@ -64,8 +61,7 @@ private class PerPartitionStorageFilterRDD(
     condition: Expression,
     bloomFilter: Attribute,
     scanOutput: Seq[Attribute],
-    numSkippedSplits: SQLMetric,
-    foldToFpp: Option[Double])
+    numSkippedSplits: SQLMetric)
   extends DataSourceRDD(sc, inputPartitions, partitionReaderFactory, columnarReads, customMetrics,
     None, checkedOutputWidth) {
 
@@ -125,27 +121,18 @@ private class PerPartitionStorageFilterRDD(
           .map(_.getBinary(bloomOrdinal))
           .toSeq
       }
-      merged(bytes).map { bloom =>
-        val filter = condition.transformUp {
-          case a: Attribute if a.exprId == bloomFilter.exprId => Literal(bloom, BinaryType)
-        }
+      // A row passes when one of the bloom filters keeps it, so each gets a copy of `condition`.
+      // With folding, the aggregate folds each to its own size, so they cannot merge into one.
+      Option.when(bytes.nonEmpty) {
+        val filter = bytes.map { bloom =>
+          condition.transformUp {
+            case a: Attribute if a.exprId == bloomFilter.exprId => Literal(bloom, BinaryType)
+          }
+        }.reduce(Or)
         StorageFilterRequestImpl(StorageFilterImpl(filter, scanOutput),
           checkedOutputWidth.isDefined)
       }
     })
-  }
-
-  // The bloom filters in `bytes` ORed into one, then folded to `foldToFpp`. They have the same
-  // size, since the aggregate builds each with the same expected items and bits and folds none.
-  private def merged(bytes: Seq[Array[Byte]]): Option[Array[Byte]] = bytes match {
-    case Seq() => None
-    case Seq(only) if foldToFpp.isEmpty => Some(only)
-    case first +: rest =>
-      val bloom = BloomFilterAggregate.deserialize(first)
-      rest.foreach(b => bloom.mergeInPlace(BloomFilterAggregate.deserialize(b)))
-      val folded = foldToFpp.fold(bloom)(BloomFilterFolding.foldToFpp(bloom, _))
-      // A lone bloom filter that does not fold is `first` already.
-      Some(if (rest.isEmpty && (folded eq bloom)) first else BloomFilterAggregate.serialize(folded))
   }
 }
 

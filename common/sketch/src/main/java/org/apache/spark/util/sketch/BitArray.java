@@ -102,12 +102,29 @@ final class BitArray {
    * to bit `i / 2`. It needs an even number of words.
    */
   BitArray foldPairs() {
-    assert data.length % 2 == 0 : "The number of words must be even";
+    checkEvenNumberOfWords();
     long[] folded = new long[data.length / 2];
     for (int i = 0; i < folded.length; i++) {
       folded[i] = orOfPairs(data[2 * i]) | (orOfPairs(data[2 * i + 1]) << 32);
     }
     return new BitArray(folded);
+  }
+
+  /** The number of set bits of `foldPairs()`, without building it. */
+  long foldedCardinality() {
+    checkEvenNumberOfWords();
+    long count = 0;
+    for (int i = 0; i < data.length; i += 2) {
+      count += Long.bitCount(orOfPairs(data[i]) | (orOfPairs(data[i + 1]) << 32));
+    }
+    return count;
+  }
+
+  // A fold of an odd number of words would drop the last one, and its items with it.
+  private void checkEvenNumberOfWords() {
+    if (data.length % 2 != 0) {
+      throw new IllegalStateException("The number of words must be even: " + data.length);
+    }
   }
 
   // The OR of each pair of adjacent bits of `word`, in its low 32 bits.

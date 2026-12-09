@@ -32,17 +32,18 @@ import org.apache.spark.sql.execution.exchange.{EnsureRequirements, Exchange}
  * where a task reads all the splits of its keys, or where partially clustered distribution
  * spreads or repeats them.
  *
- * Each bloom filter expects an even share of the creation side's items over its partition keys.
- * With an expected false positive probability, it gets the bits that share needs for it, up to
- * the max number of bits. Otherwise, without a row count, it gets an even share of the creation
- * side's bits. With folding on and version 3 bloom filters, a bloom filter with an expected false
- * positive probability gets the bits all the creation side's items need for it instead, up to the
- * max number of bits, and about the number of hash functions that probability needs. The scan
- * folds it to that probability once it holds the items of its key. The scan is planned without
- * its bloom filters when the creation side reports no partition keys, or too few for each share
- * to be within the size threshold of a bloom filter's input. An aggregate this rule keeps reads a
- * creation side that reports its partition keys, so `EnsureRequirements` puts no exchange below
- * it.
+ * Unless it folds, as below, each bloom filter expects an even share of the creation side's items
+ * over its partition keys. With an expected false positive probability, it gets the bits that
+ * share needs for it, up to the max number of bits. Otherwise, without a row count, it gets an
+ * even share of the creation side's bits. With folding on and version 3 bloom filters, a bloom
+ * filter with an expected false positive probability gets the bits all the creation side's items
+ * need for it instead, up to the max number of bits. It gets about the number of hash functions
+ * that probability needs, or those of its share when the share overfills those bits. The
+ * aggregate folds it to that probability once it holds the items of its key. The scan is planned
+ * without its bloom filters when the creation side reports no partition keys, or too few for each
+ * share to be within the size threshold of a bloom filter's input. An aggregate this rule keeps
+ * reads a creation side that reports its partition keys, so `EnsureRequirements` puts no exchange
+ * below it.
  * Rules that look for exchanges at the leaves of a plan rely on that, such as
  * `CoalesceShufflePartitions`.
  *
@@ -100,12 +101,13 @@ case class SizePerPartitionStorageFilters(
       aggregate: SparkPlan,
       sizing: PerPartitionSizing): Option[Expression => BloomFilterAggregate] = {
     partitionKeysOf(aggregate).filter(_ >= sizing.minPartitionKeys).map { keys =>
-      sizing.foldToFpp match {
+      def share(n: Long): Long = Math.ceilDiv(n, keys).max(1L)
+      sizing.fpp match {
         // No partition key has more items than the whole creation side. `sizing.numItems` is its
-        // row count, or an estimate without one. The scan folds the merged result of a key.
-        case Some(fpp) => BloomFilterAggregate.forFolding(_, sizing.numItems, fpp)
-        case None =>
-          def share(n: Long): Long = Math.ceilDiv(n, keys).max(1L)
+        // row count, or an estimate without one. The aggregate folds the result of each key.
+        case Some(fpp) if sizing.folds =>
+          BloomFilterAggregate.forFolding(_, sizing.numItems, share(sizing.numItems), fpp)
+        case _ =>
           BloomFilterAggregate.sized(_, share(sizing.numItems), sizing.numBits.map(share),
             sizing.fpp)
       }

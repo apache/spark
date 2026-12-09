@@ -1170,9 +1170,9 @@ object SQLConf {
         s"not set, it takes the value of ${RUNTIME_BLOOM_FILTER_FPP.key}. With either set, each " +
         "per-partition bloom filter gets the number of bits its share of the expected items " +
         s"needs for that probability, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}. With " +
-        "spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled, each instead starts " +
-        "with the bits of all the expected items, then folds to this probability once it holds " +
-        "the items of its partition key.")
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled and version 3 bloom " +
+        "filters, each instead starts with the bits of all the expected items, then folds to " +
+        "this probability once it holds the items of its partition key.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_FPP)
@@ -1194,11 +1194,14 @@ object SQLConf {
         "expected items of the creation side need for it. They are rounded up to a power of 2 " +
         s"of 64-bit words, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key} rounded down to one, " +
         "and 2^33 bits at most. It gets about the number of hash functions that probability " +
-        "needs. Once it holds all the items of its partition key, the scan folds it into the " +
-        "smallest filter that keeps that probability. So a partition key with more items than " +
-        "its share of the creation side still gets that probability, as long as its items fit " +
-        "in those bits. While the aggregate builds the bloom filters, it holds that many bits " +
-        "for each partition key. It does nothing with version 2 bloom filters " +
+        "needs. When an even share of the expected items overfills those bits, it gets the hash " +
+        "functions of that share instead. Its expected number of items, which sets those hash " +
+        s"functions, is not capped by ${RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key}. Once it holds " +
+        "all the items of its partition key, the aggregate folds it into the smallest filter " +
+        "that keeps that probability. So a partition key with more items than its share of the " +
+        "creation side still gets that probability, as long as its items fit in those bits. " +
+        "While the aggregate builds the bloom filters, it holds that many bits for each " +
+        "partition key. It does nothing with version 2 bloom filters " +
         s"(${LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key}).")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)

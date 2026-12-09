@@ -39,6 +39,9 @@ import org.apache.spark.util.sketch.{BloomFilter, BloomFilterFolding}
  * @param numBitsExpression         The number of bits to use (optional).
  * @param capped                    Whether the max numbers of items and bits of runtime bloom
  *                                  filters cap the filter.
+ * @param foldToFpp                 The expected false positive probability that the result folds
+ *                                  to, see `BloomFilterFolding.foldToFpp`. With it, the filter is
+ *                                  of version 3, the only one that folds.
  */
 case class BloomFilterAggregate(
     child: Expression,
@@ -46,7 +49,8 @@ case class BloomFilterAggregate(
     numBitsExpression: Expression,
     override val mutableAggBufferOffset: Int,
     override val inputAggBufferOffset: Int,
-    capped: Boolean = true)
+    capped: Boolean = true,
+    foldToFpp: Option[Double] = None)
   extends TypedImperativeAggregate[BloomFilter] with TernaryLike[Expression] {
 
   def this(child: Expression, estimatedNumItemsExpression: Expression,
@@ -143,7 +147,7 @@ case class BloomFilterAggregate(
 
   override def prettyName: String = "bloom_filter_agg"
 
-  // `capped` is not a user argument; keep it out of EXPLAIN output.
+  // `capped` and `foldToFpp` are not user arguments, so EXPLAIN leaves them out.
   override protected def stringArgs: Iterator[Any] = super.stringArgs.take(5)
 
   // Mark as lazy so that `estimatedNumItems` is not evaluated during tree transformation.
@@ -182,8 +186,12 @@ case class BloomFilterAggregate(
   }
 
   // Mark as lazy so that the conf is read where the buffers are created.
-  private lazy val version: BloomFilter.Version = BloomFilter.Version.valueOf(
-    "V" + SQLConf.get.getConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION))
+  private lazy val version: BloomFilter.Version = if (foldToFpp.isDefined) {
+    BloomFilter.Version.V3
+  } else {
+    BloomFilter.Version.valueOf(
+      "V" + SQLConf.get.getConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION))
+  }
 
   override def createAggregationBuffer(): BloomFilter = {
     // The seed `BloomFilter.create` uses without one.
@@ -209,7 +217,7 @@ case class BloomFilterAggregate(
       // There's no set bit in the Bloom filter and hence no not-null value is processed.
       return null
     }
-    serialize(buffer)
+    serialize(foldToFpp.fold(buffer)(BloomFilterFolding.foldToFpp(buffer, _)))
   }
 
   override def withNewMutableAggBufferOffset(newOffset: Int): BloomFilterAggregate =
@@ -258,18 +266,25 @@ object BloomFilterAggregate {
       }
 
   /**
-   * A bloom filter aggregate of `child` for at most `numItems` items, whose result is to fold to
-   * `fpp`, see `BloomFilterFolding.foldToFpp`. It gets the bits those items need for `fpp`, as
+   * A bloom filter aggregate of `child` for at most `numItems` items, whose result folds to `fpp`,
+   * see `BloomFilterFolding.foldToFpp`. It gets the bits those items need for `fpp`, as
    * `BloomFilterFolding.foldableNumBits` rounds them within the max number of bits. It gets about
-   * the number of hash functions that `fpp` needs, which a fold keeps.
+   * the number of hash functions that `fpp` needs, which a fold keeps. When `share`, an even share
+   * of the items, overfills those bits for `fpp`, it gets the hash functions of `share` items
+   * instead, as it does without folding.
    */
-  def forFolding(child: Expression, numItems: Long, fpp: Double): BloomFilterAggregate = {
+  def forFolding(
+      child: Expression,
+      numItems: Long,
+      share: Long,
+      fpp: Double): BloomFilterAggregate = {
     // 2^33 bits at most, the largest power of 2 that `serialize` takes.
     val maxNumBits = Math.min(SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS), 1L << 33)
     val numBits = BloomFilterFolding.foldableNumBits(
       BloomFilter.optimalNumOfBits(numItems, fpp), maxNumBits)
-    new BloomFilterAggregate(child, Literal(BloomFilterFolding.numItemsAtFpp(numBits, fpp)),
-      Literal(numBits), 0, 0, capped = false)
+    val expectedNumItems = BloomFilterFolding.numItemsAtFpp(numBits, fpp).max(share)
+    new BloomFilterAggregate(child, Literal(expectedNumItems), Literal(numBits), 0, 0,
+      capped = false, foldToFpp = Some(fpp))
   }
 }
 

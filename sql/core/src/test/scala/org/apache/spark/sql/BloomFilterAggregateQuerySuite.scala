@@ -358,22 +358,45 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
     }
   }
 
+  // A bloom filter aggregate for folding to 0.01, under a max number of bits of `maxNumBits`.
+  private def foldingAggregateOf(
+      numItems: Long,
+      share: Long,
+      maxNumBits: Long = 1L << 26): BloomFilterAggregate =
+    withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> maxNumBits.toString) {
+      BloomFilterAggregate.forFolding(AttributeReference("id", LongType)(), numItems, share, 0.01)
+    }
+
   test("SPARK-62688: a bloom filter aggregate for folding gets the bits its items need, within " +
       "what serialize takes") {
-    val id = AttributeReference("id", LongType)()
-    def aggregateOf(numItems: Long, maxNumBits: Long): BloomFilterAggregate =
-      withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> maxNumBits.toString) {
-        BloomFilterAggregate.forFolding(id, numItems, 0.01)
-      }
     // 9585 bits for 1000 items, rounded up to 256 words.
-    val aggregate = aggregateOf(1000, 1L << 26)
+    val aggregate = foldingAggregateOf(1000, 10)
     assert(aggregate.numBitsExpression == Literal(16384L))
     assert(aggregate.estimatedNumItemsExpression ==
       Literal(BloomFilterFolding.numItemsAtFpp(16384, 0.01)))
     // The max number of items would raise the number of hash functions of a large filter.
     assert(!aggregate.capped)
+    // A share of a million items overfills 2^20 bits at 0.01, so it sets the hash functions.
+    assert(foldingAggregateOf(1L << 30, 1000000, 1L << 20).estimatedNumItemsExpression ==
+      Literal(1000000L))
     // 2^33 bits at most, the largest power of 2 that `serialize` takes.
-    assert(aggregateOf(Long.MaxValue, Long.MaxValue).numBitsExpression == Literal(1L << 33))
+    assert(foldingAggregateOf(Long.MaxValue, 1, Long.MaxValue).numBitsExpression ==
+      Literal(1L << 33))
+  }
+
+  test("SPARK-62688: a bloom filter aggregate for folding builds version 3 bloom filters, " +
+      "whatever the version where it runs, and folds its result") {
+    val aggregate = foldingAggregateOf(1000, 10)
+    val buffer = withSQLConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "2") {
+      aggregate.createAggregationBuffer()
+    }
+    assert(buffer == BloomFilter.create(BloomFilter.Version.V3,
+      BloomFilterFolding.numItemsAtFpp(16384, 0.01), 16384, 0))
+    (0L until 10L).foreach(buffer.putLong)
+    val result =
+      BloomFilterAggregate.deserialize(aggregate.eval(buffer).asInstanceOf[Array[Byte]])
+    // 10 items need far fewer than the 16384 bits it starts with.
+    assert(result.bitSize() < 16384 && result == BloomFilterFolding.foldToFpp(buffer, 0.01))
   }
 
   test("Test that bloom_filter_agg produces a NULL with empty input") {

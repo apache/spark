@@ -37,6 +37,7 @@ class BloomFilterFoldingSuite extends AnyFunSuite { // scalastyle:ignore funsuit
         large.putLong(item)
         small.putLong(item)
       }
+      assert(large.foldedExpectedFpp() == large.folded().expectedFpp())
       val folded = (1 to folds).foldLeft(large)((f, _) => f.folded())
       assert(folded == small, s"$numWords words folded $folds times, k = $numHashFunctions")
     }
@@ -56,15 +57,13 @@ class BloomFilterFoldingSuite extends AnyFunSuite { // scalastyle:ignore funsuit
       assert(folded.bitSize() == 64 || folded.folded().expectedFpp() > fpp, s"$numItems items")
       assert(items.forall(folded.mightContainLong), s"$numItems items")
     }
-  }
-
-  test("foldToFpp stops at the fpp or at an odd number of words, and folds only V3") {
-    val r = new Random(1)
+    // A filter over the fpp does not fold.
     val full = BloomFilter.create(BloomFilter.Version.V3, 100, 1024, 0)
     Seq.fill(1000)(r.nextLong()).foreach(full.putLong)
-    assert(full.expectedFpp() > 0.01)
-    assert(BloomFilterFolding.foldToFpp(full, 0.01) eq full)
+    assert(full.expectedFpp() > fpp && (BloomFilterFolding.foldToFpp(full, fpp) eq full))
+  }
 
+  test("foldToFpp stops at an odd number of words, and folds only V3") {
     // A filter folds while it has an even number of words, so 12 words fold to 3.
     val twelveWords = BloomFilter.create(BloomFilter.Version.V3, 100, 12 * 64, 0)
     twelveWords.putLong(1L)
@@ -72,6 +71,9 @@ class BloomFilterFoldingSuite extends AnyFunSuite { // scalastyle:ignore funsuit
     val oddWords = BloomFilter.create(BloomFilter.Version.V3, 100, 3 * 64, 0)
     oddWords.putLong(1L)
     assert(BloomFilterFolding.foldToFpp(oddWords, 0.5) eq oddWords)
+    // A fold of it would drop its last word.
+    intercept[IllegalStateException](oddWords.asInstanceOf[BloomFilterImplV3].folded())
+    intercept[IllegalStateException](oddWords.asInstanceOf[BloomFilterImplV3].foldedExpectedFpp())
 
     Seq(BloomFilter.Version.V1, BloomFilter.Version.V2).foreach { version =>
       val other = BloomFilter.create(version, 1, 1024, 0)

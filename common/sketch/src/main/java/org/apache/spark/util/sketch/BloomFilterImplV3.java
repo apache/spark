@@ -58,6 +58,16 @@ class BloomFilterImplV3 extends BloomFilterImplV2 {
     return new BloomFilterImplV3(bits.foldPairs(), numHashFunctions, seed);
   }
 
+  /** Whether this filter folds, which needs an even number of words. */
+  boolean canFold() {
+    return bitSize() % (2 * Long.SIZE) == 0;
+  }
+
+  /** The expected false positive probability of `folded()`, without building it. */
+  double foldedExpectedFpp() {
+    return Math.pow((double) bits.foldedCardinality() / (bitSize() / 2), numHashFunctions);
+  }
+
   // The 64-bit hash of an item, from its two 32-bit hashes.
   private static long hash64(HiLoHash inputHash) {
     return ((long) inputHash.hi() << 32) | (inputHash.lo() & 0xffffffffL);

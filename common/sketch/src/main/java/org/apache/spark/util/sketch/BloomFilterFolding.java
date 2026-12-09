@@ -67,12 +67,8 @@ public final class BloomFilterFolding {
     }
     BloomFilterImplV3 result = bloom;
     // A fold never lowers the share of set bits, so the first fold over `fpp` ends the search.
-    while (result.bitSize() % (2 * Long.SIZE) == 0) {
-      BloomFilterImplV3 half = result.folded();
-      if (half.expectedFpp() > fpp) {
-        break;
-      }
-      result = half;
+    while (result.canFold() && result.foldedExpectedFpp() <= fpp) {
+      result = result.folded();
     }
     return result;
   }
