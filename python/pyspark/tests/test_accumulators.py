@@ -70,7 +70,7 @@ class UpdateServerTests(unittest.TestCase):
         client.sendall(self.token.encode("utf-8") + self.updates_message(7))
         self.assertEqual(client.recv(1), b"\x01")
         self.assertEqual(len(self.server_errors), 1)
-        self.assertIsInstance(self.server_errors[0], TimeoutError)
+        self.assertIsInstance(self.server_errors[0], (TimeoutError, socket.timeout))
         self.assertEqual(self.accum.value, 7)
         self.assertEqual(earlier.recv(1), b"")
 
