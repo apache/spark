@@ -28,6 +28,8 @@ import scala.jdk.CollectionConverters._
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.format.converter.ParquetMetadataConverter.NO_FILTER
 import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.json4s.{JBool, JString}
+import org.json4s.jackson.JsonMethods.parse
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{spy, times, verify}
 
@@ -2959,6 +2961,25 @@ class HiveDDLSuite
           Row("View Original Text", "SELECT * FROM (SELECT 1) T", "")
         )
       ))
+    }
+  }
+
+  test("parse_sql carries a Hive serde CTAS with a computed target without creating it") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val target = "IDENTIFIER('default.parse_sql_' || 'serde_ctas')"
+      val name = "default.parse_sql_serde_ctas"
+      val batch =
+        s"""CREATE TABLE $target STORED AS TEXTFILE AS SELECT array(1) AS items;
+           |CREATE TABLE IF NOT EXISTS $target STORED AS TEXTFILE AS SELECT 2 AS other;
+           |SELECT items FROM $name""".stripMargin
+      val json = spark.sql("SELECT parse_sql(:batch, 'ANALYZE')", Map("batch" -> batch))
+        .head().getString(0)
+      val statements = parse(json).children
+      assert(statements.map(_ \ "analyze_success") == List.fill(3)(JBool(true)), json)
+      val dataType = (statements.last \ "select_list")(0) \ "type"
+      assert(dataType \ "element_type" \ "name" == JString("int"))
+      assert(dataType \ "element_nullable" == JBool(false))
+      assert(!spark.catalog.tableExists(name))
     }
   }
 

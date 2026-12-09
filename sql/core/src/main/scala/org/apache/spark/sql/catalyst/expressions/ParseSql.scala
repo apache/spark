@@ -70,10 +70,16 @@ import org.apache.spark.unsafe.types.UTF8String
     `mode` is `PARSE` (default) or `ANALYZE` (case-insensitive). `PARSE` is unresolved and
     does not need a catalog. `ANALYZE` needs an active session; it types selected columns,
     fully qualifies resolved relations and routines, and reports analysis failures as JSON
-    without aborting the batch. Each statement is analyzed against the session as it is,
-    without being executed, so a DECLARE, CREATE, USE, or SET does not affect later
-    statements. A SQL script (`BEGIN ... END`) also lists its nested statements and
-    control-flow conditions in a `statements` array; in `ANALYZE` each sees the script
+    without aborting the batch. Later statements, including those in scripts, see the types
+    of declared variables and the known schemas of created tables and views. DROP removes
+    only these or caller-supplied stand-ins. After IF or CASE only bindings shared by all
+    branches carry forward. Loops and handlers are analyzed without predicting how many times
+    they run. Other effects, including ALTER, USE, SET, and
+    effects of dynamic SQL, are not carried forward. Catalog-only DDL still resolves its
+    source or target against the real catalog.
+    A SQL script (`BEGIN ... END`) lists its SQL statements and control-flow conditions in a
+    `statements` array. Control-only constructs such as `LEAVE`, `ITERATE`, and condition
+    declarations have no entry. In `ANALYZE` each listed statement sees the script
     locals in scope (by block label or FOR variable). Conditions must be a single BOOLEAN
     column, and a simple CASE is checked as `operand = value` per WHEN. `CALL` is analyzed
     but the procedure is not run. A SQL script calling `parse_sql` does not lend it its
@@ -133,7 +139,8 @@ import org.apache.spark.unsafe.types.UTF8String
       * parameter_markers - Optional constant array of `named_struct('name', ..., 'type', ...)`
         entries. The name is `?` for a positional marker or the marker name for a named
         marker. A NULL entry, or a NULL or blank name or type, fails the outer query; a marker
-        that has no entry leaves the statement unresolved.
+        that has no entry leaves the statement unresolved. In `ANALYZE`, a script does not accept
+        positional arguments or a mix of `?` and named markers, even in separate statements.
   """,
   examples = """
     Examples:
@@ -166,10 +173,12 @@ import org.apache.spark.unsafe.types.UTF8String
     DESCRIBE TABLE EXTENDED AS JSON type object), `parameter_markers` (`named` and/or
     `unnamed_count`), and `error` (STANDARD format). Nested error locations are
     statement-relative Unicode code points.
-    A SQL script object also has `statements`: one object of the same shape per nested
+    A SQL script object also has `statements`: one object of the same shape per listed SQL
     statement or condition, ordered by `start` (batch-relative); nested error indexes are
-    relative to that nested statement. ANALYZE sets the script's `analyze_success`
-    only when every nested statement analyzed, and its references are the nested union.
+    relative to that nested statement. In ANALYZE the script succeeds only if its context and
+    marker bindings are valid and every listed statement analyzed. An invalid overlay or
+    script-wide marker error is reported on the script, even when empty, and on each listed
+    statement. The script's references are the nested union.
     Later statements are still processed after a per-statement parse or analysis failure.
     Path-based relations keep `[format, path]` as written. Analysis may still run
     time-travel subqueries, infer file schemas, and call Python UDTF `analyze`.

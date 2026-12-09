@@ -17,6 +17,12 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import java.util.Locale
+
+import org.apache.spark.sql.catalyst.catalog.VariableDefinition
+import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.connector.catalog.Identifier
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.util.LexicalThreadLocal
 
@@ -40,33 +46,32 @@ private[sql] object SuppliedLocalScopeRegistry
   extends LexicalThreadLocal[Seq[SuppliedLocalScope]] {
 
   def create(scopes: Seq[SuppliedLocalScope]): Handle = {
-    if (scopes.isEmpty) createHandle(None) else createHandle(Some(scopes))
+    // The interpreter keys its variable maps by Locale.ROOT-lowercased strings, not by
+    // equalsIgnoreCase (the two disagree, for example, on dotless i).
+    val normalized = if (scopes.isEmpty || SQLConf.get.caseSensitiveAnalysis) scopes else {
+      scopes.map { scope =>
+        SuppliedLocalScope(scope.label.toLowerCase(Locale.ROOT), scope.variables.map {
+          case (name, dataType) => name.toLowerCase(Locale.ROOT) -> dataType
+        })
+      }
+    }
+    createHandle(Option.when(normalized.nonEmpty)(normalized))
   }
 
-  /** The scope and type bound by `nameParts` (one or two parts), if any. */
-  def lookup(
-      nameParts: Seq[String],
-      resolver: (String, String) => Boolean): Option[(SuppliedLocalScope, DataType)] = {
-    lookupNamed(nameParts, resolver, (s: SuppliedLocalScope) => s.variables)
-  }
-
-  private def lookupNamed[T](
-      nameParts: Seq[String],
-      resolver: (String, String) => Boolean,
-      entries: SuppliedLocalScope => Seq[(String, T)]): Option[(SuppliedLocalScope, T)] = {
+  /** Look up a case-normalized name, as in the scripting variable manager. */
+  def lookup(nameParts: Seq[String]): Option[VariableDefinition] = {
     get().flatMap { scopes =>
-      def valueIn(scope: SuppliedLocalScope, name: String): Option[T] =
-        entries(scope).reverseIterator.collectFirst {
-          case (declared, value) if resolver(declared, name) => value
+      def variableIn(scope: SuppliedLocalScope, name: String): Option[VariableDefinition] =
+        scope.variables.reverseIterator.collectFirst {
+          case (`name`, dataType) =>
+            val ident = Identifier.of(Array(scope.label), name)
+            VariableDefinition(ident, "NULL", Literal.create(null, dataType))
         }
       nameParts match {
         case Seq(name) =>
-          scopes.reverseIterator
-            .map(scope => valueIn(scope, name).map(scope -> _))
-            .collectFirst { case Some(found) => found }
+          scopes.reverseIterator.flatMap(variableIn(_, name)).nextOption()
         case Seq(label, name) =>
-          scopes.reverseIterator.find(scope => resolver(scope.label, label))
-            .flatMap(scope => valueIn(scope, name).map(scope -> _))
+          scopes.reverseIterator.find(_.label == label).flatMap(variableIn(_, name))
         case _ => None
       }
     }

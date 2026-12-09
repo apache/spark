@@ -19,9 +19,9 @@ package org.apache.spark.sql.catalyst.analysis
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, SqlScriptingContextManager}
+import org.apache.spark.sql.catalyst.catalog.VariableManager
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
@@ -45,28 +45,27 @@ class ResolveCatalogs(val catalogManager: CatalogManager)
       // We resolve only UnresolvedIdentifiers, and pass on the other nodes
       val resolved = identifiers.map {
         case u @ UnresolvedIdentifier(nameParts, _) =>
-          if (withinLocalVariableScope) {
-            checkLocalVariableDeclaration(c, nameParts)
-            SqlScriptingContextManager.get().flatMap(_.getVariableManager)
-              .getOrElse(throw SparkException.internalError(
-                "Scripting local variable manager should be present in SQL script."))
-              .qualify(nameParts.last)
-          } else {
-            if (withinSuppliedLocalScope) {
-              checkLocalVariableDeclaration(c, nameParts)
+          val local = scriptingVariableManager.map(_.qualify(nameParts.last)).orElse {
+            SuppliedLocalScopeRegistry.get().map { scopes =>
+              val ident = Identifier.of(Array(scopes.last.label), nameParts.last)
+              ResolvedIdentifier(FakeLocalCatalog, ident)
             }
-            val resolvedIdentifier
-            = catalogManager.tempVariableManager.qualify(nameParts.last)
-
-            assertValidSessionVariableNameParts(nameParts, resolvedIdentifier, u.origin)
-            resolvedIdentifier
+          }
+          local match {
+            case Some(resolvedIdentifier) =>
+              checkLocalVariableDeclaration(c, nameParts)
+              resolvedIdentifier
+            case None =>
+              val resolvedIdentifier = catalogManager.tempVariableManager.qualify(nameParts.last)
+              assertValidSessionVariableNameParts(nameParts, resolvedIdentifier, u.origin)
+              resolvedIdentifier
           }
         case plan => plan
       }
       c.copy(names = resolved)
 
     case d @ DropVariable(u @ UnresolvedIdentifier(nameParts, _), _) =>
-      if (withinLocalVariableScope || withinSuppliedLocalScope) {
+      if (scriptingVariableManager.isDefined || SuppliedLocalScopeRegistry.get().isDefined) {
         throw new AnalysisException(
           "UNSUPPORTED_FEATURE.SQL_SCRIPTING_DROP_TEMPORARY_VARIABLE", Map.empty)
       }
@@ -191,17 +190,8 @@ class ResolveCatalogs(val catalogManager: CatalogManager)
     }
   }
 
-  /**
-   * Whether we are within a local variable scope. This is true when we are directly inside a
-   * SQL script and local variable rules apply (unqualified DECLARE only, no OR REPLACE, no DROP).
-   * EXECUTE IMMEDIATE inside a script is not within a local variable scope, since it works
-   * with session variables as if it were outside the script.
-   */
-  private def withinLocalVariableScope: Boolean =
-    SqlScriptingContextManager.get().flatMap(_.getVariableManager).isDefined
-
-  /** A SQL script analyzed without executing it (see [[SuppliedLocalScopeRegistry]]). */
-  private def withinSuppliedLocalScope: Boolean = SuppliedLocalScopeRegistry.get().isDefined
+  private def scriptingVariableManager: Option[VariableManager] =
+    SqlScriptingContextManager.get().flatMap(_.getVariableManager)
 
   private def checkLocalVariableDeclaration(c: CreateVariable, nameParts: Seq[String]): Unit = {
     if (c.replace) {

@@ -35,6 +35,20 @@ import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.LexicalThreadLocal
 
 /**
+ * What analysis knows about a relation. A missing schema would need to be inferred by executing
+ * the DDL; it is distinct from a query's known zero-column schema. A caller supplies only a
+ * schema, while a CREATE statement also identifies the kind of object it creates.
+ */
+private[sql] case class SuppliedRelation(schema: Option[StructType], kind: SuppliedRelation.Kind)
+
+private[sql] object SuppliedRelation {
+  sealed trait Kind
+  case object Unspecified extends Kind
+  case object Table extends Kind
+  case object View extends Kind
+}
+
+/**
  * A lexical registry of schema-only relations supplied by an analysis caller.
  *
  * Supplied names are stored as canonical identities. During lookup, a match
@@ -42,26 +56,24 @@ import org.apache.spark.util.LexicalThreadLocal
  * view, persistent table, or persistent view) for that analysis only.
  */
 private[sql] object SuppliedRelationRegistry
-  extends LexicalThreadLocal[Seq[(Seq[String], StructType)]] {
+  extends LexicalThreadLocal[Seq[(Seq[String], SuppliedRelation)]] {
 
   val IDENTITY_TAG: TreeNodeTag[Seq[String]] =
     TreeNodeTag[Seq[String]]("suppliedRelationIdentity")
 
   /** Install `relations`, whose names must already be [[canonicalize]]d. */
-  def create(relations: Seq[(Seq[String], StructType)]): Handle = {
+  def create(relations: Seq[(Seq[String], SuppliedRelation)]): Handle = {
     if (relations.isEmpty) createHandle(None) else createHandle(Some(relations))
   }
 
   /**
-   * The schema of the supplied relation named `nameParts`. The arguments are by-name, so the name
-   * and the resolver are built only when a registry is installed.
+   * The supplied relation named `nameParts`, even if its schema is unknown. The name and resolver
+   * are evaluated only when a registry is installed.
    */
   def lookup(
       nameParts: => Seq[String],
-      resolver: => ((String, String) => Boolean)): Option[StructType] = {
-    get().flatMap { relations =>
-      SuppliedNames.find(relations, nameParts, resolver)
-    }
+      resolver: => ((String, String) => Boolean)): Option[SuppliedRelation] = {
+    get().flatMap(relations => SuppliedNames.find(relations, nameParts, resolver))
   }
 
   /**

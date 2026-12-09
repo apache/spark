@@ -370,11 +370,14 @@ object AnalysisContext {
    */
   private def withoutSuppliedObjects[A](f: => A): A = {
     // With nothing supplied, the empty handles would install the state that is already in place.
-    if (SuppliedRelationRegistry.get().isEmpty && SuppliedVariableRegistry.get().isEmpty) {
+    if (SuppliedRelationRegistry.get().isEmpty && SuppliedVariableRegistry.get().isEmpty &&
+        SuppliedLocalScopeRegistry.get().isEmpty) {
       f
     } else {
       SuppliedRelationRegistry.create(Nil).runWith {
-        SuppliedVariableRegistry.create(Nil).runWith(f)
+        SuppliedVariableRegistry.create(Nil).runWith {
+          SuppliedLocalScopeRegistry.create(Nil).runWith(f)
+        }
       }
     }
   }
