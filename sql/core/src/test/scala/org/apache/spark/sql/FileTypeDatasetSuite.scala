@@ -113,12 +113,27 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("a FILE does not cast to STRING") {
+  test("a FILE casts to STRING by reading the file") {
+    val df = Seq(FileRecord(1, f2, Seq(f2))).toDF()
+    Seq("true", "false").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        // The file does not exist. FileTypeContentSuite reads files that exist.
+        checkError(
+          exception = intercept[SparkRuntimeException](df.selectExpr("CAST(file AS STRING)")
+            .collect()),
+          condition = "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+          sqlState = Some("22KD1"),
+          parameters = Map("path" -> f2.uri))
+        checkAnswer(df.selectExpr("TRY_CAST(file AS STRING)"), Row(null))
+      }
+    }
+  }
+
+  test("a FILE nested in another type does not cast to STRING") {
     val df = Seq(FileRecord(1, f2, Seq(f2))).toDF()
     Seq("true", "false").foreach { ansi =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
         Seq(
-          ("file", "file", "\"FILE\""),
           ("files", "files", "\"ARRAY<FILE>\""),
           ("named_struct('f', file)", "named_struct(f, file)", "\"STRUCT<f: FILE>\"")
         ).foreach { case (expr, exprSql, srcType) =>

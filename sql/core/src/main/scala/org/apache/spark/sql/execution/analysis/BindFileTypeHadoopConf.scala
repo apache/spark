@@ -1,0 +1,50 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.spark.sql.execution.analysis
+
+import org.apache.spark.broadcast.Broadcast
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreePattern.LOAD_FILE_CONTENT
+import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.util.SerializableConfiguration
+
+/**
+ * Gives the [[LoadFileContent]] expressions of a plan the Hadoop configuration of the session, in
+ * a broadcast, so that a task reads a file with the same file system settings and credentials as
+ * a scan of a table does, including the ones that are not Spark configuration. One broadcast
+ * serves all the expressions of the plan. Expressions that already have a configuration keep it.
+ *
+ * It is a post-hoc resolution rule of the fixed-point analyzer and of the single-pass analyzer.
+ */
+case class BindFileTypeHadoopConf(session: SparkSession) extends Rule[LogicalPlan] {
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (!plan.containsPattern(LOAD_FILE_CONTENT)) {
+      plan
+    } else {
+      lazy val hadoopConf: Broadcast[SerializableConfiguration] =
+        session.sparkContext.broadcast(
+          new SerializableConfiguration(session.sessionState.newHadoopConf()))
+      plan.resolveExpressionsWithPruning(_.containsPattern(LOAD_FILE_CONTENT)) {
+        case load: LoadFileContent if load.hadoopConf.isEmpty =>
+          load.copy(hadoopConf = Some(hadoopConf))
+      }
+    }
+  }
+}

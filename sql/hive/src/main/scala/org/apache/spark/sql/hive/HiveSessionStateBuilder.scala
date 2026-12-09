@@ -34,7 +34,7 @@ import org.apache.spark.sql.classic.{SparkSession, Strategy}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.SparkPlanner
 import org.apache.spark.sql.execution.aggregate.ResolveEncodersInScalaAgg
-import org.apache.spark.sql.execution.analysis.DetectAmbiguousSelfJoin
+import org.apache.spark.sql.execution.analysis.{BindFileTypeHadoopConf, DetectAmbiguousSelfJoin}
 import org.apache.spark.sql.execution.command.CommandCheck
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.v2.TableCapabilityCheck
@@ -100,6 +100,9 @@ class HiveSessionStateBuilder(
     )
 
     override val singlePassPostHocResolutionRules: Seq[Rule[LogicalPlan]] =
+      // First, while the query of a command is still its child: the rules that follow make
+      // commands that hold it in a way that a rule does not reach.
+      BindFileTypeHadoopConf(session) +:
       DetectAmbiguousSelfJoin +:
       ApplyCharTypePadding +:
       new DetermineTableStats(session) +:
@@ -143,6 +146,7 @@ class HiveSessionStateBuilder(
         customResolutionRules
 
     override val postHocResolutionRules: Seq[Rule[LogicalPlan]] =
+      BindFileTypeHadoopConf(session) +:
       DetectAmbiguousSelfJoin +:
         RelationConversions(catalog) +:
         QualifyLocationWithWarehouse(catalog) +:

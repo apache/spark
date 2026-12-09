@@ -60,8 +60,25 @@ import org.apache.spark.annotation.Unstable
  * `approx_count_distinct` and `mode`, are not rejected yet.
  *
  * The fields other than `inline` can be accessed by name, as in `f.uri`, and an absent field is
- * NULL. A FILE casts only to a FILE of unknown mode: a cast to STRING or BINARY, which reads the
- * referenced bytes, is planned. A struct of the fields other than `inline`, in their order, or a
+ * NULL. A FILE casts to a FILE of unknown mode, and to BINARY and STRING, which reads the
+ * referenced bytes when the user writes the cast, with `CAST`, `TRY_CAST` or `Column.cast`. A cast
+ * the analyzer inserts, as for implicit coercion or the assignment to a column, never reads, so
+ * that `concat(f, 'x')` and `f = 'x'` still fail. The bytes are the `inline` bytes when the value
+ * has them, with no read. Otherwise they are the range `[offset, offset + size)` of the file that
+ * `uri` names, or the whole file when `offset` and `size` are absent, read through the Hadoop file
+ * system of the `uri` with the Hadoop configuration of the session. `size` is required when
+ * `offset` is set. A cast fails with `LOAD_FILE_ERROR` if the read fails or the bytes are more
+ * than the largest byte array, 2147483632 bytes, and a `TRY_CAST` gives NULL instead, whatever
+ * `spark.sql.ansi.enabled` is. The cast to STRING does not check that the bytes are UTF-8, as the
+ * cast of a BINARY does not. A FILE inside an array, struct or map does not cast to STRING yet, and
+ * neither does the function form `string(f)` or `binary(f)`, which is not a cast that the user
+ * wrote. The files are read with the Hadoop configuration of the session at the time of the
+ * analysis, so a Dataset that was analyzed before a setting changed keeps the old one. A range
+ * that starts at the beginning of the file and is longer than the file fails with `SHORT_READ`,
+ * and a range that starts after the beginning and ends outside the file fails with
+ * `INVALID_BYTE_RANGE`. A value near the largest size can still fail when a row that holds it is
+ * written, which is not a `LOAD_FILE_ERROR`.
+ * A struct of the fields other than `inline`, in their order, or a
  * variant object casts to a FILE of unknown mode; the value must have a uri. The keys of a
  * variant object name the FILE fields case-insensitively, unlike a cast to a struct: the names of
  * the FILE fields are fixed, so a key such as `URI` can only mean `uri`, and the JSON of file

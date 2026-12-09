@@ -896,6 +896,21 @@ object SQLConf {
       .booleanConf
       .createWithDefaultFunction(() => Utils.isTesting)
 
+  val FILE_TYPE_MAX_BYTES_TO_READ =
+    buildConf("spark.sql.fileType.maxBytesToRead")
+      .internal()
+      .doc("The maximum number of bytes that a cast of a FILE value to BINARY or STRING reads " +
+        "from a file. A larger file fails the cast, or gives NULL for TRY_CAST, before it is " +
+        "read. The value is also capped by the largest byte array that Spark supports, which " +
+        "is the default. The bytes that a FILE value stores inline are not limited.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v > 0 && v <= ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
+        "The value must be positive and at most the largest byte array, " +
+          s"${ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH} bytes.")
+      .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
+
   val EXTENDED_EXPLAIN_PROVIDERS = buildConf("spark.sql.extendedExplainProviders")
     .doc("A comma-separated list of classes that implement the" +
       " org.apache.spark.sql.ExtendedExplainGenerator trait. If provided, Spark will print" +

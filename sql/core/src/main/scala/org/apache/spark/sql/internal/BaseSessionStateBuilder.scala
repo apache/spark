@@ -34,7 +34,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{ColumnarRule, CommandExecutionMode, QueryExecution, SparkOptimizer, SparkPlanner, SparkSqlParser}
 import org.apache.spark.sql.execution.adaptive.AdaptiveRulesHolder
 import org.apache.spark.sql.execution.aggregate.{ResolveEncodersInScalaAgg, ScalaUDAF}
-import org.apache.spark.sql.execution.analysis.DetectAmbiguousSelfJoin
+import org.apache.spark.sql.execution.analysis.{BindFileTypeHadoopConf, DetectAmbiguousSelfJoin}
 import org.apache.spark.sql.execution.command.{CheckViewReferences, CommandCheck}
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.v2.{TableCapabilityCheck, V2SessionCatalog}
@@ -208,6 +208,9 @@ abstract class BaseSessionStateBuilder(
     )
 
     override val singlePassPostHocResolutionRules: Seq[Rule[LogicalPlan]] =
+      // First, while the query of a command is still its child: the rules that follow make
+      // commands that hold it in a way that a rule does not reach.
+      BindFileTypeHadoopConf(session) +:
       DetectAmbiguousSelfJoin +:
       ApplyCharTypePadding +:
       singlePassCustomPostHocResolutionRules
@@ -249,6 +252,7 @@ abstract class BaseSessionStateBuilder(
         customResolutionRules
 
     override val postHocResolutionRules: Seq[Rule[LogicalPlan]] =
+      BindFileTypeHadoopConf(session) +:
       DetectAmbiguousSelfJoin +:
         QualifyLocationWithWarehouse(catalog) +:
         PreprocessTableCreation(catalog) +:

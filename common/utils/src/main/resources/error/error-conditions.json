@@ -6630,6 +6630,54 @@
     ],
     "sqlState" : "42K03"
   },
+  "LOAD_FILE_ERROR" : {
+    "message" : [
+      "Cannot read the content of a FILE value. Use `try_cast(... AS STRING|BINARY)` to get a NULL instead of an error."
+    ],
+    "subClass" : {
+      "CONTENT_TOO_LARGE" : {
+        "message" : [
+          "The file at path <path> has <size> bytes, which exceeds the maximum of <maxBytes> bytes that can be read."
+        ]
+      },
+      "FAILED_TO_READ_FILE" : {
+        "message" : [
+          "Failed to read the file at path <path>. Cause: <cause>."
+        ]
+      },
+      "FILE_NOT_EXISTS" : {
+        "message" : [
+          "The file at path <path> does not exist."
+        ]
+      },
+      "INVALID_BYTE_RANGE" : {
+        "message" : [
+          "The byte range of <length> bytes at offset <offset> lies outside the file at path <path>, whose length is <fileLength> bytes."
+        ]
+      },
+      "INVALID_FILE_REFERENCE" : {
+        "message" : [
+          "The FILE value references no data. It must set `inline` or a non-empty `uri`."
+        ]
+      },
+      "OFFSET_WITHOUT_SIZE" : {
+        "message" : [
+          "The FILE value sets `offset` to <offset> but not `size`. `size` is required whenever `offset` is set, and may be omitted only for a reference to a whole file."
+        ]
+      },
+      "READ_UNAUTHORIZED" : {
+        "message" : [
+          "Not authorized to read the file at path <path>."
+        ]
+      },
+      "SHORT_READ" : {
+        "message" : [
+          "Expected <expectedBytes> bytes at offset <offset> of the file at path <path>, but only <actualBytes> bytes could be read."
+        ]
+      }
+    },
+    "sqlState" : "22KD1"
+  },
   "LOCAL_BLOCK_DATA_NOT_FOUND" : {
     "message" : [
       "Block <blockId> had block metadata but its data was missing from both the memory and disk stores. The block has been removed, so a later read must fetch it from another replica or recompute it."

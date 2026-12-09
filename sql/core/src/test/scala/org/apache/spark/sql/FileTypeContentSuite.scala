@@ -1,0 +1,728 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.spark.sql
+
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+
+import scala.jdk.CollectionConverters._
+
+import org.apache.spark.{SparkRuntimeException, SparkThrowable}
+import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
+import org.apache.spark.sql.execution.ExtendedMode
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.streaming.{StreamTest, Trigger}
+import org.apache.spark.sql.types._
+
+/**
+ * Tests for the cast of a FILE to BINARY and STRING, which reads the bytes of the file: through
+ * the analyzers, the Parquet data source, the code generation modes and streaming.
+ */
+class FileTypeContentSuite extends StreamTest {
+  import testImplicits._
+
+  private val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
+
+  private val digits = "0123456789".getBytes(StandardCharsets.UTF_8)
+
+  private def utf8(s: String): Array[Byte] = s.getBytes(StandardCharsets.UTF_8)
+
+  private def filesDf(refs: (Int, FileRef)*): DataFrame =
+    spark.createDataFrame(refs.map { case (id, f) => Row(id, f) }.asJava, schema)
+
+  private def writeFile(dir: File, name: String, content: Array[Byte]): String = {
+    val file = new File(dir, name)
+    Files.write(file.toPath, content)
+    file.toURI.toString
+  }
+
+  /**
+   * Registers the view `files` over a Parquet table of the references, so that the files are read
+   * by tasks, as they are from a table.
+   */
+  private def withFilesView(refs: (Int, FileRef)*)(body: => Unit): Unit = {
+    withTempPath { dir =>
+      filesDf(refs: _*).write.parquet(dir.getCanonicalPath)
+      withTempView("files") {
+        spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("files")
+        body
+      }
+    }
+  }
+
+  /**
+   * Registers the view `files` over FILE literals, which the single-pass analyzer supports, unlike
+   * a view over a file source. Each row is (id, uri, offset, size).
+   */
+  private def withLiteralFilesView(rows: (Int, String, Option[Long], Option[Long])*)(
+      body: => Unit): Unit = {
+    val selects = rows.map { case (id, uri, offset, size) =>
+      s"SELECT $id AS id, CAST(named_struct('uri', '$uri', " +
+        s"'offset', CAST(${offset.map(_.toString).getOrElse("NULL")} AS BIGINT), " +
+        s"'size', CAST(${size.map(_.toString).getOrElse("NULL")} AS BIGINT), " +
+        "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE) AS f"
+    }
+    withTempView("files") {
+      sql(s"CREATE TEMPORARY VIEW files AS ${selects.mkString(" UNION ALL ")}")
+      body
+    }
+  }
+
+  private def ref(uri: String, offset: java.lang.Long = null, size: java.lang.Long = null)
+    : FileRef = new FileRef(uri, offset, size, null, null)
+
+  // The error of a read reaches the driver wrapped in the exception of the failed job.
+  private def loadError(body: => Any): SparkThrowable = {
+    val e = intercept[Throwable](body)
+    Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).collectFirst {
+      case t: SparkThrowable if Option(t.getCondition).exists(_.startsWith("LOAD_FILE_ERROR")) => t
+    }.getOrElse(fail(s"No LOAD_FILE_ERROR in the chain of $e", e))
+  }
+
+  private def checkLoadError(condition: String, parameters: Map[String, String])(
+      body: => Any): Unit = {
+    checkError(
+      exception = loadError(body),
+      condition = condition,
+      sqlState = Some("22KD1"),
+      parameters = parameters)
+  }
+
+  test("CAST to BINARY and STRING reads the bytes of a file") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      withFilesView((1, ref(uri))) {
+        checkAnswer(
+          sql("SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS BINARY), " +
+            "TRY_CAST(f AS STRING) FROM files"),
+          Row(digits, "0123456789", digits, "0123456789"))
+        // The Column API and the Dataset API build the same cast.
+        checkAnswer(
+          spark.table("files").select(col("f").cast("binary"), col("f").cast(StringType)),
+          Row(digits, "0123456789"))
+      }
+    }
+  }
+
+  test("a range of a file, from the start or at an offset") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      withFilesView(
+        (1, ref(uri, size = 4L)),
+        (2, ref(uri, 0L, 4L)),
+        (3, ref(uri, 3L, 4L)),
+        (4, ref(uri, 10L, 0L)),
+        (5, ref(uri, 3L, 0L))) {
+        checkAnswer(
+          sql("SELECT id, CAST(f AS STRING) FROM files"),
+          Seq(Row(1, "0123"), Row(2, "0123"), Row(3, "3456"), Row(4, ""), Row(5, "")))
+      }
+    }
+  }
+
+  test("an empty file and a NULL FILE") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "empty.bin", Array.empty[Byte])
+      withFilesView((1, ref(uri)), (2, null)) {
+        checkAnswer(
+          sql("SELECT id, CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS STRING) FROM files"),
+          Seq(Row(1, Array.empty[Byte], "", ""), Row(2, null, null, null)))
+      }
+    }
+  }
+
+  test("bytes that are not UTF-8 are kept by the cast to STRING") {
+    val bytes = Array[Byte](0x41, 0xff.toByte, 0xfe.toByte, 0x42)
+    withTempDir { dir =>
+      withFilesView((1, ref(writeFile(dir, "bin", bytes)))) {
+        checkAnswer(sql("SELECT CAST(f AS BINARY) FROM files"), Row(bytes))
+        // The cast to STRING does not validate or change the bytes, as a cast of a BINARY does.
+        checkAnswer(
+          sql("SELECT CAST(CAST(f AS STRING) AS BINARY), " +
+            "is_valid_utf8(CAST(f AS BINARY)), is_valid_utf8(CAST(f AS STRING)) FROM files"),
+          Row(bytes, false, false))
+        checkAnswer(
+          sql("SELECT CAST(f AS STRING) = CAST(CAST(f AS BINARY) AS STRING) FROM files"),
+          Row(true))
+      }
+    }
+  }
+
+  test("the target STRING may have a collation") {
+    withTempDir { dir =>
+      withFilesView((1, ref(writeFile(dir, "a.txt", utf8("Hello"))))) {
+        val df = sql("SELECT CAST(f AS STRING COLLATE UTF8_LCASE) AS s FROM files")
+        assert(df.schema("s").dataType === StringType("UTF8_LCASE"))
+        checkAnswer(df.filter("s = 'hello'"), Row("Hello"))
+      }
+    }
+  }
+
+  test("the inline bytes are returned without reading the uri") {
+    val inline = FileRefInternals.create(
+      "file:///does/not/exist.bin", 3L, 4L, null, null, Array[Byte](1, 2, 3))
+    val empty = FileRefInternals.create("file:///does/not/exist.bin", null, null, null, null,
+      Array.empty[Byte])
+    val inlineOnly = FileRefInternals.create(null, null, null, null, null, Array[Byte](7))
+    withFilesView((1, inline), (2, empty), (3, inlineOnly)) {
+      checkAnswer(
+        sql("SELECT id, CAST(f AS BINARY), TRY_CAST(f AS BINARY) FROM files"),
+        Seq(
+          Row(1, Array[Byte](1, 2, 3), Array[Byte](1, 2, 3)),
+          Row(2, Array.empty[Byte], Array.empty[Byte]),
+          Row(3, Array[Byte](7), Array[Byte](7))))
+      // The inline bytes are not bounded by the maximum size of a file.
+      withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "1") {
+        checkAnswer(sql("SELECT CAST(f AS BINARY) FROM files WHERE id = 1"),
+          Row(Array[Byte](1, 2, 3)))
+      }
+    }
+  }
+
+  test("a failed read throws for CAST, whatever the ANSI mode is, and gives NULL for TRY_CAST") {
+    withTempDir { dir =>
+      val existing = writeFile(dir, "a.txt", digits)
+      val missing = new File(dir, "missing.txt").toURI.toString
+      withFilesView(
+        (1, ref(missing)),
+        (2, ref(existing, offset = 3L)),
+        (3, ref(existing, 8L, 4L)),
+        (4, ref(existing, 0L, 20L)),
+        (5, ref("")),
+        (6, ref(null))) {
+        val expected = Seq(
+          1 -> ("LOAD_FILE_ERROR.FILE_NOT_EXISTS", Map("path" -> missing)),
+          2 -> ("LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE", Map("offset" -> "3")),
+          3 -> ("LOAD_FILE_ERROR.INVALID_BYTE_RANGE",
+            Map("path" -> existing, "offset" -> "8", "length" -> "4", "fileLength" -> "10")),
+          4 -> ("LOAD_FILE_ERROR.SHORT_READ",
+            Map("path" -> existing, "offset" -> "0", "expectedBytes" -> "20",
+              "actualBytes" -> "10")),
+          5 -> ("LOAD_FILE_ERROR.INVALID_FILE_REFERENCE", Map.empty[String, String]),
+          6 -> ("LOAD_FILE_ERROR.INVALID_FILE_REFERENCE", Map.empty[String, String]))
+        Seq("true", "false").foreach { ansi =>
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+            expected.foreach { case (id, (condition, parameters)) =>
+              Seq("BINARY", "STRING").foreach { to =>
+                withClue(s"ansi=$ansi, id=$id, $to: ") {
+                  checkLoadError(condition, parameters) {
+                    sql(s"SELECT CAST(f AS $to) FROM files WHERE id = $id").collect()
+                  }
+                  checkAnswer(sql(s"SELECT TRY_CAST(f AS $to) FROM files WHERE id = $id"),
+                    Row(null))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a file that is larger than the maximum, and a size that is forged") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      val maxBound = Int.MaxValue - 15
+      withFilesView((1, ref(uri)), (2, ref(uri, 0L, 4L)), (3, ref(uri, 0L, maxBound.toLong)),
+        (4, ref(uri, 2L, maxBound.toLong)), (5, ref(uri, 0L, maxBound.toLong + 1))) {
+        withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "9") {
+          checkLoadError("LOAD_FILE_ERROR.CONTENT_TOO_LARGE",
+            Map("path" -> uri, "size" -> "10", "maxBytes" -> "9")) {
+            sql("SELECT CAST(f AS BINARY) FROM files WHERE id = 1").collect()
+          }
+          checkAnswer(sql("SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 1"), Row(null))
+          checkAnswer(sql("SELECT CAST(f AS STRING) FROM files WHERE id = 2"), Row("0123"))
+        }
+        // A size that the file does not have fails when the stream ends or the range is checked,
+        // and never allocates the size.
+        checkLoadError("LOAD_FILE_ERROR.SHORT_READ",
+          Map("path" -> uri, "offset" -> "0", "expectedBytes" -> maxBound.toString,
+            "actualBytes" -> "10")) {
+          sql("SELECT CAST(f AS BINARY) FROM files WHERE id = 3").collect()
+        }
+        checkLoadError("LOAD_FILE_ERROR.INVALID_BYTE_RANGE",
+          Map("path" -> uri, "offset" -> "2", "length" -> maxBound.toString,
+            "fileLength" -> "10")) {
+          sql("SELECT CAST(f AS BINARY) FROM files WHERE id = 4").collect()
+        }
+        // The largest byte array is the upper limit of the configuration.
+        checkLoadError("LOAD_FILE_ERROR.CONTENT_TOO_LARGE",
+          Map("path" -> uri, "size" -> (maxBound.toLong + 1).toString,
+            "maxBytes" -> maxBound.toString)) {
+          sql("SELECT CAST(f AS BINARY) FROM files WHERE id = 5").collect()
+        }
+      }
+    }
+  }
+
+  test("the maximum size is a positive number that is at most the largest byte array") {
+    Seq("0", "-1", (Int.MaxValue - 14L).toString).foreach { value =>
+      intercept[IllegalArgumentException] {
+        spark.conf.set(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key, value)
+      }
+    }
+    assert(spark.conf.get(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ) === (Int.MaxValue - 15).toLong)
+  }
+
+  test("only the rows that are selected are read") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      val missing = new File(dir, "missing.txt").toURI.toString
+      withFilesView((1, ref(uri)), (2, ref(missing)), (3, ref(uri, 0L, 2L))) {
+        checkAnswer(
+          sql("SELECT id, CAST(f AS STRING) FROM files WHERE id != 2"),
+          Seq(Row(1, "0123456789"), Row(3, "01")))
+        checkAnswer(sql("SELECT id FROM files"), Seq(Row(1), Row(2), Row(3)))
+        // A column that is not used does not read.
+        checkAnswer(sql("SELECT id FROM (SELECT id, CAST(f AS STRING) AS s FROM files)"),
+          Seq(Row(1), Row(2), Row(3)))
+      }
+    }
+  }
+
+  test("code generation, whole-stage code generation, adaptive execution and shuffles") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      val missing = new File(dir, "missing.txt").toURI.toString
+      withFilesView((1, ref(uri)), (2, ref(uri, 2L, 3L)), (3, ref(missing)), (4, null)) {
+        val query = "SELECT id, CAST(f AS STRING) AS s, TRY_CAST(f AS BINARY) AS b FROM files"
+        val expected = Seq(
+          Row(1, "0123456789", digits),
+          Row(2, "234", utf8("234")),
+          Row(3, null, null),
+          Row(4, null, null))
+        for (factory <- CodegenObjectFactoryMode.values.toSeq;
+             wholeStage <- Seq("true", "false");
+             aqe <- Seq("true", "false")) {
+          withSQLConf(
+            SQLConf.CODEGEN_FACTORY_MODE.key -> factory.toString,
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+            withClue(s"$factory, whole-stage $wholeStage, aqe $aqe: ") {
+              // The cast to STRING of the missing file fails, so TRY_CAST selects the NULLs.
+              val tryQuery = query.replace("CAST(f AS STRING)", "TRY_CAST(f AS STRING)")
+              checkAnswer(sql(tryQuery), expected)
+              // The read happens after a shuffle, too.
+              checkAnswer(sql(tryQuery).repartition(3, $"id").orderBy("id"), expected)
+              checkAnswer(
+                sql(s"SELECT id, TRY_CAST(f AS STRING) FROM (SELECT * FROM files " +
+                  "DISTRIBUTE BY id) ORDER BY id").select($"id", $"id"),
+                Seq(Row(1, 1), Row(2, 2), Row(3, 3), Row(4, 4)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("the read shows in the plan, and not in the name of the column") {
+    withTempDir { dir =>
+      withFilesView((1, ref(writeFile(dir, "a.txt", digits)))) {
+        val df = sql("SELECT CAST(f AS STRING), CAST(f AS BINARY), TRY_CAST(f AS STRING) " +
+          "FROM files")
+        assert(df.columns.toSeq ===
+          Seq("CAST(f AS STRING)", "CAST(f AS BINARY)", "TRY_CAST(f AS STRING)"))
+        // The name of the column hides the read, and the plan shows it.
+        assert(df.queryExecution.explainString(ExtendedMode)
+          .contains("cast(loadfilecontent(f#"))
+        assert(df.queryExecution.analyzed.expressions
+          .exists(_.exists(_.isInstanceOf[LoadFileContent])))
+        val c = spark.table("files").select(col("f").cast("string"))
+        assert(c.columns.toSeq === Seq("CAST(f AS STRING)"))
+      }
+    }
+  }
+
+  test("a FILE in a local relation is not read while the query is planned") {
+    val missing = new File("/no/such/dir/missing.txt").toURI.toString
+    val df = filesDf((1, ref(missing)), (2, null))
+    Seq("CAST", "TRY_CAST").foreach { cast =>
+      val query = df.selectExpr(s"id", s"$cast(f AS BINARY) AS b")
+      // Optimizing and explaining do not read the file.
+      val optimized = query.queryExecution.optimizedPlan
+      assert(optimized.exists(_.isInstanceOf[LocalRelation]))
+      assert(optimized.expressions.exists(_.exists(_.isInstanceOf[LoadFileContent])))
+      assert(query.queryExecution.explainString(ExtendedMode).contains("loadfilecontent"))
+      query.explain(true)
+      val filtered = query.filter($"b".isNotNull)
+      assert(filtered.queryExecution.optimizedPlan
+        .exists(_.expressions.exists(_.exists(_.isInstanceOf[LoadFileContent]))))
+    }
+    checkLoadError("LOAD_FILE_ERROR.FILE_NOT_EXISTS", Map("path" -> missing)) {
+      df.selectExpr("id", "CAST(f AS BINARY) AS b").collect()
+    }
+    checkAnswer(df.selectExpr("id", "TRY_CAST(f AS BINARY) AS b"),
+      Seq(Row(1, null), Row(2, null)))
+  }
+
+  private def loadsIn(plan: LogicalPlan): Seq[LoadFileContent] = {
+    plan.flatMap { p =>
+      // The inner children are the subqueries, and the query of a command.
+      p.expressions.flatMap(_.collect { case l: LoadFileContent => l }) ++
+        p.innerChildren.flatMap {
+        case q: LogicalPlan => loadsIn(q)
+        case _ => Nil
+      }
+    }
+  }
+
+  private def assertBound(df: DataFrame, expected: Int): Unit = {
+    val loads = loadsIn(df.queryExecution.analyzed)
+    assert(loads.size === expected)
+    assert(loads.forall(_.hadoopConf.isDefined), loads)
+  }
+
+  test("the Hadoop configuration of the session is bound, also in subqueries") {
+    withTempDir { dir =>
+      withFilesView((1, ref(writeFile(dir, "a.txt", digits)))) {
+        val df = sql("SELECT CAST(f AS STRING), CAST(f AS BINARY), " +
+          "(SELECT max(CAST(f AS STRING)) FROM files) FROM files")
+        assertBound(df, 3)
+        val outer = df.queryExecution.analyzed.expressions.flatMap(_.collect {
+          case l: LoadFileContent => l
+        })
+        // One broadcast serves the plan of the analysis. A subquery is analyzed on its own.
+        assert(outer.size === 2)
+        assert(outer.map(_.hadoopConf.get.id).distinct.size === 1)
+        // Plans that differ in the broadcast only are the same plan.
+        assert(outer.head.canonicalized === outer.head.copy(hadoopConf = None).canonicalized)
+        df.collect()
+      }
+    }
+  }
+
+  test("the Hadoop configuration is bound in the query of a command") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      withLiteralFilesView((1, uri, None, None), (2, uri, Some(2L), Some(3L))) {
+        withTable("ctas", "ins") {
+          assertBound(
+            sql("CREATE TABLE ctas USING parquet AS SELECT id, CAST(f AS STRING) AS s FROM files"),
+            1)
+          checkAnswer(sql("SELECT * FROM ctas"), Seq(Row(1, "0123456789"), Row(2, "234")))
+
+          sql("CREATE TABLE ins (id INT, b BINARY) USING parquet")
+          assertBound(sql("INSERT INTO ins SELECT id, CAST(f AS BINARY) FROM files"), 1)
+          assertBound(sql("INSERT OVERWRITE ins SELECT id, TRY_CAST(f AS BINARY) FROM files"), 1)
+          checkAnswer(sql("SELECT * FROM ins"), Seq(Row(1, digits), Row(2, utf8("234"))))
+
+          withTempPath { out =>
+            assertBound(
+              sql(s"INSERT OVERWRITE DIRECTORY '${out.getCanonicalPath}' USING parquet " +
+                "SELECT id, CAST(f AS STRING) AS s FROM files"),
+              1)
+            checkAnswer(spark.read.parquet(out.getCanonicalPath),
+              Seq(Row(1, "0123456789"), Row(2, "234")))
+          }
+        }
+      }
+    }
+  }
+
+  test("a cast that the analyzer inserts does not read the file") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      withLiteralFilesView((1, uri, None, None)) {
+        withTable("strings") {
+          sql("CREATE TABLE strings (s STRING) USING parquet")
+          val file = "\"FILE\""
+          val fragments = Map(
+            "SELECT f FROM files UNION ALL SELECT 'x'" ->
+              "SELECT f FROM files UNION ALL SELECT 'x'",
+            "SELECT concat(f, 'x') FROM files" ->
+              "concat(f, 'x')",
+            "SELECT f = 'x' FROM files" ->
+              "f = 'x'",
+            "SELECT f IN ('a', 'b') FROM files" ->
+              "IN ('a', 'b')",
+            "SELECT coalesce(f, 'x') FROM files" ->
+              "coalesce(f, 'x')",
+            "SELECT CASE WHEN id = 1 THEN f ELSE 'x' END FROM files" ->
+              "CASE WHEN id = 1 THEN f ELSE 'x' END",
+            "SELECT upper(f) FROM files" ->
+              "upper(f)",
+            "SELECT string(f) FROM files" ->
+              "string(f)",
+            "SELECT binary(f) FROM files" ->
+              "binary(f)")
+          val queries = Seq(
+            ("SELECT concat(f, 'x') FROM files", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+              Map("inputSql" -> "\"f\"", "inputType" -> file, "paramIndex" -> "first",
+                "requiredType" -> "(\"STRING\" or \"BINARY\" or \"ARRAY\")",
+                "sqlExpr" -> "\"concat(f, x)\"")),
+            ("SELECT f = 'x' FROM files", "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+              Map("left" -> file, "right" -> "\"STRING\"", "sqlExpr" -> "\"(f = x)\"")),
+            ("SELECT f IN ('a', 'b') FROM files", "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+              Map("dataType" -> "[\"FILE\", \"STRING\", \"STRING\"]",
+                "functionName" -> "`in`", "sqlExpr" -> "\"(f IN (a, b))\"")),
+            ("SELECT coalesce(f, 'x') FROM files", "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+              Map("dataType" -> "(\"FILE\" or \"STRING\")", "functionName" -> "`coalesce`",
+                "sqlExpr" -> "\"coalesce(f, x)\"")),
+            ("SELECT CASE WHEN id = 1 THEN f ELSE 'x' END FROM files",
+              "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+              Map("dataType" -> "[\"FILE\", \"STRING\"]", "functionName" -> "`casewhen`",
+                "sqlExpr" -> "\"CASE WHEN (id = 1) THEN f ELSE x END\"")),
+            ("SELECT f FROM files UNION ALL SELECT 'x'", "INCOMPATIBLE_COLUMN_TYPE",
+              Map("tableOrdinalNumber" -> "second", "columnOrdinalNumber" -> "first",
+                "dataType1" -> "\"STRING\"", "dataType2" -> file, "operator" -> "UNION",
+                "hint" -> "")),
+            ("SELECT upper(f) FROM files", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+              Map("inputSql" -> "\"f\"", "inputType" -> file, "paramIndex" -> "first",
+                "requiredType" -> "\"STRING\"", "sqlExpr" -> "\"upper(f)\"")),
+            // The functions that are named like a type are not a cast that the user wrote.
+            ("SELECT string(f) FROM files", "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+              Map("sqlExpr" -> "\"f\"", "srcType" -> file, "targetType" -> "\"STRING\"")),
+            ("SELECT binary(f) FROM files", "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+              Map("sqlExpr" -> "\"f\"", "srcType" -> file, "targetType" -> "\"BINARY\"")),
+            ("INSERT INTO strings SELECT f FROM files",
+              "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
+              Map("tableName" -> "`spark_catalog`.`default`.`strings`", "colName" -> "`s`",
+                "srcType" -> file, "targetType" -> "\"STRING\"")))
+          Seq("false", "true").foreach { singlePass =>
+            withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+              // The single-pass analyzer does not support INSERT yet.
+              val supported = queries.filter { case (q, _, _) =>
+                singlePass == "false" || !q.startsWith("INSERT")
+              }
+              supported.foreach { case (query, condition, parameters) =>
+                withClue(s"single-pass $singlePass: $query: ") {
+                  val e = intercept[AnalysisException](sql(query))
+                  // The fragment of the query that the error points at.
+                  val context = fragments.get(query).map { fragment =>
+                    val start = query.indexOf(fragment)
+                    ExpectedContext(fragment, start, start + fragment.length - 1)
+                  }.toArray
+                  checkError(e, condition, parameters = parameters, queryContext = context)
+                }
+              }
+            }
+          }
+          assert(sql("SELECT * FROM strings").isEmpty)
+        }
+      }
+    }
+  }
+
+  test("a FILE in another type keeps failing to cast to STRING") {
+    withTempDir { dir =>
+      withLiteralFilesView((1, writeFile(dir, "a.txt", digits), None, None)) {
+        Seq("false", "true").foreach { singlePass =>
+          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+            Seq(
+              "SELECT CAST(array(f) AS STRING) FROM files",
+              "SELECT CAST(array(f) AS ARRAY<STRING>) FROM files",
+              "SELECT CAST(named_struct('x', f) AS STRING) FROM files",
+              "SELECT CAST(named_struct('x', f) AS STRUCT<x: STRING>) FROM files",
+              "SELECT CAST(map('k', f) AS MAP<STRING, STRING>) FROM files",
+              "SELECT CAST(map('k', f) AS MAP<STRING, BINARY>) FROM files").foreach { query =>
+              withClue(s"single-pass $singlePass: $query: ") {
+                val e = intercept[AnalysisException](sql(query))
+                assert(e.getCondition.startsWith("DATATYPE_MISMATCH"))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("the cast gives the same plan and answer in the fixed-point and single-pass analyzers") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      withLiteralFilesView((1, uri, None, None), (2, uri, Some(2L), Some(3L))) {
+        val query = "SELECT CAST(f AS STRING) AS s, TRY_CAST(f AS BINARY) AS b, " +
+          "CAST(f AS BINARY) AS cb FROM files ORDER BY id"
+        val configs = Seq(
+          Seq(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"),
+          Seq(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true"),
+          Seq(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true"))
+        configs.foreach { confs =>
+          withSQLConf(confs: _*) {
+            withClue(s"$confs: ") {
+              Seq("true", "false").foreach { ansi =>
+                withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+                  val df = sql(query)
+                  assert(df.columns.toSeq ===
+                    Seq("s", "b", "cb"))
+                  // checkAnswer needs operators that the single-pass analyzer does not support yet.
+                  val rows = df.collect()
+                  assert(rows.length === 2)
+                  assert(rows(0).getString(0) === "0123456789")
+                  assert(rows(0).getAs[Array[Byte]](1) === digits)
+                  assert(rows(0).getAs[Array[Byte]](2) === digits)
+                  assert(rows(1).getString(0) === "234")
+                  assert(rows(1).getAs[Array[Byte]](1) === utf8("234"))
+                  assert(rows(1).getAs[Array[Byte]](2) === utf8("234"))
+                  val named = sql("SELECT CAST(f AS STRING), CAST(f AS BINARY) FROM files")
+                  assert(named.columns.toSeq === Seq("CAST(f AS STRING)", "CAST(f AS BINARY)"))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a FILE column that holds the value of a view or of a subquery") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      withFilesView((1, ref(uri, 1L, 3L))) {
+        withTempView("v") {
+          sql("CREATE TEMPORARY VIEW v AS SELECT id, CAST(f AS STRING) AS s FROM files")
+          checkAnswer(sql("SELECT s FROM v"), Row("123"))
+          checkAnswer(sql("SELECT (SELECT CAST(f AS STRING) FROM files WHERE id = 1)"),
+            Row("123"))
+          checkAnswer(
+            sql("SELECT id FROM files WHERE CAST(f AS STRING) = '123'"), Row(1))
+        }
+        // A persistent view is analyzed again each time it is read.
+        withView("pv") {
+          withTempPath { path =>
+            filesDf((1, ref(uri, 0L, 2L))).write.parquet(path.getCanonicalPath)
+            sql(s"CREATE VIEW pv AS SELECT CAST(f AS STRING) AS s " +
+              s"FROM parquet.`${path.getCanonicalPath}`")
+            checkAnswer(sql("SELECT s FROM pv"), Row("01"))
+            checkAnswer(sql("SELECT s FROM pv"), Row("01"))
+          }
+        }
+      }
+    }
+  }
+
+  test("a DataFrame of references and a Dataset of FileRef") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      val local = filesDf((1, ref(uri)), (2, ref(uri, 5L, 2L)), (3, null))
+      // A local relation is read when it is planned, with the same configuration.
+      checkAnswer(local.select($"id", $"f".cast("string")),
+        Seq(Row(1, "0123456789"), Row(2, "56"), Row(3, null)))
+      checkAnswer(local.repartition(2).select($"id", $"f".cast("binary")),
+        Seq(Row(1, digits), Row(2, utf8("56")), Row(3, null)))
+      val ds = Seq(ref(uri), ref(uri, 1L, 1L)).toDS()
+      checkAnswer(ds.select($"value".cast("string")), Seq(Row("0123456789"), Row("1")))
+      checkAnswer(ds.select($"value".try_cast("string")), Seq(Row("0123456789"), Row("1")))
+    }
+  }
+
+  test("a FILE of any mode casts") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      withTempView("v") {
+        sql(s"CREATE TEMPORARY VIEW v AS SELECT CAST(named_struct('uri', '$uri', " +
+          "'offset', CAST(NULL AS BIGINT), 'size', 4L, 'content_type', CAST(NULL AS STRING), " +
+          "'checksum', CAST(NULL AS STRING)) AS FILE) AS f")
+        // The literal is a FILE of unknown mode and the cast of a literal is not folded away.
+        checkAnswer(sql("SELECT CAST(f AS STRING) FROM v"), Row("0123"))
+        checkAnswer(sql("SELECT CAST(f AS BINARY) FROM v"), Row(utf8("0123")))
+        assert(sql("SELECT CAST(f AS BINARY) FROM v").queryExecution.optimizedPlan
+          .expressions.exists(_.exists(_.isInstanceOf[LoadFileContent])))
+        withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+          "org.apache.spark.sql.catalyst.optimizer.ConstantFolding") {
+          checkAnswer(sql("SELECT CAST(f AS STRING) FROM v"), Row("0123"))
+        }
+      }
+    }
+  }
+
+  test("the FILE type disabled") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      val df = filesDf((1, ref(uri)))
+      withFilesView((1, ref(uri))) {
+        withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+          // A FILE column of a table cannot be created without the type, and the cast of a column
+          // that exists is not a cast of bytes: the rule does nothing.
+          checkError(
+            exception = intercept[AnalysisException](sql("SELECT CAST(f AS STRING) FROM files")),
+            condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+            parameters = Map(
+              "sqlExpr" -> "\"CAST(f AS STRING)\"",
+              "srcType" -> "\"FILE EXTERNAL\"",
+              "targetType" -> "\"STRING\""),
+            queryContext = Array(ExpectedContext("CAST(f AS STRING)", 7, 23)))
+          val literal = "SELECT CAST(CAST(named_struct('uri', 'x', " +
+            "'offset', CAST(NULL AS BIGINT), 'size', CAST(NULL AS BIGINT), " +
+            "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) " +
+            "AS FILE) AS STRING)"
+          val fileStart = literal.indexOf("FILE")
+          checkError(
+            exception = intercept[AnalysisException](sql(literal)),
+            condition = "UNSUPPORTED_DATATYPE",
+            sqlState = Some("0A000"),
+            parameters = Map("typeName" -> "\"FILE\""),
+            queryContext = Array(ExpectedContext("FILE", fileStart, fileStart + 3)))
+        }
+        // With the type enabled again, the same query reads the file.
+        checkAnswer(sql("SELECT CAST(f AS STRING) FROM files"), Row("0123456789"))
+        checkAnswer(df.select($"f".cast("string")), Row("0123456789"))
+      }
+    }
+  }
+
+  test("streaming: a micro-batch query that casts a FILE") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      val missing = new File(dir, "missing.txt").toURI.toString
+      val inputData = MemoryStream[FileRef]
+      val result = inputData.toDF().select(
+        $"value".cast("string").as("s"))
+      testStream(result)(
+        AddData(inputData, ref(uri), ref(uri, 2L, 3L)),
+        CheckAnswer("0123456789", "234"),
+        AddData(inputData, null),
+        CheckAnswer("0123456789", "234", null),
+        // The next batch fails, as the file does not exist.
+        AddData(inputData, ref(missing)),
+        ExpectFailure[SparkRuntimeException] { e =>
+          assert(e.asInstanceOf[SparkRuntimeException].getCondition ===
+            "LOAD_FILE_ERROR.FILE_NOT_EXISTS")
+        })
+    }
+  }
+
+  test("streaming: TRY_CAST, and the maximum size that changes between batches") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      val missing = new File(dir, "missing.txt").toURI.toString
+      val inputData = MemoryStream[FileRef]
+      val result = inputData.toDF().select($"value".try_cast("binary").as("b"))
+      testStream(result)(
+        AddData(inputData, ref(uri), ref(missing)),
+        CheckAnswer(digits, null),
+        StopStream,
+        // A restart reads the new configuration, which fails the read.
+        StartStream(Trigger.AvailableNow(),
+          additionalConfs = Map(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "5")),
+        AddData(inputData, ref(uri)),
+        CheckNewAnswer(null: Array[Byte]),
+        StopStream,
+        StartStream(Trigger.AvailableNow(),
+          additionalConfs = Map(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key ->
+            SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.defaultValueString)),
+        AddData(inputData, ref(uri)),
+        CheckNewAnswer(digits))
+    }
+  }
+}

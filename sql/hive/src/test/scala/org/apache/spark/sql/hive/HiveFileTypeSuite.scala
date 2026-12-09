@@ -53,6 +53,38 @@ class HiveFileTypeSuite extends QueryTest with TestHiveSingleton {
         "format" -> "Hive"))
   }
 
+  test("the cast of a FILE to BINARY and STRING is bound in Hive commands") {
+    withTempDir { dir =>
+      val path = new java.io.File(dir, "a.txt")
+      java.nio.file.Files.write(path.toPath, "abc".getBytes("UTF-8"))
+      val schema = new StructType().add("id", IntegerType).add("c", FileType.external)
+      spark.createDataFrame(
+        spark.sparkContext.parallelize(Seq(Row(1, new FileRef(path.toURI.toString, null, null,
+          null, null))), 1), schema).createOrReplaceTempView("refs")
+      try {
+        withTable("hive_ctas", "hive_ins") {
+          // The Hive commands hold the query out of reach of a rule that runs after them.
+          val ctas = sql("CREATE TABLE hive_ctas STORED AS PARQUET AS " +
+            "SELECT id, CAST(c AS STRING) AS s FROM refs")
+          val loads = ctas.queryExecution.analyzed.flatMap(_.innerChildren).flatMap {
+            case q: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan =>
+              q.flatMap(_.expressions).flatMap(_.collect {
+                case l: org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent => l
+              })
+            case _ => Nil
+          }
+          assert(loads.nonEmpty && loads.forall(_.hadoopConf.isDefined))
+          checkAnswer(spark.table("hive_ctas"), Row(1, "abc"))
+          sql("CREATE TABLE hive_ins (id INT, b BINARY) STORED AS PARQUET")
+          sql("INSERT INTO hive_ins SELECT id, CAST(c AS BINARY) FROM refs")
+          checkAnswer(spark.table("hive_ins"), Row(1, "abc".getBytes("UTF-8")))
+        }
+      } finally {
+        spark.catalog.dropTempView("refs")
+      }
+    }
+  }
+
   test("a data source Parquet table in the Hive catalog stores FILE") {
     withSource {
       withTable("t") {

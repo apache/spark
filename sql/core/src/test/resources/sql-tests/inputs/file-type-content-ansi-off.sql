@@ -1,0 +1,5 @@
+-- The same queries with ANSI mode off. A CAST that fails to read throws in this mode, too.
+--SET spark.sql.ansi.enabled=false
+--SET spark.sql.codegen.wholeStage = true
+--SET spark.sql.adaptive.enabled = false
+--IMPORT file-type-content.sql
