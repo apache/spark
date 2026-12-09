@@ -115,7 +115,12 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     // compare with a column other than the watermark, or have a term that the solver cannot read
     // or evaluate.
     assert(find(left + left < right + 10) === None)
-    assert(find(Between(right, left + left - 10, left + 10)) === None)
+    val between = Between(right, left + left - 10, 100)
+    assert(find(between) === None)
+    assert(StreamingJoinHelper.getStateValueWatermark(
+      AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
+      Some(between), Some(1000000L), inexactTermsAsExact = false,
+      seesThroughUnixTimeFunctions = true) === None)
     assert(find(left + left - left > right) === None)
     assert(find(left + left + right > 100) === None)
     assert(find(left + left > rightKey + 10) === None)
@@ -150,6 +155,16 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     // The first repeated column, reading the smaller side before the greater one.
     val bothRepeated = left + left > right + right + 10
     assert(find(bothRepeated) === Some((bothRepeated, rightTime)))
+    // Through a unix time function, the search follows the solver's rules for them: without
+    // them, as for a checkpoint written before they existed, the terms are not read at all.
+    val throughUnixSeconds =
+      UnixSeconds(leftTime) + UnixSeconds(leftTime) > UnixSeconds(rightTime) + 10
+    Seq(true -> Some((throughUnixSeconds, leftTime)), false -> None).foreach {
+      case (seesThrough, expected) =>
+        assert(StreamingJoinHelper.findComparisonWithRepeatedColumn(
+          AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
+          Some(throughUnixSeconds), seesThrough) === expected, s"seesThrough=$seesThrough")
+    }
     // The first comparison that writing each column once makes give a cutoff.
     val boundedFromBelow = left + left > right + 10
     assert(find(left + left < right + 100 && boundedFromBelow) ===
