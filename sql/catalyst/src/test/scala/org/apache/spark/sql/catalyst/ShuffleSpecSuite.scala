@@ -116,7 +116,6 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     assert(unbucketed.reducers(unbucketed).isEmpty)
   }
 
-
   test("SPARK-59289: createShuffleSpec keeps a member that only satisfies after a projection") {
     val a = AttributeReference("a", IntegerType)()
     val b = AttributeReference("b", IntegerType)()

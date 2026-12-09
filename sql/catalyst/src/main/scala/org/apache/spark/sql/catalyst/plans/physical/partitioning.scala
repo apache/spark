@@ -1237,12 +1237,6 @@ case class KeyedPartitioning(
       // drops that position where another expression maps. Project onto the positions either
       // form covers instead.
       val joinKeyPositions = result.keyPositions.map(_.nonEmpty).zipWithIndex.filter(_._1).map(_._2)
-      // A marked claim is never projected. The claim says the undeclared rows sit at
-      // `hash(key) % numPartitions` over *these* keys in *this* order, and both halves of the
-      // projection below can break it: narrowing loses co-location, and `toGrouped` sorts it,
-      // which can change undeclared rows' partition indices. Plain regrouping retains clustering
-      // but loses routing, so its result cannot be a shuffle template.
-      //
       // What the unprojected spec is good for depends on the layout. Where every partition
       // expression covers a clustering key, so the projection would only have re-sorted, the spec
       // is usable and is what a consumer is offered: the other child is laid out on the keys in the
@@ -1254,9 +1248,7 @@ case class KeyedPartitioning(
       // either. An expression that *is* a cluster key is the identity form, which cannot serve as
       // a template but does pair as it stands through `isKeyCompatible`'s identity clause,
       // unless it is a transform `canPairAsItsKey` refuses.
-      if (mayContainUnknownPartitionKeys) {
-        return result
-      }
+      //
       // No position covers a cluster key, so there is nothing to project onto. Projecting onto
       // none would coalesce every partition into one, which is never the answer, and it is the
       // same refusal `EnsureRequirements.resolveKeyedPartitioning` makes for its own caller.
@@ -1267,23 +1259,7 @@ case class KeyedPartitioning(
       if (joinKeyPositions.isEmpty && expressions.nonEmpty) {
         return result
       }
-      // If allowing cluster keys to be a subset of partition keys, create a new
-      // `KeyedPartitioning` grouped on the cluster keys, and use that as
-      // the returned shuffle spec.
-      // `toGrouped` sorts the keys the same way `GroupPartitionsExec` does (both sort with
-      // `KeyedPartitioning.groupedKeyRowOrdering`). Otherwise, when only the keyed side is
-      // grouped and the other side is re-shuffled using this spec, the two `KeyedPartitioning`s
-      // carry the same keys in a different order and `PartitioningCollection.fromPartitionings`
-      // rejects them.
-      val projectedPartitioning = project(joinKeyPositions).toGrouped
-      // Report a projection only where it changed something, so that `joinKeyPositions.isEmpty`
-      // means "this is the child's own layout" (see the `@param`).
-      if (projectedPartitioning == this) {
-        result
-      } else {
-        result.copy(
-          partitioning = projectedPartitioning, joinKeyPositions = Some(joinKeyPositions))
-      }
+      result.projectedOnto(joinKeyPositions).getOrElse(result)
     } else {
       result
     }
@@ -2422,11 +2398,12 @@ case class KeyedShuffleSpec(
       // `toGrouped` dedups and sorts the keys, which is also how `GroupPartitionsExec` lays them
       // out. The deduplication gives `rank` the partition count the grouping delivers, and
       // sorting makes the equality check below compare against the sorted layout the spec was
-      // built on, so a projection that changes nothing stays unprojected. A projected spec is
-      // never a shuffle template: `pairedProjections` is its only producer and
-      // `checkKeyGroupCompatible` its only consumer, and a pair with a projection always takes
-      // that branch's push path, which aligns both grouping nodes on the merged keys it computes
-      // itself.
+      // built on, so a projection that changes nothing stays unprojected. Where
+      // `createShuffleSpec` builds the spec, the sort also keeps it a shuffle template: the
+      // other side of a one-side shuffle is laid out on exactly these keys, and a differing
+      // order is rejected by `PartitioningCollection.fromPartitionings`. A spec that
+      // `pairedProjections` builds is never a template: its pair takes the push path, which
+      // aligns both grouping nodes on the merged keys it computes itself.
       val projected = partitioning.project(positions).toGrouped
       if (projected == partitioning) {
         Some(this)
