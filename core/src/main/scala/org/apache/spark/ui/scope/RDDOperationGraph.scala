@@ -149,27 +149,23 @@ private[spark] object RDDOperationGraph extends Logging {
     // double the subtree below a cluster at every level of a long chain. The application can
     // also set scope ids through the spark.rdd.scope local property, so an id can repeat in a
     // nesting chain, nest under different parents, or nest in opposite orders in different RDDs.
-    // Such ids would make the cluster graph cyclic. A cyclic graph or a repeated subtree
-    // overflows the stack or the heap when the clusters are traversed.
+    // Such ids can make the cluster graph cyclic or give a cluster several parents. A cyclic
+    // graph or a repeated subtree overflows the stack or the heap when the clusters are
+    // traversed.
+    // A cluster gets a parent only when it has none yet, and the outermost cluster of an RDD
+    // is attached before the nestings of its chain. So a cluster that is a parent, and every
+    // ancestor of it, already has a parent, and a cluster without one cannot be among them.
     // A cluster directly below the stage cluster has the parent None, because a scope id can
     // equal the id of the stage cluster.
     val parentOf = new mutable.HashMap[String, Option[String]]()
-
-    def isAncestor(ancestorId: String, clusterId: String): Boolean = {
-      var current: Option[String] = Some(clusterId)
-      while (current.exists(_ != ancestorId)) {
-        current = parentOf.getOrElse(current.get, None)
-      }
-      current.isDefined
-    }
 
     def warnIgnored(cluster: RDDOperationCluster): Unit = {
       if (warnedClusterIds.add(cluster.id)) {
         logWarning(log"Ignoring the nesting of RDD operation scope " +
           log"${MDC(RDD_SCOPE_ID, cluster.id)} in stage ${MDC(STAGE_ID, stage.stageId)} " +
-          log"because the scope already has a parent or would become its own ancestor. Make " +
-          log"sure that each scope id set through the spark.rdd.scope local property always " +
-          log"has the same parent and does not collide with the ids Spark generates.")
+          log"because the scope already has another parent. Make sure that each scope id set " +
+          log"through the spark.rdd.scope local property always has the same parent and does " +
+          log"not collide with the ids Spark generates.")
       }
     }
 
@@ -211,6 +207,17 @@ private[spark] object RDDOperationGraph extends Logging {
           clusters.getOrElseUpdate(
             clusterId, new RDDOperationCluster(clusterId, false, clusterName))
         }
+        // Attach the outermost cluster to the root cluster, before the nestings of this RDD so
+        // that its own chain cannot nest it first
+        rddClusters.headOption.foreach { cluster =>
+          parentOf.get(cluster.id) match {
+            case None =>
+              parentOf(cluster.id) = None
+              rootCluster.attachChildCluster(cluster)
+            case Some(Some(_)) => warnIgnored(cluster)
+            case Some(None) =>
+          }
+        }
         // Build the cluster hierarchy for this RDD
         rddClusters.sliding(2).foreach { pc =>
           if (pc.size == 2) {
@@ -221,25 +228,12 @@ private[spark] object RDDOperationGraph extends Logging {
                 // The same nesting again is fine. Another parent is not.
                 if (!parentId.contains(parentCluster.id)) warnIgnored(childCluster)
               case None =>
-                if (isAncestor(childCluster.id, parentCluster.id)) {
-                  warnIgnored(childCluster)
-                } else {
-                  parentOf(childCluster.id) = Some(parentCluster.id)
-                  parentCluster.attachChildCluster(childCluster)
-                }
+                parentOf(childCluster.id) = Some(parentCluster.id)
+                parentCluster.attachChildCluster(childCluster)
             }
           }
         }
-        // Attach the outermost cluster to the root cluster, and the RDD to the innermost cluster
-        rddClusters.headOption.foreach { cluster =>
-          parentOf.get(cluster.id) match {
-            case None =>
-              parentOf(cluster.id) = None
-              rootCluster.attachChildCluster(cluster)
-            case Some(Some(_)) => warnIgnored(cluster)
-            case Some(None) =>
-          }
-        }
+        // Attach the RDD to the innermost cluster
         if (isAllowed) {
           rddClusters.lastOption.foreach { cluster => cluster.attachChildNode(node) }
         }
