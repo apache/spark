@@ -130,12 +130,13 @@ class StreamingShuffleWriterSuite
   private def newWriter(
       sc: SparkContext,
       context: TaskContext,
-      errorNotifier: ErrorNotifier = new ErrorNotifier()): StreamingShuffleWriter[Int, Int] = {
+      errorNotifier: ErrorNotifier = new ErrorNotifier(),
+      numPartitions: Int = 1): StreamingShuffleWriter[Int, Int] = {
     SparkEnv.get.streamingShuffleOutputTracker.get
       .asInstanceOf[StreamingShuffleOutputTrackerMaster]
-      .registerShuffle(shuffleId = 0, numMaps = 1, numReduces = 1, jobId = 0)
+      .registerShuffle(shuffleId = 0, numMaps = 1, numReduces = numPartitions, jobId = 0)
     val rdd = sc.parallelize(1 to 4).map(x => (x, x))
-    val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+    val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(numPartitions))
     val handle = new StreamingShuffleHandle(0, dep)
     new StreamingShuffleWriter[Int, Int](handle, 0, context, errorNotifier = errorNotifier)
   }
@@ -379,32 +380,70 @@ class StreamingShuffleWriterSuite
         // client future is already resolved.
         bindMockClient(writer, 0) { buf => sentBuffers.add(buf.copy()) }
 
-        // Serialize a record through the writer's own buffer/checksum path and send it.
-        val tsBuffer = writer.TimestampedBuffer(Unpooled.directBuffer(1024))
-        tsBuffer.serializationStream.writeKey(1.asInstanceOf[Any])
-        tsBuffer.serializationStream.writeValue(2.asInstanceOf[Any])
-        tsBuffer.serializationStream.flush()
-        writer.shards(0).send(tsBuffer)
+        // Send two frames on the same shard to check that each starts a fresh checksum.
+        for (value <- Seq(2, 3)) {
+          val tsBuffer = writer.TimestampedBuffer(Unpooled.directBuffer(1024))
+          tsBuffer.serializationStream.writeKey(1.asInstanceOf[Any])
+          tsBuffer.serializationStream.writeValue(value.asInstanceOf[Any])
+          tsBuffer.serializationStream.flush()
+          writer.shards(0).send(tsBuffer)
+        }
 
-        sentBuffers.size() should be(1)
-        val decoded = StreamingShuffleMessage.decode(sentBuffers.get(0))
-        decoded shouldBe a[DataMessage]
-        val dataMessage = decoded.asInstanceOf[DataMessage]
-
-        // The checksum embedded on the wire must match an independent CRC32C over the payload.
-        // Compute the expected value with java.util.zip.CRC32C directly (not ShuffleChecksum) so
-        // this stays independent of the production checksum wrapper.
-        val payload = dataMessage.getRecordData()
-        val expectedCrc = new CRC32C()
-        expectedCrc.update(payload.nioBuffer(payload.readerIndex(), payload.readableBytes()))
-        dataMessage.checksum should be(expectedCrc.getValue)
-        dataMessage.checksum should not be 0L
+        sentBuffers.size() should be(2)
+        sentBuffers.forEach { buf =>
+          val decoded = StreamingShuffleMessage.decode(buf)
+          try {
+            decoded shouldBe a[DataMessage]
+            val dataMessage = decoded.asInstanceOf[DataMessage]
+            val payload = dataMessage.getRecordData()
+            val expectedCrc = new CRC32C()
+            expectedCrc.update(payload.nioBuffer(payload.readerIndex(), payload.readableBytes()))
+            dataMessage.checksum should be(expectedCrc.getValue)
+            dataMessage.checksum should not be 0L
+          } finally {
+            decoded.release()
+            buf.release()
+          }
+        }
         // The mock released the sent buffer (as the transport would), so the writer's normal
         // recycling path ran (rawBuffer.refCnt() == 1) and recorded no error.
         writer.errorNotifier.getError() shouldBe empty
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
 
-        dataMessage.release()
-        sentBuffers.forEach(_.release())
+  test("write wakes promptly on final termination ack without busy-waiting") {
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val writer = newWriter(sc, context, numPartitions = 2)
+        bindMockClient(writer, 0)(_ => ())
+        bindMockClient(writer, 1)(_ => ())
+
+        val writeDone = new java.util.concurrent.CompletableFuture[Unit]()
+        val writeThread = new Thread(() => {
+          try {
+            writer.write(Iterator((0, 10), (1, 20)))
+            writeDone.complete(())
+          } catch {
+            case t: Throwable => writeDone.completeExceptionally(t)
+          }
+        })
+        writeThread.setDaemon(true)
+        writeThread.start()
+
+        eventually(Timeout(5.seconds)) {
+          writer.shards(0).lastSentSequenceNum.get() should be(1L)
+          writer.shards(1).lastSentSequenceNum.get() should be(1L)
+        }
+        writer.onTerminationAckReceived(0, 1L)
+        writeDone.isDone should be(false)
+
+        writer.onTerminationAckReceived(1, 1L)
+        writeDone.get(5, java.util.concurrent.TimeUnit.SECONDS)
+        writeThread.join(5000L)
       } finally {
         context.markTaskCompleted(None)
       }

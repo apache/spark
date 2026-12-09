@@ -17,16 +17,29 @@
 
 package org.apache.spark
 
-import java.util.concurrent.{ConcurrentHashMap, LinkedBlockingQueue, ThreadPoolExecutor}
+import java.util.concurrent.{
+  CompletableFuture,
+  ConcurrentHashMap,
+  ConcurrentLinkedQueue,
+  ExecutionException,
+  LinkedBlockingQueue,
+  RejectedExecutionException,
+  ScheduledExecutorService,
+  ScheduledFuture,
+  ThreadPoolExecutor,
+  TimeUnit
+}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 
 import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
+import scala.util.{Failure, Success}
 import scala.util.control.NonFatal
 
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.internal.config.SHUFFLE_MAPOUTPUT_DISPATCHER_NUM_THREADS
 import org.apache.spark.rpc.{RpcCallContext, RpcEndpoint, RpcEndpointRef, RpcEnv}
-import org.apache.spark.util.ThreadUtils
+import org.apache.spark.util.{RpcUtils, ThreadUtils}
 
 /**
  * The driver-side registry for a shuffle's output. A regular shuffle is served by the
@@ -67,6 +80,12 @@ private[spark] case class GetAllStreamingShuffleTaskLocations(shuffleId: Int)
 private[spark] case class GetAvailableStreamingShuffleTaskLocations(shuffleId: Int)
   extends StreamingShuffleTaskLocationTrackerMessage
 
+private[spark] case class AwaitAvailableStreamingShuffleTaskLocations(
+    shuffleId: Int,
+    afterVersion: Long,
+    timeoutMs: Long)
+  extends StreamingShuffleTaskLocationTrackerMessage
+
 private[spark] case object StopStreamingShuffleOutputTracker
   extends StreamingShuffleTaskLocationTrackerMessage
 
@@ -89,6 +108,13 @@ private[spark] case class GetAvailableStreamingShuffleTaskLocationsMasterMessage
   context: RpcCallContext)
   extends StreamingShuffleTaskLocationTrackerMasterMessage
 
+private[spark] case class AwaitAvailableStreamingShuffleTaskLocationsMasterMessage(
+    shuffleId: Int,
+    afterVersion: Long,
+    timeoutMs: Long,
+    context: RpcCallContext)
+  extends StreamingShuffleTaskLocationTrackerMasterMessage
+
 private[spark] case class StreamingShuffleTaskLocation(
     executorId: String,
     host: String,
@@ -109,6 +135,11 @@ private[spark] class StreamingShuffleOutputTrackerMasterEndpoint(
 
     case GetAvailableStreamingShuffleTaskLocations(shuffleId) =>
       tracker.post(GetAvailableStreamingShuffleTaskLocationsMasterMessage(shuffleId, context))
+
+    case AwaitAvailableStreamingShuffleTaskLocations(shuffleId, afterVersion, timeoutMs) =>
+      tracker.post(
+        AwaitAvailableStreamingShuffleTaskLocationsMasterMessage(
+          shuffleId, afterVersion, timeoutMs, context))
 
     case UpdateStreamingShuffleTaskLocation(
           shuffleId: Int,
@@ -136,6 +167,10 @@ private[spark] class StreamingShuffleOutputTrackerMasterEndpoint(
 private[spark] case class ShuffleLocationResponse(
   shuffleTaskLocations: Map[Long, StreamingShuffleTaskLocation],
   numShuffleWriterTasks: Int)
+
+private[spark] case class VersionedShuffleLocationResponse(
+    response: ShuffleLocationResponse,
+    version: Long)
 
 /**
  * The purpose of this class is to support get task location information for the streaming
@@ -216,6 +251,30 @@ private[spark] abstract class StreamingShuffleOutputTracker(conf: SparkConf) ext
    *         total number of shuffle writers to expect.
    */
   def getAvailableShuffleWriterTaskLocations(shuffleId: Int): Option[ShuffleLocationResponse]
+
+  /**
+   * Returns available writer task locations and a monotonically increasing registration version
+   * for `shuffleId`. When `shuffleId` is registered, fewer than all writers have registered, and
+   * the tracker version has not advanced past `afterVersion`, waits up to `timeoutMs` for a
+   * writer registration or shuffle unregistration before returning. Returns `None` immediately
+   * when `shuffleId` is not registered.
+   */
+  private[spark] def awaitAvailableShuffleWriterTaskLocations(
+      shuffleId: Int,
+      afterVersion: Long,
+      timeoutMs: Long): Option[VersionedShuffleLocationResponse] = {
+    getAvailableShuffleWriterTaskLocations(shuffleId) match {
+      case Some(response) =>
+        val size = response.shuffleTaskLocations.size
+        if (size < response.numShuffleWriterTasks && size.toLong <= afterVersion &&
+            timeoutMs > 0L) {
+          Thread.sleep(math.min(timeoutMs, 10L))
+        }
+        Some(VersionedShuffleLocationResponse(response, size.toLong))
+      case None =>
+        None
+    }
+  }
 }
 
 private[spark] case class StreamingShuffleInfo(numMaps: Int, numReduces: Int, jobId: Int)
@@ -223,12 +282,45 @@ private[spark] case class StreamingShuffleInfo(numMaps: Int, numReduces: Int, jo
 private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
   extends StreamingShuffleOutputTracker(conf) with ShuffleOutputTrackerMaster {
 
-  // map that stores task location information organized in the following fashion
-  // shuffle id -> {mapId -> location}
-  private val taskLocations =
-    new ConcurrentHashMap[Int, ConcurrentHashMap[Long, StreamingShuffleTaskLocation]]()
+  private final class LocationWatch(
+      val afterVersion: Long,
+      val future: CompletableFuture[Option[VersionedShuffleLocationResponse]]) {
+    private val claimed = new AtomicBoolean(false)
+    @volatile var timeoutTask: ScheduledFuture[_] = _
+
+    def complete(result: Option[VersionedShuffleLocationResponse]): Unit = {
+      if (claimed.compareAndSet(false, true)) {
+        val task = timeoutTask
+        if (task != null) {
+          task.cancel(false)
+        }
+        future.complete(result)
+      }
+    }
+  }
+
+  private final class ShuffleLocationsState {
+    val locations = new ConcurrentHashMap[Long, StreamingShuffleTaskLocation]()
+    val version = new AtomicLong(0L)
+    val watches = new ConcurrentLinkedQueue[LocationWatch]()
+
+    def completeAllWatches(result: Option[VersionedShuffleLocationResponse]): Unit = {
+      var watch = watches.poll()
+      while (watch != null) {
+        watch.complete(result)
+        watch = watches.poll()
+      }
+    }
+  }
+
+  // Per-shuffle writer locations, monotonic registration version, and parked async watches.
+  private val taskLocations = new ConcurrentHashMap[Int, ShuffleLocationsState]()
 
   private val shuffleInfos = new ConcurrentHashMap[Int, StreamingShuffleInfo]()
+
+  private val isStopped = new AtomicBoolean(false)
+  private val watchTimeoutSchedulerLock = new Object
+  @volatile private var watchTimeoutScheduler: ScheduledExecutorService = _
 
   private val trackerMasterMessages =
     new LinkedBlockingQueue[StreamingShuffleTaskLocationTrackerMasterMessage]
@@ -292,7 +384,10 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
     //     releases the bucket lock and clears the entry.
     // Either way, no orphan remains. See registerShuffleWriterTask.
     shuffleInfos.remove(shuffleId)
-    taskLocations.remove(shuffleId)
+    val removed = taskLocations.remove(shuffleId)
+    if (removed != null) {
+      removed.completeAllWatches(None)
+    }
   }
 
   def post(message: StreamingShuffleTaskLocationTrackerMasterMessage): Unit = {
@@ -321,6 +416,20 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
               case GetAvailableStreamingShuffleTaskLocationsMasterMessage(shuffleId, context) =>
                 val ret = getAvailableShuffleWriterTaskLocations(shuffleId)
                 context.reply(ret)
+
+              case AwaitAvailableStreamingShuffleTaskLocationsMasterMessage(
+                    shuffleId,
+                    afterVersion,
+                    timeoutMs,
+                    context) =>
+                watchAvailableLocations(shuffleId, afterVersion, timeoutMs).whenComplete {
+                  (ret, err) =>
+                    if (err != null) {
+                      context.sendFailure(err)
+                    } else {
+                      context.reply(ret)
+                    }
+                }
 
               case UpdateStreamingShuffleTaskLocationMasterMessage(
                     shuffleId,
@@ -366,28 +475,42 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
     //     the matching unregisterShuffle's taskLocations.remove (which had to wait for
     //     this bucket lock) clears it strictly after.
     var registered = true
+    var completedWatches: java.util.ArrayList[LocationWatch] = null
+    var snapshot: Option[VersionedShuffleLocationResponse] = null
     taskLocations.compute(
       shuffleId,
-      (
-          _: Int,
-          shuffleTaskLocationMap: ConcurrentHashMap[Long, StreamingShuffleTaskLocation]) => {
-        if (!shuffleInfos.containsKey(shuffleId)) {
+      (_: Int, existing: ShuffleLocationsState) => {
+        val info = shuffleInfos.get(shuffleId)
+        if (info == null) {
           registered = false
           null
         } else {
-          val newShuffleTaskLocationMap = if (shuffleTaskLocationMap == null) {
-            new ConcurrentHashMap[Long, StreamingShuffleTaskLocation]()
-          } else {
-            shuffleTaskLocationMap
+          val state = if (existing == null) new ShuffleLocationsState() else existing
+          state.locations.put(mapId, location)
+          val newVersion = state.version.incrementAndGet()
+          if (!state.watches.isEmpty) {
+            snapshot = Some(VersionedShuffleLocationResponse(
+              ShuffleLocationResponse(state.locations.asScala.toMap, info.numMaps),
+              newVersion))
+            completedWatches = new java.util.ArrayList[LocationWatch]()
+            val it = state.watches.iterator()
+            while (it.hasNext) {
+              val w = it.next()
+              if (w.afterVersion < newVersion) {
+                it.remove()
+                completedWatches.add(w)
+              }
+            }
           }
-          newShuffleTaskLocationMap.put(mapId, location)
-          newShuffleTaskLocationMap
+          state
         }
       })
     if (!registered) {
       logWarning(
         log"Shuffle ${MDC(LogKeys.SHUFFLE_ID, shuffleId)} was unregistered " +
           log"during registration of writer task ${MDC(LogKeys.MAP_ID, mapId)}")
+    } else if (completedWatches != null) {
+      completedWatches.forEach(_.complete(snapshot))
     }
     registered
   }
@@ -401,22 +524,34 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
       return None
     }
 
-    val shuffleTaskLocationMap = taskLocations.get(shuffleId)
-    if (shuffleTaskLocationMap == null) {
-      return None
+    val state = taskLocations.get(shuffleId)
+    if (state == null) {
+      return if (shuffleInfo.numMaps == 0) Some(Map.empty) else None
     }
 
     // only return the mapper task location information if all mappers have registered
-    if (shuffleInfo.numMaps == shuffleTaskLocationMap.size()) {
-      Some(shuffleTaskLocationMap.asScala.toMap)
+    if (shuffleInfo.numMaps == state.locations.size()) {
+      Some(state.locations.asScala.toMap)
     } else {
       None
     }
   }
 
   override def stop(): Unit = {
+    isStopped.set(true)
+    val scheduler = watchTimeoutSchedulerLock.synchronized {
+      val s = watchTimeoutScheduler
+      watchTimeoutScheduler = null
+      s
+    }
+    if (scheduler != null) {
+      scheduler.shutdownNow()
+      scheduler.awaitTermination(5, TimeUnit.SECONDS)
+    }
+    taskLocations.values().forEach(_.completeAllWatches(None))
     trackerMasterMessages.offer(PoisonPill)
     threadpool.shutdown()
+    threadpool.awaitTermination(5, TimeUnit.SECONDS)
     if (trackerEndpoint != null) {
       try {
         sendTracker(StopStreamingShuffleOutputTracker)
@@ -428,33 +563,219 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
     }
   }
 
-  override def getAvailableShuffleWriterTaskLocations(
-      shuffleId: Int): Option[ShuffleLocationResponse] = {
+  private def logMissingShuffleForAvailableLocations(shuffleId: Int): Unit = {
+    logWarning(log"Attempting to get shuffle writer task location information for " +
+      log"shuffle with id ${MDC(LogKeys.SHUFFLE_ID, shuffleId)} that hasn't been registered.")
+  }
+
+  private def getVersionedAvailableLocations(
+      shuffleId: Int,
+      logMissing: Boolean = true): Option[VersionedShuffleLocationResponse] = {
     val shuffleInfo = shuffleInfos.get(shuffleId)
     if (shuffleInfo == null) {
-      logWarning(log"Attempting to get shuffle writer task location information for " +
-        log"shuffle with id ${MDC(LogKeys.SHUFFLE_ID, shuffleId)} that hasn't been registered.")
+      if (logMissing) {
+        logMissingShuffleForAvailableLocations(shuffleId)
+      }
       return None
     }
-    val locations = taskLocations.get(shuffleId)
-    val shuffleTaskLocationMap = if (locations == null) {
-      Map.empty[Long, StreamingShuffleTaskLocation]
+    val state = taskLocations.get(shuffleId)
+    val (shuffleTaskLocationMap, version) = if (state == null) {
+      (Map.empty[Long, StreamingShuffleTaskLocation], 0L)
     } else {
-      locations.asScala.toMap
+      (state.locations.asScala.toMap, state.version.get())
     }
+    Some(VersionedShuffleLocationResponse(
+      ShuffleLocationResponse(shuffleTaskLocationMap, shuffleInfo.numMaps),
+      version))
+  }
 
-    Some(ShuffleLocationResponse(shuffleTaskLocationMap, shuffleInfo.numMaps))
+  override def getAvailableShuffleWriterTaskLocations(
+      shuffleId: Int): Option[ShuffleLocationResponse] = {
+    getVersionedAvailableLocations(shuffleId).map(_.response)
+  }
+
+  private def getOrCreateWatchTimeoutScheduler(): Option[ScheduledExecutorService] = {
+    if (isStopped.get()) return None
+    val current = watchTimeoutScheduler
+    if (current != null) return Some(current)
+    watchTimeoutSchedulerLock.synchronized {
+      if (isStopped.get()) {
+        None
+      } else {
+        if (watchTimeoutScheduler == null) {
+          watchTimeoutScheduler = ThreadUtils.newDaemonSingleThreadScheduledExecutor(
+            "streaming-shuffle-location-watch-timeout")
+        }
+        Some(watchTimeoutScheduler)
+      }
+    }
+  }
+
+  private def scheduleWatchTimeout(
+      shuffleId: Int,
+      state: ShuffleLocationsState,
+      watch: LocationWatch,
+      timeoutMs: Long): Unit = {
+    getOrCreateWatchTimeoutScheduler() match {
+      case Some(scheduler) =>
+        try {
+          watch.timeoutTask = scheduler.schedule(
+            new Runnable {
+              override def run(): Unit = {
+                state.watches.remove(watch)
+                watch.complete(getVersionedAvailableLocations(shuffleId, logMissing = false))
+              }
+            },
+            timeoutMs,
+            TimeUnit.MILLISECONDS)
+          if (isStopped.get()) {
+            state.watches.remove(watch)
+            watch.complete(None)
+          }
+        } catch {
+          case _: RejectedExecutionException =>
+            state.watches.remove(watch)
+            watch.complete(getVersionedAvailableLocations(shuffleId, logMissing = false))
+        }
+      case None =>
+        state.watches.remove(watch)
+        watch.complete(getVersionedAvailableLocations(shuffleId, logMissing = false))
+    }
+  }
+
+  private[spark] def watchAvailableLocations(
+      shuffleId: Int,
+      afterVersion: Long,
+      timeoutMs: Long): CompletableFuture[Option[VersionedShuffleLocationResponse]] = {
+    if (!shuffleInfos.containsKey(shuffleId) || timeoutMs <= 0L || isStopped.get()) {
+      return CompletableFuture.completedFuture(getVersionedAvailableLocations(shuffleId))
+    }
+    var immediate: Option[VersionedShuffleLocationResponse] = null
+    var parkedWatch: LocationWatch = null
+    var parkedState: ShuffleLocationsState = null
+    taskLocations.compute(
+      shuffleId,
+      (_: Int, existing: ShuffleLocationsState) => {
+        val info = shuffleInfos.get(shuffleId)
+        if (info == null) {
+          immediate = None
+          null
+        } else {
+          val currentVersion = if (existing == null) 0L else existing.version.get()
+          val currentSize = if (existing == null) 0 else existing.locations.size()
+          if (currentVersion > afterVersion || currentSize >= info.numMaps || isStopped.get()) {
+            val locMap = if (existing == null) {
+              Map.empty[Long, StreamingShuffleTaskLocation]
+            } else {
+              existing.locations.asScala.toMap
+            }
+            immediate = Some(VersionedShuffleLocationResponse(
+              ShuffleLocationResponse(locMap, info.numMaps), currentVersion))
+            existing
+          } else {
+            val state = if (existing == null) new ShuffleLocationsState() else existing
+            parkedWatch = new LocationWatch(
+              afterVersion,
+              new CompletableFuture[Option[VersionedShuffleLocationResponse]]())
+            state.watches.add(parkedWatch)
+            parkedState = state
+            state
+          }
+        }
+      })
+    if (parkedWatch == null) {
+      if (immediate.isEmpty) {
+        logMissingShuffleForAvailableLocations(shuffleId)
+      }
+      CompletableFuture.completedFuture(immediate)
+    } else {
+      scheduleWatchTimeout(shuffleId, parkedState, parkedWatch, timeoutMs)
+      parkedWatch.future
+    }
+  }
+
+  override private[spark] def awaitAvailableShuffleWriterTaskLocations(
+      shuffleId: Int,
+      afterVersion: Long,
+      timeoutMs: Long): Option[VersionedShuffleLocationResponse] = {
+    try {
+      watchAvailableLocations(shuffleId, afterVersion, timeoutMs).get()
+    } catch {
+      case e: ExecutionException if e.getCause != null =>
+        throw e.getCause
+    }
   }
 }
 
 private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
   extends StreamingShuffleOutputTracker(conf) {
 
+  private val defaultAskTimeoutMs = RpcUtils.askRpcTimeout(conf).duration.toMillis
+  private val maxCachedShuffles = 256
+
+  // Bounded per-executor cache of the newest writer-location snapshot per shuffleId so lagging
+  // or later-scheduled readers on the same executor catch up from memory without extra RPCs.
+  private val latestSnapshots = new ConcurrentHashMap[Int, VersionedShuffleLocationResponse]()
+  private val cachedShuffleOrder = new ConcurrentLinkedQueue[Integer]()
+  private val cachedShuffleCount = new AtomicLong(0L)
+
+  // Coalesce concurrent reader waits on the same executor for the same (shuffleId, afterVersion)
+  // into a single in-flight RPC to the driver.
+  private val inFlightLocationWatches = new ConcurrentHashMap[
+    (Int, Long),
+    CompletableFuture[Option[VersionedShuffleLocationResponse]]]()
+
+  private def cacheSnapshot(shuffleId: Int, snapshot: VersionedShuffleLocationResponse): Unit = {
+    var addedNewKey = false
+    latestSnapshots.compute(
+      shuffleId,
+      (_: Int, prev: VersionedShuffleLocationResponse) => {
+        if (prev == null) {
+          addedNewKey = true
+          snapshot
+        } else if (snapshot.version >= prev.version) {
+          snapshot
+        } else {
+          prev
+        }
+      })
+    if (addedNewKey) {
+      cachedShuffleOrder.offer(shuffleId)
+      if (cachedShuffleCount.incrementAndGet() > maxCachedShuffles) {
+        val evicted = cachedShuffleOrder.poll()
+        if (evicted != null && latestSnapshots.remove(evicted) != null) {
+          cachedShuffleCount.decrementAndGet()
+        }
+      }
+    }
+  }
+
+  private def evictSnapshot(shuffleId: Int): Unit = {
+    if (latestSnapshots.remove(shuffleId) != null) {
+      cachedShuffleCount.decrementAndGet()
+    }
+  }
+
+  override def unregisterShuffle(shuffleId: Int): Unit = {
+    evictSnapshot(shuffleId)
+  }
+
+  override def stop(): Unit = {
+    latestSnapshots.clear()
+    cachedShuffleOrder.clear()
+    cachedShuffleCount.set(0L)
+  }
+
   override def registerShuffleWriterTask(
       shuffleId: Int,
       mapId: Long,
       location: StreamingShuffleTaskLocation): Boolean = {
-    askTracker[Boolean](UpdateStreamingShuffleTaskLocation(shuffleId, mapId, location))
+    val registered =
+      askTracker[Boolean](UpdateStreamingShuffleTaskLocation(shuffleId, mapId, location))
+    if (!registered) {
+      evictSnapshot(shuffleId)
+    }
+    registered
   }
 
   override def getAllShuffleWriterTaskLocations(
@@ -465,8 +786,69 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
 
   override def getAvailableShuffleWriterTaskLocations(
       shuffleId: Int): Option[ShuffleLocationResponse] = {
-    askTracker[Option[ShuffleLocationResponse]](
+    val resp = askTracker[Option[ShuffleLocationResponse]](
       GetAvailableStreamingShuffleTaskLocations(shuffleId))
+    if (resp.isEmpty) {
+      evictSnapshot(shuffleId)
+    }
+    resp
+  }
+
+  override private[spark] def awaitAvailableShuffleWriterTaskLocations(
+      shuffleId: Int,
+      afterVersion: Long,
+      timeoutMs: Long): Option[VersionedShuffleLocationResponse] = {
+    val cached = latestSnapshots.get(shuffleId)
+    if (cached != null &&
+        (cached.version > afterVersion ||
+          cached.response.shuffleTaskLocations.size >= cached.response.numShuffleWriterTasks)) {
+      return Some(cached)
+    }
+    val targetAfterVersion = if (cached != null) math.max(afterVersion, cached.version) else {
+      afterVersion
+    }
+    val effectiveTimeoutMs =
+      math.min(math.max(0L, timeoutMs), math.max(0L, defaultAskTimeoutMs / 2))
+    val key = (shuffleId, targetAfterVersion)
+    var createdFuture: CompletableFuture[Option[VersionedShuffleLocationResponse]] = null
+    val sharedFuture = inFlightLocationWatches.computeIfAbsent(key, _ => {
+      val f = new CompletableFuture[Option[VersionedShuffleLocationResponse]]()
+      createdFuture = f
+      f
+    })
+    if (createdFuture != null) {
+      try {
+        val rpcFuture = trackerEndpoint.ask[Option[VersionedShuffleLocationResponse]](
+          AwaitAvailableStreamingShuffleTaskLocations(
+            shuffleId, targetAfterVersion, effectiveTimeoutMs))
+        rpcFuture.onComplete {
+          case Success(value) =>
+            value match {
+              case Some(snapshot) => cacheSnapshot(shuffleId, snapshot)
+              case None => evictSnapshot(shuffleId)
+            }
+            inFlightLocationWatches.remove(key, createdFuture)
+            createdFuture.complete(value)
+          case Failure(e) =>
+            inFlightLocationWatches.remove(key, createdFuture)
+            logError(log"Error communicating with StreamingShuffleOutputTracker", e)
+            createdFuture.completeExceptionally(
+              new SparkException("Error communicating with StreamingShuffleOutputTracker", e))
+        }(ThreadUtils.sameThread)
+      } catch {
+        case NonFatal(e) =>
+          inFlightLocationWatches.remove(key, createdFuture)
+          logError(log"Error communicating with StreamingShuffleOutputTracker", e)
+          createdFuture.completeExceptionally(
+            new SparkException("Error communicating with StreamingShuffleOutputTracker", e))
+      }
+    }
+    try {
+      sharedFuture.get()
+    } catch {
+      case e: ExecutionException if e.getCause != null =>
+        throw e.getCause
+    }
   }
 }
 

@@ -17,16 +17,19 @@
 
 package org.apache.spark
 
-import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.{CompletableFuture, CountDownLatch, CyclicBarrier, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
 import org.scalatest.BeforeAndAfter
+import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
 import org.scalatest.matchers.should.Matchers
 
 import org.apache.spark.internal.config.SHUFFLE_MAPOUTPUT_DISPATCHER_NUM_THREADS
-import org.apache.spark.rpc.RpcEnv
+import org.apache.spark.rpc.{RpcCallContext, RpcEnv}
 
 class StreamingShuffleOutputTrackerSuite
   extends SparkFunSuite
@@ -469,5 +472,151 @@ class StreamingShuffleOutputTrackerSuite
     assert(tracker.numShufflesWithTaskLocations === 0,
       s"Found orphan entries in taskLocations after concurrent register/unregister; " +
         s"size = ${tracker.numShufflesWithTaskLocations}")
+  }
+
+  test("awaitAvailableShuffleWriterTaskLocations coalesces executor RPCs and wakes on writer " +
+      "registration") {
+    val master = newTrackerMaster()
+    val worker = newTrackerWorker()
+    val awaitRpcCount = new AtomicInteger(0)
+
+    val rpcEnv = createRpcEnv("test")
+    val rpcEndpoint = rpcEnv.setupEndpoint(
+      StreamingShuffleOutputTracker.ENDPOINT_NAME,
+      new StreamingShuffleOutputTrackerMasterEndpoint(rpcEnv, master, conf) {
+        override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+          case msg: AwaitAvailableStreamingShuffleTaskLocations =>
+            awaitRpcCount.incrementAndGet()
+            super.receiveAndReply(context)(msg)
+          case other =>
+            super.receiveAndReply(context)(other)
+        }
+      })
+    master.trackerEndpoint = rpcEndpoint
+    worker.trackerEndpoint = rpcEndpoint
+
+    val shuffleId = 0
+    val numReaders = 16
+    val loc0 = StreamingShuffleTaskLocation("executor-1", "host-1", 9001)
+    val loc1 = StreamingShuffleTaskLocation("executor-2", "host-2", 9002)
+    master.registerShuffle(shuffleId, numMaps = 2, numReduces = numReaders, jobId = 1)
+
+    val wave1Results = Array.fill(numReaders)(
+      new CompletableFuture[Option[VersionedShuffleLocationResponse]]())
+    val wave1Started = new CountDownLatch(numReaders)
+    val wave1Threads = (0 until numReaders).map { idx =>
+      new Thread(() => {
+        wave1Started.countDown()
+        val res = worker.awaitAvailableShuffleWriterTaskLocations(
+          shuffleId, afterVersion = 0L, timeoutMs = 30000L)
+        wave1Results(idx).complete(res)
+      })
+    }
+    wave1Threads.foreach(_.start())
+    assert(wave1Started.await(5, TimeUnit.SECONDS))
+    eventually(timeout(5.seconds), interval(10.milliseconds)) {
+      assert(awaitRpcCount.get() === 1)
+    }
+
+    assert(worker.registerShuffleWriterTask(shuffleId, 0L, loc0))
+    wave1Results.foreach { f =>
+      val result = f.get(5, TimeUnit.SECONDS)
+      assert(result.isDefined)
+      assert(result.get.version === 1L)
+      assert(result.get.response.shuffleTaskLocations === Map(0L -> loc0))
+    }
+    wave1Threads.foreach(_.join(5000L))
+    assert(awaitRpcCount.get() === 1)
+
+    // A lagging or later-scheduled reader on the same executor catches up from the worker's
+    // snapshot cache without sending another RPC to the driver.
+    val cachedWave1 = worker.awaitAvailableShuffleWriterTaskLocations(
+      shuffleId, afterVersion = 0L, timeoutMs = 30000L)
+    assert(cachedWave1.isDefined)
+    assert(cachedWave1.get.version === 1L)
+    assert(awaitRpcCount.get() === 1)
+
+    val wave2Future = CompletableFuture.supplyAsync(() =>
+      worker.awaitAvailableShuffleWriterTaskLocations(
+        shuffleId, afterVersion = 1L, timeoutMs = 30000L))
+    eventually(timeout(5.seconds), interval(10.milliseconds)) {
+      assert(awaitRpcCount.get() === 2)
+    }
+    assert(worker.registerShuffleWriterTask(shuffleId, 1L, loc1))
+    val wave2Result = wave2Future.get(5, TimeUnit.SECONDS)
+    assert(wave2Result.isDefined)
+    assert(wave2Result.get.version === 2L)
+    assert(wave2Result.get.response.shuffleTaskLocations === Map(0L -> loc0, 1L -> loc1))
+    assert(awaitRpcCount.get() === 2)
+
+    // Once all numMaps writers are cached on the worker, subsequent readers on the same executor
+    // resolve immediately from memory with zero additional driver RPCs until unregistered.
+    val cachedAll = worker.awaitAvailableShuffleWriterTaskLocations(
+      shuffleId, afterVersion = 0L, timeoutMs = 30000L)
+    assert(cachedAll === wave2Result)
+    assert(awaitRpcCount.get() === 2)
+
+    worker.unregisterShuffle(shuffleId)
+    master.unregisterShuffle(shuffleId)
+    assert(worker.awaitAvailableShuffleWriterTaskLocations(
+      shuffleId, afterVersion = 0L, timeoutMs = 30000L).isEmpty)
+    assert(awaitRpcCount.get() === 3)
+  }
+
+  test("awaitAvailableShuffleWriterTaskLocations wakes with None when shuffle is unregistered") {
+    val master = newTrackerMaster()
+    val worker = newTrackerWorker()
+    val watchRegistered = new CountDownLatch(1)
+
+    val rpcEnv = createRpcEnv("test")
+    val rpcEndpoint = rpcEnv.setupEndpoint(
+      StreamingShuffleOutputTracker.ENDPOINT_NAME,
+      new StreamingShuffleOutputTrackerMasterEndpoint(rpcEnv, master, conf) {
+        override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+          case msg: AwaitAvailableStreamingShuffleTaskLocations =>
+            super.receiveAndReply(context)(msg)
+            watchRegistered.countDown()
+          case other =>
+            super.receiveAndReply(context)(other)
+        }
+      })
+    master.trackerEndpoint = rpcEndpoint
+    worker.trackerEndpoint = rpcEndpoint
+
+    master.registerShuffle(shuffleId = 0, numMaps = 2, numReduces = 1, jobId = 1)
+    val resultFuture = new CompletableFuture[Option[VersionedShuffleLocationResponse]]()
+    val waiterThread = new Thread(() => {
+      resultFuture.complete(
+        worker.awaitAvailableShuffleWriterTaskLocations(0, afterVersion = 0L, timeoutMs = 30000L))
+    })
+    waiterThread.start()
+    assert(watchRegistered.await(5, TimeUnit.SECONDS))
+    eventually(timeout(5.seconds), interval(10.milliseconds)) {
+      assert(master.numShufflesWithTaskLocations === 1)
+    }
+
+    master.unregisterShuffle(0)
+    assert(resultFuture.get(5, TimeUnit.SECONDS).isEmpty)
+    waiterThread.join(5000L)
+    assert(master.numShufflesWithTaskLocations === 0)
+  }
+
+  test("awaitAvailableShuffleWriterTaskLocations wakes when mapId location is overwritten") {
+    val tracker = newTrackerMaster(new SparkConf(false))
+    tracker.registerShuffle(shuffleId = 0, numMaps = 2, numReduces = 1, jobId = 1)
+
+    val loc1 = StreamingShuffleTaskLocation("executor1", "host1", 8000)
+    val loc2 = StreamingShuffleTaskLocation("executor2", "host2", 8001)
+    assert(tracker.registerShuffleWriterTask(shuffleId = 0, mapId = 0L, loc1))
+
+    val watchFuture = tracker.watchAvailableLocations(
+      shuffleId = 0, afterVersion = 1L, timeoutMs = 30000L)
+    assert(!watchFuture.isDone)
+
+    assert(tracker.registerShuffleWriterTask(shuffleId = 0, mapId = 0L, loc2))
+    val updated = watchFuture.get(5, TimeUnit.SECONDS)
+    assert(updated.isDefined)
+    assert(updated.get.version === 2L)
+    assert(updated.get.response.shuffleTaskLocations(0L) === loc2)
   }
 }

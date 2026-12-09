@@ -17,20 +17,28 @@
 
 package org.apache.spark.shuffle.streaming
 
-import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ConcurrentLinkedQueue, LinkedBlockingQueue, Semaphore, TimeUnit}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, LinkedBlockingQueue, Semaphore, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.jdk.CollectionConverters._
 
 import io.netty.buffer.ByteBufInputStream
 
-import org.apache.spark.{ShuffleLocationResponse, SparkContext, SparkEnv, SparkRuntimeException, TaskContext}
+import org.apache.spark.{
+  ShuffleLocationResponse,
+  SparkContext,
+  SparkEnv,
+  SparkRuntimeException,
+  TaskContext,
+  VersionedShuffleLocationResponse
+}
 import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.config.{EXECUTOR_ID, STREAMING_SHUFFLE_CHECKSUM_ENABLED, STREAMING_SHUFFLE_READER_MAX_MEMORY}
 import org.apache.spark.memory.{MemoryConsumer, MemoryMode}
 import org.apache.spark.network.TransportContext
 import org.apache.spark.network.client.{TransportClient, TransportClientFactory}
 import org.apache.spark.network.netty.SparkTransportConf
+import org.apache.spark.network.server.NoOpRpcHandler
 import org.apache.spark.network.shuffle.streaming.{DataMessage, ShuffleChecksum, StreamingShuffleMessage, TerminationControlMessage}
 import org.apache.spark.shuffle.{ShuffleHandle, ShuffleReader}
 import org.apache.spark.util.{ErrorNotifier, NextIterator, ThreadUtils, Utils}
@@ -94,9 +102,6 @@ class StreamingShuffleReader[K, C](
   setShuffleIdForLogging(streamingShuffleHandle.shuffleId)
   // a mapping of mapId and client
   private[spark] val clientMap = new ConcurrentHashMap[Long, TransportClient]()
-  // Track factories so we can close them on shutdown.
-  // TODO: refactor to reuse a single client factory across writers.
-  private val clientFactories = new ConcurrentLinkedQueue[TransportClientFactory]()
   private val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
 
   private val role = conf.get(EXECUTOR_ID).map { id =>
@@ -108,6 +113,11 @@ class StreamingShuffleReader[K, C](
     s"streaming-shuffle-reader-${streamingShuffleHandle.shuffleId}-$reducePartitionId",
     1, // a client should only need to use 1 thread
     role)
+
+  // A reader uses one connection per writer. Share its event loop and allocator across writers,
+  // while each connection keeps its own sequence numbers, receive quota, and termination acks.
+  private val clientContext = new TransportContext(clientConf, new NoOpRpcHandler(), false, true)
+  private[streaming] val clientFactory: TransportClientFactory = clientContext.createClientFactory()
 
   private[spark] val taskDiscoveryExecutor =
     ThreadUtils.newDaemonSingleThreadExecutor(
@@ -190,7 +200,10 @@ class StreamingShuffleReader[K, C](
       clientMap.forEach((_, client) => client.close())
     }
     Utils.tryLogNonFatalError {
-      clientFactories.forEach(factory => factory.close())
+      clientFactory.close()
+    }
+    Utils.tryLogNonFatalError {
+      clientContext.close()
     }
     Utils.tryLogNonFatalError {
       if (currentDataMessage != null) {
@@ -216,6 +229,8 @@ class StreamingShuffleReader[K, C](
   context.addTaskCompletionListener[Unit] { _ =>
     cleanupResources()
   }
+  errorNotifier.addListener(() => allTermAcksSentNotice.release())
+  context.addTaskFailureListener((_, _) => allTermAcksSentNotice.release())
 
   taskDiscoveryExecutor.execute(() => {
     val startTime = System.currentTimeMillis()
@@ -240,27 +255,35 @@ class StreamingShuffleReader[K, C](
           )
       }
 
-      // Number of polls that did not yet find all shuffle writers, used to log progress
-      // periodically. Kept across polls so the progress log actually fires.
-      var retryCount = 0
+      val locationWatchTimeoutMs = 1000L
+      val progressLogIntervalNs = TimeUnit.SECONDS.toNanos(1L)
+      var lastProgressLogNs = System.nanoTime()
+      var unknownShuffleRetryCount = 0
+      var knownLocationVersion = 0L
       while (!shouldStop()) {
         val shuffleLocationResponseOption =
-          tracker.getAvailableShuffleWriterTaskLocations(streamingShuffleHandle.shuffleId)
+          tracker.awaitAvailableShuffleWriterTaskLocations(
+            streamingShuffleHandle.shuffleId,
+            knownLocationVersion,
+            locationWatchTimeoutMs)
 
         if (shuffleLocationResponseOption.isEmpty) {
           // The tracker does not know this shuffle, e.g. it was unregistered while this task is
           // still running. Back off before re-polling: on an executor every poll is an RPC to
           // the driver. The task is expected to be killed, which stops this loop.
           Thread.sleep(10)
-          retryCount += 1
-          if (retryCount % 100 == 0) {
+          unknownShuffleRetryCount += 1
+          if (unknownShuffleRetryCount % 100 == 0) {
             logWarning(log"Shuffle reader ${MDC(LogKeys.SHUFFLE_READER_ID, reducePartitionId)}" +
               log" is still waiting: the shuffle is not registered with the streaming shuffle" +
               log" output tracker.")
           }
         }
         shuffleLocationResponseOption.foreach {
-          case ShuffleLocationResponse(shuffleWriterLocations, numShuffleWriters) =>
+          case VersionedShuffleLocationResponse(
+                ShuffleLocationResponse(shuffleWriterLocations, numShuffleWriters),
+                version) =>
+            knownLocationVersion = version
             if (!totalNumShuffleWriters.compareAndSet(-1, numShuffleWriters)) {
               assert(totalNumShuffleWriters.get() == numShuffleWriters)
             } else {
@@ -274,6 +297,8 @@ class StreamingShuffleReader[K, C](
                     val future = createClientAsync(mapId.toInt, location.host, location.port)
                       .thenAccept((shuffleClient: TransportClient) => {
                         clientMap.put(mapId, shuffleClient)
+                        // Cleanup may have timed out waiting for a connection attempt to finish.
+                        if (taskDiscoveryShouldStop) shuffleClient.close()
                         logInfo(
                           log"Created shuffle client to shuffle " +
                             log"writer with id ${MDC(LogKeys.MAP_ID, mapId)} and location ${MDC(
@@ -297,10 +322,9 @@ class StreamingShuffleReader[K, C](
             // we should not be getting more clients than expected
             assert(!(numClients > numShuffleWriters))
             if (numClients != numShuffleWriters) {
-              // TODO also implement timeout
-              Thread.sleep(10)
-              retryCount += 1
-              if (retryCount % 100 == 0) {
+              val nowNs = System.nanoTime()
+              if (nowNs - lastProgressLogNs >= progressLogIntervalNs) {
+                lastProgressLogNs = nowNs
                 logInfo(log"Still attempting to get shuffle writer locations." +
                   log" Got the location of ${MDC(LogKeys.NUM_LOCATED_SHUFFLE_WRITERS,
                     clientFutureMap.size)} / ${MDC(LogKeys.NUM_SHUFFLE_WRITERS,
@@ -324,6 +348,8 @@ class StreamingShuffleReader[K, C](
         )
       }
     } catch {
+      case _: InterruptedException if taskDiscoveryShouldStop =>
+        // Normal shutdown of task discovery during cleanupResources.
       case th: Throwable =>
         logError(log"Task discovery thread failed.", th)
         errorNotifier.markError(th)
@@ -407,12 +433,7 @@ class StreamingShuffleReader[K, C](
       errorNotifier
     ))
     handler.setOnTermAckResponseHandler(onTermAckResponse)
-    val clientContext =
-      new TransportContext(clientConf, handler)
-
-    val factory = clientContext.createClientFactory()
-    clientFactories.add(factory)
-    factory.createClient(remoteHost, remotePort)
+    clientFactory.createUnmanagedClient(remoteHost, remotePort, handler)
   }
 
   private def checkTaskFailure(): Unit = {
@@ -463,6 +484,7 @@ class StreamingShuffleReader[K, C](
         while (!allTermAcksSentNotice.tryAcquire(100, TimeUnit.MILLISECONDS)) {
           checkTaskFailure()
         }
+        checkTaskFailure()
         true
       } else {
         false

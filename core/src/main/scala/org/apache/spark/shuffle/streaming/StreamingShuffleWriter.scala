@@ -127,6 +127,13 @@ class StreamingShuffleWriter[K, V](
 
   // Will reach zero when we've received termination acks from all readers. Public for testing.
   private[streaming] val allAcksReceived = new CountDownLatch(numPartitions)
+  private val ackOrErrorLock = new Object
+
+  private def notifyAckOrError(): Unit = {
+    ackOrErrorLock.synchronized {
+      ackOrErrorLock.notifyAll()
+    }
+  }
 
   // Holds per-shard state. Public for testing.
   private[streaming] val shards: Array[ShardState] = Array.tabulate(numPartitions)(ShardState(_))
@@ -145,6 +152,8 @@ class StreamingShuffleWriter[K, V](
   context.addTaskCompletionListener[Unit] { _ =>
     cleanupResources()
   }
+  errorNotifier.addListener(() => notifyAckOrError())
+  context.addTaskFailureListener((_, _) => notifyAckOrError())
 
   private def startShuffleServer(): TransportServer = {
     val role = conf.get(EXECUTOR_ID).map { id =>
@@ -187,29 +196,15 @@ class StreamingShuffleWriter[K, V](
     val serializationStream: SerializationStream =
       serializerInstance.serializeStream(new ByteBufOutputStream(buffer))
     private val creationTimeNs = System.nanoTime()
-    private val shuffleChecksum = if (CHECKSUM_ENABLED) new ShuffleChecksum() else null
-
-    // Start from beginning to include serialization stream headers
-    private var lastBufferPosition = 0
 
     def totalByteSize(): Long = buffer.readableBytes()
     def ageMs(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - creationTimeNs)
-
-    /* Checksum calculation for order-dependent per-row checksums. */
-    def updateChecksum(): Unit = {
-      if (shuffleChecksum != null) {
-        val currentPosition = buffer.writerIndex()
-        val newDataLength = currentPosition - lastBufferPosition
-        shuffleChecksum.updateChecksum(buffer, lastBufferPosition, newDataLength)
-        lastBufferPosition = currentPosition
-      }
-    }
-
-    def getChecksumValue(): Long = if (shuffleChecksum != null) shuffleChecksum.getValue else 0L
   }
 
   // The state for each shuffle destination.
   private[streaming] case class ShardState(id: Int) {
+    // send(timestampedBuffer) is synchronized on this shard.
+    private val checksum = if (CHECKSUM_ENABLED) new ShuffleChecksum() else null
     // client may be accessed from other threads via cancel(); @volatile to be safe.
     @volatile private var client: Either[TransportClient, CompletableFuture[TransportClient]] =
       Right(
@@ -296,8 +291,14 @@ class StreamingShuffleWriter[K, V](
       timestampedBuffer.serializationStream.close()
       val rawBuffer = timestampedBuffer.buffer
       val dataSize = rawBuffer.writerIndex()
-      timestampedBuffer.updateChecksum()
-      val checksumValue = timestampedBuffer.getChecksumValue()
+      // Closing the serializer finalizes the complete wire payload, including its header.
+      val checksumValue = if (checksum != null) {
+        checksum.reset()
+        checksum.updateChecksum(rawBuffer, 0, dataSize)
+        checksum.getValue
+      } else {
+        0L
+      }
       val dataMessage = new DataMessage(shuffleWriterId, id, dataSize, rawBuffer, checksumValue)
 
       // We keep a reference to rawBuffer so we can return it to the pool.
@@ -327,7 +328,12 @@ class StreamingShuffleWriter[K, V](
 
     def takeBuffer(): TimestampedBuffer = buffer.getAndSet(null)
 
-    def putBuffer(b: TimestampedBuffer): Unit = assert(buffer.getAndSet(b) == null)
+    // Only the task publishes a buffer. The flush and cleanup threads only take buffers,
+    // so a release store makes the completed row visible to the next thread taking it.
+    def putBuffer(b: TimestampedBuffer): Unit = {
+      assert(buffer.get() == null)
+      buffer.lazySet(b)
+    }
 
     def close(): Unit = {
       send()
@@ -390,6 +396,9 @@ class StreamingShuffleWriter[K, V](
     }
     if (shards(partitionId).terminationAckReceived.compareAndSet(false, true)) {
       allAcksReceived.countDown()
+      if (allAcksReceived.getCount == 0) {
+        notifyAckOrError()
+      }
     }
     val receivedAcks = numPartitions - allAcksReceived.getCount.toInt
     logInfo(log"Received termination ack from reader ${MDC(LogKeys.SHUFFLE_READER_ID,
@@ -510,8 +519,6 @@ class StreamingShuffleWriter[K, V](
             log"Consider increasing the block size.")
         }
 
-        timestampedBuffer.updateChecksum()
-
         // Flush immediately if the buffer is almost full or stale.
         if (timestampedBuffer.totalByteSize() < BUFFER_SIZE * 9 / 10 &&
             timestampedBuffer.ageMs() < MAX_BUFFERING_TIME_MS) {
@@ -533,8 +540,13 @@ class StreamingShuffleWriter[K, V](
       // on all-acks, on an ErrorNotifier error surfaced by throwErrorIfExists(), or on task
       // cancellation. A reader that dies fails its own reduce task, which restarts the query and
       // tears down this writer too, so writer-side reader-liveness detection is unnecessary.
-      while (!allAcksReceived.await(1, TimeUnit.MILLISECONDS)) {
-        throwErrorIfExists()
+      if (numPartitions > 0) {
+        ackOrErrorLock.synchronized {
+          while (allAcksReceived.getCount > 0) {
+            throwErrorIfExists()
+            ackOrErrorLock.wait(100L)
+          }
+        }
       }
       logInfo(log"Received all termination acks for shuffle writer ${MDC(
         LogKeys.SHUFFLE_WRITER_ID, shuffleWriterId)}. Closing server channel.")
