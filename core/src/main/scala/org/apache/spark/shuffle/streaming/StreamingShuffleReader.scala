@@ -43,7 +43,8 @@ class StreamingShuffleReaderIteratorFactory {
       messageQueue: LinkedBlockingQueue[StreamingShuffleMessage],
       handleTerminationMessage: TerminationControlMessage => Boolean,
       handleDataMessage: DataMessage => Iterator[(K, C)],
-      checkTaskFailure: () => Unit
+      checkTaskFailure: () => Unit,
+      hasNoShuffleWriters: () => Boolean = () => false
     ): Iterator[Product2[K, C]] = {
     new NextIterator[Product2[K, C]] {
       // Iterator that iterates through multiple rows in data message buffer. When the iterator
@@ -61,6 +62,9 @@ class StreamingShuffleReaderIteratorFactory {
               }
             case dataMessage: DataMessage =>
               rowIterator = handleDataMessage(dataMessage)
+            case null if hasNoShuffleWriters() =>
+              finished = true
+              return null.asInstanceOf[Product2[K, C]]
             case null => // no message received, continue to poll
             case other =>
               throw new IllegalArgumentException(
@@ -267,7 +271,7 @@ class StreamingShuffleReader[K, C](
           case ShuffleLocationResponse(shuffleWriterLocations, numShuffleWriters) =>
             if (!totalNumShuffleWriters.compareAndSet(-1, numShuffleWriters)) {
               assert(totalNumShuffleWriters.get() == numShuffleWriters)
-            } else {
+            } else if (numShuffleWriters > 0) {
               perWriterByteLimit = Math.max(MAX_MEMORY / numShuffleWriters, 1)
               memoryConsumer.acquireMemory(MAX_MEMORY)
             }
@@ -520,7 +524,8 @@ class StreamingShuffleReader[K, C](
       messageQueue,
       handleTerminationMessage,
       handleDataMessage,
-      checkTaskFailure
+      checkTaskFailure,
+      () => totalNumShuffleWriters.get() == 0
     )
   }
 }
