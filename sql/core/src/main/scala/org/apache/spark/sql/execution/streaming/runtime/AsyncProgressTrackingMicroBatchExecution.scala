@@ -430,7 +430,7 @@ class AsyncProgressTrackingMicroBatchExecution(
     } else {
       ThreadUtils.shutdown(asyncWritesExecutorService)
     }
-    // Only warn if the executor has not terminated, so that a slow write does not fail the query.
+    // Only warn if the executor has not terminated, so that the final source commit still runs.
     if (asyncWritesExecutorService.isTerminated) {
       logInfo(log"Async progress tracking executor for query " +
         log"${MDC(PRETTY_ID_STRING, prettyIdString)} has been shutdown")

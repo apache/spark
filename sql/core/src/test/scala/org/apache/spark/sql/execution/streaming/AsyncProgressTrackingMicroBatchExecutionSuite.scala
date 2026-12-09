@@ -1147,13 +1147,15 @@ class AsyncProgressTrackingMicroBatchExecutionSuite
             val file = stringToFile(new File(tmpDir, s"$i.txt"), i.toString)
             assert(file.renameTo(new File(srcDir, file.getName)))
           }
-          withQueuedSourceCommit(checkpointDir, () => startNoopQuery(df, checkpointDir), addFile) {
-            query =>
+          val startQuery = () => startNoopQuery(df, checkpointDir)
+          withSQLConf(SQLConf.FILE_SOURCE_CLEANER_NUM_THREADS.key -> "1") {
+            withQueuedSourceCommit(checkpointDir, startQuery, addFile) { query =>
               assert(new File(srcDir, "0.txt").exists())
               query.stop()
               assert(query.exception.isEmpty)
               assert(!spark.streams.active.exists(_.id == query.id))
               assert(!new File(srcDir, "0.txt").exists())
+            }
           }
         }
       }
