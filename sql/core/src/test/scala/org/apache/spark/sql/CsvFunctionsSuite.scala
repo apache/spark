@@ -160,6 +160,34 @@ class CsvFunctionsSuite extends SharedSparkSession {
       Row(Row("\"")))
   }
 
+  test("SPARK-46959: from_csv and schema_of_csv with empty escape") {
+    val schema = new StructType()
+      .add("a", StringType)
+      .add("c", StringType)
+      .add("d", StringType)
+    // Both from_csv and schema_of_csv set lineSep to U+FFFF internally (SPARK-38955); verify
+    // empty escape works alongside it, including embedded newlines in quoted fields.
+    val df = Seq(
+      "30;\"also ok\";\"\"",
+      "40;\"line1\nline2\";\"\"").toDS()
+    Seq("", "\u0000").foreach { escape =>
+      val opts = Map("sep" -> ";", "nullValue" -> "", "escape" -> escape)
+      checkAnswer(
+        df.select(from_csv($"value", schema, opts)),
+        Seq(
+          Row(Row("30", "also ok", null)),
+          Row(Row("40", "line1\nline2", null))))
+      checkAnswer(
+        df.select(from_csv($"value", schema, opts + ("emptyValue" -> "EMPTY"))),
+        Seq(
+          Row(Row("30", "also ok", "EMPTY")),
+          Row(Row("40", "line1\nline2", "EMPTY"))))
+      checkAnswer(
+        Seq(1).toDF().select(schema_of_csv(lit("\"\" ,1"), Map("escape" -> escape).asJava)),
+        Row("STRUCT<_c0: STRING, _c1: INT>"))
+    }
+  }
+
   test("from_csv with option (comment)") {
     val df = Seq("# This line is commented").toDS()
     val schema = new StructType().add("str", StringType)

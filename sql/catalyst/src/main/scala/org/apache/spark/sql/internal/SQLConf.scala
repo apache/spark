@@ -8694,6 +8694,16 @@ object SQLConf {
       .booleanConf
       .createOptional
 
+  val LEGACY_CSV_READ_NULL_CHAR_AS_ESCAPE =
+    buildConf("spark.sql.legacy.csv.readNullCharAsEscape")
+      .internal()
+      .doc("When true, reading CSV data with the `escape` option set to an empty string or " +
+        "`\\u0000` uses `\\u0000` as the escape character, as Spark did before 4.5.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_JSON_ENABLE_DATE_TIME_PARSING_FALLBACK =
     buildConf("spark.sql.legacy.json.enableDateTimeParsingFallback")
       .internal()
@@ -11769,6 +11779,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def csvEnableDateTimeParsingFallback: Option[Boolean] =
     getConf(LEGACY_CSV_ENABLE_DATE_TIME_PARSING_FALLBACK)
+
+  def csvReadNullCharAsEscape: Boolean = getConf(LEGACY_CSV_READ_NULL_CHAR_AS_ESCAPE)
 
   def integerGroupingIdEnabled: Boolean = getConf(SQLConf.LEGACY_INTEGER_GROUPING_ID)
 
