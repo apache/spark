@@ -19,7 +19,7 @@ package org.apache.spark.sql.jdbc
 
 import java.sql.{Date, SQLException, Timestamp, Types}
 import java.sql.Types.TIMESTAMP
-import java.time.LocalDateTime
+import java.time.{Instant, LocalDateTime}
 import java.util.Locale
 
 import scala.util.control.NonFatal
@@ -53,6 +53,10 @@ private case class OracleDialect() extends JdbcDialect with SQLConfHelper with N
 
   override def isSupportedFunction(funcName: String): Boolean =
     supportedFunctions.contains(funcName)
+
+  // Oracle rounds half away from zero when casting to an integral type.
+  override def truncateFractionalValue(expr: String, from: NumericType): Option[String] =
+    Some(s"TRUNC($expr)")
 
   override def isObjectNotFoundException(e: SQLException): Boolean = {
     e.getMessage.contains("ORA-00942") ||
@@ -266,6 +270,8 @@ private case class OracleDialect() extends JdbcDialect with SQLConfHelper with N
     case stringValue: String => s"'${escapeSql(stringValue)}'"
     case timestampValue: Timestamp => "{ts '" + timestampValue + "'}"
     case localDateTimeValue: LocalDateTime => "{ts '" + Timestamp.valueOf(localDateTimeValue) + "'}"
+    case instantValue: Instant if !JdbcUtils.legacySessionZoneTimestampLiteral =>
+      s"{ts ${super.compileValue(instantValue)}}"
     case dateValue: Date => "{d '" + dateValue + "'}"
     case arrayValue: Array[Any] => arrayValue.map(compileValue).mkString(", ")
     case binaryValue: Array[Byte] =>

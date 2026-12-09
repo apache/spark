@@ -21,8 +21,10 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.CollationStrength.{Default, Explicit, Implicit, Indeterminate}
 import org.apache.spark.sql.catalyst.analysis.TypeCoercion.haveSameType
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLExpr
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.{
@@ -399,6 +401,12 @@ object CollationTypeCoercion extends SQLConfHelper {
 
       Some(addContextToStringType(cast.dataType, castStrength))
 
+    // An explicitly collated target or RETURNING type (even UTF8_BINARY), not the arguments,
+    // decides the collation, like a column of that type.
+    case e @ (_: VariantGet | _: JsonValue | _: JsonQuery | _: JsonArray | _: JsonObjectExpr)
+        if DataTypeUtils.hasNonDefaultStringCharOrVarcharType(e.dataType) =>
+      Some(addContextToStringType(e.dataType, Implicit))
+
     case expr @ (_: NamedExpression | _: SubqueryExpression | _: VariableReference) =>
       Some(addContextToStringType(expr.dataType, Implicit))
 
@@ -558,17 +566,27 @@ object CollationTypeCoercion extends SQLConfHelper {
   private[analysis] def preTagCommonExpressionRefs(plan: LogicalPlan): LogicalPlan = {
     plan.resolveExpressionsDown {
       case withExpression: With =>
-        withExpression.child.foreach {
-          case ref: CommonExpressionRef =>
-            withExpression.defs.find(d => d.id == ref.id && d.child.resolved)
-              .foreach { definition =>
-                findCollationContext(definition.child).foreach { context =>
-                  ref.setTagValue(COLLATION_CONTEXT_TAG, context)
-                }
-              }
-          case _ =>
-        }
+        preTagCommonExpressionRefs(withExpression)
         withExpression
+    }
+  }
+
+  /**
+   * Pre-tags the [[CommonExpressionRef]]s of a single [[With]] expression with the collation
+   * context of their definitions. The single-pass resolver calls this before resolving the
+   * [[With]] child, for the same reason [[preTagCommonExpressionRefs]] runs before the bottom-up
+   * transformation in the fixed-point Analyzer.
+   */
+  private[analysis] def preTagCommonExpressionRefs(withExpression: With): Unit = {
+    withExpression.child.foreach {
+      case ref: CommonExpressionRef =>
+        withExpression.defs.find(d => d.id == ref.id && d.child.resolved)
+          .foreach { definition =>
+            findCollationContext(definition.child).foreach { context =>
+              ref.setTagValue(COLLATION_CONTEXT_TAG, context)
+            }
+          }
+      case _ =>
     }
   }
 }
