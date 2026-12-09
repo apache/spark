@@ -2822,12 +2822,13 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
   }
 
   private def checkScopesAndLabels(): Unit = {
-    val script = evalStatement(
-      """BEGIN
+    val batch = evalBatch(
+      """DECLARE x BIGINT DEFAULT 2;
+        |BEGIN
         |  DECLARE x INT DEFAULT 1;
         |  lbl: BEGIN
         |    DECLARE x STRING DEFAULT 'a';
-        |    SELECT x AS inner_x, lbl.x AS lbl_x;
+        |    SELECT x AS inner_x, lbl.x AS lbl_x, session.x AS sx, system.session.x AS ssx;
         |  END lbl;
         |  SELECT x AS outer_x;
         |  blk: BEGIN
@@ -2835,11 +2836,13 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         |  END blk;
         |  SELECT z AS gone;
         |END""".stripMargin)
+    assert(batch.head \ "analyze_success" === JBool(true))
+    val script = batch(1)
     val statements = nested(script)
     assert(statements.init.forall(_ \ "analyze_success" == JBool(true)), statements)
     val selects = statements.filter(_ \ "statement_identifier" == JString("SELECT"))
     assert(selects.head \ "select_list" === typedColumns(
-      "inner_x" -> jsonString, "lbl_x" -> jsonString))
+      "inner_x" -> jsonString, "lbl_x" -> jsonString, "sx" -> jsonBigint, "ssx" -> jsonBigint))
     assert(selects(1) \ "select_list" === typedColumns("outer_x" -> jsonInt))
     assert(selects(2) \ "analyze_success" === JBool(false))
     assert(selects(2) \ "error" \ "errorClass" ===
