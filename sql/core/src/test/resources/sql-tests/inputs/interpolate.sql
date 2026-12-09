@@ -1,0 +1,121 @@
+-- Tests for the INTERPOLATE_FFILL and INTERPOLATE_BFILL window functions.
+
+SET spark.sql.interpolateFunctions.enabled = true;
+
+CREATE OR REPLACE TEMPORARY VIEW readings AS SELECT * FROM VALUES
+  ('p1', NULL, 20),
+  ('p1', TIMESTAMP_NTZ '2026-01-01 00:00:00', NULL),
+  ('p1', TIMESTAMP_NTZ '2026-01-01 00:15:00', 10),
+  ('p2', TIMESTAMP_NTZ '2026-01-01 00:00:00', NULL),
+  ('p2', TIMESTAMP_NTZ '2026-01-01 00:15:00', 30)
+  AS t(device_id, ts, v);
+
+-- FFILL and BFILL on the same rows.
+SELECT ts, v,
+  INTERPOLATE_FFILL(v) OVER (ORDER BY ts) AS ffill,
+  INTERPOLATE_BFILL(v) OVER (ORDER BY ts) AS bfill
+FROM VALUES
+  (TIMESTAMP_NTZ '2026-01-01 00:00:00', NULL),
+  (TIMESTAMP_NTZ '2026-01-01 00:15:00', 90),
+  (TIMESTAMP_NTZ '2026-01-01 00:30:00', NULL),
+  (TIMESTAMP_NTZ '2026-01-01 00:45:00', NULL),
+  (TIMESTAMP_NTZ '2026-01-01 01:00:00', 75),
+  (TIMESTAMP_NTZ '2026-01-01 01:15:00', NULL)
+  AS t(ts, v)
+ORDER BY ts;
+
+-- Each device is filled on its own. The row with a NULL ts keeps its value 20, and it does not
+-- fill the 00:00 row.
+SELECT device_id, ts, v,
+  INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts) AS ffill,
+  INTERPOLATE_BFILL(v) OVER (PARTITION BY device_id ORDER BY ts) AS bfill
+FROM readings
+ORDER BY device_id, ts;
+
+-- With ORDER BY DESC, FFILL takes the value of the nearest later time.
+SELECT device_id, ts, v,
+  INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC) AS ffill,
+  INTERPOLATE_BFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC NULLS FIRST) AS bfill
+FROM readings
+ORDER BY device_id, ts;
+
+-- A named window, used by two functions, and a DATE ORDER BY.
+SELECT dt, v, INTERPOLATE_FFILL(v) OVER w AS ffill, INTERPOLATE_BFILL(v) OVER w AS bfill
+FROM VALUES (DATE '2026-01-01', 90), (DATE '2026-01-02', NULL), (DATE '2026-01-03', 80) AS t(dt, v)
+WINDOW w AS (ORDER BY dt)
+ORDER BY dt;
+
+-- The column name of a call without an alias.
+SELECT INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts)
+FROM readings WHERE device_id = 'p2';
+
+-- A STRING value and a value over an aggregate.
+SELECT ts, INTERPOLATE_FFILL(CAST(max(v) AS STRING)) OVER (ORDER BY ts) AS ffill
+FROM readings WHERE device_id = 'p1'
+GROUP BY ts
+ORDER BY ts;
+
+-- An aggregate ORDER BY expression in a GROUP BY query. d2 has no value, so FFILL takes the value
+-- of d1, which has the earlier max(ts), and BFILL takes the value of d3.
+SELECT device_id, max(ts) AS last_ts, max(v) AS v,
+  INTERPOLATE_FFILL(max(v)) OVER (ORDER BY max(ts)) AS ffill,
+  INTERPOLATE_BFILL(max(v)) OVER (ORDER BY max(ts)) AS bfill
+FROM VALUES
+  ('d1', TIMESTAMP_NTZ '2026-01-01 00:00:00', 10),
+  ('d1', TIMESTAMP_NTZ '2026-01-01 00:05:00', NULL),
+  ('d2', TIMESTAMP_NTZ '2026-01-01 00:10:00', NULL),
+  ('d3', TIMESTAMP_NTZ '2026-01-01 00:20:00', 30)
+  AS t(device_id, ts, v)
+GROUP BY device_id
+ORDER BY device_id;
+
+-- A window frame other than the whole partition in rows is not allowed, also in a named window.
+SELECT INTERPOLATE_FFILL(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+FROM readings;
+
+SELECT INTERPOLATE_BFILL(v) OVER w
+FROM readings
+WINDOW w AS (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW);
+
+-- The whole partition in RANGE is not allowed.
+SELECT INTERPOLATE_FFILL(v)
+  OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM readings;
+
+-- The whole partition in rows is allowed, as LEAD and LAG allow their own frame. It is the frame
+-- that a call gets when it has none.
+SELECT device_id, ts, v,
+  INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts
+    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS ffill,
+  INTERPOLATE_BFILL(v) OVER w AS bfill
+FROM readings
+WINDOW w AS (PARTITION BY device_id ORDER BY ts
+  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+ORDER BY device_id, ts;
+
+-- LEAD and LAG raise the same error.
+SELECT LEAD(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM readings;
+
+-- Exactly one ORDER BY expression, of type TIMESTAMP, TIMESTAMP_NTZ or DATE.
+SELECT INTERPOLATE_FFILL(v) OVER (ORDER BY ts, v) FROM readings;
+
+SELECT INTERPOLATE_BFILL(v) OVER (ORDER BY v) FROM readings;
+
+SELECT INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id) FROM readings;
+
+-- IGNORE NULLS, RESPECT NULLS and DISTINCT are not allowed.
+SELECT INTERPOLATE_FFILL(v) IGNORE NULLS OVER (ORDER BY ts) FROM readings;
+
+SELECT INTERPOLATE_BFILL(v) RESPECT NULLS OVER (ORDER BY ts) FROM readings;
+
+SELECT INTERPOLATE_FFILL(DISTINCT v) OVER (ORDER BY ts) FROM readings;
+
+-- An INTERPOLATE function needs OVER.
+SELECT INTERPOLATE_BFILL(v) FROM readings;
+
+-- The functions are off while the gate is off.
+SET spark.sql.interpolateFunctions.enabled = false;
+
+SELECT INTERPOLATE_FFILL(v) OVER (ORDER BY ts) FROM readings;
+
+DROP VIEW readings;

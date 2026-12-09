@@ -591,6 +591,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkError(
       exception = intercept[AnalysisException](extract("inline")),
       condition = "FIELD_NOT_FOUND",
+      sqlState = Some("42704"),
       parameters = Map(
         "fieldName" -> "`inline`",
         "fields" -> "`uri`, `offset`, `size`, `content_type`, `checksum`"))
@@ -599,6 +600,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       exception = intercept[AnalysisException](
         extract("URI", caseSensitiveResolution)),
       condition = "FIELD_NOT_FOUND",
+      sqlState = Some("42704"),
       parameters = Map(
         "fieldName" -> "`URI`",
         "fields" -> "`uri`, `offset`, `size`, `content_type`, `checksum`"))

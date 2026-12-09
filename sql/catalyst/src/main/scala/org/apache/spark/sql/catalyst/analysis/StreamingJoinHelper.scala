@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
-import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_DAY, MICROS_PER_SECOND}
+import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
@@ -89,10 +89,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       exactComparisons.flatMap { comparison =>
         // The kept comparisons cast no event time to a number, add no months, and add whole days
         // only in a zone with a fixed offset, where a day is 24 hours, so the earlier counting is
-        // exact for them.
+        // exact for them. A unix time function other than unix_micros rounds a time, so the
+        // window gives no offset through them.
         def solve(watermark: Long): Option[Long] = getStateValueWatermark(
           AttributeSet(Seq(bounded)), AttributeSet(Seq(probing)), Some(comparison), Some(watermark),
-          inexactTermsAsExact = true)
+          inexactTermsAsExact = true, seesThroughUnixTimeFunctions = false)
         for {
           atZero <- solve(0L)
           atShift <- solve(rangeScanOffsetCheckMs)
@@ -158,6 +159,76 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   /**
+   * The first comparison of the join condition that gives no cutoff only because it uses a
+   * column more than once, with that column: written with each column once, it gives a cutoff.
+   * The search keeps one term of each repeated column and asks the solver, through
+   * [[solveFromTerms]], as [[getStateValueWatermark]] would for that form. So a comparison in
+   * which a column has terms of both signs is not returned. One rule is stricter than the solver:
+   * the watermark must appear, and each of its terms must be positive, because the solver also
+   * gives cutoffs that do not rise with the watermark, or that fall as it rises when a term of a
+   * cast watermark is on the greater side. Each half of a BETWEEN is checked on its own, as by
+   * [[getStateValueWatermark]], so a returned BETWEEN can still give a cutoff from its other
+   * half. Returns None when the other input has no watermark.
+   */
+  def findComparisonWithRepeatedColumn(
+      attributesToFindStateWatermarkFor: AttributeSet,
+      attributesWithEventWatermark: AttributeSet,
+      joinCondition: Option[Expression],
+      seesThroughUnixTimeFunctions: Boolean): Option[(Expression, Attribute)] = {
+    if (!attributesWithEventWatermark.exists(_.metadata.contains(delayKey))) return None
+    def isNegative(term: Expression): Boolean = term.exists(_.isInstanceOf[UnaryMinus])
+
+    // Whether the comparison `smaller < greater`, with each column once, gives a cutoff.
+    def solvesWithEachColumnOnce(smaller: Expression, greater: Expression): Boolean = {
+      try {
+        val (terms, inexactMicros, floatRoundings) = collectTerms(Subtract(smaller, greater),
+          inexactTermsAsExact = false, seesThroughUnixTimeFunctions)
+        val termsByColumn = terms.filter(_.references.nonEmpty).groupBy(_.references)
+        val eachColumnOnce = terms.filter { term =>
+          term.references.isEmpty || termsByColumn(term.references).head.eq(term)
+        }
+        val watermarkTerms =
+          eachColumnOnce.filter(_.references.exists(attributesWithEventWatermark.contains))
+        termsByColumn.values.forall(_.map(isNegative).distinct.size == 1) &&
+          watermarkTerms.nonEmpty && !watermarkTerms.exists(isNegative) &&
+          solveFromTerms(eachColumnOnce, inexactMicros, floatRoundings,
+            smaller.exists(isUnixTimeFunction) || greater.exists(isUnixTimeFunction),
+            attributesToFindStateWatermarkFor, attributesWithEventWatermark, Some(1000000L),
+            seesThroughUnixTimeFunctions).isDefined
+      } catch {
+        case NonFatal(_) => false
+      }
+    }
+
+    joinCondition.toSeq.flatMap(splitConjunctivePredicates).iterator.flatMap { comparison =>
+      // Each pair is `smaller < greater`, oriented as in getStateValueWatermark.
+      val pairs = comparison match {
+        case LessThan(l, r) => Seq((l, r))
+        case LessThanOrEqual(l, r) => Seq((l, r))
+        case GreaterThan(l, r) => Seq((r, l))
+        case GreaterThanOrEqual(l, r) => Seq((r, l))
+        case Between(input, lower, upper, _) => Seq((lower, input), (input, upper))
+        case _ => Nil
+      }
+      pairs.iterator.flatMap { case (smaller, greater) =>
+        val occurrences = Seq(smaller, greater).flatMap(_.collect {
+          case a: AttributeReference => a
+        })
+        // As the solver requires, at most one column of each input.
+        val columns = AttributeSet(occurrences)
+        if (columns.count(attributesToFindStateWatermarkFor.contains) <= 1 &&
+            columns.count(attributesWithEventWatermark.contains) <= 1) {
+          occurrences.find(a => occurrences.count(_.exprId == a.exprId) > 1)
+            .filter(_ => solvesWithEachColumnOnce(smaller, greater))
+            .map(column => (comparison, column))
+        } else {
+          None
+        }
+      }
+    }.nextOption()
+  }
+
+  /**
    * Get state value watermark (see [[StreamingSymmetricHashJoinExec]] for context about it)
    * given the join condition and the event time watermark. This is how it works.
    * - The condition is split into conjunctive predicates, and we find the predicates of the
@@ -174,6 +245,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * @param eventWatermark                watermark defined on the input event data
    * @param inexactTermsAsExact           whether to count whole days and casts to numbers as
    *                                      exact, as before SPARK-61381; see [[collectTerms]]
+   * @param seesThroughUnixTimeFunctions  whether to derive cutoffs through the unix time
+   *                                      functions of [[timestampToNumber]], which give none
+   *                                      before SPARK-62662
    * @return state value watermark in milliseconds, is possible.
    */
   def getStateValueWatermark(
@@ -181,7 +255,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       attributesWithEventWatermark: AttributeSet,
       joinCondition: Option[Expression],
       eventWatermark: Option[Long],
-      inexactTermsAsExact: Boolean): Option[Long] = {
+      inexactTermsAsExact: Boolean,
+      seesThroughUnixTimeFunctions: Boolean): Option[Long] = {
 
     // If condition or event time watermark is not provided, then cannot calculate state watermark
     if (joinCondition.isEmpty || eventWatermark.isEmpty) return None
@@ -192,7 +267,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     def getStateWatermarkSafely(l: Expression, r: Expression): Option[Long] = {
       try {
         getStateWatermarkFromLessThenPredicate(l, r, attributesToFindStateWatermarkFor,
-          attributesWithEventWatermark, eventWatermark, inexactTermsAsExact)
+          attributesWithEventWatermark, eventWatermark, inexactTermsAsExact,
+          seesThroughUnixTimeFunctions)
       } catch {
         case NonFatal(e) =>
           logWarning(log"Error trying to extract state constraint from condition " +
@@ -237,7 +313,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * With watermark value:  watermark-value + c1 + (-c2) < leftTime
    *
    * Unless `inexactTermsAsExact`, the result is lowered by the most that the inexact terms of the
-   * condition can be off; see [[collectTerms]].
+   * condition can be off; see [[collectTerms]]. With `seesThroughUnixTimeFunctions`, a
+   * comparison through a unix time function also needs a positive term of rightTime.
    */
   private def getStateWatermarkFromLessThenPredicate(
       leftExpr: Expression,
@@ -245,22 +322,20 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       attributesToFindStateWatermarkFor: AttributeSet,
       attributesWithEventWatermark: AttributeSet,
       eventWatermark: Option[Long],
-      inexactTermsAsExact: Boolean): Option[Long] = {
+      inexactTermsAsExact: Boolean,
+      seesThroughUnixTimeFunctions: Boolean): Option[Long] = {
 
     val attributesInCondition =
       leftExpr.collect { case a: AttributeReference => a } ++
       rightExpr.collect { case a: AttributeReference => a }
     if (attributesInCondition.count(attributesToFindStateWatermarkFor.contains) > 1 ||
         attributesInCondition.count(attributesWithEventWatermark.contains) > 1) {
-      // Multiple attribute occurrences on either side require coefficient handling.
+      // A repeated column is not solved by its coefficient. With event times cast to epoch
+      // seconds, n terms of leftTime against m of rightTime give a cutoff that moves at m / n of
+      // the watermark's rate: for n > m it lags by decades, so no state is evicted and the
+      // output watermark stalls; for n < m it evicts every row at once; and n == m reduces to
+      // the form with each column once. See SPARK-62622.
       return None
-    }
-
-    def containsAttributeToFindStateConstraintFor(e: Expression): Boolean = {
-      e.collectLeaves().collectFirst {
-        case a @ AttributeReference(_, _, _, _)
-          if attributesToFindStateWatermarkFor.contains(a) => a
-      }.nonEmpty
     }
 
     // Canonicalization step 1: convert to (rightTime-with-watermark + c1) - (leftTime + c2) < 0
@@ -270,8 +345,38 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // Canonicalization step 2: extract commutative terms
     //    rightTime-with-watermark, c1, -leftTime, -c2
     // Equal terms still contribute separately to the arithmetic sum.
-    val (terms, inexactMicros, floatRoundings) = collectTerms(allOnLeftExpr, inexactTermsAsExact)
+    val (terms, inexactMicros, floatRoundings) =
+      collectTerms(allOnLeftExpr, inexactTermsAsExact, seesThroughUnixTimeFunctions)
     logDebug("Terms extracted from join condition:\n\t" + terms.mkString("\n\t"))
+
+    solveFromTerms(terms, inexactMicros, floatRoundings,
+      leftExpr.exists(isUnixTimeFunction) || rightExpr.exists(isUnixTimeFunction),
+      attributesToFindStateWatermarkFor, attributesWithEventWatermark, eventWatermark,
+      seesThroughUnixTimeFunctions)
+  }
+
+  /**
+   * The steps of [[getStateWatermarkFromLessThenPredicate]] after it collects the terms of the
+   * comparison: pick the term of leftTime and check its sign, put the watermark in for rightTime,
+   * and evaluate. `usesUnixTimeFunction` is whether the comparison converts a time through a unix
+   * time function.
+   */
+  private def solveFromTerms(
+      terms: Seq[Expression],
+      inexactMicros: Double,
+      floatRoundings: Int,
+      usesUnixTimeFunction: Boolean,
+      attributesToFindStateWatermarkFor: AttributeSet,
+      attributesWithEventWatermark: AttributeSet,
+      eventWatermark: Option[Long],
+      seesThroughUnixTimeFunctions: Boolean): Option[Long] = {
+
+    def containsAttributeToFindStateConstraintFor(e: Expression): Boolean = {
+      e.collectLeaves().collectFirst {
+        case a @ AttributeReference(_, _, _, _)
+          if attributesToFindStateWatermarkFor.contains(a) => a
+      }.nonEmpty
+    }
 
     // Find the term that has leftTime (i.e. the one present in attributesToFindConstraintFor
     val constraintTerms = terms.filter(containsAttributeToFindStateConstraintFor)
@@ -296,6 +401,17 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       // condition is `rightTime-with-watermark > watermarkValue`, then no constraint about
       // `leftTime` can be inferred. In this case, after canonicalization and collection of terms,
       // the constraintTerm would be `leftTime` and not `-leftTime`. Hence, we return None.
+      return None
+    }
+
+    // A term of rightTime with a minus sign makes the bound fall as rightTime rises, as in
+    // unix_seconds(leftTime) + unix_seconds(rightTime) > c. A comparison through a unix time
+    // function, which the earlier rules did not solve, gives no cutoff then.
+    // TODO(SPARK-61985): the same for casts, which the earlier rules solve; then drop the
+    // condition on unix time functions, so that one rule covers both.
+    val watermarkTerms = terms.filter(_.references.exists(attributesWithEventWatermark.contains))
+    if (seesThroughUnixTimeFunctions &&
+        watermarkTerms.exists(_.exists(_.isInstanceOf[UnaryMinus])) && usesUnixTimeFunction) {
       return None
     }
 
@@ -377,6 +493,35 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   /**
+   * The time and the unit, in microseconds, of the number that the expression converts a
+   * TIMESTAMP to, if it does: a second for a cast to a number and for unix_seconds,
+   * unix_timestamp and to_unix_timestamp, a millisecond for unix_millis, and a microsecond for
+   * unix_micros. The functions other than the cast are the unix time functions that only the
+   * rules of `seesThroughUnixTimeFunctions` read; see [[isUnixTimeFunction]].
+   */
+  private def timestampToNumber(e: Expression): Option[(Expression, Double)] = e match {
+    case Cast(child, _: NumericType, _, _) if child.dataType == TimestampType =>
+      Some((child, MICROS_PER_SECOND.toDouble))
+    case UnixSeconds(child) if child.dataType == TimestampType =>
+      Some((child, MICROS_PER_SECOND.toDouble))
+    case UnixMillis(child) if child.dataType == TimestampType =>
+      Some((child, MICROS_PER_MILLIS.toDouble))
+    case UnixMicros(child) if child.dataType == TimestampType => Some((child, 1.0))
+    case u: UnixTimestamp if u.timeExp.dataType == TimestampType =>
+      Some((u.timeExp, MICROS_PER_SECOND.toDouble))
+    case u: ToUnixTimestamp if u.timeExp.dataType == TimestampType =>
+      Some((u.timeExp, MICROS_PER_SECOND.toDouble))
+    case _ => None
+  }
+
+  /** Whether the expression is one of the unix time functions of [[timestampToNumber]]. */
+  private def isUnixTimeFunction(e: Expression): Boolean = e match {
+    case _: UnixSeconds | _: UnixMillis | _: UnixMicros | _: UnixTimestamp | _: ToUnixTimestamp =>
+      true
+    case _ => false
+  }
+
+  /**
    * Whether adding the interval adds whole days, which Spark adds in the session time zone, where
    * a day can be 23 or 25 hours long. An interval whose value is not known here counts as one.
    */
@@ -394,11 +539,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   /**
-   * The most, in microseconds, by which a cast to a number can move its input, where the solver
-   * reads 1 as a second: one unit of the target type when the cast can drop or round a fraction
-   * of that unit, else 0. A cast to DOUBLE counts as exact, and FLOAT is counted separately.
+   * The most, in microseconds, by which a cast to a number can move its input, where a number is
+   * in units of `unitMicros`: one unit of the target type when the cast can drop or round a
+   * fraction of that unit, else 0. A cast to DOUBLE counts as exact, and FLOAT is counted
+   * separately.
    */
-  private def castMaxErrorMicros(from: DataType, to: DataType): Double = {
+  private def castMaxErrorMicros(from: DataType, to: DataType, unitMicros: Double): Double = {
     def scale(dataType: DataType): Int = dataType match {
       case _: IntegralType => 0
       case d: DecimalType => d.scale
@@ -406,8 +552,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       case _ => Int.MaxValue
     }
     to match {
-      case _: IntegralType if scale(from) > 0 => MICROS_PER_SECOND.toDouble
-      case d: DecimalType if scale(from) > d.scale => math.pow(10, 6 - d.scale)
+      case _: IntegralType if scale(from) > 0 => unitMicros
+      case d: DecimalType if scale(from) > d.scale => unitMicros * math.pow(10, -d.scale)
       case _ => 0.0
     }
   }
@@ -429,16 +575,55 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * - The number of operations that round to FLOAT: casts to FLOAT and FLOAT additions and
    *   subtractions. The terms read each as exact, but FLOAT can round a current time by a
    *   minute.
+   *
+   * With `seesThroughUnixTimeFunctions`, the terms see through the unix time functions of a
+   * TIMESTAMP; see [[timestampToNumber]]. A number in the expression is in the unit of the
+   * TIMESTAMPs it converts, so it gives no terms when it converts them to numbers of different
+   * units. A number cast to TIMESTAMP is in seconds. unix_seconds, unix_millis, unix_timestamp
+   * and to_unix_timestamp round to their unit, so each adds one unit, a second or a millisecond,
+   * to the most in microseconds, whatever `inexactTermsAsExact` is.
    */
   private def collectTerms(
       exprToCollectFrom: Expression,
-      inexactTermsAsExact: Boolean): (Seq[Expression], Double, Int) = {
+      inexactTermsAsExact: Boolean,
+      seesThroughUnixTimeFunctions: Boolean): (Seq[Expression], Double, Int) = {
     var invalid = false
     var inexactMicros = 0.0
     var floatRoundings = 0
+    val secondMicros = MICROS_PER_SECOND.toDouble
+
+    // The unit of the numbers outside any cast to TIMESTAMP.
+    val numberUnitMicros = if (!seesThroughUnixTimeFunctions) {
+      secondMicros
+    } else {
+      exprToCollectFrom.flatMap(timestampToNumber(_).map(_._2)).distinct match {
+        case Seq() => secondMicros
+        case Seq(unit) => unit
+        case _ =>
+          invalid = true
+          secondMicros
+      }
+    }
 
     def countFloatRounding(dataType: DataType): Unit = {
       if (!inexactTermsAsExact && dataType == FloatType) floatRoundings += 1
+    }
+
+    // A TIMESTAMP converted to a number of `unitMicros` in a context whose numbers are in
+    // `contextMicros`, and the most that the conversion can drop.
+    def convertTimestamp(
+        child: Expression,
+        negate: Boolean,
+        unitMicros: Double,
+        contextMicros: Double,
+        maxErrorMicros: Double): Seq[Expression] = {
+      if (unitMicros != contextMicros) {
+        invalid = true
+        Seq.empty
+      } else {
+        inexactMicros += maxErrorMicros
+        collect(child, negate, contextMicros)
+      }
     }
 
     /** Wrap a term with UnaryMinus if its needs to be negated. */
@@ -459,33 +644,51 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
      *   then it will be wrapped in UnaryMinus(...)
      * - Each terms will be representing timestamp value or time interval in microseconds,
      *   typed as doubles.
+     * - `unitMicros` is the unit, in microseconds, of a number in `expr`.
      */
-    def collect(expr: Expression, negate: Boolean): Seq[Expression] = {
+    def collect(expr: Expression, negate: Boolean, unitMicros: Double): Seq[Expression] = {
       expr match {
         case a @ Add(left, right, _) =>
           countFloatRounding(a.dataType)
-          collect(left, negate) ++ collect(right, negate)
+          collect(left, negate, unitMicros) ++ collect(right, negate, unitMicros)
         case s @ Subtract(left, right, _) =>
           countFloatRounding(s.dataType)
-          collect(left, negate) ++ collect(right, !negate)
+          collect(left, negate, unitMicros) ++ collect(right, !negate, unitMicros)
         case TimestampAddInterval(left, right, timeZoneId) =>
           if (!inexactTermsAsExact && addsWholeDays(right)) {
             inexactMicros += wholeDaysMaxErrorMicros(timeZoneId)
           }
-          collect(left, negate) ++ collect(right, negate)
-        case DatetimeSub(_, _, child) => collect(child, negate)
+          collect(left, negate, unitMicros) ++ collect(right, negate, unitMicros)
+        case DatetimeSub(_, _, child) => collect(child, negate, unitMicros)
         case UnaryMinus(child, _) =>
-          collect(child, !negate)
+          collect(child, !negate, unitMicros)
         case CheckOverflow(child, _, _) =>
-          collect(child, negate)
+          collect(child, negate, unitMicros)
+        case e if seesThroughUnixTimeFunctions && isUnixTimeFunction(e) =>
+          timestampToNumber(e) match {
+            case Some((time, unit)) =>
+              // The function rounds to its unit, so it moves the time by less than one unit.
+              convertTimestamp(time, negate, unit, unitMicros, if (unit > 1.0) unit else 0.0)
+            case None =>
+              invalid = true
+              Seq.empty
+          }
+        case Cast(child, TimestampType, _, _) if child.dataType.isInstanceOf[NumericType] =>
+          collect(child, negate, secondMicros)
         case Cast(child, dataType, _, _) =>
           dataType match {
+            case _: NumericType if child.dataType == TimestampType &&
+                seesThroughUnixTimeFunctions =>
+              countFloatRounding(dataType)
+              convertTimestamp(child, negate, secondMicros, unitMicros,
+                if (inexactTermsAsExact) 0.0
+                else castMaxErrorMicros(child.dataType, dataType, unitMicros))
             case _: NumericType | _: TimestampType =>
               countFloatRounding(dataType)
               if (!inexactTermsAsExact) {
-                inexactMicros += castMaxErrorMicros(child.dataType, dataType)
+                inexactMicros += castMaxErrorMicros(child.dataType, dataType, unitMicros)
               }
-              collect(child, negate)
+              collect(child, negate, unitMicros)
             case _ =>
               invalid = true
               Seq.empty
@@ -515,9 +718,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
               // Unbox and then cast
               Literal(lit.value.asInstanceOf[Long].toDouble)
             case DoubleType =>
-              Multiply(lit, Literal(1000000.0))
+              Multiply(lit, Literal(unitMicros))
             case _: NumericType =>
-              Multiply(Cast(lit, DoubleType), Literal(1000000.0))
+              Multiply(Cast(lit, DoubleType), Literal(unitMicros))
             case _: TimestampType =>
               Multiply(PreciseTimestampConversion(lit, TimestampType, LongType), Literal(1000000.0))
           }
@@ -535,8 +738,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     val terms = exprToCollectFrom match {
       // The subtraction of one side of the comparison from the other is the solver's, not Spark's.
       case Subtract(left, right, _) =>
-        collect(left, negate = false) ++ collect(right, negate = true)
-      case other => collect(other, negate = false)
+        collect(left, negate = false, numberUnitMicros) ++
+          collect(right, negate = true, numberUnitMicros)
+      case other => collect(other, negate = false, numberUnitMicros)
     }
     if (!invalid) (terms, inexactMicros, floatRoundings) else (Seq.empty, 0.0, 0)
   }
