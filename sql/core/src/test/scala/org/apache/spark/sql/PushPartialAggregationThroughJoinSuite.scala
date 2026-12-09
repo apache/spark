@@ -184,9 +184,11 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     }
   }
 
-  test("ANSI/non-ANSI overflow, scale > 6, AVG/TRY_SUM, and NO_CODEGEN parity") {
+  // Shared fixture for the overflow/TRY_SUM tests below: `t_ovf` has an unmatched overflowing key
+  // (999, joined only by `t_dim_match`) and a safe key (1); k = 999 overflows BIGINT and
+  // DECIMAL(38, 4), k = 1 stays safe and tests DECIMAL(10, 8).
+  private def withOverflowViews(f: => Unit): Unit = {
     withTempView("t_ovf", "t_dim", "t_dim_match") {
-      // k = 999 overflows BIGINT and DECIMAL(38, 4); k = 1 stays safe and tests DECIMAL(10, 8).
       sql(
         s"""
            |SELECT 999 AS k, 1 AS g, ${Long.MaxValue}L AS v,
@@ -202,7 +204,13 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
          """.stripMargin).repartition(2).createOrReplaceTempView("t_ovf")
       Seq(1, 1, 1).toDF("k").repartition(2).createOrReplaceTempView("t_dim")
       Seq(1, 999).toDF("k").repartition(2).createOrReplaceTempView("t_dim_match")
+      f
+    }
+  }
 
+  test("Unmatched overflowing key never throws, and scale > 6 is never truncated, in codegen" +
+      " or NO_CODEGEN") {
+    withOverflowViews {
       val safeQ =
         """
           |SELECT g, SUM(v), SUM(d38), AVG(v), AVG(d38), SUM(d10), AVG(d10)
@@ -212,8 +220,8 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       val expectedSafe = Row(1, 90L, BigDecimal("207.3600"), 15.0,
         BigDecimal("34.56000000"), BigDecimal("0.00000009"), BigDecimal("0.000000015000"))
 
-      // 1. Unmatched overflowing key (k = 999) never throws in codegen or NO_CODEGEN, and
-      //    scale > 6 (DECIMAL(10, 8)) is never truncated in ANSI or non-ANSI.
+      // Unmatched overflowing key (k = 999) never throws in codegen or NO_CODEGEN, and
+      // scale > 6 (DECIMAL(10, 8)) is never truncated in ANSI or non-ANSI.
       Seq(true, false).foreach { ansi =>
         withPushConf(ansi = ansi) {
           val df = sql(safeQ)
@@ -221,21 +229,28 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           checkAnswer(df, expectedSafe :: Nil)
         }
       }
-      val noCodegen = Seq(
-        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
-        SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN")
-      withPushConf(extra = noCodegen) {
+      withPushConf(extra = Seq(
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+          SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN")) {
         val df = sql(safeQ)
         assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
         checkAnswer(df, expectedSafe :: Nil)
       }
+    }
+  }
 
-      // 2. Matched overflowing key (k = 999) throws identical ANSI ARITHMETIC_OVERFLOW as
-      //    baseline (verified under both codegen and NO_CODEGEN).
+  test("Matched overflowing key throws identical ANSI ARITHMETIC_OVERFLOW as baseline, in" +
+      " codegen and NO_CODEGEN") {
+    withOverflowViews {
+      // Matched overflowing key (k = 999) throws identical ANSI ARITHMETIC_OVERFLOW as
+      // baseline (verified under both codegen and NO_CODEGEN).
       val ovfLongQ = "SELECT g, SUM(v) FROM t_ovf JOIN t_dim_match ON t_ovf.k = t_dim_match.k " +
         "GROUP BY g"
       val ovfDecQ = "SELECT g, SUM(d38) FROM t_ovf JOIN t_dim_match ON t_ovf.k = t_dim_match.k " +
         "GROUP BY g"
+      val noCodegen = Seq(
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN")
       Seq(Nil, noCodegen).foreach { extraConf =>
         val eBase = withPushConf(ratio = -1.0, extra = extraConf) {
           intercept[SparkArithmeticException] { sql(ovfLongQ).collect() }
@@ -255,8 +270,11 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
             "ARITHMETIC_OVERFLOW")
         }
       }
+    }
+  }
 
-      // 3. TRY_SUM(bigint) returns NULL and AVG(bigint) stays exact across ANSI and non-ANSI.
+  test("TRY_SUM(bigint) returns NULL and AVG(bigint) stays exact across ANSI and non-ANSI") {
+    withOverflowViews {
       val expectedAvg = (Long.MaxValue.toDouble + 1.0 + 10.0 + 20.0) / 4.0
       Seq(true, false).foreach { ansi =>
         withPushConf(ansi = ansi) {
@@ -542,9 +560,11 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       sql(
         """
           |SELECT 1 AS id, '10001' AS zip, CAST(10.25 AS DECIMAL(7, 2)) AS net_paid,
-          |       5L AS qty, 8.0D AS amt
-          |UNION ALL SELECT 2, '10001', CAST(-20.50 AS DECIMAL(7, 2)), -3L, 4.0D
-          |UNION ALL SELECT 3, '20002', CAST(30.75 AS DECIMAL(7, 2)), 7L, 16.0D
+          |       CAST(10.25 AS DECIMAL(20, 2)) AS wide_dec, 5L AS qty, 8.0D AS amt
+          |UNION ALL SELECT 2, '10001', CAST(-20.50 AS DECIMAL(7, 2)),
+          |       CAST(-20.50 AS DECIMAL(20, 2)), -3L, 4.0D
+          |UNION ALL SELECT 3, '20002', CAST(30.75 AS DECIMAL(7, 2)),
+          |       CAST(30.75 AS DECIMAL(20, 2)), 7L, 16.0D
         """.stripMargin).repartition(2).createOrReplaceTempView("nn_fact")
       val addrRows = (Seq.fill(10)("'10001'") ++ Seq.fill(6)("'20002'"))
         .map(z => s"SELECT $z AS ca_zip").mkString(" UNION ALL ")
@@ -557,9 +577,13 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       sql("ANALYZE TABLE nn_fact COMPUTE STATISTICS FOR ALL COLUMNS")
       sql("ANALYZE TABLE nn_addr COMPUTE STATISTICS FOR ALL COLUMNS")
 
+      // `wide_dec` (DECIMAL(20, 2)) stays a Decimal Sum (not rewritten to BIGINT by
+      // `DecimalAggregates` like DECIMAL(7, 2)), exercising the non-nullable Decimal single-row
+      // buffer branch in `singleRowBufferExprs`.
       val query =
         """
-          |SELECT f.id, SUM(f.net_paid), AVG(f.net_paid), SUM(f.qty), COUNT(f.qty), SUM(f.amt)
+          |SELECT f.id, SUM(f.net_paid), AVG(f.net_paid), SUM(f.wide_dec),
+          |       SUM(f.qty), COUNT(f.qty), SUM(f.amt)
           |FROM nn_fact f JOIN nn_addr a ON f.zip = a.ca_zip
           |GROUP BY f.id
         """.stripMargin
@@ -687,8 +711,8 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
 
       // `sj` joined to itself: both sides are canonically identical copies. `SUM` on the left
       // occurrence and `MAX` on the right must not be pushed independently -- doing so would wrap
-      // one copy in a SUM+COUNT partial buffer and the other in a MAX+COUNT partial buffer,
-      // making the two diverge and breaking the self-join's `ReuseExchange`.
+      // the SUM copy in only its SUM buffers and the MAX copy in its MAX buffer plus the count(1)
+      // multiplicity that scales the SUM, making the two diverge and breaking `ReuseExchange`.
       val selfJoinQ =
         "SELECT a.k, SUM(a.v), MAX(b.v) FROM sj a JOIN sj b ON a.k = b.k GROUP BY a.k"
       val base = runBaseline(selfJoinQ,
@@ -1034,22 +1058,70 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     }
   }
 
+  private def assertReusedDppBroadcast(df: DataFrame, aqe: Boolean): Unit = {
+    // Under AQE, the executed plan only reaches its final shape -- with the DPP subquery
+    // resolved to a reused broadcast rather than left as `SubqueryAdaptiveBroadcast` -- once
+    // the query has actually run.
+    df.collect()
+    val plan = df.queryExecution.executedPlan
+    val dpExprs = collect(plan) {
+      case s: FileSourceScanExec => s.partitionFilters.collect {
+        case d: DynamicPruningExpression => d.child
+      }
+    }.flatten
+    val broadcastSubqueries = dpExprs.collect {
+      case InSubqueryExec(_, b: SubqueryBroadcastExec, _, _, _, _) => b
+    }
+    assert(broadcastSubqueries.nonEmpty,
+      s"expected a DPP filter reusing a broadcast exchange (aqe=$aqe):\n$plan")
+    broadcastSubqueries.foreach { s =>
+      val reused = s.child match {
+        case _: ReusedExchangeExec => true
+        case BroadcastQueryStageExec(_, _: ReusedExchangeExec, _) => true
+        case b: BroadcastExchangeLike =>
+          plan.exists {
+            case ReusedExchangeExec(_, e) => e eq b
+            case _ => false
+          }
+        case a: AdaptiveSparkPlanExec =>
+          collectFirst(a) { case bqs: BroadcastQueryStageExec => bqs }.exists { bqs =>
+            find(plan) {
+              case ReusedExchangeExec(_, e) => e eq bqs.broadcast
+              case b: BroadcastExchangeLike => b eq bqs.broadcast
+              case _ => false
+            }.isDefined
+          }
+        case _ => false
+      }
+      assert(reused,
+        s"expected the DPP filter's broadcast exchange to be reused (aqe=$aqe):\n$s\nin\n$plan")
+    }
+  }
+
   test("Dynamic partition pruning's broadcast reuse survives end-to-end, under AQE on and off") {
-    withTable("dpp_fact", "dpp_dim") {
+    withTable("dpp_fact", "dpp_dim", "dpp_r", "dpp_q") {
       // `dpp_fact` (500 rows, 10 partitions on `store_id`) joins `dpp_dim`, which duplicates each
       // `store_id` 15x (150 rows total; 30 rows after filtering to `region = 'r0'` across 2 of 10
       // partitions). CBO estimates `500 * 30 / 10 = 1500 > max(500, 30) * 2 = 1000`, so the
       // broadcast join expands past 2x and passes `isSupportedJoin`. Asserting `joinNode.left` IS
       // pushed proves the rule fired on this join, while `!joinNode.right` + `SubqueryBroadcast`
       // proves DPP protection kept the broadcast build side unwrapped and reusable end-to-end.
+      val pad = "x" * 200
+      val dimPad = "y" * 500
       val factRows = (0 until 10).flatMap(s =>
-        (0 until 50).map(i => (s * 50 + i, s, (i + 1).toLong)))
-      factRows.toDF("id", "store_id", "v")
+        (0 until 50).map(i => (s * 50 + i, s, (i + 1).toLong, s"$pad$i")))
+      factRows.toDF("id", "store_id", "v", "comment")
         .write.partitionBy("store_id").format("parquet").saveAsTable("dpp_fact")
-      val dimRows = (0 until 10).flatMap(s => Seq.fill(15)((s, s"r${s / 2}")))
-      dimRows.toDF("store_id", "region").write.format("parquet").saveAsTable("dpp_dim")
-      sql("ANALYZE TABLE dpp_fact COMPUTE STATISTICS FOR ALL COLUMNS")
-      sql("ANALYZE TABLE dpp_dim COMPUTE STATISTICS FOR ALL COLUMNS")
+      val dimRows = (0 until 10).flatMap(s => Seq.fill(15)((s, s"r${s / 2}", s / 2, dimPad)))
+      dimRows.toDF("store_id", "region", "region_id", "dim_pad")
+        .write.format("parquet").saveAsTable("dpp_dim")
+      (0 until 40).map(i => (i % 5, (i % 3) - 1)).toDF("k", "v")
+        .write.format("parquet").saveAsTable("dpp_r")
+      (0 until 20).map(i => (i % 5)).toDF("k")
+        .write.format("parquet").saveAsTable("dpp_q")
+      Seq("dpp_fact", "dpp_dim", "dpp_r", "dpp_q").foreach { t =>
+        sql(s"ANALYZE TABLE $t COMPUTE STATISTICS FOR ALL COLUMNS")
+      }
 
       val query =
         """
@@ -1059,6 +1131,17 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           |GROUP BY dim.region
         """.stripMargin
       val base = runBaseline(query)
+
+      // Subquery inside a DPP-protected broadcast build side must not be rewritten.
+      val subInBuildQ =
+        """
+          |SELECT fact.v
+          |FROM dpp_fact fact JOIN dpp_dim dim ON fact.store_id = dim.store_id
+          |WHERE dim.region_id = (
+          |  SELECT MAX(r.v) FROM dpp_r r JOIN dpp_q q ON r.k = q.k
+          |)
+        """.stripMargin
+      val subInBuildBase = runBaseline(subInBuildQ)
 
       Seq(true, false).foreach { aqe =>
         withPushConf(broadcastThreshold = 10L * 1024 * 1024,
@@ -1074,47 +1157,149 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           assert(!joinNode.right.isInstanceOf[PartialAggregate],
             s"DPP-protected broadcast build side must not be wrapped (aqe=$aqe):" +
               s" ${df.queryExecution.optimizedPlan}")
-
-          // Under AQE, the executed plan only reaches its final shape -- with the DPP subquery
-          // resolved to a reused broadcast rather than left as `SubqueryAdaptiveBroadcast` -- once
-          // the query has actually run.
-          df.collect()
-          val plan = df.queryExecution.executedPlan
-          val dpExprs = collect(plan) {
-            case s: FileSourceScanExec => s.partitionFilters.collect {
-              case d: DynamicPruningExpression => d.child
-            }
-          }.flatten
-          val broadcastSubqueries = dpExprs.collect {
-            case InSubqueryExec(_, b: SubqueryBroadcastExec, _, _, _, _) => b
-          }
-          assert(broadcastSubqueries.nonEmpty,
-            s"expected a DPP filter reusing a broadcast exchange (aqe=$aqe):\n$plan")
-          broadcastSubqueries.foreach { s =>
-            val reused = s.child match {
-              case _: ReusedExchangeExec => true
-              case BroadcastQueryStageExec(_, _: ReusedExchangeExec, _) => true
-              case b: BroadcastExchangeLike =>
-                plan.exists {
-                  case ReusedExchangeExec(_, e) => e eq b
-                  case _ => false
-                }
-              case a: AdaptiveSparkPlanExec =>
-                collectFirst(a) { case bqs: BroadcastQueryStageExec => bqs }.exists { bqs =>
-                  find(plan) {
-                    case ReusedExchangeExec(_, e) => e eq bqs.broadcast
-                    case b: BroadcastExchangeLike => b eq bqs.broadcast
-                    case _ => false
-                  }.isDefined
-                }
-              case _ => false
-            }
-            assert(reused,
-              s"expected the DPP filter's broadcast exchange to be reused (aqe=$aqe):" +
-                s"\n$s\nin\n$plan")
-          }
+          assertReusedDppBroadcast(df, aqe)
           checkAnswer(df, base)
+
+          val dfSubBuild = sql(subInBuildQ)
+          assert(dfSubBuild.queryExecution.optimizedPlan.subqueriesAll
+            .forall(p => countPartialAggregates(p) === 0),
+            s"subquery inside DPP build side must stay unpushed (aqe=$aqe):" +
+              s" ${dfSubBuild.queryExecution.optimizedPlan}")
+          assertReusedDppBroadcast(dfSubBuild, aqe)
+          checkAnswer(dfSubBuild, subInBuildBase)
         }
+      }
+
+      // Build-side flip protection: `dpp_fact` carries a 200-byte `comment` column (~110 KB >
+      // 30 KB threshold), while filtered `dpp_dim` keeping `dim_pad` is ~16 KB (< 30 KB). Pushing
+      // `COUNT(comment)` narrows `dpp_fact` to ~10 KB (< 16 KB), which would flip BHJ build side
+      // from `dpp_dim` to `dpp_fact` and drop DPP. Verify the rewrite is rejected, `dpp_dim` stays
+      // the broadcast build side, and DPP broadcast reuse survives under both AQE on and off.
+      val wideFlipQ =
+        """
+          |SELECT dim.region, dim.dim_pad, COUNT(fact.comment)
+          |FROM dpp_fact fact JOIN dpp_dim dim ON fact.store_id = dim.store_id
+          |WHERE dim.region = 'r0'
+          |GROUP BY dim.region, dim.dim_pad
+        """.stripMargin
+      val wideFlipBase = runBaseline(wideFlipQ)
+      Seq(true, false).foreach { aqe =>
+        withPushConf(broadcastThreshold = 30L * 1024,
+            extra = Seq(
+              SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+              SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+              SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> s"$aqe")) {
+          val dfFlip = sql(wideFlipQ)
+          assert(countPartialAggregates(dfFlip.queryExecution.optimizedPlan) === 0,
+            s"expected push flipping DPP build side to be rejected (aqe=$aqe):" +
+              s" ${dfFlip.queryExecution.optimizedPlan}")
+          assertReusedDppBroadcast(dfFlip, aqe)
+          checkAnswer(dfFlip, wideFlipBase)
+        }
+      }
+    }
+  }
+
+  test("Exchange reuse with nested CTE, Window, bypassed agg, residual predicate & all-DISTINCT") {
+    withTempView("ex_f", "ex_d", "ex_e") {
+      // Use non-nullable join keys (`coalesce(...)`) so `InferFiltersFromConstraints` does not
+      // add `isnotnull(k)` only to the join copy and break baseline exchange reuse with Window /
+      // bypassed Aggregate.
+      spark.range(0, 200, 1, 4)
+        .selectExpr("coalesce(cast(id % 10 as int), 0) as k", "cast(id % 5 as int) as g",
+          "coalesce(cast(id % 4 as int), 0) as h", "cast(id as bigint) as v")
+        .createOrReplaceTempView("ex_f")
+      spark.range(0, 40, 1, 2)
+        .selectExpr("coalesce(cast(id % 10 as int), 0) as k", "cast(id % 5 as int) as g")
+        .createOrReplaceTempView("ex_d")
+      spark.range(0, 20, 1, 2)
+        .selectExpr("coalesce(cast(id % 4 as int), 0) as h", "cast(id % 2 as int) as x")
+        .createOrReplaceTempView("ex_e")
+
+      // 1. Nested repeated CTE with HAVING under SUM vs MAX in UNION ALL: neither the CTE body
+      //    nor its inner join is pushed, preserving ReusedExchangeExec above the CTE.
+      val nestedCteQ =
+        """
+          |WITH c AS (
+          |  SELECT f.g, f.h, SUM(f.v) AS s
+          |  FROM ex_f f JOIN ex_d d ON f.k = d.k
+          |  GROUP BY f.g, f.h HAVING SUM(f.v) > 0
+          |)
+          |SELECT e.x, SUM(c.s) FROM c JOIN ex_e e ON c.h = e.h GROUP BY e.x
+          |UNION ALL
+          |SELECT e.x, MAX(c.s) FROM c JOIN ex_e e ON c.h = e.h GROUP BY e.x
+        """.stripMargin
+      val nestedBase = runBaseline(nestedCteQ,
+        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"))
+      withPushConf(extra = Seq(
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
+        val df = sql(nestedCteQ)
+        assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0)
+        assert(collect(df.queryExecution.executedPlan) {
+          case r: ReusedExchangeExec => r
+        }.nonEmpty)
+        checkAnswer(df, nestedBase)
+      }
+
+      // 2. Join input shared with a Window partitioned by the same join key preserves reuse.
+      val winQ =
+        """
+          |SELECT d.g, SUM(f.v) FROM ex_f f JOIN ex_d d ON f.k = d.k GROUP BY d.g
+          |UNION ALL
+          |SELECT f.k, SUM(f.v) OVER (PARTITION BY f.k) FROM ex_f f
+        """.stripMargin
+      val winBase = runBaseline(winQ,
+        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"))
+      withPushConf(extra = Seq(
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
+        val df = sql(winQ)
+        val joinNode = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+        assert(!joinNode.left.isInstanceOf[PartialAggregate])
+        assert(collect(df.queryExecution.executedPlan) {
+          case r: ReusedExchangeExec => r
+        }.nonEmpty)
+        checkAnswer(df, winBase)
+      }
+
+      // 3. Join input shared with a bypassed grouped Aggregate on the same key preserves reuse.
+      val bypassQ =
+        """
+          |SELECT d.g, SUM(f.v) FROM ex_f f JOIN ex_d d ON f.k = d.k GROUP BY d.g
+          |UNION ALL
+          |SELECT f.k, SUM(f.v) FROM ex_f f GROUP BY f.k
+        """.stripMargin
+      val bypassExtra = Seq(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.BYPASS_PARTIAL_AGGREGATION.key -> "true")
+      val bypassBase = runBaseline(bypassQ, extra = bypassExtra)
+      withPushConf(extra = Seq(SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") ++ bypassExtra) {
+        val df = sql(bypassQ)
+        val joinNode = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+        assert(!joinNode.left.isInstanceOf[PartialAggregate])
+        assert(collect(df.queryExecution.executedPlan) {
+          case r: ReusedExchangeExec => r
+        }.nonEmpty)
+        checkAnswer(df, bypassBase)
+      }
+
+      // 4. Residual cross-side predicate is left unpushed and matches baseline; all-DISTINCT
+      //    COUNT(DISTINCT) deduplicates eligible join children and matches baseline.
+      val residualQ =
+        "SELECT d.g, SUM(f.v) FROM ex_f f JOIN ex_d d ON f.k = d.k AND f.g > d.g GROUP BY d.g"
+      val residualBase = runBaseline(residualQ)
+      val distinctQ =
+        "SELECT d.g, COUNT(DISTINCT f.h) FROM ex_f f JOIN ex_d d ON f.k = d.k GROUP BY d.g"
+      val distinctBase = runBaseline(distinctQ)
+      withPushConf() {
+        val dfRes = sql(residualQ)
+        assert(countPartialAggregates(dfRes.queryExecution.optimizedPlan) === 0)
+        checkAnswer(dfRes, residualBase)
+
+        val dfDist = sql(distinctQ)
+        assert(countPartialAggregates(dfDist.queryExecution.optimizedPlan) === 2)
+        checkAnswer(dfDist, distinctBase)
       }
     }
   }

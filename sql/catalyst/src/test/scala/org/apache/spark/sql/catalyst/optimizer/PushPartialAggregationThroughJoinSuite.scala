@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.statsEstimation.{StatsEstimationTestBase, StatsTestPlan}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, BooleanType, DateType, Decimal, DecimalType, DoubleType, IntegerType, LongType}
+import org.apache.spark.sql.types.{BinaryType, BooleanType, DateType, Decimal, DecimalType, DoubleType, IntegerType, LongType, StringType}
 
 class PushPartialAggregationThroughJoinSuite
   extends StatsEstimationTestBase with PlanTest {
@@ -41,6 +41,7 @@ class PushPartialAggregationThroughJoinSuite
     withSQLConf(
       (Seq(
         SQLConf.CBO_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
         SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
         SQLConf.ANSI_ENABLED.key -> s"$ansi") ++ extra): _*)(f)
@@ -451,20 +452,30 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
-  test("CBO benefit check: Yao occupancy, single-ref alias, Q24a backoff, and 3-way join") {
+  test("CBO benefit check: Yao occupancy rejects a push whose own filter already reduces it" +
+      " enough") {
     withPushConf() {
       // Filtered left shrinks 1000 -> 100 rows; Yao occupancy ~65.1/100 = 0.65 > 0.5 -> skipped.
       val filteredQ = testRelation1.where($"a" === 1)
         .join(testRelationUnique, Inner, Some($"a" === $"p"))
         .groupBy($"b")(sum($"c").as("s")).analyze
       assert(partialAggs(Optimize.execute(filteredQ)).isEmpty)
+    }
+  }
 
+  test("CBO benefit check: single-reference deterministic alias is resolved back to the" +
+      " underlying column") {
+    withPushConf() {
       // Single-reference deterministic alias (mirrors CHAR read-side padding): ratio 0.316 <= 0.5.
       val castQ = testRelation1.select($"a", $"c", $"b".cast(LongType).as("b2"))
         .join(testRelationUnique, Inner, Some($"a" === $"p"))
         .groupBy($"b2")(sum($"c").as("s")).analyze
       assert(partialAggs(Optimize.execute(castQ)).size === 1)
+    }
+  }
 
+  test("CBO benefit check: Q24a correlated composite keys use same-leaf NDV backoff") {
+    withPushConf() {
       // Q24a correlated composite keys on same leaf: 10000 * 212^0.5 * 51^0.25 / 4.75M = 0.082.
       val customerAddress = statsPlan(4750000, 32,
         attr("ca_zip") -> Some(colStat(10000)),
@@ -482,6 +493,20 @@ class PushPartialAggregationThroughJoinSuite
       assert(!joinQ24.left.isInstanceOf[PartialAggregate])
       assert(joinQ24.right.isInstanceOf[PartialAggregate])
       assertValidOptimized(q24Like, optQ24)
+    }
+  }
+
+  test("Non-leaf unpushed aggregate child is extracted once before MergeBuffer") {
+    withPushConf() {
+      val customerAddress = statsPlan(4750000, 32,
+        attr("ca_zip") -> Some(colStat(10000)),
+        attr("ca_country") -> Some(colStat(212)),
+        attr("ca_state") -> Some(colStat(51)))
+      val factUnique = statsPlan(10000000, 32,
+        attr("f_zip") -> Some(colStat(10000)),
+        attr("f_country") -> Some(colStat(212)),
+        attr("f_v") -> Some(colStat(10000000)))
+      val q24Cond = Some($"f_zip" === $"ca_zip" && $"f_country" === $"ca_country")
 
       // Non-leaf unpushed aggregate child (`f_v + 1`) is extracted once before MergeBuffer.
       val qNonLeaf = factUnique.join(customerAddress, Inner, q24Cond)
@@ -491,7 +516,11 @@ class PushPartialAggregationThroughJoinSuite
       }).head
       assert(!mb.exists(_.isInstanceOf[Add]),
         s"Expected non-leaf extracted before MergeBuffer: $mb")
+    }
+  }
 
+  test("CBO benefit check: 3-way join traverses through Join children for origin stats") {
+    withPushConf() {
       // 3-way join: `resolveOriginStats` traverses through Join children.
       val threeWay = testRelation1.join(testRelation2, Inner, Some($"a" === $"x"))
         .join(testRelationUnique, Inner, Some($"a" === $"p"))
@@ -499,8 +528,14 @@ class PushPartialAggregationThroughJoinSuite
       val optThreeWay = Optimize.execute(threeWay)
       assert(partialAggs(optThreeWay).size === 1)
       assertValidOptimized(threeWay, optThreeWay)
+    }
+  }
 
-      // useHashAggregation = false skips pushdown to avoid SortAggregateExec fallback.
+  test("useHashAggregation = false skips pushdown to avoid SortAggregateExec fallback") {
+    withPushConf() {
+      val threeWay = testRelation1.join(testRelation2, Inner, Some($"a" === $"x"))
+        .join(testRelationUnique, Inner, Some($"a" === $"p"))
+        .groupBy($"p")(sum($"c").as("s")).analyze
       withSQLConf(SQLConf.USE_HASH_AGG.key -> "false") {
         assert(partialAggs(Optimize.execute(threeWay)).isEmpty)
       }
@@ -666,8 +701,10 @@ class PushPartialAggregationThroughJoinSuite
       // which would demote BroadcastHashJoin to SortMergeJoin; pushdown must be skipped.
       assert(partialAggs(Optimize.execute(q)).isEmpty)
     }
+  }
 
-    // Config validation rejects non-finite values and values > 1.0.
+  test("PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO rejects non-finite values and values >" +
+      " 1.0") {
     Seq(Double.NegativeInfinity, Double.PositiveInfinity, Double.NaN, 1.1).foreach { bad =>
       intercept[IllegalArgumentException] {
         withSQLConf(SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> bad.toString) {}
@@ -725,10 +762,15 @@ class PushPartialAggregationThroughJoinSuite
       val unionQ = sumBranch.union(maxBranch).analyze
       assert(partialAggs(Optimize.execute(unionQ)).isEmpty)
 
-      // The exact same branch repeated verbatim is safe: every occurrence of the shared join
-      // would be rewritten identically, so pushing it keeps `ReuseExchange` intact.
-      val identicalQ = sumBranch.union(sumBranch).analyze
-      assert(partialAggs(Optimize.execute(identicalQ)).nonEmpty)
+      // The exact same branch repeated verbatim is safe: build without `.analyze` so
+      // `DeduplicateRelations` does not renew `StatsTestPlan` ExprIds (which would orphan
+      // `attributeStats` and break canonical equality between the two copies). Both branches keep
+      // their CBO stats and BOTH are pushed identically (4 PartialAggregates total).
+      val sumBranch1 = fact.join(dim, Inner, Some(fk === dk)).groupBy(dg)(dg, sum(fv).as("s"))
+      val identicalQ = Union(Seq(sumBranch1, sumBranch1))
+      val optIdentical = Optimize.execute(identicalQ)
+      assert(partialAggs(optIdentical).size === 4)
+      assert(optIdentical.children.head.sameResult(optIdentical.children(1)))
     }
   }
 
@@ -758,11 +800,11 @@ class PushPartialAggregationThroughJoinSuite
   test("CBO reduction ratio walks through a DynamicPruningSubquery filter on the grouping key") {
     val (fk, fv, dk, sel) = (attr("fk"), attr("fv"), attr("dk"), attr("sel"))
     val fact = statsPlan(rowCount, 16, fk -> Some(colStat(1000)), fv -> None)
-    // `dk` alone (NDV 800 of 1000 rows, ratio 0.8) does not meet a 0.5 benefit threshold. An
-    // unrelated, selective conjunct (`sel`, NDV 100) must not make `dk` look more reducible than
-    // it actually is just because a `DynamicPruningSubquery` on `dk` sits alongside it in the same
-    // `Filter`: the pruning predicate should be walked through like `IsNotNull`, not treated as an
-    // opaque predicate that stops the walk at this `Filter`'s own linearly-scaled stats.
+    // The test runs at a 0.85 benefit threshold. The `Filter` keeps 10 of 1000 rows through its
+    // selective, unrelated conjunct on `sel`, so its own linearly scaled estimate for `dk`, 8
+    // distinct values in 10 rows or 0.8, would push, while walking through the pruning predicate
+    // like `IsNotNull` to the dimension's own statistics gives Yao's estimate of about 0.999,
+    // which does not: the assertion fails if the walk stops at this `Filter`.
     val dim = statsPlan(rowCount, 16, dk -> Some(colStat(800)), sel -> Some(colStat(100)))
     val buildSide = statsPlan(5, 8, attr("bk") -> None)
     val dpp = DynamicPruningSubquery(
@@ -838,6 +880,306 @@ class PushPartialAggregationThroughJoinSuite
       assert(joinManyToOne.right.exists(_.expressions.exists(_.exists(_.isInstanceOf[Year]))),
         s"expected YEAR(p) evaluated below the PartialAggregate: $optManyToOne")
       assertValidOptimized(qManyToOne, optManyToOne)
+    }
+  }
+
+  test("Q24a/b pattern: BHJ streamed side and differently-filtered SMJs keep pushing shared dim") {
+    val (sz1, caZ, caS, fZ1, fV1) =
+      (attr("sz"), attr("ca_zip"), attr("ca_state"), attr("f_zip"), attr("f_v"))
+    val (fZ2, fV2, fC2) = (attr("f_zip"), attr("f_v"), attr("f_color"))
+    val smallStore = statsPlan(10, 16, sz1 -> Some(colStat(10)))
+    // Reuse the same `ca` StatsTestPlan across both occurrences (without `.analyze`) so both
+    // copies canonicalize identically while retaining CBO column stats.
+    val ca = statsPlan(500000, 32, caZ -> Some(colStat(1000)), caS -> Some(colStat(50)))
+    val fact1 = statsPlan(2000000, 32, fZ1 -> Some(colStat(1000)), fV1 -> Some(colStat(2000000)))
+    val fact2 = statsPlan(2000000, 32,
+      fZ2 -> Some(colStat(1000)), fV2 -> Some(colStat(2000000)), fC2 -> Some(colStat(20)))
+
+    // 1. Q24a sf100 shape: `ca` is the streamed side of a BroadcastHashJoin with `store` in the
+    //    main query (no Exchange on `ca`) and the right side of a SortMergeJoin in a scalar
+    //    subquery. The BHJ streamed occurrence has no Exchange and must not block pushing `ca`.
+    withPushConf(ratio = 0.5, broadcastThreshold = 10L * 1024 * 1024) {
+      val netpaid = Alias(sum(fV1), "netpaid")()
+      val subAgg = Aggregate(
+        Seq(fV1, caS), Seq(fV1, caS, netpaid), fact1.join(ca, Inner, Some(fZ1 === caZ)))
+      val subScalar = Aggregate(Nil, Seq(Alias(avg(netpaid.toAttribute), "a")()), subAgg)
+      val mainBranch = smallStore.join(ca, Inner, Some(sz1 === caZ))
+        .where(ScalarSubquery(subScalar) > 0.0)
+      val opt = Optimize.execute(mainBranch)
+      val subOpt = opt.subqueriesAll.head
+      val subJoin = subOpt.collectFirst { case j: Join => j }.get
+      assert(subJoin.right.isInstanceOf[PartialAggregate],
+        s"expected customer_address pushed in HAVING subquery despite BHJ streamed use: $subOpt")
+    }
+
+    // 2. Q24a scale-1000 shape: both copies use SortMergeJoin on `ca`, with different filters on
+    //    the left (`fC2 === 1` vs unfiltered). Both compute the exact same PartialAggregate on
+    //    `ca` (`count(1)` grouped by `(ca_zip, ca_state)`), so both push and share the exchange.
+    withPushConf(ratio = 0.5) {
+      val branch1 = fact1.join(ca, Inner, Some(fZ1 === caZ))
+        .groupBy(fV1, caS)(fV1, caS, sum(fV1).as("netpaid"))
+      val branch2 = fact2.where(fC2 === 1).join(ca, Inner, Some(fZ2 === caZ))
+        .groupBy(fV2, caS)(fV2, caS, sum(fV2).as("netpaid"))
+      val opt = Optimize.execute(Union(Seq(branch1, branch2)))
+      val joins = opt.collect { case j: Join => j }
+      assert(joins.size === 2 && joins.forall(_.right.isInstanceOf[PartialAggregate]),
+        s"expected both copies of customer_address pushed identically: $opt")
+    }
+  }
+
+  test("DPP protection: build-side flip, subqueries inside build side, and nested/combined cases") {
+    // 1. Build-side flip: pushing COUNT(wide_str) narrows `fact` (14.8 MB -> ~4 MB) below a
+    //    DPP-protected `dim` (6.4 MB), which would flip BHJ build side from right to left and
+    //    drop DPP. The rewrite must be rejected so `dim` stays the broadcast build side.
+    val (fk, dk, dg) = (attr("fk"), attr("dk"), attr("dg"))
+    val wideStr = AttributeReference("comment", StringType)()
+    val wideColStat = ColumnStat(
+      distinctCount = Some(100000), avgLen = Some(50), maxLen = Some(50), nullCount = Some(0))
+    val wideFact = StatsTestPlan(
+      Seq(fk, wideStr), rowCount = 200000,
+      attributeStats = AttributeMap(Seq(fk -> colStat(1000), wideStr -> wideColStat)),
+      size = Some(14800000))
+    val dppDim = StatsTestPlan(
+      Seq(dk, dg), rowCount = 400000,
+      attributeStats = AttributeMap(Seq(dk -> colStat(1000), dg -> colStat(10))),
+      size = Some(6400000))
+    withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024) {
+      val dpp = DynamicPruningSubquery(fk, dppDim, Seq(dk), Seq(0), onlyInBroadcast = true)()
+      val qFlip = wideFact.where(dpp).join(dppDim, Inner, Some(fk === dk))
+        .groupBy(dg)(dg, count(wideStr).as("cnt"))
+      assert(partialAggs(Optimize.execute(qFlip)).isEmpty)
+    }
+
+    // 2. Subquery inside a DPP-protected broadcast build side must not be rewritten by either
+    //    PushPartialAggregationThroughJoin or DeduplicateRightSideOfLeftSemiAntiJoin.
+    val (rk, rv, qk, sk, lk) = (attr("rk"), attr("rv"), attr("qk"), attr("sk"), attr("lk"))
+    val rRel = statsPlan(rowCount, 16, rk -> Some(colStat(10)), rv -> None)
+    val qRel = statsPlan(rowCount, 16, qk -> Some(colStat(10)))
+    val sRel = statsPlan(rowCount, 16, sk -> Some(colStat(10)))
+    val lRel = statsPlan(rowCount, 16, lk -> Some(colStat(1000)))
+    withPushConf(ratio = 0.5, broadcastThreshold = 10L * 1024 * 1024) {
+      val scalarInner = ScalarSubquery(
+        rRel.join(qRel, Inner, Some(rk === qk)).groupBy()(max(rv).as("m")))
+      val filteredBuild = dppDim.where(dg === scalarInner)
+      val dppSub = DynamicPruningSubquery(
+        fk, filteredBuild, Seq(dk), Seq(0), onlyInBroadcast = true)()
+      val qSub = wideFact.where(dppSub).join(filteredBuild, Inner, Some(fk === dk))
+      val optSub = Optimize.execute(qSub)
+      assert(optSub.subqueriesAll.forall(p => partialAggs(p).isEmpty))
+
+      // LeftSemi join inside a subquery on a DPP-protected broadcast build side.
+      val semiSub = ScalarSubquery(
+        lRel.join(sRel, LeftSemi, Some(lk === sk)).groupBy()(count(1).as("c")))
+      val filteredSemiBuild = dppDim.where(dg === semiSub)
+      val dppSemi = DynamicPruningSubquery(
+        fk, filteredSemiBuild, Seq(dk), Seq(0), onlyInBroadcast = true)()
+      val qSemiSub = wideFact.where(dppSemi).join(filteredSemiBuild, Inner, Some(fk === dk))
+      val optSemiSub = Optimize.execute(qSemiSub)
+      assert(optSemiSub.subqueriesAll.forall(p => partialAggs(p).isEmpty))
+
+      // 3. Nested Aggregate(Join) as DPP build side: blockedDescendants protects inner join.
+      //    Include `.select(rk, rv)` so ColumnPruning does not reshape `nestedBuild` relative to
+      //    the pre-captured `dppNested.buildQuery` (mirroring PartitionPruning after OpOpt).
+      val nestedBuild = rRel.join(qRel, Inner, Some(rk === qk)).select(rk, rv)
+        .groupBy(rk)(rk, sum(rv).as("sr"))
+      val dppNested = DynamicPruningSubquery(
+        fk, nestedBuild, Seq(rk), Seq(0), onlyInBroadcast = true)()
+      val qNested = wideFact.where(dppNested).join(nestedBuild, Inner, Some(fk === rk))
+      assert(partialAggs(Optimize.execute(qNested)).isEmpty)
+
+      // 4. DPP build side carrying its own DPP conjunct in a combined Filter.
+      //    Use a >10 MB `bigFact` so `dppDim` (6.4 MB) stays the broadcast build side after
+      //    ColumnPruning; asserting `left` IS pushed proves the rule fired on the join.
+      val bigFact = statsPlan(1000000, 16, fk -> Some(colStat(1000)))
+      val ob = attr("ob")
+      val otherBuild = statsPlan(5, 8, ob -> None)
+      val dppOnDim = DynamicPruningSubquery(
+        dg, otherBuild, Seq(ob), Seq(0), onlyInBroadcast = true)()
+      val combinedDim = Filter(And(dg === 1, dppOnDim), dppDim)
+      val strippedDim = Filter(dg === 1, dppDim)
+      val dppOuter = DynamicPruningSubquery(
+        fk, strippedDim, Seq(dk), Seq(0), onlyInBroadcast = true)()
+      val qCombined = bigFact.where(dppOuter).join(combinedDim, Inner, Some(fk === dk))
+        .groupBy(dg)(dg, count(1).as("c"))
+      val joinCombined = Optimize.execute(qCombined).collectFirst { case j: Join => j }.get
+      assert(joinCombined.left.isInstanceOf[PartialAggregate])
+      assert(!joinCombined.right.exists(_.isInstanceOf[PartialAggregate]))
+
+      // 5. BroadcastValueProjection sourcePlan is protected just like buildQuery.
+      val proj = BroadcastValueProjection(dppDim, Seq(dk), dk)
+      val dppProj = DynamicPruningSubquery(
+        fk, otherBuild, Seq(ob), Seq(0), onlyInBroadcast = true)(Some(proj))
+      val qProj = bigFact.where(dppProj).join(dppDim, Inner, Some(fk === dk))
+        .groupBy(dg)(dg, count(1).as("c"))
+      val joinProj = Optimize.execute(qProj).collectFirst { case j: Join => j }.get
+      assert(joinProj.left.isInstanceOf[PartialAggregate])
+      assert(!joinProj.right.exists(_.isInstanceOf[PartialAggregate]))
+
+      // 6. Under AQE, a single-column null-aware anti join's build side is not DPP-reusable,
+      //    so it is left unprotected under AQE=true (while protected under AQE=false).
+      val naaLeft = statsPlan(rowCount, 16, rk -> Some(colStat(10)))
+      val naaBuild = naaLeft.join(qRel, Inner, Some(rk === qk)).select(rk).groupBy(rk)(rk)
+      val dppOnlyNaa = DynamicPruningSubquery(
+        fk, naaBuild, Seq(rk), Seq(0), onlyInBroadcast = true)()
+      val qOnlyNaa = bigFact.where(dppOnlyNaa).join(naaBuild, LeftAnti,
+        Some(Or(EqualTo(fk, rk), IsNull(EqualTo(fk, rk)))))
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
+        assert(partialAggs(Optimize.execute(qOnlyNaa)).nonEmpty)
+      }
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        assert(partialAggs(Optimize.execute(qOnlyNaa)).isEmpty)
+      }
+
+      // 7. DPP-protected broadcast build side stays undeduplicated under group-only and
+      //    all-DISTINCT aggregates (`tryPushDistinct`), while the probe side still deduplicates.
+      val dppDist = DynamicPruningSubquery(fk, dppDim, Seq(dk), Seq(0), onlyInBroadcast = true)()
+      val qDppGroupOnly = bigFact.where(dppDist).join(dppDim, Inner, Some(fk === dk))
+        .groupBy(dg)(dg)
+      val joinDppGroupOnly = Optimize.execute(qDppGroupOnly).collectFirst { case j: Join => j }.get
+      assert(joinDppGroupOnly.left.isInstanceOf[PartialAggregate])
+      assert(!joinDppGroupOnly.right.exists(_.isInstanceOf[PartialAggregate]))
+
+      val qDppAllDistinct = bigFact.where(dppDist).join(dppDim, Inner, Some(fk === dk))
+        .groupBy(dg)(dg, countDistinct(fk).as("cd"))
+      val joinDppAllDistinct =
+        Optimize.execute(qDppAllDistinct).collectFirst { case j: Join => j }.get
+      assert(joinDppAllDistinct.left.isInstanceOf[PartialAggregate])
+      assert(!joinDppAllDistinct.right.exists(_.isInstanceOf[PartialAggregate]))
+    }
+  }
+
+  test("Exchange reuse: nested repeated input, Window/PythonUDAF/bypassed Agg, distinct & semi") {
+    // Use `LocalRelation` at `ratio = 1.0` so two independently constructed branches with fresh
+    // ExprIds canonicalize identically (unlike `StatsTestPlan`, whose `attributeStats` map keeps
+    // raw ExprId keys during `doCanonicalize`).
+    val (fk, fg, fh, fv, dk, ek, ex) =
+      (attr("fk"), attr("fg"), attr("fh"), attr("fv"), attr("dk"), attr("ek"), attr("ex"))
+    val (fk2, fg2, fh2, fv2, dk2, ek2, ex2) =
+      (attr("fk"), attr("fg"), attr("fh"), attr("fv"), attr("dk"), attr("ek"), attr("ex"))
+    val f1 = LocalRelation(fk, fg, fh, fv)
+    val f2 = LocalRelation(fk2, fg2, fh2, fv2)
+    val d1 = LocalRelation(dk)
+    val d2 = LocalRelation(dk2)
+    val e1 = LocalRelation(ek, ex)
+    val e2 = LocalRelation(ek2, ex2)
+
+    // 1. Bottom-up rewrite inside a repeated join input must not let the outer node escape block.
+    withPushConf(ratio = 1.0) {
+      val s1 = Alias(sum(fv), "s")()
+      val s2 = Alias(sum(fv2), "s")()
+      val c1 = Filter(s1.toAttribute > 0L,
+        Aggregate(Seq(fg, fh), Seq(fg, fh, s1), f1.join(d1, Inner, Some(fk === dk))))
+      val c2 = Filter(s2.toAttribute > 0L,
+        Aggregate(Seq(fg2, fh2), Seq(fg2, fh2, s2), f2.join(d2, Inner, Some(fk2 === dk2))))
+      val b1 = c1.join(e1, Inner, Some(fh === ek))
+        .groupBy(ex)(ex, sum(s1.toAttribute).as("res"))
+      val b2 = c2.join(e2, Inner, Some(fh2 === ek2))
+        .groupBy(ex2)(ex2, max(s2.toAttribute).as("res"))
+      val optNested = Optimize.execute(Union(Seq(b1, b2)))
+      assert(partialAggs(optNested).isEmpty,
+        s"expected repeated CTE body and its descendants to stay unpushed: $optNested")
+
+      // 2. Join side shared with Window partitioned by the SAME key is blocked, while a Window
+      //    partitioned by a DIFFERENT key does not block pushdown.
+      val winFrame = SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
+      val winSpecSame = WindowSpecDefinition(Seq(fk2), Nil, winFrame)
+      val wsSame = Alias(WindowExpression(sum(fv2), winSpecSame), "ws")()
+      val winSame = Window(Seq(wsSame), Seq(fk2), Nil, f2)
+        .select(fk2.as("k"), wsSame.toAttribute.as("v"))
+      val joinBranch = f1.join(d1, Inner, Some(fk === dk)).groupBy(fk)(fk.as("k"), sum(fv).as("v"))
+      val optWinSame = Optimize.execute(Union(Seq(joinBranch, winSame)))
+      val joinWinSame = optWinSame.collectFirst { case j: Join => j }.get
+      assert(!joinWinSame.left.isInstanceOf[PartialAggregate])
+
+      val winSpecDiff = WindowSpecDefinition(Seq(fg2), Nil, winFrame)
+      val wsDiff = Alias(WindowExpression(sum(fv2), winSpecDiff), "ws")()
+      val winDiff = Window(Seq(wsDiff), Seq(fg2), Nil, f2)
+        .select(fk2.as("k"), wsDiff.toAttribute.as("v"))
+      val optWinDiff = Optimize.execute(Union(Seq(joinBranch, winDiff)))
+      val joinWinDiff = optWinDiff.collectFirst { case j: Join => j }.get
+      assert(joinWinDiff.left.isInstanceOf[PartialAggregate])
+
+      // 3. Join side shared with grouped PythonUDAF on the same key is blocked.
+      val pyUdaf = PythonUDAF("pyUDAF", null, LongType, Seq(fv2), udfDeterministic = true)
+      val pyAgg = Aggregate(
+        Seq(fk2), Seq(fk2.as("k"), Alias(pyUdaf.toAggregateExpression(), "v")()), f2)
+      val optPy = Optimize.execute(Union(Seq(joinBranch, pyAgg)))
+      assert(!optPy.collectFirst { case j: Join => j }.get.left.isInstanceOf[PartialAggregate])
+
+      // 4. Join side shared with bypassed grouped Aggregate on the same key is blocked.
+      withSQLConf(SQLConf.BYPASS_PARTIAL_AGGREGATION.key -> "true") {
+        val plainAgg = Aggregate(Seq(fk2), Seq(fk2.as("k"), sum(fv2).as("v")), f2)
+        val optBypass = Optimize.execute(Union(Seq(joinBranch, plainAgg)))
+        assert(
+          !optBypass.collectFirst { case j: Join => j }.get.left.isInstanceOf[PartialAggregate])
+      }
+
+      // 5. Repeated side under distinct-only (tryPushDistinct) and LeftSemi stays undeduplicated
+      //    when shared with a conflicting non-dedup consumer.
+      val distBranch = f1.join(d1, Inner, Some(fk === dk)).groupBy(fk, dk)(fk, dk)
+      val plainJoin = f2.join(d2, Inner, Some(fk2 === dk2)).select(fk2, dk2)
+      assert(partialAggs(Optimize.execute(Union(Seq(distBranch, plainJoin)))).isEmpty)
+
+      val semiBranch = f1.join(d1, LeftSemi, Some(fk === dk)).select(fk)
+      val innerBranch = f2.join(d2, Inner, Some(fk2 === dk2)).select(fk2)
+      assert(partialAggs(Optimize.execute(Union(Seq(semiBranch, innerBranch)))).isEmpty)
+    }
+  }
+
+  test("Push guards reject unsupported shapes and all-DISTINCT deduplicates eligible join sides") {
+    withPushConf(ratio = 1.0) {
+      // 1. Residual cross-side non-equality predicate (`b > y`).
+      val qResidual = testRelation1
+        .join(testRelation2, Inner, Some($"a" === $"x" && $"b" > $"y"))
+        .groupBy($"y")(sum($"c").as("s")).analyze
+      assert(partialAggs(Optimize.execute(qResidual)).isEmpty)
+
+      // 2. Outer equi-join with non-distinct aggregate (`LeftOuter` + `SUM`).
+      val qLeftOuter = testRelation1.join(testRelation2, LeftOuter, Some($"a" === $"x"))
+        .groupBy($"y")(sum($"c").as("s")).analyze
+      assert(partialAggs(Optimize.execute(qLeftOuter)).isEmpty)
+
+      // 3. Non-deterministic aggregate argument and non-deterministic intermediate projection.
+      //    Build the non-deterministic aggregate directly (CheckAnalysis rejects it before Opt).
+      val qNonDetAgg = Aggregate(
+        Seq(uniqueAttrP),
+        Seq(Alias(sum(attrC.cast(DoubleType) + Rand(1L)), "s")()),
+        Join(testRelation1, testRelationUnique, Inner, Some(attrA === uniqueAttrP), JoinHint.NONE))
+      assert(partialAggs(PushPartialAggregationThroughJoin(qNonDetAgg)).isEmpty)
+      val qNonDetProj = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
+        .select($"p", ($"c" + Rand(1L)).as("cr"))
+        .groupBy($"p")(sum($"cr").as("s")).analyze
+      assert(partialAggs(Optimize.execute(qNonDetProj)).isEmpty)
+
+      // 4. Unsupported aggregate functions (`StddevSamp`, `CollectList`).
+      val qStddev = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
+        .groupBy($"p")(StddevSamp($"c").toAggregateExpression().as("sd")).analyze
+      assert(partialAggs(Optimize.execute(qStddev)).isEmpty)
+      val qCollect = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
+        .groupBy($"p")(CollectList($"c").toAggregateExpression().as("cl")).analyze
+      assert(partialAggs(Optimize.execute(qCollect)).isEmpty)
+
+      // 5. Right-side non-hash-aggregatable buffer (`MIN(string)`) keeps right side unwrapped.
+      val rx = attr("rx")
+      val rs = AttributeReference("rs", StringType)()
+      val strRight = statsPlan(rowCount, 16, rx -> Some(colStat(10)), rs -> None)
+      val qRightMinStr = testRelationUnique
+        .join(strRight, Inner, Some(uniqueAttrP === rx))
+        .groupBy(uniqueAttrP)(min(rs).as("ms")).analyze
+      val rightMinJoin = Optimize.execute(qRightMinStr).collectFirst { case j: Join => j }.get
+      assert(!rightMinJoin.right.isInstanceOf[PartialAggregate])
+
+      // 6. Zero-reference aggregate with non-mutable buffer (`MIN('abc')`) leaves no push.
+      val qZeroRefStr = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
+        .groupBy($"p")(min(Literal("abc")).as("ms")).analyze
+      assert(partialAggs(Optimize.execute(qZeroRefStr)).isEmpty)
+
+      // 7. Positive all-DISTINCT aggregate (`COUNT(DISTINCT c)`) deduplicates join children.
+      val qAllDistinct = testRelation1.join(testRelation2, Inner, Some($"a" === $"x"))
+        .groupBy($"y")(countDistinct($"c").as("cd")).analyze
+      val optDistinct = Optimize.execute(qAllDistinct)
+      assert(partialAggs(optDistinct).size === 2)
+      assertValidOptimized(qAllDistinct, optDistinct)
     }
   }
 }
