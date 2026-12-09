@@ -97,6 +97,12 @@ class UpdateServerTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    from pyspark.testing import main
+    from pyspark.tests.test_accumulators import *  # noqa: F401
 
-    main()
+    try:
+        import xmlrunner
+
+        testRunner = xmlrunner.XMLTestRunner(output="target/test-reports", verbosity=2)
+    except ImportError:
+        testRunner = None
+    unittest.main(testRunner=testRunner, verbosity=2)
