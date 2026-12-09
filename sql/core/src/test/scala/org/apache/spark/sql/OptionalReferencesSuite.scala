@@ -37,8 +37,8 @@ import org.apache.spark.sql.test.SharedSparkSession
  * the queries, cannot express: a second analysis of the same unresolved plan, a query that only the
  * fixed-point analyzer resolves, errors whose context is relative to text that is parsed apart from
  * the statement, such as the parameter list of a SQL function and the source of a metric view,
- * and names qualified with the session catalog, which the golden file runs against other catalogs
- * in some test modes.
+ * names qualified with the current catalog, which differs between the test modes of the golden
+ * file, and a session that does not set the config, which RESET cannot give over JDBC.
  */
 class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
 
@@ -91,9 +91,10 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
       withTable("qualified_t") {
         sql("CREATE TABLE qualified_t (id INT) USING parquet")
         sql("INSERT INTO qualified_t VALUES (1)")
+        val catalog = spark.sessionState.catalogManager.currentCatalog.name()
         checkAnswer(
           sql("SELECT qualified_t.missing? AS a, default.qualified_t.missing? AS b, " +
-            "spark_catalog.default.qualified_t.missing? AS c FROM qualified_t"),
+            s"$catalog.default.qualified_t.missing? AS c FROM qualified_t"),
           Row(null, null, null))
         // A qualifier that matches no relation, a namespace or catalog without the table, and a
         // catalog and table without the namespace are not qualifiers, so these names fail as they
@@ -102,8 +103,8 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
           "other.qualified_t.missing",
           "default.id",
           "default.missing",
-          "spark_catalog.default.id",
-          "spark_catalog.qualified_t.missing").foreach { name =>
+          s"$catalog.default.id",
+          s"$catalog.qualified_t.missing").foreach { name =>
           Seq(s"$name?", name).foreach { reference =>
             val e = intercept[AnalysisException](sql(s"SELECT $reference FROM qualified_t"))
             assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", e.getMessage)
