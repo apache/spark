@@ -43,7 +43,7 @@ private[sql] object StreamStreamJoinWatermarkDirectionStartupCheck extends Loggi
   /**
    * Checks the stream-stream joins of `plan`, and returns whether the check ran, or was not
    * needed. If the optimization fails, it returns false, and the first micro-batch of the run
-   * checks the joins instead.
+   * checks the joins instead, or skips them if its own optimization fails too.
    *
    * @param session the session of the stream
    * @param plan the analyzed plan of the query
@@ -77,7 +77,7 @@ private[sql] object StreamStreamJoinWatermarkDirectionStartupCheck extends Loggi
             StreamingV2ScanPushDown.forStartup(normalized, withStartupValues = false)))
         } catch {
           case NonFatal(e) =>
-            logWarning("Could not optimize the streaming query when it starts to check its " +
+            logInfo("Could not optimize the streaming query when it starts to check its " +
               "stream-stream joins. Its first micro-batch checks them.", e)
             None
         }

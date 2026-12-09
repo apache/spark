@@ -649,7 +649,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
   test("a stream-stream join whose right input joins a static DataFrame is checked") {
     val static = Seq((1, "a")).toDF("rk", "name")
     val logAppender = new LogAppender("streaming plan optimization with a static subtree")
-    withLogAppender(logAppender, level = Some(Level.WARN)) {
+    withLogAppender(logAppender, level = Some(Level.INFO)) {
       val (leftInput, rightInput, left, right) = watermarkedInputs()
       val joined = left.join(right.join(static, "rk"), expr("lk = rk AND lt = rt"), "left_outer")
         .select($"lk", $"lt".cast("long"), $"rt".cast("long"), $"name")
@@ -857,6 +857,14 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     }
   }
 
+  // The levels at which the messages that contain `message` were logged.
+  private def levelsOf(logAppender: LogAppender, message: String): Seq[Level] =
+    logAppender.loggingEvents.filter(_.getMessage.getFormattedMessage.contains(message))
+      .map(_.getLevel).toSeq
+
+  private val startFailure = "Could not optimize the streaming query when it starts"
+  private val firstBatchFailure = "Could not optimize the streaming plan of the query"
+
   // Fails the optimization of a plan that reads a stream that is not planned yet: only the
   // query's plan when its execution starts.
   private object FailOnUnplannedStream extends Rule[LogicalPlan] {
@@ -873,7 +881,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     spark.experimental.extraOptimizations = Seq(FailOnUnplannedStream)
     try {
       val logAppender = new LogAppender("start-time optimization failure")
-      withLogAppender(logAppender, level = Some(Level.WARN)) {
+      withLogAppender(logAppender, level = Some(Level.INFO)) {
         val (leftInput, left) = leftWithWatermark()
         val rightInput = MemoryStream[(Int, Int)]
         val right = keyedBelowWatermark(rightInput).withWatermark("rt", "10 seconds")
@@ -885,38 +893,45 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
           AddData(rightInput, (1, 5)),
           CheckNewAnswer((1, 15L, 5L)))
       }
-      assert(logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
-        "Could not optimize the streaming query when it starts")))
-      assert(!logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
-        "Could not optimize the streaming plan of the query")))
+      // The user can do nothing about the failure, so it is no warning.
+      assert(levelsOf(logAppender, startFailure).nonEmpty)
+      assert(levelsOf(logAppender, startFailure).forall(_ == Level.INFO))
+      assert(levelsOf(logAppender, firstBatchFailure).isEmpty)
+      // The first micro-batch still rejects a join that loses matches.
+      val (lossyLeftInput, _, lossy) = joinWithoutRightWatermark()
+      testStream(lossy)(
+        AddData(lossyLeftInput, (1, 5)),
+        expectRejection(leftStateUnbounded))
     } finally {
       spark.experimental.extraOptimizations = Nil
     }
   }
 
-  test("the check reads the plan of the first micro-batch when the optimizations of the " +
-      "streaming plan fail") {
+  // The plan of the micro-batch could reject a correct join whose computed key the optimizer
+  // folded into an input without data, so the run does not check its joins, as earlier versions
+  // did not.
+  test("the check is skipped when both optimizations of the streaming plan fail") {
     spark.experimental.extraOptimizations = Seq(FailOnStreamWithoutOffsets)
     try {
       val logAppender = new LogAppender("streaming plan optimization failure")
-      withLogAppender(logAppender, level = Some(Level.WARN)) {
+      withLogAppender(logAppender, level = Some(Level.INFO)) {
         val (leftInput, rightInput, left, right) = watermarkedInputs()
         testStream(left.join(right, expr("lk = rk AND lt = rt"), "left_outer")
             .select($"lk", $"lt".cast("long"), $"rt".cast("long")))(
           AddData(leftInput, (1, 5, 0)),
           AddData(rightInput, (1, 5, 0)),
           CheckNewAnswer((1, 5L, 5L)))
+        // Even a join that loses matches runs.
+        val (lossyLeftInput, _, lossy) = joinWithoutRightWatermark()
+        testStream(lossy)(
+          AddData(lossyLeftInput, (1, 5)),
+          CheckNewAnswer())
       }
-      Seq("Could not optimize the streaming query when it starts",
-          "Could not optimize the streaming plan of the query").foreach { warning =>
-        assert(logAppender.loggingEvents.exists(
-          _.getMessage.getFormattedMessage.contains(warning)), warning)
+      Seq(startFailure, firstBatchFailure).foreach { message =>
+        assert(levelsOf(logAppender, message).nonEmpty, message)
+        assert(levelsOf(logAppender, message).forall(_ == Level.INFO), message)
       }
-      // The check still rejects a join that loses matches.
-      val (leftInput, _, joined) = joinWithoutRightWatermark()
-      testStream(joined)(
-        AddData(leftInput, (1, 5)),
-        expectRejection(leftStateUnbounded))
+      assert(!hasDirectionWarning(logAppender))
     } finally {
       spark.experimental.extraOptimizations = Nil
     }

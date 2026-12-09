@@ -167,16 +167,16 @@ class IncrementalExecution(
     // keys that eviction uses. It reads the optimized streaming plan, not this micro-batch's: a
     // source without data in this micro-batch is an empty relation, into which the optimizer
     // folds the columns that the input computes above it, so the verdict would depend on which
-    // sources have data. When the optimization of the streaming plan fails here too, it reads
-    // this micro-batch's own plan after logging a warning, and its verdict can then depend on
-    // which sources have data, for example rejecting a correct join whose computed key the
-    // optimizer folded into an empty input.
+    // sources have data. When the optimization of the streaming plan fails here too, the run
+    // does not check its joins, as earlier versions did not, since the verdict on this
+    // micro-batch's plan could reject a correct join whose computed key the optimizer folded into
+    // an empty input.
     if (isFirstBatch && !watermarkDirectionCheckedAtStart &&
-        sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled &&
-        UnsupportedOperationChecker.hasStreamStreamJoinWithWatermarkDirectionCheck(
-          streamingPlanForChecks.getOrElse(optimized))) {
-      val checkedPlan = streamingPlanForChecks.flatMap(optimizeForStartupCheck).getOrElse(optimized)
-      UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(checkedPlan)
+        sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
+      streamingPlanForChecks
+        .filter(UnsupportedOperationChecker.hasStreamStreamJoinWithWatermarkDirectionCheck)
+        .flatMap(optimizeForStartupCheck)
+        .foreach(UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection)
     }
     WidenStatefulOperatorAttributeNullability(optimized)
   }
@@ -193,8 +193,7 @@ class IncrementalExecution(
    * placeholder of its output, so its scans are neither built nor planned, except the lookup side
    * of an external lookup join, which stays whole, so the connector plans the lookup here. The
    * checks, which read only the streaming paths of a join's inputs, give the same verdicts. The
-   * plan that runs does not depend on this one, so an error here leaves the checks to this
-   * micro-batch's plan.
+   * plan that runs does not depend on this one, so after an error here the run skips the checks.
    */
   private def optimizeForStartupCheck(plan: LogicalPlan): Option[LogicalPlan] = {
     try {
@@ -203,8 +202,9 @@ class IncrementalExecution(
         StreamingV2ScanPushDown.forStartup(normalized, withStartupValues = false)))
     } catch {
       case NonFatal(e) =>
-        logWarning("Could not optimize the streaming plan of the query for the checks of its " +
-          "first micro-batch. They read the plan of the micro-batch instead.", e)
+        logInfo("Could not optimize the streaming plan of the query for the checks of its first " +
+          "micro-batch, so this run does not check the watermark direction of its stream-stream " +
+          "joins, as earlier versions did not.", e)
         None
     }
   }
