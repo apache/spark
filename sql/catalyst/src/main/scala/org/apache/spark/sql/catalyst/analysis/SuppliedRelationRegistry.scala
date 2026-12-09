@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{
   AddCheckConstraint,
   CacheTable,
@@ -29,6 +30,7 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.connector.catalog.{CatalogManager, LookupCatalog}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.LexicalThreadLocal
 
@@ -64,20 +66,35 @@ private[sql] object SuppliedRelationRegistry
 
   /**
    * Set on a relation that names a catalog object, so no supplied relation stands in for it: the
-   * target of ADD CONSTRAINT, CACHE TABLE, or UNCACHE TABLE, and the source of a metric view,
-   * which reads the relations its definition was written over, as a view body does.
+   * target of ADD CONSTRAINT, CACHE TABLE, or UNCACHE TABLE, and any relation in the definition
+   * of a metric view (its source, filter, and subqueries in its source, filter, dimension, or
+   * measure expressions), which reads the relations it was written over, as a view body does.
    */
   val CATALOG_TARGET_TAG: TreeNodeTag[Unit] = TreeNodeTag[Unit]("suppliedCatalogTarget")
 
-  /** Tags the catalog-only command targets in `plan`. Does nothing without supplied relations. */
-  /** Tags every relation of `plan`, the definition of a metric view, as a catalog object. */
-  def markCatalogOnly(plan: LogicalPlan): Unit = {
-    plan.foreach {
+  private def tagSubqueryPlans(plan: LogicalPlan): Unit = {
+    plan.foreachWithSubqueries {
       case u: UnresolvedRelation => u.setTagValue(CATALOG_TARGET_TAG, ())
       case _ =>
     }
   }
 
+  /**
+   * Tags every relation of `placeholder`, the planned definition of a metric view, as a catalog
+   * object: its source and filter (including subqueries) and any subquery in its dimension or
+   * measure expressions.
+   */
+  def markCatalogOnly(placeholder: MetricViewPlaceholder): Unit = {
+    tagSubqueryPlans(placeholder.child)
+    placeholder.inputColumns.foreach { col =>
+      col.expr.foreach {
+        case s: SubqueryExpression => tagSubqueryPlans(s.plan)
+        case _ =>
+      }
+    }
+  }
+
+  /** Tags the catalog-only command targets in `plan`. Does nothing without supplied relations. */
   def markCatalogTargets(plan: LogicalPlan): Unit = {
     if (get().nonEmpty) {
       plan.foreach {

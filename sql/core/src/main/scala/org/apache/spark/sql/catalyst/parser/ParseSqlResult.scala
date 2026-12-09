@@ -409,7 +409,9 @@ object ParseSqlResult {
       val repeated = entries.take(i).exists { case (other, _) =>
         SuppliedNames.sameName(other, identity, sameAs)
       }
-      if (repeated) throw QueryExecutionErrors.invalidParseSqlContext(parameter, text)
+      if (repeated) {
+        throw QueryExecutionErrors.invalidParseSqlContextDuplicate(parameter, text)
+      }
     }
   }
 
@@ -641,6 +643,16 @@ object ParseSqlResult {
       val resolver = SQLConf.get.resolver
       val identity = SuppliedNames.sessionIdentity(name)
       suppliedIdentities.exists(SuppliedNames.sameName(_, identity, resolver))
+    }
+
+    /** Whether `parts` names a supplied global temp relation (`<global_temp>.<name>`). */
+    def isSuppliedGlobalTempRelation(parts: Seq[String]): Boolean = {
+      val globalTemp = SQLConf.get.getConf(StaticSQLConf.GLOBAL_TEMP_DATABASE)
+      parts.length == 2 && parts.head.equalsIgnoreCase(globalTemp) && {
+        val resolver = SQLConf.get.resolver
+        val identity = Seq(globalTemp, parts(1))
+        suppliedIdentities.exists(SuppliedNames.sameName(_, identity, resolver))
+      }
     }
   }
 
@@ -1330,6 +1342,8 @@ object ParseSqlResult {
       sessionIdent(parts.last)
     } else if (parts.length == 1 && scope.isSuppliedSessionRelation(parts.head)) {
       sessionIdent(parts.head)
+    } else if (scope.isSuppliedGlobalTempRelation(parts)) {
+      globalTempIdent(parts(1))
     } else if (scope.catalog.isTempView(parts)) {
       val globalTemp = SQLConf.get.getConf(StaticSQLConf.GLOBAL_TEMP_DATABASE)
       val last = parts.last

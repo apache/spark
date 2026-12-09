@@ -49,7 +49,7 @@ import org.apache.spark.sql.connector.catalog.{
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation}
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 
@@ -374,10 +374,10 @@ class RelationResolution(
   }
 
   /**
-   * The stand-in for a supplied temp view identity, if one is supplied. A temp view never supports
-   * streaming reads (the stand-in is a batch relation) or time travel, so either fails with the
-   * error the view lookup it eclipses raises, and `identifier` names the relation in that error as
-   * the view lookup does.
+   * The stand-in for a supplied temp view identity, if one is supplied. The stand-in is a batch
+   * relation with no versions, so a streaming or time-travel read of it fails with the error the
+   * view lookup it eclipses raises for a non-streaming view or for time travel, and `identifier`
+   * names the relation in that error as the view lookup does.
    */
   private def lookupSuppliedTempView(
       identity: => Seq[String],
@@ -426,12 +426,13 @@ class RelationResolution(
       u: UnresolvedRelation,
       identifier: Seq[String],
       finalTimeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
-    val supplied = lookupSuppliedPersistentRelation(identifier)
     expandIdentifier(identifier) match {
-      case CatalogAndIdentifier(catalog, ident) if supplied.isDefined =>
-        checkSuppliedPersistentRead(u, catalog, ident, finalTimeTravelSpec)
-        supplied
       case CatalogAndIdentifier(catalog, ident) =>
+        val supplied = lookupSuppliedRelation(ident.toQualifiedNameParts(catalog))
+        if (supplied.isDefined) {
+          checkSuppliedPersistentRead(u, catalog, ident, finalTimeTravelSpec)
+          return supplied
+        }
         val planId = u.getTagValue(LogicalPlan.PLAN_ID_TAG)
         val writePrivileges = u.options.get(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
         val finalOptions = u.clearWritePrivileges.options
@@ -576,18 +577,6 @@ class RelationResolution(
   }
 
   /** A caller-supplied relation whose identity is `identifier` qualified as persistent. */
-  private def lookupSuppliedPersistentRelation(identifier: Seq[String]): Option[LogicalPlan] = {
-    if (SuppliedRelationRegistry.get().isEmpty) {
-      None
-    } else {
-      expandIdentifier(identifier) match {
-        case CatalogAndIdentifier(catalog, ident) =>
-          lookupSuppliedRelation(ident.toQualifiedNameParts(catalog))
-        case _ => None
-      }
-    }
-  }
-
   /**
    * Resolve a CDC (CHANGES) query: look up the catalog, call loadChangelog(), wrap in
    * ChangelogTable, and return a DataSourceV2Relation.
@@ -618,8 +607,8 @@ class RelationResolution(
   }
 
   /**
-   * Whether a CHANGES read of `u` names a supplied relation: a persistent stand-in under its
-   * qualified name, or a temp view stand-in under the identity a read of it resolves to.
+   * Whether a CHANGES read of `u` names a supplied relation under an identity the changelog lookup
+   * reads: a persistent identity or a two-part global temp identity.
    */
   private def isSuppliedChangelogTarget(u: UnresolvedRelation): Boolean = {
     val parts = u.multipartIdentifier
@@ -631,11 +620,10 @@ class RelationResolution(
           lookupSuppliedRelation(ident.toQualifiedNameParts(catalog)).isDefined
         case _ => false
       }
-      val sessionScoped = parts.length == 1 &&
-        lookupSuppliedRelation(SuppliedRelationRegistry.sessionIdentity(parts.head)).isDefined
-      persistent || sessionScoped ||
-        lookupSuppliedRelation(SuppliedRelationRegistry.canonicalize(catalogManager, parts))
-          .isDefined
+      val globalTempDb = conf.getConf(StaticSQLConf.GLOBAL_TEMP_DATABASE)
+      val globalTemp = parts.length == 2 && parts.head.equalsIgnoreCase(globalTempDb) &&
+        lookupSuppliedRelation(Seq(globalTempDb, parts(1))).isDefined
+      persistent || globalTemp
     }
   }
 

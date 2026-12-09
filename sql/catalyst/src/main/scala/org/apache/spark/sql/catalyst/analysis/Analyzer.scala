@@ -1703,7 +1703,8 @@ class Analyzer(
         val attr = local.resolve(Seq(col), this.resolver).getOrElse(
           throw QueryCompilationErrors.unresolvedAttributeError(
             "UNRESOLVED_COLUMN", col, local.output.map(_.name), i.origin))
-        attr.name -> Alias(Cast(Literal(value), attr.dataType), attr.name)()
+        attr.name -> Alias(
+          Cast(Literal(value), attr.dataType, Option(conf.sessionLocalTimeZone)), attr.name)()
       }
       val withPartitions = if (staticPartitions.isEmpty) {
         query

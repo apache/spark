@@ -2643,6 +2643,147 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("ANALYZE reads metric view subqueries in source, filter, measure and dimension") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      withTable("parse_sql_mv_fact", "parse_sql_mv_dim") {
+        sql("CREATE TABLE parse_sql_mv_fact (k STRING, amount INT) USING parquet")
+        sql("CREATE TABLE parse_sql_mv_dim (k STRING, v INT) USING parquet")
+        val srcSubq =
+          "SELECT k, amount FROM parse_sql_mv_fact " +
+            "WHERE amount > (SELECT max(v) FROM parse_sql_mv_dim)"
+        val views = Seq(
+          "parse_sql_mv_src_subq" ->
+            s"""version: "0.1"
+              |source: "$srcSubq"
+              |dimensions:
+              |  - name: d
+              |    expr: k
+              |measures:
+              |  - name: m
+              |    expr: sum(amount)
+              |""".stripMargin,
+          "parse_sql_mv_flt_subq" ->
+            """version: "0.1"
+              |source: parse_sql_mv_fact
+              |filter: "amount > (SELECT max(v) FROM parse_sql_mv_dim)"
+              |dimensions:
+              |  - name: d
+              |    expr: k
+              |measures:
+              |  - name: m
+              |    expr: sum(amount)
+              |""".stripMargin,
+          "parse_sql_mv_msr_subq" ->
+            """version: "0.1"
+              |source: parse_sql_mv_fact
+              |dimensions:
+              |  - name: d
+              |    expr: k
+              |measures:
+              |  - name: m
+              |    expr: "sum(amount) + (SELECT max(v) FROM parse_sql_mv_dim)"
+              |""".stripMargin,
+          "parse_sql_mv_dim_subq" ->
+            """version: "0.1"
+              |source: parse_sql_mv_fact
+              |dimensions:
+              |  - name: d
+              |    expr: "(SELECT max(v) FROM parse_sql_mv_dim)"
+              |measures:
+              |  - name: m
+              |    expr: sum(amount)
+              |""".stripMargin
+        )
+        views.foreach { case (name, yaml) =>
+          sql(s"CREATE VIEW $name WITH METRICS LANGUAGE YAML AS $$$$\n$yaml$$$$")
+        }
+        try {
+          val overlay = "relations => array(named_struct('name', 'parse_sql_mv_dim', " +
+            "'schema', 'k STRING, x INT'))"
+          Seq(
+            "SELECT MEASURE(m) AS r FROM parse_sql_mv_src_subq",
+            "SELECT MEASURE(m) AS r FROM parse_sql_mv_flt_subq",
+            "SELECT MEASURE(m) AS r FROM parse_sql_mv_msr_subq",
+            "SELECT d AS r FROM parse_sql_mv_dim_subq GROUP BY d"
+          ).foreach { q =>
+            val res = evalCall(s"SELECT parse_sql('$q', 'ANALYZE', $overlay)").head
+            assert(res \ "analyze_success" === JBool(true), s"$q => $res")
+          }
+          // Outside the metric view, the supplied schema eclipses parse_sql_mv_dim.
+          val direct = evalCall(
+            "SELECT parse_sql('SELECT max(v) FROM parse_sql_mv_dim', 'ANALYZE', " +
+              s"$overlay)").head
+          assert(direct \ "analyze_success" === JBool(false), direct)
+          val JString(errClass) = direct \ "error" \ "errorClass"
+          assert(errClass.startsWith("UNRESOLVED_COLUMN"), direct)
+        } finally {
+          views.foreach { case (name, _) => sql(s"DROP VIEW IF EXISTS $name") }
+        }
+      }
+    }
+  }
+
+  test("ANALYZE INSERT static TIMESTAMP partition into a supplied relation") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val res = evalCall(
+        """SELECT parse_sql(
+          |  "INSERT INTO t PARTITION (ts = '2024-01-01 00:00:00') SELECT 1",
+          |  'ANALYZE',
+          |  relations => array(named_struct('name', 't', 'schema', 'a INT, ts TIMESTAMP')))
+          |""".stripMargin).head
+      assert(res \ "analyze_success" === JBool(true), res)
+    }
+  }
+
+  test("ANALYZE reports supplied global_temp relation under spark_catalog even on failure") {
+    withSQLConf(
+      SQLConf.PARSE_SQL_ENABLED.key -> "true",
+      "spark.sql.catalog.parse_sql_gt_cat" -> classOf[InMemoryCatalog].getName) {
+      val overlay = "current_catalog => 'parse_sql_gt_cat', " +
+        "relations => array(named_struct('name', 'global_temp.gv', 'schema', 'a INT'))"
+      val ok = evalCall(
+        s"SELECT parse_sql('SELECT a FROM global_temp.gv', 'ANALYZE', $overlay)").head
+      val fail = evalCall(
+        s"SELECT parse_sql('SELECT missing_col FROM global_temp.gv', 'ANALYZE', $overlay)").head
+      assert(ok \ "analyze_success" === JBool(true), ok)
+      assert(fail \ "analyze_success" === JBool(false), fail)
+      val expected = JArray(List(JArray(List(
+        JString("spark_catalog"), JString("global_temp"), JString("gv")))))
+      assert(ok \ "source_table_references" === expected, ok)
+      assert(fail \ "source_table_references" === expected, fail)
+    }
+  }
+
+  test("ANALYZE CHANGES read is unaffected by a supplied session relation") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val base = evalCall(
+        "SELECT parse_sql('SELECT * FROM missing_cdc_t CHANGES FROM VERSION 0', 'ANALYZE')").head
+      val withSession = evalCall(
+        "SELECT parse_sql('SELECT * FROM missing_cdc_t CHANGES FROM VERSION 0', 'ANALYZE', " +
+          "relations => array(named_struct('name', 'session.missing_cdc_t', 'schema', 'a INT')))"
+      ).head
+      assert(withSession \ "analyze_success" === JBool(false), withSession)
+      assert(withSession \ "error" \ "errorClass" === base \ "error" \ "errorClass", withSession)
+      assert(withSession \ "error" \ "errorClass" !==
+        JString("UNSUPPORTED_FEATURE.CHANGE_DATA_CAPTURE_ON_RELATION"), withSession)
+    }
+  }
+
+  test("ANALYZE repeated identity error message explains the duplicate") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val res = evalCall(
+        "SELECT parse_sql('SELECT 1', 'ANALYZE', relations => array(" +
+          "named_struct('name', 't', 'schema', 'a INT'), " +
+          "named_struct('name', 'spark_catalog.default.t', 'schema', 'b STRING')))").head
+      assert(res \ "analyze_success" === JBool(false), res)
+      assert(res \ "error" \ "errorClass" ===
+        JString("INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT"), res)
+      val JString(invalidVal) = res \ "error" \ "messageParameters" \ "invalidValue"
+      assert(invalidVal.contains("'spark_catalog.default.t'"), invalidVal)
+      assert(invalidVal.contains("has the same identity as an earlier entry"), invalidVal)
+    }
+  }
+
 }
 
 object ParseSqlAnalyzeSuite {

@@ -118,13 +118,18 @@ import org.apache.spark.unsafe.types.UTF8String
         schema; nothing is created. Query sources and the targets of INSERT, UPDATE,
         DELETE, and MERGE resolve to the entry. DDL and other commands that name a table
         act on the catalog's own objects, and the body of a view or SQL function, or the
-        source of a metric view, still reads the real relation. A time-travel read
-        (`VERSION AS OF`, `TIMESTAMP AS OF`), a streaming read (`STREAM`), and a `CHANGES`
-        read of a supplied relation fail as the lookup the entry eclipses does for a
-        temp view, since a stand-in is a batch schema with no versions or changes.
+        definition of a metric view, still reads the real relation. A time-travel read
+        (`VERSION AS OF`, `TIMESTAMP AS OF`) or a write with time-travel options fails with
+        UNSUPPORTED_FEATURE.TIME_TRAVEL, and a streaming read (`STREAM`) fails with the error
+        for a streaming read of a batch temp view, or with UNSUPPORTED_FEATURE.TABLE_OPERATION
+        for a persistent name, since a stand-in is a batch schema with no versions. A `CHANGES`
+        read of a supplied persistent or global temp relation fails with
+        UNSUPPORTED_FEATURE.CHANGE_DATA_CAPTURE_ON_RELATION; `CHANGES` never reads temp views,
+        so a session entry does not affect it.
       * parameter_markers - Optional constant array of `named_struct('name', ..., 'type', ...)`
         entries. The name is `?` for a positional marker or the marker name for a named
-        marker. A marker without a type leaves the statement unresolved.
+        marker. A NULL entry, or a NULL or blank name or type, fails the outer query; a marker
+        that has no entry leaves the statement unresolved.
   """,
   examples = """
     Examples:
