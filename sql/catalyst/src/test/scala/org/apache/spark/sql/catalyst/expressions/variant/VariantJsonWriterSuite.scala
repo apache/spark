@@ -379,6 +379,37 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("ChunkedUtf8Writer returns streamed text at its byte limit and fails one byte past it") {
+    // Limits above the short-text bound, so the text streams through the encoder into byte chunks,
+    // where the limit is checked: ASCII, 2-byte chars across several chunks, and a limit that the
+    // chunks of a new writer fill exactly. The second round reuses the writer after its failures,
+    // starting with the byte chunk it kept.
+    for ((limit, unit) <- Seq(40000 -> "a", 80000 -> "\u00e9", 65536 -> "b")) {
+      val text = unit * (limit / unit.getBytes(UTF_8).length)
+      assert(text.length > shortChars && text.getBytes(UTF_8).length == limit, s"limit $limit")
+      val writer = new ChunkedUtf8Writer(limit)
+      (0 until 2).foreach { round =>
+        val clue = s"limit $limit, round $round"
+        writer.write(text)
+        assert(Arrays.equals(writer.toByteArrayAndReset(), text.getBytes(UTF_8)), clue)
+        writer.write(text)
+        assert(writer.toStringAndReset() == text, clue)
+        Seq[ChunkedUtf8Writer => Any](_.toByteArrayAndReset(), _.toStringAndReset()).foreach {
+          take =>
+            val e = intercept[SparkUnsupportedOperationException] {
+              writer.write(text + "x")
+              take(writer)
+            }
+            checkError(e, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.UTF8_BYTES",
+              sqlState = "54000", parameters = Map("sizeLimit" -> limit.toString))
+            writer.reset()
+            writer.write("ok")
+            assert(writer.toStringAndReset() == "ok", clue)
+        }
+      }
+    }
+  }
+
   test("ChunkedUtf8Writer keeps bounded reusable scratch after complete and aborted texts") {
     val writer = new ChunkedUtf8Writer()
     val initial = writer.retainedBytes()
