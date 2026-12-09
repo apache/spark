@@ -159,4 +159,12 @@ class BloomFilterSuite extends AnyFunSuite { // scalastyle:ignore funsuite
       filter1.mergeInPlace(filter2)
     }
   }
+
+  test("SPARK-62759: create fails when the number of hash functions is Int.MaxValue or more") {
+    Seq(3098164008L -> 2147483647L, (1L << 32) -> 2977044472L).foreach { case (numBits, k) =>
+      val e = intercept[IllegalArgumentException](BloomFilter.create(1L, numBits))
+      assert(e.getMessage == "Number of hash functions must be less than 2147483647, but " +
+        s"$numBits bits for 1 expected insertions need $k")
+    }
+  }
 }
