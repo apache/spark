@@ -27,8 +27,8 @@ import org.apache.spark.sql.test.SharedSparkSession
  * shared JVM does not matter, and flushes all sessions around every test (beforeEach / afterEach)
  * so no session leaks between tests or into the next suite.
  *
- * The creator is not cleared after the suite: [[SparkConnectService.start]] does not register
- * one while an earlier suite's service is still running.
+ * The creator is not cleared after the suite: [[SparkConnectService.start]] does not register one
+ * while an earlier suite's service is still running.
  */
 trait SharedSparkConnectSession extends SharedSparkSession { self: Suite =>
 
