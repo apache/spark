@@ -26,7 +26,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.{SparkContext, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.graph.{GraphFrame, GraphFrameTestBase}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
-import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart, SparkListenerStageCompleted}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.functions.col
@@ -102,6 +102,42 @@ class AllPathsSuite extends QueryTest with GraphFrameTestBase {
       Seq(Row(Seq(1L, 2L, 3L), 2)))
   }
 
+  test("several start and target vertices") {
+    // A start that is also a target is a target of the paths from the other starts.
+    checkPaths(
+      diamond.allPaths.setFromExpr("id IN (1, 2)").setToExpr("id IN (2, 4)"),
+      Seq(Row(Seq(1L, 2L), 1), Row(Seq(1L, 3L, 4L), 2), Row(Seq(2L, 4L), 1)))
+    checkPaths(
+      starGraph(4).allPaths
+        .setFromExpr("id IN (1, 2)")
+        .setToExpr("id IN (2, 3)")
+        .setIsDirected(false),
+      Seq(Row(Seq(1L, 0L, 2L), 2), Row(Seq(1L, 0L, 3L), 2), Row(Seq(2L, 0L, 3L), 2)))
+  }
+
+  test("a path never goes through a missing vertex") {
+    // The vertex 3 is missing, and the edges through it form a cycle.
+    val g = GraphFrame(
+      spark.createDataFrame(Seq(1L, 2L, 4L).map(Tuple1(_))).toDF(ID),
+      spark
+        .createDataFrame(Seq((1L, 2L), (2L, 4L), (1L, 3L), (3L, 4L), (3L, 5L), (5L, 3L)))
+        .toDF(SRC, DST))
+    checkPaths(
+      g.allPaths.setFromExpr("id = 1").setToExpr("id = 4").setMaxPathLength(10),
+      Seq(Row(Seq(1L, 2L, 4L), 2)))
+  }
+
+  test("an undirected traversal filters the edges before the reversal") {
+    val g = GraphFrame(
+      spark.createDataFrame(Seq(1L, 2L).map(Tuple1(_))).toDF(ID),
+      spark.createDataFrame(Seq((1L, 2L))).toDF(SRC, DST))
+    def paths(graph: GraphFrame): AllPaths =
+      graph.allPaths.setFromExpr("id = 2").setToExpr("id = 1").setEdgeFilter("src != 1")
+    checkPaths(paths(g).setIsDirected(false), Nil)
+    // The filter sees the reversed copy of `asUndirected()`, whose "src" is 2.
+    checkPaths(paths(g.asUndirected()), Seq(Row(Seq(2L, 1L), 1)))
+  }
+
   test("a path ends at the first target") {
     checkPaths(
       diamond.allPaths.setFromExpr("id = 1").setToExpr("id IN (2, 4)"),
@@ -168,24 +204,28 @@ class AllPathsSuite extends QueryTest with GraphFrameTestBase {
   }
 
   test("required parameters") {
-    checkError(
-      exception = intercept[SparkIllegalArgumentException] {
-        diamond.allPaths.setToExpr("id = 4").run()
-      },
-      condition = "GRAPH_MISSING_PARAMETER",
-      parameters = Map(
-        "operation" -> "allPaths",
-        "parameter" -> "a start condition",
-        "methods" -> "`setFromExpr`"))
-    checkError(
-      exception = intercept[SparkIllegalArgumentException] {
-        diamond.allPaths.setFromExpr("id = 1").run()
-      },
-      condition = "GRAPH_MISSING_PARAMETER",
-      parameters = Map(
-        "operation" -> "allPaths",
-        "parameter" -> "a target condition",
-        "methods" -> "`setToExpr`"))
+    assertNoPersistedDataLeak {
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          diamond.allPaths.setToExpr("id = 4").run()
+        },
+        condition = "GRAPH_MISSING_PARAMETER",
+        parameters = Map(
+          "operation" -> "allPaths",
+          "parameter" -> "a start condition",
+          "methods" -> "`setFromExpr`"))
+    }
+    assertNoPersistedDataLeak {
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          diamond.allPaths.setFromExpr("id = 1").run()
+        },
+        condition = "GRAPH_MISSING_PARAMETER",
+        parameters = Map(
+          "operation" -> "allPaths",
+          "parameter" -> "a target condition",
+          "methods" -> "`setToExpr`"))
+    }
     intercept[IllegalArgumentException](diamond.allPaths.setMaxPathLength(0))
   }
 
@@ -235,7 +275,11 @@ class AllPathsSuite extends QueryTest with GraphFrameTestBase {
       withSQLConf(
         GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.DISK.toString,
         GraphConf.WORK_DIR.key -> valid) {
-        intercept[Exception](diamondPaths.setWorkDir(invalid).run())
+        // The walks fail after AggregateNeighbors has created its storage.
+        assertNoPersistedDataLeak {
+          intercept[Exception](diamondPaths.setWorkDir(invalid).run())
+        }
+        assert(dir.list().toSeq === Seq("file"))
       }
     }
     intercept[IllegalArgumentException](diamond.allPaths.setWorkDir(""))
@@ -270,6 +314,42 @@ class AllPathsSuite extends QueryTest with GraphFrameTestBase {
     withSQLConf(GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.LOCAL.toString) {
       assert(!resultRdd(diamondPaths)._1)
       assert(resultRdd(diamondPaths.setUseLocalCheckpoints(false))._1)
+    }
+  }
+
+  test("the storage level of the setter is used for the result only") {
+    withSQLConf(
+      GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.MEMORY.toString,
+      GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.LOCAL.toString,
+      GraphConf.CHECKPOINT_INTERVAL.key -> "1",
+      // Local checkpoints add the disk to the storage level, so it has the disk already.
+      GraphConf.STORAGE_LEVEL.key -> "MEMORY_AND_DISK_SER") {
+      // The storage level of every RDD of the run, by RDD ID.
+      val levels = mutable.Map.empty[Int, StorageLevel]
+      val listener = new SparkListener {
+        override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
+          levels.synchronized(
+            event.stageInfo.rddInfos.foreach(info => levels(info.id) = info.storageLevel))
+      }
+      spark.sparkContext.addSparkListener(listener)
+      val resultId =
+        try {
+          val paths = diamondPaths.setIntermediateStorageLevel(StorageLevel.DISK_ONLY)
+          val id = withPaths(paths) { result =>
+            checkAnswer(result, diamondResult)
+            result.queryExecution.analyzed.asInstanceOf[LogicalRDD].rdd.id
+          }
+          spark.sparkContext.listenerBus.waitUntilEmpty()
+          id
+        } finally {
+          spark.sparkContext.removeSparkListener(listener)
+        }
+      val stored = levels.synchronized(levels.toMap).filter(_._2 != StorageLevel.NONE)
+      assert(stored.get(resultId) === Some(StorageLevel.DISK_ONLY))
+      // The persisted walks and the checkpoints of AggregateNeighbors use the configuration.
+      val others = stored - resultId
+      assert(others.nonEmpty)
+      assert(others.values.toSet === Set(StorageLevel.MEMORY_AND_DISK_SER), others)
     }
   }
 

@@ -21,9 +21,9 @@ import org.apache.spark.SparkException
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.{GraphErrors, GraphFrame, GraphUtils}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
-import org.apache.spark.graph.lib.AggregateNeighbors.dstAttr
+import org.apache.spark.graph.lib.AggregateNeighbors.{dstAttr, edgeAttr}
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, SparkSession}
-import org.apache.spark.sql.functions.{array, array_append, array_contains, col, expr}
+import org.apache.spark.sql.functions.{array, array_append, array_contains, coalesce, col, expr, lit}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf, ParquetCheckpointer}
 import org.apache.spark.storage.StorageLevel
 
@@ -49,20 +49,32 @@ import org.apache.spark.storage.StorageLevel
  *     .run()
  * }}}
  *
- * TODO(docs): document the facts below.
- *   - The number of paths can grow exponentially with `setMaxPathLength`, and a high value can
- *     enumerate almost all the simple paths between the selected vertices.
- *   - One row per vertex sequence: parallel edges, and edges in both directions of an undirected
- *     traversal, do not duplicate the paths.
+ * Important facts about the result:
+ *   - There is one row for each path, that is, for each sequence of vertices. Parallel edges, and
+ *     the edges that exist in both directions of an undirected traversal, do not duplicate the
+ *     paths.
  *   - A path ends at the first target: it does not continue through a target to other targets.
- *   - A vertex that matches both `setFromExpr` and `setToExpr` gives no path from itself to
- *     itself.
- *   - Self-loops and edges to vertices that are not in `GraphFrame.vertices` are ignored.
- *   - Runs `AggregateNeighbors`, with the same costs and job descriptions. The walks of every hop
- *     follow "spark.graph.staticDataMode", "spark.graph.checkpointMode" and
- *     "spark.graph.checkpointInterval"; only the result follows `setUseLocalCheckpoints` and
- *     `setIntermediateStorageLevel`. The result is checkpointed: see `run` for how it is
- *     released.
+ *     For example, with the edges A-B and B-C and the targets B and C, the only path from A is
+ *     A-B.
+ *   - A vertex that matches both the start and the target conditions gives no path from itself to
+ *     itself, but it is still a target of the paths from the other start vertices.
+ *   - Self-loops are ignored, and a path never goes through a vertex that is not in
+ *     `GraphFrame.vertices`, even if the edges reference it.
+ *   - The start and the target conditions and the edge filter are evaluated more than once, so
+ *     they must be deterministic: with `rand()`, for example, the result is undefined.
+ *
+ * The number of paths can grow exponentially with `setMaxPathLength`, and a high value can
+ * enumerate almost all the simple paths between the selected vertices. Restrict the paths with
+ * the conditions and the edge filter, and keep the maximum length small.
+ *
+ * Costs: the algorithm runs `AggregateNeighbors`, with at least one join and a few Spark jobs for
+ * every hop. The walks of every hop follow the "spark.graph.staticDataMode",
+ * "spark.graph.checkpointMode" and "spark.graph.checkpointInterval" configurations.
+ * `AggregateNeighbors` checkpoints the found paths, and then AllPaths checkpoints them again with
+ * only the result columns, following `setUseLocalCheckpoints` and `setIntermediateStorageLevel`,
+ * and releases the first checkpoint. During this last step, all the found paths are stored twice.
+ * All the jobs have the prefix from `getJobDescriptionPrefix`. The result does not depend on the
+ * released data: see `run` for how to release it.
  *
  * @since 4.5.0
  */
@@ -197,10 +209,15 @@ class AllPaths private[graph] (private val graph: GraphFrame) {
   def setEdgeFilter(value: String): this.type = setEdgeFilter(expr(value))
 
   /**
-   * Sets whether the graph is directed or undirected. Keep in mind that this duplicates all the
-   * edges and gives the same paths as calling `g.asUndirected()`. The edge filter is applied
-   * before the reversal, and parallel edges and edges that already exist in both directions do
+   * Sets whether the graph is directed or undirected. Keep in mind that an undirected traversal
+   * duplicates all the edges: the edge filter is applied first, and then a reversed copy of every
+   * remaining edge is added. Parallel edges and edges that already exist in both directions do
    * not duplicate the paths.
+   *
+   * The paths are the same as with `g.asUndirected()` when the edge filter does not depend on the
+   * direction of the edge. A filter on "src" or "dst" can give other paths: with the edge X to B
+   * and the filter "src != 'X'", this method excludes the edge in both directions, while
+   * `g.asUndirected()` keeps its reversed copy from B to X, where "src" is B.
    *
    * @param value
    *   true to follow the edges only from "src" to "dst", false to follow them in both directions.
@@ -384,8 +401,10 @@ class AllPaths private[graph] (private val graph: GraphFrame) {
   /** The paths, checkpointed. */
   private def search(from: Column, to: Column): DataFrame = {
     // Only the IDs and the evaluated conditions go to the walks, so the vertex and edge columns
-    // cannot conflict with the accumulator, and every hop joins the smallest rows.
-    val vertices = graph.vertices.select(col(ID), from.as(IS_START), to.as(IS_TARGET))
+    // cannot conflict with the accumulator, and every hop joins the smallest rows. The target flag
+    // is never NULL for a vertex, so a NULL flag after the hop means that the vertex is missing.
+    val vertices =
+      graph.vertices.select(col(ID), from.as(IS_START), coalesce(to, lit(false)).as(IS_TARGET))
     val edges = edgeCondition.fold(graph.edges)(graph.edges.filter).select(col(SRC), col(DST))
     val links = if (isDirected) {
       edges
@@ -393,11 +412,18 @@ class AllPaths private[graph] (private val graph: GraphFrame) {
       edges.union(edges.select(col(DST).as(SRC), col(SRC).as(DST)))
     }
     // Distinct links make the walks, and so the paths, distinct.
-    val visited = array_contains(col(PATH), dstAttr(ID))
+    val next = edgeAttr(DST)
+    val visited = array_contains(col(PATH), next)
     val walks = GraphFrame(vertices, links.distinct()).aggregateNeighbors
       .setStartingVertices(col(IS_START))
-      .addAccumulator(PATH, array(col(ID)), array_append(col(PATH), dstAttr(ID)))
-      .setStoppingCondition(visited)
+      // The walks store only what the expressions below read: the ID of the next vertex from the
+      // edge, and the target flag from the vertex.
+      .setRequiredEdgeAttributes(Seq(DST))
+      .setRequiredVertexAttributes(Seq(IS_TARGET))
+      .addAccumulator(PATH, array(col(ID)), array_append(col(PATH), next))
+      // A walk through a missing vertex stops: an invalid graph must not grow the walks until
+      // `maxPathLength`.
+      .setStoppingCondition(visited || dstAttr(IS_TARGET).isNull)
       // A start that is also a target must not end its own walk as a cycle.
       .setTargetCondition(dstAttr(IS_TARGET) && !visited)
       .setMaxHops(maxLength)
