@@ -32,6 +32,13 @@ object SimplifyExtractValueOps extends Rule[LogicalPlan] {
       // Remove redundant field extraction.
       case GetStructField(createNamedStruct: CreateNamedStruct, ordinal, _) =>
         createNamedStruct.valExprs(ordinal)
+      // Read the field below a NULL guard, such as the one SELECT * EXCEPT puts around the
+      // struct it rebuilds, so that SimplifyConditionals can drop the guard.
+      case g @ GetStructField(i @ If(_, Literal(null, _), createNamedStruct: CreateNamedStruct),
+          ordinal, _) =>
+        i.copy(
+          trueValue = Literal(null, g.dataType),
+          falseValue = createNamedStruct.valExprs(ordinal))
       case GetStructField(u: UpdateFields, ordinal, _)
           if !u.structExpr.isInstanceOf[UpdateFields] =>
         val structExpr = u.structExpr

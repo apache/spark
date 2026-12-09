@@ -1423,6 +1423,21 @@ object SimplifyConditionals extends Rule[LogicalPlan] {
     case _ => false
   }
 
+  /**
+   * Returns true if `e` is NULL whenever `input` is NULL, and cannot fail on such a row. This
+   * holds for `input` itself, for a NULL guard on such an expression, which returns NULL without
+   * evaluating the rest, and for a total null-intolerant expression whose inputs are literals or
+   * such expressions, with at least one of the latter.
+   */
+  private def nullWhenInputNull(e: Expression, input: Expression): Boolean = e match {
+    case _ if e.semanticEquals(input) => true
+    case If(IsNull(guarded), Literal(null, _), _) => nullWhenInputNull(guarded, input)
+    case _ if e.nullIntolerant && e.isTotal =>
+      e.children.exists(nullWhenInputNull(_, input)) &&
+        e.children.forall(c => c.isInstanceOf[Literal] || nullWhenInputNull(c, input))
+    case _ => false
+  }
+
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsAnyPattern(IF, CASE_WHEN, EVAL_ONLY_WHEN), ruleId) {
     case q: LogicalPlan => q transformExpressionsUp {
@@ -1452,6 +1467,11 @@ object SimplifyConditionals extends Rule[LogicalPlan] {
       case If(cond, l @ Literal(null, _), TrueLiteral) if !cond.nullable => Or(Not(cond), l)
       case If(cond, FalseLiteral, l @ Literal(null, _)) if !cond.nullable => And(Not(cond), l)
       case If(cond, TrueLiteral, l @ Literal(null, _)) if !cond.nullable => Or(cond, l)
+      // A NULL guard is redundant when the guarded value is already NULL for a NULL input, such
+      // as a field read from the struct that SELECT * EXCEPT rebuilds.
+      case i @ If(IsNull(input), Literal(null, _), e)
+          if input.deterministic && e.deterministic && e.dataType == i.dataType &&
+            nullWhenInputNull(e, input) => e
 
       case CaseWhen(Seq((cond, TrueLiteral)), Some(FalseLiteral)) =>
         if (cond.nullable) EqualNullSafe(cond, TrueLiteral) else cond
