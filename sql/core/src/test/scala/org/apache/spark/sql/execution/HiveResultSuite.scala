@@ -207,10 +207,11 @@ class HiveResultSuite extends SharedSparkSession {
     // read by reflection, because the writer does not expose it.
     val parsed = VariantBuilder.parseJson("""{"a":[1,"x"],"b":{}}""", false)
     val v = new VariantVal(parsed.getValue, parsed.getMetadata)
-    val formatters = getTimeFormatters
     val binaryFormatter = getBinaryFormatter
     def formatOnNewThread(enabled: Boolean): (String, Boolean) =
       withSQLConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED.key -> enabled.toString) {
+        // The flag is read when the formatters are built, so build them under the conf.
+        val formatters = getTimeFormatters
         val result = new AtomicReference[Try[(String, Boolean)]]()
         val thread = new Thread(() => result.set(Try {
           val text = toHiveString((v, VariantType), false, formatters, binaryFormatter)
