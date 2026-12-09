@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.expressions.variant
 
+import java.nio.charset.StandardCharsets
 import java.time.{LocalDateTime, Period, ZoneId, ZoneOffset}
 
 import scala.collection.mutable
@@ -1715,30 +1716,656 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("canonicalize_variant malformed input") {
-    val inputs = Seq(
-      new VariantVal(Array(primitiveHeader(INT8), 1), Array[Byte](VERSION, 0, 0)),
-      new VariantVal(Array(primitiveHeader(TRUE)), Array[Byte](VERSION, 1, 0)))
+  // Byte-level builders for the `canonicalize_variant` tests below. Canonical form is defined on
+  // the encoded bytes, so these tests build their inputs and expected results byte by byte.
+  private val emptyMetadata = Array[Byte](VERSION, 0, 0)
+  private val nullValue = Array(primitiveHeader(NULL))
+  private val trueValue = Array(primitiveHeader(TRUE))
+  private val falseValue = Array(primitiveHeader(FALSE))
 
-    inputs.foreach { input =>
-      checkErrorInExpression[SparkRuntimeException](
-        CanonicalizeVariant(BoundReference(0, VariantType, nullable = true)),
-        InternalRow(input),
-        "MALFORMED_VARIANT")
+  private def bytes(values: Int*): Array[Byte] = values.map(_.toByte).toArray
+
+  private def utf8(value: String): Array[Byte] = value.getBytes(StandardCharsets.UTF_8)
+
+  private def littleEndian(value: BigInt, width: Int): Array[Byte] =
+    Array.tabulate(width)(index => ((value >> (8 * index)) & 0xff).toByte)
+
+  private def concatenate(parts: Seq[Array[Byte]]): Array[Byte] =
+    parts.iterator.flatMap(_.iterator).toArray
+
+  private def integer(value: Long, typeInfo: Int = INT1, width: Int = 1): Array[Byte] =
+    Array(primitiveHeader(typeInfo)) ++ littleEndian(BigInt(value), width)
+
+  private def decimal(
+      unscaled: String,
+      scale: Int,
+      typeInfo: Int,
+      width: Int): Array[Byte] = {
+    Array(primitiveHeader(typeInfo), scale.toByte) ++ littleEndian(BigInt(unscaled), width)
+  }
+
+  private def floating(rawBits: Long, typeInfo: Int, width: Int): Array[Byte] =
+    Array(primitiveHeader(typeInfo)) ++ littleEndian(BigInt(rawBits), width)
+
+  private def string(value: Array[Byte], longEncoding: Boolean = false): Array[Byte] = {
+    if (longEncoding) {
+      Array(primitiveHeader(LONG_STR)) ++ littleEndian(BigInt(value.length), 4) ++ value
+    } else {
+      Array(shortStrHeader(value.length)) ++ value
+    }
+  }
+
+  // Metadata binary: header, key count, `keys.size + 1` offsets, then the key bytes.
+  private def metadata(
+      keys: Seq[Array[Byte]],
+      offsetSize: Int = 1,
+      flags: Int = 0): Array[Byte] = {
+    val offsets = keys.scanLeft(0)((offset, key) => offset + key.length)
+    bytes(VERSION | ((offsetSize - 1) << 6) | flags) ++
+      littleEndian(BigInt(keys.size), offsetSize) ++
+      concatenate(offsets.map(offset => littleEndian(BigInt(offset), offsetSize))) ++
+      concatenate(keys)
+  }
+
+  private def dictionary(names: String*): Array[Byte] = metadata(names.map(utf8))
+
+  // Array value: header, element count, `elements.size + 1` offsets, then the elements.
+  private def array(
+      elements: Seq[Array[Byte]],
+      offsetSize: Int = 1,
+      largeSize: Boolean = false): Array[Byte] = {
+    val offsets = elements.scanLeft(0)((offset, element) => offset + element.length)
+    Array(arrayHeader(largeSize, offsetSize)) ++
+      littleEndian(BigInt(elements.size), if (largeSize) 4 else 1) ++
+      concatenate(offsets.map(offset => littleEndian(BigInt(offset), offsetSize))) ++
+      concatenate(elements)
+  }
+
+  // Object value from (key id, value bytes) pairs in field order. `physicalOrder` stores the values
+  // in another order than the field list, which the spec allows.
+  private def obj(
+      fields: Seq[(Int, Array[Byte])],
+      idSize: Int = 1,
+      offsetSize: Int = 1,
+      largeSize: Boolean = false,
+      physicalOrder: Seq[Int] = Seq.empty): Array[Byte] = {
+    val order = if (physicalOrder.isEmpty) fields.indices else physicalOrder
+    val offsets = new Array[Int](fields.size)
+    var dataSize = 0
+    order.foreach { fieldIndex =>
+      offsets(fieldIndex) = dataSize
+      dataSize += fields(fieldIndex)._2.length
+    }
+    Array(objectHeader(largeSize, idSize, offsetSize)) ++
+      littleEndian(BigInt(fields.size), if (largeSize) 4 else 1) ++
+      concatenate(fields.map { case (keyId, _) => littleEndian(BigInt(keyId), idSize) }) ++
+      concatenate((offsets.toSeq :+ dataSize).map(offset =>
+        littleEndian(BigInt(offset), offsetSize))) ++
+      concatenate(order.map(fieldIndex => fields(fieldIndex)._2))
+  }
+
+  // Evaluate `canonicalize_variant` on `input` and compare the result with the expected bytes.
+  // `VariantVal` equality is bytewise, so this pins the canonical encoding and not only the value.
+  private def checkCanonical(
+      input: Variant,
+      expectedValue: Array[Byte],
+      expectedMetadata: Array[Byte] = emptyMetadata): Unit = {
+    checkEvaluation(
+      CanonicalizeVariant(BoundReference(0, VariantType, nullable = true)),
+      new VariantVal(expectedValue, expectedMetadata),
+      InternalRow(new VariantVal(input.getValue, input.getMetadata)))
+  }
+
+  private def checkCanonicalKeyless(inputValue: Array[Byte], expectedValue: Array[Byte]): Unit =
+    checkCanonical(new Variant(inputValue, emptyMetadata), expectedValue)
+
+  // Evaluate `canonicalize_variant` on a variant with the given bytes and expect an error. The
+  // variant is passed as an input row and not as a literal: the test helper renders the
+  // expression as a string, which prints a literal variant as JSON and fails on these inputs
+  // before the expression is evaluated.
+  private def checkCanonicalError(
+      value: Array[Byte],
+      metadata: Array[Byte],
+      condition: String,
+      parameters: Map[String, String] = Map.empty): Unit = {
+    checkErrorInExpression[SparkRuntimeException](
+      CanonicalizeVariant(BoundReference(0, VariantType, nullable = true)),
+      InternalRow(new VariantVal(value, metadata)), condition, parameters)
+  }
+
+  // Pins the exact bytes of a few canonical values independently of the helpers above.
+  test("canonicalize_variant pinned canonical bytes") {
+    // INT8 1 becomes INT1 1.
+    checkCanonicalKeyless(bytes(24, 1, 0, 0, 0, 0, 0, 0, 0), bytes(12, 1))
+    // Long string "x" becomes short string "x".
+    checkCanonicalKeyless(bytes(64, 1, 0, 0, 0, 120), bytes(5, 120))
+    // {"b":2,"a":1}: value is header, 2 fields, ids [0, 1], offsets [0, 2, 4], INT1 1, INT1 2;
+    // metadata is header, 2 keys, offsets [0, 1, 2], "ab".
+    checkCanonical(VariantBuilder.parseJson("{\"b\":2,\"a\":1}", false),
+      bytes(2, 2, 0, 1, 0, 2, 4, 12, 1, 12, 2), bytes(1, 2, 0, 1, 2, 97, 98))
+    // Empty object and empty array.
+    checkCanonicalKeyless(bytes(2, 0, 0), bytes(2, 0, 0))
+    checkCanonicalKeyless(bytes(3, 0, 0), bytes(3, 0, 0))
+  }
+
+  test("canonicalize_variant dictionary permutation and object value order") {
+    // The spec sorts field ids by key name, not by id, allows the values in any order and allows an
+    // unsorted dictionary, so these are four legal encodings of {"a":1,"b":2}.
+    val expectedValue = obj(Seq(0 -> integer(1), 1 -> integer(2)))
+    Seq(Seq("a", "b"), Seq("b", "a")).foreach { keys =>
+      Seq(Seq(0, 1), Seq(1, 0)).foreach { order =>
+        val value = obj(Seq(keys.indexOf("a") -> integer(1), keys.indexOf("b") -> integer(2)),
+          physicalOrder = order)
+        checkCanonical(new Variant(value, dictionary(keys: _*)), expectedValue,
+          dictionary("a", "b"))
+      }
+    }
+  }
+
+  test("canonicalize_variant unused dictionary entries and repeated names") {
+    // Keys "b", "unused", "a", "a": the objects use ids 2, 3 and 0, so "unused" is dropped and
+    // both "a" entries become one key.
+    val sourceMetadata = dictionary("b", "unused", "a", "a")
+    val sourceValue = array(Seq(
+      obj(Seq(2 -> integer(1))), obj(Seq(3 -> integer(2))), obj(Seq(0 -> integer(3)))))
+    val expectedValue = array(Seq(
+      obj(Seq(0 -> integer(1))), obj(Seq(0 -> integer(2))), obj(Seq(1 -> integer(3)))))
+    checkCanonical(new Variant(sourceValue, sourceMetadata), expectedValue, dictionary("a", "b"))
+    // A sorted dictionary isolates the duplicate-name check.
+    checkCanonical(new Variant(array(Seq(obj(Seq(0 -> integer(1))), obj(Seq(1 -> integer(2))))),
+      dictionary("a", "a")),
+      array(Seq(obj(Seq(0 -> integer(1))), obj(Seq(0 -> integer(2))))), dictionary("a"))
+    // A scalar root keeps no keys at all.
+    checkCanonical(new Variant(integer(1), sourceMetadata), integer(1))
+    // The empty key is a key like any other.
+    val emptyKey = obj(Seq(0 -> nullValue, 1 -> integer(1)))
+    checkCanonical(new Variant(emptyKey, dictionary("", "a")), emptyKey, dictionary("", "a"))
+  }
+
+  // scalastyle:off nonascii
+  test("canonicalize_variant keys are sorted by unsigned UTF-8 bytes") {
+    // U+E000 (EE 80 80) sorts before U+10000 (F0 90 80 80) in UTF-8 bytes but after it in UTF-16,
+    // the order of String.compareTo that Spark used before SPARK-58949. The first input lists the
+    // fields in that old order.
+    val bmpKey = utf8("\ue000")
+    val supplementaryKey = utf8("\ud800\udc00")
+    val expectedMetadata = metadata(Seq(bmpKey, supplementaryKey))
+    val expectedValue = obj(Seq(0 -> integer(10), 1 -> integer(20)))
+    Seq(Seq(0 -> integer(20), 1 -> integer(10)),
+      Seq(1 -> integer(10), 0 -> integer(20))).foreach { fields =>
+      checkCanonical(new Variant(obj(fields), metadata(Seq(supplementaryKey, bmpKey))),
+        expectedValue, expectedMetadata)
+    }
+    // A sorted dictionary isolates the legacy field-order check.
+    checkCanonical(new Variant(obj(Seq(1 -> integer(20), 0 -> integer(10))), expectedMetadata),
+      expectedValue, expectedMetadata)
+    // Multi-byte keys keep their bytes: "cafe" < "caf" U+00E9 (C3 A9) < U+4F60 (E4 BD A0).
+    checkCanonical(new Variant(obj(Seq(2 -> integer(1), 1 -> integer(2), 0 -> integer(3))),
+      dictionary("\u4f60", "caf\u00e9", "cafe")),
+      obj(Seq(0 -> integer(1), 1 -> integer(2), 2 -> integer(3))),
+      dictionary("cafe", "caf\u00e9", "\u4f60"))
+  }
+  // scalastyle:on nonascii
+
+  test("canonicalize_variant metadata, id, offset and count widths converge") {
+    // Every combination of metadata offset width, id width, offset width and is_large encodes the
+    // same value and must end up with the minimal widths.
+    val fields = Seq(0 -> trueValue, 1 -> integer(258, INT2, 2), 2 -> nullValue)
+    val elements = fields.map(_._2)
+    val keys = Seq("a", "b", "c").map(utf8)
+    for {
+      metadataWidth <- 1 to 4
+      idWidth <- 1 to 4
+      offsetWidth <- 1 to 4
+      largeSize <- Seq(false, true)
+    } {
+      withClue(s"metadata=$metadataWidth id=$idWidth offset=$offsetWidth large=$largeSize: ") {
+        checkCanonical(new Variant(obj(fields, idWidth, offsetWidth, largeSize),
+          metadata(keys, metadataWidth)), obj(fields), metadata(keys))
+      }
+    }
+    for {
+      metadataWidth <- 1 to 4
+      offsetWidth <- 1 to 4
+      largeSize <- Seq(false, true)
+    } {
+      val keylessMetadata = metadata(Seq.empty, metadataWidth)
+      checkCanonical(new Variant(array(elements, offsetWidth, largeSize), keylessMetadata),
+        array(elements))
+      checkCanonical(new Variant(array(Seq.empty, offsetWidth, largeSize), keylessMetadata),
+        array(Seq.empty))
+      checkCanonical(new Variant(obj(Seq.empty, 4, offsetWidth, largeSize), keylessMetadata),
+        obj(Seq.empty))
+    }
+  }
+
+  test("canonicalize_variant metadata flag bits are cleared") {
+    // sorted_strings (bit 4) and the reserved bit 5 are cleared.
+    Seq(1 << 4, 1 << 5, (1 << 4) | (1 << 5)).foreach { flags =>
+      checkCanonical(new Variant(integer(1), metadata(Seq.empty, flags = flags)), integer(1))
+    }
+  }
+
+  test("canonicalize_variant reserved container header bits are cleared") {
+    // Readers must ignore the reserved header bits (object bit 7, array bits 5 to 7), so values
+    // that differ only there are equal and must converge.
+    val objectValue = obj(Seq(0 -> integer(1)))
+    val objectWithReservedBit = objectValue.clone()
+    objectWithReservedBit(0) = (objectWithReservedBit(0) | 0x80).toByte
+    checkCanonical(new Variant(objectWithReservedBit, dictionary("a")), objectValue,
+      dictionary("a"))
+    val arrayValue = array(Seq(integer(1)))
+    Seq(0x20, 0x40, 0x80, 0xe0).foreach { reservedBits =>
+      val arrayWithReservedBits = arrayValue.clone()
+      arrayWithReservedBits(0) = (arrayWithReservedBits(0) | reservedBits).toByte
+      checkCanonicalKeyless(arrayWithReservedBits, arrayValue)
+    }
+  }
+
+  test("canonicalize_variant array elements stored out of order") {
+    // [1, 2] with the second element stored first: the spec fixes the offsets, not where the
+    // values sit.
+    val outOfOrder = bytes(arrayHeader(false, 1), 2, 2, 0, 4) ++ integer(2) ++ integer(1)
+    checkCanonicalKeyless(outOfOrder, array(Seq(integer(1), integer(2))))
+  }
+
+  test("canonicalize_variant container and metadata width boundaries") {
+    // 256 fields or elements need is_large and, with one-byte values, 2-byte offsets; 2-byte ids
+    // start at id 256.
+    Seq((255, false, 1, 1), (256, true, 1, 2), (257, true, 2, 2)).foreach {
+      case (count, largeSize, idWidth, offsetWidth) =>
+        val keys = (0 until count).map(index => utf8(f"key$index%03d"))
+        val fields = (0 until count).map(index => index -> nullValue)
+        val expectedMetadata = metadata(keys, 2)
+        val expectedObject = obj(fields, idWidth, offsetWidth, largeSize)
+        checkCanonical(new Variant(obj(fields, 4, 4, largeSize = true), metadata(keys, 4)),
+          expectedObject, expectedMetadata)
+        checkCanonical(new Variant(expectedObject, expectedMetadata), expectedObject,
+          expectedMetadata)
+        val elements = Seq.fill(count)(nullValue)
+        checkCanonicalKeyless(array(elements, 4, largeSize = true),
+          array(elements, offsetWidth, largeSize))
+    }
+    // The id width follows the largest id in the canonical dictionary, not the field count: the
+    // object using key 256 needs 2-byte ids inside the array but 1-byte ids on its own.
+    val globalKeys = (0 to 256).map(index => utf8(f"key$index%03d"))
+    val sourceElements = globalKeys.indices.map { index =>
+      obj(Seq(index -> nullValue), 4, 4, largeSize = true)
+    }
+    val expectedElements = globalKeys.indices.map { index =>
+      obj(Seq(index -> nullValue), idSize = if (index <= U8_MAX) 1 else 2)
+    }
+    checkCanonical(new Variant(array(sourceElements, 4, largeSize = true), metadata(globalKeys, 4)),
+      array(expectedElements, 2, largeSize = true), metadata(globalKeys, 2))
+    checkCanonical(new Variant(obj(Seq(256 -> integer(1)), 2), metadata(globalKeys, 2)),
+      obj(Seq(0 -> integer(1))), metadata(Seq(globalKeys.last)))
+    // Offsets of 1, 2 and 3 bytes for metadata, arrays and objects, from one key or one binary
+    // value of `size` bytes.
+    Seq((255, 1), (256, 2), (65535, 2), (65536, 3)).foreach {
+      case (size, expectedWidth) =>
+        withClue(s"size=$size width=$expectedWidth: ") {
+          val key = Array.fill[Byte](size)('a'.toByte)
+          val objectValue = obj(Seq(0 -> nullValue))
+          val expectedMetadata = metadata(Seq(key), expectedWidth)
+          checkCanonical(new Variant(objectValue, metadata(Seq(key), 4)), objectValue,
+            expectedMetadata)
+          checkCanonical(new Variant(objectValue, expectedMetadata), objectValue, expectedMetadata)
+          val payload = Array(primitiveHeader(BINARY)) ++ littleEndian(BigInt(size - 5), 4) ++
+            Array.fill[Byte](size - 5)(7)
+          checkCanonicalKeyless(array(Seq(payload), 4), array(Seq(payload), expectedWidth))
+          val expectedObject = obj(Seq(0 -> payload), offsetSize = expectedWidth)
+          checkCanonical(new Variant(obj(Seq(0 -> payload), offsetSize = 4), dictionary("a")),
+            expectedObject, dictionary("a"))
+        }
+    }
+  }
+
+  test("canonicalize_variant integer boundaries choose the smallest encoding") {
+    // Each boundary value, fed in every integer width that holds it, ends in the smallest type.
+    val boundaries = Seq(
+      (Long.MinValue, INT8, 8), (Int.MinValue.toLong - 1, INT8, 8),
+      (Int.MinValue.toLong, INT4, 4), (Short.MinValue.toLong - 1, INT4, 4),
+      (Short.MinValue.toLong, INT2, 2), (Byte.MinValue.toLong - 1, INT2, 2),
+      (Byte.MinValue.toLong, INT1, 1), (-1L, INT1, 1), (0L, INT1, 1), (1L, INT1, 1),
+      (Byte.MaxValue.toLong, INT1, 1), (Byte.MaxValue.toLong + 1, INT2, 2),
+      (Short.MaxValue.toLong, INT2, 2), (Short.MaxValue.toLong + 1, INT4, 4),
+      (Int.MaxValue.toLong, INT4, 4), (Int.MaxValue.toLong + 1, INT8, 8),
+      (Long.MaxValue, INT8, 8))
+    boundaries.foreach { case (number, expectedType, expectedWidth) =>
+      Seq((INT1, 1), (INT2, 2), (INT4, 4), (INT8, 8)).foreach { case (typeInfo, width) =>
+        if (width >= expectedWidth) {
+          withClue(s"integer=$number width=$width: ") {
+            checkCanonicalKeyless(integer(number, typeInfo, width),
+              integer(number, expectedType, expectedWidth))
+          }
+        }
+      }
+    }
+  }
+
+  test("canonicalize_variant decimal normalization") {
+    // Trailing zeros are stripped, integral values that fit a long become integers and the rest
+    // take the smallest decimal type. Each case is fed in every decimal width that holds it.
+    val cases = Seq(
+      ("0", 30, integer(0)),
+      ("100", 2, integer(1)),
+      ("-100", 2, integer(-1)),
+      ("100000", 2, integer(1000, INT2, 2)),
+      ("5", 0, integer(5)),
+      ("-5", 0, integer(-5)),
+      ("100", 0, integer(100)),
+      ("9223372036854775807", 0, integer(Long.MaxValue, INT8, 8)),
+      ("-9223372036854775808", 0, integer(Long.MinValue, INT8, 8)),
+      ("1200", 3, decimal("12", 1, DECIMAL4, 4)),
+      ("-1200", 3, decimal("-12", 1, DECIMAL4, 4)),
+      ("999999999", 1, decimal("999999999", 1, DECIMAL4, 4)),
+      ("1000000001", 1, decimal("1000000001", 1, DECIMAL8, 8)),
+      ("999999999999999999", 1, decimal("999999999999999999", 1, DECIMAL8, 8)),
+      ("1000000000000000001", 1, decimal("1000000000000000001", 1, DECIMAL16, 16)),
+      ("1", 9, decimal("1", 9, DECIMAL4, 4)),
+      ("1", 10, decimal("1", 10, DECIMAL8, 8)),
+      ("1", 18, decimal("1", 18, DECIMAL8, 8)),
+      ("1", 19, decimal("1", 19, DECIMAL16, 16)),
+      ("1", 38, decimal("1", 38, DECIMAL16, 16)),
+      ("92233720368547758070", 1, integer(Long.MaxValue, INT8, 8)),
+      ("-92233720368547758080", 1, integer(Long.MinValue, INT8, 8)),
+      ("92233720368547758080", 1, decimal("9223372036854775808", 0, DECIMAL16, 16)),
+      ("-92233720368547758090", 1, decimal("-9223372036854775809", 0, DECIMAL16, 16)),
+      ("100000000000000000000", 0, decimal("100000000000000000000", 0, DECIMAL16, 16)))
+    cases.foreach { case (unscaled, scale, expected) =>
+      Seq((DECIMAL4, 4, MAX_DECIMAL4_PRECISION), (DECIMAL8, 8, MAX_DECIMAL8_PRECISION),
+        (DECIMAL16, 16, MAX_DECIMAL16_PRECISION)).foreach {
+        case (typeInfo, width, maxPrecision) =>
+          if (unscaled.stripPrefix("-").length <= maxPrecision && scale <= maxPrecision) {
+            withClue(s"decimal=$unscaled scale=$scale width=$width: ") {
+              checkCanonicalKeyless(decimal(unscaled, scale, typeInfo, width), expected)
+            }
+          }
+      }
+    }
+  }
+
+  test("canonicalize_variant float and double normalization") {
+    // Raw bits to canonical bits: -0.0 becomes 0.0 and every NaN payload the canonical NaN, while
+    // infinities, subnormals and finite values keep their bits. A float never becomes a double.
+    val floatCases = Seq(
+      (0x00000000L, 0x00000000L), (0x80000000L, 0x00000000L),
+      (0x7fc00000L, 0x7fc00000L), (0x7f800001L, 0x7fc00000L),
+      (0x7fffffffL, 0x7fc00000L), (0xffc01234L, 0x7fc00000L),
+      (0x7f800000L, 0x7f800000L), (0xff800000L, 0xff800000L),
+      (0x00000001L, 0x00000001L), (0x00800000L, 0x00800000L),
+      (0x7f7fffffL, 0x7f7fffffL), (0x3f800000L, 0x3f800000L),
+      (0xbf800000L, 0xbf800000L))
+    floatCases.foreach { case (rawBits, expectedBits) =>
+      checkCanonicalKeyless(floating(rawBits, FLOAT, 4), floating(expectedBits, FLOAT, 4))
+    }
+    val doubleCases = Seq(
+      (0x0000000000000000L, 0x0000000000000000L),
+      (0x8000000000000000L, 0x0000000000000000L),
+      (0x7ff8000000000000L, 0x7ff8000000000000L),
+      (0x7ff0000000000001L, 0x7ff8000000000000L),
+      (0x7fffffffffffffffL, 0x7ff8000000000000L),
+      (0xfff8123456789abcL, 0x7ff8000000000000L),
+      (0x7ff0000000000000L, 0x7ff0000000000000L),
+      (0xfff0000000000000L, 0xfff0000000000000L),
+      (0x0000000000000001L, 0x0000000000000001L),
+      (0x0010000000000000L, 0x0010000000000000L),
+      (0x7fefffffffffffffL, 0x7fefffffffffffffL),
+      (0x3ff0000000000000L, 0x3ff0000000000000L),
+      (0xbff0000000000000L, 0xbff0000000000000L))
+    doubleCases.foreach { case (rawBits, expectedBits) =>
+      checkCanonicalKeyless(floating(rawBits, DOUBLE, 8), floating(expectedBits, DOUBLE, 8))
+    }
+  }
+
+  // scalastyle:off nonascii
+  test("canonicalize_variant strings choose headers by UTF-8 byte length") {
+    // Up to MAX_SHORT_STR_SIZE UTF-8 bytes use the short-string header, longer strings the 4-byte
+    // length header. The bytes themselves are kept.
+    Seq("", "a", "a" * 63, "a" * 64, "\u00e9" * 31 + "a", "\u00e9" * 32,
+      "\ud800\udc00", "prefix\u0000suffix", "caf\u00e9", "\u20ac",
+      "\u4f60\u597d").foreach { text =>
+      val payload = utf8(text)
+      val expected = string(payload, longEncoding = payload.length > MAX_SHORT_STR_SIZE)
+      checkCanonicalKeyless(string(payload, longEncoding = true), expected)
+      checkCanonicalKeyless(expected, expected)
+    }
+    val value = obj(Seq(1 -> string(utf8("\u00e9" * 40), longEncoding = true),
+      0 -> string(utf8("\ud800\udc00"))))
+    checkCanonical(new Variant(value, dictionary("b", "a")),
+      obj(Seq(0 -> string(utf8("\u00e9" * 40), longEncoding = true),
+        1 -> string(utf8("\ud800\udc00")))), dictionary("a", "b"))
+  }
+  // scalastyle:on nonascii
+
+  test("canonicalize_variant deeply nested containers") {
+    // 500 single-element arrays with 4-byte offsets around DECIMAL4 1.00 become 1- or 2-byte
+    // offsets around INT1 1, so every level is rewritten.
+    def nest(leaf: Array[Byte], minimalWidths: Boolean): Array[Byte] =
+      (0 until 500).foldLeft(leaf) { (child, _) =>
+        array(Seq(child), if (!minimalWidths) 4 else if (child.length <= U8_MAX) 1 else 2)
+      }
+    checkCanonicalKeyless(nest(decimal("100", 2, DECIMAL4, 4), minimalWidths = false),
+      nest(integer(1), minimalWidths = true))
+  }
+
+  test("canonicalize_variant single-encoding scalar types keep their bytes") {
+    // These types have one encoding each. The unused key forces a rebuild, which must copy them.
+    val values = Seq(nullValue, trueValue, falseValue,
+      Array(primitiveHeader(DATE)) ++ littleEndian(BigInt(-12345), 4),
+      Array(primitiveHeader(TIMESTAMP)) ++ littleEndian(BigInt(-123456789L), 8),
+      Array(primitiveHeader(TIMESTAMP_NTZ)) ++ littleEndian(BigInt(123456789L), 8),
+      Array(primitiveHeader(BINARY)) ++ littleEndian(BigInt(3), 4) ++ bytes(0, 0xff, 1),
+      Array(primitiveHeader(UUID)) ++ (0 until 16).map(_.toByte).toArray)
+    values.foreach { value =>
+      checkCanonicalKeyless(value, value)
+      checkCanonical(new Variant(value, dictionary("unused")), value)
+    }
+  }
+
+  test("canonicalize_variant nested permutations converge to the expected bytes") {
+    // {"a":1,"b":[1.2,{"c":"x"}]} with every permutation of a dictionary that also holds an unused
+    // key, both physical field orders and all four widths must give one byte string.
+    val expectedValue = obj(Seq(0 -> integer(1), 1 -> array(Seq(
+      decimal("12", 1, DECIMAL4, 4), obj(Seq(2 -> string(utf8("x"))))))))
+    Seq("unused", "a", "b", "c").permutations.zipWithIndex.foreach {
+      case (keys, permutationIndex) =>
+        Seq(Seq(0, 1), Seq(1, 0)).foreach { order =>
+          val width = permutationIndex % 4 + 1
+          val largeSize = permutationIndex % 2 == 0
+          val child = obj(Seq(keys.indexOf("c") -> string(utf8("x"), longEncoding = true)),
+            idSize = width, offsetSize = width, largeSize = largeSize)
+          val elements = array(Seq(decimal("1200", 3, DECIMAL16, 16), child), width, largeSize)
+          val value = obj(Seq(keys.indexOf("a") -> integer(1, INT8, 8),
+            keys.indexOf("b") -> elements), width, width, largeSize, order)
+          withClue(s"dictionary=${keys.mkString(",")} order=${order.mkString(",")}: ") {
+            checkCanonical(new Variant(value, metadata(keys.map(utf8), width)),
+              expectedValue, dictionary("a", "b", "c"))
+          }
+        }
+    }
+  }
+
+  test("canonicalize_variant distinct values stay distinct") {
+    // Values that differ, including float 1.0 vs double 1.0 and the string "1" vs binary "1", are
+    // already canonical and must keep their own bytes.
+    val differentValues = Seq(integer(1), integer(2), trueValue, nullValue,
+      floating(0x3f800000L, FLOAT, 4), floating(0x3ff0000000000000L, DOUBLE, 8),
+      string(utf8("1")), Array(primitiveHeader(BINARY)) ++ bytes(1, 0, 0, 0, 49),
+      array(Seq(integer(1), integer(2))), array(Seq(integer(2), integer(1))))
+    val differentObjects = Seq("a", "b").map { key =>
+      new Variant(obj(Seq(0 -> integer(1))), dictionary(key))
+    }
+    val inputs = differentValues.map(value => new Variant(value, emptyMetadata)) ++ differentObjects
+    val encodings = inputs.map(input => (input.getValue.toSeq, input.getMetadata.toSeq))
+    assert(encodings.distinct.size == encodings.size)
+    inputs.foreach(input => checkCanonical(input, input.getValue, input.getMetadata))
+  }
+
+  test("canonicalize_variant trailing bytes and skipped dictionary bytes") {
+    // Bytes after the value or after the dictionary keys are dropped.
+    checkCanonicalKeyless(integer(1) ++ bytes(0, 0), integer(1))
+    checkCanonical(new Variant(integer(1), emptyMetadata ++ bytes(0, 0)), integer(1))
+    // An unused key that is not valid UTF-8 is dropped like any other unused key.
+    checkCanonical(new Variant(integer(1), metadata(Seq(bytes(0xff)))), integer(1))
+    // The first dictionary offset skips a leading byte, so the key is "a" and not "xa".
+    checkCanonical(new Variant(obj(Seq(0 -> integer(1))), bytes(VERSION, 1, 1, 2, 120, 97)),
+      obj(Seq(0 -> integer(1))), dictionary("a"))
+  }
+
+  test("canonicalize_variant padded and shared payloads become contiguous") {
+    // An unused byte after the only element or field.
+    val paddedArray = bytes(arrayHeader(false, 1), 1, 0, 3) ++ integer(1) ++ bytes(0)
+    checkCanonicalKeyless(paddedArray, array(Seq(integer(1))))
+    val paddedObject = bytes(objectHeader(false, 1, 1), 1, 0, 0, 3) ++ integer(1) ++ bytes(0)
+    checkCanonical(new Variant(paddedObject, dictionary("a")),
+      obj(Seq(0 -> integer(1))), dictionary("a"))
+    // Two fields or two elements whose offsets point at one payload each get their own copy.
+    val sharedFields = bytes(objectHeader(false, 1, 1), 2, 0, 1, 0, 0, 2) ++ integer(7)
+    checkCanonical(new Variant(sharedFields, dictionary("a", "b")),
+      obj(Seq(0 -> integer(7), 1 -> integer(7))), dictionary("a", "b"))
+    val sharedElements = bytes(arrayHeader(false, 1), 2, 0, 0, 2) ++ integer(7)
+    checkCanonicalKeyless(sharedElements, array(Seq(integer(7), integer(7))))
+  }
+
+  test("canonicalize_variant containers with a wrong declared data size are rebuilt") {
+    // The final offset declares more or fewer data bytes than the children occupy. The rebuild
+    // reads every child through its own offset, so it succeeds when those are in bounds.
+    val overLongArray = bytes(arrayHeader(false, 1), 1, 0, 100) ++ integer(1)
+    val overLongObject = bytes(objectHeader(false, 1, 1), 1, 0, 0, 100) ++ integer(1)
+    val shortObject = bytes(objectHeader(false, 1, 1), 1, 0, 0, 1) ++ integer(1)
+    val expectedObject = obj(Seq(0 -> integer(1)))
+    checkCanonicalKeyless(overLongArray, array(Seq(integer(1))))
+    checkCanonicalKeyless(array(Seq(overLongArray)), array(Seq(array(Seq(integer(1))))))
+    Seq(overLongObject, shortObject).foreach { input =>
+      checkCanonical(new Variant(input, dictionary("a")), expectedObject, dictionary("a"))
+      checkCanonical(new Variant(array(Seq(input)), dictionary("a")),
+        array(Seq(expectedObject)), dictionary("a"))
+    }
+  }
+
+  test("canonicalize_variant metadata offset width follows the key count") {
+    // 256 keys with 255 key bytes in total: the key count, not the key bytes, needs 2-byte offsets.
+    val keys = Array.emptyByteArray +: (1 to 255).map(index => bytes(index))
+    val fields = keys.indices.map(index => index -> nullValue)
+    val expectedMetadata = metadata(keys, 2)
+    val expectedObject = obj(fields, offsetSize = 2, largeSize = true)
+    checkCanonical(new Variant(obj(fields, 4, 4, largeSize = true), metadata(keys, 4)),
+      expectedObject, expectedMetadata)
+    checkCanonical(new Variant(expectedObject, expectedMetadata), expectedObject, expectedMetadata)
+  }
+
+  test("canonicalize_variant nested empty containers are kept") {
+    val nested = obj(Seq(0 -> array(Seq(obj(Seq.empty), array(Seq.empty)))))
+    checkCanonical(new Variant(nested, dictionary("a")), nested, dictionary("a"))
+  }
+
+  test("canonicalize_variant keeps strings and keys that are not valid UTF-8") {
+    def repeated(length: Int): Array[Byte] = Array.fill[Byte](length)(0xff.toByte)
+
+    // Strings are copied byte for byte and choose their header by byte length.
+    Seq(bytes(0xff), bytes(97, 0xff, 98), bytes(0x80), bytes(0xc0, 0xaf), bytes(0xed, 0xa0, 0x80),
+      bytes(0xe2, 0x82), repeated(22), repeated(63), repeated(64), repeated(256)).foreach {
+      payload =>
+        val expected = string(payload, longEncoding = payload.length > MAX_SHORT_STR_SIZE)
+        checkCanonicalKeyless(string(payload, longEncoding = true), expected)
+        checkCanonicalKeyless(expected, expected)
+    }
+    // Payloads that would all decode to U+FFFD stay three different strings.
+    Seq(bytes(0xfe), bytes(0xff), bytes(0xef, 0xbf, 0xbd)).foreach { payload =>
+      checkCanonicalKeyless(
+        array(Seq(string(payload, longEncoding = true), integer(1, INT8, 8))),
+        array(Seq(string(payload), integer(1))))
+    }
+
+    // Keys are ordered by their bytes: F0 61 sorts before F5.
+    val firstKey = bytes(0xf0, 97)
+    val secondKey = bytes(0xf5)
+    checkCanonical(
+      new Variant(obj(Seq(1 -> integer(1), 0 -> integer(2)), physicalOrder = Seq(1, 0)),
+        metadata(Seq(secondKey, firstKey))),
+      obj(Seq(0 -> integer(1), 1 -> integer(2))), metadata(Seq(firstKey, secondKey)))
+    Seq(86, 255, 256).foreach { length =>
+      val value = obj(Seq(0 -> integer(1)))
+      checkCanonical(new Variant(value, metadata(Seq(repeated(length)), 4)), value,
+        metadata(Seq(repeated(length)), if (length <= U8_MAX) 1 else 2))
+    }
+    // Keys that would all decode to U+FFFD stay three different keys, sorted by their bytes.
+    val keys = Seq(bytes(0xfe), bytes(0xff), bytes(0xef, 0xbf, 0xbd))
+    val expectedMetadata = metadata(Seq(keys(2), keys(0), keys(1)))
+    checkCanonical(
+      new Variant(array(Seq(obj(Seq(0 -> integer(1))), obj(Seq(1 -> integer(2))),
+        obj(Seq(2 -> integer(3))))), metadata(keys)),
+      array(Seq(obj(Seq(1 -> integer(1))), obj(Seq(2 -> integer(2))), obj(Seq(0 -> integer(3))))),
+      expectedMetadata)
+    checkCanonical(
+      new Variant(obj(Seq(2 -> integer(3), 0 -> integer(1), 1 -> integer(2)),
+        physicalOrder = Seq(1, 2, 0)), metadata(keys)),
+      obj(Seq(0 -> integer(3), 1 -> integer(1), 2 -> integer(2))), expectedMetadata)
+    // Identical keys share one id across objects.
+    checkCanonical(
+      new Variant(array(Seq(obj(Seq(0 -> integer(1))), obj(Seq(1 -> integer(2))))),
+        metadata(Seq(repeated(1), repeated(1)))),
+      array(Seq(obj(Seq(0 -> integer(1))), obj(Seq(0 -> integer(2))))),
+      metadata(Seq(repeated(1))))
+  }
+
+  test("canonicalize_variant malformed input") {
+    val malformed: Seq[(Array[Byte], Array[Byte])] = Seq(
+      // Scalars shorter than their header announces.
+      bytes(primitiveHeader(INT8), 0) -> emptyMetadata,
+      bytes(primitiveHeader(INT8), 1) -> emptyMetadata,
+      bytes(shortStrHeader(2), 97) -> emptyMetadata,
+      bytes(primitiveHeader(LONG_STR), 2, 0, 0, 0, 97) -> metadata(Seq.empty, 2),
+      bytes(primitiveHeader(DECIMAL16), 0) -> emptyMetadata,
+      // A length that does not fit in a signed 32-bit integer.
+      bytes(primitiveHeader(BINARY), 0xfc, 0xff, 0xff, 0xff) -> emptyMetadata,
+      bytes(primitiveHeader(LONG_STR), 0xfc, 0xff, 0xff, 0xff) -> emptyMetadata,
+      // Decimal scale 39, and ten digits in a DECIMAL4.
+      decimal("1", 39, DECIMAL16, 16) -> emptyMetadata,
+      decimal("1000000000", 0, DECIMAL4, 4) -> emptyMetadata,
+      // Containers whose child is truncated, uses a key the dictionary lacks, or lies outside the
+      // value, and containers whose offset or field count does not fit in a signed 32-bit integer.
+      array(Seq(bytes(primitiveHeader(INT8), 0))) -> emptyMetadata,
+      obj(Seq(0 -> nullValue)) -> emptyMetadata,
+      bytes(arrayHeader(false, 1), 1, 5, 6, 0) -> emptyMetadata,
+      bytes(arrayHeader(false, 4), 1, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0) -> emptyMetadata,
+      bytes(objectHeader(true, 2, 2), 0xff, 0xff, 0xff, 0xff) -> emptyMetadata,
+      // Metadata that is truncated, declares a key without offsets or more key bytes than it has,
+      // has decreasing offsets, or declares a dictionary larger than itself.
+      integer(1) -> bytes(1),
+      trueValue -> bytes(VERSION, 1, 0),
+      obj(Seq(0 -> nullValue)) -> bytes(1, 1, 0),
+      obj(Seq(0 -> nullValue)) -> bytes(1, 1, 0, 2),
+      obj(Seq(0 -> nullValue)) -> bytes(1, 1, 0, 2, 97),
+      obj(Seq(0 -> nullValue, 1 -> nullValue)) -> bytes(1, 2, 0, 2, 1, 97, 98),
+      integer(1) -> bytes(0x41, 0, 4),
+      integer(1) -> bytes(0xc1, 0xff, 0xff, 0xff, 0xff)) ++
+      // Dictionary offsets [0, 2, 1, 3] decrease and [0, 4, 2, 3] exceed the last offset.
+      // [0, 4, 4, 3] would reach the key comparison with an out-of-range slice if the bound were
+      // not checked.
+      Seq(bytes(VERSION, 3, 0, 2, 1, 3), bytes(VERSION, 3, 0, 4, 2, 3),
+        bytes(VERSION, 3, 0, 4, 4, 3)).map { offsets =>
+        obj(Seq(0 -> integer(1), 1 -> integer(2), 2 -> integer(3))) -> (offsets ++ utf8("abc"))
+      }
+    malformed.zipWithIndex.foreach { case ((value, dictionaryBytes), index) =>
+      withClue(s"malformed case $index: ") {
+        checkCanonicalError(value, dictionaryBytes, "MALFORMED_VARIANT")
+      }
     }
   }
 
   test("canonicalize_variant duplicate keys") {
     // Both fields reference the dictionary key "a".
-    val input = new VariantVal(
-      Array[Byte](objectHeader(false, 1, 1), 2, 0, 0, 0, 2, 4,
-        primitiveHeader(INT1), 1, primitiveHeader(INT1), 2),
-      Array[Byte](VERSION, 1, 0, 1, 'a'.toByte))
-    checkErrorInExpression[SparkRuntimeException](
-      CanonicalizeVariant(BoundReference(0, VariantType, nullable = true)),
-      InternalRow(input),
-      "VARIANT_DUPLICATE_KEY",
-      Map("key" -> "a"))
+    checkCanonicalError(obj(Seq(0 -> integer(1), 0 -> integer(2))), dictionary("a"),
+      "VARIANT_DUPLICATE_KEY", Map("key" -> "a"))
+    // Two dictionary entries with the same name collide as well, whether or not the rebuild has to
+    // sort the fields.
+    Seq(Seq(0, 2, 1), Seq(1, 0, 2)).foreach { ids =>
+      checkCanonicalError(
+        obj(ids.zipWithIndex.map { case (id, index) => id -> integer(index + 1) }),
+        dictionary("a", "b", "a"), "VARIANT_DUPLICATE_KEY", Map("key" -> "a"))
+    }
   }
 
   test("canonicalize_variant size limit") {
@@ -1764,6 +2391,44 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       InternalRow(new VariantVal(nested, Array[Byte](VERSION, 0, 0))),
       "VARIANT_CONSTRUCTOR_SIZE_LIMIT",
       Map("sizeLimit" -> "16 MiB"))
+  }
+
+  test("canonicalize_variant unsupported primitive types") {
+    // Both 17 and the largest primitive type id are unsupported. A non-minimal metadata width
+    // forces a rebuild before the unknown type is read; the error is the same either way.
+    for (typeInfo <- Seq(17, TYPE_INFO_MASK); offsetSize <- Seq(1, 2)) {
+      val unknown = bytes(primitiveHeader(typeInfo))
+      val inputs = Seq(
+        ("root", unknown, metadata(Seq.empty, offsetSize)),
+        ("array", array(Seq(integer(1), unknown)), metadata(Seq.empty, offsetSize)),
+        ("object", obj(Seq(0 -> integer(1), 1 -> unknown)),
+          metadata(Seq(utf8("a"), utf8("b")), offsetSize)))
+      inputs.foreach { case (name, value, dictionaryBytes) =>
+        withClue(s"$name, typeInfo=$typeInfo, offsetSize=$offsetSize: ") {
+          checkCanonicalError(value, dictionaryBytes, "UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT",
+            Map("id" -> typeInfo.toString))
+        }
+      }
+    }
+  }
+
+  test("canonicalize_variant error precedence with two defects") {
+    val unknown = bytes(primitiveHeader(17))
+    val truncatedInt8 = bytes(primitiveHeader(INT8), 0)
+    val unknownType = Map("id" -> "17")
+    // The first defect in element order wins.
+    checkCanonicalError(array(Seq(unknown, truncatedInt8)), emptyMetadata,
+      "UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT", unknownType)
+    // An unknown type is reported before a later field id that the dictionary lacks.
+    checkCanonicalError(array(Seq(unknown, obj(Seq(0 -> nullValue)))), emptyMetadata,
+      "UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT", unknownType)
+    // A duplicate key in the first element is reported before the truncated second element.
+    checkCanonicalError(
+      array(Seq(obj(Seq(0 -> integer(1), 0 -> integer(2))), truncatedInt8)), dictionary("a"),
+      "VARIANT_DUPLICATE_KEY", Map("key" -> "a"))
+    // Fields are rebuilt in key order ("a" before "b"), so the error of "a" wins.
+    checkCanonicalError(obj(Seq(0 -> truncatedInt8, 1 -> unknown)), dictionary("b", "a"),
+      "UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT", unknownType)
   }
 
   test("variant_delete") {
