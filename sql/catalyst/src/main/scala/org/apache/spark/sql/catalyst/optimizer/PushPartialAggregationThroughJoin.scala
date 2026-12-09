@@ -309,7 +309,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       leftKeys: Seq[Expression],
       rightKeys: Seq[Expression],
       join: Join,
-      blockedSides: Set[LogicalPlan]): LogicalPlan = {
+      blockedSides: Set[LogicalPlan],
+      dppProtectedSides: Set[LogicalPlan]): LogicalPlan = {
     val projectList = projectListOpt.getOrElse(join.output)
     val joinConditionRefs = join.condition.map(_.references.toSeq).getOrElse(Nil)
     val (leftProjectList, rightProjectList, remainingProjectList) =
@@ -465,9 +466,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       (!pushLeft && leftProjectList.exists(_.isInstanceOf[Alias])) ||
         (!pushRight && rightProjectList.exists(_.isInstanceOf[Alias]))
     val newJoin = join.copy(left = newLeft, right = newRight, condition = newCond)
-    // Conservative PartialAggregate stats keep child rowCount while widening buffer columns;
-    // do not push if doing so would demote an expanding BroadcastHashJoin to SortMergeJoin.
-    if (canPlanAsBroadcastHashJoin(join, conf) && !canPlanAsBroadcastHashJoin(newJoin, conf)) {
+    if (!preservesBroadcastPlan(join, newJoin, dppProtectedSides)) {
       return agg
     }
     val baseMergeChild = if (needsPostProject) {
@@ -565,9 +564,32 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     agg.copy(aggregateExpressions = newAggExprs, child = mergeChild)
   }
 
+  // Conservative PartialAggregate stats keep child rowCount while sizing the output schema, which
+  // can either widen a side past `autoBroadcastJoinThreshold` (demoting BroadcastHashJoin to
+  // SortMergeJoin) or narrow a wide probe side below a DPP-protected build side (flipping which
+  // side is broadcast and breaking DPP broadcast reuse). Reject the rewrite in either case.
+  private def preservesBroadcastPlan(
+      oldJoin: Join,
+      newJoin: Join,
+      dppProtectedSides: Set[LogicalPlan]): Boolean = {
+    getBroadcastHashJoinBuildSide(oldJoin, conf) match {
+      case None => true
+      case Some(oldBuildSide) =>
+        getBroadcastHashJoinBuildSide(newJoin, conf) match {
+          case None => false
+          case Some(newBuildSide) if newBuildSide != oldBuildSide =>
+            val oldBuildPlan = if (oldBuildSide == BuildLeft) oldJoin.left else oldJoin.right
+            !dppProtectedSides.contains(oldBuildPlan.canonicalized)
+          case _ => true
+        }
+    }
+  }
+
   /** None if neither side of `join` has a beneficial partial dedup, to avoid a no-op rebuild. */
   private def deduplicateJoinChildren(
-      join: Join, blockedSides: Set[LogicalPlan]): Option[Join] = {
+      join: Join,
+      blockedSides: Set[LogicalPlan],
+      dppProtectedSides: Set[LogicalPlan]): Option[Join] = {
     val newLeft =
       if (blockedSides.contains(join.left.canonicalized)) None else tryPartialDeduplicate(join.left)
     val newRight =
@@ -579,7 +601,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     if (newLeft.isEmpty && newRight.isEmpty) {
       None
     } else {
-      Some(join.copy(left = newLeft.getOrElse(join.left), right = newRight.getOrElse(join.right)))
+      val newJoin =
+        join.copy(left = newLeft.getOrElse(join.left), right = newRight.getOrElse(join.right))
+      if (preservesBroadcastPlan(join, newJoin, dppProtectedSides)) Some(newJoin) else None
     }
   }
 
@@ -588,11 +612,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       aggExprs: Seq[AggregateExpression],
       join: Join,
       projectListOpt: Option[Seq[NamedExpression]],
-      blockedSides: Set[LogicalPlan]): Option[LogicalPlan] = {
+      blockedSides: Set[LogicalPlan],
+      dppProtectedSides: Set[LogicalPlan]): Option[LogicalPlan] = {
     join.joinType match {
       case Inner | LeftOuter | RightOuter | FullOuter | Cross
           if join.condition.forall(_.deterministic) && aggExprs.forall(_.isDistinct) =>
-        val newPlan = deduplicateJoinChildren(join, blockedSides) match {
+        val newPlan = deduplicateJoinChildren(join, blockedSides, dppProtectedSides) match {
           case Some(newJoin) =>
             agg.copy(child = projectListOpt.map(Project(_, newJoin)).getOrElse(newJoin))
           case None => agg
@@ -607,7 +632,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       aggExprs: Seq[AggregateExpression],
       join: Join,
       projectListOpt: Option[Seq[NamedExpression]],
-      blockedSides: Set[LogicalPlan]): Option[LogicalPlan] = {
+      blockedSides: Set[LogicalPlan],
+      dppProtectedSides: Set[LogicalPlan]): Option[LogicalPlan] = {
     join match {
       case ExtractEquiJoinKeys(Inner, leftKeys, rightKeys, None, _, _, _, _)
           if join.condition.forall(_.deterministic) &&
@@ -615,48 +641,26 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
             aggExprs.forall(isPushableAggExpr) =>
         Some(pushAggThroughJoin(agg, aggExprs, projectListOpt, leftKeys, rightKeys, join,
-          blockedSides))
+          blockedSides, dppProtectedSides))
       case _ => None
     }
   }
 
-  /**
-   * Sides that [[repeatedJoinChildren]] would block, but do not need to be: every occurrence of
-   * the side as a join child, *in that role* (left or right), has the exact same immediate context
-   * -- either wrapped by the same (canonicalized) [[Aggregate]] over a [[JoinWithOptionalProject]],
-   * or, consistently, not wrapped by a matching `Aggregate` at all (e.g. a CTE referencing the same
-   * `Aggregate(Join(...))` twice in a self-join: from the outer join's perspective both occurrences
-   * are plain, identical `Aggregate` children with no enclosing match of their own). Rewriting
-   * every occurrence the same deterministic way keeps them in sync, so unlike the general case,
-   * this is safe to push. The role (left/right) matters for a self-join of the same canonicalized
-   * side (`T a JOIN T b`): the two occurrences share one map entry, but a differently-aggregated
-   * self-join (e.g. `SUM(a.v), MAX(b.v)`) must still push each side differently and so must not be
-   * marked consistent just because both record the very same enclosing `Aggregate`. A side used
-   * under a matching `Aggregate` in one occurrence but not in another (e.g. `SUM` on one occurrence
-   * and `MAX` on another sharing the same join, or an aggregated vs. a plain branch) disagrees on
-   * that signature, so it keeps more than one distinct value and is correctly left out.
-   */
-  private def consistentlyAggregatedSides(plans: Seq[LogicalPlan]): Set[LogicalPlan] = {
-    val signatures = mutable.Map.empty[LogicalPlan, mutable.Set[Option[(LogicalPlan, Boolean)]]]
-    def record(side: LogicalPlan, signature: Option[(LogicalPlan, Boolean)]): Unit =
-      signatures.getOrElseUpdate(side.canonicalized, mutable.Set.empty) += signature
-    def walk(plan: LogicalPlan): Unit = plan match {
-      case agg @ Aggregate(_, _, JoinWithOptionalProject(_, j), _) =>
-        val canon = agg.canonicalized
-        record(j.left, Some((canon, true)))
-        record(j.right, Some((canon, false)))
-        walk(j.left)
-        walk(j.right)
-      case j: Join =>
-        record(j.left, None)
-        record(j.right, None)
-        walk(j.left)
-        walk(j.right)
-      case other =>
-        other.children.foreach(walk)
-    }
-    plans.foreach(walk)
-    signatures.collect { case (side, sigs) if sigs.size == 1 => side }.toSet
+  // Shared by both the `computeBlockedPlans` dry run and the real rewrite below: the dry run must
+  // recognize exactly the `Aggregate(Join(...))` shapes the real rewrite would touch, or the two
+  // could disagree about which join sides are actually rewritten.
+  private def isEligibleForPush(
+      agg: Aggregate,
+      groupingExps: Seq[Expression],
+      aggExps: Seq[NamedExpression],
+      projectListOpt: Option[Seq[NamedExpression]],
+      j: Join): Boolean = {
+    !agg.isStreaming &&
+      !j.children.exists(_.isInstanceOf[PartialAggregate]) &&
+      isSupportedJoin(j) &&
+      groupingExps.forall(_.deterministic) &&
+      aggExps.forall(_.deterministic) &&
+      projectListOpt.forall(_.forall(_.deterministic))
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = {
@@ -672,16 +676,34 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
 
     val allPlans = plan +: nonDppSubqueryPlans(plan)
-    // A repeated side that disagrees with itself
-    // (`repeatedJoinChildren -- consistentlyAggregatedSides`) needs no descendant closure: every
-    // occurrence grouped under that canonicalized key already shares the exact same internal
-    // structure, so pushing into its descendants the same deterministic way keeps every occurrence
-    // in sync regardless of what happens above it. Only a DPP-frozen broadcast side needs its
-    // descendants closed off too: the frozen snapshot outside `allPlans` can never be rewritten to
-    // match, so nothing inside the rewritable occurrence may change either.
-    val blockedSides =
-      (repeatedJoinChildren(allPlans) -- consistentlyAggregatedSides(allPlans)) ++
-        blockedDescendants(allPlans, dppProtectedBroadcastSides(allPlans))
+    val dppSides = dppProtectedBroadcastSides(allPlans)
+
+    def rewriteAgg(
+        agg: Aggregate,
+        j: Join,
+        projectListOpt: Option[Seq[NamedExpression]],
+        blocked: Set[LogicalPlan]): LogicalPlan = {
+      val aggExprs = collectAggregates(agg)
+      tryPushDistinct(agg, aggExprs, j, projectListOpt, blocked, dppSides)
+        .orElse(tryPushAggThroughJoin(agg, aggExprs, j, projectListOpt, blocked, dppSides))
+        .getOrElse(agg)
+    }
+
+    val blockedSides = computeBlockedPlans(plan, dppSides) {
+      case (agg @ Aggregate(groupingExps, aggExps, JoinWithOptionalProject(projectListOpt, j), _),
+            blocked)
+          if isEligibleForPush(agg, groupingExps, aggExps, projectListOpt, j) =>
+        val rewritten = rewriteAgg(agg, j, projectListOpt, blocked)
+        if (rewritten eq agg) {
+          Some((j, None, None))
+        } else {
+          val newJoin = rewritten.collectFirst { case nj: Join => nj }.get
+          val newLeftOpt = if (newJoin.left ne j.left) Some(newJoin.left) else None
+          val newRightOpt = if (newJoin.right ne j.right) Some(newJoin.right) else None
+          Some((j, newLeftOpt, newRightOpt))
+        }
+      case _ => None
+    }
 
     transformUpSkippingDppBuildPlans(plan, _.containsAllPatterns(AGGREGATE, JOIN), ruleId,
         postProcess = p => CollapseProject(ColumnPruning(p))) {
@@ -690,16 +712,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       // children are checked independently per side in `benefitRatioForSide` /
       // `tryPartialDeduplicate` so an already-unique side does not block pushing the other side.
       case agg @ Aggregate(groupingExps, aggExps, JoinWithOptionalProject(projectListOpt, j), _)
-          if !agg.isStreaming &&
-            !j.children.exists(_.isInstanceOf[PartialAggregate]) &&
-            isSupportedJoin(j) &&
-            groupingExps.forall(_.deterministic) &&
-            aggExps.forall(_.deterministic) &&
-            projectListOpt.forall(_.forall(_.deterministic)) =>
-        val aggExprs = collectAggregates(agg)
-        tryPushDistinct(agg, aggExprs, j, projectListOpt, blockedSides)
-          .orElse(tryPushAggThroughJoin(agg, aggExprs, j, projectListOpt, blockedSides))
-          .getOrElse(agg)
+          if isEligibleForPush(agg, groupingExps, aggExps, projectListOpt, j) =>
+        rewriteAgg(agg, j, projectListOpt, blockedSides)
     }
   }
 }

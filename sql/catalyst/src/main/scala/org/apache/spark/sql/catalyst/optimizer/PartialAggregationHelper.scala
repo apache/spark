@@ -25,7 +25,9 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.planning.ExtractSingleColumnNullAwareAntiJoin
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
+import org.apache.spark.sql.catalyst.plans.{LeftSemiOrAnti, QueryPlan}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.{RuleId, UnknownRuleId}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DYNAMIC_PRUNING_SUBQUERY, PLAN_EXPRESSION}
@@ -66,7 +68,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    * full-row dedup [[PartialAggregate]] (see [[tryPartialDeduplicate]]).
    */
   def isAlreadyDeduplicated(plan: LogicalPlan): Boolean = plan match {
-    case _: Aggregate | _: PartialAggregate => true
+    case _: Aggregate | _: PartialAggregate | Project(_, _: PartialAggregate) => true
     case _ => plan.distinctKeys.nonEmpty
   }
 
@@ -258,28 +260,85 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
   }
 
   /**
-   * Canonicalized plans that occur as the left or right child of a [[Join]] more than once across
-   * `plans` (typically the main plan plus [[nonDppSubqueryPlans]]). A rule that can reshape a join
-   * side must never touch any of these: reshaping only one occurrence would make that occurrence
-   * diverge from the others, breaking `ReuseExchange` (which matches by canonicalized/structural
-   * equality) for all of them. Conservative: it does not try to prove that every occurrence would
-   * be reshaped identically, it simply leaves every repeated side alone.
+   * Canonical key identifying an `Exchange` that physical planning places directly over `plan`:
+   * broadcast (`HashedRelationBroadcastMode(keys)`) vs. shuffle (`HashPartitioning(keys)`).
    */
-  def repeatedJoinChildren(plans: Seq[LogicalPlan]): Set[LogicalPlan] = {
-    if (!conf.exchangeReuseEnabled) {
-      return Set.empty
+  private case class ExchangeKey(
+      isBroadcast: Boolean,
+      plan: LogicalPlan,
+      keys: Seq[Expression])
+
+  private def makeExchangeKey(
+      isBroadcast: Boolean,
+      child: LogicalPlan,
+      keys: Seq[Expression]): ExchangeKey = {
+    ExchangeKey(
+      isBroadcast,
+      child.canonicalized,
+      keys.map(QueryPlan.normalizeExpressions(_, child.output)))
+  }
+
+  private def joinExchangeKeys(j: Join): (Option[ExchangeKey], Option[ExchangeKey]) = {
+    getBroadcastHashJoinBuildSide(j, conf) match {
+      case Some(buildSide) =>
+        // BroadcastHashJoin: only the build side gets a BroadcastExchange; the streamed (probe)
+        // side has no Exchange at all and cannot share one with another operator.
+        val (leftKeys, rightKeys) = j match {
+          case ExtractEquiJoinKeys(_, lk, rk, _, _, _, _, _) => (lk, rk)
+          case _ => (Nil, Nil)
+        }
+        buildSide match {
+          case BuildLeft => (Some(makeExchangeKey(isBroadcast = true, j.left, leftKeys)), None)
+          case BuildRight => (None, Some(makeExchangeKey(isBroadcast = true, j.right, rightKeys)))
+        }
+      case None =>
+        j match {
+          case ExtractEquiJoinKeys(_, lk, rk, _, _, _, _, _) =>
+            (Some(makeExchangeKey(isBroadcast = false, j.left, lk)),
+              Some(makeExchangeKey(isBroadcast = false, j.right, rk)))
+          case Join(_, right, LeftSemiOrAnti(_), _, _) =>
+            // Non-equi LeftSemi/LeftAnti is planned as BroadcastNestedLoopJoin building right.
+            (None, Some(makeExchangeKey(isBroadcast = true, right, Nil)))
+          case _ =>
+            (None, None)
+        }
     }
-    plans.flatMap(_.collect { case j: Join => Seq(j.left, j.right) }).flatten
-      .groupBy(_.canonicalized)
-      .collect { case (c, occurrences) if occurrences.size > 1 => c }
-      .toSet
+  }
+
+  // Whether `a` is planned without a pre-shuffle partial phase, placing a ShuffleExchange
+  // directly over `a.child` on `a.groupingExpressions`.
+  private def hasDirectShuffleExchange(a: Aggregate): Boolean = {
+    if (a.groupingExpressions.isEmpty) {
+      return false
+    }
+    val aggExprs = a.aggregateExpressions.flatMap(_.collect { case ae: AggregateExpression => ae })
+    val allPythonUdafs =
+      aggExprs.nonEmpty && aggExprs.forall(_.aggregateFunction.isInstanceOf[PythonUDAF])
+    val hasSessionWindow = a.groupingExpressions.exists {
+      case n: NamedExpression => n.metadata.contains(SessionWindow.marker)
+      case _ => false
+    }
+    val bypassedPartial = conf.bypassPartialAggregation &&
+      !aggExprs.exists(_.isDistinct) &&
+      !hasSessionWindow
+    allPythonUdafs || bypassedPartial
+  }
+
+  private def forEachNonDppSubquery(plan: LogicalPlan)(f: LogicalPlan => Unit): Unit = {
+    if (plan.containsPattern(PLAN_EXPRESSION)) {
+      plan.expressions.filter(_.containsPattern(PLAN_EXPRESSION)).foreach(_.foreach {
+        case _: DynamicPruningSubquery =>
+        case e: PlanExpression[LogicalPlan @unchecked] => f(e.plan)
+        case _ =>
+      })
+    }
   }
 
   /**
-   * Closes `blocked` over every descendant of each of its members, anywhere in `plans`: once a
-   * plan is blocked, nothing inside it may be rewritten either, since rewriting an inner node
-   * would still change the outer blocked plan's canonicalized form (e.g. a dynamic-partition-
-   * pruning-protected broadcast side that is itself an `Aggregate(Join(...))`).
+   * Closes `blocked` over every descendant of each of its members, including the plans of any
+   * non-DPP subquery expressions hosted on those descendants: once a plan is blocked (for either
+   * DPP broadcast reuse or `ReuseExchange`), nothing inside it may be rewritten either, since
+   * rewriting a child or embedded subquery would change the blocked plan's canonicalized form.
    */
   def blockedDescendants(plans: Seq[LogicalPlan], blocked: Set[LogicalPlan]): Set[LogicalPlan] = {
     if (blocked.isEmpty) {
@@ -291,10 +350,98 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       if (isBlocked) {
         result += plan.canonicalized
       }
+      forEachNonDppSubquery(plan)(walk(_, isBlocked))
       plan.children.foreach(walk(_, isBlocked))
     }
     plans.foreach(walk(_, inherited = false))
     result.toSet
+  }
+
+  /**
+   * Computes the set of canonicalized plans that must not be rewritten in order to preserve both
+   * `ReuseExchange` and dynamic partition pruning (DPP) broadcast reuse.
+   *
+   * Every consumer across `root` (and its non-DPP subqueries) that places an `Exchange` directly
+   * over a subtree is keyed by its exact [[ExchangeKey]] `(isBroadcast, child, normKeys)`:
+   *  - BroadcastHashJoin: build side only (the streamed side has no `Exchange`).
+   *  - Shuffle join: both sides with their join keys.
+   *  - `Window` (with non-empty `partitionSpec`) and grouped `Aggregate`s planned without a
+   *    partial phase (all-`PythonUDAF` or `bypassPartialAggregation`): their child with `None`.
+   *
+   * `proposeJoinSides` returns the exact candidate rewritten `(left, right)` children for a
+   * matched node under the current blocked set (`Some(rewritten)` when wrapped, `None` when
+   * unchanged). Any `ExchangeKey` whose consumers disagree (`sigs.size > 1`) blocks its plan, and
+   * all blocked plans (conflicting exchanges plus `dppProtectedSides`) are closed over their
+   * descendants and embedded non-DPP subqueries to a fixed point so bottom-up rewrites cannot
+   * alter a blocked plan's canonical form before its outer consumer checks the block.
+   */
+  protected def computeBlockedPlans(
+      root: LogicalPlan,
+      dppProtectedSides: Set[LogicalPlan])(
+      proposeJoinSides: (LogicalPlan, Set[LogicalPlan]) =>
+        Option[(Join, Option[LogicalPlan], Option[LogicalPlan])]): Set[LogicalPlan] = {
+    if (!conf.exchangeReuseEnabled) {
+      return Set.empty
+    }
+    var blocked = blockedDescendants(Seq(root), dppProtectedSides)
+    var converged = false
+    while (!converged) {
+      val consumers = mutable.HashMap.empty[ExchangeKey, mutable.Set[Option[LogicalPlan]]]
+      def record(keyOpt: Option[ExchangeKey], sig: Option[LogicalPlan]): Unit = {
+        keyOpt.foreach { k =>
+          consumers.getOrElseUpdate(k, mutable.Set.empty) += sig
+        }
+      }
+      def walk(p: LogicalPlan): Unit = {
+        forEachNonDppSubquery(p)(walk)
+        proposeJoinSides(p, blocked) match {
+          case Some((j, newLeftOpt, newRightOpt)) =>
+            val (leftKey, rightKey) = joinExchangeKeys(j)
+            record(leftKey, newLeftOpt.map(_.canonicalized))
+            record(rightKey, newRightOpt.map(_.canonicalized))
+            // Walk subqueries hosted on an intermediate Project or the Join itself.
+            if (p.children.headOption.exists(_ ne j)) {
+              forEachNonDppSubquery(p.children.head)(walk)
+            }
+            if (p ne j) {
+              forEachNonDppSubquery(j)(walk)
+            }
+            p match {
+              case a: Aggregate if hasDirectShuffleExchange(a) =>
+                record(
+                  Some(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions)), None)
+              case _ =>
+            }
+            walk(j.left)
+            walk(j.right)
+          case None =>
+            p match {
+              case j: Join =>
+                val (leftKey, rightKey) = joinExchangeKeys(j)
+                record(leftKey, None)
+                record(rightKey, None)
+              case w: Window if w.partitionSpec.nonEmpty =>
+                record(Some(makeExchangeKey(isBroadcast = false, w.child, w.partitionSpec)), None)
+              case a: Aggregate if hasDirectShuffleExchange(a) =>
+                record(
+                  Some(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions)), None)
+              case _ =>
+            }
+            p.children.foreach(walk)
+        }
+      }
+      walk(root)
+
+      val added = consumers.collect {
+        case (key, sigs) if sigs.size > 1 && !blocked.contains(key.plan) => key.plan
+      }.toSet
+      if (added.isEmpty) {
+        converged = true
+      } else {
+        blocked = blocked ++ blockedDescendants(Seq(root), added)
+      }
+    }
+    blocked
   }
 
   // `plan` without any top-level DPP filter conjuncts, e.g. after `PushDownPredicates` /

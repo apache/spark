@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.LeftSemiOrAnti
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan, Subquery}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -32,6 +33,12 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.LEFT_SEMI_OR_ANTI_JOIN
 object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
   with PartialAggregationHelper {
 
+  // Shared by both the `computeBlockedPlans` dry run and the real rewrite below: the dry run must
+  // recognize exactly the `Join` shapes the real rewrite would touch, or the two could disagree
+  // about which right sides are actually deduplicated.
+  private def isEligibleForDedup(j: Join, condition: Option[Expression]): Boolean =
+    !j.isStreaming && condition.forall(_.deterministic) && !canPlanAsBroadcastHashJoin(j, conf)
+
   def apply(plan: LogicalPlan): LogicalPlan = {
     if (!conf.partialAggregationOptimizationEnabled || plan.isInstanceOf[Subquery]) {
       // See the matching check in `PushPartialAggregationThroughJoin.apply`: defer to the
@@ -41,17 +48,17 @@ object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
     }
 
     val allPlans = plan +: nonDppSubqueryPlans(plan)
-    // See the matching comment in `PushPartialAggregationThroughJoin.apply`: a repeated `right`
-    // is already blocked directly by `repeatedJoinChildren` without needing descendant closure,
-    // since this rule only ever wraps `right` itself, never reaches into its descendants.
-    val blockedSides = repeatedJoinChildren(allPlans) ++
-      blockedDescendants(allPlans, dppProtectedBroadcastSides(allPlans))
+    val dppSides = dppProtectedBroadcastSides(allPlans)
+    val blockedSides = computeBlockedPlans(plan, dppSides) {
+      case (j @ Join(_, right, LeftSemiOrAnti(_), condition, _), blocked)
+          if isEligibleForDedup(j, condition) && !blocked.contains(right.canonicalized) =>
+        Some((j, None, tryPartialDeduplicate(right)))
+      case _ => None
+    }
 
     transformUpSkippingDppBuildPlans(plan, _.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId) {
       case j @ Join(_, right, LeftSemiOrAnti(_), condition, _)
-          if !j.isStreaming && condition.forall(_.deterministic) &&
-            !canPlanAsBroadcastHashJoin(j, conf) &&
-            !blockedSides.contains(right.canonicalized) =>
+          if isEligibleForDedup(j, condition) && !blockedSides.contains(right.canonicalized) =>
         tryPartialDeduplicate(right).map { r =>
           j.copy(right = r)
         }.getOrElse(j)
