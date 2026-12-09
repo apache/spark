@@ -4525,6 +4525,23 @@ abstract class JsonSuite
     }
   }
 
+  test("write BINARY map keys in base64 or with legacy names") {
+    for (legacy <- Seq(false, true); sortKeys <- Seq(false, true)) {
+      withSQLConf(SQLConf.LEGACY_JSON_BINARY_MAP_KEY_TO_STRING.key -> legacy.toString) {
+        withTempPath { path =>
+          spark.sql("SELECT map(X'CAFE', X'CAFE') AS m")
+            .write.option("sortKeys", sortKeys.toString).json(path.getCanonicalPath)
+          val json = spark.read.text(path.getCanonicalPath).head().getString(0)
+          if (legacy) {
+            assert(json.matches("""[{]"m":[{]"\[B@[0-9a-f]+":"yv4="[}][}]"""))
+          } else {
+            assert(json === """{"m":{"yv4=":"yv4="}}""")
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-25159: json schema inference should only trigger one job") {
     withTempPath { path =>
       // This test is to prove that the `JsonInferSchema` does not use `RDD#toLocalIterator` which
