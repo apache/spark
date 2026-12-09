@@ -9042,6 +9042,36 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertDataStructuresEmpty()
   }
 
+  test("pipelined shuffle: peer failure after a group executor goes inactive surfaces " +
+      "PipelinedGroupLostException") {
+    val producerRdd = new MyRDD(sc, 2, Nil)
+    val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+    val consumerRdd = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
+    submit(consumerRdd, Array(0, 1))
+    val producerTs = taskSets.head
+    val consumerTs =
+      taskSets.find(ts => scheduler.stageIdToStage(ts.stageId).rdd eq consumerRdd).get
+
+    // Record that consumer task 0 launched on exec1 and producer task 0 launched on exec0.
+    runEvent(BeginEvent(producerTs.tasks(0),
+      new TaskInfo(0, 0, 0, 0, 0L, "exec0", "host0", TaskLocality.ANY, false)))
+    runEvent(BeginEvent(consumerTs.tasks(0),
+      new TaskInfo(1, 0, 0, 0, 0L, "exec1", "host1", TaskLocality.ANY, false)))
+
+    // exec1 goes inactive before ExecutorLostFailure arrives, and producer on exec0 fails first on
+    // its broken streaming connection.
+    taskScheduler.executorDecommission("exec1", ExecutorDecommissionInfo("lost", None))
+    try {
+      failed(producerTs, "Connection reset by peer")
+      assert(failure.isInstanceOf[PipelinedGroupLostException],
+        s"expected PipelinedGroupLostException when a group executor is lost, got: $failure")
+    } finally {
+      taskScheduler.executorsPendingDecommission.clear()
+    }
+    sc.listenerBus.waitUntilEmpty(10000)
+    assertDataStructuresEmpty()
+  }
+
   test("pipelined shuffle: a multi-producer consumer's buffered successes are dropped when one " +
       "producer fails (no stale replay via a sibling)") {
     // Group-atomic drop across MULTIPLE producers. Consumer C reads TWO pipelined producers P1 and

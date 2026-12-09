@@ -2549,6 +2549,7 @@ private[spark] class DAGScheduler(
   }
 
   private[scheduler] def handleBeginEvent(task: Task[_], taskInfo: TaskInfo): Unit = {
+    stageIdToStage.get(task.stageId).foreach(_.launchedExecutorIds += taskInfo.executorId)
     listenerBus.post(SparkListenerTaskStart(task.stageId, task.stageAttemptId, taskInfo))
   }
 
@@ -5327,11 +5328,13 @@ private[spark] class DAGScheduler(
           st
       }.getOrElse {
         val message = s"Job aborted due to stage failure: $reason"
-        exception match {
-          case Some(e: PipelinedGroupLostException) =>
-            new PipelinedGroupLostException(message, e)
-          case _ =>
-            new SparkException(message, cause = exception.orNull)
+        val groupLost = exception.exists(_.isInstanceOf[PipelinedGroupLostException]) ||
+          (job.hasPipelinedDependency && isPipelinedGroupMember(failedStage) &&
+            pipelinedGroupHasLostExecutor(job))
+        if (groupLost) {
+          new PipelinedGroupLostException(message, exception.orNull)
+        } else {
+          new SparkException(message, cause = exception.orNull)
         }
       }
       failJobAndIndependentStages(job, finalException)
@@ -5340,6 +5343,34 @@ private[spark] class DAGScheduler(
       logInfo(log"Ignoring failure of ${MDC(FAILED_STAGE, failedStage)} because all jobs " +
         log"depending on it are done")
     }
+  }
+
+  private def isExecutorLostForPipelinedGroup(execId: String): Boolean = {
+    if (SparkContext.isDriver(execId)) {
+      false
+    } else {
+      val schedulerInactive = taskScheduler match {
+        case impl: TaskSchedulerImpl => !impl.isExecutorAlive(execId)
+        case other => other.getExecutorDecommissionState(execId).isDefined
+      }
+      val backendInactive = sc.schedulerBackend match {
+        case client: ExecutorAllocationClient => !client.isExecutorActive(execId)
+        case _ => false
+      }
+      schedulerInactive || backendInactive
+    }
+  }
+
+  private def pipelinedGroupHasLostExecutor(job: ActiveJob): Boolean = {
+    val stageIds = jobIdToStageIds.getOrElse(job.jobId, new HashSet[Int])
+    val stageLost = stageIds.exists { stageId =>
+      stageIdToStage.get(stageId).exists(
+        _.launchedExecutorIds.exists(isExecutorLostForPipelinedGroup))
+    }
+    stageLost || (taskScheduler match {
+      case impl: TaskSchedulerImpl => impl.hasLostExecutorInStages(stageIds)
+      case _ => false
+    })
   }
 
   private def updateStageInfoForPushBasedShuffle(stage: Stage): Unit = {

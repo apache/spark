@@ -1264,6 +1264,18 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
           eventually(timeout(10.seconds)) {
             assert(sc.statusTracker.getExecutorInfos.map(_.numRunningTasks()).sum <= 1)
           }
+
+          // While the cancelled UDF still holds 1 of the 4 slots, a new 4-slot collect in another
+          // job group must not be admitted onto 3 cores and stall; it falls back to ordinary
+          // shuffle on the 3 free cores and finishes promptly.
+          val whileHeld = spark.range(0, 500, 1, 2).repartition(2, $"id")
+          val whileHeldFuture = pool.submit(new Callable[Array[Long]] {
+            override def call(): Array[Long] = whileHeld.collect().map(_.longValue()).sorted
+          })
+          assert(whileHeldFuture.get(15, TimeUnit.SECONDS).sameElements(0L until 500L))
+          sc.listenerBus.waitUntilEmpty(30000)
+          assert(succeededExchanges.nonEmpty && !succeededExchanges.exists(_.pipelined))
+
           Files.createFile(Path.of(releaseReader))
           eventually(timeout(10.seconds)) {
             assert(sc.statusTracker.getExecutorInfos.map(_.numRunningTasks()).sum == 0)
@@ -1285,7 +1297,10 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
   }
 
   test("executor loss and shuffle fetch failure fall back to ordinary shuffle") {
-    withCluster(2) { spark =>
+    val backpressureConf = Map(
+      config.STREAMING_SHUFFLE_READER_MAX_MEMORY.key -> "65536",
+      config.STREAMING_SHUFFLE_WRITER_MAX_MEMORY.key -> "262144")
+    withCluster(2, backpressureConf) { spark =>
       withTempDir { dir =>
         import spark.implicits._
         val sc = spark.sparkContext
@@ -1330,31 +1345,37 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
             e.getMessage.getFormattedMessage.contains("executor loss or shuffle fetch failure")
         })
 
-        // 2. Losing an executor mid-stream falls back to ordinary shuffle and finishes on the
-        // surviving executor.
+        // 2. Losing an executor while producers are actively blocked on backpressure (so surviving
+        // peers observe broken streaming connections before ExecutorLostFailure arrives) still
+        // falls back to ordinary shuffle and finishes on the surviving executor.
         val execMarker = dir.toPath.resolve("running-executor").toString
-        val holdForKill = udf { id: Long =>
+        val payload = "y" * 4096
+        val holdForKill = udf { (id: Long, s: String) =>
+          val tc = TaskContext.get()
           val execId = SparkEnv.get.executorId
-          if (id == 0 && !Files.exists(Path.of(execMarker))) {
+          if (tc.partitionId() == 0 && !Files.exists(Path.of(execMarker))) {
             Files.writeString(Path.of(execMarker), execId)
             val deadline = 60.seconds.fromNow
             while (deadline.hasTimeLeft()) {
               Thread.sleep(50)
             }
           }
-          id
+          id + (s.length - 4096)
         }.asNondeterministic()
 
-        val lossDf = spark.range(0, 400, 1, 2)
+        val lossDf = spark.range(0, 20000, 1, 2)
+          .select($"id", org.apache.spark.sql.functions.lit(payload).as("p"))
           .repartition(2, $"id")
-          .select(holdForKill($"id"))
+          .select(holdForKill($"id", $"p"))
         val pool = Executors.newSingleThreadExecutor()
         try {
           val killer = pool.submit(new Runnable {
             override def run(): Unit = {
               eventually(timeout(60.seconds)) {
                 assert(Files.exists(Path.of(execMarker)))
+                assert(sc.statusTracker.getExecutorInfos.map(_.numRunningTasks()).sum >= 3)
               }
+              Thread.sleep(250)
               val victim = Files.readString(Path.of(execMarker)).trim
               assert(sc.killExecutor(victim))
             }
@@ -1368,7 +1389,7 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
             lossRows = lossDf.collect().map(_.getLong(0)).sorted
           }
           killer.get(60, TimeUnit.SECONDS)
-          assert(lossRows.sameElements(0L until 400L))
+          assert(lossRows.sameElements(0L until 20000L))
           sc.listenerBus.waitUntilEmpty(30000)
           assert(lastExchanges.nonEmpty && !lastExchanges.exists(_.pipelined))
           assert(!lastExchanges.map(_.shuffleId).exists(tracker.containsShuffle))
