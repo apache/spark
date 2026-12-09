@@ -19,17 +19,21 @@ package org.apache.spark.sql.execution.python
 
 import java.io.{File, FileWriter}
 
+import scala.collection.mutable.ArrayBuffer
+
 import org.apache.spark.api.python.PythonException
 import org.apache.spark.api.python.PythonUtils
 import org.apache.spark.sql.{AnalysisException, IntegratedUDFTestUtils, Row}
-import org.apache.spark.sql.execution.{FilterExec, LimitExec}
+import org.apache.spark.sql.connector.write.RequiresDistributionAndOrdering
+import org.apache.spark.sql.execution.{FilterExec, LimitExec, QueryExecution, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.DataSourceManager
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation}
+import org.apache.spark.sql.execution.datasources.v2.{AppendDataExec, BatchScanExec, DataSourceV2ScanRelation, PackScanPartitionsExec}
 import org.apache.spark.sql.execution.datasources.v2.python.PythonScan
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.util.Utils
 
 abstract class PythonDataSourceSuiteBase
@@ -48,6 +52,8 @@ abstract class PythonDataSourceSuiteBase
       |        yield (2, partition.value)
       |""".stripMargin
   protected val staticSourceName = "custom_source"
+  // A static data source that implements `lookupReader()` but not `reader()`.
+  protected val staticLookupOnlySourceName = "custom_lookup_only_source"
   protected var tempDir: File = _
 
   override def beforeAll(): Unit = {
@@ -77,6 +83,24 @@ abstract class PythonDataSourceSuiteBase
     assert(packageDir.mkdir())
     Utils.tryWithResource(
       new FileWriter(new File(packageDir, "__init__.py")))(_.write(dataSourceScript))
+    val lookupOnlyPackageDir = new File(tempDir, "pyspark_mylookuponlysource")
+    assert(lookupOnlyPackageDir.mkdir())
+    Utils.tryWithResource(new FileWriter(new File(lookupOnlyPackageDir, "__init__.py")))(
+      _.write(
+        s"""
+           |from pyspark.sql.datasource import DataSource
+           |
+           |class DefaultSource(DataSource):
+           |    def schema(self) -> str:
+           |        return "id BIGINT"
+           |
+           |    def lookupReader(self, schema):
+           |        raise NotImplementedError
+           |
+           |    @classmethod
+           |    def name(cls):
+           |        return "$staticLookupOnlySourceName"
+           |""".stripMargin))
     // So Spark Session initialization can lookup this temporary directory.
     DataSourceManager.dataSourceBuilders = None
     PythonUtils.additionalTestingPath = Some(tempDir.toString)
@@ -169,6 +193,36 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
       case _ => fail(s"Plan did not match the expected pattern. Actual plan:\n$plan")
     }
     checkAnswer(df, Seq(Row(0, 0), Row(0, 1), Row(1, 0), Row(1, 1), Row(2, 0), Row(2, 1)))
+  }
+
+  test("SPARK-60265: scan partition packing groups Python data source partitions by count") {
+    assume(shouldTestPandasUDFs)
+    val dataSourceScript =
+      s"""
+        |from pyspark.sql.datasource import DataSource
+        |$simpleDataSourceReaderScript
+        |
+        |class $dataSourceName(DataSource):
+        |    def reader(self, schema):
+        |        return SimpleDataSourceReader()
+        |""".stripMargin
+    spark.dataSource.registerPython(dataSourceName, createUserDefinedPythonDataSource(
+      name = dataSourceName, pythonScript = dataSourceScript))
+    // Python partitions report no size, so packing groups them only under the count cap.
+    Seq(None -> 2, Some(1) -> 1).foreach { case (maxPartitionNum, numPartitions) =>
+      val conf = Seq(SQLConf.V2_SCAN_PARTITION_PACKING_ENABLED.key -> "true") ++
+        maxPartitionNum.map(SQLConf.V2_SCAN_PARTITION_PACKING_MAX_PARTITION_NUM.key -> _.toString)
+      withSQLConf(conf: _*) {
+        val df = spark.read.format(dataSourceName).schema("id INT, partition INT").load()
+          .repartition(2)
+        val node = collectFirst(df.queryExecution.executedPlan) {
+          case p: PackScanPartitionsExec => p
+        }.get
+        assert(collectFirst(node) { case s: BatchScanExec => s.scan }.get.isInstanceOf[PythonScan])
+        assert(node.execute().getNumPartitions == numPartitions)
+        checkAnswer(df, Seq(Row(0, 0), Row(0, 1), Row(1, 0), Row(1, 1), Row(2, 0), Row(2, 1)))
+      }
+    }
   }
 
   test("simple data source with string schema") {
@@ -988,6 +1042,139 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
         df.write.format(dataSourceName).mode("append").save(path)
         val df2 = spark.read.json(path)
         checkAnswer(df, df2)
+      }
+    }
+  }
+
+  private def writeRequirementsDataSourceScript(requirements: String): String =
+    s"""
+       |import json
+       |import os
+       |from pyspark import TaskContext
+       |from pyspark.sql.datasource import (
+       |    ClusteredDistribution,
+       |    DataSource,
+       |    DataSourceWriter,
+       |    SortDirection,
+       |    SortOrder,
+       |    WriterCommitMessage,
+       |)
+       |
+       |class SimpleDataSourceWriter(DataSourceWriter):
+       |    def __init__(self, options):
+       |        self.options = options
+       |
+       |$requirements
+       |
+       |    def write(self, iterator):
+       |        path = self.options.get("path")
+       |        assert path is not None
+       |        output = os.path.join(path, f"{TaskContext.get().partitionId()}.json")
+       |        with open(output, "w") as file:
+       |            for row in iterator:
+       |                file.write(json.dumps(row.asDict()) + "\\n")
+       |        return WriterCommitMessage()
+       |
+       |class SimpleDataSource(DataSource):
+       |    def writer(self, schema, overwrite):
+       |        return SimpleDataSourceWriter(self.options)
+       |""".stripMargin
+
+  /** Runs `f` and returns the executed plans of the queries it ran. */
+  private def executedPlans(f: => Unit): Seq[SparkPlan] = {
+    val plans = ArrayBuffer.empty[SparkPlan]
+    val listener = new QueryExecutionListener {
+      override def onSuccess(funcName: String, qe: QueryExecution, duration: Long): Unit =
+        plans += qe.executedPlan
+      override def onFailure(funcName: String, qe: QueryExecution, exception: Exception): Unit = {}
+    }
+    spark.listenerManager.register(listener)
+    try {
+      f
+      sparkContext.listenerBus.waitUntilEmpty()
+    } finally {
+      spark.listenerManager.unregister(listener)
+    }
+    plans.toSeq
+  }
+
+  /** Runs `check` with the write requirements config unset, then with it set to false. */
+  private def withWriteRequirementsDisabled(check: => Unit): Unit = {
+    assert(!spark.conf.contains(SQLConf.PYTHON_WRITE_DISTRIBUTION_AND_ORDERING_ENABLED.key))
+    check
+    withSQLConf(SQLConf.PYTHON_WRITE_DISTRIBUTION_AND_ORDERING_ENABLED.key -> "false") {
+      check
+    }
+  }
+
+  test("SPARK-61646: write required distribution and ordering") {
+    assume(shouldTestPandasUDFs)
+    val dataSource = createUserDefinedPythonDataSource(
+      dataSourceName,
+      writeRequirementsDataSourceScript(
+        """    def requiredDistribution(self):
+          |        return ClusteredDistribution(clustering=(("id",),))
+          |
+          |    def requiredOrdering(self):
+          |        return [SortOrder(("id",), SortDirection.DESCENDING)]""".stripMargin))
+    spark.dataSource.registerPython(dataSourceName, dataSource)
+
+    withSQLConf(
+      SQLConf.PYTHON_WRITE_DISTRIBUTION_AND_ORDERING_ENABLED.key -> "true",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      withTempDir { dir =>
+        val df = spark.range(0, 10, 1, 3).toDF("id")
+        val plans = executedPlans {
+          df.write.format(dataSourceName).mode("append").save(dir.getAbsolutePath)
+        }.map(_.toString)
+        // The required distribution becomes an exchange and the ordering a sort.
+        assert(plans.exists(p => p.contains("Exchange hashpartitioning(id") &&
+          p.contains("Sort [id") && p.contains("DESC NULLS LAST")),
+          s"expected a hash exchange and a sort in:\n${plans.mkString("\n")}")
+        // The data still round-trips correctly.
+        checkAnswer(spark.read.json(dir.getAbsolutePath), df)
+      }
+    }
+  }
+
+  test("SPARK-61646: write requirements are not requested when disabled") {
+    assume(shouldTestPandasUDFs)
+    val dataSource = createUserDefinedPythonDataSource(
+      dataSourceName, writeRequirementsDataSourceScript(""))
+    spark.dataSource.registerPython(dataSourceName, dataSource)
+
+    withWriteRequirementsDisabled {
+      withTempDir { dir =>
+        val df = spark.range(0, 10, 1, 3).toDF("id")
+        val writes = executedPlans {
+          df.write.format(dataSourceName).mode("append").save(dir.getAbsolutePath)
+        }.flatMap(_.collect { case a: AppendDataExec => a.write })
+        // The planner's requirement handling is skipped entirely, not just given no requirements.
+        assert(writes.nonEmpty)
+        assert(writes.forall(!_.isInstanceOf[RequiresDistributionAndOrdering]), writes)
+        checkAnswer(spark.read.json(dir.getAbsolutePath), df)
+      }
+    }
+  }
+
+  test("SPARK-61646: write requirement methods fail the write when disabled") {
+    assume(shouldTestPandasUDFs)
+    // `requiredDistribution` raises, so the expected error shows it was never called.
+    val dataSource = createUserDefinedPythonDataSource(
+      dataSourceName,
+      writeRequirementsDataSourceScript(
+        """    def requiredDistribution(self):
+          |        raise AssertionError("should not be called")""".stripMargin))
+    spark.dataSource.registerPython(dataSourceName, dataSource)
+
+    withWriteRequirementsDisabled {
+      withTempDir { dir =>
+        val error = intercept[AnalysisException] {
+          spark.range(10).write.format(dataSourceName).mode("append").save(dir.getAbsolutePath)
+        }
+        assert(error.getMessage.contains("DATA_SOURCE_WRITE_REQUIREMENTS_DISABLED"))
+        assert(error.getMessage.contains("implements requiredDistribution()"))
+        assert(dir.listFiles().isEmpty)
       }
     }
   }

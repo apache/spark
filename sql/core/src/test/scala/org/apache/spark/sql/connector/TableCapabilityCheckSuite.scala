@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.connector
 
-import org.apache.spark.SparkUnsupportedOperationException
+import org.apache.spark.{SparkConf, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{AnalysisException, SQLContext}
 import org.apache.spark.sql.catalyst.analysis.{AnalysisTest, NamedRelation}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Literal}
@@ -33,6 +33,7 @@ import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, Exte
   PrepareExternalLookupJoin, TableCapabilityCheck}
 import org.apache.spark.sql.execution.streaming.{Offset, Source}
 import org.apache.spark.sql.execution.streaming.runtime.StreamingRelation
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.StreamSourceProvider
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructType}
@@ -41,6 +42,9 @@ import org.apache.spark.tags.DataSourceV2Test
 
 @DataSourceV2Test
 class TableCapabilityCheckSuite extends AnalysisTest with SharedSparkSession {
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key, "true")
 
   private val emptyMap = CaseInsensitiveStringMap.empty
   private def createStreamingRelation(table: Table, v1Relation: Option[StreamingRelation]) = {
@@ -76,6 +80,22 @@ class TableCapabilityCheckSuite extends AnalysisTest with SharedSparkSession {
       PrepareExternalLookupJoin(relation)
     }
     assert(e.message.contains("does not support batch scan"))
+  }
+
+  test("batch scan: with external lookup joins disabled, a lookup-only table fails the check") {
+    val relation = DataSourceV2Relation.create(
+      CapabilityTable(EXTERNAL_LOOKUP), None, None, emptyMap)
+    withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
+      // So does the placeholder of a lookup-only table that a DataFrame read while external
+      // lookup joins were enabled.
+      Seq(relation, ExternalLookupRelation(relation)).foreach { plan =>
+        val e = intercept[AnalysisException] { TableCapabilityCheck.apply(plan) }
+        assert(e.getCondition === "UNSUPPORTED_FEATURE.TABLE_OPERATION")
+        assert(e.message.contains("does not support batch scan"))
+      }
+    }
+    TableCapabilityCheck.apply(relation)
+    TableCapabilityCheck.apply(ExternalLookupRelation(relation))
   }
 
   test("external lookup relation: a lookup-only table passes the check") {

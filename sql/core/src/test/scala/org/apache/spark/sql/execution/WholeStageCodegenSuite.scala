@@ -1170,11 +1170,14 @@ class WholeStageCodegenSuite extends SharedSparkSession
         assert(cursorTasks(buffered) == 0, "Expected the buffered scan")
       }
 
-      // Nearest joins keep the interpreted scan.
-      val nearest = asOfJoin("inner", "nearest", None)
-      assert(hasAsOfJoin(nearest) && !isGenerated(nearest))
-      checkAnswer(nearest, Seq(Row(1, 5, 7, "b"), Row(1, 11, 10, "c"),
-        Row(2, 12, 8, "d"), Row(3, 3, 9, "e")))
+      // Nearest joins keep the interpreted scan, and take its cursor scan when it is on.
+      withSQLConf(SQLConf.SORT_MERGE_AS_OF_JOIN_CURSOR_SCAN_ENABLED.key -> "true") {
+        val nearest = asOfJoin("inner", "nearest", None)
+        assert(hasAsOfJoin(nearest) && !isGenerated(nearest))
+        checkAnswer(nearest, Seq(Row(1, 5, 7, "b"), Row(1, 11, 10, "c"),
+          Row(2, 12, 8, "d"), Row(3, 3, 9, "e")))
+        assert(cursorTasks(nearest) > 0, "Expected the cursor scan")
+      }
 
       // With the codegen off, the interpreted scan gives the same rows.
       withSQLConf(SQLConf.ENABLE_SORT_MERGE_AS_OF_JOIN_CODEGEN.key -> "false") {
@@ -4094,6 +4097,33 @@ class WholeStageCodegenSuite extends SharedSparkSession
           sql("SELECT count(1) FILTER (WHERE c IS NOT NULL AND y + 1 > 0), max(r) < 1 " +
             "FROM (SELECT x * 2 AS c, y, rand() AS r FROM t)"),
           Row(1, true))
+      }
+    }
+  }
+
+  test("SPARK-62527: a filter checks the columns of a conjunct in the order it mentions them") {
+    // Without `spark.sql.optimizer.evaluateNotNullChecksInOrder`, codegen generates the checks
+    // on z and a just before `z + a > 0`, the first conjunct that reads them, in the order in
+    // which it mentions them, not by name. The projection, which `rand()` keeps below the filter,
+    // computes its columns on demand, so a check on the cast's column raises the cast's error.
+    withTempPath { path =>
+      Seq(("bad", None: Option[Int])).toDF("s", "x").write.parquet(path.toString)
+      withTempView("t") {
+        spark.read.parquet(path.toString).createOrReplaceTempView("t")
+        def query(z: String, a: String): String =
+          s"SELECT * FROM (SELECT $z AS z, $a AS a, rand() AS r FROM t) " +
+            "WHERE z IS NOT NULL AND a IS NOT NULL AND z + a > 0"
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+            SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> "false") {
+          // z, which the conjunct mentions first, is NULL, so its check drops the row first.
+          checkAnswer(sql(query(z = "x", a = "CAST(s AS INT)")), Nil)
+          // z is the cast here, so its check, which comes first, raises the cast's error.
+          val e = intercept[SparkNumberFormatException] {
+            sql(query(z = "CAST(s AS INT)", a = "x")).collect()
+          }
+          assert(e.getCondition === "CAST_INVALID_INPUT")
+        }
       }
     }
   }
