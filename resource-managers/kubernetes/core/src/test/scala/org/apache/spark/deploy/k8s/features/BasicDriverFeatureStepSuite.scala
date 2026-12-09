@@ -450,6 +450,26 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
     assert(amountAndFormat(limits("memory")) === "5500Mi")
   }
 
+  test("SPARK-62719: Driver pod memory includes off-heap memory in driver-pod-only mode") {
+    def driverPodMemory(driverMaster: Option[String], offHeapEnabled: Boolean): String = {
+      val sparkConf = new SparkConf()
+        .set(CONTAINER_IMAGE, "spark-driver:latest")
+        .set(DRIVER_MEMORY.key, "1g")
+        .set(DRIVER_MEMORY_OVERHEAD, 400L)
+        .set(MEMORY_OFFHEAP_ENABLED, offHeapEnabled)
+        .set(MEMORY_OFFHEAP_SIZE.key, "2g")
+      driverMaster.foreach(sparkConf.set(KUBERNETES_DRIVER_MASTER_URL, _))
+      val pod = new BasicDriverFeatureStep(KubernetesTestConf.createDriverConf(sparkConf))
+        .configurePod(SparkPod.initialPod())
+      val resources = pod.container.getResources
+      assert(resources.getRequests.get("memory") === resources.getLimits.get("memory"))
+      amountAndFormat(resources.getRequests.get("memory"))
+    }
+    assert(driverPodMemory(Some("local[2]"), offHeapEnabled = true) === "3472Mi")
+    assert(driverPodMemory(Some("local[2]"), offHeapEnabled = false) === "1424Mi")
+    assert(driverPodMemory(None, offHeapEnabled = true) === "1424Mi")
+  }
+
 
   def containerPort(name: String, portNumber: Int): ContainerPort =
     new ContainerPortBuilder()
