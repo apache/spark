@@ -536,10 +536,33 @@ object AbstractParser extends Logging {
   /**
    * Configures the settings of `lexer` that decide which tokens it creates. Call it before the
    * lexer creates a token after the first one.
+   *
+   * @param optionalReferences
+   *   Whether the text is a SQL statement or the body of a SQL function, the only text in which a
+   *   `?` after a name can make it an optional reference, see [[withOptionalReferences]].
    */
-  def configureLexer(lexer: SqlBaseLexer, conf: SqlApiConf): Unit = {
-    lexer.optional_references_enabled = conf.optionalReferencesEnabled
+  def configureLexer(
+      lexer: SqlBaseLexer,
+      conf: SqlApiConf,
+      optionalReferences: Boolean = optionalReferencesAllowed.get): Unit = {
+    lexer.optional_references_enabled = optionalReferences && conf.optionalReferencesEnabled
     lexer.double_quoted_identifiers = conf.doubleQuotedIdentifiers
+  }
+
+  private val optionalReferencesAllowed = ThreadLocal.withInitial[Boolean](() => false)
+
+  /**
+   * Runs `f`, in which the parsers on this thread lex a `?` directly after a name as an optional
+   * reference if optional references are enabled. The parse of a SQL statement, of a query such
+   * as the text of a view, and of the body of a SQL function runs in it. Expression text that an
+   * API parses on its own, such as `Dataset.selectExpr`, a column default or a pipeline argument,
+   * does not: it has no optional references, so the statements that reject them only need to
+   * check SQL text, which the parser does, see `OptionalReferenceValidation`.
+   */
+  def withOptionalReferences[T](f: => T): T = {
+    val previous = optionalReferencesAllowed.get
+    optionalReferencesAllowed.set(true)
+    try f finally optionalReferencesAllowed.set(previous)
   }
 
   /**

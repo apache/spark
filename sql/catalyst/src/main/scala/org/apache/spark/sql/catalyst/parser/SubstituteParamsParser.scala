@@ -77,8 +77,11 @@ class SubstituteParamsParser extends Logging {
     val tokenStream = new CommonTokenStream(lexer)
     val parser = new SqlBaseParser(tokenStream)
 
-    // Use shared parser configuration to ensure consistency with main parser.
-    AbstractParser.configureParser(parser, sqlText, tokenStream, SQLConf.get)
+    // Use shared parser configuration to ensure consistency with main parser, which parses the
+    // statement with optional references.
+    AbstractParser.withOptionalReferences {
+      AbstractParser.configureParser(parser, sqlText, tokenStream, SQLConf.get)
+    }
 
     // Use shared two-stage parsing strategy for consistent error handling.
     val ctx = AbstractParser.executeWithTwoStageStrategy(parser, tokenStream,
@@ -291,7 +294,7 @@ object SubstituteParamsParser {
    */
   private def hasParameterMarkerTokens(sqlText: String): Boolean = {
     val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(sqlText)))
-    AbstractParser.configureLexer(lexer, SQLConf.get)
+    AbstractParser.configureLexer(lexer, SQLConf.get, optionalReferences = true)
     lexer.removeErrorListeners()
     lexer.addErrorListener(ParseErrorListener)
     var tokenType = lexer.nextToken().getType

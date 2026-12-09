@@ -84,7 +84,7 @@ abstract class AbstractSqlParser extends AbstractParser with ParserInterface {
 
   /** Creates LogicalPlan for a given SQL string of query. */
   override def parseQuery(sqlText: String): LogicalPlan =
-    parse(sqlText) { parser =>
+    AbstractParser.withOptionalReferences(parse(sqlText) { parser =>
       if (!SQLConf.get.getConf(SQLConf.LEGACY_PARSE_QUERY_WITHOUT_EOF)) {
         val ctx = parser.singleQuery()
 
@@ -98,28 +98,34 @@ abstract class AbstractSqlParser extends AbstractParser with ParserInterface {
           astBuilder.visitQuery(ctx)
         }
       }
-    }
+    })
 
   /** Creates LogicalPlan for a given SQL string. */
-  override def parsePlan(sqlText: String): LogicalPlan = parse(sqlText) { parser =>
-    val ctx = parser.compoundOrSingleStatement()
-    withErrorHandling(ctx, Some(sqlText)) {
-      astBuilder.visitCompoundOrSingleStatement(ctx) match {
-        case compoundBody: CompoundPlanStatement => compoundBody
-        case plan: LogicalPlan => plan
-        case _ =>
-          val position = Origin(None, None)
-          throw QueryParsingErrors.sqlStatementUnsupportedError(sqlText, position)
+  override def parsePlan(sqlText: String): LogicalPlan =
+    AbstractParser.withOptionalReferences(parse(sqlText) { parser =>
+      val ctx = parser.compoundOrSingleStatement()
+      withErrorHandling(ctx, Some(sqlText)) {
+        astBuilder.visitCompoundOrSingleStatement(ctx) match {
+          case compoundBody: CompoundPlanStatement => compoundBody
+          case plan: LogicalPlan => plan
+          case _ =>
+            val position = Origin(None, None)
+            throw QueryParsingErrors.sqlStatementUnsupportedError(sqlText, position)
+        }
       }
-    }
-  }
+    })
 
-  override def parseRoutineParam(sqlText: String): StructType = parse(sqlText) { parser =>
-    val ctx = parser.singleRoutineParamList()
-    withErrorHandling(ctx, Some(sqlText)) {
-      astBuilder.visitSingleRoutineParamList(ctx)
-    }
-  }
+  /**
+   * Creates the parameters of a SQL function. The parameter list is a part of a CREATE FUNCTION
+   * statement, so it is parsed like one, and its DEFAULT clauses reject optional references.
+   */
+  override def parseRoutineParam(sqlText: String): StructType =
+    AbstractParser.withOptionalReferences(parse(sqlText) { parser =>
+      val ctx = parser.singleRoutineParamList()
+      withErrorHandling(ctx, Some(sqlText)) {
+        astBuilder.visitSingleRoutineParamList(ctx)
+      }
+    })
 
   /**
    * Default splitter implementation that defers directly to [[SqlStatementSplitter]].

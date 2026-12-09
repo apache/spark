@@ -300,30 +300,22 @@ class DataFrameSuite extends SharedSparkSession
       Row("1", 1) :: Nil)
   }
 
-  test("selectExpr, expr, and filter with optional references") {
+  test("selectExpr, expr, and filter do not support optional references") {
+    // Only SQL statements and SQL function bodies have optional references, also when they are
+    // enabled: the expression text of an API is parsed on its own.
     val df = Seq((1, "a"), (2, "b")).toDF("id", "name")
-    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
-      val selected = df.selectExpr("id?", "missing?", "coalesce(bonus?, 0) AS bonus")
-      assert(selected.columns === Array("id", "missing", "bonus"))
-      checkAnswer(selected, Row(1, null, 0) :: Row(2, null, 0) :: Nil)
-      checkAnswer(
-        df.where("deleted? IS NULL").orderBy(expr("rank?"), expr("id?").desc).select(expr("id?")),
-        Row(2) :: Row(1) :: Nil)
-      // A filter resolves names against the columns below its child too. An optional reference
-      // to such a column, which the filter cannot use through the aggregate, fails like without
-      // `?` instead of being NULL.
-      val aggregated = df.groupBy("id").count().select("id")
-      Seq("name? IS NULL", "name IS NULL").foreach { condition =>
-        val e = intercept[AnalysisException](aggregated.filter(condition))
-        assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", e.getMessage)
-        assert(e.getMessageParameters.get("objectName") == "`name`", e.getMessage)
+    Seq("false", "true").foreach { enabled =>
+      withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> enabled) {
+        Seq[() => DataFrame](
+          () => df.selectExpr("id?"),
+          () => df.select(expr("id?")),
+          () => df.where("id? IS NULL")).foreach { query =>
+          val e = intercept[AnalysisException](query())
+          assert(e.getCondition == "PARSE_SYNTAX_ERROR", e.getMessage)
+          assert(e.getMessageParameters.get("error") == "'?'", e.getMessage)
+        }
       }
     }
-    // Optional references are disabled by default.
-    checkError(
-      exception = intercept[AnalysisException](df.selectExpr("id?")),
-      condition = "PARSE_SYNTAX_ERROR",
-      parameters = Map("error" -> "'?'", "hint" -> ": extra input '?'"))
   }
 
   test("filterExpr") {

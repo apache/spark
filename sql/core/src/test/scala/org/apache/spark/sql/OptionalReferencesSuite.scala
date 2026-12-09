@@ -19,27 +19,23 @@ package org.apache.spark.sql
 
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.util.{GeneratedColumn, ResolveDefaultColumns}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{
-  AssetSource,
   Column => MetricViewColumn,
   DimensionExpression,
   MeasureExpression,
   MetricView,
   MetricViewFactory,
-  Source,
   SQLSource
 }
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{IntegerType, MetadataBuilder, StructField, StructType}
 
 /**
  * Tests of optional references (`x?`) that the golden file `optional-references.sql`, which covers
  * the queries, cannot express: a second analysis of the same unresolved plan, a query that only the
  * fixed-point analyzer resolves, and errors whose context is relative to text that is parsed apart
- * from the statement, such as the parameter list of a SQL function and a metric view definition.
+ * from the statement, such as the parameter list of a SQL function and the source of a metric view.
  */
 class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
 
@@ -86,42 +82,27 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-61494: a metric view definition rejects optional references") {
+  test("SPARK-61494: the SQL source of a metric view rejects optional references") {
     withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
       withTable("mv_source") {
         sql("CREATE TABLE mv_source USING parquet AS SELECT * FROM VALUES ('a', 1), ('a', 2) " +
           "AS t(region, count)")
-        def createMetricView(
-            source: Source = AssetSource("mv_source"),
-            where: Option[String] = None,
-            dimension: String = "region",
-            measure: String = "sum(count)"): String = {
-          val yaml = MetricViewFactory.toYAML(MetricView(
-            "0.1",
-            source,
-            where,
-            Seq(
-              MetricViewColumn("d", DimensionExpression(dimension), 0),
-              MetricViewColumn("m", MeasureExpression(measure), 1))))
-          s"CREATE VIEW mv WITH METRICS LANGUAGE YAML AS $$$$\n$yaml\n$$$$"
-        }
+        val yaml = MetricViewFactory.toYAML(MetricView(
+          "0.1",
+          SQLSource("SELECT region, count, missing? FROM mv_source"),
+          None,
+          Seq(
+            MetricViewColumn("d", DimensionExpression("region"), 0),
+            MetricViewColumn("m", MeasureExpression("sum(count)"), 1))))
         // The definition is resolved as a part of each query that reads the metric view, so a
         // missing reference could resolve differently for each reader.
-        Seq(
-          createMetricView(dimension = "missing?") -> "missing?",
-          createMetricView(measure = "sum(missing?)") -> "missing?",
-          createMetricView(where = Some("missing? IS NULL")) -> "missing?",
-          createMetricView(source = SQLSource("SELECT region, count, missing? FROM mv_source")) ->
-            "missing?",
-          s"BEGIN lbl: BEGIN ${createMetricView(dimension = "lbl.missing?")}; END; END" ->
-            "lbl.missing?"
-        ).foreach { case (sqlText, reference) =>
-          val e = intercept[AnalysisException](sql(sqlText))
-          assert(e.getCondition == "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DDL", e.getMessage)
-          assert(e.getMessageParameters.get("context") == "METRIC VIEW", e.getMessage)
-          assert(e.getQueryContext.map(_.fragment).toSeq == Seq(reference), e.getMessage)
-          assert(!spark.catalog.tableExists("mv"))
+        val e = intercept[AnalysisException] {
+          sql(s"CREATE VIEW mv WITH METRICS LANGUAGE YAML AS $$$$\n$yaml\n$$$$")
         }
+        assert(e.getCondition == "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DDL", e.getMessage)
+        assert(e.getMessageParameters.get("context") == "METRIC VIEW", e.getMessage)
+        assert(e.getQueryContext.map(_.fragment).toSeq == Seq("missing?"), e.getMessage)
+        assert(!spark.catalog.tableExists("mv"))
       }
     }
   }
@@ -137,46 +118,6 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
         sqlState = "0A000",
         parameters = Map("context" -> "DEFAULT"),
         context = ExpectedContext(fragment = "a?", start = 14, stop = 15))
-    }
-  }
-
-  test("SPARK-61494: a column definition of the Catalog API rejects optional references") {
-    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
-      def checkRejected(field: StructField, clause: String, reference: String): Unit = {
-        withTable("t") {
-          val e = intercept[AnalysisException] {
-            spark.catalog.createTable(
-              "t", "parquet", StructType(Seq(field)), Map.empty[String, String])
-          }
-          assert(e.getCondition == "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DDL", e.getMessage)
-          assert(e.getMessageParameters.get("context") == clause, e.getMessage)
-          assert(e.getQueryContext.map(_.fragment).toSeq == Seq(reference), e.getMessage)
-          assert(!spark.catalog.tableExists("t"))
-        }
-      }
-      // The API parses the expressions of a column on their own, so the parser does not see the
-      // clause that they belong to.
-      checkRejected(
-        StructField("v", IntegerType)
-          .withCurrentDefaultValue("missing?")
-          .withExistenceDefaultValue("NULL"),
-        "DEFAULT",
-        "missing?")
-      checkRejected(
-        StructField("v", IntegerType, metadata = new MetadataBuilder()
-          .putString(GeneratedColumn.GENERATION_EXPRESSION_METADATA_KEY, "missing? + 1")
-          .build()),
-        "GENERATED ALWAYS AS",
-        "missing?")
-
-      // So does a default that is stored in the metadata of a column when it is analyzed.
-      val e = intercept[AnalysisException] {
-        ResolveDefaultColumns.analyze(
-          StructField("v", IntegerType).withCurrentDefaultValue("coalesce(missing?, 1)"), "INSERT")
-      }
-      assert(e.getCondition == "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DDL", e.getMessage)
-      assert(e.getMessageParameters.get("context") == "DEFAULT", e.getMessage)
-      assert(e.getQueryContext.map(_.fragment).toSeq == Seq("missing?"), e.getMessage)
     }
   }
 }

@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   SupervisingCommand,
   WithWindowDefinition
 }
-import org.apache.spark.sql.catalyst.trees.{Origin, TreeNodeTag}
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 
 /**
  * Optional references: a `?` directly after the name of a column or variable reference makes the
@@ -60,30 +60,11 @@ object OptionalReferences {
    * node has no tags of its own, see `TreeNode.copyTagsFrom`. A rule that rebuilds a reference in
    * another way forwards it itself, with [[withOptionalMarkerOf]]. This tag records a decision of
    * one analysis, that a reference matched nothing, on the NULL and the alias that this analysis
-   * creates, like [[RESOLVED_NULL_REFERENCE]] on the plan that it returns. Only the analyzer sets
-   * them, and only on these nodes: the plan that the analyzer receives can be analyzed again
-   * later, e.g. from a plan cache, against a relation that has the column by then.
+   * creates. Only the analyzer sets it, and only on these nodes: the plan that the analyzer
+   * receives can be analyzed again later, e.g. from a plan cache, against a relation that has the
+   * column by then.
    */
   val NULL_REFERENCE: TreeNodeTag[Unit] = TreeNodeTag[Unit]("optionalReferenceNull")
-
-  /**
-   * Marks the root of the plan that an analysis returned, with the origin of the first optional
-   * reference of the analyzed plan that the analysis resolved to a [[nullReference]], see
-   * [[markResolvedNullReference]]. The rest of the analysis can replace that NULL, e.g. by folding
-   * the IF whose condition it is, or the row of an inline table that holds it, so the mark is what
-   * keeps the decision for `CheckOptionalReferences`, which reads it in the analyzed operations of
-   * a MERGE source. The optional references of the body of a view or SQL function that the plan
-   * reads do not count: that body is analyzed in an analysis context of its own.
-   *
-   * The generic transforms of a later analysis copy the mark to the node that replaces a marked
-   * one only if that node has no tags of its own, see `TreeNode.copyTagsFrom`; a node with a
-   * Dataset id or a Spark Connect plan id has some. So code outside of the analyzer that replaces
-   * or rebuilds an analyzed node, e.g. with a case class copy, must keep the mark of the node that
-   * it replaces with [[withResolvedNullReferenceOf]], which also sets it on a node with other tags,
-   * as the union flattening and the join rewrites of `Dataset` do.
-   */
-  val RESOLVED_NULL_REFERENCE: TreeNodeTag[Origin] =
-    TreeNodeTag[Origin]("optionalReferenceResolvedNull")
 
   /** Marks `expression`, a name followed by `?`, as an optional reference. */
   def markOptional(expression: Expression): Unit =
@@ -117,15 +98,6 @@ object OptionalReferences {
         .nextOption()
     }
   }
-
-  /**
-   * Returns true if the parsed `plan` has an optional reference anywhere, see
-   * [[unresolvedOptionalReference]]. Before the analysis, every optional reference of the
-   * statement is unresolved, so the answer does not depend on the data that the statement is
-   * analyzed against.
-   */
-  def hasOptionalReferences(plan: LogicalPlan): Boolean =
-    unresolvedOptionalReference(plan).isDefined
 
   /**
    * Returns the first unresolved optional reference of the operators of `plan`, including in the
@@ -182,43 +154,8 @@ object OptionalReferences {
   def nullReference(): Literal = {
     val nullReference = Literal(null)
     nullReference.setTagValue(NULL_REFERENCE, ())
-    AnalysisContext.get.nullReferenceOrigins += nullReference.origin
     nullReference
   }
-
-  /**
-   * Marks `analyzed`, the plan that an analysis of `plan` returned, with
-   * [[RESOLVED_NULL_REFERENCE]] if the analysis resolved an optional reference of `plan` to a
-   * [[nullReference]] and built `analyzed`. A node of `plan` is never marked: `plan` can be
-   * analyzed again later, e.g. from a plan cache, and its analyzed nodes belong to other plans as
-   * well, such as the plan of the Dataset that a drop returns when it drops nothing. The NULL is
-   * not a part of such a node.
-   */
-  def markResolvedNullReference(plan: LogicalPlan, analyzed: LogicalPlan): Unit = {
-    AnalysisContext.get.nullReferenceOrigins.headOption.foreach { origin =>
-      if (!plan.exists(_ eq analyzed)) {
-        analyzed.setTagValue(RESOLVED_NULL_REFERENCE, origin)
-      }
-    }
-  }
-
-  /**
-   * Gives `plan`, which a rewrite outside of the analyzer built to replace the analyzed plans
-   * `replaced`, the first [[RESOLVED_NULL_REFERENCE]] mark of them, unless `plan` has one. Other
-   * tags stay where they are, e.g. the ids of the Datasets that the self-join detection reads.
-   */
-  def withResolvedNullReferenceOf[T <: LogicalPlan](plan: T, replaced: LogicalPlan*): T = {
-    if (resolvedNullReferenceOrigin(plan).isEmpty) {
-      replaced.iterator.flatMap(resolvedNullReferenceOrigin).nextOption().foreach { origin =>
-        plan.setTagValue(RESOLVED_NULL_REFERENCE, origin)
-      }
-    }
-    plan
-  }
-
-  /** Returns the origin of the [[RESOLVED_NULL_REFERENCE]] mark of `plan`, or None. */
-  def resolvedNullReferenceOrigin(plan: LogicalPlan): Option[Origin] =
-    plan.getTagValue(RESOLVED_NULL_REFERENCE)
 
   /**
    * Returns true if `expression` is a [[nullReference]], i.e. the result of an optional reference

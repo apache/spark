@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.plans.logical
 
 import org.apache.spark.api.java.function.FilterFunction
 import org.apache.spark.sql.{catalyst, Encoder}
-import org.apache.spark.sql.catalyst.analysis.{OptionalReferences, Resolver, UnresolvedDeserializer, WidenStatefulOpNullability}
+import org.apache.spark.sql.catalyst.analysis.{Resolver, UnresolvedDeserializer, WidenStatefulOpNullability}
 import org.apache.spark.sql.catalyst.encoders._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.Invoke
@@ -673,7 +673,7 @@ object JoinWith {
                 b.name, plan.right.schema.fieldNames)))
       }
     }
-    OptionalReferences.withResolvedNullReferenceOf(plan.copy(condition = cond), plan)
+    plan.copy(condition = cond)
   }
 
   private[sql] def typedJoinWith(
@@ -741,9 +741,7 @@ object JoinWith {
           }
       }
 
-      OptionalReferences.withResolvedNullReferenceOf(
-        Join(left, right, joined.joinType, Some(conditionExpr), JoinHint.NONE),
-        joined)
+      Join(left, right, joined.joinType, Some(conditionExpr), JoinHint.NONE)
     }
   }
 }

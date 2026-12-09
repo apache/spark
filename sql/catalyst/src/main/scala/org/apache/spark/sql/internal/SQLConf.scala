@@ -9400,10 +9400,12 @@ object SQLConf {
         "ELSE, FROM, HAVING, ILIKE, LIKE, LIMIT, OFFSET, OR, QUALIFY, RLIKE, SELECT, THEN, " +
         "USING, VALUES, WHEN, or WHERE, which a positional parameter marker can follow; a " +
         "column with the name of a keyword is quoted with backticks to be optional. " +
-        "Ambiguous references and type errors are still raised. " +
-        "UPDATE, DELETE, MERGE, the REPLACE condition of INSERT, AUTO CDC flows, metric view " +
-        "definitions, and the DEFAULT, GENERATED ALWAYS AS, CHECK, and OPTIONS clauses of " +
-        "table and function definitions reject optional references.")
+        "Ambiguous references and type errors are still raised. Only SQL statements, views, " +
+        "and the bodies of SQL functions have optional references; expression text that an " +
+        "API parses on its own, such as the argument of `Dataset.selectExpr`, does not. " +
+        "UPDATE, DELETE, MERGE, the REPLACE condition of INSERT, AUTO CDC flows, the SQL " +
+        "source of metric views, and the DEFAULT, GENERATED ALWAYS AS, CHECK, and OPTIONS " +
+        "clauses of table and function definitions reject optional references.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

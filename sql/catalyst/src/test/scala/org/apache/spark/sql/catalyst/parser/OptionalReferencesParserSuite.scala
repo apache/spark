@@ -51,8 +51,9 @@ class OptionalReferencesParserSuite extends PlanTest {
     withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> enabled.toString)(f)
   }
 
+  /** Parses `sqlText` like the body of a SQL function, which can have optional references. */
   private def parseExpression(sqlText: String): Expression =
-    CatalystSqlParser.parseExpression(sqlText)
+    AbstractParser.withOptionalReferences(CatalystSqlParser.parseExpression(sqlText))
 
   private def parsePlan(sqlText: String, optionalReferences: Boolean): LogicalPlan = {
     var plan: LogicalPlan = null
@@ -245,6 +246,25 @@ class OptionalReferencesParserSuite extends PlanTest {
   test("optional references are disabled by default") {
     assert(!SQLConf.get.optionalReferencesEnabled)
     checkUnexpectedMarker("x?", position = 1)(parseExpression)
+  }
+
+  test("only SQL statements and SQL function bodies have optional references") {
+    withOptionalReferences(enabled = true) {
+      // The expression text of an API, such as `Dataset.selectExpr`, is parsed on its own.
+      checkUnexpectedMarker("x?", position = 1)(CatalystSqlParser.parseExpression)
+      assertMultipartName(parseExpression("x?"), Seq("x"), expectedOptional = true)
+      Seq[String => LogicalPlan](CatalystSqlParser.parsePlan, CatalystSqlParser.parseQuery)
+        .foreach { parse =>
+          val Seq(name) = parse("SELECT x? FROM t").expressions
+          assertMultipartName(name, Seq("x"), expectedOptional = true)
+        }
+      // An expression that is parsed during the parse of a statement belongs to the statement.
+      AbstractParser.withOptionalReferences {
+        assertMultipartName(
+          CatalystSqlParser.parseExpression("x?"), Seq("x"), expectedOptional = true)
+      }
+      checkUnexpectedMarker("x?", position = 1)(CatalystSqlParser.parseExpression)
+    }
   }
 
   test("a ? after STRUCT<> is marked as the statement is lexed") {

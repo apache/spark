@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.optimizer.OptimizeUpdateFields
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
-import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, Origin}
+import org.apache.spark.sql.catalyst.trees.AlwaysProcess
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -225,11 +225,6 @@ case class AnalysisContext(
     // on a label fails at CREATE FUNCTION. See `VariableResolution.resolveMultipartName` and
     // `ResolveOptionalReferences`.
     isPersistentSQLFunctionBody: Boolean = false,
-    // The origins of the optional references (`x?`) of the plan under analysis that this analysis
-    // resolved to NULL, in the order of `OptionalReferences.nullReference`. The contexts of
-    // subqueries share them. A view or SQL function body gets its own, because its optional
-    // references are not a part of the plan that reads it.
-    nullReferenceOrigins: mutable.Buffer[Origin] = mutable.ArrayBuffer.empty,
 
     /**
      * This is a bridge state between this fixed-point [[Analyzer]] and a single-pass [[Resolver]].
@@ -356,8 +351,7 @@ object AnalysisContext {
       isSQLFunctionBody = true,
       collation = function.collation,
       // A temporary SQL function has no database, see `SessionCatalog.registerUserDefinedFunction`.
-      isPersistentSQLFunctionBody = function.name.database.nonEmpty,
-      nullReferenceOrigins = mutable.ArrayBuffer.empty)
+      isPersistentSQLFunctionBody = function.name.database.nonEmpty)
     set(context)
     try f finally { set(originContext) }
   }
@@ -653,13 +647,11 @@ class Analyzer(
 
   override def execute(plan: LogicalPlan): LogicalPlan = {
     AnalysisContext.withNewAnalysisContext {
-      val analyzed = if (AnalysisContext.definesView(plan)) {
+      if (AnalysisContext.definesView(plan)) {
         AnalysisContext.withViewDefinition(executeSameContext(plan))
       } else {
         executeSameContext(plan)
       }
-      OptionalReferences.markResolvedNullReference(plan, analyzed)
-      analyzed
     }
   }
 
@@ -889,8 +881,7 @@ class Analyzer(
         ResolveExternalLookupHint) ++
         hintResolutionRules: _*),
     Batch("Simple Sanity Check", Once,
-      LookupFunctions,
-      CheckOptionalReferences),
+      LookupFunctions),
     Batch("Keep Legacy Outputs", Once,
       KeepLegacyOutputs),
     Batch("Unresolve Relations", Once,

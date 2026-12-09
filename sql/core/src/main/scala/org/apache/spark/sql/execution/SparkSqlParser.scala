@@ -83,7 +83,7 @@ class SparkSqlParser extends AbstractSqlParser {
    */
   override def parsePlanWithParameters(
       sqlText: String,
-      parameterContext: ParameterContext): LogicalPlan = {
+      parameterContext: ParameterContext): LogicalPlan = AbstractParser.withOptionalReferences {
     parseWithParameters(sqlText, parameterContext) { parser =>
       val ctx = parser.compoundOrSingleStatement()
       withErrorHandling(ctx, Some(sqlText)) {

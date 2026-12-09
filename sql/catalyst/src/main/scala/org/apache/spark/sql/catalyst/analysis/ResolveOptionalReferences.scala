@@ -165,7 +165,7 @@ class ResolveOptionalReferences(
             _,
             includeScopeLabels = canResolveScopeLabels)
         ) =>
-      // The NULL keeps the position of the reference, e.g. for `CheckOptionalReferences`.
+      // The NULL keeps the position of the reference, so that an error about it points there.
       CurrentOrigin.withOrigin(unresolvedAttribute.origin) {
         val nullReference = OptionalReferences.nullReference()
         if (isTopLevel) {
