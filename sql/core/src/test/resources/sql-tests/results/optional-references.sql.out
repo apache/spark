@@ -1426,7 +1426,7 @@ struct<y:int,m:void>
 
 
 -- !query
-DROP VIEW lbl_v
+DROP VIEW IF EXISTS lbl_v
 -- !query schema
 struct<>
 -- !query output
@@ -1681,7 +1681,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-DROP VIEW lbl_v
+DROP VIEW IF EXISTS lbl_v
 -- !query schema
 struct<>
 -- !query output
