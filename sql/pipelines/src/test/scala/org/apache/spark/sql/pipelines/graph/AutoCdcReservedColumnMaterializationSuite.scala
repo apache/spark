@@ -46,7 +46,7 @@ class AutoCdcReservedColumnMaterializationSuite
 
   import testImplicits._
 
-  /** The engine's SCD1 metadata struct shape: `deleteSequence` / `upsertSequence`, both long. */
+  /** A partial SCD1 metadata declaration with long delete and upsert sequences. */
   private def scd1MetadataType: StructType = new StructType()
     .add(Scd1BatchProcessor.cdcDeleteSequenceFieldName, LongType)
     .add(Scd1BatchProcessor.cdcUpsertSequenceFieldName, LongType)

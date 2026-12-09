@@ -61,14 +61,13 @@ private[pipelines] object AutoCdcReservedNames {
     StructType(schema.fields.filterNot(f => isReservedFieldName(f.name, resolver)))
 
   /**
-   * The schema a materialized AUTO CDC target carries when the user declares a schema: the user's
-   * columns with the engine-owned type and nullability substituted into any declared reserved
-   * column, followed by the engine-owned reserved column(s) the declaration omitted.
-   * `flowInferredSchema` must be flow-derived so its reserved fields are the engine-produced ones.
+   * Reconcile declared reserved fields and add omitted fields to the AUTO CDC target schema.
    *
-   * A declared reserved field keeps its own spelling, position, and metadata; only its type and
-   * nullability are replaced with the engine's. Reserved columns are nullable. Nested nullability
-   * is the union of the declared and inferred flags. Omitted fields are recursively nullable.
+   * Preserve declared names, top-level positions, and metadata; use the engine's types and nested
+   * field order. Reserved columns are nullable. Nested nullability is the union of the declared and
+   * inferred flags. Omitted fields are recursively nullable.
+   *
+   * `flowInferredSchema` must be inferred from flows, with no user declaration merged in.
    */
   private[pipelines] def appendEngineOwnedReservedFields(
       declaredSchema: StructType,
@@ -122,10 +121,11 @@ private[pipelines] object AutoCdcReservedNames {
   }
 
   /**
-   * Reject unknown or ambiguous reserved fields recursively through structs, array elements, and
-   * map values, throwing a user-facing `AnalysisException`: a declared reserved-prefixed field with
-   * no engine-owned counterpart, two declared fields that resolve to one engine field, or a
-   * declared nested field under a reserved column that the engine does not produce.
+   * Validate the names of user-declared AUTO CDC reserved columns and their nested fields.
+   *
+   * Names are matched against `flowInferredSchema` using `resolver`, including inside arrays
+   * and maps. Omitted fields are allowed. Unknown names and duplicate declarations raise an
+   * `AnalysisException`.
    */
   private[pipelines] def validateDeclaredReservedFields(
       tableName: String,
@@ -187,13 +187,7 @@ private[pipelines] object AutoCdcReservedNames {
     }
   }
 
-  // Descend a matched reserved field's type to validate its nested fields: a struct checks its
-  // fields one level down, an array recurses into its element type, and a map recurses into its
-  // key and value types, so the struct inside an arbitrarily nested sequencing type (e.g.
-  // `ARRAY<ARRAY<STRUCT<...>>>`, or the SCD1 `__VERSION_MAP: MAP<STRING, <sequencing type>>`) is
-  // still reached. This mirrors how `reconcileReservedType` descends, so validation rejects
-  // exactly the nested shapes reconciliation would otherwise carry into the target. Any other type
-  // has no reserved nested field to check.
+  // Validate nested struct field names, recursing through array elements and map keys and values.
   private def validateReservedType(
       tableName: String,
       reservedColumn: Option[String],
@@ -230,15 +224,7 @@ private[pipelines] object AutoCdcReservedNames {
       // does not churn), while a field the engine may null is widened to nullable.
       nullable = declared.nullable || engine.nullable)
 
-  /**
-   * Reconcile a declared data type against its engine-owned counterpart: keep the declared nested
-   * spelling and the engine's field ordering and types, and union the declared and engine
-   * nullability (`containsNull` for arrays, `valueContainsNull` for maps). Recurse through
-   * structs -- the AUTO CDC metadata column is one -- through array element types, since a
-   * sequencing column can be `ARRAY<STRUCT<...>>`, and through map key/value types, since the SCD1
-   * `__VERSION_MAP` is a `MAP<STRING, <sequencing type>>`; any other shape takes the engine's type
-   * as-is.
-   */
+  /** Reconcile nested names and nullability using the engine's types and field order. */
   private def reconcileReservedType(
       declared: DataType,
       engine: DataType,
@@ -328,13 +314,7 @@ private[pipelines] object AutoCdcReservedNames {
     outer ++ nested
   }
 
-  /**
-   * Case-only spelling drifts among the nested fields of two data types, as `(existingName,
-   * desiredName)` pairs qualified by their path. Recurses through structs, through array element
-   * types, and through map key/value types, so a sequencing column such as `ARRAY<STRUCT<...>>` or
-   * the SCD1 `__VERSION_MAP: MAP<STRING, <sequencing type>>` is covered as well as a nested struct.
-   * Any other shape has no nested names to drift.
-   */
+  /** Find case-only field-name differences recursively through structs, arrays, and maps. */
   private def typeCasingDrifts(
       existing: DataType,
       desired: DataType,
