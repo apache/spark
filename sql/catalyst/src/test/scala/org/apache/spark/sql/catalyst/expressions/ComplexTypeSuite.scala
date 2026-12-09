@@ -153,6 +153,26 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(GetArrayItem(array, Literal(5L), failOnError = false), null)
   }
 
+  test("GetArrayItem with an integral index from the input row with ANSI mode on") {
+    // The generated code checks a TINYINT, SMALLINT or INT index as an int and a BIGINT index as
+    // a long, and the interpreted evaluation checks every index as a long: they must agree.
+    val array = Literal.create(Seq("a", "b", "c"), ArrayType(StringType))
+    Seq[(DataType, Long => Any)](
+      (ByteType, (i: Long) => i.toByte),
+      (ShortType, (i: Long) => i.toShort),
+      (IntegerType, (i: Long) => i.toInt),
+      (LongType, (i: Long) => i)).foreach { case (indexType, convert) =>
+      val item = GetArrayItem(
+        array, BoundReference(0, indexType, nullable = false), failOnError = true)
+      checkEvaluation(item, "b", create_row(convert(1)))
+      Seq(-1L, 3L).foreach { index =>
+        checkExceptionInExpression[SparkArrayIndexOutOfBoundsException](
+          item, create_row(convert(index)),
+          s"[INVALID_ARRAY_INDEX] The index $index is out of bounds. The array has 3 elements.")
+      }
+    }
+  }
+
   test("SPARK-40066: GetMapValue returns null on invalid map value access") {
     Seq(true, false).foreach { ansiEnabled =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {

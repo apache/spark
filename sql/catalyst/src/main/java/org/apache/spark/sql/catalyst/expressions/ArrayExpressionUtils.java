@@ -53,10 +53,32 @@ public class ArrayExpressionUtils {
   /**
    * Validates a 0-based {@code arr[idx]} index against the array length
    * under ANSI mode. Throws when {@code index} is negative or
+   * {@code >= length}; otherwise returns {@code index} unchanged so the
+   * caller can chain into {@code arr.get(idx, dataType)}.
+   * {@code GetArrayItem}'s generated code calls this overload for a TINYINT,
+   * SMALLINT or INT index, which cannot leave the INT range.
+   *
+   * @param length  the array length
+   * @param index   the 0-based index supplied by the user
+   * @param context the query context attached to the error
+   * @return        the validated 0-based position (== {@code index})
+   */
+  public static int checkArrayIndex(int length, int index, QueryContext context) {
+    if (index < 0 || index >= length) {
+      throw QueryExecutionErrors.invalidArrayIndexError(index, length, context);
+    }
+    return index;
+  }
+
+  /**
+   * Validates a 0-based {@code arr[idx]} index against the array length
+   * under ANSI mode. Throws when {@code index} is negative or
    * {@code >= length}; otherwise returns {@code index} as an int so the
    * caller can chain into {@code arr.get(idx, dataType)}. The index is a
    * long so that a BIGINT index is checked before it is narrowed: a value
    * outside the INT range would otherwise wrap around into a valid position.
+   * {@code GetArrayItem}'s generated code calls this overload for a BIGINT
+   * index, and its interpreted evaluation passes every index to it as a long.
    *
    * @param length  the array length
    * @param index   the 0-based index supplied by the user
