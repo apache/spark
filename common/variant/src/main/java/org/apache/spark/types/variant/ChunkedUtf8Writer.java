@@ -261,7 +261,10 @@ public final class ChunkedUtf8Writer extends Writer {
   @Override
   public void close() {}
 
-  // Bytes in chunks that double up to 1 MiB. Keeps its last chunk, up to 64 KiB, for the next text.
+  // Bytes in chunks that double up to 1 MiB. Between texts it keeps its last chunk when that chunk
+  // is at most 64 KiB, except that after a text of more bytes than that chunk but at most 64 KiB it
+  // keeps a new chunk of at least that text's size, up to 64 KiB; a last chunk over 64 KiB is
+  // replaced with a 256-byte one.
   private static final class Chunks extends OutputStream {
     private final int maxBytes;
     private final ArrayList<byte[]> fullChunks = new ArrayList<>();

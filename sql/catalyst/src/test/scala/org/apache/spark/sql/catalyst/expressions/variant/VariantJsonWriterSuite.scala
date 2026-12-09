@@ -909,6 +909,18 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
         assert(expr.eval(InternalRow(variant(small), null)) ==
           UTF8String.fromString("""[{"c":2},null]"""))
       }
+      // A result under the char limit whose UTF-8 form is over the byte limit fails when it is
+      // converted, and the next row still evaluates.
+      val nonAscii = parse("\"" + "\u00e9" * 60 + "\"")
+      val one = prepareEvaluation(jsonArray(BoundReference(0, VariantType, nullable = true)))
+        .asInstanceOf[JsonArray]
+      one.maxResultSize = 100
+      val e2 = intercept[SparkUnsupportedOperationException] {
+        one.eval(InternalRow(variant(nonAscii)))
+      }
+      checkError(e2, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.UTF8_BYTES", sqlState = "54000",
+        parameters = Map("sizeLimit" -> "100"))
+      assert(one.eval(InternalRow(variant(small))) == UTF8String.fromString("""[{"c":2}]"""))
     }
     // With the flag off the result is built as before, without a limit of its own.
     withSQLConf(flag -> "false") {
@@ -945,6 +957,12 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
       (0 until 2).foreach { _ =>
         assert(obj.evaluate(member(small)) == UTF8String.fromString("""{"k":{"c":2}}"""))
       }
+      // Text under the char limit whose UTF-8 form is over the byte limit fails when it is
+      // converted, and the next row still evaluates.
+      val nonAscii = parse("\"" + "\u00e9" * 60 + "\"")
+      assert(nonAscii.toJson(ZoneOffset.UTC).length < 100)
+      sizeError("UTF8_BYTES")(obj.evaluate(member(nonAscii)))
+      assert(obj.evaluate(member(small)) == UTF8String.fromString("""{"k":{"c":2}}"""))
     }
     // Without a test limit, both use the JVM's array limits, so the same value fits.
     withSQLConf(flag -> "true") {
