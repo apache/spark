@@ -2412,6 +2412,85 @@ NULL
 
 
 -- !query
+select is_valid_utf8(x''), is_valid_utf8(x'616263'), is_valid_utf8(x'61C262')
+-- !query schema
+struct<is_valid_utf8(X''):boolean,is_valid_utf8(X'616263'):boolean,is_valid_utf8(X'61C262'):boolean>
+-- !query output
+true	true	false
+
+
+-- !query
+select is_valid_utf8(cast(null as binary))
+-- !query schema
+struct<is_valid_utf8(CAST(NULL AS BINARY)):boolean>
+-- !query output
+NULL
+
+
+-- !query
+select make_valid_utf8(x''), make_valid_utf8(x'616263'), make_valid_utf8(x'61C262')
+-- !query schema
+struct<make_valid_utf8(X''):string,make_valid_utf8(X'616263'):string,make_valid_utf8(X'61C262'):string>
+-- !query output
+	abc	a�b
+
+
+-- !query
+select make_valid_utf8(cast(null as binary))
+-- !query schema
+struct<make_valid_utf8(CAST(NULL AS BINARY)):string>
+-- !query output
+NULL
+
+
+-- !query
+select validate_utf8(x''), validate_utf8(x'616263')
+-- !query schema
+struct<validate_utf8(X''):string,validate_utf8(X'616263'):string>
+-- !query output
+	abc
+
+
+-- !query
+select validate_utf8(x'61C262')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkIllegalArgumentException
+{
+  "errorClass" : "INVALID_UTF8_STRING",
+  "sqlState" : "22029",
+  "messageParameters" : {
+    "str" : "\\x61\\xC2\\x62"
+  }
+}
+
+
+-- !query
+select validate_utf8(cast(null as binary))
+-- !query schema
+struct<validate_utf8(CAST(NULL AS BINARY)):string>
+-- !query output
+NULL
+
+
+-- !query
+select try_validate_utf8(x''), try_validate_utf8(x'616263'), try_validate_utf8(x'61C262')
+-- !query schema
+struct<try_validate_utf8(X''):string,try_validate_utf8(X'616263'):string,try_validate_utf8(X'61C262'):string>
+-- !query output
+	abc	NULL
+
+
+-- !query
+select try_validate_utf8(cast(null as binary))
+-- !query schema
+struct<try_validate_utf8(CAST(NULL AS BINARY)):string>
+-- !query output
+NULL
+
+
+-- !query
 select quote('Spark')
 -- !query schema
 struct<quote(Spark):string>
