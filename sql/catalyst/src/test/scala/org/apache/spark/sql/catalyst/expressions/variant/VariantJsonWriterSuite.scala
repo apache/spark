@@ -822,6 +822,19 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(writer.toString.length == 90000)
     writer.reset()
     assert(writer.capacity == retained)
+    // Exactly at the limit through each write method, and one char past it after that.
+    Seq[(BoundedCharArrayWriter, Int) => Unit](
+      (w, n) => w.write("z" * n),
+      (w, n) => w.write(("z" * n).toCharArray),
+      (w, n) => (0 until n).foreach(_ => w.write('z')),
+      (w, n) => { w.append("[" + "z" * n, 1, n + 1); () }).foreach { write =>
+      write(writer, 100000)
+      assert(writer.toString == "z" * 100000)
+      val e = intercept[SparkUnsupportedOperationException](write(writer, 1))
+      checkError(e, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.CHARACTERS", sqlState = "54000",
+        parameters = Map("sizeLimit" -> "100000"))
+      writer.reset()
+    }
     // Past the limit through each write method, without growing the buffer to hold it.
     Seq[BoundedCharArrayWriter => Unit](
       _.write("z" * 100001),

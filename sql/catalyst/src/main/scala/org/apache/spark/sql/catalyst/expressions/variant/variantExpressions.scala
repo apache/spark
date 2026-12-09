@@ -717,7 +717,9 @@ case object VariantGet {
   def toJsonUTF8String(v: Variant, castArgs: VariantCastArgs): UTF8String =
     toJsonUTF8String(v, castArgs.zoneId, castArgs.incrementalJson)
 
-  // Called by the generated code of casts of arrays, structs and maps that hold a variant.
+  // Called by ToStringBase's variant case, in interpreted and generated code, for every variant it
+  // renders as a string: casts of arrays, structs and maps that hold a variant, and
+  // ToPrettyString (Dataset.show).
   def toJsonUTF8String(v: VariantVal, zoneId: ZoneId, incremental: Boolean): UTF8String =
     toJsonUTF8String(new Variant(v.getValue, v.getMetadata), zoneId, incremental)
 
