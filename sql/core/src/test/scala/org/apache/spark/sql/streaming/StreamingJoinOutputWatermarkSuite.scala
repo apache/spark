@@ -86,9 +86,10 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
-  // The traced window column leads through the Expand of a sliding window, and through a second
-  // window aggregation that groups by the window of the first, to the join's time columns. Each
-  // shape runs with the batch answer on the left time, and is rejected on the right time.
+  // The traced window column leads through the Expand of a sliding window to the join's time
+  // columns. With two window aggregations, the later aggregation's path ends at the earlier one,
+  // whose own check traces its window to the join's time columns. Each shape runs with the batch
+  // answer on the left time, and is rejected on the right time.
   Seq[(String, (DataFrame, String) => DataFrame, Seq[Row], Seq[Row])](
     ("a sliding window", (joined, t) => joined
       .groupBy(window(col(t), "10 seconds", "5 seconds")).count()
@@ -144,9 +145,10 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
-  // A typed map computes its rows only from the joined rows of the same micro-batch, so its
-  // time comes from the bounded left input here, and the union's first input gives it the
-  // watermark the window reads. The same map over the right input is rejected.
+  // The check cannot see which input a typed map's output time comes from, so the map counts no
+  // input of the join, and the query runs as before. Here the map reads the bounded left input,
+  // and the union's first input gives the window its watermark, so the window gets every joined
+  // row. The same map over the right input also runs, as before this check.
   test("a stream unioned with a typed map over a range join bounded on one side only") {
     withJoinConf {
       def query(key: String, time: String)
@@ -171,8 +173,34 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
         AddData(rightInput, (40, 41L)), CheckNewAnswer((0L, 2L)),
         addAll(100L, 100L, 100L), CheckNewAnswer(),
         AddData(rightInput, (100, 101L)), CheckNewAnswer((40L, 3L)))
-      val (otherLeftInput, _, _, rejected) = query("rightKey", "rightTime")
-      testStream(rejected)(AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
+      val (otherLeftInput, _, _, unchecked) = query("rightKey", "rightTime")
+      testStream(unchecked)(AddData(otherLeftInput, (1, 5L)), CheckNewAnswer())
+    }
+  }
+
+  // transformWithState without a time mode is a stateful operator that the check does not follow,
+  // so the path through it counts no input of the join, and the query runs as before: here it
+  // reads only the bounded left input, and the window gets every joined row.
+  test("a stream unioned with transformWithState over a range join bounded on one side only") {
+    withJoinConf {
+      val (leftInput, left) = input("left")
+      val (rightInput, right) = input("right")
+      val (otherInput, other) = input("other")
+      val emitted = left.join(right, expr(oneSidedRange)).select($"leftKey", $"leftTime")
+        .as[(Int, Timestamp)].groupByKey(_._1)
+        .transformWithState(new EmitInputRowsProcessor, TimeMode.None(), OutputMode.Append())
+        .toDF("otherKey", "otherTime")
+      val result = other.union(emitted).groupBy(window($"otherTime", "10 seconds")).count()
+        .select($"window.start".cast("long"), $"count")
+      def addAll(other: Long, left: Long, right: Long): StreamAction =
+        StreamProgressLockedActions(Seq(AddData(otherInput, (7, other)),
+          AddData(leftInput, (left.toInt, left)), AddData(rightInput, (left.toInt, right))))
+      testStream(result)(
+        addAll(6L, 5L, 8L), CheckNewAnswer(),
+        addAll(40L, 40L, 40L), CheckNewAnswer(),
+        AddData(rightInput, (40, 41L)), CheckNewAnswer((0L, 2L)),
+        addAll(100L, 100L, 100L), CheckNewAnswer(),
+        AddData(rightInput, (100, 101L)), CheckNewAnswer((40L, 3L)))
     }
   }
 
@@ -202,9 +230,13 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
   // or another column, which the check does not decide.
   Seq(
     ("rightTime plus an interval", "rightTime + INTERVAL 1 SECOND",
-      Some("join on leftTime - INTERVAL '01' SECOND = rightTime instead of leftTime =")),
+      Some("join on leftTime - INTERVAL '01' SECOND = rightTime instead of leftTime = " +
+        "rightTime + INTERVAL '01' SECOND. This changes the join's keys, so start the changed " +
+        "query from a new checkpoint location.")),
     ("rightTime plus a timestampadd quantity", "timestampadd(SECOND, 1, rightTime)",
-      Some("join on timestampadd(SECOND, -1, leftTime) = rightTime instead of leftTime =")),
+      Some("join on timestampadd(SECOND, -1, leftTime) = rightTime instead of leftTime = " +
+        "timestampadd(SECOND, 1L, rightTime). This changes the join's keys, so start the changed " +
+        "query from a new checkpoint location.")),
     ("rightTime", "rightTime", None),
     ("a key the right input computes", "rightTs", None),
     ("another column", "rightOther", None)

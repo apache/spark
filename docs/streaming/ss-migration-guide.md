@@ -152,11 +152,19 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   An input that has its event time only inside a struct, array or map column counts as having no
   cutoff. Add a watermark in the join keys or a time range on that input, with the event time as a
   top-level column. With a watermark in the join keys, Spark logs a warning for an input evicted by
-  a key that is its event time plus a positive interval, such as the right input of `leftTime =
-  rightTime + INTERVAL 1 SECOND`; join on `leftTime - INTERVAL 1 SECOND = rightTime` instead. Other
-  keys are not checked yet (see [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)).
-  Queries restarted from checkpoints written before Spark 4.5 only log a warning; to fix such a
-  query, change it and start it from a new checkpoint location.
+  a key that the join condition writes as that input's event-time column plus a positive interval or
+  `timestampadd` quantity of a fixed length, such as seconds, minutes or hours, when the operator
+  after the join reads that event time, such as the right input of `leftTime = rightTime + INTERVAL
+  1 SECOND`. Join on `leftTime - INTERVAL 1 SECOND = rightTime` instead, and start the changed query
+  from a new checkpoint location, as this changes the join's keys. Other keys, including a key
+  column that the input computes from its event time, are not checked yet (see
+  [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). Nor is an input whose event
+  time reaches the later operator only through an operator that computes it, such as a typed map
+  or mapInPandas, or through a stateful operator that does not drop late rows by it, such as
+  transformWithState or flatMapGroupsWithState without an event-time timeout (see
+  [SPARK-62802](https://issues.apache.org/jira/browse/SPARK-62802)). Queries restarted from
+  checkpoints written before Spark 4.5 only log a warning; to fix such a query, change it and start
+  it from a new checkpoint location.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
