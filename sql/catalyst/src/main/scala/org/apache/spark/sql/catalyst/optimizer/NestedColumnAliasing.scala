@@ -377,13 +377,14 @@ object GeneratorNestedColumnAliasing {
 
       // A FILE is not pruned, so a field extractor cannot be pushed into a FILE that the
       // generator produces, such as an element of an `ARRAY<FILE>`. Only a generator whose
-      // output holds a FILE can produce one, so the project list is walked only then.
+      // output holds a FILE can produce one, so the project list is walked only then. A FILE
+      // inside a struct element is different: the collected chain ends at the FILE (see
+      // `collectNestedGetStructFields`), so `d.f.uri` pushes `d.f` into the generator.
       val accessesGeneratorFileField =
         g.qualifiedGeneratorOutput.exists(_.dataType.existsRecursively(_.isInstanceOf[FileType])) &&
           projectList.exists(_.exists {
-            case gsf: GetStructField =>
-              gsf.child.dataType.isInstanceOf[FileType] &&
-                gsf.references.subsetOf(generatorOutputSet)
+            case GetStructField(a: Attribute, _, _) =>
+              a.dataType.isInstanceOf[FileType] && generatorOutputSet.contains(a)
             case _ => false
           })
       if (accessesGeneratorFileField) {
@@ -408,6 +409,9 @@ object GeneratorNestedColumnAliasing {
         // (nested GetStructField including the current level, all other nested GetStructField)
         def helper(e: Expression): (Seq[Expression], Seq[Expression]) = e match {
           case _: AttributeReference => (Seq(e), Seq.empty)
+          // A FILE is not pruned into its fields, so the chain ends at the FILE.
+          case gsf: GetStructField if gsf.child.dataType.isInstanceOf[FileType] =>
+            helper(gsf.child)
           case gsf: GetStructField =>
             val child_res = helper(gsf.child)
             (child_res._1.map(p => gsf.withNewChildren(Seq(p))), child_res._2)

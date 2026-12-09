@@ -391,6 +391,43 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("a FILE field read in an exploded struct prunes the scan to the FILE") {
+    withTable("testcat.docs") {
+      sql("CREATE TABLE testcat.docs (id INT, " +
+        "docs ARRAY<STRUCT<name: STRING, f: FILE EXTERNAL, payload: BINARY>>)")
+      sql("INSERT INTO testcat.docs SELECT 1, array(named_struct('name', 'a', 'f', " +
+        "CAST(named_struct('uri', 's3://bucket/a.txt', 'offset', CAST(NULL AS BIGINT), " +
+        "'size', 5L, 'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) " +
+        "AS FILE), 'payload', X'01'))")
+      val queries = Seq(
+        "SELECT d.f.uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+        "SELECT d.f.uri, d.f.size FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+        "SELECT d.f FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+        "SELECT id, d.f.uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+        "SELECT d.f.uri, d.name FROM testcat.docs LATERAL VIEW explode(docs) e AS d")
+      queries.foreach { query =>
+        val expected = withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+          checkAnswer(sql(query), expected)
+        }
+      }
+      // The FILE is read whole, with its mode, while the other fields of the element are pruned.
+      withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+        val fileOnly = Some(StructType(Seq(StructField("docs",
+          ArrayType(StructType(Seq(StructField("f", FileType.external))))))))
+        Seq("SELECT d.f.uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+          "SELECT d.f.uri, d.f.size FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+          "SELECT d.f FROM testcat.docs LATERAL VIEW explode(docs) e AS d").foreach { query =>
+          val plan = sql(query).queryExecution.optimizedPlan
+          assert(plan.collectFirst { case s: DataSourceV2ScanRelation => s.schema } == fileOnly,
+            plan)
+        }
+      }
+    }
+  }
+
   test("a TRY cast to FILE that renders a DOUBLE does not infer filters that drop rows") {
     withTable("t") {
       // A table rather than a local relation, so that the filters are not folded away.

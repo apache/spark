@@ -84,7 +84,7 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
     testFileTypeFieldPushDown((input: LogicalPlan) => input.repartition(1))
   }
 
-  test("A FileType field of a generator output is not pushed into the generator") {
+  test("A FILE that a generator produces is not pushed into the generator") {
     val files = AttributeReference("files", ArrayType(FileType.external))()
     val relation = LocalRelation(AttributeReference("id", IntegerType)(), files)
     val query = relation
@@ -101,19 +101,25 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
       .analyze
     comparePlans(optimized, expected)
 
-    // The same holds for a FILE in a struct that the generator produces.
+    // The whole FILE is read, and pushed into the generator as it is.
     val docs = AttributeReference("docs", ArrayType(
       StructType(Seq(StructField("f", FileType.external), StructField("n", IntegerType)))))()
-    val docsQuery = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+    val docsRelation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+    val wholeQuery = docsRelation
       .generate(Explode(docs), outputNames = Seq("d"))
-      .select($"d".getField("f").getField("uri"))
+      .select($"d".getField("f"))
       .analyze
-    val docsOptimized = Optimize.execute(docsQuery)
-    assert(docsOptimized.resolved)
-    assert(!docsOptimized.expressions.exists(_.exists(_.isInstanceOf[GetArrayStructFields])))
+    val wholeOptimized = Optimize.execute(wholeQuery)
+    val wholeAliases = collectGeneratedAliases(wholeOptimized)
+    val wholeExpected = docsRelation
+      .select($"docs".getField("f").as(wholeAliases(0)))
+      .generate(Explode($"${wholeAliases(0)}"), unrequiredChildIndex = Seq(0),
+        outputNames = Seq("d"))
+      .select($"d".as("d.f"))
+      .analyze
+    comparePlans(wholeOptimized, wholeExpected)
 
     // A read of another field of that struct is still pushed into the generator.
-    val docsRelation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
     val nQuery = docsRelation
       .generate(Explode(docs), outputNames = Seq("d"))
       .select($"d".getField("n"))
@@ -126,6 +132,55 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
       .select($"d".as("d.n"))
       .analyze
     comparePlans(nOptimized, nExpected)
+  }
+
+  test("A FileType field read in a struct that a generator produces pushes the FILE") {
+    val docs = AttributeReference("docs", ArrayType(StructType(Seq(
+      StructField("name", StringType),
+      StructField("f", FileType.external),
+      StructField("n", IntegerType)))))()
+    val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+
+    // `d.f.uri` pushes `d.f` into the generator and reads `uri` above it.
+    val query = relation
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("f").getField("uri"))
+      .analyze
+    val optimized = Optimize.execute(query)
+    assert(optimized.resolved)
+    val aliases = collectGeneratedAliases(optimized)
+    val expected = relation
+      .select($"docs".getField("f").as(aliases(0)))
+      .generate(Explode($"${aliases(0)}"), unrequiredChildIndex = Seq(0), outputNames = Seq("d"))
+      .select($"d".getField("uri").as("d.f.uri"))
+      .analyze
+    comparePlans(optimized, expected)
+
+    // Several fields of the FILE share the one pushed FILE.
+    val twoQuery = relation
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("f").getField("uri"), $"d".getField("f").getField("size"))
+      .analyze
+    val twoOptimized = Optimize.execute(twoQuery)
+    val twoAliases = collectGeneratedAliases(twoOptimized)
+    assert(twoAliases.size == 1)
+    val twoExpected = relation
+      .select($"docs".getField("f").as(twoAliases(0)))
+      .generate(Explode($"${twoAliases(0)}"), unrequiredChildIndex = Seq(0),
+        outputNames = Seq("d"))
+      .select($"d".getField("uri").as("d.f.uri"), $"d".getField("size").as("d.f.size"))
+      .analyze
+    comparePlans(twoOptimized, twoExpected)
+
+    // A read of the FILE together with another field of the element is not pushed, since the
+    // generator can take only one field.
+    val mixedQuery = relation
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("f").getField("uri"), $"d".getField("n"))
+      .analyze
+    val mixedOptimized = Optimize.execute(mixedQuery)
+    assert(mixedOptimized.resolved)
+    assert(!mixedOptimized.expressions.exists(_.exists(_.isInstanceOf[GetArrayStructFields])))
   }
 
   test("Pushing multiple nested field projection") {

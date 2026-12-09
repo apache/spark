@@ -348,6 +348,36 @@ class ParquetFileTypeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("nested schema pruning reads only the FILE of an exploded struct") {
+    withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        val schema = new StructType()
+          .add("id", IntegerType)
+          .add("docs", ArrayType(new StructType()
+            .add("name", StringType)
+            .add("f", FileType.external)
+            .add("payload", BinaryType)))
+        spark.createDataFrame(spark.sparkContext.parallelize(
+          Seq(Row(1, Seq(Row("a", f1, Array[Byte](1)), Row("b", null, Array[Byte](2))))), 1),
+          schema).write.parquet(path)
+        withSourceAndReader { (source, reader) =>
+          withClue(s"$source, $reader: ") {
+            spark.read.schema(schema).parquet(path).createOrReplaceTempView("docs_t")
+            val df = sql("SELECT d.f.uri FROM docs_t LATERAL VIEW explode(docs) e AS d")
+            val readSchema = df.queryExecution.executedPlan.collectFirst {
+              case s: FileSourceScanExec => s.requiredSchema
+              case s: BatchScanExec => s.scan.readSchema()
+            }.get
+            assert(readSchema === new StructType().add("docs",
+              ArrayType(new StructType().add("f", FileType.external))))
+            checkAnswer(df, Seq(Row(f1.uri), Row(null)))
+          }
+        }
+      }
+    }
+  }
+
   test("a cached Parquet scan of FILE values") {
     withTempPath { dir =>
       val path = dir.getCanonicalPath
