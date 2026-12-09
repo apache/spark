@@ -1536,7 +1536,9 @@ private[spark] class Executor(
         state.replClassLoader =
           addReplClassLoaderIfNeeded(state.urlClassLoader, state.replClassDirUri, state.sessionUUID)
       }
-      if (replClassDirUri.isDefined && replClassDirUri != state.replClassDirUri) {
+      val globalReplUri = conf.getOption("spark.repl.class.uri")
+      if (replClassDirUri.isDefined && replClassDirUri != state.replClassDirUri &&
+          replClassDirUri != globalReplUri) {
         state.replClassDirUri = replClassDirUri
         state.replClassLoader =
           addReplClassLoaderIfNeeded(state.urlClassLoader, state.replClassDirUri, state.sessionUUID)
