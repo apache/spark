@@ -547,7 +547,9 @@ class StringIndexerSuite extends MLTest with DefaultReadWriteTest {
       .setOutputCol(outputCol)
       .setHandleInvalid("skip")
 
-    checkAnswer(model.transform(data).drop("label"), Seq(Row(0.0)))
+    val transformed = model.transform(data)
+    assert(!transformed.schema(outputCol).nullable)
+    checkAnswer(transformed.drop("label"), Seq(Row(0.0)))
   }
 
   test("Correctly skipping NULL and NaN values") {

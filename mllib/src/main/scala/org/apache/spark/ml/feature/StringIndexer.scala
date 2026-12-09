@@ -357,11 +357,12 @@ class StringIndexerModel (
 
   private def getSkipInvalidIndexer(
       labelToIndex: OpenHashMap[String, Int]): UserDefinedFunction = {
+    // NaN marks invalid labels for na.drop while keeping the output non-nullable.
     udf { label: String =>
       if (label == null) {
-        null
+        Double.NaN
       } else {
-        labelToIndex.get(label).map(index => java.lang.Double.valueOf(index.toDouble)).orNull
+        labelToIndex.get(label).map(_.toDouble).getOrElse(Double.NaN)
       }
     }.asNondeterministic()
   }
