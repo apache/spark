@@ -9530,6 +9530,7 @@ object SQLConf {
         "such subquery is rewritten against the outer plan, as before SPARK-59351, which can " +
         "fail with an internal error when it references the plan of the subquery it is nested in.")
       .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(true)
 
