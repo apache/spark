@@ -195,17 +195,28 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
-  // The left watermark is on a join key, so eviction removes right rows by their key. The check
-  // does not decide whether that key keeps their event time rightTime above the watermark, so the
-  // query runs and logs a warning once, whatever the key: rightTs, one second above rightTime, or
-  // rightTime itself.
-  Seq("rightTs" -> "rightTs", "rightTime" -> "rightTime").foreach { case (key, name) =>
-    test(s"a join with a watermark in its keys on $name before a window only logs a warning") {
+  // The left watermark is on a join key, so eviction removes right rows by their key. The query
+  // runs whatever the key. It logs a warning, once, only for a key that is rightTime plus a
+  // positive constant, as the optimizer leaves the condition, with the condition that moves the
+  // shift to the left key. It logs none for rightTime itself, a key that the right input computes,
+  // or another column, which the check does not decide.
+  Seq(
+    ("rightTime plus an interval", "rightTime + INTERVAL 1 SECOND",
+      Some("join on leftTime - INTERVAL '01' SECOND = rightTime instead of leftTime =")),
+    ("rightTime plus a timestampadd quantity", "timestampadd(SECOND, 1, rightTime)",
+      Some("join on timestampadd(SECOND, -1, leftTime) = rightTime instead of leftTime =")),
+    ("rightTime", "rightTime", None),
+    ("a key the right input computes", "rightTs", None),
+    ("another column", "rightOther", None)
+  ).foreach { case (name, key, rewrite) =>
+    test(s"a join with a watermark in its keys on $name before a window runs" +
+        rewrite.map(_ => " and logs a warning").getOrElse(" without a warning")) {
       withJoinConf {
         val (leftInput, left) = input("left")
         val (rightInput, right) = input("right")
         val joined = left.join(
-          right.withColumn("rightTs", $"rightTime" + expr("INTERVAL 1 SECOND")),
+          right.withColumn("rightTs", $"rightTime" + expr("INTERVAL 1 SECOND"))
+            .withColumn("rightOther", timestamp_seconds($"rightKey")),
           expr(s"leftKey = rightKey AND leftTime = $key"))
         val result = joined.groupBy(window($"rightTime", "10 seconds")).count()
         val logAppender = new LogAppender("join output watermark")
@@ -214,9 +225,16 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
             MultiAddData(leftInput, (1, 5L))(rightInput, (1, 5L)), CheckNewAnswer(),
             MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), CheckNewAnswer())
         }
-        assert(logAppender.loggingEvents.count(_.getMessage.getFormattedMessage.contains(
-          "The state of the right input of a stream-stream join is evicted by its join key " +
-            s"$name, as the join keys have a watermark")) == 1)
+        val warnings = logAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+          .filter(_.contains("of a stream-stream join is evicted by its join key"))
+        rewrite match {
+          case Some(fix) =>
+            assert(warnings.size == 1 && warnings.head.contains(
+              "The state of the right input of a stream-stream join is evicted by its join key") &&
+              warnings.head.contains("That key is above the event time rightTime") &&
+              warnings.head.contains(fix), warnings)
+          case None => assert(warnings.isEmpty, warnings)
+        }
       }
     }
   }
@@ -332,9 +350,12 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
           testStream(result)(start,
             MultiAddData(leftInput, (3, 50L))(rightInput, (3, 50L)), ProcessAllAvailable())
         }
-        // The check runs only on the first micro-batch of a run, here the replayed one.
+        // The check runs only on the first micro-batch of a run, here the replayed one, and says
+        // how to fix the query.
         assert(logAppender.loggingEvents.count(_.getMessage.getFormattedMessage.contains(
           "the state of the left input of a stream-stream join has no cutoff")) == 1)
+        assert(logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+          "change the query as described and start it from a new checkpoint location.")))
       }
     }
   }
