@@ -369,26 +369,28 @@ private[spark] class MemoryStore(
 
     // On a normal return, ownership of the stream and buffers passes to the memory entry or to the
     // PartiallySerializedBlock instead.
-    val putResult = Utils.tryWithSafeFailureCallback {
-      putIterator(blockId, values, classTag, memoryMode, valuesHolder)
+    val res = Utils.tryWithSafeFailureCallback {
+      putIterator(blockId, values, classTag, memoryMode, valuesHolder) match {
+        case Right(storedSize) => Right(storedSize)
+        case Left(unrollMemoryUsedByThisBlock) =>
+          Utils.tryWithSafeFailureCallback {
+            Left(new PartiallySerializedBlock(
+              this,
+              serializerManager,
+              blockId,
+              valuesHolder.serializationStreamForPartialBlock,
+              valuesHolder.redirectableStream,
+              unrollMemoryUsedByThisBlock,
+              memoryMode,
+              valuesHolder.bbos,
+              values,
+              classTag))
+          } {
+            releaseUnrollMemoryForThisTask(memoryMode, unrollMemoryUsedByThisBlock)
+          }
+      }
     } {
       valuesHolder.closeOnFailure()
-    }
-
-    val res = putResult match {
-      case Right(storedSize) => Right(storedSize)
-      case Left(unrollMemoryUsedByThisBlock) =>
-        Left(new PartiallySerializedBlock(
-          this,
-          serializerManager,
-          blockId,
-          valuesHolder.serializationStreamForPartialBlock,
-          valuesHolder.redirectableStream,
-          unrollMemoryUsedByThisBlock,
-          memoryMode,
-          valuesHolder.bbos,
-          values,
-          classTag))
     }
 
     // If the task was killed, the caller never receives a PartiallySerializedBlock, so discard it
@@ -830,15 +832,14 @@ private class SerializedValuesHolder[T](
         serializationStreamClosed = true
         // close() might write buffered data or end-of-stream markers, so discard that output.
         redirectableStream.setOutputStream(OutputStream.nullOutputStream())
-        try {
+        // A previous serializer close may have failed after clearing its output, so even a
+        // successful retry does not guarantee that it closed the compression stream.
+        Utils.tryWithSafeFailureCallback {
           serializationStream.close()
-        } catch {
-          case t: Throwable =>
-            // A serializer whose close() fails, for example while flushing into the compression
-            // stream, might not close that stream, so close it here. The original error is
-            // rethrown, and an error from this close is suppressed into it.
-            Utils.tryWithSafeFailureCallback(throw t)(compressedStream.close())
+        } {
+          compressedStream.close()
         }
+        compressedStream.close()
       }
     } finally {
       // This does not allocate, and it is a no-op if `build()` handed the buffers to an entry.
@@ -925,12 +926,16 @@ private class CloseOnceOutputStream(out: OutputStream) extends FilterOutputStrea
  */
 private[storage] class RedirectableOutputStream extends OutputStream {
   private[this] var os: OutputStream = _
-  def setOutputStream(s: OutputStream): Unit = { os = s }
-  override def write(b: Int): Unit = os.write(b)
-  override def write(b: Array[Byte]): Unit = os.write(b)
-  override def write(b: Array[Byte], off: Int, len: Int): Unit = os.write(b, off, len)
-  override def flush(): Unit = os.flush()
-  override def close(): Unit = os.close()
+  // A codec may write on another thread. Detaching a sink must wait for its in-flight writes
+  // before the caller can safely dispose of its buffers.
+  def setOutputStream(s: OutputStream): Unit = synchronized { os = s }
+  override def write(b: Int): Unit = synchronized { os.write(b) }
+  override def write(b: Array[Byte]): Unit = synchronized { os.write(b) }
+  override def write(b: Array[Byte], off: Int, len: Int): Unit = synchronized {
+    os.write(b, off, len)
+  }
+  override def flush(): Unit = synchronized { os.flush() }
+  override def close(): Unit = synchronized { os.close() }
 }
 
 /**

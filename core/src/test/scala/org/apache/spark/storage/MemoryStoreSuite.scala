@@ -27,6 +27,7 @@ import scala.util.Random
 
 import com.esotericsoftware.kryo.{KryoException, KryoSerializable}
 import com.esotericsoftware.kryo.io.{Input => KryoInput, Output => KryoOutput}
+import org.mockito.{ArgumentMatchers, Mockito}
 import org.scalatest._
 
 import org.apache.spark._
@@ -63,10 +64,9 @@ class MemoryStoreSuite
   def rdd(rddId: Int, splitId: Int): RDDBlockId = RDDBlockId(rddId, splitId)
 
   // Save modified system properties so that we can restore them after tests.
-  val originalArch = Utils.osArch
   val originalCompressedOops = System.getProperty(TEST_USE_COMPRESSED_OOPS_KEY)
 
-  def reinitializeSizeEstimator(arch: String, useCompressedOops: String): Unit = {
+  def reinitializeSizeEstimator(useCompressedOops: String): Unit = {
     def set(k: String, v: String): Unit = {
       if (v == null) {
         System.clearProperty(k)
@@ -74,7 +74,6 @@ class MemoryStoreSuite
         System.setProperty(k, v)
       }
     }
-    set("os.arch", arch)
     set(TEST_USE_COMPRESSED_OOPS_KEY, useCompressedOops)
     val initialize = PrivateMethod[Unit](Symbol("initialize"))
     SizeEstimator invokePrivate initialize()
@@ -82,14 +81,14 @@ class MemoryStoreSuite
 
   override def beforeEach(): Unit = {
     super.beforeEach()
-    // Set the arch to 64-bit and compressedOops to true to get a deterministic test-case
-    reinitializeSizeEstimator("amd64", "true")
+    // Set compressedOops to true to get a deterministic test-case.
+    reinitializeSizeEstimator("true")
   }
 
   override def afterEach(): Unit = {
     super.afterEach()
     // Restore system properties and SizeEstimator to their original states.
-    reinitializeSizeEstimator(originalArch, originalCompressedOops)
+    reinitializeSizeEstimator(originalCompressedOops)
   }
 
   def makeMemoryStore(
@@ -820,6 +819,53 @@ class MemoryStoreSuite
     assert(CloseTrackingCompressionCodec.closed.get === 1,
       "compression stream should be closed once when the serializer fails to close")
     assert(!memoryStore.contains(blockId))
+  }
+
+  test("SPARK-62048: failed partial block handoff releases its resources") {
+    val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager())
+    // Inject a listener-registration failure without mocking the memory store or codec.
+    val tc = Mockito.spy(TaskContext.empty())
+    val error = new IllegalStateException("listener registration failed")
+    Mockito.doThrow(error).when(tc).addTaskCompletionListener(
+      ArgumentMatchers.any(classOf[TaskCompletionListener]))
+    TaskContext.setTaskContext(tc)
+    try {
+      val random = new Random(42)
+      val values = Iterator.fill[Any](400) {
+        val bytes = new Array[Byte](1000)
+        random.nextBytes(bytes)
+        bytes
+      }
+      val thrown = intercept[IllegalStateException] {
+        memoryStore.putIteratorAsBytes(rdd(0, 0), values, ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      assert(thrown eq error)
+      assert(memoryStore.currentUnrollMemoryForThisTask === 0)
+      assert(CloseTrackingCompressionCodec.opened.get === 1)
+      assert(CloseTrackingCompressionCodec.closed.get === 1)
+    } finally {
+      memoryStore.releaseUnrollMemoryForThisTask(MemoryMode.ON_HEAP)
+      TaskContext.unset()
+    }
+  }
+
+  test("SPARK-62048: a failed first serializer close still closes compression") {
+    val ser = new KryoSerializer(new SparkConf(false))
+    val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager(ser = ser))
+    val values = (1 to 3).iterator.map { i =>
+      if (i == 3) CloseTrackingCompressionCodec.failWrites = true
+      new Array[Byte](10)
+    }
+    try {
+      val error = intercept[KryoException] {
+        memoryStore.putIteratorAsBytes(rdd(0, 0), values, ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      assert(error.getMessage.contains(CloseTrackingCompressionCodec.writeFailureMessage))
+      assert(CloseTrackingCompressionCodec.opened.get === 1)
+      assert(CloseTrackingCompressionCodec.closed.get === 1)
+    } finally {
+      CloseTrackingCompressionCodec.failWrites = false
+    }
   }
 
   test("SPARK-62048: putIteratorAsBytes closes the compression stream when the input iterator " +

@@ -17,7 +17,10 @@
 
 package org.apache.spark.storage
 
+import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.reflect.ClassTag
 
@@ -25,6 +28,8 @@ import org.mockito.Mockito
 import org.mockito.Mockito.atLeastOnce
 import org.mockito.invocation.InvocationOnMock
 import org.scalatest.PrivateMethodTester
+import org.scalatest.concurrent.Eventually.{eventually, timeout}
+import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.{SparkConf, SparkException, SparkFunSuite, TaskContext, TaskContextImpl}
 import org.apache.spark.memory.MemoryMode
@@ -94,6 +99,47 @@ class PartiallySerializedBlockSuite
       bbos,
       rest = iter,
       classTag = implicitly[ClassTag[T]])
+  }
+
+  test("SPARK-62048: redirect waits for an in-flight write") {
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val detached = new CountDownLatch(1)
+    val error = new AtomicReference[Throwable]()
+    val stream = new RedirectableOutputStream
+    stream.setOutputStream(new OutputStream {
+      override def write(b: Int): Unit = {
+        entered.countDown()
+        assert(release.await(30, TimeUnit.SECONDS))
+      }
+    })
+    val writer = new Thread(() => {
+      try stream.write(1) catch { case t: Throwable => error.set(t) }
+    })
+    val redirect = new Thread(() => {
+      try {
+        stream.setOutputStream(OutputStream.nullOutputStream())
+        detached.countDown()
+      } catch { case t: Throwable => error.set(t) }
+    })
+    writer.setDaemon(true)
+    redirect.setDaemon(true)
+    writer.start()
+    try {
+      assert(entered.await(10, TimeUnit.SECONDS))
+      redirect.start()
+      eventually(timeout(10.seconds)) {
+        assert(redirect.getState === Thread.State.BLOCKED)
+      }
+      assert(detached.getCount === 1)
+    } finally {
+      release.countDown()
+      writer.join(10000)
+      redirect.join(10000)
+    }
+    assert(!writer.isAlive && !redirect.isAlive)
+    assert(error.get() == null)
+    assert(detached.getCount === 0)
   }
 
   test("valuesIterator() and finishWritingToStream() cannot be called after discard() is called") {

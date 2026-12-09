@@ -1364,8 +1364,13 @@ private[spark] object Utils
           case callbackError: Throwable if callbackError ne t =>
             t.addSuppressed(callbackError)
             // Log it, since callers such as the task-kill path do not log the suppressed errors.
-            logWarning(log"Suppressing exception in failure callback: " +
-              log"${MDC(ERROR, callbackError.getMessage)}", callbackError)
+            try {
+              logWarning(log"Suppressing exception in failure callback: " +
+                log"${MDC(ERROR, callbackError.getMessage)}", callbackError)
+            } catch {
+              case NonFatal(loggingError) if loggingError ne t => t.addSuppressed(loggingError)
+              case NonFatal(_) =>
+            }
         }
         throw t
     }

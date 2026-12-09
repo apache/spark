@@ -39,6 +39,9 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.fs.audit.CommonAuditContext.currentAuditContext
 import org.apache.hadoop.ipc.{CallerContext => HadoopCallerContext}
 import org.apache.logging.log4j.Level
+import org.apache.logging.log4j.core.LogEvent
+import org.apache.logging.log4j.core.appender.AbstractAppender
+import org.apache.logging.log4j.core.config.Property
 import org.mockito.Mockito.when
 import org.scalatest.time.SpanSugar._
 import org.scalatestplus.mockito.MockitoSugar.mock
@@ -1478,6 +1481,28 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     assert(e3 eq sameError)
     assert(e3.getSuppressed.isEmpty)
     TaskContext.unset()
+  }
+
+  test("tryWithSafeFailureCallback preserves the original error if logging fails") {
+    val original = new IllegalStateException("block failed")
+    val cleanup = new IllegalStateException("cleanup failed")
+    val logging = new IllegalStateException("logging failed")
+    val appender = new AbstractAppender("failingAppender", null, null, false,
+      Property.EMPTY_ARRAY) {
+      override def append(event: LogEvent): Unit = {
+        if (event.getMessage.getFormattedMessage.contains("Suppressing exception in failure")) {
+          throw logging
+        }
+      }
+    }
+    withLogAppender(appender, level = Some(Level.WARN)) {
+      val thrown = intercept[IllegalStateException] {
+        Utils.tryWithSafeFailureCallback(throw original)(throw cleanup)
+      }
+      assert(thrown eq original)
+      assert(thrown.getSuppressed.contains(cleanup))
+      assert(thrown.getSuppressed.exists(e => (e eq logging) || e.getCause == logging))
+    }
   }
 
   test("load extensions") {

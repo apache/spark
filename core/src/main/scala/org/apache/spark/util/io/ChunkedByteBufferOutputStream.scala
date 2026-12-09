@@ -113,15 +113,22 @@ private[spark] class ChunkedByteBufferOutputStream(
         ret(lastChunkIndex) = chunks(lastChunkIndex)
         ret(lastChunkIndex).flip()
       } else {
-        ret(lastChunkIndex) = allocator(position)
-        chunks(lastChunkIndex).flip()
-        ret(lastChunkIndex).put(chunks(lastChunkIndex))
-        ret(lastChunkIndex).flip()
-        StorageUtils.dispose(chunks(lastChunkIndex))
+        val lastChunk = chunks(lastChunkIndex)
+        val trimmed = allocator(position)
+        chunks(lastChunkIndex) = trimmed
+        try {
+          lastChunk.flip()
+          trimmed.put(lastChunk)
+          trimmed.flip()
+        } finally {
+          StorageUtils.dispose(lastChunk)
+        }
+        ret(lastChunkIndex) = trimmed
       }
-      // The returned buffer now owns the chunks, so dispose() must not free them.
+      val buffer = new ChunkedByteBuffer(ret)
+      // Transfer ownership only after the constructor succeeds.
       chunks.clear()
-      new ChunkedByteBuffer(ret)
+      buffer
     }
   }
 
