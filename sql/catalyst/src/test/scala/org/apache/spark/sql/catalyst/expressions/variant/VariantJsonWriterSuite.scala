@@ -963,6 +963,8 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     val jsonBytes = v.toJson(ZoneOffset.UTC).getBytes(UTF_8).length
     val exprs = Seq(StructsToJson(Map.empty, lit), StructsToJson(Map.empty, CreateArray(Seq(lit))),
       Cast(lit, StringType), VariantGet(lit, Literal("$"), StringType, failOnError = true),
+      // A nested string target: VariantGet.cast renders each object element through the writer.
+      VariantGet(lit, Literal("$.rows"), ArrayType(StringType), failOnError = true),
       // ToStringBase's variant case: a cast of an array that holds a variant, and Dataset.show.
       Cast(CreateArray(Seq(lit)), StringType), ToPrettyString(lit))
     for (e <- exprs; codegen <- Seq(false, true)) {
