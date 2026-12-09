@@ -28,6 +28,7 @@ import org.xml.sax.InputSource
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.xml.{ValidatorUtil, XmlOptions}
 import org.apache.spark.sql.types._
+import org.apache.spark.util.Utils
 
 /**
  * Utility to generate a Spark schema from an XSD. Not all XSD schemas are simple tabular schemas,
@@ -45,12 +46,13 @@ object XSDToSchema extends Logging{
    * @return Spark-compatible schema
    */
   def read(xsdPath: Path): StructType = {
-    val in = ValidatorUtil.openSchemaFile(xsdPath)
     val xmlSchemaCollection = new XmlSchemaCollection()
     xmlSchemaCollection.setBaseUri(xsdPath.toString)
-    // Pass bytes so that the parser detects the encoding from the BOM or the XML declaration,
-    // defaulting to UTF-8, instead of decoding with the JVM default charset.
-    val xmlSchema = xmlSchemaCollection.read(new InputSource(in))
+    val xmlSchema = Utils.tryWithResource(ValidatorUtil.openSchemaFile(xsdPath)) { in =>
+      // Pass bytes so that the parser detects the encoding from the BOM or the XML declaration,
+      // defaulting to UTF-8, instead of decoding with the JVM default charset.
+      xmlSchemaCollection.read(new InputSource(in))
+    }
     getStructType(xmlSchema)
   }
 
