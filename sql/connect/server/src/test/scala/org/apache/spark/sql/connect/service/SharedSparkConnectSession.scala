@@ -26,30 +26,25 @@ import org.apache.spark.sql.test.SharedSparkSession
  * Registers a base-session creator once per suite (beforeAll) so suite execution order in a
  * shared JVM does not matter, and flushes all sessions around every test (beforeEach / afterEach)
  * so no session leaks between tests or into the next suite.
+ *
+ * The creator is not cleared after the suite: [[SparkConnectService.start]] does not register
+ * one while an earlier suite's service is still running.
  */
 trait SharedSparkConnectSession extends SharedSparkSession { self: Suite =>
 
-  override def beforeAll(): Unit = {
+  protected override def beforeAll(): Unit = {
     super.beforeAll()
     SparkConnectService.sessionManager.resetBaseSessionForTesting()
     SparkConnectService.sessionManager.initializeBaseSession(() => spark.newSession())
   }
 
-  override def beforeEach(): Unit = {
+  protected override def beforeEach(): Unit = {
     super.beforeEach()
     SparkConnectService.sessionManager.invalidateAllSessions()
   }
 
-  override def afterEach(): Unit = {
+  protected override def afterEach(): Unit = {
     SparkConnectService.sessionManager.invalidateAllSessions()
     super.afterEach()
-  }
-
-  override def afterAll(): Unit = {
-    try {
-      SparkConnectService.sessionManager.resetBaseSessionForTesting()
-    } finally {
-      super.afterAll()
-    }
   }
 }

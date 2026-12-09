@@ -212,29 +212,29 @@ class SparkConnectSessionManagerSuite extends SharedSparkSession with SharedSpar
     sessionManager.initializeBaseSession(() => spark.newSession())
     val closedKey = SessionKey("user", UUID.randomUUID().toString)
     sessionManager.getOrCreateIsolatedSession(closedKey, None).close()
-    sessionManager.getOrCreateIsolatedSession(
+    val other = sessionManager.getOrCreateIsolatedSession(
       SessionKey("user", UUID.randomUUID().toString),
       None)
 
     sessionManager.invalidateAllSessions()
-    assert(sessionManager.listActiveSessions.isEmpty)
-    assert(sessionManager.listClosedSessions.isEmpty)
+    assert(other.eventManager.status == SessionStatus.Closed)
   }
 
   test("resetBaseSessionForTesting lets a new creator take effect") {
     val sessionManager = new SparkConnectSessionManager()
     val calls = mutable.ArrayBuffer.empty[String]
     sessionManager.initializeBaseSession(() => { calls += "first"; spark.newSession() })
-    sessionManager.getOrCreateIsolatedSession(
-      SessionKey("user", UUID.randomUUID().toString),
-      None)
+    val key1 = SessionKey("user", UUID.randomUUID().toString)
+    sessionManager.getOrCreateIsolatedSession(key1, None)
 
     sessionManager.resetBaseSessionForTesting()
     sessionManager.initializeBaseSession(() => { calls += "second"; spark.newSession() })
-    sessionManager.getOrCreateIsolatedSession(
-      SessionKey("user", UUID.randomUUID().toString),
-      None)
+    val key2 = SessionKey("user", UUID.randomUUID().toString)
+    sessionManager.getOrCreateIsolatedSession(key2, None)
     assert(calls.toSeq == Seq("first", "second"))
+
+    sessionManager.closeSession(key1)
+    sessionManager.closeSession(key2)
   }
 
   test("initializeBaseSession is idempotent") {

@@ -55,9 +55,9 @@ class SparkConnectSessionManager extends Logging {
       .maximumSize(SparkEnv.get.conf.get(CONNECT_SESSION_MANAGER_CLOSED_SESSIONS_TOMBSTONES_SIZE))
       .build[SessionKey, SessionHolderInfo]()
 
-  private def baseSession: Option[SparkSession] = {
-    if (_baseSession.isEmpty && baseSessionCreator.isDefined) {
-      _baseSession = Some(baseSessionCreator.get())
+  private def baseSession: Option[SparkSession] = synchronized {
+    if (_baseSession.isEmpty) {
+      _baseSession = baseSessionCreator.map(_())
     }
     _baseSession
   }
@@ -66,7 +66,7 @@ class SparkConnectSessionManager extends Logging {
    * Initialize the base SparkSession from the provided SparkContext. This should be called once
    * during SparkConnectService startup.
    */
-  def initializeBaseSession(createSession: () => SparkSession): Unit = {
+  def initializeBaseSession(createSession: () => SparkSession): Unit = synchronized {
     if (baseSessionCreator.isEmpty) {
       baseSessionCreator = Some(createSession)
     }
@@ -459,15 +459,15 @@ class SparkConnectSessionManager extends Logging {
   }
 
   /**
-   * Used for testing
+   * Used for testing.
    */
-  private[connect] def resetBaseSessionForTesting(): Unit = {
+  private[connect] def resetBaseSessionForTesting(): Unit = synchronized {
     baseSessionCreator = None
     _baseSession = None
   }
 
   /**
-   * Used for testing
+   * Used for testing.
    */
   private[connect] def putSessionForTesting(sessionHolder: SessionHolder): Unit = {
     sessionStore.put(sessionHolder.key, sessionHolder)
