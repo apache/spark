@@ -19,11 +19,12 @@ package org.apache.spark.sql.catalyst.analysis
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Literal, ScalarSubquery, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, LogicalPlan, OneRowRelation, Project, WithCTE}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, ExprId, Literal, OuterReference, ScalarSubquery, SubqueryExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, LogicalPlan, OneRowRelation, Project, SubqueryAlias, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.RELATION_TIME_TRAVEL
 import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.errors.QueryCompilationErrors
 
 /**
  * Evaluates the scalar subqueries in the timestamp of a time travel, so that the relation can be
@@ -35,6 +36,10 @@ import org.apache.spark.sql.classic.SparkSession
  * without the CTE definitions of the query around it. A time travel in such a plan that reads
  * one of these CTEs is therefore left for the analysis of the query around it, and this rule also
  * visits the plans of subquery expressions.
+ *
+ * As the timestamp is evaluated once, a CTE defined in the evaluated subquery cannot reference a
+ * column of an outer query. A MATERIALIZED CTE defined in it cannot also be read by the rest of
+ * the query, as it would be evaluated once for the subquery and once more for the other reads.
  */
 class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
@@ -49,9 +54,9 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
         val readCTEDefs = ts.collect {
           case s: ScalarSubquery => s.exprId -> cteDefsReadBy(s.plan, cteDefs)
         }.toMap
-        val hasReadCTEDefs = readCTEDefs.values.forall { case (_, complete) => complete }
-        if (!hasReadCTEDefs && AnalysisContext.get.isSubqueryPlan) {
-          // This is the plan of a subquery expression, and it does not define a CTE that the
+        val allReadCTEDefsFound = readCTEDefs.values.forall { case (_, complete) => complete }
+        if (!allReadCTEDefsFound && AnalysisContext.get.isSubqueryPlan) {
+          // This is the plan of a subquery expression, and it does not define every CTE that the
           // timestamp reads, directly or through another CTE. Leave the time travel for the
           // analysis of the query around it, which evaluates it with the CTE definitions of that
           // query, or fails as before if no plan defines the CTE.
@@ -59,8 +64,9 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
         } else {
           val subqueryEvaluated = ts.transform {
             case s: ScalarSubquery =>
-              // `RelationTimeTravel` is a leaf node. Subqueries in it cannot resolve any
-              // outer references and should not be correlated.
+              // `RelationTimeTravel` is a leaf node, so a subquery in it cannot be correlated
+              // with the plan around it. The definitions of the CTEs that it reads can be, and
+              // are checked by `checkAddedCTEDefs` below.
               assert(!s.isCorrelated, "Correlated subquery should not appear in " +
                 classOf[EvalSubqueriesForTimeTravel].getSimpleName)
               val (defs, _) = readCTEDefs(s.exprId)
@@ -71,6 +77,10 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
               val wrappedPlan = Project(Seq(Alias(subquery, "result")()), OneRowRelation())
               val spark = SparkSession.active
               val qe = spark.sessionState.executePlan(wrappedPlan)
+              // The errors of the analysis of the evaluated plan come first, e.g. the one for a
+              // MATERIALIZED definition that references a column of an outer query.
+              qe.analyzed
+              checkAddedCTEDefs(defs, s, ts, plan, cteDefs)
               val result = qe.executedPlan.executeCollect().head.get(0, s.dataType)
               Literal(result, s.dataType)
           }
@@ -115,5 +125,88 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
     }.partitionMap(identity)
     val definedIds = defIds.toSet
     refIds.filterNot(definedIds.contains).distinct
+  }
+
+  /**
+   * Fails if one of the definitions `defs` added to the evaluated scalar subquery `subquery` of
+   * the timestamp `ts` cannot be evaluated with it on its own. Only the definitions that the
+   * subquery reads count, not those that only an unread CTE of its own WITH clause reads, which
+   * are added so that the plan defines every CTE that it references, but are not evaluated. A
+   * definition that references a column of an outer query fails first, then a MATERIALIZED
+   * definition that `plan` also reads from outside `subquery`.
+   */
+  private def checkAddedCTEDefs(
+      defs: Seq[CTERelationDef],
+      subquery: ScalarSubquery,
+      ts: Expression,
+      plan: LogicalPlan,
+      cteDefs: => Seq[CTERelationDef]): Unit = {
+    val evaluatedDefs = if (defs.isEmpty) {
+      Nil
+    } else {
+      val evaluatedIds = cteIdsRead(subquery.plan, None, cteDefs)
+      defs.filter(d => evaluatedIds.contains(d.id))
+    }
+    if (evaluatedDefs.exists(hasOuterReference)) {
+      throw QueryCompilationErrors.invalidTimestampExprForTimeTravel(
+        "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.COLUMN_REFERENCE", ts)
+    }
+    val materializedDefs = evaluatedDefs.filter(_.materialized.contains(true))
+    if (materializedDefs.nonEmpty) {
+      val readIds = cteIdsRead(plan, Some(subquery.exprId), cteDefs)
+      materializedDefs.find(d => readIds.contains(d.id)).foreach { cteDef =>
+        val cteName = cteDef.child match {
+          case alias: SubqueryAlias => alias.alias
+          case _ => cteDef.id.toString
+        }
+        throw QueryCompilationErrors.materializedCTEInTimeTravelTimestampError(
+          cteName, cteDef.child.origin)
+      }
+    }
+  }
+
+  /**
+   * Whether `cteDef` references a column of an outer query at its own operator level, which is
+   * what `MaterializedCTECheck` checks for a MATERIALIZED definition. An outer reference inside a
+   * subquery plan of the definition correlates that subquery with the definition instead.
+   */
+  private def hasOuterReference(cteDef: CTERelationDef): Boolean = {
+    cteDef.child.exists(_.expressions.exists(_.exists {
+      case _: OuterReference => true
+      // Defense in depth, as in `MaterializedCTECheck`: only hand-built plans have a subquery
+      // with outer-scope references here, as the analyzer does not create them.
+      case s: SubqueryExpression => s.outerScopeAttrs.nonEmpty
+      case _ => false
+    }))
+  }
+
+  /**
+   * Returns the ids of the CTEs that `plan` reads, outside the subquery expression with the id
+   * `skipped` if given: directly, or in the definitions of the CTEs that it reads, as `InlineCTE`
+   * counts the references of a CTE.
+   */
+  private def cteIdsRead(
+      plan: LogicalPlan,
+      skipped: Option[ExprId],
+      cteDefs: Seq[CTERelationDef]): Set[Long] = {
+    lazy val cteDefsById = cteDefs.map(cteDef => cteDef.id -> cteDef).toMap
+    val readIds = mutable.HashSet.empty[Long]
+    val pending = mutable.Queue.empty[Long]
+    def visit(p: LogicalPlan): Unit = p match {
+      // A reference in a definition counts only if the CTE is read, see below.
+      case _: CTERelationDef =>
+      case ref: CTERelationRef => if (readIds.add(ref.cteId)) pending += ref.cteId
+      case _ =>
+        p.children.foreach(visit)
+        p.expressions.foreach(_.foreach {
+          case s: SubqueryExpression if !skipped.contains(s.exprId) => visit(s.plan)
+          case _ =>
+        })
+    }
+    visit(plan)
+    while (pending.nonEmpty) {
+      cteDefsById.get(pending.dequeue()).foreach(cteDef => visit(cteDef.child))
+    }
+    readIds.toSet
   }
 }
