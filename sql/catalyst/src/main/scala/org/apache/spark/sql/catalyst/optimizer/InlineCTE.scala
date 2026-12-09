@@ -29,14 +29,16 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
 /**
  * Inlines CTE definitions into corresponding references if either of the conditions satisfies:
  * 1. The CTE definition contains attribute references to an outer query, or it is deterministic
- *    and has no LIMIT, OFFSET or TAIL that selects rows. Each independently evaluated reference
- *    can keep different rows at such an operator, even below a sort when rows tie at the cutoff.
- *    These operators do not count when they sit inside or above a recursive loop, so that
- *    `LIMIT ALL` and the limits of individual references can reach the loop, when they only cap
- *    the rows of a subquery whose result depends only on its number of rows, such as EXISTS, or
- *    when they belong to a nested CTE that stays shared. A deterministic definition is also
- *    inlined when its WITH is on a correlated path, because the decorrelator cannot traverse a
- *    correlated WithCTE.
+ *    and has no LIMIT, OFFSET or TAIL that picks rows. Each inlined copy can pick different rows
+ *    at such an operator, even after a sort if rows tie at the cutoff. These operators do not
+ *    count:
+ *    - one that only caps a subquery whose result depends only on its row count, such as EXISTS;
+ *    - one in a nested CTE that stays shared;
+ *    - any of them, if the definition has a recursive loop, outside its subqueries, with no LIMIT
+ *      of the definition above it. Such a loop may need the limits of the references, or
+ *      `LIMIT ALL`, to stop, and those reach the loop only in an inlined copy.
+ *    A deterministic definition is also inlined when its WITH is on a correlated path, because
+ *    the decorrelator cannot see through a correlated WithCTE.
  * 2. The CTE definition is only referenced once throughout the main query and all the subqueries.
  *
  * A user-specified `MATERIALIZED` or `NOT MATERIALIZED` option on a CTE definition overrides the
@@ -108,29 +110,25 @@ case class InlineCTE(
   }
 
   private def canInlineWithLimit(plan: LogicalPlan, isCorrelated: => Boolean): Boolean = {
-    // The decorrelator cannot traverse a correlated WithCTE.
-    !hasRowSelectingLimit(plan) || isCorrelated
+    // The decorrelator cannot see through a correlated WithCTE.
+    !hasRowSelectingLimit(plan) || !limitsCapRecursion(plan) || isCorrelated
   }
 
   /**
-   * Whether `plan` has a LIMIT, OFFSET or TAIL that can keep different rows in each independently
-   * evaluated copy of `plan`. Not counted are one inside or above a recursive loop, because only
-   * an inlined reference lets `LIMIT ALL` (SPARK-62604) and the limits of individual references
-   * reach the loop, one that only caps the rows of a subquery whose result depends only on its
-   * number of rows, such as EXISTS, and one in a nested CTE definition that stays shared, whose
-   * copies are planned to one reused shuffle.
+   * Whether `plan` has a LIMIT, OFFSET or TAIL at which each copy of `plan` can pick different
+   * rows. It skips one that only caps a subquery whose result depends only on its row count, such
+   * as EXISTS, and one in a nested CTE that stays shared, because all copies of that CTE read one
+   * reused shuffle.
    */
   private def hasRowSelectingLimit(plan: LogicalPlan): Boolean = plan match {
-    case _: UnionLoop => false
-    case _: GlobalLimit | _: LocalLimit | _: Offset | _: Tail
-        if !plan.exists(_.isInstanceOf[UnionLoop]) => true
+    case _: GlobalLimit | _: LocalLimit | _: Offset | _: Tail => true
     case w: WithCTE => hasRowSelectingLimit(w.plan)
     case _ =>
       plan.children.exists(hasRowSelectingLimit) ||
         plan.expressions.exists(_.exists {
           case e: Exists => hasRowSelectingLimit(stripRowCount(e.plan))
-          // `RewriteNonCorrelatedExists` turns an uncorrelated EXISTS into a scalar subquery that
-          // returns a literal.
+          // `RewriteNonCorrelatedExists` has already turned an uncorrelated EXISTS into a scalar
+          // subquery that returns a literal.
           case s: ScalarSubquery if returnsConstantRows(s.plan) =>
             hasRowSelectingLimit(stripRowCount(s.plan))
           case s: SubqueryExpression => hasRowSelectingLimit(s.plan)
@@ -139,8 +137,24 @@ case class InlineCTE(
   }
 
   /**
-   * Strips the operators at the root of `plan` that change at most its number of rows. Which rows
-   * a limit among them keeps does not change how many rows the stripped operators return.
+   * Whether every recursive loop that a reference's limit could reach has a LIMIT of `plan` above
+   * it. A reference's limit can reach the loop only through that LIMIT, and that LIMIT reaches the
+   * loop in a shared CTE too. A loop without one may need the references' limits, or `LIMIT ALL`
+   * (SPARK-62604), to stop before `spark.sql.cteRecursionRowLimit`, and only an inlined copy gets
+   * them.
+   */
+  private def limitsCapRecursion(plan: LogicalPlan, belowLimit: Boolean = false): Boolean =
+    plan match {
+      case _: UnionLoop => belowLimit
+      case _: GlobalLimit | _: LocalLimit => plan.children.forall(limitsCapRecursion(_, true))
+      // A nested WithCTE keeps its definitions shared, so only its main plan matters.
+      case w: WithCTE => limitsCapRecursion(w.plan, belowLimit)
+      case _ => plan.children.forall(limitsCapRecursion(_, belowLimit))
+    }
+
+  /**
+   * Removes the operators at the top of `plan` whose row count does not depend on which rows they
+   * read, such as LIMIT, Project and Sort.
    */
   private def stripRowCount(plan: LogicalPlan): LogicalPlan = plan match {
     case _: GlobalLimit | _: LocalLimit | _: Offset | _: Tail | _: Project | _: Sort |
@@ -149,7 +163,7 @@ case class InlineCTE(
     case _ => plan
   }
 
-  /** Whether every row of `plan` has the same constant values, so only their number matters. */
+  /** Whether every row of `plan` holds the same constants, so only the number of rows matters. */
   private def returnsConstantRows(plan: LogicalPlan): Boolean = plan match {
     case _: GlobalLimit | _: LocalLimit | _: Offset | _: Tail | _: Sort | _: SubqueryAlias =>
       returnsConstantRows(plan.children.head)
