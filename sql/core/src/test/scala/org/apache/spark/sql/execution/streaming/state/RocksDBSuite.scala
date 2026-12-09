@@ -4743,6 +4743,216 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
     }
   }
 
+  private def commitVersions(db: RocksDB, versions: Seq[Int]): Unit = {
+    versions.foreach { version =>
+      db.load(version - 1)
+      db.put(s"k$version", s"v$version")
+      db.commit()
+    }
+  }
+
+  private def inMemoryLineageVersions(db: RocksDB): Seq[Int] =
+    db.lineageManager.getLineageForCurrVersion().map(_.version.toInt).toSeq
+
+  private def changelogLineageVersions(
+      db: RocksDB,
+      version: Long,
+      versionToUniqueId: mutable.Map[Long, String]): Seq[Int] = {
+    val reader = db.fileManager.getChangelogReader(version, versionToUniqueId.get(version))
+    try reader.lineage.map(_.version.toInt).toSeq finally reader.closeIfNeeded()
+  }
+
+  Seq(true -> (10 to 12), false -> (1 to 12)).foreach { case (truncate, expectedLineage) =>
+    testWithChangelogCheckpointingEnabled("V2 reload from an older snapshot with " +
+        s"truncateLineageOnLoad = $truncate starts the lineage at ${expectedLineage.head}") {
+      withTempDir { dir =>
+        val remoteDir = dir.getCanonicalPath
+        val conf = dbConf.copy(
+          minDeltasForSnapshot = 5, compactOnCommit = false, truncateLineageOnLoad = truncate)
+        val versionToUniqueId = mutable.Map[Long, String]()
+        // Maintenance runs once at the end, so only the snapshot at version 10 is uploaded
+        // and the changelogs keep the full lineage.
+        withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          commitVersions(db, 1 to 12)
+          db.doMaintenance()
+        }
+
+        withDB(remoteDir, version = 12, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          assertResult(expectedLineage)(inMemoryLineageVersions(db))
+          commitVersions(db, Seq(13))
+          assertResult(expectedLineage)(changelogLineageVersions(db, 13, versionToUniqueId))
+        }
+      }
+    }
+  }
+
+  Seq(true -> (8 to 10), false -> (1 to 10)).foreach { case (truncate, expectedLineage) =>
+    testWithChangelogCheckpointingEnabled("V2 restarts that never load a version with its own " +
+        s"snapshot with truncateLineageOnLoad = $truncate start the lineage at " +
+        s"${expectedLineage.head}") {
+      withTempDir { dir =>
+        val remoteDir = dir.getCanonicalPath
+        val conf = dbConf.copy(
+          minDeltasForSnapshot = 2, compactOnCommit = false, truncateLineageOnLoad = truncate)
+        val versionToUniqueId = mutable.Map[Long, String]()
+        // Each run ends one version after its snapshot and uploads it after its last changelog,
+        // so no restart loads a version that has its own snapshot, which would reset the lineage.
+        Seq(0 -> (1 to 3), 3 -> (4 to 5), 5 -> (6 to 7), 7 -> (8 to 9), 9 -> (10 to 11))
+          .foreach { case (loadVersion, versionsToCommit) =>
+            withDB(remoteDir, version = loadVersion, conf = conf,
+                enableStateStoreCheckpointIds = true, versionToUniqueId = versionToUniqueId) {
+              db =>
+                commitVersions(db, versionsToCommit)
+                db.doMaintenance()
+            }
+          }
+
+        withDB(remoteDir, version = 11, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          // Changelog 11 holds the lineage of run 5, which reloaded 9 from snapshot 8, then
+          // committed 10.
+          assertResult(expectedLineage)(changelogLineageVersions(db, 11, versionToUniqueId))
+        }
+      }
+    }
+  }
+
+  testWithChangelogCheckpointingEnabled("V2 reload with truncateLineageOnLoad keeps the full " +
+      "lineage when no snapshot was uploaded") {
+    withTempDir { dir =>
+      val remoteDir = dir.getCanonicalPath
+      val conf = dbConf.copy(
+        minDeltasForSnapshot = 100, compactOnCommit = false, truncateLineageOnLoad = true)
+      val versionToUniqueId = mutable.Map[Long, String]()
+      withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = true,
+          versionToUniqueId = versionToUniqueId) { db =>
+        commitVersions(db, 1 to 5)
+      }
+
+      // The load starts from version 0 and replays every changelog, so nothing is truncated.
+      withDB(remoteDir, version = 5, conf = conf, enableStateStoreCheckpointIds = true,
+          versionToUniqueId = versionToUniqueId) { db =>
+        assertResult(1 to 5)(inMemoryLineageVersions(db))
+      }
+    }
+  }
+
+  testWithChangelogCheckpointingEnabled("V2 changelog written with truncateLineageOnLoad " +
+      "loads with truncateLineageOnLoad off") {
+    withTempDir { dir =>
+      val remoteDir = dir.getCanonicalPath
+      val conf = dbConf.copy(
+        minDeltasForSnapshot = 5, compactOnCommit = false, truncateLineageOnLoad = true)
+      val versionToUniqueId = mutable.Map[Long, String]()
+      withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = true,
+          versionToUniqueId = versionToUniqueId) { db =>
+        commitVersions(db, 1 to 12)
+        db.doMaintenance()
+      }
+      // Writes changelog 13 with the lineage truncated to start at snapshot 10.
+      withDB(remoteDir, version = 12, conf = conf, enableStateStoreCheckpointIds = true,
+          versionToUniqueId = versionToUniqueId) { db =>
+        commitVersions(db, Seq(13))
+      }
+
+      // Loading with the conf off reads the checkpoint the way a release without truncation
+      // on load does, so this checks that a rollback can still load it.
+      withDB(remoteDir, version = 13, conf = conf.copy(truncateLineageOnLoad = false),
+          enableStateStoreCheckpointIds = true, versionToUniqueId = versionToUniqueId) { db =>
+        assertResult(10 to 13)(inMemoryLineageVersions(db))
+        (1 to 13).foreach { i => assertResult(s"v$i")(toStr(db.get(s"k$i"))) }
+      }
+    }
+  }
+
+  testWithChangelogCheckpointingEnabled("V2 auto-repair finds an older snapshot through older " +
+      "changelogs after the lineage was truncated on load") {
+    withSQLConf(
+      SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> false.toString,
+      SQLConf.STATE_STORE_AUTO_SNAPSHOT_REPAIR_ENABLED.key -> true.toString,
+      SQLConf.STATE_STORE_AUTO_SNAPSHOT_REPAIR_NUM_FAILURES_BEFORE_ACTIVATING.key -> "1") {
+      withTempDir { dir =>
+        val remoteDir = dir.getCanonicalPath
+        val conf = dbConf.copy(
+          minDeltasForSnapshot = 5, compactOnCommit = false, truncateLineageOnLoad = true)
+        val versionToUniqueId = mutable.Map[Long, String]()
+
+        withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          commitVersions(db, 1 to 5)
+          db.doMaintenance() // uploads the snapshot at 5
+          commitVersions(db, 6 to 12)
+          db.doMaintenance() // uploads the snapshot at 10
+        }
+        // The reload truncates the lineage [5, 12] to [10, 12]. Then add a snapshot at 15.
+        withDB(remoteDir, version = 12, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          assertResult(10 to 12)(inMemoryLineageVersions(db))
+          commitVersions(db, 13 to 15)
+          db.doMaintenance()
+        }
+
+        // Changelog 15 lists only snapshot 10. Corrupting 10 as well makes repair walk back
+        // through changelog 10 to find snapshot 5, which the truncated lineage no longer lists.
+        corruptFile(new File(remoteDir, s"15_${versionToUniqueId(15)}.zip"))
+        corruptFile(new File(remoteDir, s"10_${versionToUniqueId(10)}.zip"))
+
+        withDB(remoteDir, version = 15, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          (1 to 15).foreach { i => assertResult(s"v$i")(toStr(db.get(s"k$i"))) }
+          assertResult(5 to 15)(inMemoryLineageVersions(db))
+          db.commit()
+          assertResult(1)(db.metricsOpt.get.numSnapshotsAutoRepaired)
+        }
+      }
+    }
+  }
+
+  testWithChangelogCheckpointingEnabled("V2 auto-repair with truncateLineageOnLoad truncates " +
+      "the lineage to the snapshot it falls back to") {
+    withSQLConf(
+      SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> false.toString,
+      SQLConf.STATE_STORE_AUTO_SNAPSHOT_REPAIR_ENABLED.key -> true.toString,
+      SQLConf.STATE_STORE_AUTO_SNAPSHOT_REPAIR_NUM_FAILURES_BEFORE_ACTIVATING.key -> "1") {
+      withTempDir { dir =>
+        val remoteDir = dir.getCanonicalPath
+        val conf = dbConf.copy(
+          minDeltasForSnapshot = 5, compactOnCommit = false, truncateLineageOnLoad = false)
+        val versionToUniqueId = mutable.Map[Long, String]()
+
+        // With truncation off, the lineage written after the reload at 12 still starts at 5.
+        withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          commitVersions(db, 1 to 5)
+          db.doMaintenance() // uploads the snapshot at 5
+        }
+        withDB(remoteDir, version = 5, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          commitVersions(db, 6 to 12)
+          db.doMaintenance() // uploads the snapshot at 10
+        }
+        withDB(remoteDir, version = 12, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          commitVersions(db, 13 to 17)
+          db.doMaintenance() // uploads the snapshot at 15
+          assertResult(5 to 16)(changelogLineageVersions(db, 17, versionToUniqueId))
+        }
+
+        corruptFile(new File(remoteDir, s"15_${versionToUniqueId(15)}.zip"))
+
+        withDB(remoteDir, version = 17, conf = conf.copy(truncateLineageOnLoad = true),
+            enableStateStoreCheckpointIds = true, versionToUniqueId = versionToUniqueId) { db =>
+          (1 to 17).foreach { i => assertResult(s"v$i")(toStr(db.get(s"k$i"))) }
+          assertResult(10 to 17)(inMemoryLineageVersions(db))
+          db.commit()
+          assertResult(1)(db.metricsOpt.get.numSnapshotsAutoRepaired)
+        }
+      }
+    }
+  }
+
   // Test ensuring a race condition on no-overwrite filesystems (e.g., ABFS)
   // does not occur:
   // 1. Query run 1 uploads snapshot X.zip pointing to SST file Y.SST
