@@ -21,12 +21,14 @@ import java.io.IOException
 import java.net.{InetAddress, Socket}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
+import java.security.PrivilegedExceptionAction
 import java.util.Properties
 import java.util.zip.CRC32C
 
 import io.netty.buffer.{ByteBuf, Unpooled}
 import io.netty.channel.{Channel, ChannelConfig, ChannelFuture}
 import io.netty.util.concurrent.GenericFutureListener
+import org.apache.hadoop.security.UserGroupInformation
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.when
 import org.scalatest.concurrent.Eventually.eventually
@@ -322,23 +324,27 @@ class StreamingShuffleWriterSuite
   test("SPARK-62760: with spark.authenticate, a client without the secret can neither " +
     "register as a reader nor fail the writer") {
     val conf = newConf().set(NETWORK_AUTH_ENABLED, true).set(AUTH_SECRET, "secret")
-    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
-      val context = createTaskContext(sc.conf, 0)
-      try {
-        val writer = newWriter(sc, context)
-        withConnection(writer) { client =>
-          client.send(encode(new CreditControlMessage(0, 0, 1))).sync()
-          client.send(encode(terminationAck(12345L))).sync()
-          // The writer handles the messages of a connection in order, so once it fails this
-          // request, it has handled the messages above.
-          intercept[RuntimeException](client.sendRpcSync(ByteBuffer.allocate(1), 10000))
+    // A local SparkContext stores its auth secret in the current user's credentials, which
+    // outlive this test, so run it as a test user.
+    val connectWithoutSecret: PrivilegedExceptionAction[Unit] = () =>
+      withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
+        val context = createTaskContext(sc.conf, 0)
+        try {
+          val writer = newWriter(sc, context)
+          withConnection(writer) { client =>
+            client.send(encode(new CreditControlMessage(0, 0, 1))).sync()
+            client.send(encode(terminationAck(12345L))).sync()
+            // The writer handles the messages of a connection in order, so once it fails this
+            // request, it has handled the messages above.
+            intercept[RuntimeException](client.sendRpcSync(ByteBuffer.allocate(1), 10000))
+          }
+          writer.transportServerHandler.futureClients(0).isDone shouldBe false
+          writer.errorNotifier.getError() shouldBe empty
+        } finally {
+          context.markTaskCompleted(None)
         }
-        writer.transportServerHandler.futureClients(0).isDone shouldBe false
-        writer.errorNotifier.getError() shouldBe empty
-      } finally {
-        context.markTaskCompleted(None)
       }
-    }
+    UserGroupInformation.createUserForTesting("authTest", Array()).doAs(connectWithoutSecret)
   }
 
   test("SPARK-62760: without spark.authenticate, a reader registers without a handshake") {

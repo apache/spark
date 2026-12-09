@@ -18,6 +18,7 @@
 package org.apache.spark.shuffle.streaming
 
 import java.nio.ByteBuffer
+import java.security.PrivilegedExceptionAction
 import java.util.Properties
 import java.util.concurrent.{CountDownLatch, LinkedBlockingQueue, Semaphore, TimeoutException, TimeUnit}
 
@@ -29,6 +30,7 @@ import scala.reflect.ClassTag
 import io.netty.buffer.{ByteBufOutputStream, PooledByteBufAllocator}
 import io.netty.util.ResourceLeakDetector
 import io.netty.util.concurrent.{Future => NettyFuture}
+import org.apache.hadoop.security.UserGroupInformation
 import org.scalatest.Assertions.intercept
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.concurrent.Eventually.eventually
@@ -301,12 +303,16 @@ class StreamingShuffleSuite
         .set(NETWORK_AUTH_ENABLED, true)
         .set(AUTH_SECRET, "secret")
         .set(NETWORK_CRYPTO_ENABLED, aesEncryption)
-      withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
-        val g = new ShuffleGroup[Int](sc, 1, 1)
-        val write = g.write(0, Iterator((1, 1), (2, 2)))
-        await(g.read(0)._2) should be(Set((1, 1), (2, 2)))
-        await(write)
-      }
+      // A local SparkContext stores its auth secret in the current user's credentials, which
+      // outlive this test, so run it as a test user.
+      val readAndWrite: PrivilegedExceptionAction[Unit] = () =>
+        withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
+          val g = new ShuffleGroup[Int](sc, 1, 1)
+          val write = g.write(0, Iterator((1, 1), (2, 2)))
+          await(g.read(0)._2) should be(Set((1, 1), (2, 2)))
+          await(write)
+        }
+      UserGroupInformation.createUserForTesting("authTest", Array()).doAs(readAndWrite)
     }
   }
 
