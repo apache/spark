@@ -94,7 +94,7 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   `df.select(window($"time", "10 minutes").as("w")).withWatermark("w", "10 minutes")`, tracks the
   end of the window, and `dropDuplicatesWithinWatermark` keeps a key until the end of its window
   plus the delay. The end of the window is the first field named `end`; `withWatermark` requires it
-  to be a timestamp for a struct column. By default, state eviction also reads that field instead of
+  to be a timestamp for a struct column. State eviction also reads that field instead of
   the second field of the struct. With stream-stream join state format 4, a watermarked struct whose
   `end` field is not second or that has more than 64 fields can have a different time index after an
   upgrade. A NULL `end` can also change its index on upgrade. Rows kept under an old index may no
