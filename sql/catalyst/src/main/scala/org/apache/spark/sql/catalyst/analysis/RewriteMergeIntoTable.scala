@@ -154,9 +154,12 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       case None => splitRejectedInsertCondition(condition)
     }
 
-    // Keep the full INSERT condition as a source filter when it may guard failing ON or source
-    // expressions. Checking it in MergeRows after the anti join could evaluate those expressions
-    // on rows the condition rejects, e.g. casting an invalid source value to a number.
+    // Keep filtering before the join so rejected rows do not fail source casts.
+    // With current user 'alice', this excludes Bob's code = 'n/a' before casting:
+    // MERGE INTO t USING (SELECT CAST(code AS BIGINT) AS id, owner FROM raw) s
+    // ON t.id = s.id
+    // WHEN NOT MATCHED AND s.owner = lower(current_user()) THEN
+    //   INSERT (id) VALUES (s.id);
     val preserveSourceFilter = remainingCondition.nonEmpty &&
       (!ExprUtils.canEvaluateUnconditionally(cond) || source.exists { plan =>
         plan.expressions.exists(e => !ExprUtils.canEvaluateUnconditionally(trimAliases(e)))

@@ -433,6 +433,8 @@ case class MergeRowsExec(
 
   private def createProjection(exprs: Seq[Expression], partitionIndex: Int): UnsafeProjection = {
     val projection = UnsafeProjection.create(exprs, child.output)
+    // Expressions like spark_partition_id(), monotonically_increasing_id(), and rand()
+    // need the partition index for their IDs and random seeds.
     projection.initialize(partitionIndex)
     projection
   }
