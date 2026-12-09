@@ -115,11 +115,18 @@ object NestedColumnAliasing {
       plan: LogicalPlan,
       exprList: Seq[Expression],
       exclusiveAttrs: Seq[Attribute]): Option[LogicalPlan] = {
-    val attrToExtractValues = getAttributeToExtractValues(exprList, exclusiveAttrs)
+    val aliasNullChecks = SQLConf.get.getConf(SQLConf.NESTED_COLUMN_ALIASING_NULL_CHECKS)
+    val attrToExtractValues = getAttributeToExtractValues(exprList, exclusiveAttrs,
+      collectRootReferenceAndExtractValue(_, aliasNullChecks))
     if (attrToExtractValues.isEmpty) {
       None
     } else {
-      Some(rewritePlanWithAliases(plan, attrToExtractValues))
+      val nullChecked = if (aliasNullChecks) {
+        AttributeSet(exprList.flatMap(_.collect { case IsNull(a: AttributeReference) => a }))
+      } else {
+        AttributeSet.empty
+      }
+      Some(rewritePlanWithAliases(plan, attrToExtractValues, nullChecked))
     }
   }
 
@@ -128,7 +135,8 @@ object NestedColumnAliasing {
    */
   def rewritePlanWithAliases(
       plan: LogicalPlan,
-      attributeToExtractValues: Map[Attribute, Seq[ExtractValue]]): LogicalPlan = {
+      attributeToExtractValues: Map[Attribute, Seq[ExtractValue]],
+      nullChecked: AttributeSet = AttributeSet.empty): LogicalPlan = {
     // Each expression can contain multiple nested fields.
     // Note that we keep the original names to deliver to parquet in a case-sensitive way.
     // A new alias is created for each nested field.
@@ -149,31 +157,52 @@ object NestedColumnAliasing {
     val nestedFieldToAlias = attributeToExtractValuesAndAliases.values.flatten
       .map { case (field, alias) => field.canonicalized -> alias }.toMap
 
+    // The NULL check of a struct whose fields are aliased is aliased too, so that the struct is
+    // not read as a whole.
+    val isNullToAlias = nullChecked.toSeq
+      .filter(a => attributeToExtractValues.contains(a.canonicalized.asInstanceOf[Attribute]))
+      .map { a =>
+        val present = If(IsNull(a), Literal(null, BooleanType), Literal.TrueLiteral)
+        IsNull(a).canonicalized -> Alias(present, s"_present_${a.name}")()
+      }
+      .toMap
+
     // A reference attribute can have multiple aliases for nested fields.
     val attrToAliases =
-      AttributeMap(attributeToExtractValuesAndAliases.transform((_, v) => v.map(_._2)))
+      AttributeMap(attributeToExtractValuesAndAliases.map { case (attr, evAliases) =>
+        attr -> (evAliases.map(_._2) ++ isNullToAlias.get(IsNull(attr).canonicalized))
+      })
 
     plan match {
       case Project(projectList, child) =>
         Project(
-          getNewProjectList(projectList, nestedFieldToAlias),
-          replaceWithAliases(child, nestedFieldToAlias, attrToAliases))
+          getNewProjectList(projectList, nestedFieldToAlias, isNullToAlias),
+          replaceWithAliases(child, nestedFieldToAlias, attrToAliases, isNullToAlias))
 
       // The operators reaching here are already guarded by [[canPruneOn]].
       case other =>
-        replaceWithAliases(other, nestedFieldToAlias, attrToAliases)
+        replaceWithAliases(other, nestedFieldToAlias, attrToAliases, isNullToAlias)
     }
   }
+
+  /**
+   * Reads an aliased NULL check. The alias is NULL exactly when the struct is, so that an
+   * operator in between that pads its input with NULL, such as an outer join, keeps the result.
+   */
+  private def aliasedIsNull(alias: Alias): Expression = IsNull(alias.toAttribute)
 
   /**
    * Replace the [[ExtractValue]]s in a project list with aliased attributes.
    */
   def getNewProjectList(
       projectList: Seq[NamedExpression],
-      nestedFieldToAlias: Map[Expression, Alias]): Seq[NamedExpression] = {
+      nestedFieldToAlias: Map[Expression, Alias],
+      isNullToAlias: Map[Expression, Alias] = Map.empty): Seq[NamedExpression] = {
     projectList.map(_.transform {
       case f: ExtractValue if nestedFieldToAlias.contains(f.canonicalized) =>
         nestedFieldToAlias(f.canonicalized).toAttribute
+      case e: IsNull if isNullToAlias.contains(e.canonicalized) =>
+        aliasedIsNull(isNullToAlias(e.canonicalized))
     }.asInstanceOf[NamedExpression])
   }
 
@@ -184,12 +213,15 @@ object NestedColumnAliasing {
   def replaceWithAliases(
       plan: LogicalPlan,
       nestedFieldToAlias: Map[Expression, Alias],
-      attrToAliases: AttributeMap[Seq[Alias]]): LogicalPlan = {
+      attrToAliases: AttributeMap[Seq[Alias]],
+      isNullToAlias: Map[Expression, Alias] = Map.empty): LogicalPlan = {
     plan.withNewChildren(plan.children.map { plan =>
       Project(plan.output.flatMap(a => attrToAliases.getOrElse(a, Seq(a))), plan)
     }).transformExpressions {
       case f: ExtractValue if nestedFieldToAlias.contains(f.canonicalized) =>
         nestedFieldToAlias(f.canonicalized).toAttribute
+      case e: IsNull if isNullToAlias.contains(e.canonicalized) =>
+        aliasedIsNull(isNullToAlias(e.canonicalized))
     }
   }
 
@@ -228,15 +260,21 @@ object NestedColumnAliasing {
    * - Root references that are individually accessed
    * - [[GetStructField]] or [[GetArrayStructFields]] on top of other [[ExtractValue]]s
    *   or special expressions.
+   * With `aliasNullChecks`, a NULL check of a root reference is left out, as it is aliased
+   * along with the nested fields (see [[rewritePlanWithAliases]]).
    */
-  private def collectRootReferenceAndExtractValue(e: Expression): Seq[Expression] = e match {
+  private def collectRootReferenceAndExtractValue(
+      e: Expression,
+      aliasNullChecks: Boolean = false): Seq[Expression] = e match {
+    case IsNull(_: AttributeReference) if aliasNullChecks => Seq.empty
     case _: AttributeReference => Seq(e)
     case GetStructField(_: ExtractValue | _: AttributeReference, _, _) if canAlias(e) => Seq(e)
     case GetArrayStructFields(_: MapValues |
                               _: MapKeys |
                               _: ExtractValue |
                               _: AttributeReference, _, _, _, _) if canAlias(e) => Seq(e)
-    case es if es.children.nonEmpty => es.children.flatMap(collectRootReferenceAndExtractValue)
+    case es if es.children.nonEmpty =>
+      es.children.flatMap(collectRootReferenceAndExtractValue(_, aliasNullChecks))
     case _ => Seq.empty
   }
 
@@ -247,7 +285,7 @@ object NestedColumnAliasing {
   def getAttributeToExtractValues(
       exprList: Seq[Expression],
       exclusiveAttrs: Seq[Attribute],
-      extractor: (Expression) => Seq[Expression] = collectRootReferenceAndExtractValue)
+      extractor: (Expression) => Seq[Expression] = collectRootReferenceAndExtractValue(_))
     : Map[Attribute, Seq[ExtractValue]] = {
 
     val nestedFieldReferences = new mutable.ArrayBuffer[ExtractValue]()

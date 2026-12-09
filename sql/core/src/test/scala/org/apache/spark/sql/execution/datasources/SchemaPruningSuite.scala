@@ -851,6 +851,18 @@ abstract class SchemaPruningSuite
         Row(null, null) :: Nil)
   }
 
+  testSchemaPruning("SPARK-62638: select a struct rebuilt by SELECT * EXCEPT after outer join") {
+    // The join reads only the kept fields of `name`, and `name` stays NULL for the department
+    // without a contact.
+    val query = sql("select contactId, name from (select * except (contacts.name.middle) " +
+      "from departments left outer join contacts on departments.contactId = contacts.id)")
+    checkScan(query,
+      "struct<contactId:int>",
+      "struct<id:int,name:struct<first:string,last:string>>")
+    checkAnswer(query,
+      Row(0, Row("Jane", "Doe")) :: Row(1, Row("John", "Doe")) :: Row(4, null) :: Nil)
+  }
+
   testSchemaPruning("select nested field in aggregation function of Aggregate") {
     val query1 = sql("select count(name.first) from contacts group by name.last")
     checkScan(query1, "struct<name:struct<first:string,last:string>>")
