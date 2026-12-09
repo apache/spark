@@ -2,58 +2,81 @@
 Int Read/Write
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 Int Read/Write:                           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Java Array                                           51             52           0       6382.4           0.2       1.0X
-ByteBuffer Unsafe                                   462            462           1        709.8           1.4       0.1X
-ByteBuffer API                                      555            556           1        590.0           1.7       0.1X
-DirectByteBuffer                                    378            378           1        867.2           1.2       0.1X
-Unsafe Buffer                                       155            157           6       2120.4           0.5       0.3X
-Column(on heap)                                      52             52           0       6308.6           0.2       1.0X
-Column(off heap)                                    155            155           0       2119.6           0.5       0.3X
-Column(off heap direct)                             155            155           0       2118.6           0.5       0.3X
-UnsafeRow (on heap)                                 224            225           1       1463.1           0.7       0.2X
-UnsafeRow (off heap)                                325            326           1       1007.2           1.0       0.2X
-Column On Heap Append                               423            423           1        775.5           1.3       0.1X
+Java Array                                           52             52           0       6335.9           0.2       1.0X
+ByteBuffer Unsafe                                    62             67           6       5257.2           0.2       0.8X
+ByteBuffer API                                      719            721           4        455.8           2.2       0.1X
+DirectByteBuffer                                    406            412           4        807.6           1.2       0.1X
+Unsafe Buffer                                       154            156           2       2125.0           0.5       0.3X
+Column(on heap)                                      52             52           0       6288.0           0.2       1.0X
+Column(off heap)                                    155            155           1       2119.8           0.5       0.3X
+Column(off heap direct)                             155            155           1       2120.5           0.5       0.3X
+UnsafeRow (on heap)                                 224            229          11       1460.3           0.7       0.2X
+UnsafeRow (off heap)                                325            326           1       1007.7           1.0       0.2X
+Column On Heap Append                               241            242           2       1361.6           0.7       0.2X
 
 
 ================================================================================================
 Boolean Read/Write
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 Boolean Read/Write:                       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Bitset                                              392            393           1        855.1           1.2       1.0X
-Byte Array                                          250            250           0       1340.7           0.7       1.6X
+Bitset                                              410            411           1        817.8           1.2       1.0X
+Byte Array                                          250            251           1       1340.9           0.7       1.6X
 
 
 ================================================================================================
 String Read/Write
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 String Read/Write:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-On Heap                                             183            184           0         89.6          11.2       1.0X
-Off Heap                                            367            387          14         44.7          22.4       0.5X
+On Heap                                             138            139           1        118.4           8.4       1.0X
+Off Heap                                            242            282          20         67.6          14.8       0.6X
 
 
 ================================================================================================
 Array Vector Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 Array Vector Read:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-On Heap Read Size Only                               84             84           0       1956.8           0.5       1.0X
-Off Heap Read Size Only                             289            289           0        567.4           1.8       0.3X
-On Heap Read Elements                              1432           1435           4        114.4           8.7       0.1X
-Off Heap Read Elements                             2851           2851           0         57.5          17.4       0.0X
+On Heap Read Size Only                               87             87           1       1892.6           0.5       1.0X
+Off Heap Read Size Only                             403            403           0        406.4           2.5       0.2X
+On Heap Read Elements                              1487           1489           2        110.2           9.1       0.1X
+Off Heap Read Elements                             3042           3043           2         53.9          18.6       0.0X
+
+
+================================================================================================
+Array Vector Copy
+================================================================================================
+
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+Copy 4096 arrays of 10 ints:              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+On Heap ColumnarArray.copy()                         10             10           1         40.9          24.5       1.0X
+Off Heap ColumnarArray.copy()                        13             14           1         30.8          32.5       0.8X
+Arrow ColumnarArray.copy()                          359            365           8          1.1         877.6       0.0X
+Arrow ColumnarBatchRow.copy()                       366            367           1          1.1         892.7       0.0X
+
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+Copy 1024 arrays of 100 ints:             Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+On Heap ColumnarArray.copy()                          6              7           0         16.9          59.3       1.0X
+Off Heap ColumnarArray.copy()                         7              7           1         15.6          64.2       0.9X
+Arrow ColumnarArray.copy()                          247            251           6          0.4        2413.8       0.0X
+Arrow ColumnarBatchRow.copy()                       249            249           1          0.4        2428.3       0.0X
 
 
