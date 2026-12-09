@@ -957,18 +957,21 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
     val dataSource = createUserDefinedPythonDataSource(dataSourceName, dataSourceScript)
     spark.dataSource.registerPython(dataSourceName, dataSource)
 
-    // Reads the data source and returns the values of its Python metrics that the UI shows.
+    // Reads the data source and returns the sizes that the UI shows for its Python metrics.
     def readAndGetPythonMetrics(): Seq[String] = {
       val df = spark.read.format(dataSourceName).load()
       val execId = runAndWaitForExecution(df.collect())
       val scan = df.queryExecution.executedPlan.collectFirst { case p: BatchScanExec => p }.get
       val metrics = spark.sharedState.statusStore.executionMetrics(execId)
-      Seq("pythonDataSent", "pythonDataReceived").map(name => metrics(scan.metrics(name).id))
+      Seq("pythonDataSent", "pythonDataReceived").flatMap { name =>
+        """[\d.]+ \w*B""".r.findAllIn(metrics(scan.metrics(name).id))
+      }
     }
 
     // Each task sends and receives the same data in both reads, so both should show the same.
     val first = readAndGetPythonMetrics()
     val second = readAndGetPythonMetrics()
+    assert(first.nonEmpty && !first.contains("0.0 B"))
     assert(second === first)
   }
 
