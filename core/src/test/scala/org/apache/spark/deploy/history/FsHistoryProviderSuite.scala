@@ -38,7 +38,7 @@ import org.scalatest.concurrent.Eventually._
 import org.scalatest.matchers.must.Matchers
 import org.scalatest.matchers.should.Matchers._
 
-import org.apache.spark.{JobExecutionStatus, SecurityManager, SPARK_VERSION, SparkConf, SparkFunSuite}
+import org.apache.spark.{JobExecutionStatus, SecurityManager, SPARK_VERSION, SparkConf, SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.deploy.history.EventLogTestHelper._
 import org.apache.spark.internal.config.{DRIVER_LOG_DFS_DIR, EVENT_LOG_COMPRESS}
@@ -1034,6 +1034,49 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     assert(freshUI.isDefined)
     assert(freshUI != oldUI)
     freshUI.get.ui.store.job(0)
+  }
+
+  test("SPARK-62718: release the app store when creating the app UI fails") {
+    withTempDir { storeDir =>
+      // An invalid value that is read only when the UI of an incomplete app is created, after its
+      // app store is loaded. The disk usage limit makes a new app store evict the unused ones.
+      val conf = createTestConf()
+        .set(LOCAL_STORE_DIR, storeDir.getAbsolutePath())
+        .set(MAX_LOCAL_DISK_USAGE, 1L)
+        .set(APPLY_CUSTOM_EXECUTOR_LOG_URL_TO_INCOMPLETE_APP.key, "yes")
+      val provider = new FsHistoryProvider(conf)
+      try {
+        writeFile(newLogFile("app1", None, inProgress = true), None,
+          SparkListenerApplicationStart("app1", Some("app1"), 1L, "test", None))
+        writeFile(newLogFile("app2", None, inProgress = false), None,
+          SparkListenerApplicationStart("app2", Some("app2"), 1L, "test", None),
+          SparkListenerApplicationEnd(5L))
+        provider.checkForLogs()
+
+        // Every load fails with the error of creating the UI, not with an error caused by the app
+        // store that the previous load left open.
+        (1 to 2).foreach { _ =>
+          checkError(
+            exception = intercept[SparkIllegalArgumentException] {
+              provider.getAppUI("app1", None)
+            },
+            condition = "INVALID_CONF_VALUE.TYPE_MISMATCH",
+            parameters = Map(
+              "confName" -> APPLY_CUSTOM_EXECUTOR_LOG_URL_TO_INCOMPLETE_APP.key,
+              "confValue" -> "yes",
+              "confType" -> "boolean"))
+        }
+
+        // The failed loads keep the app store of app1 on disk.
+        assert(new File(storeDir, "apps").list().exists(_.startsWith("app1")))
+
+        // The app store of app1 is not in use anymore, so the app store of app2 evicts it.
+        assert(provider.getAppUI("app2", None).isDefined)
+        assert(!new File(storeDir, "apps").list().exists(_.startsWith("app1")))
+      } finally {
+        provider.stop()
+      }
+    }
   }
 
   test("clean up stale app information") {
