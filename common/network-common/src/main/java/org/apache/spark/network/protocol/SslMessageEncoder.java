@@ -93,7 +93,7 @@ public final class SslMessageEncoder extends MessageToMessageEncoder<Message> {
     in.encode(header);
     assert header.writableBytes() == 0;
 
-    if (body != null && bodyLength > 0) {
+    if (body != null) {
       if (body instanceof ByteBuf byteBuf) {
         out.add(Unpooled.wrappedBuffer(header, byteBuf));
         in.body().release();

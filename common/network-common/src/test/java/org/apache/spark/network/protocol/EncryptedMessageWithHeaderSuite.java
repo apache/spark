@@ -155,7 +155,11 @@ public class EncryptedMessageWithHeaderSuite {
 
   @Test
   public void testSslMessageEncoderReleasesByteBufBody() {
-    ByteBuf body = Unpooled.copyLong(42);
+    testSslMessageEncoderReleasesByteBufBody(Unpooled.copyLong(42));
+    testSslMessageEncoderReleasesByteBufBody(Unpooled.buffer(0));
+  }
+
+  private void testSslMessageEncoderReleasesByteBufBody(ByteBuf body) {
     EmbeddedChannel channel = new EmbeddedChannel(SslMessageEncoder.INSTANCE);
     channel.writeOutbound(new OneWayMessage(new NettyManagedBuffer(body)));
     ByteBuf encoded = channel.readOutbound();
