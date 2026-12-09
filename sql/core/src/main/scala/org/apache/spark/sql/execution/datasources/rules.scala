@@ -698,9 +698,11 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
   }
 
   // A CHAR/VARCHAR type and a STRING that records it are the same type here: which of the two a
-  // relation has depends on the configs it was typed under, which the per-query relation cache
-  // does not tell apart. Keep the existing comparison for equal types: a change to the metadata
-  // alone of a top-level STRING has never triggered schema evolution.
+  // column has depends on the configs its relation was typed under, which can differ between a
+  // view's stored schema and its body, for example through a view's captured configs or a
+  // relation that the per-query cache shares. Keep the existing comparison for equal types: a
+  // change to only the CHAR/VARCHAR annotation of a top-level STRING has never counted as a type
+  // change.
   private def sameType(
       stored: StructField,
       bodyType: DataType,

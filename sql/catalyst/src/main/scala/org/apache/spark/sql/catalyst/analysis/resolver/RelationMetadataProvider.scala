@@ -22,6 +22,7 @@ import java.util.HashMap
 import org.apache.spark.sql.catalyst.analysis.{RelationResolution, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connector.catalog.LookupCatalog
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -78,12 +79,16 @@ trait RelationMetadataProvider extends LookupCatalog {
   def relationIdFromUnresolvedRelation(unresolvedRelation: UnresolvedRelation): RelationId = {
     relationResolution.expandIdentifier(unresolvedRelation.multipartIdentifier) match {
       case CatalogAndIdentifier(catalog, ident) =>
+        val conf = SQLConf.get
         RelationId(
           multipartIdentifier =
             Seq(catalog.name()) ++ ident.namespace().toImmutableArraySeq ++ Seq(ident.name()),
           options = unresolvedRelation.options,
           isStreaming = unresolvedRelation.isStreaming,
-          timeTravelSpec = None
+          timeTravelSpec = None,
+          charVarcharFirstClassTypes = conf.charVarcharFirstClassTypes,
+          keepCharVarcharTypesInV2Views =
+            conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)
         )
       case _ =>
         val searchPath = relationResolution.resolutionSearchPathForError

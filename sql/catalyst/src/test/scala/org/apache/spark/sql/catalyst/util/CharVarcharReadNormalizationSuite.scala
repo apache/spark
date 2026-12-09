@@ -84,8 +84,23 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
 
     // A changed physical nullability must not be hidden by either annotation format.
     val nullable = field.dataType.asInstanceOf[MapType].copy(valueContainsNull = true)
-    assert(CharVarcharUtils.restoreCharVarcharTypes(nullable, field.metadata) ===
-      declared.copy(valueContainsNull = true))
+    Seq(field.metadata, quoted).foreach { md =>
+      assert(CharVarcharUtils.restoreCharVarcharTypes(nullable, md) ===
+        declared.copy(valueContainsNull = true))
+    }
+
+    // Collated CHAR/VARCHAR annotations restore only onto a STRING with the same collation.
+    val lcaseChar = CharType(5, "UTF8_LCASE")
+    val lcaseVarchar = VarcharType(3, "UTF8_LCASE")
+    val lcaseCharMd = new MetadataBuilder().putString(key, lcaseChar.catalogString).build()
+    val lcaseVarcharMd = new MetadataBuilder().putString(key, lcaseVarchar.catalogString).build()
+    assert(CharVarcharUtils.restoreCharVarcharTypes(StringType("UTF8_LCASE"), lcaseCharMd) ===
+      lcaseChar)
+    assert(CharVarcharUtils.restoreCharVarcharTypes(StringType("UTF8_LCASE"), lcaseVarcharMd) ===
+      lcaseVarchar)
+    assert(CharVarcharUtils.restoreCharVarcharTypes(StringType, lcaseCharMd) === StringType)
+    assert(CharVarcharUtils.restoreCharVarcharTypes(StringType("UNICODE"), lcaseVarcharMd) ===
+      StringType("UNICODE"))
   }
 
   test("mode resolves from the configs the way ApplyCharTypePadding applies them") {

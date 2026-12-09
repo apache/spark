@@ -29,5 +29,7 @@ case class RelationId(
     multipartIdentifier: Seq[String],
     options: CaseInsensitiveStringMap = CaseInsensitiveStringMap.empty,
     isStreaming: Boolean = false,
-    timeTravelSpec: Option[TimeTravelSpec] = None
+    timeTravelSpec: Option[TimeTravelSpec] = None,
+    charVarcharFirstClassTypes: Boolean = false,
+    keepCharVarcharTypesInV2Views: Boolean = false
 )

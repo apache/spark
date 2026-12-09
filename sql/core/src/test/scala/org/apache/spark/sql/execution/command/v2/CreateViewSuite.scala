@@ -131,13 +131,15 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
   test("SPARK-62436: V2 evolution view is read with a view its body reads in one query") {
     val src = "spark_catalog.default.src_char_cache"
     val view = s"$catalog.$namespace.v2_char_cache"
+    val v1View = "spark_catalog.default.v1_char_cache"
     withSQLConf(defaultCharVarcharConfs: _*) {
       withTable(src) {
         sql(s"CREATE TABLE $src (c CHAR(5)) USING parquet")
         sql(s"INSERT INTO $src VALUES ('ab')")
         sql(s"CREATE VIEW $view AS SELECT c FROM $src")
-        // The first reference resolves the view under the session's configs, and the body of
-        // the evolution view, resolved under the configs it captured, is served that relation.
+        // The first reference resolves the view under the session's configs. For the LEGACY rows,
+        // `spark.sql.legacy.keepCharVarcharTypesInV2Views` is SESSION-bound, so the session's
+        // explicit `false` from `defaultCharVarcharConfs` overrides the `true` the view captured.
         Seq(
           ("EVOLUTION", SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key),
           ("TYPE EVOLUTION", SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key),
@@ -161,6 +163,62 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
             }
           }
         }
+        // A session-catalog view cached under first-class CHAR/VARCHAR still hands CHAR(5) to a
+        // later v2 evolution view whose stored schema is annotated STRING; sameType absorbs it.
+        withView(v1View) {
+          sql(s"CREATE VIEW $v1View AS SELECT c FROM $src")
+          val stdView = s"$catalog.$namespace.v2_std_over_v1"
+          withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+            sql(s"CREATE VIEW $stdView AS SELECT c FROM $v1View")
+          }
+          Seq("EVOLUTION", "TYPE EVOLUTION").zipWithIndex.foreach { case (mode, i) =>
+            val evolutionOverV1 = s"$catalog.$namespace.v2_over_v1_evolution_$i"
+            sql(s"CREATE VIEW $evolutionOverV1 WITH SCHEMA $mode AS SELECT c FROM $v1View")
+            withClue(s"$mode over cached session-catalog view") {
+              checkAnswer(
+                sql(s"SELECT count(*) FROM $stdView CROSS JOIN $evolutionOverV1"), Row(1))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62436: cached v2 view is re-typed per reference CHAR/VARCHAR settings") {
+    val src = "spark_catalog.default.src_char_retype"
+    val view = s"$catalog.$namespace.v2_char_retype"
+    val stdView = s"$catalog.$namespace.v2_char_retype_std"
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      withTable(src) {
+        sql(s"CREATE TABLE $src (c CHAR(5)) USING parquet")
+        sql(s"INSERT INTO $src VALUES ('ab')")
+        sql(s"CREATE VIEW $view AS SELECT c FROM $src")
+        // Computed columns such as max(c) and array(c) carry no CHAR/VARCHAR metadata when typed
+        // as STRING, so the evolution view's body must re-type the cached v2 view under its own
+        // captured settings rather than receiving first-class CHAR(5) from the outer reference.
+        Seq("EVOLUTION", "TYPE EVOLUTION").zipWithIndex.foreach { case (mode, i) =>
+          val maxView = s"$catalog.$namespace.v2_char_retype_max_$i"
+          val arrView = s"$catalog.$namespace.v2_char_retype_arr_$i"
+          sql(s"CREATE VIEW $maxView WITH SCHEMA $mode AS SELECT max(c) AS m FROM $view")
+          sql(s"CREATE VIEW $arrView WITH SCHEMA $mode AS SELECT array(c) AS a FROM $view")
+          withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+            withClue(s"$mode max(c) under first-class session") {
+              checkAnswer(sql(s"SELECT m FROM $view CROSS JOIN $maxView"), Row("ab   "))
+            }
+            withClue(s"$mode array(c) under first-class session") {
+              checkAnswer(sql(s"SELECT a FROM $view CROSS JOIN $arrView"), Row(Seq("ab   ")))
+            }
+          }
+        }
+        // In a default session, a direct reference to the v2 view after a first-class view
+        // reference must still be typed as annotated STRING so Scala Dataset collection works.
+        withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+          sql(s"CREATE VIEW $stdView AS SELECT c FROM $view")
+        }
+        checkAnswer(sql(s"SELECT v.c FROM $stdView CROSS JOIN $view v"), Row("ab   "))
+        // Multiple references under the same settings still share one cached relation.
+        checkAnswer(sql(s"SELECT v1.c, v2.c FROM $view v1 CROSS JOIN $view v2"),
+          Row("ab   ", "ab   "))
       }
     }
   }
@@ -183,15 +241,17 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
         withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
           modes.foreach { case (evolution, mode) =>
             sql(s"CREATE VIEW $evolution WITH SCHEMA $mode AS $body")
-            checkAnswer(sql(s"SELECT count(*) FROM $view CROSS JOIN ${evolution}_reverse"), Row(1))
+            // The evolution view's stored schema is typed as CHAR/VARCHAR under the session, while
+            // its body re-types the inner v2 view as annotated STRING inside constructed structs.
+            checkAnswer(sql("SELECT s.`a.b`, s.plain, xs[0].`i``d`, map_keys(m)[0].`k:k`, " +
+              s"map_values(m)[0].b FROM $view CROSS JOIN ${evolution}_reverse"),
+              Row("ab   ", "x", "ab   ", "ab   ", "xy"))
           }
         }
-        // Resolve the inner view as STRING first. The struct fields, not the constructed columns,
-        // carry the declared types when the evolution view reuses that relation.
+        // In a default session, the evolution view's stored schema is annotated STRING while its
+        // body re-types the inner v2 view as CHAR/VARCHAR under the configs it captured.
         modes.foreach { case (evolution, _) =>
-          checkAnswer(sql("SELECT s.`a.b`, s.plain, xs[0].`i``d`, map_keys(m)[0].`k:k`, " +
-            s"map_values(m)[0].b FROM $view CROSS JOIN $evolution"),
-            Row("ab   ", "x", "ab   ", "ab   ", "xy"))
+          checkAnswer(sql(s"SELECT count(*) FROM $view CROSS JOIN $evolution"), Row(1))
         }
         // A different bound, unbounded STRING, or a now-nullable struct field is a real change.
         val changes = Seq(("wider", "'x'"), ("CAST(c AS STRING)", "'x'"),
@@ -218,30 +278,33 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
     val evolving = s"$catalog.$namespace.v2_char_length_evolving"
     withSQLConf(defaultCharVarcharConfs: _*) {
       withTable(src) {
-        sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3), cl CHAR(5) COLLATE UTF8_LCASE) " +
+          "USING parquet")
         fixed.foreach { case (view, mode) =>
-          sql(s"CREATE VIEW $view $mode AS SELECT c, v FROM $src")
+          sql(s"CREATE VIEW $view $mode AS SELECT c, v, cl FROM $src")
         }
         sql(s"CREATE VIEW $evolving (k COMMENT 'key', v) WITH SCHEMA TYPE EVOLUTION " +
           s"AS SELECT c, v FROM $src")
         sql(s"DROP TABLE $src")
-        sql(s"CREATE TABLE $src (c CHAR(10), v VARCHAR(10)) USING parquet")
-        sql(s"INSERT INTO $src VALUES ('ab', 'xy')")
+        sql(s"CREATE TABLE $src (c CHAR(10), v VARCHAR(10), cl CHAR(10) COLLATE UTF8_LCASE) " +
+          "USING parquet")
+        sql(s"INSERT INTO $src VALUES ('ab', 'xy', 'AB')")
         fixed.foreach { case (view, mode) =>
           withClue(mode) {
-            checkAnswer(spark.table(view), Row("ab   ", "xy"))
+            checkAnswer(spark.table(view), Row("ab   ", "xy", "AB   "))
             checkAnswer(sql(s"SELECT count(*) FROM $view WHERE c = 'ab'"), Row(1))
             checkAnswer(sql(s"SELECT count(*) FROM $view WHERE c = 'ab   '"), Row(1))
+            checkAnswer(sql(s"SELECT count(*) FROM $view WHERE cl = 'ab'"), Row(1))
           }
         }
         // The stored CHAR type of the legacy config applies its length through the cast.
         withSQLConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> "true") {
           checkAnswer(sql(s"SELECT count(*) FROM ${fixed.head._1} WHERE c = 'ab   '"), Row(1))
         }
-        sql(s"INSERT INTO $src VALUES ('abcdefg', 'abcdefg')")
+        sql(s"INSERT INTO $src VALUES ('abcdefg', 'abcdefg', 'ABCDEFG')")
         fixed.foreach { case (view, mode) =>
           withClue(mode) {
-            Seq("c" -> "5", "v" -> "3").foreach { case (column, limit) =>
+            Seq("c" -> "5", "v" -> "3", "cl" -> "5").foreach { case (column, limit) =>
               val e = intercept[SparkRuntimeException](sql(s"SELECT $column FROM $view").collect())
               checkError(
                 exception = e,

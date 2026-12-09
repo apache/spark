@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import scala.collection.mutable
+
 import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
@@ -51,6 +53,7 @@ import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 
@@ -66,6 +69,7 @@ class RelationResolution(
 
   private def relationCache = AnalysisContext.get.relationCache
   private def tableCache = AnalysisContext.get.tableCache
+  private def v2ViewCache = AnalysisContext.get.v2ViewCache
   private def changelogCache = AnalysisContext.get.changelogCache
 
   /**
@@ -351,12 +355,30 @@ class RelationResolution(
         // The cache key includes the options, so a hit means the options already match and each
         // reference's own bag is honored without re-applying it here.
         //
-        // TODO: a later reference to a v2 view reuses the relation the first reference built, so
-        // it keeps that reference's CHAR/VARCHAR typing even when it resolves under other
-        // first-class CHAR/VARCHAR settings or another value of
-        // `spark.sql.legacy.keepCharVarcharTypesInV2Views`. Re-type such a reuse with the typing
-        // rules of the View case in `createRelation`.
-        val cached = if (writePrivileges == null) relationCache.get(key) else None
+        // A cached v2 view with CHAR/VARCHAR columns keeps its raw CatalogTable in `v2ViewCache`
+        // so a later reference resolving under other first-class CHAR/VARCHAR settings or another
+        // value of `spark.sql.legacy.keepCharVarcharTypesInV2Views` gets its own typing without
+        // reloading the view from its catalog.
+        val cached = if (writePrivileges == null) {
+          relationCache.get(key).map { plan =>
+            v2ViewCache.get(key) match {
+              case Some((rawView, bySchema)) =>
+                if (u.isStreaming) {
+                  createDataSourceV1Scan(ident, rawView, finalOptions, isStreaming = true)
+                } else {
+                  val schema = typeV2ViewSchema(rawView.schema)
+                  bySchema.getOrElseUpdate(schema, {
+                    val typed =
+                      if (schema eq rawView.schema) rawView else rawView.copy(schema = schema)
+                    createDataSourceV1Scan(ident, typed, finalOptions, isStreaming = false)
+                  })
+                }
+              case None => plan
+            }
+          }
+        } else {
+          None
+        }
         cached
           .map(adaptCachedRelation(_, planId))
           .orElse {
@@ -451,7 +473,8 @@ class RelationResolution(
                 relation,
                 finalOptions,
                 u.isStreaming,
-                finalTimeTravelSpec)
+                finalTimeTravelSpec,
+                key)
               // A write target skips cache lookup above so authorization always runs, but its
               // freshly loaded Table is still published for subsequent reads, matching the
               // relation cache behavior below.
@@ -508,45 +531,59 @@ class RelationResolution(
     cloneWithPlanId(plan, planId)
   }
 
+  private def typeV2ViewSchema(rawSchema: StructType): StructType = {
+    if (!CharVarcharUtils.hasCharVarchar(rawSchema) ||
+        conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)) {
+      rawSchema
+    } else {
+      // Unless CHAR/VARCHAR are first-class types (`spark.sql.preserveCharVarcharTypeInfo`
+      // or `spark.sql.charVarchar.standardSemantics.enabled`), the query engine does not
+      // support them, so expose such view columns as "annotated" strings, as
+      // `SessionCatalog.getTableMetadata` does for a v1 view.
+      CharVarcharUtils.replaceCharVarcharWithStringInSchema(rawSchema)
+    }
+  }
+
+  private def createDataSourceV1Scan(
+      ident: Identifier,
+      v1Table: CatalogTable,
+      options: CaseInsensitiveStringMap,
+      isStreaming: Boolean): LogicalPlan = {
+    if (isStreaming) {
+      if (v1Table.isViewLike) {
+        throw QueryCompilationErrors.permanentViewNotSupportedByStreamingReadingAPIError(
+          ident.quoted
+        )
+      }
+      SubqueryAlias(
+        v1Table.fullIdent,
+        UnresolvedCatalogRelation(v1Table, options, isStreaming = true)
+      )
+    } else {
+      v1SessionCatalog.getRelation(v1Table, options)
+    }
+  }
+
   private def createRelation(
       catalog: CatalogPlugin,
       ident: Identifier,
       relation: Option[Relation],
       options: CaseInsensitiveStringMap,
       isStreaming: Boolean,
-      timeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
-    def createDataSourceV1Scan(v1Table: CatalogTable): LogicalPlan = {
-      if (isStreaming) {
-        if (v1Table.isViewLike) {
-          throw QueryCompilationErrors.permanentViewNotSupportedByStreamingReadingAPIError(
-            ident.quoted
-          )
-        }
-        SubqueryAlias(
-          v1Table.fullIdent,
-          UnresolvedCatalogRelation(v1Table, options, isStreaming = true)
-        )
-      } else {
-        v1SessionCatalog.getRelation(v1Table, options)
-      }
-    }
-
+      timeTravelSpec: Option[TimeTravelSpec],
+      cacheKey: RelationCacheKey): Option[LogicalPlan] = {
     relation.map {
       // A view is interpreted via v1: project it to a `CatalogTable` and run the v1 scan path,
       // which expands the view text.
       case v: View =>
         val viewTable = V1Table.toCatalogTable(catalog, ident, v)
-        if (!CharVarcharUtils.hasCharVarchar(viewTable.schema) ||
-            conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)) {
-          createDataSourceV1Scan(viewTable)
-        } else {
-          // Unless CHAR/VARCHAR are first-class types (`spark.sql.preserveCharVarcharTypeInfo`
-          // or `spark.sql.charVarchar.standardSemantics.enabled`), the query engine does not
-          // support them, so expose such view columns as "annotated" strings, as
-          // `SessionCatalog.getTableMetadata` does for a v1 view.
-          val schema = CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
-          createDataSourceV1Scan(viewTable.copy(schema = schema))
+        val schema = typeV2ViewSchema(viewTable.schema)
+        val typed = if (schema eq viewTable.schema) viewTable else viewTable.copy(schema = schema)
+        val plan = createDataSourceV1Scan(ident, typed, options, isStreaming)
+        if (!isStreaming && CharVarcharUtils.hasCharVarchar(viewTable.schema)) {
+          v2ViewCache.update(cacheKey, (viewTable, mutable.Map(schema -> plan)))
         }
+        plan
 
       // To utilize this code path to execute V1 commands, e.g. INSERT,
       // either it must be session catalog, or tracksPartitionsInCatalog
@@ -557,13 +594,14 @@ class RelationResolution(
       case v1Table: V1Table
           if CatalogV2Util.isSessionCatalog(catalog)
           || !v1Table.catalogTable.tracksPartitionsInCatalog =>
-        createDataSourceV1Scan(v1Table.v1Table)
+        createDataSourceV1Scan(ident, v1Table.v1Table, options, isStreaming)
 
       // DelegatingTable is a sentinel meaning "interpret via v1", so unlike the V1Table
       // case above we apply no session-catalog / tracksPartitionsInCatalog guard -- any catalog
       // returning DelegatingTable has opted into v1 read semantics.
       case t: DelegatingTable =>
-        createDataSourceV1Scan(V1Table.toCatalogTable(catalog, ident, t))
+        createDataSourceV1Scan(
+          ident, V1Table.toCatalogTable(catalog, ident, t), options, isStreaming)
 
       case table: Table =>
         if (isStreaming) {

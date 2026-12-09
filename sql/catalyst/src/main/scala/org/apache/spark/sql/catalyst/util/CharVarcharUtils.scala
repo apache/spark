@@ -200,7 +200,9 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
   /**
    * Re-construct the original data type from the type string in the given metadata.
-   * This is needed when dealing with char/varchar columns/fields.
+   * This is needed when dealing with char/varchar columns/fields. Callers that hold the physical
+   * [[DataType]] should prefer `getRawType(dataType, metadata)`, since this overload cannot parse
+   * unquoted struct field names that need escaping.
    */
   def getRawType(metadata: Metadata): Option[DataType] = {
     getRawTypeString(metadata).map(CatalystSqlParser.parseDataType)
