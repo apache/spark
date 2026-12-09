@@ -335,7 +335,9 @@ case class CollectSet(
   }
 
   override def checkInputDataTypes(): TypeCheckResult = {
-    if (!child.dataType.existsRecursively(_.isInstanceOf[MapType])) {
+    if (FileTypeDeduplicatingAggregates.rejects(child.dataType)) {
+      FileTypeDeduplicatingAggregates.mismatch(prettyName, child.dataType)
+    } else if (!child.dataType.existsRecursively(_.isInstanceOf[MapType])) {
       TypeCheckResult.TypeCheckSuccess
     } else {
       DataTypeMismatch(
@@ -512,6 +514,8 @@ case class CollectUnion(
   }
 
   override def checkInputDataTypes(): TypeCheckResult = child.dataType match {
+    case ArrayType(et, _) if FileTypeDeduplicatingAggregates.rejects(et) =>
+      FileTypeDeduplicatingAggregates.mismatch(prettyName, child.dataType)
     case ArrayType(et, _)
         if !et.existsRecursively(_.isInstanceOf[MapType]) && UnsafeRowUtils.isBinaryStable(et) =>
       TypeCheckResult.TypeCheckSuccess
@@ -1054,6 +1058,41 @@ case class ListAgg(
   private[this] def orderValuesField: Seq[StructField] = {
     orderExpressions.zipWithIndex.map {
       case (order, i) => StructField(s"sortOrderValue[$i]", order.dataType)
+    }
+  }
+}
+
+/**
+ * FILE defines no equality, so the aggregates that deduplicate their input by value (collect_set,
+ * collect_union, mode, pandas_mode and any DISTINCT aggregate) and the ones that hash it
+ * (approx_count_distinct) reject it. Otherwise they would compare or hash the whole underlying
+ * row, including the storage context, so two references to the same file could count as different
+ * values.
+ */
+private[sql] object FileTypeDeduplicatingAggregates {
+  def rejects(inputType: DataType): Boolean =
+    inputType.existsRecursively(_.isInstanceOf[FileType])
+
+  /** The error these aggregates raise for a FILE input. */
+  def mismatch(prettyName: String, inputType: DataType): DataTypeMismatch =
+    DataTypeMismatch(
+      errorSubClass = "UNSUPPORTED_INPUT_TYPE",
+      messageParameters = Map(
+        "functionName" -> toSQLId(prettyName),
+        "dataType" -> toSQLType(inputType)))
+
+  /**
+   * Matches a DISTINCT aggregate with an input that holds a FILE and returns its error. Both the
+   * fixed-point (CheckAnalysis) and the single-pass (AggregateExpressionResolver) analyzer reject
+   * the aggregate with it.
+   */
+  object RejectedDistinct {
+    def unapply(expression: Expression): Option[DataTypeMismatch] = expression match {
+      case aggregate: AggregateExpression if aggregate.isDistinct =>
+        aggregate.aggregateFunction.children.find(child => rejects(child.dataType)).map {
+          fileInput => mismatch(aggregate.aggregateFunction.prettyName, fileInput.dataType)
+        }
+      case _ => None
     }
   }
 }
