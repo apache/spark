@@ -21,6 +21,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringType, StructType, VarcharType}
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * The read-side normalization that a scan applies to the CHAR and VARCHAR values it returns.
@@ -145,6 +146,54 @@ private[sql] case class CharVarcharReadNormalization(
    */
   def rowProjection(input: Seq[Attribute]): UnsafeProjection = {
     UnsafeProjection.create(normalizedExprs(input))
+  }
+
+  /** All columns to normalize are CHAR or VARCHAR, not structs, arrays or maps containing them. */
+  def isTopLevel: Boolean =
+    columns.forall(c => c.rawType.isInstanceOf[CharType] || c.rawType.isInstanceOf[VarcharType])
+
+  /**
+   * Whether a scan can normalize its columnar batches as well as its rows. It can if each column
+   * to normalize is a top-level CHAR or VARCHAR column, which [[columnarFunctions]] normalizes one
+   * value at a time. A nested column (a struct, array or map with CHAR or VARCHAR fields) needs
+   * the expressions of [[normalizedExprs]]. A scan that checks values also uses the row path
+   * when its filter starts with a conjunct that can be evaluated unconditionally on raw columns
+   * (`filtersBeforeChecks`, see `FileSourceStrategy.hasFiltersBeforeChecks`). A null check that
+   * another conjunct implies neither counts as a raw filter nor ends the run of raw filters.
+   * A checking scan also uses rows when whole-stage code generation does not compile its filter
+   * (not `filterCompiles`), so it can apply the filter to raw values first. Top-level padding
+   * cannot fail, so a padding scan can still return batches. An uncompiled filter reads each
+   * batch row before it is copied; on rejected rows, only the values the filter reads are padded.
+   */
+  def supportsColumnar(filtersBeforeChecks: Boolean, filterCompiles: Boolean): Boolean = {
+    isTopLevel &&
+      (mode == CharVarcharReadMode.Padding || (!filtersBeforeChecks && filterCompiles))
+  }
+
+  /**
+   * The normalization of each column to normalize, as pairs of the ordinal of the column and the
+   * function that normalizes one of its non-null values. Every column must be top-level, see
+   * [[isTopLevel]]; otherwise it fails with an IllegalArgumentException. The caller decides with
+   * [[supportsColumnar]] whether the batch path applies, and handles nulls. The functions are the
+   * ones that the expressions of [[normalizedExprs]] call on a top-level column, so the batch and
+   * the row paths agree.
+   */
+  def columnarFunctions: Seq[(Int, UTF8String => UTF8String)] = {
+    require(isTopLevel, s"The columns to normalize are not top-level: $columns")
+    columns.map { column =>
+      val normalize: UTF8String => UTF8String = (column.rawType, mode) match {
+        case (c: CharType, CharVarcharReadMode.Padding) =>
+          value => CharVarcharCodegenUtils.readSidePadding(value, c.length)
+        case (c: CharType, CharVarcharReadMode.Check) =>
+          value => CharVarcharCodegenUtils.charTypeReadSideCheck(value, c.length)
+        case (v: VarcharType, CharVarcharReadMode.Check) =>
+          value => CharVarcharCodegenUtils.varcharTypeReadSideCheck(value, v.length)
+        case (rawType, _) =>
+          throw SparkException.internalError(
+            s"No read-side normalization of the type ${rawType.catalogString} under $mode")
+      }
+      column.ordinal -> normalize
+    }
   }
 }
 
