@@ -8196,8 +8196,9 @@ object SQLConf {
       .doc("When true, Spark writes VARIANT values as JSON text without first building each " +
         "value's whole text as a String. JSON generators (to_json, JSON_ARRAY, JSON_OBJECT, " +
         "JSON file writes, Dataset.toJSON) write variants directly into their output, and " +
-        "to_json, JSON_ARRAY and JSON_OBJECT of a value that contains a variant keep no buffer " +
-        "as large as the largest value. Casts of variants to strings, including variant_get " +
+        "to_json, JSON_ARRAY and JSON_OBJECT of a value that contains a variant do not keep a " +
+        "buffer as large as the largest value for the rest of the task. Casts of variants to " +
+        "strings, including variant_get " +
         "and reads of shredded Parquet variants, write non-empty variant objects and arrays " +
         "with a writer that each thread reuses; casts of arrays, structs and maps that hold " +
         "variants, Dataset.show and the spark-sql CLI output also write variant strings and " +
@@ -8212,12 +8213,13 @@ object SQLConf {
         "variant's text would pass the limit, and otherwise with their existing limit error. " +
         "Dataset.toJSON in classic Spark and the spark-sql CLI output still fail with an " +
         "OutOfMemoryError as before (Dataset.toJSON in Spark Connect runs to_json and fails " +
-        "with JSON_TEXT_SIZE_LIMIT_EXCEEDED). to_json, JSON_ARRAY and JSON_OBJECT keep at most " +
-        "32768 chars of buffer between values (up to about 64 KiB per JSON_OBJECT and per " +
-        "JSON_ARRAY element and result, and 132 KiB per to_json), and casts keep about 136 KiB " +
-        "per thread; values of more than 32768 chars whose text lies mostly outside variants " +
-        "can take somewhat longer, because their buffer does not stay as large as the largest " +
-        "value.")
+        "with JSON_TEXT_SIZE_LIMIT_EXCEEDED). to_json keeps at most 32768 chars of buffer " +
+        "between values (up to about 132 KiB), and JSON_ARRAY and JSON_OBJECT keep a buffer " +
+        "over 32768 chars only while consecutive values need it, going back to at most 32768 " +
+        "chars (about 64 KiB per JSON_OBJECT and per JSON_ARRAY element and result) after a " +
+        "value that fits; casts keep about 136 KiB per thread; to_json values of more than " +
+        "32768 chars whose text lies mostly outside variants can take somewhat longer, because " +
+        "its buffer does not stay as large as the largest value.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

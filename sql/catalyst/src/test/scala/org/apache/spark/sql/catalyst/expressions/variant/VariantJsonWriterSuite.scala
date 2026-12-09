@@ -836,7 +836,8 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("BoundedCharArrayWriter keeps at most 32768 chars of buffer and fails past its limit") {
+  test("BoundedCharArrayWriter keeps a large buffer only while large texts follow, and fails " +
+      "past its limit") {
     val retained = BoundedCharArrayWriter.RetainedChars
     assert(retained == 32768)
     val writer = new BoundedCharArrayWriter(maxChars = 100000)
@@ -848,9 +849,24 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     writer.write("y" * 30000)
     writer.reset()
     assert(writer.capacity == kept)
-    // A larger one goes back to the bound.
-    writer.write("x" * 90000)
+    // A larger one is kept through its reset and a reset with nothing written, so the next large
+    // text writes into it without growing a new buffer.
+    val large = "x" * 90000
+    writer.write(large)
     assert(writer.toString.length == 90000)
+    val grown = writer.capacity
+    assert(grown >= 90000, s"$grown chars")
+    writer.reset()
+    assert(writer.capacity == grown)
+    writer.reset()
+    assert(writer.capacity == grown)
+    val allocated = allocatedBytes(writer.write(large))
+    assert(allocated < 1024, s"writing the second large text allocated $allocated bytes")
+    assert(writer.capacity == grown)
+    writer.reset()
+    assert(writer.capacity == grown)
+    // A text that fits within the bound releases it.
+    writer.write("y" * 100)
     writer.reset()
     assert(writer.capacity == retained)
     // Exactly at the limit through each write method, and one char past it after that.
@@ -1063,6 +1079,82 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  private val largeRowSchema = new StructType().add("s", StringType).add("v", VariantType)
+
+  private def largeRow(chars: Int, v: VariantVal = null): InternalRow =
+    InternalRow(InternalRow(UTF8String.fromString("x" * chars), v))
+
+  // JSON_ARRAY of the struct, and JSON_OBJECT with it as the member "k".
+  private def largeRowExpressions(): Seq[Expression] = {
+    val ref = BoundReference(0, largeRowSchema, nullable = false)
+    Seq(jsonArray(ref), jsonObject("k" -> ref))
+  }
+
+  // Fails if `e` does not write into a bounded writer, so that a test of its buffers with the flag
+  // on would observe the flag-off path instead.
+  private def assertBoundedWriter(e: Expression): Unit = withSQLConf(flag -> "true") {
+    val error = intercept[SparkUnsupportedOperationException] {
+      prepareEvaluation(e) match {
+        case array: JsonArray =>
+          array.maxResultSize = 100
+          array.eval(largeRow(200))
+        case _ =>
+          val evaluator = JsonObjectEvaluator(Seq(largeRowSchema), Seq(false), Seq(false),
+            Seq(false), keepNullMembers = true, "UTC", "json_object")
+          evaluator.maxTextSize = 100
+          evaluator.evaluate(InternalRow(UTF8String.fromString("k"), largeRow(200).getStruct(0, 2)))
+      }
+    }
+    assert(error.getCondition.startsWith("JSON_TEXT_SIZE_LIMIT_EXCEEDED"), error.getMessage)
+  }
+
+  test("JSON_ARRAY and JSON_OBJECT reuse their buffers on consecutive large rows") {
+    // Each row holds 100000 ASCII chars outside a null variant. After the first, the flag-on
+    // writers reuse the buffers it grew, and allocate per row about what the flag-off path does,
+    // plus at most the row's result: the flag-off JSON_ARRAY builds its result in a new
+    // StringBuilder of 1 byte per char, while both paths copy the text into a String and its
+    // UTF-8 bytes.
+    val chars = 100000
+    val input = largeRow(chars)
+    largeRowExpressions().foreach { e =>
+      assertBoundedWriter(e)
+      def perRow(enabled: Boolean): Long = withSQLConf(flag -> enabled.toString) {
+        val expr = prepareEvaluation(e)
+        expr.eval(input)
+        allocatedBytes((0 until 10).foreach(_ => expr.eval(input))) / 10
+      }
+      val off = perRow(enabled = false)
+      val on = perRow(enabled = true)
+      assert(on <= off + chars,
+        s"${e.prettyName} allocated $on bytes per large row with the flag on, $off off")
+    }
+  }
+
+  test("JSON_ARRAY and JSON_OBJECT give the same text across large and small rows") {
+    val variant = parse("""{"c":2}""")
+    val rows = Seq(100000, 90000, 10, 70000, 40000).map { chars =>
+      largeRow(chars, new VariantVal(variant.getValue, variant.getMetadata))
+    }
+    val failing = largeRow(100000, new VariantVal(badObject.getValue, badObject.getMetadata))
+    largeRowExpressions().foreach { e =>
+      val expected = withSQLConf(flag -> "false") {
+        val expr = prepareEvaluation(e)
+        rows.map(expr.eval)
+      }
+      withSQLConf(flag -> "true") {
+        assertBoundedWriter(e)
+        val expr = prepareEvaluation(e)
+        assert(rows.map(expr.eval) == expected, e.prettyName)
+        // A row that fails part-way, after the writer has taken more than 32768 chars of its text,
+        // leaves no text behind for the large and small rows after it.
+        val error = intercept[SparkRuntimeException](expr.eval(failing))
+        checkError(error, condition = "MALFORMED_VARIANT", sqlState = "22023",
+          parameters = Map.empty[String, String])
+        assert(rows.map(expr.eval) == expected, s"${e.prettyName} after a failed row")
+      }
+    }
+  }
+
   test("JacksonGenerator writes variants the same with the flag on and off") {
     val schema = new StructType()
       .add("v", VariantType)
@@ -1155,12 +1247,15 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     val v = parse(document(700, nonLatin1 = true))
     val lit = Literal(new VariantVal(v.getValue, v.getMetadata), VariantType)
     assert(v.toJson(ZoneOffset.UTC).length > 80000)
-    def perExpression(make: () => Expression, enabled: Boolean): Long =
+    def perExpression(
+        make: () => Expression,
+        enabled: Boolean,
+        run: Expression => Unit = _.eval()): Long =
       withSQLConf(flag -> enabled.toString) {
         def grown(n: Int): Long = {
           val exprs = (0 until n).map(_ => make())
           val before = SizeEstimator.estimate(exprs)
-          exprs.foreach(_.eval())
+          exprs.foreach(run)
           SizeEstimator.estimate(exprs) - before
         }
         (grown(100) - grown(50)) / 50
@@ -1182,18 +1277,26 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(off > 200000, s"to_json keeps $off bytes per expression with the flag off")
     assert(on < (132 << 10) + generatorBytes,
       s"to_json keeps $on bytes per expression with the flag on")
+    // JSON_ARRAY and JSON_OBJECT keep a large buffer while consecutive rows need it, so they are
+    // measured after the large row and then a small one, which releases it.
+    val ref = BoundReference(0, VariantType, nullable = true)
+    val small = parse("""{"c":2}""")
+    val largeThenSmall: Expression => Unit = { e =>
+      e.eval(InternalRow(lit.value))
+      e.eval(InternalRow(new VariantVal(small.getValue, small.getMetadata)))
+    }
     // JSON_ARRAY keeps an element writer and a result writer.
-    val array = () => JsonArray(Seq(lit), Seq(false), Seq(false),
+    val array = () => JsonArray(Seq(ref), Seq(false), Seq(false),
       JsonConstructorNullBehavior.Null, StringType, Some("UTC"))
-    val arrayOn = perExpression(array, enabled = true)
-    val arrayOff = perExpression(array, enabled = false)
+    val arrayOn = perExpression(array, enabled = true, largeThenSmall)
+    val arrayOff = perExpression(array, enabled = false, largeThenSmall)
     assert(arrayOff > 200000, s"JSON_ARRAY keeps $arrayOff bytes per expression with the flag off")
     assert(arrayOn < (128 << 10) + generatorBytes,
       s"JSON_ARRAY keeps $arrayOn bytes per expression with the flag on")
-    val obj = () => JsonObjectExpr(Seq((Literal("k"), lit)), Seq(false), Seq(false),
+    val obj = () => JsonObjectExpr(Seq((Literal("k"), ref)), Seq(false), Seq(false),
       timeZoneId = Some("UTC"))
-    val objectOn = perExpression(obj, enabled = true)
-    val objectOff = perExpression(obj, enabled = false)
+    val objectOn = perExpression(obj, enabled = true, largeThenSmall)
+    val objectOff = perExpression(obj, enabled = false, largeThenSmall)
     assert(objectOff > 200000,
       s"JSON_OBJECT keeps $objectOff bytes per expression with the flag off")
     assert(objectOn < (64 << 10) + generatorBytes,

@@ -109,19 +109,6 @@ public final class VariantJsonWriter {
     }
   }
 
-  /** Releases the generator's buffers to Jackson's recycler. The writer can still be used. */
-  public void close() {
-    if (gen != null) {
-      try {
-        gen.close();
-      } catch (IOException e) {
-        throw new UncheckedIOException(e);
-      } finally {
-        gen = null;
-      }
-    }
-  }
-
   /**
    * Whether {@code v} is a scalar other than a string or binary, whose JSON {@code Variant.toJson}
    * writes in a few chars without a Jackson generator. Reads only the value's header, so a

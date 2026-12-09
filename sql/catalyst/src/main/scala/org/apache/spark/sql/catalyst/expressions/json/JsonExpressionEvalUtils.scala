@@ -171,7 +171,8 @@ case class JsonToStructsEvaluator(
 }
 
 /**
- * A `CharArrayWriter` that keeps at most 32768 chars of buffer after each `reset`, and fails with
+ * A `CharArrayWriter` that keeps a buffer over 32768 chars only while consecutive texts need it,
+ * going back to 32768 chars after a `reset` that drops a text that fits, and fails with
  * `JSON_TEXT_SIZE_LIMIT_EXCEEDED` instead of an `OutOfMemoryError` (or, on some JDKs, a
  * `NegativeArraySizeException`) when its text would not fit where it goes: past `maxChars` chars
  * while writing (by default the largest array the JVM allocates), past `maxUtf16Chars` chars when
@@ -214,9 +215,15 @@ private[sql] class BoundedCharArrayWriter(
     case _ => super.append(csq, start, end)
   }
 
+  // A buffer over `RetainedChars` chars is replaced only after a non-empty text that fits within
+  // `RetainedChars` chars, so consecutive larger texts reuse the buffer grown for the first of
+  // them, and a reset with nothing written keeps it.
   override def reset(): Unit = {
+    val dropped = count
     super.reset()
-    if (buf.length > RetainedChars) buf = new Array[Char](RetainedChars)
+    if (buf.length > RetainedChars && dropped > 0 && dropped <= RetainedChars) {
+      buf = new Array[Char](RetainedChars)
+    }
   }
 
   /**
@@ -268,12 +275,14 @@ private[sql] object BoundedCharArrayWriter {
  * Writes values as JSON text for `to_json`, and for JSON_ARRAY's elements when `stringResults`.
  *
  * With `spark.sql.variant.incrementalJsonWriter.enabled` on and a variant in `inputSchema`, it
- * keeps no buffer as large as the largest value: without `stringResults` it writes into a
- * `ChunkedUtf8Writer`, which returns UTF-8 bytes, and with `stringResults` into a
- * `BoundedCharArrayWriter`, because encoding text to UTF-8 and decoding it back for a String would
- * cost more than it saves. Text of more than 32768 chars that lies mostly outside variants takes
- * somewhat longer than with a buffer kept at the largest value's size. Otherwise it writes into a
- * `CharArrayWriter` it keeps, as before.
+ * does not keep a buffer as large as the largest value for the rest of the task. Without
+ * `stringResults` it writes into a `ChunkedUtf8Writer`, which returns UTF-8 bytes and keeps at
+ * most about 132 KiB of buffer between values, so text of more than 32768 chars that lies mostly
+ * outside variants takes somewhat longer than with a buffer kept at the largest value's size.
+ * With `stringResults` it writes into a `BoundedCharArrayWriter`, because encoding text to UTF-8
+ * and decoding it back for a String would cost more than it saves; that writer keeps a buffer over
+ * 32768 chars only while consecutive values need it. Otherwise it writes into a `CharArrayWriter`
+ * it keeps, as before.
  */
 case class StructsToJsonEvaluator(
     options: Map[String, String],
@@ -400,11 +409,10 @@ case class StructsToJsonEvaluator(
  * value rendered through the shared generator's type writer.
  *
  * With `spark.sql.variant.incrementalJsonWriter.enabled` on and a variant in a member's value
- * type, it keeps no buffer as large as the largest value, as `StructsToJsonEvaluator` does: it
- * writes into a `BoundedCharArrayWriter`, and a row after one that failed part-way starts on a new
- * generator. Text of more than 32768 chars that lies mostly outside variants takes somewhat longer
- * than with a buffer kept at the largest value's size. Otherwise it writes into a
- * `CharArrayWriter` it keeps, through one generator, as before.
+ * type, it writes into a `BoundedCharArrayWriter`, which keeps a buffer over 32768 chars only while
+ * consecutive rows need it and goes back to 32768 chars after a row that fits, and a row after one
+ * that failed part-way starts on a new generator. Otherwise it writes into a `CharArrayWriter` it
+ * keeps, through one generator, as before.
  */
 case class JsonObjectEvaluator(
     valueTypes: Seq[DataType],

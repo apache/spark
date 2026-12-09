@@ -1548,7 +1548,8 @@ case class JsonArray(
   // type, whose evaluator then bounds its text, the result is built in a `BoundedCharArrayWriter`
   // too, so that a result whose chars or UTF-8 bytes would not fit fails with
   // JSON_TEXT_SIZE_LIMIT_EXCEEDED instead of an OutOfMemoryError. Like the elements' writers, it
-  // keeps at most 32768 chars of buffer between rows; otherwise a `StringBuilder` is built per row.
+  // keeps a buffer over 32768 chars only while consecutive rows need it, and goes back to 32768
+  // chars after a row that fits; otherwise a `StringBuilder` is built per row.
   @transient private lazy val incrementalResult: Boolean =
     values.indices.exists { i =>
       !formatJson(i) && values(i).dataType.existsRecursively(_.isInstanceOf[VariantType])
