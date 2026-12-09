@@ -27,14 +27,18 @@ import org.apache.spark.SparkConf
 import org.apache.spark.sql.{sources, Column, DataFrame, Row}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.ResolveSchemaEvolution
-import org.apache.spark.sql.classic.MergeIntoWriter
-import org.apache.spark.sql.connector.catalog.{Aborted, Column => V2Column, Committed, InMemoryBaseTable, InMemoryRowLevelOperationTable, InMemoryRowLevelOperationTableCatalog, InMemoryTableCatalog, TableCapability}
+import org.apache.spark.sql.classic.{Dataset, MergeIntoWriter}
+import org.apache.spark.sql.connector.catalog.{Aborted, Column => V2Column, Committed, InMemoryBaseTable, InMemoryRowLevelOperationTable, InMemoryRowLevelOperationTableCatalog, InMemoryTableCatalog, TableCapability, Txn}
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.catalog.TableCapability.{ACCEPT_ANY_SCHEMA, AUTOMATIC_SCHEMA_EVOLUTION}
 import org.apache.spark.sql.connector.catalog.TableInfo
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.catalog.transactions.TransactionInfoImpl
 import org.apache.spark.sql.connector.distributions.Distribution
 import org.apache.spark.sql.connector.expressions.{SortOrder, Transform}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
@@ -2029,6 +2033,71 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
         Row(1, 101, "hr"),
         Row(2, 201, "software"),
         Row(3, 300, "hr")))
+  }
+
+  for {
+    adaptiveEnabled <- Seq(false, true)
+    cachedLogicalPlan <- Seq(false, true)
+  } {
+    test(s"nested cached scans are registered once: adaptive=$adaptiveEnabled, " +
+        s"cachedLogicalPlan=$cachedLogicalPlan") {
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptiveEnabled.toString) {
+        createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }
+            |{ "pk": 2, "salary": 200, "dep": "software" }
+            |""".stripMargin)
+
+        val cacheManager = spark.sharedState.cacheManager
+        val base = spark.table(tableNameAsString).where("salary < 250").cache()
+        try {
+          base.count()
+          val baseEntry = cacheManager.lookupCachedData(base).get
+          val expectedScans = collectWithSubqueries(baseEntry.cachedRepresentation.cachedPlan) {
+            case scan: BatchScanExec => scan.scan
+          }
+          assert(expectedScans.size == 1)
+
+          val input = if (cachedLogicalPlan) {
+            Dataset.ofRows(spark, base.queryExecution.withCachedData)
+          } else {
+            base
+          }
+          val middle = input.selectExpr("pk", "salary + 10 AS salary", "dep")
+            .repartition(2).cache()
+          middle.count()
+          val middlePlan = cacheManager.lookupCachedData(middle).get.cachedRepresentation.cachedPlan
+          assert(middlePlan.isInstanceOf[AdaptiveSparkPlanExec] == adaptiveEnabled)
+          val source = middle.where("pk = 1").union(middle.where("pk = 2")).cache()
+          source.count()
+          val sourceEntry = cacheManager.lookupCachedData(source).get
+          val sourceRelation = sourceEntry.cachedRepresentation
+          assert(sourceRelation.cacheBuilder.logicalPlan.exists {
+            case _: InMemoryRelation => true
+            case _ => false
+          } == cachedLogicalPlan)
+          val nestedScans = collectWithSubqueries(sourceRelation.cachedPlan) {
+            case scan: InMemoryTableScanExec => scan
+          }
+          assert(nestedScans.size == 2)
+          assert(nestedScans.head.relation.cachedPlan eq nestedScans.last.relation.cachedPlan)
+
+          val info = TransactionInfoImpl(s"nested-cache-$adaptiveEnabled-$cachedLogicalPlan")
+          val txn = catalog.beginTransaction(info).asInstanceOf[Txn]
+          try {
+            txn.catalog.loadTable(ident)
+            val substituted = cacheManager.useCachedData(sourceEntry.plan, txn)
+            val cached = substituted.collectFirst { case relation: InMemoryRelation => relation }
+            assert(cached.exists(_.cacheBuilder eq sourceRelation.cacheBuilder))
+            assert(txn.registeredScans.toSeq == Seq(expectedScans))
+          } finally {
+            txn.abort()
+            txn.close()
+          }
+        } finally {
+          spark.catalog.clearCache()
+        }
+      }
+    }
   }
 
   test("registerScans receives only scans for the transaction's catalog") {

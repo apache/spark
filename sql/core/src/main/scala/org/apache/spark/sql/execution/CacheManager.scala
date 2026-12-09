@@ -39,8 +39,9 @@ import org.apache.spark.sql.connector.catalog.{CatalogPlugin, CatalogV2Util}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.catalog.transactions.Transaction
+import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.command.CommandUtils
 import org.apache.spark.sql.execution.datasources.{
   ApplyCharTypePadding,
@@ -621,14 +622,25 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   // connector.
   private def validateCachedEntryForTransaction(cd: CachedData, txn: Transaction): Boolean = {
     val txnCatalogName = txn.catalog().name()
-    val txnTables = cd.cachedRepresentation.cacheBuilder.logicalPlan.collectWithSubqueries {
-      case r: DataSourceV2Relation if r.catalog.exists(_.name() == txnCatalogName) => r.table
-    }.toSet
+    def collectRelations(plan: LogicalPlan): Seq[DataSourceV2Relation] = {
+      plan.collectWithSubqueries {
+        case cached: InMemoryRelation => collectRelations(cached.cacheBuilder.logicalPlan)
+        case r: DataSourceV2Relation if r.catalog.exists(_.name() == txnCatalogName) => Seq(r)
+      }.flatten
+    }
+    val txnTables = collectRelations(cd.cachedRepresentation.cacheBuilder.logicalPlan)
+      .map(_.table).toSet
     if (txnTables.isEmpty) return true
 
-    val scans = collectWithSubqueries(cd.cachedRepresentation.cacheBuilder.cachedPlan) {
-      case b: BatchScanExec if txnTables.contains(b.table) => b.scan
+    val visited = Collections.newSetFromMap(new IdentityHashMap[SparkPlan, java.lang.Boolean])
+    def collectScans(plan: SparkPlan): Seq[Scan] = {
+      if (!visited.add(plan)) return Seq.empty
+      collectWithSubqueries(plan) {
+        case cached: InMemoryTableScanExec => collectScans(cached.relation.cachedPlan)
+        case b: BatchScanExec if txnTables.contains(b.table) => Seq(b.scan)
+      }.flatten
     }
+    val scans = collectScans(cd.cachedRepresentation.cacheBuilder.cachedPlan)
     scans.nonEmpty && txn.registerScans(scans.toArray)
   }
 
