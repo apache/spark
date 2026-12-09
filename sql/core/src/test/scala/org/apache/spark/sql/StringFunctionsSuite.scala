@@ -18,13 +18,16 @@
 package org.apache.spark.sql
 
 import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException}
+import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.IsNotNull
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, FormattedMode, WholeStageCodegenExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.{BooleanType, StringType}
 
 class StringFunctionsSuite extends SharedSparkSession {
   import testImplicits._
@@ -418,6 +421,65 @@ class StringFunctionsSuite extends SharedSparkSession {
     checkAnswer(Seq(("abc", null)).toDF("a", "b").select(try_validate_utf8($"b")), Row(null))
     checkAnswer(Seq(Array[Byte](-1)).toDF("a").select(try_validate_utf8($"a")), Row(null))
     // scalastyle:on
+  }
+
+  test("UTF-8 validation functions on BINARY input") {
+    // scalastyle:off nonascii
+    val df = Seq[Array[Byte]](
+      Array(0x61, 0x62, 0x63),
+      Array(0x80.toByte),
+      Array(0x61, 0xC2.toByte, 0x62),
+      Array.empty[Byte],
+      null).toDF("b")
+    val replacement = "\uFFFD"
+
+    def hasCast(plan: LogicalPlan): Boolean = {
+      plan.expressions.exists(_.find(_.isInstanceOf[Cast]).isDefined)
+    }
+
+    // BINARY column.
+    val isValid = df.select(is_valid_utf8($"b"))
+    val makeValid = df.select(make_valid_utf8($"b"))
+    val tryValidate = df.select(try_validate_utf8($"b"))
+    checkAnswer(
+      isValid,
+      Seq(Row(true), Row(false), Row(false), Row(true), Row(null)))
+    checkAnswer(
+      makeValid,
+      Seq(Row("abc"), Row(replacement), Row("a" + replacement + "b"), Row(""), Row(null)))
+    checkAnswer(
+      tryValidate,
+      Seq(Row("abc"), Row(null), Row(null), Row(""), Row(null)))
+    checkAnswer(
+      df.where($"b".isNotNull && is_valid_utf8($"b")).select(validate_utf8($"b")),
+      Seq(Row("abc"), Row("")))
+    // The binary input must not go through a (possibly validating) cast to string.
+    Seq(isValid, makeValid, tryValidate, df.select(validate_utf8($"b"))).foreach { result =>
+      assert(!hasCast(result.queryExecution.analyzed))
+    }
+
+    // validate_utf8 fails on invalid bytes.
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        df.where($"b" === Array[Byte](0x80.toByte)).select(validate_utf8($"b")).collect()
+      },
+      condition = "INVALID_UTF8_STRING",
+      parameters = Map("str" -> "\\x80"))
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        df.where($"b" === Array[Byte](0x61, 0xC2.toByte, 0x62)).select(validate_utf8($"b"))
+          .collect()
+      },
+      condition = "INVALID_UTF8_STRING",
+      parameters = Map("str" -> "\\x61\\xC2\\x62"))
+
+    // Result types.
+    assert(df.select(make_valid_utf8($"b")).schema.head.dataType == StringType)
+    assert(df.select(validate_utf8($"b")).schema.head.dataType == StringType)
+    assert(df.select(try_validate_utf8($"b")).schema.head.dataType == StringType)
+    assert(df.select(is_valid_utf8($"b")).schema.head.dataType == BooleanType)
+
+    // scalastyle:on nonascii
   }
 
   test("string normalize") {

@@ -8950,6 +8950,20 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8 =
+    buildConf("spark.sql.legacy.castBinaryToString.allowInvalidUtf8")
+      .internal()
+      .doc("When set to true, casting BINARY to STRING, CHAR or VARCHAR keeps bytes that are " +
+        "not valid UTF-8 as-is in the string value. Converting such a value to a Java String " +
+        "replaces the invalid sequences with U+FFFD, so the original bytes cannot be " +
+        "recovered, and files written with it contain STRING columns that other systems may " +
+        "reject or alter. When false, the " +
+        "cast validates the bytes: it fails with CAST_INVALID_INPUT when ANSI mode is " +
+        "enabled, and returns NULL when ANSI mode is disabled or for try_cast.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_PATH_OPTION_BEHAVIOR =
     buildConf("spark.sql.legacy.pathOptionBehavior.enabled")
       .internal()

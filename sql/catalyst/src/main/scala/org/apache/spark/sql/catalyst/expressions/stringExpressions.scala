@@ -779,14 +779,30 @@ case class EndsWith(left: Expression, right: Expression)
 }
 
 /**
+ * Shared input handling of the UTF-8 validation functions. They accept BINARY as well as STRING,
+ * so that they can check and repair bytes that a cast from BINARY to STRING would reject.
+ */
+private object UTF8Validation {
+  val inputType: AbstractDataType =
+    TypeCollection(StringTypeWithCollation(supportsTrimCollation = true), BinaryType)
+
+  /** Wraps BINARY input as a string without validating its bytes. */
+  def asString(input: Expression): Expression = input.dataType match {
+    case BinaryType =>
+      StaticInvoke(classOf[UTF8String], StringType, "fromBytes", Seq(input), Seq(BinaryType))
+    case _ => input
+  }
+}
+
+/**
  * A function that checks if a UTF8 string is valid.
  */
 @ExpressionDescription(
   usage = "_FUNC_(str) - Returns true if `str` is a valid UTF-8 string, otherwise returns false.",
   arguments = """
     Arguments:
-      * str - a string expression
-        An expression that evaluates to a string.
+      * str - a string or binary expression
+        An expression that evaluates to a string, or to binary that is checked as UTF-8 bytes.
   """,
   examples = """
     Examples:
@@ -805,10 +821,10 @@ case class IsValidUTF8(input: Expression) extends RuntimeReplaceable with Implic
   with UnaryLike[Expression] {
   override def nullIntolerant: Boolean = true
 
-  override lazy val replacement: Expression = Invoke(input, "isValid", BooleanType)
+  override lazy val replacement: Expression =
+    Invoke(UTF8Validation.asString(input), "isValid", BooleanType)
 
-  override def inputTypes: Seq[AbstractDataType] =
-    Seq(StringTypeWithCollation(supportsTrimCollation = true))
+  override def inputTypes: Seq[AbstractDataType] = Seq(UTF8Validation.inputType)
 
   override def nodeName: String = "is_valid_utf8"
 
@@ -834,8 +850,8 @@ case class IsValidUTF8(input: Expression) extends RuntimeReplaceable with Implic
     "UNICODE replacement character U+FFFD.",
   arguments = """
     Arguments:
-      * str - a string expression
-        An expression that evaluates to a string.
+      * str - a string or binary expression
+        An expression that evaluates to a string, or to binary that is checked as UTF-8 bytes.
   """,
   examples = """
     Examples:
@@ -855,10 +871,12 @@ case class MakeValidUTF8(input: Expression) extends RuntimeReplaceable with Impl
   with UnaryLike[Expression] {
   override def nullIntolerant: Boolean = true
 
-  override lazy val replacement: Expression = Invoke(input, "makeValid", input.dataType)
+  override lazy val replacement: Expression = {
+    val str = UTF8Validation.asString(input)
+    Invoke(str, "makeValid", str.dataType)
+  }
 
-  override def inputTypes: Seq[AbstractDataType] =
-    Seq(StringTypeWithCollation(supportsTrimCollation = true))
+  override def inputTypes: Seq[AbstractDataType] = Seq(UTF8Validation.inputType)
 
   override def nodeName: String = "make_valid_utf8"
 
@@ -881,8 +899,8 @@ case class MakeValidUTF8(input: Expression) extends RuntimeReplaceable with Impl
     "otherwise throws an exception.",
   arguments = """
     Arguments:
-      * str - a string expression
-        An expression that evaluates to a string.
+      * str - a string or binary expression
+        An expression that evaluates to a string, or to binary that is checked as UTF-8 bytes.
   """,
   examples = """
     Examples:
@@ -898,16 +916,17 @@ case class ValidateUTF8(input: Expression) extends RuntimeReplaceable with Impli
   with UnaryLike[Expression] {
   override def nullIntolerant: Boolean = true
 
-  override lazy val replacement: Expression =
+  override lazy val replacement: Expression = {
+    val str = UTF8Validation.asString(input)
     StaticInvoke(
       classOf[ExpressionImplUtils],
-      input.dataType,
+      str.dataType,
       "validateUTF8String",
-      Seq(input),
-      inputTypes)
+      Seq(str),
+      Seq(StringTypeWithCollation(supportsTrimCollation = true)))
+  }
 
-  override def inputTypes: Seq[AbstractDataType] =
-    Seq(StringTypeWithCollation(supportsTrimCollation = true))
+  override def inputTypes: Seq[AbstractDataType] = Seq(UTF8Validation.inputType)
 
   override def nodeName: String = "validate_utf8"
 
@@ -930,8 +949,8 @@ case class ValidateUTF8(input: Expression) extends RuntimeReplaceable with Impli
     "otherwise returns NULL.",
   arguments = """
     Arguments:
-      * str - a string expression
-        An expression that evaluates to a string.
+      * str - a string or binary expression
+        An expression that evaluates to a string, or to binary that is checked as UTF-8 bytes.
   """,
   examples = """
     Examples:
@@ -951,16 +970,17 @@ case class TryValidateUTF8(input: Expression) extends RuntimeReplaceable with Im
   with UnaryLike[Expression] {
   override def nullIntolerant: Boolean = true
 
-  override lazy val replacement: Expression =
+  override lazy val replacement: Expression = {
+    val str = UTF8Validation.asString(input)
     StaticInvoke(
       classOf[ExpressionImplUtils],
-      input.dataType,
+      str.dataType,
       "tryValidateUTF8String",
-      Seq(input),
-      inputTypes)
+      Seq(str),
+      Seq(StringTypeWithCollation(supportsTrimCollation = true)))
+  }
 
-  override def inputTypes: Seq[AbstractDataType] =
-    Seq(StringTypeWithCollation(supportsTrimCollation = true))
+  override def inputTypes: Seq[AbstractDataType] = Seq(UTF8Validation.inputType)
 
   override def nodeName: String = "try_validate_utf8"
 

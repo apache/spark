@@ -691,6 +691,10 @@ object Cast extends QueryErrorsBase {
 
     case (_: StringType, BinaryType | _: StringType) => false
     case (_: StringType, _) => true
+    // Invalid UTF-8 makes the cast return NULL, or fail in ANSI mode. Like a cast from
+    // STRING, this does not depend on the ANSI mode, which can differ from a cast's eval mode.
+    case (BinaryType, _: StringType) =>
+      !SQLConf.get.getConf(SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8)
     case (_, _: StringType) => false
 
     case (TimestampType, ByteType | ShortType | IntegerType) => true
@@ -1071,13 +1075,12 @@ case class Cast(
     }
   }
 
-  override def nullable: Boolean = if (!isTryCast) {
-    child.nullable || Cast.forceNullable(child.dataType, dataType)
-  } else {
-    (child.dataType, dataType) match {
-      case (_: StringType, BinaryType) => child.nullable
-      case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType)
-    }
+  override def nullable: Boolean = (child.dataType, dataType) match {
+    // Use the flag captured by this Cast, so that the nullability matches its runtime behavior.
+    case (BinaryType, _: StringType) => child.nullable || validateUtf8
+    case _ if !isTryCast => child.nullable || Cast.forceNullable(child.dataType, dataType)
+    case (_: StringType, BinaryType) => child.nullable
+    case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType)
   }
 
   override def initQueryContext(): Option[QueryContext] = if (ansiEnabled) {
@@ -1111,6 +1114,8 @@ case class Cast(
   @inline protected[this] def buildCast[T](a: Any, func: T => Any): Any = func(a.asInstanceOf[T])
 
   private val legacyCastToStr = SQLConf.get.getConf(SQLConf.LEGACY_COMPLEX_TYPES_TO_STRING)
+  private val validateUtf8 =
+    !SQLConf.get.getConf(SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8)
 
   protected val (leftBracket, rightBracket) = if (legacyCastToStr) ("[", "]") else ("{", "}")
 
@@ -1131,6 +1136,33 @@ case class Cast(
     case ShortType => buildCast[Short](_, NumberConverter.toBinary)
     case IntegerType => buildCast[Int](_, NumberConverter.toBinary)
     case LongType => buildCast[Long](_, NumberConverter.toBinary)
+  }
+
+  // Binary to String cast with UTF-8 validation
+  private[this] def castBinaryToString: Any => Any = buildCast[Array[Byte]](_, bytes => {
+    val utf8String = UTF8String.fromBytes(bytes)
+    // Check if validation is enabled
+    if (!validateUtf8) {
+      // Old behavior: no validation, allow invalid UTF-8
+      utf8String
+    } else if (utf8String.isValid()) {
+      utf8String
+    } else if (ansiEnabled) {
+      throw QueryExecutionErrors.invalidUtf8InBinaryCastError(
+        bytes, getContextOrNull())
+    } else {
+      // LEGACY mode with validation: return null
+      null
+    }
+  })
+
+  // Applies the CHAR/VARCHAR length check after UTF-8 validation. For try_cast, `cast` turns
+  // the exceptions of both checks into NULL.
+  private[this] def castBinaryToStringWithConstraint(
+      constraintCheck: (UTF8String, Int) => UTF8String,
+      length: Int): Any => Any = { input =>
+    val utf8Str = castBinaryToString(input)
+    if (utf8Str == null) null else constraintCheck(utf8Str.asInstanceOf[UTF8String], length)
   }
 
   // UDFToBoolean
@@ -1847,7 +1879,22 @@ case class Cast(
       to match {
         case dt if dt == from => identity[Any]
         case VariantType => input => variant.VariantExpressionEvalUtils.castToVariant(input, from)
-        case s: StringType => castToString(from, s.constraint)
+        case s: StringType =>
+          // Special handling for BinaryType to StringType cast with UTF-8 validation
+          from match {
+            case BinaryType =>
+              // Apply constraint wrapper around UTF-8 validation
+              s.constraint match {
+                case FixedLength(length) =>
+                  castBinaryToStringWithConstraint(
+                    CharVarcharCodegenUtils.charTypeWriteSideCheck, length)
+                case MaxLength(length) =>
+                  castBinaryToStringWithConstraint(
+                    CharVarcharCodegenUtils.varcharTypeWriteSideCheck, length)
+                case NoConstraint => castBinaryToString
+              }
+            case _ => castToString(from, s.constraint)
+          }
         case BinaryType => castToBinary(from)
         case DateType => castToDate(from)
         case it: TimeType => castToTime(from, it)
@@ -1978,7 +2025,62 @@ case class Cast(
       val fromArg = ctx.addReferenceObj("from", from)
       (c, evPrim, evNull) => code"$evPrim = $cls.castToVariant($c, $fromArg);"
     case s: StringType =>
-      (c, evPrim, _) => castToStringCode(from, ctx, s.constraint).apply(c, evPrim)
+      // BinaryType to StringType cast with UTF-8 validation
+      from match {
+        case BinaryType =>
+          val tmp = ctx.freshVariable("tmp", classOf[UTF8String])
+          val tmpResult = ctx.freshVariable("tmpResult", classOf[UTF8String])
+
+          (c, evPrim, evNull) => {
+            // Generate UTF-8 validation code
+            val utf8ValidationCode = if (!validateUtf8) {
+              code"$tmpResult = UTF8String.fromBytes($c);"
+            } else if (ansiEnabled) {
+              val errorContext = getContextOrNullCode(ctx)
+              code"""
+                UTF8String $tmp = UTF8String.fromBytes($c);
+                if (!$tmp.isValid()) {
+                  throw QueryExecutionErrors.invalidUtf8InBinaryCastError($c, $errorContext);
+                }
+                $tmpResult = $tmp;
+              """
+            } else {
+              code"""
+                UTF8String $tmp = UTF8String.fromBytes($c);
+                if ($tmp.isValid()) {
+                  $tmpResult = $tmp;
+                } else {
+                  $evNull = true;
+                }
+              """
+            }
+
+            // Applies the CHAR/VARCHAR length check. For try_cast, `castCode` wraps this code in
+            // a try-catch that turns the exceptions into NULL.
+            def constraintCheckCode(checkMethod: String, length: Int): Block =
+              code"""$evPrim = org.apache.spark.sql.catalyst.util.CharVarcharCodegenUtils
+                    .$checkMethod($tmpResult, $length);"""
+
+            val maintainConstraint = s.constraint match {
+              case FixedLength(length) =>
+                constraintCheckCode("charTypeWriteSideCheck", length)
+              case MaxLength(length) =>
+                constraintCheckCode("varcharTypeWriteSideCheck", length)
+              case NoConstraint => code"$evPrim = $tmpResult;"
+            }
+
+            code"""
+              UTF8String $tmpResult = null;
+              $utf8ValidationCode
+              if (!$evNull) {
+                $maintainConstraint
+              }
+            """
+          }
+
+        case _ =>
+          (c, evPrim, _) => castToStringCode(from, ctx, s.constraint).apply(c, evPrim)
+      }
     case BinaryType => castToBinaryCode(from)
     case DateType => castToDateCode(from, ctx)
     case it: TimeType => castToTimeCode(from, it, ctx)
