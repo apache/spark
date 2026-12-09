@@ -1125,6 +1125,21 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("ReplaceTableAsSelect: a non-staging catalog returns the counts") {
+    val t = "testcat.table_name"
+    withSQLConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "false") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t USING foo AS SELECT id, data FROM source2")
+        val result = sql(s"REPLACE TABLE $t USING foo AS SELECT id, data FROM source")
+        assert(result.schema === StructType(Seq(
+          StructField("num_affected_rows", LongType, nullable = false),
+          StructField("num_inserted_rows", LongType, nullable = false))))
+        checkAnswer(result, Row(3L, 3L))
+        checkAnswer(spark.table(t), spark.table("source"))
+      }
+    }
+  }
+
   test("legacy DSv2 command output is empty") {
     val t = "legacyrow.t"
     val ctas = "testcat.legacy_ctas"
