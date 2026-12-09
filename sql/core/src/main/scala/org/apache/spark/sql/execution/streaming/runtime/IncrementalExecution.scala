@@ -21,7 +21,6 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable.{Map => MutableMap}
-import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.Path
 
@@ -68,8 +67,6 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  * @param watermarkDirectionCheckedAtStart whether the watermark direction check of stream-stream
  *                                         joins ran when the execution started, see
  *                                         StreamStreamJoinWatermarkDirectionStartupCheck
- * @param streamingPlanForChecks the query's streaming plan, in which every source is still its
- *                               relation, for the checks of the first micro-batch of a run
  */
 class IncrementalExecution(
     sparkSession: SparkSession,
@@ -95,8 +92,7 @@ class IncrementalExecution(
     val isRealTimeMode: Boolean = false,
     pushedFilterRewrites: StreamingV2ScanPushDown.PushedFilterRewrites =
       new StreamingV2ScanPushDown.PushedFilterRewrites,
-    watermarkDirectionCheckedAtStart: Boolean = false,
-    streamingPlanForChecks: Option[LogicalPlan] = None)
+    watermarkDirectionCheckedAtStart: Boolean = false)
   extends QueryExecution(sparkSession, logicalPlan, mode = mode,
     shuffleCleanupModeOpt =
       Some(QueryExecution.determineShuffleCleanupMode(sparkSession.sessionState.conf)),
@@ -149,7 +145,11 @@ class IncrementalExecution(
   override
   lazy val optimizedPlan: LogicalPlan = executePhase(QueryPlanningTracker.OPTIMIZATION) {
     // Performing streaming specific pre-optimization.
-    val preOptimized = withoutSinkMarker(withCachedData)
+    val preOptimized = withCachedData.transform {
+      // We eliminate the "marker" node for writer on DSv1 as it's only used as representation
+      // of sink information.
+      case w: WriteToMicroBatchDataSourceV1 => w.child
+    }
     val optimized = sparkSession.sessionState.optimizer.executeAndTrack(preOptimized,
       tracker).transformAllExpressionsWithPruning(
       _.containsAnyPattern(CURRENT_LIKE, EXPRESSION_WITH_RANDOM_SEED)) {
@@ -164,49 +164,13 @@ class IncrementalExecution(
     StreamingV2ScanPushDown.checkPushedFilters(sparkSession, optimized, pushedFilterRewrites)
     // The watermark direction check runs when the execution starts. When the optimization there
     // fails, it runs here instead, once the confs of the checkpoint are restored, on the join
-    // keys that eviction uses. It reads the optimized streaming plan, not this micro-batch's: a
-    // source without data in this micro-batch is an empty relation, into which the optimizer
-    // folds the columns that the input computes above it, so the verdict would depend on which
-    // sources have data. When the optimization of the streaming plan fails here too, the run
-    // does not check its joins, as earlier versions did not, since the verdict on this
-    // micro-batch's plan could reject a correct join whose computed key the optimizer folded into
-    // an empty input.
+    // keys that eviction uses. It reads only the join's keys and conditions and the watermarks of
+    // its inputs, which a source without data in this micro-batch keeps.
     if (isFirstBatch && !watermarkDirectionCheckedAtStart &&
         sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
-      streamingPlanForChecks
-        .filter(UnsupportedOperationChecker.hasStreamStreamJoinWithWatermarkDirectionCheck)
-        .flatMap(optimizeForStartupCheck)
-        .foreach(UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection)
+      UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(optimized)
     }
     WidenStatefulOperatorAttributeNullability(optimized)
-  }
-
-  private def withoutSinkMarker(plan: LogicalPlan): LogicalPlan = plan.transform {
-    // We eliminate the "marker" node for writer on DSv1 as it's only used as representation
-    // of sink information.
-    case w: WriteToMicroBatchDataSourceV1 => w.child
-  }
-
-  /**
-   * Optimizes the query's streaming plan for the checks of the first micro-batch of a run, as
-   * ExternalLookupJoinStartupCheck does: every subtree without a streaming relation becomes a
-   * placeholder of its output, so its scans are neither built nor planned, except the lookup side
-   * of an external lookup join, which stays whole, so the connector plans the lookup here. The
-   * checks, which read only the streaming paths of a join's inputs, give the same verdicts. The
-   * plan that runs does not depend on this one, so after an error here the run skips the checks.
-   */
-  private def optimizeForStartupCheck(plan: LogicalPlan): Option[LogicalPlan] = {
-    try {
-      val normalized = QueryExecution.normalize(sparkSession, withoutSinkMarker(plan))
-      Some(sparkSession.sessionState.optimizer.execute(
-        StreamingV2ScanPushDown.forStartup(normalized, withStartupValues = false)))
-    } catch {
-      case NonFatal(e) =>
-        logInfo("Could not optimize the streaming plan of the query for the checks of its first " +
-          "micro-batch, so this run does not check the watermark direction of its stream-stream " +
-          "joins, as earlier versions did not.", e)
-        None
-    }
   }
 
   // Use `this` for explain so the already-open transaction and executedPlan are reused.

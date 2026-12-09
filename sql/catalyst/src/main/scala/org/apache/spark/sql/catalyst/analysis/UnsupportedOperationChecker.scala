@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.errors.QueryCompilationErrors.{toSQLConf, toSQLExpr, toSQLStmt}
+import org.apache.spark.sql.errors.QueryCompilationErrors.{toSQLExpr, toSQLStmt}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{GroupStateTimeout, OutputMode}
 
@@ -760,17 +760,18 @@ object UnsupportedOperationChecker extends Logging {
    * later rows of the other input cannot match the row. So the other input's watermark must
    * bound this input's state, through the equality key that eviction uses or through a range
    * condition. An inner join evicts both inputs the same way and loses the matches of later rows
-   * that an evicted row misses, so with a watermarked equality key, the other input's watermark
-   * must bound the state of each input whose other input has a watermark, the one that declares
-   * how late the rows of that input can be.
+   * that an evicted row misses, so with a watermarked equality key, the check also reads each
+   * input of an inner join whose other input has a watermark, the one that declares how late the
+   * rows of that input can be. The check rejects only the joins that it knows lose matches, see
+   * [[checkJoinWatermarkDirection]].
    *
    * Unlike the checks in [[checkForStreaming]], which run when the query is analyzed, this one
-   * runs when the execution of each run starts, or at its first micro-batch if that fails, on the
-   * optimized streaming plan, in which every source is still its relation, so its join keys and
-   * conditions are the ones eviction uses whichever sources have data. If the optimization of the
-   * streaming plan fails there too, the run does not check its joins, as earlier versions did
-   * not. The session has the confs that the checkpoint records, so a query restarted from a
-   * checkpoint written before this check reads its legacy conf as true and only logs a warning.
+   * runs when the execution of each run starts, or at its first micro-batch if that fails, on an
+   * optimized plan, so its join keys and conditions are the ones eviction uses. It reads only the
+   * join's keys and conditions and the watermarks of the join's inputs, which a source without
+   * data in a micro-batch keeps, so its verdict does not depend on which sources have data. The
+   * session has the confs that the checkpoint records, so a query restarted from a checkpoint
+   * written before this check reads its legacy conf as true and only logs a warning.
    */
   def checkStreamStreamJoinWatermarkDirection(plan: LogicalPlan): Unit = {
     val failWhenDetected =
@@ -813,13 +814,18 @@ object UnsupportedOperationChecker extends Logging {
   /**
    * Checks one join for [[checkStreamStreamJoinWatermarkDirection]].
    *
+   * It rejects only joins whose eviction is known to lose matches or never output unmatched rows.
    * With a watermarked equality key, eviction removes a row of the input when its key at the
-   * eviction ordinal is at or below the watermark, and ignores any range condition. So the input
-   * is bounded when the other input's side of that equality rises with the other input's
-   * watermark, or when a condition bounds this input's side of it from below by an expression of
-   * the other input that does. Without such a key, only a range condition on the other input's
+   * eviction ordinal is at or below the watermark, and ignores any range condition. So the check
+   * rejects the input when the other input has no watermark, whose later rows are never late, and
+   * the other input's side of that equality is a column, or a shift of one by constants; and when
+   * that side is a strictly backward shift of the column that late-row filtering of the other
+   * input compares, unless a condition bounds this input's side from below by that column, which
+   * leaves no row to match. Without such a key, only a range condition on the other input's
    * watermark can bound the input.
    *
+   * TODO: [SPARK-62794] Decide the other forms of the other input's side of the equality, such as
+   *  a column that the other input computes from its event time before the join.
    * TODO: [SPARK-62002] [SPARK-61989] [SPARK-61990] The check still accepts, as earlier versions
    *  did, joins whose eviction can lose matches or never output unmatched rows: an input without
    *  its own watermark, whose state the other input's watermarked key evicts while its own later
@@ -846,34 +852,35 @@ object UnsupportedOperationChecker extends Logging {
         otherSide: String,
         other: LogicalPlan,
         otherKeys: Seq[Expression]): Unit = {
-      val bounded = keyOrdinal match {
-        case Some(ordinal) =>
-          StreamingJoinHelper.isKeyBoundedByWatermark(otherKeys(ordinal), other) ||
-            StreamingJoinHelper.isKeyBoundedFromBelowByWatermark(
-              stateKeys(ordinal), join.condition, other)
+      val rejection = keyOrdinal match {
+        case Some(ordinal) if !hasWatermark(other) &&
+            StreamingJoinHelper.isColumnShiftedByConstants(otherKeys(ordinal), other) =>
+          Some(("OTHER_INPUT_WITHOUT_WATERMARK", Map.empty[String, String]))
+        case Some(ordinal) if StreamingJoinHelper.isBackwardShiftOfLateFilteredColumn(
+              otherKeys(ordinal), other) &&
+            !StreamingJoinHelper.isBoundedFromBelowByLateFilteredColumn(
+              stateKeys(ordinal), join.condition, other) =>
+          Some(("EQUALITY_KEY",
+            Map("equality" -> toSQLExpr(EqualTo(leftKeys(ordinal), rightKeys(ordinal))))))
+        case Some(_) => None
         // As in checkForStreamStreamJoinWatermark, only whether a cutoff exists matters, and the
         // conf is the one that the run restores from the checkpoint.
-        case None => StreamingJoinHelper.getStateValueWatermark(
-          state.outputSet, other.outputSet, join.condition, Some(1000000),
-          inexactTermsAsExact = false,
-          seesThroughUnixTimeFunctions = !SQLConf.get.getConf(
-            SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS)).isDefined
+        case None if StreamingJoinHelper.getStateValueWatermark(
+            state.outputSet, other.outputSet, join.condition, Some(1000000),
+            inexactTermsAsExact = false,
+            seesThroughUnixTimeFunctions = !SQLConf.get.getConf(
+              SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS))
+            .isDefined =>
+          None
+        case None if !other.output.exists(_.metadata.contains(EventTimeWatermark.delayKey)) =>
+          Some(("OTHER_INPUT_WITHOUT_WATERMARK", Map.empty[String, String]))
+        case None => Some(("NO_EVICTION", Map.empty[String, String]))
       }
-      if (!bounded) {
+      rejection.foreach { case (subClass, equality) =>
         val parameters = Map(
           "joinType" -> toSQLStmt(join.joinType.sql),
           "stateSide" -> stateSide,
           "otherSide" -> otherSide)
-        val (subClass, equality) = keyOrdinal match {
-          case Some(ordinal) =>
-            ("EQUALITY_KEY",
-              Map("equality" -> toSQLExpr(EqualTo(leftKeys(ordinal), rightKeys(ordinal))),
-                "acceptConfig" -> toSQLConf(
-                  SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key)))
-          case None if !other.output.exists(_.metadata.contains(EventTimeWatermark.delayKey)) =>
-            ("OTHER_INPUT_WITHOUT_WATERMARK", Map.empty[String, String])
-          case None => ("NO_EVICTION", Map.empty[String, String])
-        }
         throw new ExtendedAnalysisException(
           new AnalysisException(
             errorClass = s"STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.$subClass",

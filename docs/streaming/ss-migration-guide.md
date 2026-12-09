@@ -144,66 +144,39 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   of 10 minutes. Queries restarted from checkpoints written by earlier Spark versions keep their
   previous behavior.
 
-- Since Spark 4.5, a streaming query with a stream-stream left outer, left semi, right outer or
-  full outer join fails when it starts unless the watermark of the other input bounds
-  the state of each input whose unmatched rows the join outputs with NULLs or, in a left semi
-  join, drops: the left input of a left outer or left semi join, the right input of a right outer
-  join, and both inputs of a full outer join, as the join support table of the programming guide
-  requires. For example, a left outer join on `leftTime = rightTime` with a watermark only on
-  `leftTime` is rejected: a later right row could match a left row that was already output with
-  NULLs. So are joins on a key shifted backward, such as
-  `leftTime = rightTime - INTERVAL 10 SECONDS`, and on a key in any other form than the event-time
-  column or the end of its window, optionally shifted forward by constants, such as a UDF of that
-  column. A full outer join needs watermarks on both inputs. To fix such a query, define a
-  watermark on the other input, and write the equality that the error message names so that its
-  side for that input is the input's event-time column or the end of its window, optionally
-  shifted forward by a constant, for example by moving a backward shift to the other side. With a
-  watermarked equality key, eviction uses only that key, so a range condition counts only when it
-  bounds this input's side of that equality from below by the other input's event-time column,
-  optionally shifted forward, such as `leftTime >= rightTime`. A join without a watermarked
-  equality key can instead bound the state by a range condition that bounds this input's
-  event-time column from below by the other input's, such as
-  `leftTime >= rightTime - INTERVAL 1 HOUR`, which a full outer join needs for both inputs. The
-  check does not yet reject such a join when the input has no watermark of its own, so the join
-  never evicts that input, or when the range condition bounds a column other than the input's
-  event-time column, although eviction removes the input's rows by its event-time column (see
-  SPARK-62002, SPARK-61989 and SPARK-61990).
+- Since Spark 4.5, a new streaming query fails when it starts if the eviction of one of its
+  stream-stream joins is known to lose matches or never output unmatched rows. For a left outer,
+  left semi, right outer or full outer join, the check reads each input whose unmatched rows the
+  join outputs with NULLs or, in a left semi join, drops: the left input of a left outer or left
+  semi join, the right input of a right outer join, and both inputs of a full outer join. It
+  rejects such an input in these cases:
+  - The join has an equality on a watermarked column, and the other input has no watermark. For
+    example, a left outer join on `leftTime = rightTime` with a watermark only on `leftTime`: a
+    later right row is never late, so it can match a left row that the join already output with
+    NULLs. To fix the query, define a watermark on the other input.
+  - The other input's side of the equality that the join evicts by is that input's event-time
+    column, or the end of its window, shifted backward by constants, such as
+    `leftTime = rightTime - INTERVAL 10 SECONDS`: a later right row that is not late can still
+    match a left row that the join already evicted. To fix the query, move the shift to the other
+    side of the equality, as in `leftTime + INTERVAL 10 SECONDS = rightTime`.
+  - The join has no equality on a watermarked column, and no range condition bounds the input by
+    the other input's watermark, so the join never evicts the input and never outputs its
+    unmatched rows. Earlier versions already rejected such a join when no input was bounded; a
+    full outer join now needs both inputs bounded. To fix the query, add a range condition that
+    bounds the input's event-time column from below by the other input's, such as
+    `leftTime >= rightTime - INTERVAL 1 HOUR`.
 
-  A new query with a stream-stream inner join that has watermarks on both inputs and an equality on
-  a watermarked column fails when it starts in the same cases, for each input: the join evicts a
-  row by that equality alone, so a later row of the other input that is not late can miss an
-  evicted row, and the join loses that match. For example, an inner join on
-  `leftTime = rightTime - INTERVAL 10 SECONDS` with watermarks on both inputs is rejected; write it
-  as `leftTime + INTERVAL 10 SECONDS = rightTime` instead. The check does not cover inner joins with
-  a watermark on only one input, or without an equality on a watermarked column, which keep running
-  as before, although they can lose matches too: a later row of an input without a watermark can
-  miss rows that eviction already removed, and a range condition on a column other than the event
-  time can let eviction remove rows that a later row still matches. To keep every match of such a
-  join, define watermarks on both inputs and join on an equality of their event-time columns, or
-  bound each input's event-time column by a range condition. A query restarted from a checkpoint
-  written by an earlier version keeps running and only logs a warning, as described below.
+  A new query with a stream-stream inner join that has an equality on a watermarked column fails
+  in the second case, for each input whose other input has a watermark, since the join then loses
+  the match.
 
-  The check also rejects some correct joins whose keys it cannot prove bounded, such as a key
-  computed by a UDF of the event time, an event time shifted by a column, or a key that the input
-  computes before it adds a sliding window, since the check reads a sliding window only through
-  the end of its window column. For such a join, compute the key in a projection of that input
-  before the join, and define the watermark on the computed column instead of on the
-  event-time column, so that late-row filtering bounds the key itself.
+  The check does not decide other forms of the other input's side of the equality yet, and joins
+  with them keep running as before (see SPARK-62794); nor does it decide the cases that
+  SPARK-62002, SPARK-61989 and SPARK-61990 track.
 
-  As a last resort for such a correct join, set
-  `spark.sql.streaming.join.legacy.acceptUnsafeWatermarkDirection` to `true` before the query
-  first starts. The query then runs as in earlier versions, and the check only logs a warning.
-  That is safe only if every later row of the other input that is not late has a key above the
-  watermark; otherwise the join loses matches. The conf is not meant for a join that never evicts
-  an input: such a join never outputs that input's unmatched rows, whatever the conf is set to.
-
-  The checkpoint records the value when the query first starts:
-  - A new checkpoint records the session's value, `false` by default.
-  - A restart keeps the recorded value, whatever the session sets.
-  - A checkpoint written by an earlier version has no value and restores `true`, so queries
-    restarted from it keep running and only log a warning. To fix such a query by changing its
-    join condition, start the fixed query from a new checkpoint, because the join's state stores
-    its rows by the values of the equality's keys.
+  A query restarted from a checkpoint written by an earlier version keeps running and only logs a
+  warning. To fix such a query by changing its join condition, start the fixed query from a new
+  checkpoint, because the join's state stores its rows by the values of the equality's keys.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

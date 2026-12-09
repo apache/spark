@@ -9029,7 +9029,7 @@
     "subClass" : {
       "EQUALITY_KEY" : {
         "message" : [
-          "The join evicts the state by the equality <equality>, whose <otherSide> side must be the <otherSide> input's event-time column or the end of its window, optionally shifted forward by a constant. Otherwise, a later row of the <otherSide> input can match a <stateSide> row that the join already evicted. To fix the query, define a watermark on that column of the <otherSide> input and write the equality so that its <otherSide> side is that column, for example by moving a backward shift to the <stateSide> side. The check recognizes only these key forms. For a key in any other form, such as a function of that column, compute it in a projection of the <otherSide> input before the join, and define the watermark on the computed column instead of on the event-time column. As a last resort, if the join is correct although the check cannot prove it, set <acceptConfig> to true before the query first starts; otherwise the join loses matches."
+          "The join evicts the state by the equality <equality>, whose <otherSide> side shifts the <otherSide> input's event-time column backward. A later row of the <otherSide> input that is not late can then match a <stateSide> row that the join already evicted. To fix the query, move the shift to the <stateSide> side of the equality, for example `a + INTERVAL 10 SECONDS = b` instead of `a = b - INTERVAL 10 SECONDS`."
         ]
       },
       "NO_EVICTION" : {
@@ -9039,7 +9039,7 @@
       },
       "OTHER_INPUT_WITHOUT_WATERMARK" : {
         "message" : [
-          "The <otherSide> input has no watermark, so the join never evicts the <stateSide> input's state, and its unmatched rows are never output. To fix the query, define a watermark on the <otherSide> input's event-time column, and add an equality on that column or a range condition that bounds the <stateSide> input by it."
+          "The <otherSide> input has no watermark, so its later rows are never late. With an equality on a watermarked column, such a row can match a <stateSide> row that the join already evicted; without one, the join never evicts the <stateSide> input's state, and its unmatched rows are never output. To fix the query, define a watermark on the <otherSide> input's event-time column, and add an equality on that column or a range condition that bounds the <stateSide> input by it."
         ]
       }
     },

@@ -1424,14 +1424,7 @@ class MicroBatchExecution(
         isTerminatingTrigger = trigger.isInstanceOf[AvailableNowTrigger.type],
         isRealTimeMode = trigger.isInstanceOf[RealTimeTrigger],
         pushedFilterRewrites = pushedFilterRewrites,
-        watermarkDirectionCheckedAtStart = watermarkDirectionCheckedAtStart,
-        streamingPlanForChecks = if (execCtx.previousContext.isEmpty &&
-            !watermarkDirectionCheckedAtStart) {
-          Some(MicroBatchExecution.withBatchTimestamp(
-            logicalPlan, execCtx.offsetSeqMetadata.batchTimestampMs))
-        } else {
-          None
-        })
+        watermarkDirectionCheckedAtStart = watermarkDirectionCheckedAtStart)
       execCtx.executionPlan.executedPlan // Force the lazy generation of execution plan
     }
     // Set up StateStore commit tracking before execution begins
