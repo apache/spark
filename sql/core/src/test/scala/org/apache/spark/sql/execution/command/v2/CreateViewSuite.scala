@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, TableCatalog, View}
 import org.apache.spark.sql.execution.{command, FileSourceScanExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CharType, VarcharType}
+import org.apache.spark.sql.types.{CharType, StructField, StructType, VarcharType}
 import org.apache.spark.tags.DataSourceV2Test
 
 @DataSourceV2Test
@@ -241,8 +241,11 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
         withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
           modes.foreach { case (evolution, mode) =>
             sql(s"CREATE VIEW $evolution WITH SCHEMA $mode AS $body")
-            // The evolution view's stored schema is typed as CHAR/VARCHAR under the session, while
-            // its body re-types the inner v2 view as annotated STRING inside constructed structs.
+            // The _reverse view, created in the default session, stores STRING types whose nested
+            // fields record their CHAR/VARCHAR types. Under this session the outer reference keeps
+            // the inner v2 view's CHAR(5) and VARCHAR(3) columns, and the _reverse view's body,
+            // under the configs it captured, re-types them as annotated STRING inside constructed
+            // structs.
             checkAnswer(sql("SELECT s.`a.b`, s.plain, xs[0].`i``d`, map_keys(m)[0].`k:k`, " +
               s"map_values(m)[0].b FROM $view CROSS JOIN ${evolution}_reverse"),
               Row("ab   ", "x", "ab   ", "ab   ", "xy"))
@@ -448,6 +451,103 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
             },
             condition = "_LEGACY_ERROR_TEMP_1018",
             parameters = Map("quoted" -> s"$namespace.$name"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62436: streaming read of a cached V2 view over CHAR is rejected") {
+    val name = "v2_stream_cached_char"
+    val view = s"$catalog.$namespace.$name"
+    val src = "spark_catalog.default.src_stream_cached_char"
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      withTable(src) {
+        sql(s"CREATE TABLE $src (c CHAR(5)) USING parquet")
+        sql(s"CREATE VIEW $view AS SELECT c FROM $src")
+        // Batch reference caches the view in `v2ViewCache`; STREAM reference must still fail.
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"SELECT * FROM $view CROSS JOIN STREAM $view")
+          },
+          condition = "_LEGACY_ERROR_TEMP_1018",
+          parameters = Map("quoted" -> s"$namespace.$name"))
+      }
+    }
+  }
+
+  test("SPARK-62436: V2 write and parse_sql handle nested CHAR under quoted struct field names") {
+    val view = s"$catalog.$namespace.v2_quoted_struct_char"
+    val dst = s"$nonPartitionCatalog.$namespace.dst_quoted_struct_char"
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        sql(s"CREATE VIEW $view AS SELECT named_struct('a.b', CAST('x' AS CHAR(5))) AS s")
+      }
+      withTable(dst) {
+        sql(s"CREATE TABLE $dst (s STRUCT<`a.b`: STRING>) $defaultUsing")
+        sql(s"INSERT INTO $dst SELECT s FROM $view")
+        checkAnswer(spark.table(dst), Row(Row("x    ")))
+      }
+      withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+        val analyzedJson = sql(s"SELECT parse_sql('SELECT s FROM $view', 'ANALYZE')")
+          .head().getString(0)
+        assert(analyzedJson.contains("\"name\":\"a.b\""), analyzedJson)
+        assert(analyzedJson.contains("\"name\":\"char\",\"length\":5"), analyzedJson)
+      }
+    }
+  }
+
+  test("SPARK-62436: V2 evolution views over nested CHAR/VARCHAR with comments or NOT NULL") {
+    val src = "spark_catalog.default.src_nested_comment"
+    val v2Src = s"$nonPartitionCatalog.$namespace.src_v2_nested_not_null"
+    val evoName = "v2_nested_comment_evo"
+    val teName = "v2_nested_comment_te"
+    val defName = "v2_nested_comment_def"
+    val bindName = "v2_nested_comment_bind"
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      withTable(src, v2Src) {
+        sql(s"CREATE TABLE $src (s STRUCT<k: VARCHAR(5) COMMENT 'key'>) USING parquet")
+        sql(s"INSERT INTO $src SELECT named_struct('k', 'ab')")
+        sql(s"CREATE VIEW $catalog.$namespace.$evoName WITH SCHEMA EVOLUTION AS SELECT s FROM $src")
+        sql(s"CREATE VIEW $catalog.$namespace.$teName WITH SCHEMA TYPE EVOLUTION " +
+          s"AS SELECT s FROM $src")
+        sql(s"CREATE VIEW $catalog.$namespace.$defName AS SELECT s FROM $src")
+        sql(s"CREATE VIEW $catalog.$namespace.$bindName WITH SCHEMA BINDING AS SELECT s FROM $src")
+
+        val expectedWithComment =
+          StructType(Seq(StructField("k", VarcharType(5)).withComment("key")))
+        val expectedWithoutComment = StructType(Seq(StructField("k", VarcharType(5))))
+        Seq(evoName, teName).foreach { n =>
+          assert(viewCatalog.getStoredView(Array(namespace), n).columns().head.dataType() ===
+            expectedWithComment, n)
+          checkAnswer(sql(s"SELECT count(*) FROM $catalog.$namespace.$n"), Row(1))
+        }
+        Seq(defName, bindName).foreach { n =>
+          assert(viewCatalog.getStoredView(Array(namespace), n).columns().head.dataType() ===
+            expectedWithoutComment, n)
+        }
+
+        sql(s"DROP TABLE $src")
+        sql(s"CREATE TABLE $src (s STRUCT<k: VARCHAR(10) COMMENT 'key'>) USING parquet")
+        sql(s"INSERT INTO $src SELECT named_struct('k', 'abcdef')")
+        Seq(evoName, teName).foreach { n =>
+          checkAnswer(sql(s"SELECT count(*) FROM $catalog.$namespace.$n"), Row(1))
+        }
+
+        sql(s"DROP TABLE $src")
+        sql(s"CREATE TABLE $src (s STRUCT<k: INT COMMENT 'key'>) USING parquet")
+        Seq(evoName, teName).foreach { n =>
+          val e = intercept[SparkException](
+            sql(s"SELECT count(*) FROM $catalog.$namespace.$n").collect())
+          assert(e.getCondition === "FAILED_UPDATE_VIEW_SCHEMA", n)
+        }
+
+        // V2 table with nested NOT NULL field.
+        sql(s"CREATE TABLE $v2Src (s STRUCT<k: VARCHAR(5) NOT NULL>) $defaultUsing")
+        sql(s"INSERT INTO $v2Src SELECT named_struct('k', 'ab')")
+        Seq("EVOLUTION", "TYPE EVOLUTION").zipWithIndex.foreach { case (mode, i) =>
+          val v = s"$catalog.$namespace.v2_nested_not_null_$i"
+          sql(s"CREATE VIEW $v WITH SCHEMA $mode AS SELECT s FROM $v2Src")
+          checkAnswer(sql(s"SELECT count(*) FROM $v"), Row(1))
         }
       }
     }

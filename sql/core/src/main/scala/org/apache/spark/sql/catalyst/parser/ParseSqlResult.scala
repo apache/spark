@@ -728,7 +728,7 @@ object ParseSqlResult {
         JObject(
           "name" -> partsToJArray(Seq(attr.name)),
           "type" -> DescribeRelationJsonCommand.jsonType(
-            CharVarcharUtils.getRawType(attr.metadata).getOrElse(attr.dataType)))
+            CharVarcharUtils.getRawType(attr.dataType, attr.metadata).getOrElse(attr.dataType)))
       }
     } else {
       collectSelectList(parsed)

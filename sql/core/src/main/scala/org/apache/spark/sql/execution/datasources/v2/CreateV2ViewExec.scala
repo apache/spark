@@ -21,7 +21,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.{CurrentUserContext, InternalRow}
-import org.apache.spark.sql.catalyst.analysis.{ResolvedIdentifier, SchemaEvolution, ViewAlreadyExistsException, ViewSchemaMode}
+import org.apache.spark.sql.catalyst.analysis.{ResolvedIdentifier, SchemaEvolution, SchemaTypeEvolution, ViewAlreadyExistsException, ViewSchemaMode}
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -29,6 +29,8 @@ import org.apache.spark.sql.connector.catalog.{DependencyList, Identifier, Table
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.{CommandUtils, ViewHelper}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{MetadataBuilder, StructType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
 
@@ -93,10 +95,36 @@ private[v2] trait V2ViewPreparation extends LeafV2CommandExec {
 
     SchemaUtils.checkIndeterminateCollationInSchema(query.schema)
 
-    val aliasedSchema = CharVarcharUtils.getRawSchema(
-      aliasPlan(session, query, userSpecifiedColumns, retainMetadata = retainColumnMetadata)
-        .schema,
-      session.sessionState.conf)
+    val aliasedPlanSchema = aliasPlan(
+      session, query, userSpecifiedColumns, retainMetadata = retainColumnMetadata).schema
+    val conf = session.sessionState.conf
+    val aliasedSchema =
+      if (viewSchemaMode == SchemaEvolution || viewSchemaMode == SchemaTypeEvolution) {
+        // Evolution views return their query's columns without casting, and schema sync compares
+        // nested field comments and nullability against the stored schema. Restore only the
+        // CHAR/VARCHAR lengths from top-level annotations so those nested details survive.
+        // TODO: evolution views stored before this change keep types parsed from the annotation
+        // alone (without nested comments or NOT NULL), so schema sync still fails for such a
+        // column until the view is recreated.
+        StructType(aliasedPlanSchema.map { field =>
+          if (CharVarcharUtils.getRawTypeString(field.metadata).isDefined) {
+            val restored = CharVarcharUtils.restoreCharVarcharTypes(field.dataType, field.metadata)
+            if (conf.getConf(SQLConf.CHAR_AS_VARCHAR)) {
+              val metadata = new MetadataBuilder().withMetadata(field.metadata)
+                .remove(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY).build()
+              field.copy(
+                dataType = CharVarcharUtils.replaceCharWithVarchar(restored),
+                metadata = metadata)
+            } else {
+              field.copy(dataType = restored)
+            }
+          } else {
+            field
+          }
+        })
+      } else {
+        CharVarcharUtils.getRawSchema(aliasedPlanSchema, conf)
+      }
     SchemaUtils.checkColumnNameDuplication(
       aliasedSchema.fieldNames.toImmutableArraySeq, session.sessionState.conf.resolver)
 
