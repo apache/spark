@@ -794,7 +794,9 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
 
     Seq(false, true).foreach { singlePass =>
       withSQLConf(
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         val analyzed =
           sql("SELECT json_array(builtin.json_array(1) FORMAT JSON NULL ON NULL)")
             .queryExecution.analyzed
@@ -820,7 +822,10 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     val keys = Seq("json_array(a)", "builtin.json_array(a)", "json_array(a NULL ON NULL)",
       "json_object('k', a)")
     Seq(false, true).foreach { singlePass =>
-      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         keys.foreach { key =>
           assert(keyFlags(s"$select, $key") == Seq(true), s"singlePass=$singlePass for $key")
         }
@@ -1263,7 +1268,9 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // must be rejected, even when it sits next to a count(*).
     Seq(false, true).foreach { singlePass =>
       withSQLConf(
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         val e = intercept[AnalysisException] {
           sql("SELECT json_array(count(*), *) FROM VALUES (1, 'x') AS t(a, b)")
             .queryExecution.analyzed
@@ -1279,7 +1286,9 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // than being expanded.
     Seq(false, true).foreach { singlePass =>
       withSQLConf(
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         val e = intercept[AnalysisException] {
           sql("SELECT json_array(*, json_array(1)) FROM VALUES (1, 'x') AS t(a, b)")
             .queryExecution.analyzed
@@ -1348,6 +1357,7 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // once, so two nested calls cost no more than two flat calls.
     withSQLConf(
       SQLConf.PATH_ENABLED.key -> "true",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
       "spark.sql.catalog.lookup_cnt_cat" -> classOf[LookupCountingFunctionCatalog].getName) {
       val catalog = spark.sessionState.catalogManager.catalog("lookup_cnt_cat")
@@ -1374,6 +1384,10 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
 
   test("nested JSON_ARRAY with star can be shadowed by a V2 function in PATH") {
     withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
       SQLConf.PATH_ENABLED.key -> "true",
       "spark.sql.catalog.path_json_array_cat" -> classOf[InMemoryCatalog].getName) {
       val catalog = spark.sessionState.catalogManager.catalog("path_json_array_cat")
@@ -1386,8 +1400,7 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
         // The clause keeps the inner call built-in, so the shadow receives its JSON text.
         val query =
           "SELECT json_array(*, json_array(1 NULL ON NULL)) FROM VALUES (1, 'x') AS t(a, b)"
-        // Default mode runs the dual-run comparison, so this also asserts the single-pass resolver
-        // routes to the V2 owner identically to fixed-point before the result is produced.
+        // Dual run checks that the single-pass resolver routes to the V2 owner like fixed-point.
         checkAnswer(sql(query), Row("v2 persistent"))
         // Analyze only under strict single-pass: the collect() action path needs operators the
         // single-pass analyzer cannot yet resolve, so assert the direct star expanded, the wrapper
@@ -1426,7 +1439,10 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
           "json_array", _ => Range(0, 1, 1, 1), "scala_udf")
         sql("SET PATH = system.session, system.builtin")
         Seq(false, true).foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             Seq("SELECT json_array(*) FROM VALUES (1, 'x') AS t(a, b)", "SELECT json_array(1)")
               .foreach { query =>
                 val e = intercept[AnalysisException] {
@@ -1476,7 +1492,10 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
       try {
         sql("SET PATH = missing_ns_cat.some_ns, system.builtin")
         Seq(false, true).foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             val e = intercept[AnalysisException] {
               sql("SELECT json_array(*) FROM VALUES (1, 'x') AS t(a, b)").queryExecution.analyzed
             }
@@ -1536,7 +1555,10 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
       try {
         sql("SET PATH = vanishing_cat.some_ns, system.builtin")
         Seq(false, true).foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             Seq(
               "SELECT json_array(*) FROM VALUES (1, 'x') AS t(a, b)",
               "SELECT json_array(*, json_array(1)) FROM VALUES (1, 'x') AS t(a, b)"
@@ -1591,7 +1613,12 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
   test("SPARK-59243: routed/qualified nested JSON_ARRAY splices under a view default collation") {
     // Reading the view re-analyzes it (under dual-run in tests), so both analyzers must see
     // through their own default-collation casts, including one under a user COLLATE.
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withView("v") {
         sql(
           """CREATE VIEW v DEFAULT COLLATION UTF8_LCASE AS
@@ -1641,9 +1668,15 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
   }
 
   test("SPARK-59243: a routed nested JSON_ARRAY keeps the ABSENT ON NULL default") {
-    // The routed wrapper supplies the clause-free default itself (dual-run covers both analyzers).
-    checkAnswer(sql("SELECT json_array(json_array(1), NULL)"), Row("[[1]]"))
-    checkAnswer(sql("SELECT json_array(json_array(1), CAST(NULL AS INT), 2)"), Row("[[1],2]"))
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0") {
+      // The routed wrapper supplies the clause-free default; dual-run covers both analyzers.
+      checkAnswer(sql("SELECT json_array(json_array(1), NULL)"), Row("[[1]]"))
+      checkAnswer(sql("SELECT json_array(json_array(1), CAST(NULL AS INT), 2)"), Row("[[1],2]"))
+    }
   }
 
   test("SPARK-59243: a user cast stays quoted when a sibling defers the splice decision") {
@@ -1689,7 +1722,12 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // RETURNING collation must survive the view's default collation. Runs under dual-run so the
     // single-pass resolver's default-collation coercion (which wraps the constructor in a Cast to
     // the view collation) is exercised for parity with the fixed-point analyzer.
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withView("v") {
         sql(
           """CREATE VIEW v DEFAULT COLLATION UTF8_LCASE AS
@@ -1706,7 +1744,12 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // The scalar subquery resolves after ResolveFunctions, so the default-collation rule sees the
     // unmaterialized wrapper, which must report the RETURNING type.
     val select = "SELECT json_array((SELECT 1) RETURNING STRING COLLATE UTF8_BINARY) AS j"
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withTable("t") {
         sql(s"CREATE TABLE t DEFAULT COLLATION UTF8_LCASE AS $select")
         assert(spark.table("t").schema("j").dataType === StringType("UTF8_BINARY"))

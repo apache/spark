@@ -806,7 +806,9 @@ class DatasetUnpivotSuite extends SharedSparkSession {
     // UNPIVOT drops the unpivoted value columns, so `ORDER BY t.a` cannot resolve against them;
     // hidden-output insertion appends the column to an operator whose child does not produce it,
     // and analysis fails with MISSING_ATTRIBUTES.
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       checkError(
         exception = intercept[AnalysisException] {
           spark.sql(
@@ -829,7 +831,9 @@ class DatasetUnpivotSuite extends SharedSparkSession {
     // The Column reference carries the dropped column's id, so it reaches hidden-output insertion
     // rather than failing name resolution as a bare name would, and analysis fails with
     // MISSING_ATTRIBUTES.
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       val df = Seq((1, 10, 20)).toDF("id", "a", "b")
       val unpivoted = df.unpivot(Array($"id"), Array($"a", $"b"), "name", "val")
 

@@ -84,8 +84,10 @@ select *, (with cte as (select * from y where y1 = x1) select count(*) from cte 
 select *, (with cte as (select * from y where y1 = x1), other as (select * from cte) select count(*) from other a join cte b on a.y2 = b.y2 group by a.y1) from x;
 -- The fixed-point analyzer keeps a CTE that nothing references with its original body, so it validates the scalar subquery
 -- in that body without inlining the subquery's own CTE. This case runs with the fixed-point analyzer only.
+set spark.sql.analyzer.singlePassResolver.enabledTentatively = false;
 set spark.sql.analyzer.singlePassResolver.dualRunWithLegacy = false;
 with unused as (select *, (with cte as (select y1, count(*) as cnt from y where y1 = x1 group by y1) select cnt from cte) as n from x) select 1;
 reset spark.sql.analyzer.singlePassResolver.dualRunWithLegacy;
+reset spark.sql.analyzer.singlePassResolver.enabledTentatively;
 reset spark.sql.legacy.scalarSubqueryAllowGroupByNonEqualityCorrelatedPredicate;
 reset spark.sql.optimizer.scalarSubqueryUseSingleJoin;

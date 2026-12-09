@@ -32,29 +32,27 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 
 /**
- * The HybridAnalyzer routes the unresolved logical plan between the legacy Analyzer and
- * a single-pass Analyzer when the query that we are processing is being run from unit tests
- * depending on the testing flags set and the structure of this unresolved logical plan:
- *   - If the "spark.sql.analyzer.singlePassResolver.enabled" is "true", the [[HybridAnalyzer]]
- *      will unconditionally run the single-pass Analyzer, which would usually result in some
- *      unexpected behavior and failures. This flag is used only for development.
- *   - If the "spark.sql.analyzer.singlePassResolver.dualRunEnabled" is "true", the
- *      [[HybridAnalyzer]] will invoke the legacy analyzer and optionally _also_ the fixed-point
- *      one depending on the structure of the unresolved plan. This decision is based on which
- *      features are supported by the single-pass Analyzer, and the checking is implemented in the
- *      [[ResolverGuard]], which checks both the unresolved plan and the plan materialized by the
- *      [[PlanPreprocessor]]. It's also determined if the query should be run in dual run mode by
- *      the [[SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE]] flag value.
- *      After that we validate the results using the following logic:
+ * The HybridAnalyzer routes the unresolved logical plan between the fixed-point Analyzer and
+ * the single-pass Analyzer according to the configuration and the plan:
+ *   - In restricted mode it always runs the fixed-point Analyzer.
+ *   - If "spark.sql.analyzer.singlePassResolver.enabled" is true, it unconditionally runs the
+ *      single-pass Analyzer. This flag is used only for development.
+ *   - Otherwise, if "spark.sql.analyzer.singlePassResolver.enabledTentatively" is true, it tries
+ *      the single-pass Analyzer for supported plans and falls back to fixed-point on failure.
+ *   - Otherwise, if "spark.sql.analyzer.singlePassResolver.dualRunWithLegacy" is true, it runs
+ *      both analyzers for supported plans selected by [[SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE]].
+ *      The [[ResolverGuard]] checks the plan before and after [[PlanPreprocessor]].
+ *      Dual run validates the results using the following logic:
  *        - If the fixed-point Analyzer fails and the single-pass one succeeds, we throw an
  *          appropriate exception (please check the
  *          [[QueryCompilationErrors.fixedPointFailedSinglePassSucceeded]] method).
  *        - If both the fixed-point and the single-pass Analyzers failed, we throw the exception
  *          from the fixed-point Analyzer.
- *        - If the single-pass Analyzer failed, we throw an exception from its failure.
+ *        - If the single-pass Analyzer rejects an explicitly unsupported feature, we return the
+ *          fixed-point result; otherwise, its failure is reported.
  *        - If both the fixed-point and the single-pass Analyzers succeeded, we compare the logical
- *          plans and output schemas, and return the resolved plan from the fixed-point Analyzer.
- *   - Otherwise we run the legacy analyzer.
+ *          plans and output schemas, and return either result according to configuration.
+ *   - Otherwise it runs the fixed-point Analyzer.
  * */
 class HybridAnalyzer(
     legacyAnalyzer: Analyzer,
@@ -73,8 +71,8 @@ class HybridAnalyzer(
     // Restricted execution mode is enforced by `CheckAnalysis.checkRestrictedMode`, which runs
     // only in the fixed-point analyzer. When it is enabled, always use the fixed-point analyzer so
     // the gate cannot be bypassed by enabling the (internal, in-development) single-pass resolver,
-    // which does not run `checkAnalysis`. This routes to the same `resolveInFixedPoint` branch that
-    // runs by default when the single-pass resolver is disabled.
+    // which does not run `checkAnalysis`. This routes to the `resolveInFixedPoint` branch even
+    // when single-pass resolution or dual run is enabled.
     val restrictedMode = conf.restrictedModeEnabled
     val dualRun =
       !restrictedMode &&
@@ -210,9 +208,8 @@ class HybridAnalyzer(
    * unsupported plans. Running the single-pass analyzer on unsupported plans would result in extra
    * table metadata lookups, extra CPU/RAM overhead, and potentially unexpected behavior.
    *
-   * Some exceptions thrown from the single-pass Analyzer are considered unrecoverable - for
-   * example, exceptions thrown from the metadata resolver. These will be just
-   * rethrown without falling back to the fixed-point Analyzer.
+   * Exceptions thrown during single-pass resolution are caught and cause a fallback to the
+   * fixed-point Analyzer. Guard failures may be exposed according to the configuration.
    */
   private def resolveInSinglePassTentatively(plan: LogicalPlan): LogicalPlan = {
     logInfo(log"trying to run single-pass analyzer in fallback (tentative) mode")

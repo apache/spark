@@ -32,6 +32,7 @@ class SparkDeclarativePipelinesServerTest extends SparkConnectServerTest with St
 
   override def sparkConf: SparkConf = {
     super.sparkConf
+      .set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
       .set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
   }
 

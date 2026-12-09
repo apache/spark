@@ -463,7 +463,8 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
         SQLConf.SHUFFLE_PARTITIONS.key -> "5",
         SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "false",
         SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION.key -> "false",
-        "spark.sql.analyzer.singlePassResolver.dualRunWithLegacy" -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
       val p1 = spark.range(1000).selectExpr("id p", "id w").select($"p", $"p", $"w")
       val p2 = spark.range(1000, 11000).selectExpr("id q", "id % 1000 r", "id w2")
@@ -506,7 +507,8 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
         SQLConf.SHUFFLE_PARTITIONS.key -> "5",
         SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "false",
         SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION.key -> "false",
-        "spark.sql.analyzer.singlePassResolver.dualRunWithLegacy" -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
       val p1 = spark.range(1000).selectExpr("id p", "id w").select($"p", $"p", $"w")
       val p2 = spark.range(1000, 11000).selectExpr("id q", "id % 1000 r", "id w2")

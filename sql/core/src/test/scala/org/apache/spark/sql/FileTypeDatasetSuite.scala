@@ -455,7 +455,10 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
         "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
         "'checksum', CAST(NULL AS STRING)) AS FILE) AS f)")
       Seq("false", "true").foreach { singlePass =>
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           Seq("f.uri" -> "v.f", "s.f.uri" -> "v.s.`f`").foreach { case (except, column) =>
             checkError(
               exception = intercept[AnalysisException](sql(s"SELECT * EXCEPT ($except) FROM v")),

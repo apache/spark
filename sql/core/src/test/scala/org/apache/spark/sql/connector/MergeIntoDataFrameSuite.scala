@@ -618,7 +618,10 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
           Seq("false", "true").foreach { singlePass =>
             withClue(s"$selectItem with the single-pass resolver $singlePass: ") {
               val selected =
-                withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+                withSQLConf(
+                  SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                  SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                  SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
                   spark.table("source").selectExpr("pk", selectItem)
                 }
               checkMergeFails(selected, selectItem, reference)

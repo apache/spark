@@ -55,7 +55,9 @@ class CollationTypePrecedenceSuite extends SharedSparkSession {
 
   private def testFixedPointAndSinglePass(testName: String)(testBody: => Unit): Unit = {
     test(s"$testName (fixed-point analyzer)") {
-      withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         testBody
       }
     }

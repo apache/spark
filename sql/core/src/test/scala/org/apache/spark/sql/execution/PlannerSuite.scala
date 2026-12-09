@@ -799,6 +799,7 @@ class PlannerSuite extends SharedSparkSession with AdaptiveSparkPlanHelper {
   test("SPARK-24500: create union with stream of children") {
     withSQLConf(
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"
     ) {
       @scala.annotation.nowarn("cat=deprecation")
@@ -812,6 +813,7 @@ class PlannerSuite extends SharedSparkSession with AdaptiveSparkPlanHelper {
   test("SPARK-45685: create union with LazyList of children") {
     withSQLConf(
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"
     ) {
       val df = Union(LazyList(

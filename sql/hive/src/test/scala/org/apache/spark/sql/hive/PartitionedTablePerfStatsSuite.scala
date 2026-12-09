@@ -31,13 +31,17 @@ class PartitionedTablePerfStatsSuite
 
   override def beforeEach(): Unit = {
     super.beforeEach()
-    // Hive operation counters are doubled in dual-analyzer mode.
+    // Keep Hive operation counts calibrated to the fixed-point analyzer.
+    hiveContext.sparkSession.conf.set(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
     hiveContext.sparkSession.conf.set(
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
     FileStatusCache.resetForTesting()
   }
 
   override def afterEach(): Unit = {
+    hiveContext.sparkSession.conf.unset(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key)
     super.afterEach()
     FileStatusCache.resetForTesting()
   }
