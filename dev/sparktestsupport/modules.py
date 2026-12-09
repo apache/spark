@@ -470,6 +470,7 @@ pyspark_core = Module(
         "pyspark.taskcontext",
         "pyspark.util",
         # unittests
+        "pyspark.tests.test_accumulators",
         "pyspark.tests.test_appsubmit",
         "pyspark.tests.test_broadcast",
         "pyspark.tests.test_conf",
