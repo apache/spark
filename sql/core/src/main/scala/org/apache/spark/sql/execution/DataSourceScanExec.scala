@@ -147,8 +147,9 @@ case class RowDataSourceScanExec(
   // projection is not thread-safe, so it is created per partition.
   private lazy val normalizedRdd: RDD[InternalRow] = normalization match {
     case Some(norm) =>
+      val scanOutput = output
       rdd.mapPartitionsWithIndexInternal { (index, iter) =>
-        val projection = norm.rowProjection(output)
+        val projection = norm.rowProjection(scanOutput)
         projection.initialize(index)
         iter.map(row => projection(row): InternalRow)
       }

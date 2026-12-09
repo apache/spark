@@ -9051,9 +9051,9 @@ object SQLConf {
       .doc("When true, a scan normalizes the CHAR and VARCHAR values it returns, instead of " +
         "a projection above the scan. A scan is a V1 file source scan, or the scan of a legacy " +
         "source (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). Other relations " +
-        "keep the projection. The " +
-        "built-in Parquet and ORC scans can return columnar batches when only top-level values " +
-        "need normalization. Batch values are normalized on access. Under standard semantics, " +
+        "keep the projection. The built-in Parquet and ORC scans can return columnar batches " +
+        "when only top-level values need normalization. " +
+        "Batch values are normalized on access. Under standard semantics, " +
         "an overlength value in a row rejected by a filter on another column may go unread. " +
         "Whether it raises a length error depends on the physical plan, including whole-stage " +
         "code generation. A batch scan can offer storage filters on columns it does not " +

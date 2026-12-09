@@ -91,9 +91,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     }
   }
 
-  // Whether the scan of the relation normalizes the values it returns: the file scan of a
-  // HadoopFsRelation, and the scans of the sources that the planner reads with
-  // RowDataSourceScanExec.
+  // FileSourceStrategy handles HadoopFsRelation. Keep the legacy sources below in sync with
+  // DataSourceStrategy.apply: only drop the projection if the planned row scan can normalize.
   private def isScanOwned(relation: BaseRelation): Boolean = relation match {
     case _: HadoopFsRelation | _: TableScan | _: PrunedScan | _: PrunedFilteredScan |
         _: CatalystScan => true

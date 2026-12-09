@@ -22,7 +22,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, QueryTest, Row, SQLContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
-import org.apache.spark.sql.execution.RowDataSourceScanExec
+import org.apache.spark.sql.execution.{FilterExec, RowDataSourceScanExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, CatalystScan, EqualTo, Filter,
   PrunedFilteredScan, SchemaRelationProvider, TableScan}
@@ -82,6 +82,26 @@ class CharVarcharRowScanNormalizationSuite extends QueryTest with SharedSparkSes
         val df = sql("SELECT c FROM t WHERE id = 1")
         checkAnswer(df, Row("a    "))
         assert(scanNormalizes(df))
+      }
+    }
+  }
+
+  test("a TableScan without whole-stage codegen pads rows and counts them before filtering") {
+    withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+      withRawTable("table", defaultValues) {
+        val df = sql("SELECT * FROM t WHERE length(c) = 5 AND id = 1")
+        val scan = df.queryExecution.executedPlan match {
+          case FilterExec(_, s: RowDataSourceScanExec) => s
+          case plan => fail(s"expected a filter directly above the row scan:\n$plan")
+        }
+        assert(scan.normalization.isDefined)
+        // The filter passes the scan's UnsafeRows through to collect without a projection.
+        assert(df.collect().toSeq === Seq(Row(1, "a    ", "ab")))
+        assert(scan.longMetric("numOutputRows").value === defaultValues.size.toLong)
       }
     }
   }
