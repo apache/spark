@@ -623,155 +623,6 @@ org.apache.spark.sql.catalyst.parser.ParseException
 
 
 -- !query
-CREATE TABLE qualified_t (id INT) USING parquet
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-INSERT INTO qualified_t VALUES (1)
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SELECT qualified_t.missing? AS a, default.qualified_t.missing? AS b,
-  spark_catalog.default.qualified_t.missing? AS c
-FROM qualified_t
--- !query schema
-struct<a:void,b:void,c:void>
--- !query output
-NULL	NULL	NULL
-
-
--- !query
-SELECT other.qualified_t.missing? FROM qualified_t
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`other`.`qualified_t`.`missing`",
-    "proposal" : "`spark_catalog`.`default`.`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 33,
-    "fragment" : "other.qualified_t.missing?"
-  } ]
-}
-
-
--- !query
-SELECT default.id? FROM qualified_t
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`default`.`id`",
-    "proposal" : "`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 18,
-    "fragment" : "default.id?"
-  } ]
-}
-
-
--- !query
-SELECT default.missing? FROM qualified_t
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`default`.`missing`",
-    "proposal" : "`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 23,
-    "fragment" : "default.missing?"
-  } ]
-}
-
-
--- !query
-SELECT spark_catalog.default.id? FROM qualified_t
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`spark_catalog`.`default`.`id`",
-    "proposal" : "`spark_catalog`.`default`.`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 32,
-    "fragment" : "spark_catalog.default.id?"
-  } ]
-}
-
-
--- !query
-SELECT spark_catalog.qualified_t.missing? FROM qualified_t
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`spark_catalog`.`qualified_t`.`missing`",
-    "proposal" : "`spark_catalog`.`default`.`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 41,
-    "fragment" : "spark_catalog.qualified_t.missing?"
-  } ]
-}
-
-
--- !query
-DROP TABLE qualified_t
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
 SELECT n.a, n.a? FROM VALUES (NULL) AS t(n)
 -- !query schema
 struct<a:void,a:void>
@@ -1334,11 +1185,11 @@ struct<known:int,unknown:void,unknown:void>
 
 
 -- !query
-RESET spark.sql.caseSensitive
+SET spark.sql.caseSensitive=false
 -- !query schema
-struct<>
+struct<key:string,value:string>
 -- !query output
-
+spark.sql.caseSensitive	false
 
 
 -- !query
@@ -2458,11 +2309,11 @@ struct<c:bigint>
 
 
 -- !query
-RESET spark.sql.legacy.parameterSubstitution.constantsOnly
+SET spark.sql.legacy.parameterSubstitution.constantsOnly=false
 -- !query schema
-struct<>
+struct<key:string,value:string>
 -- !query output
-
+spark.sql.legacy.parameterSubstitution.constantsOnly	false
 
 
 -- !query

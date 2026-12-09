@@ -17,9 +17,12 @@
 
 package org.apache.spark.sql
 
+import scala.collection.mutable.ArrayBuffer
+
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.classic.Dataset
+import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{
   Column => MetricViewColumn,
@@ -29,13 +32,16 @@ import org.apache.spark.sql.metricview.serde.{
   MetricViewFactory,
   SQLSource
 }
+import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.test.SharedSparkSession
 
 /**
  * Tests of optional references (`x?`) that the golden file `optional-references.sql`, which covers
  * the queries, cannot express: a second analysis of the same unresolved plan, a query that only the
- * fixed-point analyzer resolves, and errors whose context is relative to text that is parsed apart
- * from the statement, such as the parameter list of a SQL function and the source of a metric view.
+ * fixed-point analyzer resolves, errors whose context is relative to text that is parsed apart from
+ * the statement, such as the parameter list of a SQL function and the source of a metric view,
+ * names qualified with the session catalog, which the golden file runs against other catalogs in
+ * some test modes, and a streaming query that runs twice.
  */
 class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
 
@@ -79,6 +85,82 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
         intercept[AnalysisException](sql(query.format(marker)).collect()).getCondition
       }
       assert(conditions == Seq("FIELD_NOT_FOUND", "FIELD_NOT_FOUND"))
+    }
+  }
+
+  test("SPARK-61494: the qualifier of an optional reference can include the namespace and " +
+      "catalog") {
+    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
+      withTable("qualified_t") {
+        sql("CREATE TABLE qualified_t (id INT) USING parquet")
+        sql("INSERT INTO qualified_t VALUES (1)")
+        checkAnswer(
+          sql("SELECT qualified_t.missing? AS a, default.qualified_t.missing? AS b, " +
+            "spark_catalog.default.qualified_t.missing? AS c FROM qualified_t"),
+          Row(null, null, null))
+        // A qualifier that matches no relation, a namespace or catalog without the table, and a
+        // catalog and table without the namespace are not qualifiers, so these names fail as they
+        // do without `?`, whether or not the column exists.
+        Seq(
+          "other.qualified_t.missing",
+          "default.id",
+          "default.missing",
+          "spark_catalog.default.id",
+          "spark_catalog.qualified_t.missing").foreach { name =>
+          Seq(s"$name?", name).foreach { reference =>
+            val e = intercept[AnalysisException](sql(s"SELECT $reference FROM qualified_t"))
+            assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", e.getMessage)
+            assert(e.getMessageParameters.get("objectName") == toSQLId(name), e.getMessage)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-61494: optional references in a streaming query") {
+    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
+      withTable("stream_source") {
+        withTempDir { checkpoint =>
+          sql("CREATE TABLE stream_source (id INT, value STRING) USING parquet")
+          sql("INSERT INTO stream_source VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+          val written = ArrayBuffer.empty[Row]
+          // The source has the columns `id` and `value`, but no column `deleted_at` or `archived`.
+          // Each run analyzes the query again, and resumes from the checkpoint of the one before.
+          def refresh(): Unit = {
+            sql("SELECT id?, upper(value?) AS value, deleted_at? FROM STREAM(stream_source) " +
+                "WHERE id? >= 2 AND archived? IS NULL")
+              .writeStream
+              .option("checkpointLocation", checkpoint.getCanonicalPath)
+              .trigger(Trigger.AvailableNow())
+              .foreachBatch((batch: DataFrame, _: Long) => {
+                written ++= batch.collect()
+                ()
+              })
+              .start()
+              .awaitTermination()
+          }
+          refresh()
+          assert(written.sortBy(_.getInt(0)).toSeq ==
+            Seq(Row(2, "TWO", null), Row(3, "THREE", null)))
+          sql("INSERT INTO stream_source VALUES (4, 'four')")
+          refresh()
+          assert(written.sortBy(_.getInt(0)).toSeq ==
+            Seq(Row(2, "TWO", null), Row(3, "THREE", null), Row(4, "FOUR", null)))
+        }
+      }
+
+      // An AUTO CDC flow modifies its target like a MERGE statement, so it rejects `?`.
+      val autoCdc = "CREATE FLOW cdc_flow AS AUTO CDC INTO sink FROM STREAM(stream_source) " +
+        "KEYS (id) APPLY AS DELETE WHEN deleted? = true SEQUENCE BY id"
+      checkError(
+        exception = intercept[ParseException](sql(autoCdc)),
+        condition = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
+        sqlState = "0A000",
+        parameters = Map("context" -> "AUTO CDC"),
+        context = ExpectedContext(
+          fragment = "deleted?",
+          start = autoCdc.indexOf("deleted?"),
+          stop = autoCdc.indexOf("deleted?") + 7))
     }
   }
 

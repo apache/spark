@@ -95,20 +95,6 @@ SELECT missing?[0] FROM people;
 SELECT missing?['key'] FROM people;
 SELECT missing?:a FROM people;
 SELECT array(named_struct('a', 1))[0].b?;
--- The qualifier of a table can include its namespace and catalog, like without `?`.
-CREATE TABLE qualified_t (id INT) USING parquet;
-INSERT INTO qualified_t VALUES (1);
-SELECT qualified_t.missing? AS a, default.qualified_t.missing? AS b,
-  spark_catalog.default.qualified_t.missing? AS c
-FROM qualified_t;
-SELECT other.qualified_t.missing? FROM qualified_t;
--- A namespace or catalog without the table, or a catalog and table without the namespace, is not
--- a qualifier, so these names fail as they do without `?`, whether or not the column exists.
-SELECT default.id? FROM qualified_t;
-SELECT default.missing? FROM qualified_t;
-SELECT spark_catalog.default.id? FROM qualified_t;
-SELECT spark_catalog.qualified_t.missing? FROM qualified_t;
-DROP TABLE qualified_t;
 
 -- The fields of a column of type VOID are NULL, like without `?`. Such a field is found, so its
 -- name is a lateral column alias.
@@ -173,7 +159,7 @@ SELECT system.unknown?;
 -- The qualifiers of session variables are case insensitive, also in a case-sensitive analysis.
 SET spark.sql.caseSensitive=true;
 SELECT SESSION.known?, SESSION.unknown?, SYSTEM.SESSION.unknown?;
-RESET spark.sql.caseSensitive;
+SET spark.sql.caseSensitive=false;
 SELECT known_struct.b;
 -- The fields of a variable of type VOID are an error, like without `?`, unlike those of a column.
 DECLARE OR REPLACE VARIABLE void_var DEFAULT NULL;
@@ -447,7 +433,7 @@ EXECUTE IMMEDIATE 'SELECT first(DISTINCT?) AS f FROM people' USING 5;
 EXECUTE IMMEDIATE
   'SELECT count(*) AS c FROM VALUES (true) AS v(`not`) WHERE NOT HAVING?'
   USING true;
-RESET spark.sql.legacy.parameterSubstitution.constantsOnly;
+SET spark.sql.legacy.parameterSubstitution.constantsOnly=false;
 -- A column with the name of such a keyword is quoted to be optional, and the last part of a
 -- qualified name is not such a keyword.
 SELECT `distinct`?, `select`?, people.from? FROM people;

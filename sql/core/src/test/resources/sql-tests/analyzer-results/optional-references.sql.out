@@ -792,142 +792,6 @@ org.apache.spark.sql.catalyst.parser.ParseException
 
 
 -- !query
-CREATE TABLE qualified_t (id INT) USING parquet
--- !query analysis
-CreateDataSourceTableCommand `spark_catalog`.`default`.`qualified_t`, false
-
-
--- !query
-INSERT INTO qualified_t VALUES (1)
--- !query analysis
-InsertIntoHadoopFsRelationCommand file:[not included in comparison]/{warehouse_dir}/qualified_t, false, Parquet, [path=file:[not included in comparison]/{warehouse_dir}/qualified_t], Append, `spark_catalog`.`default`.`qualified_t`, org.apache.spark.sql.execution.datasources.InMemoryFileIndex(file:[not included in comparison]/{warehouse_dir}/qualified_t), [id]
-+- Project [col1#x AS id#x]
-   +- LocalRelation [col1#x]
-
-
--- !query
-SELECT qualified_t.missing? AS a, default.qualified_t.missing? AS b,
-  spark_catalog.default.qualified_t.missing? AS c
-FROM qualified_t
--- !query analysis
-Project [null AS a#x, null AS b#x, null AS c#x]
-+- SubqueryAlias spark_catalog.default.qualified_t
-   +- Relation spark_catalog.default.qualified_t[id#x] parquet
-
-
--- !query
-SELECT other.qualified_t.missing? FROM qualified_t
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`other`.`qualified_t`.`missing`",
-    "proposal" : "`spark_catalog`.`default`.`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 33,
-    "fragment" : "other.qualified_t.missing?"
-  } ]
-}
-
-
--- !query
-SELECT default.id? FROM qualified_t
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`default`.`id`",
-    "proposal" : "`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 18,
-    "fragment" : "default.id?"
-  } ]
-}
-
-
--- !query
-SELECT default.missing? FROM qualified_t
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`default`.`missing`",
-    "proposal" : "`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 23,
-    "fragment" : "default.missing?"
-  } ]
-}
-
-
--- !query
-SELECT spark_catalog.default.id? FROM qualified_t
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`spark_catalog`.`default`.`id`",
-    "proposal" : "`spark_catalog`.`default`.`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 32,
-    "fragment" : "spark_catalog.default.id?"
-  } ]
-}
-
-
--- !query
-SELECT spark_catalog.qualified_t.missing? FROM qualified_t
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`spark_catalog`.`qualified_t`.`missing`",
-    "proposal" : "`spark_catalog`.`default`.`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 41,
-    "fragment" : "spark_catalog.qualified_t.missing?"
-  } ]
-}
-
-
--- !query
-DROP TABLE qualified_t
--- !query analysis
-DropTable false, false
-+- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.qualified_t
-
-
--- !query
 SELECT n.a, n.a? FROM VALUES (NULL) AS t(n)
 -- !query analysis
 Project [null AS a#x, null AS a#x]
@@ -1510,9 +1374,9 @@ Project [variablereference(system.session.known=7) AS known#x, null AS unknown#x
 
 
 -- !query
-RESET spark.sql.caseSensitive
+SET spark.sql.caseSensitive=false
 -- !query analysis
-ResetCommand spark.sql.caseSensitive
+SetCommand (spark.sql.caseSensitive,Some(false))
 
 
 -- !query
@@ -2816,9 +2680,9 @@ Filter cast(true as boolean)
 
 
 -- !query
-RESET spark.sql.legacy.parameterSubstitution.constantsOnly
+SET spark.sql.legacy.parameterSubstitution.constantsOnly=false
 -- !query analysis
-ResetCommand spark.sql.legacy.parameterSubstitution.constantsOnly
+SetCommand (spark.sql.legacy.parameterSubstitution.constantsOnly,Some(false))
 
 
 -- !query
