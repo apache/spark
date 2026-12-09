@@ -18,6 +18,7 @@
 package org.apache.spark.scheduler
 
 import java.util.Properties
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import scala.collection.mutable
@@ -254,12 +255,12 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
       s"/users/${attributes("USER")}/containers/${attributes("CONTAINER_ID")}"
 
     var executorAddedCount: Int = 0
+    // An assertion in the listener would not fail the test, so check the log urls afterwards.
+    val addedLogUrls = new ConcurrentHashMap[String, Map[String, String]]()
     val listener = new SparkListener() {
       override def onExecutorAdded(executorAdded: SparkListenerExecutorAdded): Unit = {
         executorAddedCount += 1
-        assert(executorAdded.executorInfo.logUrlMap === Seq("stdout", "stderr").map { file =>
-          file -> (baseUrl + s"/$file")
-        }.toMap)
+        addedLogUrls.put(executorAdded.executorId, executorAdded.executorInfo.logUrlMap)
       }
     }
 
@@ -277,6 +278,11 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
 
     sc.listenerBus.waitUntilEmpty(executorUpTimeout.toMillis)
     assert(executorAddedCount === 3)
+    Seq("1", "2", "3").foreach { executorId =>
+      assert(addedLogUrls.get(executorId) === Seq("stdout", "stderr").map { file =>
+        file -> (baseUrl + s"/$file")
+      }.toMap)
+    }
   }
 
   test("SPARK-62643: empty custom log url for Spark UI is not applied") {
