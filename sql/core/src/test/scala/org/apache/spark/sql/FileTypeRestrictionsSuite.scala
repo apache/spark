@@ -190,6 +190,45 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("a write to a table that accepts any schema cannot carry a FILE without a qualifier") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      Seq(
+        "SELECT 1 AS id, CAST(NULL AS FILE) AS f" -> "[`f`]",
+        "SELECT 1 AS id, named_struct('a', CAST(NULL AS FILE)) AS s" -> "[`s`.`a`]"
+      ).foreach { case (query, colNames) =>
+        val df = sql(query)
+        def checkRejected(body: => Unit): Unit = {
+          checkError(
+            exception = intercept[AnalysisException](body),
+            condition = "FILE_TYPE_UNKNOWN_WRITE",
+            sqlState = Some("42K01"),
+            parameters = Map("colNames" -> colNames))
+        }
+        checkRejected(sql(s"INSERT INTO testcat.t $query"))
+        checkRejected(sql(s"INSERT OVERWRITE testcat.t $query"))
+        checkRejected(sql(s"INSERT INTO testcat.t REPLACE WHERE id = 1 $query"))
+        checkRejected(df.writeTo("testcat.t").append())
+        checkRejected(df.writeTo("testcat.t").overwrite(col("id") === 1))
+        checkRejected(df.writeTo("testcat.t").overwritePartitions())
+        checkRejected(df.write.insertInto("testcat.t"))
+        // The table is not changed.
+        assert(spark.table("testcat.t").schema === new StructType().add("id", IntegerType))
+        assert(spark.table("testcat.t").count() === 0)
+      }
+    }
+  }
+
+  test("a write to a table that accepts any schema can carry a FILE EXTERNAL") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      sql(s"INSERT INTO testcat.t SELECT 1 AS id, CAST(NULL AS FILE EXTERNAL) AS f")
+      sql(s"INSERT INTO testcat.t SELECT 2 AS id, CAST(NULL AS FILE EXTERNAL) AS f")
+      sql("SELECT 3 AS id, CAST(NULL AS FILE EXTERNAL) AS f").writeTo("testcat.t").append()
+      assert(spark.table("testcat.t").count() === 3)
+    }
+  }
+
   test("CREATE TABLE LIKE cannot copy a FILE without a qualifier") {
     withTempView("v") {
       withView("pv") {

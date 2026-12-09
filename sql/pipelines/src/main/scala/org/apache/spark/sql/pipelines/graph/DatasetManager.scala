@@ -24,7 +24,8 @@ import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, PersistedView, Resolver}
+import org.apache.spark.sql.catalyst.analysis.{CreateTableValidation, NoSuchTableException, PersistedView, Resolver}
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{
   CatalogV2Util,
@@ -335,6 +336,17 @@ object DatasetManager extends Logging {
     }
 
     val allTransforms = partitioning ++ clustering
+
+    // Pipelines create and evolve tables without a V2CreateTablePlan, so the checks that it makes
+    // on the schema a table stores run here. They run before the table is truncated or changed.
+    // A declared schema is checked as a table definition, a schema inferred from the query as
+    // the columns of a write.
+    if (table.specifiedSchema.isDefined) {
+      TypeUtils.checkFileTypeHasQualifier(outputSchema)
+    } else {
+      TypeUtils.checkNoUnknownFileTypeWrite(outputSchema)
+    }
+    CreateTableValidation.checkNoFileTypeInTableLayout(outputSchema, allTransforms)
 
     val existingTableOpt = loadTableIfExists(catalog, identifier)
 

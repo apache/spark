@@ -1093,6 +1093,102 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
     assert(ex.cause.isInstanceOf[AnalysisException])
   }
 
+  // =============== FILE type tests ===============
+
+  private def materializeFileTable(
+      name: String,
+      schema: StructType,
+      specified: Boolean = true,
+      partitionCols: Option[Seq[String]] = None,
+      clusterCols: Option[Seq[String]] = None): Unit = {
+    val row = Row.fromSeq(Seq.fill(schema.length)(null))
+    val df = spark.createDataFrame(spark.sparkContext.parallelize(Seq(row)), schema)
+    materializeGraph(
+      new TestGraphRegistrationContext(spark) {
+        registerTable(
+          name,
+          query = Option(dfFlowFunc(df)),
+          specifiedSchema = if (specified) Option(schema) else None,
+          partitionCols = partitionCols,
+          clusterCols = clusterCols)
+      }.resolveToDataflowGraph(),
+      storageRoot = storageRoot)
+  }
+
+  private def checkFileError(
+      condition: String,
+      sqlState: String,
+      parameters: Map[String, String])(body: => Unit): Unit = {
+    val ex = intercept[TableMaterializationException](body)
+    checkError(
+      exception = ex.cause.asInstanceOf[AnalysisException],
+      condition = condition,
+      sqlState = Some(sqlState),
+      parameters = parameters)
+  }
+
+  private def tableExists(name: String): Boolean = {
+    val catalog = spark.sessionState.catalogManager.currentCatalog.asInstanceOf[TableCatalog]
+    catalog.tableExists(Identifier.of(Array(TestGraphRegistrationContext.DEFAULT_DATABASE), name))
+  }
+
+  test("a declared schema with a FILE column requires FILE EXTERNAL") {
+    checkFileError("FILE_TYPE_MISSING_QUALIFIER", "42601",
+        Map("colName" -> "`f`", "dataType" -> "\"FILE\"")) {
+      materializeFileTable("t_file", new StructType().add("id", IntegerType).add("f", FileType()))
+    }
+    checkFileError("FILE_TYPE_MISSING_QUALIFIER", "42601",
+        Map("colName" -> "`s`.`f`", "dataType" -> "\"FILE\"")) {
+      materializeFileTable("t_file", new StructType()
+        .add("s", new StructType().add("f", FileType())))
+    }
+    assert(!tableExists("t_file"))
+  }
+
+  test("an inferred schema with a FILE column cannot be stored without FILE EXTERNAL") {
+    checkFileError("FILE_TYPE_UNKNOWN_WRITE", "42K01", Map("colNames" -> "[`f`]")) {
+      materializeFileTable(
+        "t_file", new StructType().add("id", IntegerType).add("f", FileType()), specified = false)
+    }
+    assert(!tableExists("t_file"))
+  }
+
+  test("a table can have a FILE EXTERNAL column") {
+    val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
+    materializeFileTable("t_file_external", schema)
+    assert(tableExists("t_file_external"))
+    materializeFileTable("t_file_external_inferred", schema, specified = false)
+    assert(tableExists("t_file_external_inferred"))
+  }
+
+  test("a FILE column cannot be a partition or clustering column") {
+    val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
+    checkFileError("FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.PARTITION_COLUMN", "0A000",
+        Map("colName" -> "`f`", "dataType" -> "\"FILE EXTERNAL\"")) {
+      materializeFileTable("t_file_part", schema, partitionCols = Some(Seq("f")))
+    }
+    checkFileError("FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.CLUSTERING_COLUMN", "0A000",
+        Map("colName" -> "`f`", "dataType" -> "\"FILE EXTERNAL\"")) {
+      materializeFileTable("t_file_cluster", schema, clusterCols = Some(Seq("f")))
+    }
+    assert(!tableExists("t_file_part") && !tableExists("t_file_cluster"))
+  }
+
+  test("evolving a streaming table to add a FILE column requires FILE EXTERNAL") {
+    val base = new StructType().add("id", IntegerType)
+    materializeFileTable("t_file_evolve", base)
+    val unknown = base.add("f", FileType())
+    checkFileError("FILE_TYPE_UNKNOWN_WRITE", "42K01", Map("colNames" -> "[`f`]")) {
+      materializeFileTable("t_file_evolve", unknown, specified = false)
+    }
+    val catalog = spark.sessionState.catalogManager.currentCatalog.asInstanceOf[TableCatalog]
+    val identifier = Identifier.of(Array(TestGraphRegistrationContext.DEFAULT_DATABASE),
+      "t_file_evolve")
+    assert(catalog.loadTable(identifier).columns().length == 1)
+    materializeFileTable("t_file_evolve", base.add("f", FileType.external), specified = false)
+    assert(catalog.loadTable(identifier).columns().length == 2)
+  }
+
   // =============== Table evolution in catalog tests ===============
 
   private val recordingCatalogName = "recording_cat"

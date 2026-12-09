@@ -1033,6 +1033,12 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               case _ =>
             }
             write.query.schema.foreach(f => TypeUtils.failWithIntervalType(f.dataType))
+            // A table that accepts any schema skips the check that the query matches the table,
+            // so a FILE without a qualifier in the query would reach the connector, which may
+            // evolve its schema from the data and store it.
+            if (write.table.skipSchemaResolution) {
+              TypeUtils.checkNoUnknownFileTypeWrite(write.query.schema)
+            }
 
           case a: AddCheckConstraint if !a.checkConstraint.deterministic =>
             a.checkConstraint.child.failAnalysis(
