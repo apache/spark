@@ -268,11 +268,12 @@ private[sql] object BoundedCharArrayWriter {
  * Writes values as JSON text for `to_json`, and for JSON_ARRAY's elements when `stringResults`.
  *
  * With `spark.sql.variant.incrementalJsonWriter.enabled` on and a variant in `inputSchema`, it
- * keeps no buffer as large as the largest value: `evaluate` writes into a `ChunkedUtf8Writer`,
- * which returns UTF-8 bytes, and `stringResults` into a `BoundedCharArrayWriter`, because encoding
- * text to UTF-8 and decoding it back for a String would cost more than it saves. Text of more than
- * 32768 chars that lies mostly outside variants takes somewhat longer than with a buffer kept at
- * the largest value's size. Otherwise it writes into a `CharArrayWriter` it keeps, as before.
+ * keeps no buffer as large as the largest value: without `stringResults` it writes into a
+ * `ChunkedUtf8Writer`, which returns UTF-8 bytes, and with `stringResults` into a
+ * `BoundedCharArrayWriter`, because encoding text to UTF-8 and decoding it back for a String would
+ * cost more than it saves. Text of more than 32768 chars that lies mostly outside variants takes
+ * somewhat longer than with a buffer kept at the largest value's size. Otherwise it writes into a
+ * `CharArrayWriter` it keeps, as before.
  */
 case class StructsToJsonEvaluator(
     options: Map[String, String],
