@@ -41,7 +41,9 @@ import org.apache.spark.sql.connector.catalog.{
   AnalysisCatalogManager, CatalogManager, CatalogV2Util, FunctionCatalog, Identifier,
   PathElement, SupportsNamespaces
 }
-import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.errors.{
+  QueryCompilationErrors, QueryExecutionErrors, SqlScriptingErrors
+}
 import org.apache.spark.sql.exceptions.SqlScriptingException
 import org.apache.spark.sql.execution.{CommandExecutionMode, QueryExecution, SparkSqlParser}
 import org.apache.spark.sql.execution.command.{
@@ -65,7 +67,7 @@ import org.apache.spark.sql.execution.datasources.{
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.metricview.logical.ResolvedMetricView
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, StructType}
 
 /**
  * Mode for [[ParseSqlResult.fromSql]]. `PARSE` is unresolved. `ANALYZE` types
@@ -156,6 +158,13 @@ object ParseSqlResult {
       JArray(statements.zip(spans).map { case (segment, span) =>
         parsePlanOrError(segment, span) match {
           case ParseFailed(errorObj) => errorObj
+          case Parsed(script: CompoundBody) =>
+            val nested = mutable.ListBuffer.empty[JObject]
+            walkScript(script, Nil, { (plan, origin, _, _) =>
+              nested += successJson(plan, None, None, None, nestedSpan(span, origin))
+              None
+            })
+            scriptJson(script, span, nested.toSeq, analyzeMode = false)
           case Parsed(plan) =>
             successJson(plan, analyzed = None, analyzeError = None, None, span)
         }
@@ -237,6 +246,37 @@ object ParseSqlResult {
       InvokeProcedures.withoutInvocation {
         JArray(parsed.zip(spans).map {
           case (ParseFailed(errorObj), _) => errorObj
+          case (Parsed(script: CompoundBody), span) =>
+            overlays match {
+              case scala.Left(e) =>
+                inCallConf(callConf) { successJson(script, None, Some(e), Some(scope), span) }
+              case scala.Right((variables, relations, markers)) =>
+                val nested = mutable.ListBuffer.empty[JObject]
+                walkScript(script, Nil, { (plan, origin, scopes, isCondition) =>
+                  val subSpan = nestedSpan(span, origin)
+                  val (analyzed, error) = CallAnalyzerRegistry.create(analyzerOpt).runWith {
+                    SuppliedVariableRegistry.create(variables).runWith {
+                      SuppliedRelationRegistry.create(relations).runWith {
+                        SuppliedLocalScopeRegistry.create(scopes.reverse.map(_.snapshot)).runWith {
+                          inCallConf(callConf) {
+                            if (isCondition) {
+                              analyzeCondition(session, analyzerOpt, plan, markers, subSpan)
+                            } else {
+                              analyze(session, analyzerOpt, plan, markers)
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                  nested += inCallConf(callConf) {
+                    successJson(plan, analyzed, error, Some(scope), subSpan)
+                  }
+                  recordScriptLocal(plan, analyzed, scopes)
+                  analyzed
+                })
+                scriptJson(script, span, nested.toSeq, analyzeMode = true)
+            }
           case (Parsed(plan), span) =>
             overlays match {
               case scala.Left(e) =>
@@ -437,8 +477,12 @@ object ParseSqlResult {
   private def isInternalError(e: SparkThrowable): Boolean =
     e.isInternalError || Option(e.getSqlState).exists(_.startsWith("XX"))
 
-  /** Character span of a statement object in the original batch. */
-  private case class StatementSpan(start: Int, length: Int)
+  /**
+   * Character span of a statement object. `text` is the statement's own text; `offset` is where
+   * it starts, in code points, in the text its parser origins index (the enclosing top-level
+   * statement).
+   */
+  private case class StatementSpan(start: Int, length: Int, text: String, offset: Int = 0)
 
   /**
    * Code-point `start` for each statement in one forward pass over `batch`.
@@ -458,8 +502,205 @@ object ParseSqlResult {
         lastCp = batch.codePointCount(0, utf16)
         lastUtf16 = utf16
       }
-      StatementSpan(lastCp + 1, charLength(segment))
+      StatementSpan(lastCp + 1, charLength(segment), segment.statement)
     }
+  }
+
+  /**
+   * Span of a statement nested in a SQL script. Parser origins are ANTLR code-point offsets into
+   * the enclosing top-level statement.
+   */
+  private def nestedSpan(parent: StatementSpan, origin: Origin): StatementSpan =
+    (origin.startIndex, origin.stopIndex) match {
+      case (Some(from), Some(to)) if to >= from && from >= parent.offset =>
+        val local = from - parent.offset
+        StatementSpan(
+          parent.start + local,
+          to - from + 1,
+          codePointSlice(parent.text, local, to - parent.offset + 1),
+          from)
+      case _ => parent
+    }
+
+  /** Code points `[from, until)` of `text`, clamped to its bounds. */
+  private def codePointSlice(text: String, from: Int, until: Int): String = {
+    val count = text.codePointCount(0, text.length)
+    val begin = math.max(0, math.min(from, count))
+    val end = math.max(begin, math.min(until, count))
+    text.substring(text.offsetByCodePoints(0, begin), text.offsetByCodePoints(0, end))
+  }
+
+  /** A lexical SQL script scope whose locals are known so far. */
+  private final class LocalScope(label: String) {
+    private val declared = mutable.ListBuffer.empty[(String, DataType)]
+    def declare(name: String, dataType: DataType): Unit = declared += name -> dataType
+    def snapshot: SuppliedLocalScope = SuppliedLocalScope(label, declared.toList)
+  }
+
+  private type ScriptStatementVisitor =
+    (LogicalPlan, Origin, List[LocalScope], Boolean) => Option[LogicalPlan]
+
+  /**
+   * Walk a SQL script in source order without executing it. Every leaf statement and control-flow
+   * condition is visited once, whether or not the interpreter would reach it. A BEGIN ... END
+   * block opens a local scope (named by its label); a FOR loop opens a scope named by its loop
+   * variable that declares one local per query column, as the interpreter does. Exception handler
+   * bodies are visited after the statements of their block. A simple CASE is visited as one
+   * `operand = value` condition per WHEN, as the interpreter evaluates it.
+   */
+  private def walkScript(
+      node: CompoundPlanStatement,
+      scopes: List[LocalScope],
+      visit: ScriptStatementVisitor): Unit = {
+    def walk(child: CompoundPlanStatement, in: List[LocalScope]): Unit =
+      walkScript(child, in, visit)
+    def walkCondition(statement: SingleStatement): Unit =
+      visit(statement.parsedPlan, statement.origin, scopes, true)
+    def condition(expr: Expression): LogicalPlan =
+      Project(Seq(Alias(expr, "condition")()), OneRowRelation())
+    node match {
+      case s: SingleStatement =>
+        visit(s.parsedPlan, s.origin, scopes, false)
+      case body: CompoundBody =>
+        val inner = if (body.isScope) new LocalScope(body.label.getOrElse("")) :: scopes else scopes
+        body.collection.foreach(walk(_, inner))
+        body.handlers.foreach(walk(_, inner))
+      case handler: ExceptionHandler if handler.body.isScope =>
+        walk(handler.body, scopes)
+      case handler: ExceptionHandler =>
+        // A single-statement handler body carries the origin of the whole DECLARE ... HANDLER;
+        // its parsed plan has the statement's own span.
+        handler.body.collection.foreach {
+          case s: SingleStatement =>
+            val planOrigin = s.parsedPlan.origin
+            val origin =
+              if (planOrigin.startIndex.isDefined && planOrigin.stopIndex.isDefined) {
+                planOrigin
+              } else {
+                s.origin
+              }
+            visit(s.parsedPlan, origin, scopes, false)
+          case other => walk(other, scopes)
+        }
+      case i: IfElseStatement =>
+        i.conditions.zip(i.conditionalBodies).foreach { case (c, b) =>
+          walkCondition(c)
+          walk(b, scopes)
+        }
+        i.elseBody.foreach(walk(_, scopes))
+      case c: SearchedCaseStatement =>
+        c.conditions.zip(c.conditionalBodies).foreach { case (cond, b) =>
+          walkCondition(cond)
+          walk(b, scopes)
+        }
+        c.elseBody.foreach(walk(_, scopes))
+      case c: SimpleCaseStatement =>
+        c.conditionExpressions.zip(c.conditionalBodies).foreach { case (e, b) =>
+          visit(condition(EqualTo(c.caseVariableExpression, e)), e.origin, scopes, true)
+          walk(b, scopes)
+        }
+        c.elseBody.foreach(walk(_, scopes))
+      case w: WhileStatement =>
+        walkCondition(w.condition)
+        walk(w.body, scopes)
+      case r: RepeatStatement =>
+        walk(r.body, scopes)
+        walkCondition(r.condition)
+      case l: LoopStatement =>
+        walk(l.body, scopes)
+      case f: ForStatement =>
+        val analyzed = visit(f.query.parsedPlan, f.query.origin, scopes, false)
+        val loopScope = new LocalScope(f.variableName.getOrElse(""))
+        analyzed.foreach(_.output.foreach(a => loopScope.declare(a.name, a.dataType)))
+        walk(f.body, loopScope :: scopes)
+      case _: LeaveStatement | _: IterateStatement | _: ErrorCondition =>
+    }
+  }
+
+  /** Record a SQL script DECLARE local variable in the innermost scope. */
+  private def recordScriptLocal(
+      plan: LogicalPlan,
+      analyzed: Option[LogicalPlan],
+      scopes: List[LocalScope]): Unit = (plan, scopes) match {
+    case (c: CreateVariable, scope :: _) =>
+      variableType(c, analyzed).foreach { dataType =>
+        c.names.foreach {
+          case UnresolvedIdentifier(nameParts, _) => scope.declare(nameParts.last, dataType)
+          case _ =>
+        }
+      }
+    case _ =>
+  }
+
+  /** The declared type, else the type of the analyzed DEFAULT expression. */
+  private def variableType(
+      c: CreateVariable,
+      analyzed: Option[LogicalPlan]): Option[DataType] = c.defaultExpr.child match {
+    case cast: Cast => Some(cast.dataType)
+    case Literal(null, dataType) => Some(dataType)
+    case _ =>
+      analyzed.flatMap(_.collectFirst {
+        case v: CreateVariable if v.defaultExpr.child.resolved => v.defaultExpr.child.dataType
+      })
+  }
+
+  private def analyzeCondition(
+      session: ClassicSparkSession,
+      analyzerOpt: Option[Analyzer],
+      plan: LogicalPlan,
+      markers: Seq[(String, DataType)],
+      span: StatementSpan): (Option[LogicalPlan], Option[SparkThrowable with Throwable]) = {
+    val (analyzed, error) = analyze(session, analyzerOpt, plan, markers)
+    analyzed match {
+      case Some(a) if a.output.map(_.dataType) != Seq(BooleanType) =>
+        val origin = Origin(
+          startIndex = Some(0),
+          stopIndex = Some(span.text.codePointCount(0, span.text.length) - 1),
+          sqlText = Some(span.text))
+        val e = SqlScriptingErrors.invalidBooleanStatement(origin, span.text)
+          .asInstanceOf[SparkThrowable with Throwable]
+        (None, Some(e))
+      case _ => (analyzed, error)
+    }
+  }
+
+  /**
+   * JSON for a SQL script: the script's own statement object plus a `statements` array with one
+   * object per nested statement and control-flow condition, ordered by `start`. In ANALYZE mode
+   * the script's `analyze_success` is true only when every nested statement analyzed, and its
+   * table / routine references are the union of the qualified nested ones.
+   */
+  private def scriptJson(
+      script: CompoundBody,
+      span: StatementSpan,
+      nested: Seq[JObject],
+      analyzeMode: Boolean): JObject = {
+    val ordered = nested.zipWithIndex.sortBy { case (obj, index) =>
+      val start = obj \ "start" match {
+        case JInt(n) => n.toInt
+        case _ => 0
+      }
+      (start, index)
+    }.map(_._1)
+    val base = successJson(script, None, None, None, span)
+    val refKeys = Seq("target_table_references", "source_table_references", "function_references")
+    val fields = if (!analyzeMode) {
+      base.obj
+    } else {
+      val analyzeSuccess =
+        "analyze_success" -> JBool(ordered.forall(o => (o \ "analyze_success") == JBool(true)))
+      val nestedRefs = refKeys.flatMap { key =>
+        val refs = ordered.flatMap(o => o \ key match {
+          case JArray(values) => values
+          case _ => Nil
+        }).distinct
+        if (refs.isEmpty) None else Some(key -> JArray(refs.toList))
+      }
+      val kept = base.obj.filterNot(f => refKeys.contains(f._1))
+      val (head, tail) = kept.splitAt(kept.indexWhere(_._1 == "statement_code") + 1)
+      head ++ (analyzeSuccess +: nestedRefs) ++ tail
+    }
+    JObject(fields :+ ("statements" -> JArray(ordered.toList)))
   }
 
   /** Parsed plan, or parse-failure JSON for this statement. */

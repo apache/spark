@@ -72,13 +72,17 @@ import org.apache.spark.unsafe.types.UTF8String
     fully qualifies resolved relations and routines, and reports analysis failures as JSON
     without aborting the batch. Each statement is analyzed against the session as it is,
     without being executed, so a DECLARE, CREATE, USE, or SET does not affect later
-    statements. `CALL` is analyzed but the procedure is not run. A SQL script calling
-    `parse_sql` does not lend it its locals or cursors. `ANALYZE` uses the invoker's current
-    catalog, schema, and SQL path unless `current_catalog`, `current_schema`, or
-    `current_path` gives one for the call; the session is not changed. The body of an
-    `EXECUTE IMMEDIATE` is analyzed with the call's catalog, schema, and path. It sees the
-    call's session variables and `relations`, whose unqualified names are qualified with the
-    call's catalog and schema, but not its supplied locals such as a procedure parameter.
+    statements. A SQL script (`BEGIN ... END`) also lists its nested statements and
+    control-flow conditions in a `statements` array; in `ANALYZE` each sees the script
+    locals in scope (by block label or FOR variable). Conditions must be a single BOOLEAN
+    column, and a simple CASE is checked as `operand = value` per WHEN. `CALL` is analyzed
+    but the procedure is not run. A SQL script calling `parse_sql` does not lend it its
+    locals or cursors. `ANALYZE` uses the invoker's current catalog, schema, and SQL path
+    unless `current_catalog`, `current_schema`, or `current_path` gives one for the call;
+    the session is not changed. The body of an `EXECUTE IMMEDIATE` is analyzed with the
+    call's catalog, schema, and path. It sees the call's session variables and `relations`,
+    whose unqualified names are qualified with the call's catalog and schema, but not its
+    supplied locals such as a procedure parameter or script locals.
     Analysis may still run time-travel subqueries, infer file schemas, and call Python UDTF
     `analyze`.
     Statement length excludes surrounding
@@ -143,6 +147,8 @@ import org.apache.spark.unsafe.types.UTF8String
        int
       > SELECT get_json_object(_FUNC_('SELECT a FROM missing_t', 'ANALYZE'), '$[0].analyze_success');
        false
+      > SELECT get_json_object(_FUNC_('BEGIN DECLARE x INT DEFAULT 1; SELECT x AS y; END', 'ANALYZE'), '$[0].statements[1].select_list[0].type.name');
+       int
   """,
   note = """
     Requires spark.sql.function.parseSql.enabled=true. The result type is STRING JSON.
@@ -159,11 +165,14 @@ import org.apache.spark.unsafe.types.UTF8String
     ANALYZE lists the output columns, with `*` expanded, and adds `type` as a
     DESCRIBE TABLE EXTENDED AS JSON type object), `parameter_markers` (`named` and/or
     `unnamed_count`), and `error` (STANDARD format). Nested error locations are
-    statement-relative Unicode code points. Later statements are still processed
-    after a per-statement parse or analysis failure. ANALYZE of a SQL script reports
-    `analyze_success` false without executing the script. Path-based relations keep
-    `[format, path]` as written. Analysis may still run time-travel subqueries,
-    infer file schemas, and call Python UDTF `analyze`.
+    statement-relative Unicode code points.
+    A SQL script object also has `statements`: one object of the same shape per nested
+    statement or condition, ordered by `start` (batch-relative); nested error indexes are
+    relative to that nested statement. ANALYZE sets the script's `analyze_success`
+    only when every nested statement analyzed, and its references are the nested union.
+    Later statements are still processed after a per-statement parse or analysis failure.
+    Path-based relations keep `[format, path]` as written. Analysis may still run
+    time-travel subqueries, infer file schemas, and call Python UDTF `analyze`.
   """,
   group = "misc_funcs",
   since = "4.4.0")

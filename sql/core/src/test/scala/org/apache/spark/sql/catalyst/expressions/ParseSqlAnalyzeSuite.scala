@@ -295,8 +295,7 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
             |  DROP TABLE parse_sql_script_u;
             |END""".stripMargin)
         assert(j \ "parse_success" === JBool(true))
-        assert(j \ "analyze_success" === JBool(false))
-        assert(errorClass(j) === JString("PARSE_SQL_ANALYZE_UNSUPPORTED_SCRIPT"))
+        assert(j \ "analyze_success" === JBool(true))
         assert(spark.table("parse_sql_script_t").count() === 0)
         assert(spark.catalog.tableExists("parse_sql_script_u"))
         assert(spark.sql("SELECT current_schema()").head().getString(0) === schema)
@@ -323,8 +322,7 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
           case other => fail(s"expected one statement object, got: $other")
         }
         assert(j \ "parse_success" === JBool(true))
-        assert(j \ "analyze_success" === JBool(false))
-        assert(errorClass(j) === JString("PARSE_SQL_ANALYZE_UNSUPPORTED_SCRIPT"))
+        assert(j \ "analyze_success" === JBool(true))
         assert(spark.table("parse_sql_wrap_t").count() === 0)
         assert(spark.catalog.tableExists("parse_sql_wrap_u"))
       }
@@ -1991,6 +1989,136 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  private def nested(script: JObject): List[JObject] = script \ "statements" match {
+    case JArray(values) => values.map(_.asInstanceOf[JObject])
+    case other => fail(s"expected nested statements, got: $other")
+  }
+
+  test("ANALYZE script types locals from DECLARE type or DEFAULT") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val script = evalStatement(
+        """BEGIN
+          |  DECLARE x INT DEFAULT 5;
+          |  DECLARE s DEFAULT 'a';
+          |  DECLARE d DECIMAL(10, 2);
+          |  DECLARE e DEFAULT x * 2L;
+          |  SELECT x + 1 AS y, s AS t, d AS u, e AS v;
+          |END""".stripMargin)
+      assert(script \ "statement_identifier" === JString("BEGIN END"))
+      assert(script \ "analyze_success" === JBool(true))
+      val statements = nested(script)
+      assert(statements.map(_ \ "analyze_success").distinct === List(JBool(true)))
+      assert(statements.last \ "select_list" === typedColumns(
+        "y" -> jsonInt,
+        "t" -> jsonString,
+        "u" -> JObject(
+          "name" -> JString("decimal"), "precision" -> JInt(10), "scale" -> JInt(2)),
+        "v" -> jsonBigint))
+      assert(spark.sessionState.catalogManager.tempVariableManager.isEmpty)
+    }
+  }
+
+  test("ANALYZE script resolves locals by scope and label") {
+    Seq("false", "true").foreach { singlePass =>
+      withSQLConf(
+          SQLConf.PARSE_SQL_ENABLED.key -> "true",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        checkScopesAndLabels()
+      }
+    }
+  }
+
+  private def checkScopesAndLabels(): Unit = {
+    val script = evalStatement(
+      """BEGIN
+        |  DECLARE x INT DEFAULT 1;
+        |  lbl: BEGIN
+        |    DECLARE x STRING DEFAULT 'a';
+        |    SELECT x AS inner_x, lbl.x AS lbl_x;
+        |  END lbl;
+        |  SELECT x AS outer_x;
+        |  blk: BEGIN
+        |    DECLARE z INT DEFAULT 1;
+        |  END blk;
+        |  SELECT z AS gone;
+        |END""".stripMargin)
+    val selects = nested(script).filter(_ \ "statement_identifier" == JString("SELECT"))
+    assert(selects.head \ "select_list" === typedColumns(
+      "inner_x" -> jsonString, "lbl_x" -> jsonString))
+    assert(selects(1) \ "select_list" === typedColumns("outer_x" -> jsonInt))
+    assert(selects(2) \ "analyze_success" === JBool(false))
+    assert(selects(2) \ "error" \ "errorClass" ===
+      JString("UNRESOLVED_COLUMN.WITHOUT_SUGGESTION"))
+    assert(script \ "analyze_success" === JBool(false))
+  }
+
+  test("ANALYZE script binds FOR loop columns and control-flow conditions") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val script = evalStatement(
+        """BEGIN
+          |  DECLARE c INT DEFAULT 0;
+          |  WHILE c < 3 DO
+          |    SET c = c + 1;
+          |  END WHILE;
+          |  FOR r AS SELECT 1 AS id, 'n' AS name DO
+          |    SELECT id AS i, r.name AS n, c AS k;
+          |  END FOR;
+          |  IF c = 3 THEN SELECT c AS done; END IF;
+          |END""".stripMargin)
+      assert(script \ "analyze_success" === JBool(true))
+      val statements = nested(script)
+      assert(statements.length === 7)
+      assert(statements(1) \ "select_list" === typedColumns("condition" -> jsonBoolean))
+      assert(statements(4) \ "select_list" === typedColumns(
+        "i" -> jsonInt, "n" -> jsonString, "k" -> jsonInt))
+    }
+  }
+
+  test("ANALYZE script analyzes handler bodies and simple CASE branches in scope") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val script = evalStatement(
+        """BEGIN
+          |  DECLARE code STRING DEFAULT 'x';
+          |  DECLARE EXIT HANDLER FOR SQLEXCEPTION SELECT code AS failed;
+          |  CASE code
+          |    WHEN 'x' THEN SELECT 1 AS one;
+          |    ELSE SELECT code || '!' AS other;
+          |  END CASE;
+          |END""".stripMargin)
+      assert(script \ "analyze_success" === JBool(true))
+      val selected = nested(script).map(_ \ "select_list").collect {
+        case JArray(List(column)) => column
+      }
+      assert(selected === List(
+        "failed" -> jsonString,
+        "condition" -> jsonBoolean,
+        "one" -> jsonInt,
+        "other" -> jsonString).map { case (name, dataType) =>
+          JObject("name" -> JArray(List(JString(name))), "type" -> dataType)
+        })
+    }
+  }
+
+  test("ANALYZE system.session overlays do not change persistent view bodies") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      withTable("parse_sql_pv_base") {
+        withView("parse_sql_pv") {
+          sql("CREATE TABLE parse_sql_pv_base (a INT) USING parquet")
+          sql("CREATE VIEW parse_sql_pv AS SELECT a FROM parse_sql_pv_base")
+          val results = evalCall(
+            """SELECT parse_sql(
+              |  'SELECT * FROM parse_sql_pv',
+              |  'ANALYZE',
+              |  relations => array(named_struct(
+              |    'name', 'system.session.parse_sql_pv_base', 'schema', 'z STRING')))
+              |""".stripMargin)
+          assert(results.head \ "analyze_success" === JBool(true))
+          assert(results.head \ "select_list" === typedColumns("a" -> jsonInt))
+        }
+      }
+    }
+  }
+
   test("ANALYZE INSERT into an overlay honors a column list") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val results = evalCall(
@@ -2000,6 +2128,74 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
           |  relations => array(named_struct('name', 't', 'schema', 'a INT, b STRING')))
           |""".stripMargin)
       assert(results.map(_ \ "analyze_success") === List(JBool(true), JBool(true)))
+    }
+  }
+
+  test("ANALYZE script applies the interpreter's local variable rules") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val script = evalStatement(
+        """BEGIN
+          |  DECLARE OR REPLACE v INT;
+          |  DECLARE system.session.w INT;
+          |  DROP TEMPORARY VARIABLE IF EXISTS u;
+          |END""".stripMargin)
+      assert(nested(script).map(errorClass) === List(
+        JString("INVALID_VARIABLE_DECLARATION.REPLACE_LOCAL_VARIABLE"),
+        JString("INVALID_VARIABLE_DECLARATION.QUALIFIED_LOCAL_VARIABLE"),
+        JString("UNSUPPORTED_FEATURE.SQL_SCRIPTING_DROP_TEMPORARY_VARIABLE")))
+    }
+  }
+
+  private def queryContext(statement: JObject): JObject =
+    statement \ "error" \ "queryContext" match {
+      case JArray(List(ctx: JObject)) => ctx
+      case other => fail(s"expected one query context, got: $other")
+    }
+
+  private val emoji = new String(Character.toChars(0x1F600))
+
+  test("ANALYZE script EXECUTE IMMEDIATE hides script locals and allows session variable DDL") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val script = evalStatement(
+        """BEGIN
+          |  DECLARE x INT DEFAULT 1;
+          |  EXECUTE IMMEDIATE 'SELECT x AS y';
+          |  EXECUTE IMMEDIATE 'DECLARE OR REPLACE VARIABLE v INT';
+          |  EXECUTE IMMEDIATE 'SELECT ? AS y' USING x;
+          |END""".stripMargin)
+      val stmts = nested(script)
+      assert(stmts(1) \ "analyze_success" === JBool(false), stmts(1))
+      assert(stmts(2) \ "analyze_success" === JBool(true), stmts(2))
+      assert(stmts(3) \ "analyze_success" === JBool(true), stmts(3))
+      assert(stmts(3) \ "select_list" === typedColumns("y" -> jsonInt), stmts(3))
+    }
+  }
+
+  test("ANALYZE error indexes are code points relative to each statement") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val top = evalStatement(s"SELECT '$emoji' AS e, missing_col")
+      val topCtx = queryContext(top)
+      assert(topCtx \ "startIndex" === JInt(18))
+      assert(topCtx \ "stopIndex" === JInt(28))
+      assert(topCtx \ "fragment" === JString("missing_col"))
+
+      val script = evalStatement(s"BEGIN SELECT '$emoji' AS e; SELECT missing_col; END")
+      val failed = nested(script)(1)
+      assert(failed \ "start" === JInt(24))
+      val nestedCtx = queryContext(failed)
+      assert(nestedCtx \ "objectType" === JString(""))
+      assert(nestedCtx \ "startIndex" === JInt(31))
+      assert(nestedCtx \ "stopIndex" === JInt(41))
+      assert(nestedCtx \ "fragment" === JString("missing_col"))
+    }
+  }
+
+  test("ANALYZE script conditions must be BOOLEAN") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val script = evalStatement("BEGIN IF 1 THEN SELECT 1; END IF; END")
+      val condition = nested(script).head
+      assert(condition \ "analyze_success" === JBool(false))
+      assert(errorClass(condition) === JString("INVALID_BOOLEAN_STATEMENT"))
     }
   }
 
