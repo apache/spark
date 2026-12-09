@@ -1609,7 +1609,15 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
         reader.compressionCodec)
       var store: HybridStore = null
       try {
-        store = new HybridStore()
+        store = new HybridStore() {
+          override def close(): Unit = {
+            try {
+              super.close()
+            } finally {
+              memoryManager.release(appId, attempt.info.attemptId)
+            }
+          }
+        }
         rebuildAppStore(store, reader, attempt.info.lastUpdated.getTime())
         hybridStore = store
       } catch {
