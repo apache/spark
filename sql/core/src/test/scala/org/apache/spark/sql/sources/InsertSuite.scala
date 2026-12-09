@@ -3182,6 +3182,15 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
         sql("INSERT INTO t PARTITION (p = NULL) SELECT 1")
       }
       checkAnswer(sql("SHOW PARTITIONS t"), Row("p=__HIVE_DEFAULT_PARTITION__"))
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql("INSERT OVERWRITE t PARTITION (p = NULL) SELECT 2")
+          },
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> "\np\n"))
+      }
+      checkAnswer(sql("SELECT i FROM t"), Row(1))
     }
   }
 
