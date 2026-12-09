@@ -446,7 +446,8 @@ class ApproxTopKAggregateBuffer[T](val sketch: ItemsSketch[T], private var nullC
    */
   def eval(k: Int, sketchItemType: DataType, outputItemType: DataType): GenericArrayData = {
     // datasketches-java 6.2.0 keeps lower bound >= threshold, so + 1 makes the check strict.
-    // TODO(SPARK-62804): remove + 1 on datasketches-java 9.2.0 (apache/datasketches-java#821).
+    // TODO(SPARK-62804): remove + 1 once Spark uses a datasketches-java release with
+    // apache/datasketches-java#821.
     val frequentItems =
       sketch.getFrequentItems(sketch.getMaximumError + 1, ErrorType.NO_FALSE_POSITIVES)
     // total number of frequent items (including null, if any)
