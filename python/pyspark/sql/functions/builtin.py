@@ -18611,9 +18611,13 @@ def uniform(
 ) -> Column:
     """Returns a random value with independent and identically distributed (i.i.d.) values with the
     specified range of numbers. The random seed is optional. The provided numbers specifying the
-    minimum and maximum values of the range must be constant. If both of these numbers are integers,
-    then the result will also be an integer. Otherwise if one or both of these are floating-point
-    numbers, then the result will also be a floating-point number.
+    minimum and maximum values of the range must be constant. If both of these numbers have
+    integral types, then the result will be an integer drawn from the closed range between them,
+    given in either order, with each integer equally likely. Otherwise the bounds are converted
+    to DOUBLE and a value drawn between them is cast to the result type, so rounding can make the
+    result equal max or fall outside a bound that DOUBLE or the result type cannot represent, a
+    DECIMAL result type too narrow for the value overflows as a cast to it does, and a DOUBLE
+    result is not finite when the difference of the bounds overflows.
 
     .. versionadded:: 4.0.0
 
@@ -18648,15 +18652,15 @@ def uniform(
     |uniform(5, 105, 3)|
     +------------------+
     |                30|
-    |                71|
-    |                99|
-    |                77|
+    |                72|
+    |               100|
+    |                78|
     |                16|
     |                25|
-    |                89|
-    |                80|
+    |                90|
+    |                81|
     |                51|
-    |                83|
+    |                84|
     +------------------+
     """
     min = _enum_to_value(min)
@@ -24759,7 +24763,6 @@ def from_xml(
     * ``spark.sql.columnNameOfCorruptRecord``
     * ``spark.sql.session.timeZone``
     * ``spark.sql.timestampType``
-    * ``spark.sql.xml.variant.respectInferSchema``
     * ``spark.sql.charVarchar.standardSemantics.enabled`` (preview): CHAR
       arguments are not rtrimmed. CHAR/VARCHAR in the schema is accepted when
       types are first-class (this flag or

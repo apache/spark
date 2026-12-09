@@ -39,7 +39,7 @@ class PythonTable(
       capabilities.add(EXTERNAL_LOOKUP)
       // A data source that serves lookups but no batch reads is lookup-only: Spark reads it by
       // lookups with no hint, and rejects a batch read of it.
-      if (!ds.source.lookupSupport.supportsBatchRead) {
+      if (!ds.source.implementsReader) {
         capabilities.remove(BATCH_READ)
       }
     }
@@ -48,7 +48,7 @@ class PythonTable(
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
     val servesLookups = supportsExternalLookup
-    val lookupOnly = servesLookups && !ds.source.lookupSupport.supportsBatchRead
+    val lookupOnly = servesLookups && !ds.source.implementsReader
     new PythonScanBuilder(ds, shortName, outputSchema, options, lookupOnly, servesLookups)
   }
 
@@ -60,11 +60,8 @@ class PythonTable(
 
   // Whether the data source serves lookups. Only with the lookup support turned on, so that
   // Python data sources keep their capabilities while it is off. Python finds it out on the
-  // class, without creating the data source. Every Python data source pays this once per
-  // registration: one Python worker on the driver, whose daemon starts once per driver or Spark
-  // Connect session. That is an accepted cost of turning lookups on. Deciding it where the class
-  // is registered would avoid it, but would need the answer from the Python registration API,
-  // from the Spark Connect registration of a data source and from the static data source lookup.
+  // class where the class is registered, without creating the data source, so telling the
+  // capabilities needs no Python process.
   private def supportsExternalLookup: Boolean =
-    SQLConf.get.pythonExternalLookupEnabled && ds.source.lookupSupport.supportsLookup
+    SQLConf.get.pythonExternalLookupEnabled && ds.source.implementsLookupReader
 }

@@ -966,9 +966,12 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
               "cast(parse_json(concat('[', to_json(v:f), ']')) as array<file>) " +
               "from T where id = 2")
             assert(nested == Seq(Seq(Row(file), Seq(file))))
-            val ex = intercept[SparkRuntimeException](
-              sql("select cast(v as file) from T where id = 3").collect())
-            assert(ex.getCondition == "CAST_TO_FILE_TYPE.NULL_URI")
+            checkError(
+              exception = intercept[SparkRuntimeException](
+                sql("select cast(v as file) from T where id = 3").collect()),
+              condition = "CAST_TO_FILE_TYPE.NULL_URI",
+              sqlState = Some("22023"),
+              parameters = Map("sourceType" -> "\"VARIANT\""))
 
             // A FILE target is not pushed, while an integer extraction of the same column is.
             val mixed = sql(
