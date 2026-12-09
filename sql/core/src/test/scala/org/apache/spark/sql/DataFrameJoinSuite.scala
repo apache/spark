@@ -447,9 +447,8 @@ class DataFrameJoinSuite extends SharedSparkSession
             }
             assert(broadcastExchanges.size == 1)
             val tables = broadcastExchanges.head.collect {
-              case FileSourceScanExec(_, _, _, _, _, _, _, _, Some(tableIdent), _, _, _) =>
-                tableIdent
-            }
+              case scan: FileSourceScanExec => scan.tableIdentifier
+            }.flatten
             assert(tables.size == 1)
             assert(tables.head ===
               TableIdentifier(table1Name, Some(dbName), Some(SESSION_CATALOG_NAME)))

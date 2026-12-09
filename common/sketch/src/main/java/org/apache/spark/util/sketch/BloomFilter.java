@@ -17,11 +17,12 @@
 
 package org.apache.spark.util.sketch;
 
-import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PushbackInputStream;
 import java.nio.ByteBuffer;
 
 /**
@@ -69,7 +70,23 @@ public abstract class BloomFilter {
      *   <li>The words/longs (numWords * 64 bit)</li>
      * </ul>
      */
-    V2(2);
+    V2(2),
+
+    /**
+     * {@code BloomFilter} binary format version 3. V2 takes all the bit positions of an item from
+     * two 32-bit values modulo the number of bits. So a small V2 filter is far over a low expected
+     * false positive probability. V3 takes each position from its own mix of the item's 64-bit
+     * hash. By changing the bit pattern, it will become incompatible with V2 serializations.
+     * All values written in big-endian order:
+     * <ul>
+     *   <li>Version number, always 3 (32 bit)</li>
+     *   <li>Number of hash functions (32 bit)</li>
+     *   <li>Integer seed to initialize hash functions (32 bit) </li>
+     *   <li>Total number of words of the underlying bit array (32 bit)</li>
+     *   <li>The words/longs (numWords * 64 bit)</li>
+     * </ul>
+     */
+    V3(3);
 
     private final int versionNumber;
 
@@ -128,7 +145,8 @@ public abstract class BloomFilter {
 
   /**
    * Determines whether a given bloom filter is compatible with this bloom filter. For two
-   * bloom filters to be compatible, they must have the same bit size.
+   * bloom filters to be compatible, they must have the same version, bit size, number of hash
+   * functions and seed.
    *
    * @param other The bloom filter to check for compatibility.
    */
@@ -190,18 +208,26 @@ public abstract class BloomFilter {
 
   /**
    * Reads in a {@link BloomFilter} from an input stream. It is the caller's responsibility to close
-   * the stream.
+   * the stream. When it returns, it has read no further than the filter, so the caller can read on
+   * after it. When it fails, it may have read part of the filter, or of what follows it.
    */
   public static BloomFilter readFrom(InputStream in) throws IOException {
-    // peek into the InputStream so we can determine the version
-    BufferedInputStream bin = new BufferedInputStream(in);
-    bin.mark(4);
-    int version = ByteBuffer.wrap(bin.readNBytes(4)).getInt();
-    bin.reset();
+    // Peek at the first 16 bytes, and push them back for the version's reader. Then the ints of
+    // the header do not each take a read of the caller's stream. Every filter has more bytes than
+    // that, since its header has 12 bytes in V1 and 16 in V2 and V3, and at least one word
+    // follows. So unlike a buffered stream, this reads no further than the filter.
+    PushbackInputStream pin = new PushbackInputStream(in, 16);
+    byte[] firstBytes = pin.readNBytes(16);
+    if (firstBytes.length < 4) {
+      throw new EOFException("Unexpected end of stream before the BloomFilter version number");
+    }
+    pin.unread(firstBytes);
+    int version = ByteBuffer.wrap(firstBytes).getInt();
 
     return switch (version) {
-      case 1 -> BloomFilterImpl.readFrom(bin);
-      case 2 -> BloomFilterImplV2.readFrom(bin);
+      case 1 -> BloomFilterImpl.readFrom(pin);
+      case 2 -> BloomFilterImplV2.readFrom(pin);
+      case 3 -> BloomFilterImplV3.readFrom(pin);
       default -> throw new IllegalArgumentException("Unknown BloomFilter version: " + version);
     };
   }
@@ -226,7 +252,12 @@ public abstract class BloomFilter {
    */
   private static int optimalNumOfHashFunctions(long n, long m) {
     // (m / n) * log(2), but avoid truncation due to division!
-    return Math.max(1, (int) Math.round((double) m / n * Math.log(2)));
+    long k = Math.round((double) m / n * Math.log(2));
+    if (k >= Integer.MAX_VALUE) {
+      throw new IllegalArgumentException("Number of hash functions must be less than " +
+        Integer.MAX_VALUE + ", but " + m + " bits for " + n + " expected insertions need " + k);
+    }
+    return Math.max(1, (int) k);
   }
 
   /**
@@ -286,11 +317,11 @@ public abstract class BloomFilter {
    * pick an optimal {@code numHashFunctions} which can minimize {@code fpp} for the bloom filter.
    */
   public static BloomFilter create(long expectedNumItems, long numBits) {
-    return create(Version.V2, expectedNumItems, numBits, BloomFilterImplV2.DEFAULT_SEED);
+    return create(expectedNumItems, numBits, BloomFilterBase.DEFAULT_SEED);
   }
 
   public static BloomFilter create(long expectedNumItems, long numBits, int seed) {
-    return create(Version.V2, expectedNumItems, numBits, seed);
+    return create(Version.V3, expectedNumItems, numBits, seed);
   }
 
   public static BloomFilter create(
@@ -312,6 +343,7 @@ public abstract class BloomFilter {
     return switch (version) {
       case V1 -> new BloomFilterImpl(numHashFunctions, numBits);
       case V2 -> new BloomFilterImplV2(numHashFunctions, numBits, seed);
+      case V3 -> new BloomFilterImplV3(numHashFunctions, numBits, seed);
     };
   }
 }
