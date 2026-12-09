@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   AliasHelper,
+  And,
   Attribute,
   AttributeSet,
   Cast,
@@ -35,14 +36,19 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AggregateFunction,
+  AnyValue,
   ApproximatePercentile,
+  CollectList,
+  CollectSet,
   First,
   Last,
+  ListAgg,
   PivotFirst
 }
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StringType
 
 /**
@@ -88,6 +94,9 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
    *        - Wrap aggregate children with `If(pivotColumn == pivotValue, expr, null)` expressions.
    *        - Handle special cases for [[First]], [[Last]], and [[ApproximatePercentile]] which
    *          have specific semantics around null handling.
+   *        - Restrict the aggregates for which the If is not a filter, such as listagg, to the
+   *          pivot value with the filter of their aggregate expression instead, see
+   *          [[isRestrictedByFilter]].
    */
   def apply(
       child: LogicalPlan,
@@ -156,6 +165,21 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
         aggregates.map { aggregate =>
           val filteredAggregate = aggregate
             .transformDown {
+              case aggregateExpression: AggregateExpression
+                  if isRestrictedByFilter(aggregateExpression.aggregateFunction) =>
+                val condition = pivotValueCondition(pivotColumn, value)
+                aggregateExpression.copy(
+                  // A copy for each pivot value, because a declarative aggregate, such as the
+                  // First that replaces any_value, identifies its buffer by the attributes of
+                  // its instance.
+                  aggregateFunction =
+                    aggregateExpression.aggregateFunction.clone().asInstanceOf[AggregateFunction],
+                  filter = Some(aggregateExpression.filter.map(And(_, condition))
+                    .getOrElse(condition)))
+              // Restricted by the filter of its aggregate expression, by the case above.
+              case aggregateFunction: AggregateFunction
+                  if isRestrictedByFilter(aggregateFunction) =>
+                aggregateFunction
               case First(expression, _) =>
                 First(createIfExpression(expression, pivotColumn, value), true)
               case Last(expression, _) =>
@@ -209,17 +233,40 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
     }
   }
 
+  /**
+   * Returns true if `aggregateFunction` is restricted to a pivot value by the filter of its
+   * aggregate expression instead of by wrapping its children in If, which only filters an
+   * aggregate that skips NULL inputs and does not check the shape of its children. Every listagg
+   * needs its delimiter to stay foldable and its ORDER BY keys to stay as written, and with
+   * DISTINCT also checks that its input is its ORDER BY key or a cast of it. An ordered
+   * collect_list needs its ORDER BY keys to stay as written too. collect_list and collect_set
+   * with RESPECT NULLS, and any_value without IGNORE NULLS, would keep the NULLs of the If.
+   */
+  private def isRestrictedByFilter(aggregateFunction: AggregateFunction): Boolean = {
+    def restrictsNulls(ignoreNulls: Boolean): Boolean =
+      !ignoreNulls && !conf.getConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES)
+    aggregateFunction match {
+      case _: ListAgg => true
+      case collectList: CollectList =>
+        collectList.orderingFilled || restrictsNulls(collectList.ignoreNulls)
+      case collectSet: CollectSet => restrictsNulls(collectSet.ignoreNulls)
+      case anyValue: AnyValue => restrictsNulls(anyValue.ignoreNulls)
+      case _ => false
+    }
+  }
+
+  /** Returns the condition that the pivot column has the pivot value `value`. */
+  private def pivotValueCondition(pivotColumn: Expression, value: Expression): Expression = {
+    EqualNullSafe(
+      pivotColumn,
+      Cast(value, pivotColumn.dataType, Some(conf.sessionLocalTimeZone))
+    )
+  }
+
   private def createIfExpression(
       expression: Expression,
       pivotColumn: Expression,
       value: Expression) = {
-    If(
-      EqualNullSafe(
-        pivotColumn,
-        Cast(value, pivotColumn.dataType, Some(conf.sessionLocalTimeZone))
-      ),
-      expression,
-      Literal(null)
-    )
+    If(pivotValueCondition(pivotColumn, value), expression, Literal(null))
   }
 }

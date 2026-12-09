@@ -259,6 +259,22 @@ class DataFramePivotSuite extends SharedSparkSession {
       Row(null, Seq(null, 7), null) :: Row(1, null, Seq(1, 7)) :: Nil)
   }
 
+  test("SPARK-62803: any_value respecting NULLs sees only the rows of its pivot value") {
+    // One partition, so that any_value returns its value for the first row (1, "a").
+    withSQLConf(SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key -> "1") {
+      def pivoted(aggregate: String): DataFrame =
+        Seq((1, "a"), (2, "b")).toDF("k", "v").groupBy().pivot("k", Seq(1, 2))
+          .agg(expr(aggregate))
+      checkAnswer(pivoted("any_value(v)"), Row("a", "b"))
+      checkAnswer(pivoted("any_value(v, true)"), Row("a", "b"))
+      withSQLConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "true") {
+        // Pivot value 2 gets the NULL of the first row, whose pivot value is 1.
+        checkAnswer(pivoted("any_value(v)"), Row("a", null))
+        checkAnswer(pivoted("any_value(v, true)"), Row("a", "b"))
+      }
+    }
+  }
+
   test("pivot with timestamp and count should not print internal representation") {
     val ts = "2012-12-31 16:00:10.011"
     val tsWithZone = "2013-01-01 00:00:10.011"

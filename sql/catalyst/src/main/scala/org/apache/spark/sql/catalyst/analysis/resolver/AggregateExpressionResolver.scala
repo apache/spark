@@ -28,8 +28,8 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AggregateFunction,
-  FileTypeDeduplicatingAggregates,
-  ListAgg
+  CollectWithOrdering,
+  FileTypeDeduplicatingAggregates
 }
 import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -130,10 +130,11 @@ class AggregateExpressionResolver(
    *       +- Aggregate [col2#1], [sum(col1#0) AS _w0#2]
    *  - Validation:
    *   1. Validate that the type coercion is done properly for the underlying aggregate function.
-   *   2. [[ListAgg]] is not allowed in DISTINCT aggregates if the order value is ambiguous
-   *      after deduplication. When [[SQLConf.LISTAGG_ALLOW_DISTINCT_CAST_WITH_ORDER]] is
-   *      enabled, a mismatch is tolerated if the child value uniquely determines the order
-   *      value (see [[ListAgg.hasDistinctOrderAmbiguity]]);
+   *   2. [[CollectWithOrdering]] functions (e.g. [[ListAgg]]) are not allowed in DISTINCT
+   *      aggregates if the order value is ambiguous after deduplication. For [[ListAgg]], when
+   *      [[SQLConf.LISTAGG_ALLOW_DISTINCT_CAST_WITH_ORDER]] is enabled, a mismatch is tolerated
+   *      if the child value uniquely determines the order value
+   *      (see [[ListAgg.hasDistinctOrderAmbiguity]]);
    *   3. [[PythonUDAF]] is not allowed in [[Pivot.aggregates]];
    *   4. Nested aggregate functions are not allowed, unless the outer function represents
    *      [[WindowExpression.windowFunction]]. For example the following query is considered
@@ -201,9 +202,9 @@ class AggregateExpressionResolver(
       case AggregateExpression(aggregateFunction: AggregateFunction, _, _, _, _)
           if aggregateFunction.checkInputDataTypes().isFailure =>
         TypeCoercionValidation.failOnTypeCheckResult(aggregateFunction)
-      case agg @ AggregateExpression(listAgg: ListAgg, _, _, _, _)
-          if agg.isDistinct && listAgg.hasDistinctOrderAmbiguity =>
-        listAgg.throwDistinctOrderError()
+      case agg @ AggregateExpression(collect: CollectWithOrdering, _, _, _, _)
+          if agg.isDistinct && collect.hasDistinctOrderAmbiguity =>
+        collect.throwDistinctOrderError()
       case AggregateExpression(_: PythonUDAF, _, _, _, _)
           if expressionResolutionContextStack.peek().resolvingPivotAggregates =>
         throw QueryCompilationErrors.pandasUDFAggregateNotSupportedInPivotError()

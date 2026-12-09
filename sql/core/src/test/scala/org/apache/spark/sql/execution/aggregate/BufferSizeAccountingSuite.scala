@@ -24,7 +24,7 @@ import scala.util.Try
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Add, ArrayRepeat, AttributeReference, BoundReference, Cast, Coalesce, Concat, CreateArray, CreateMap, CreateNamedStruct, Expression, GenericInternalRow, GetStructField, KnownNotNull, Literal, NamedLambdaVariable, UnaryExpression, UnsafeArrayData, UnsafeMapData, UnsafeProjection, UnsafeRow, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, ArrayRepeat, Ascending, AttributeReference, BoundReference, Cast, Coalesce, Concat, CreateArray, CreateMap, CreateNamedStruct, Expression, GenericInternalRow, GetStructField, KnownNotNull, Literal, NamedLambdaVariable, SortOrder, UnaryExpression, UnsafeArrayData, UnsafeMapData, UnsafeProjection, UnsafeRow, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AccountedSize, BufferElementSizer, BufferSizeAccountedAggregate, BufferValueSharing, CollectList, CollectSet, TypedImperativeAggregate}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
@@ -967,6 +967,41 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       ArrayRepeat(BoundReference(0, StringType, nullable = true), Literal(100))))
     // A lambda variable returns the value it was set to, for every row it is read in.
     assert(BufferValueSharing.mayShareValues(NamedLambdaVariable("x", LongType, nullable = true)))
+  }
+
+  test("SPARK-62803: collect_list with an ordering counts the order values it keeps") {
+    val child = BoundReference(0, StringType, nullable = true)
+    val key = BoundReference(1, LongType, nullable = true)
+    def ordered(orderKey: Expression): CollectList =
+      CollectList(child, orderExpressions = Seq(SortOrder(orderKey, Ascending)))
+    def rows(id: Int, n: Int): Seq[InternalRow] = strings(id, n).zipWithIndex.map {
+      case (s, i) => InternalRow(s, (id.toLong * n + i) * 1000000L)
+    }
+    def updateRows(agg: CollectList, buffer: mutable.ArrayBuffer[Any], input: Seq[InternalRow])
+        : mutable.ArrayBuffer[Any] = input.foldLeft(buffer)((b, row) => agg.update(b, row))
+
+    // Each element is a struct of the collected value and its order value.
+    assert(ordered(key).needSaveOrderValue)
+    check("strings ordered by a long column", ordered(key), stringFloor) { (agg, buffer) =>
+      updateRows(agg.asInstanceOf[CollectList], buffer, rows(0, 10000))
+    }
+    // Final and PartialMerge: the values of a deserialized partial are views into its bytes.
+    check("strings ordered by a long column, 500 partials x 20", ordered(key), stringFloor) {
+      (agg, buffer) =>
+        val partialAgg = agg.withNewMutableAggBufferOffset(0).asInstanceOf[CollectList]
+        (0 until 500).foldLeft(buffer) { (b, p) =>
+          val bytes = partialAgg.serialize(
+            updateRows(partialAgg, partialAgg.createAggregationBuffer(), rows(p, 20)))
+          agg.merge(b, agg.deserialize(bytes.clone()))
+        }
+    }
+    // An order value that many rows share counts 0, as a collected value that they share does.
+    val sharedKey = CachedDecimal(key, Decimal(1234567L, 10, 2))
+    assert(!BufferValueSharing.mayShareValues(child))
+    assert(BufferValueSharing.mayShareValues(sharedKey))
+    check("strings ordered by one cached decimal", ordered(sharedKey), floor = 0.0) {
+      (agg, buffer) => updateRows(agg.asInstanceOf[CollectList], buffer, rows(0, 10000))
+    }
   }
 
   test("SPARK-62487: the values the sizer treats as uncopied are those copyValue keeps") {

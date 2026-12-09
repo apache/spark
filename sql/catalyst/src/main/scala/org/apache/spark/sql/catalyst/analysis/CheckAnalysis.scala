@@ -24,7 +24,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.analysis.ResolveWithCTE.checkIfSelfReferenceIsPlacedCorrectly
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, FileTypeDeduplicatingAggregates, ListAgg, Measure}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, CollectWithOrdering, FileTypeDeduplicatingAggregates, Measure}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreeNode
@@ -688,9 +688,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               errorClass = "WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE",
               messageParameters = Map("funcName" -> toSQLExpr(w)))
 
-          case agg @ AggregateExpression(listAgg: ListAgg, _, _, _, _)
-            if agg.isDistinct && listAgg.hasDistinctOrderAmbiguity =>
-              listAgg.throwDistinctOrderError()
+          case agg @ AggregateExpression(collect: CollectWithOrdering, _, _, _, _)
+            if agg.isDistinct && collect.hasDistinctOrderAmbiguity =>
+              collect.throwDistinctOrderError()
 
           case expr @ FileTypeDeduplicatingAggregates.RejectedDistinct(mismatch) =>
             expr.dataTypeMismatch(expr, mismatch)

@@ -3253,6 +3253,54 @@ class PlanParserSuite extends AnalysisTest {
     )
   }
 
+  test("SPARK-62803: ORDER BY in the argument list of a function call") {
+    def assertFunction(inputSQL: String, expectedExpression: Expression): Unit = {
+      comparePlans(
+        parsePlan(inputSQL),
+        Project(Seq(UnresolvedAlias(expectedExpression)), OneRowRelation())
+      )
+    }
+
+    assertFunction(
+      "SELECT array_agg(x ORDER BY y DESC, z)",
+      UnresolvedFunction(
+        Seq("array_agg"),
+        Seq(UnresolvedAttribute("x")),
+        false,
+        orderingWithinGroup = Seq(
+          SortOrder(UnresolvedAttribute("y"), Descending),
+          SortOrder(UnresolvedAttribute("z"), Ascending)),
+        isOrderingInArguments = true)
+    )
+    assertFunction(
+      "SELECT string_agg(DISTINCT x, ',' ORDER BY x NULLS LAST) FILTER (WHERE id > 10)",
+      UnresolvedFunction(
+        Seq("string_agg"),
+        Seq(UnresolvedAttribute("x"), Literal(",")),
+        true,
+        Some(GreaterThan(UnresolvedAttribute("id"), Literal(10))),
+        orderingWithinGroup =
+          Seq(SortOrder(UnresolvedAttribute("x"), Ascending, NullsLast, Seq.empty)),
+        isOrderingInArguments = true)
+    )
+    // WITHIN GROUP keeps isOrderingInArguments = false.
+    assertFunction(
+      "SELECT array_agg(x) WITHIN GROUP (ORDER BY y)",
+      UnresolvedFunction(
+        Seq("array_agg"),
+        Seq(UnresolvedAttribute("x")),
+        false,
+        orderingWithinGroup = Seq(SortOrder(UnresolvedAttribute("y"), Ascending)))
+    )
+
+    val sql = "SELECT array_agg(x ORDER BY y) WITHIN GROUP (ORDER BY z)"
+    checkError(
+      exception = parseException(sql),
+      condition = "INVALID_SQL_SYNTAX.ORDER_BY_IN_ARGUMENTS_AND_WITHIN_GROUP",
+      parameters = Map("funcName" -> "`array_agg`"),
+      context = ExpectedContext(fragment = sql.stripPrefix("SELECT "), start = 7, stop = 55))
+  }
+
   test("SPARK-41271: parameter substitution before parsing") {
     // Test successful parameter substitution
     val substitutor = new org.apache.spark.sql.catalyst.parser.SubstituteParamsParser()

@@ -726,6 +726,44 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
     }
   }
 
+  test("SPARK-62803: V2 functions do not support ORDER BY") {
+    import testImplicits._
+    val t = "testcat.ns.t"
+    withTable(t) {
+      addFunction(Identifier.of(Array("ns"), "avg"), IntegralAverage)
+      addFunction(Identifier.of(Array("ns"), "strlen"), StrLen(StrLenDefault))
+
+      (1 to 100).toDF("i").write.saveAsTable(t)
+      def checkUnsupported(call: String, funcName: String, syntax: String): Unit = {
+        checkError(
+          exception = intercept[AnalysisException](sql(s"SELECT $call FROM $t")),
+          condition = "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+          parameters = Map("prettyName" -> s"`$funcName`", "syntax" -> syntax),
+          context = ExpectedContext(fragment = call, start = 7, stop = 6 + call.length))
+      }
+      val avgWithinGroup = "testcat.ns.avg(i) WITHIN GROUP (ORDER BY i)"
+      val strlenWithinGroup = "testcat.ns.strlen('abc') WITHIN GROUP (ORDER BY i)"
+
+      withSQLConf(SQLConf.LEGACY_V2_FUNCTIONS_IGNORE_ORDERING.key -> "false") {
+        checkUnsupported(avgWithinGroup, "iavg", "WITHIN GROUP (ORDER BY ...)")
+        checkUnsupported(strlenWithinGroup, "strlen", "WITHIN GROUP (ORDER BY ...)")
+      }
+      // The legacy setting ignores WITHIN GROUP, as before Spark 4.5.
+      withSQLConf(SQLConf.LEGACY_V2_FUNCTIONS_IGNORE_ORDERING.key -> "true") {
+        checkAnswer(sql(s"SELECT $avgWithinGroup FROM $t"), Row(50) :: Nil)
+        checkAnswer(sql(s"SELECT $strlenWithinGroup FROM $t"), Seq.fill(100)(Row(3)))
+      }
+      // ORDER BY in the argument list, which earlier versions did not parse, always fails.
+      Seq("false", "true").foreach { ignoreOrdering =>
+        withSQLConf(SQLConf.LEGACY_V2_FUNCTIONS_IGNORE_ORDERING.key -> ignoreOrdering) {
+          checkUnsupported("testcat.ns.avg(i ORDER BY i)", "iavg", "ORDER BY IN THE ARGUMENT LIST")
+          checkUnsupported(
+            "testcat.ns.strlen('abc' ORDER BY i)", "strlen", "ORDER BY IN THE ARGUMENT LIST")
+        }
+      }
+    }
+  }
+
   test("SPARK-35390: aggregate function w/ type coercion") {
     import testImplicits._
 

@@ -621,3 +621,66 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "inputType" : "\"DOUBLE\""
   }
 }
+
+
+-- !query
+SELECT listagg(col1 ORDER BY col1 DESC) FROM df
+-- !query schema
+struct<listagg(col1, NULL) WITHIN GROUP (ORDER BY col1 DESC NULLS LAST):string>
+-- !query output
+bbaa
+
+
+-- !query
+SELECT string_agg(col1, '|' ORDER BY col2 DESC, col1) FROM df
+-- !query schema
+struct<listagg(col1, |) WITHIN GROUP (ORDER BY col2 DESC NULLS LAST, col1 ASC NULLS FIRST):string>
+-- !query output
+b|a|b|a
+
+
+-- !query
+SELECT string_agg(DISTINCT col1, ',' ORDER BY col1) FROM df
+-- !query schema
+struct<listagg(DISTINCT col1, ,) WITHIN GROUP (ORDER BY col1 ASC NULLS FIRST):string>
+-- !query output
+a,b
+
+
+-- !query
+SELECT listagg(DISTINCT col1 ORDER BY col2) FROM df
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "INVALID_WITHIN_GROUP_EXPRESSION.MISMATCH_WITH_DISTINCT_INPUT",
+  "sqlState" : "42K0K",
+  "messageParameters" : {
+    "funcArg" : "\"col1\"",
+    "funcName" : "`listagg`",
+    "orderingExpr" : "\"col2\""
+  }
+}
+
+
+-- !query
+SELECT listagg(col1, '|' ORDER BY col1) WITHIN GROUP (ORDER BY col1) FROM df
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.parser.ParseException
+{
+  "errorClass" : "INVALID_SQL_SYNTAX.ORDER_BY_IN_ARGUMENTS_AND_WITHIN_GROUP",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "funcName" : "`listagg`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 68,
+    "fragment" : "listagg(col1, '|' ORDER BY col1) WITHIN GROUP (ORDER BY col1)"
+  } ]
+}

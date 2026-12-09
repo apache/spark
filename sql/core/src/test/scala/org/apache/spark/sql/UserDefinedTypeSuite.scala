@@ -23,6 +23,7 @@ import java.util.Arrays
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.expressions.{Cast, CodegenObjectFactoryMode, ExpressionEvalHelper, Literal, SpecificInternalRow}
+import org.apache.spark.sql.catalyst.expressions.aggregate.CollectList
 import org.apache.spark.sql.execution.datasources.parquet.ParquetTest
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -300,6 +301,26 @@ class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
         checkAnswer(df.groupBy("y").agg(sum("v")), Row(y1, 4L) :: Row(y2, 2L) :: Nil)
         checkAnswer(df.select("y").distinct(), Row(y1) :: Row(y2) :: Nil)
       }
+    }
+  }
+
+  test("SPARK-62803: array_agg ordered by its own user-defined type value") {
+    UDTRegistration.register(classOf[Year].getName, classOf[YearUDT].getName)
+
+    val df = Seq(2025, 2023, 2024, 2023).map(y => (Year.of(y), y)).toDF("y", "v")
+    val ascending = Seq(2023, 2023, 2024, 2025).map(Year.of)
+    Seq(
+      "array_agg(y ORDER BY y)" -> ascending,
+      "array_agg(y) WITHIN GROUP (ORDER BY y DESC)" -> ascending.reverse,
+      "array_agg(DISTINCT y ORDER BY y)" -> ascending.distinct
+    ).foreach { case (agg, expected) =>
+      val query = df.selectExpr(agg)
+      // Ordering by the collected value itself keeps only the values in the buffer, which then
+      // sorts them by the value's data type, here the user-defined type.
+      val collectLists = query.queryExecution.analyzed.flatMap(_.expressions)
+        .flatMap(_.collect { case c: CollectList => c })
+      assert(collectLists.map(_.needSaveOrderValue) == Seq(false), query.queryExecution.analyzed)
+      checkAnswer(query, Row(expected))
     }
   }
 

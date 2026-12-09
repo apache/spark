@@ -981,6 +981,61 @@ class DataFrameAggregateSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62803: collect_list and array_agg with WITHIN GROUP (ORDER BY ...)") {
+    // The rows are spread over several partitions, so each group is partially aggregated in
+    // several tasks and the partial buffers are serialized and merged in an arbitrary order.
+    val df = spark.range(0, 100, 1, 7)
+      .selectExpr("id % 3 AS g", "100 - id AS ts", "CAST(id AS STRING) AS s")
+      .repartition(5)
+    val ids = (0L until 100L).groupBy(_ % 3)
+    // Ascending ts is descending id.
+    val byTs = ids.toSeq.map { case (g, groupIds) =>
+      Row(g, groupIds.sorted.reverse.map(_.toString))
+    }
+    val byTsDesc = ids.toSeq.map { case (g, groupIds) =>
+      Row(g, groupIds.sorted.map(100 - _))
+    }
+    // RESPECT NULLS keeps the NULL that the IF below returns for every id divisible by 10.
+    val byTsWithNulls = ids.toSeq.map { case (g, groupIds) =>
+      Row(g, groupIds.sorted.reverse.map(id => if (id % 10 == 0) null else id.toString))
+    }
+    val distinctDesc = ids.toSeq.map { case (g, groupIds) =>
+      Row(g, groupIds.map(id => (100 - id) % 7).distinct.sorted.reverse)
+    }
+    // Ordered by the STRING key s, which differs from the collected value, so the buffer keeps a
+    // copy of each key from the reused input rows.
+    val byS = ids.toSeq.map { case (g, groupIds) =>
+      Row(g, groupIds.sortBy(_.toString).map(100 - _))
+    }
+
+    // Use the hash- and sort-based paths, and make the hash-based path fall back to sort-based
+    // aggregation after the first group.
+    Seq(("true", "128"), ("true", "1"), ("false", "128")).foreach {
+      case (useObjectHashAgg, fallbackThreshold) =>
+        withSQLConf(
+            SQLConf.USE_OBJECT_HASH_AGG.key -> useObjectHashAgg,
+            SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> fallbackThreshold) {
+          checkAnswer(
+            df.groupBy("g").agg(expr("array_agg(s) WITHIN GROUP (ORDER BY ts)")),
+            byTs)
+          checkAnswer(
+            df.groupBy("g").agg(expr("collect_list(ts) WITHIN GROUP (ORDER BY ts DESC)")),
+            byTsDesc)
+          checkAnswer(df.groupBy("g").agg(expr("array_agg(s ORDER BY ts)")), byTs)
+          checkAnswer(
+            df.groupBy("g").agg(expr(
+              "array_agg(IF(ts % 10 = 0, NULL, s)) WITHIN GROUP (ORDER BY ts) RESPECT NULLS")),
+            byTsWithNulls)
+          checkAnswer(
+            df.groupBy("g").agg(expr("array_agg(DISTINCT ts % 7 ORDER BY ts % 7 DESC)")),
+            distinctDesc)
+          checkAnswer(
+            df.groupBy("g").agg(expr("array_agg(ts) WITHIN GROUP (ORDER BY s)")),
+            byS)
+        }
+    }
+  }
+
   test("SPARK-31500: collect_set() of BinaryType returns duplicate elements") {
     val bytesTest1 = "test1".getBytes
     val bytesTest2 = "test2".getBytes

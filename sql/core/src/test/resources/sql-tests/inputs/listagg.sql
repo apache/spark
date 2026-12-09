@@ -76,3 +76,10 @@ SELECT grp, listagg(DISTINCT v:a::string, ',') WITHIN GROUP (ORDER BY v:a::strin
 -- Semi-structured extract: DISTINCT with non-equality-preserving cast (double->string)
 -- Tests that checkOrderValueDeterminism strips Alias wrappers before comparing via semanticEquals
 SELECT listagg(DISTINCT (v:a)::double::string, ',') WITHIN GROUP (ORDER BY (v:a)::double) FROM (SELECT parse_json('{"a": 1.1}') v UNION ALL SELECT parse_json('{"a": 2.2}') UNION ALL SELECT parse_json('{"a": 1.1}'));
+
+-- ORDER BY in the argument list is a shorthand for WITHIN GROUP (ORDER BY ...)
+SELECT listagg(col1 ORDER BY col1 DESC) FROM df;
+SELECT string_agg(col1, '|' ORDER BY col2 DESC, col1) FROM df;
+SELECT string_agg(DISTINCT col1, ',' ORDER BY col1) FROM df;
+SELECT listagg(DISTINCT col1 ORDER BY col2) FROM df;
+SELECT listagg(col1, '|' ORDER BY col1) WITHIN GROUP (ORDER BY col1) FROM df;
