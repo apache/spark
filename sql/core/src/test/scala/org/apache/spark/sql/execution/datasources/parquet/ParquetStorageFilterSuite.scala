@@ -60,7 +60,7 @@ import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.plans.logical.{Filter => LogicalFilter, LogicalPlan}
 import org.apache.spark.sql.execution.{CollapseCodegenStages, ColumnarToRowExec, ExecSubqueryExpression, FileSourceScanExec, FilterExec, LocalLimitExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FileFormat, FileSourceStrategy, OutputWriterFactory, PartitionedFile}
+import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FileFormat, FileSourceStrategy, OutputWriterFactory, PartitionedFile, StorageFilterPlanning}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.vectorized.{OffHeapColumnVector, OnHeapColumnVector, WritableColumnVector}
 import org.apache.spark.sql.functions.col
@@ -936,6 +936,45 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
         val rgSkipped = scan.metrics(StorageFilterMetrics.ROW_GROUPS_SKIPPED)
         assert(rgSkipped.value >= 1,
           s"expected at least one row group skipped via storage filter; got ${rgSkipped.value}")
+      }
+    }
+  }
+
+  test("SPARK-62673: the scan reports the largest expected false positive rate of its blooms") {
+    // The keys 1 to 20 in a bloom of 1,024 bits, and in one of 64 bits, whose rate is higher.
+    def bloomOf(numBits: Long): BloomFilter = {
+      val bf = BloomFilter.create(BloomFilter.Version.V3, 20, numBits, 0)
+      (1L to 20L).foreach { key =>
+        bf.putLong(new XxHash64(Seq(Literal(key))).eval(InternalRow.empty).asInstanceOf[Long])
+      }
+      bf
+    }
+    val (large, small) = (bloomOf(1024), bloomOf(64))
+    assert(small.expectedFpp() > large.expectedFpp(), "test setup")
+    def mightContain(bf: BloomFilter, key: Attribute): Expression = BloomFilterMightContain(
+      Literal(BloomFilterAggregate.serialize(bf), BinaryType), new XxHash64(Seq(key)))
+    val metric = StorageFilterPlanning.EXPECTED_FPP_METRIC
+    withTempDir { dir =>
+      val path = writeParquetFile(dir, (1L to 200L).map(i => (i, s"v_$i")), rowGroupSize = 256L)
+      withSQLConf(SQLConf.PARQUET_STORAGE_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+        val df = spark.read.parquet(path).select("k", "v")
+        val scan = withStorageFilters(df)(attr =>
+          Seq(mightContain(large, attr("k")), mightContain(small, attr("k"))))
+        executePlanCollect(scan)
+        assert(scan.metrics(metric).value ==
+          StorageFilterPlanning.expectedFppValue(small.expectedFpp()))
+
+        // No rate for a format that declines the storage filters and reads the file plainly, or
+        // for a storage filter with no bloom. A scan with no storage filter has no such metric.
+        val declining = withStorageFilters(df)(attr => Seq(mightContain(small, attr("k"))))
+        val declined = declining.copy(
+          relation = declining.relation.copy(fileFormat = new ParquetFileFormat() {})(spark))
+        executePlanCollect(declined)
+        assert(declined.metrics(metric).value == 0)
+        val withoutBloom = scanWithStorageFilter(path, threshold = 195L)
+        executePlanCollect(withoutBloom)
+        assert(withoutBloom.metrics(metric).value == 0)
+        assert(!scanOf(df.queryExecution.executedPlan).metrics.contains(metric))
       }
     }
   }

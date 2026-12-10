@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReaderFactory, StorageFilterRequest}
+import org.apache.spark.sql.execution.datasources.StorageFilterPlanning
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.connector.{StorageFilterImpl, StorageFilterRequestImpl}
 import org.apache.spark.sql.types.BinaryType
@@ -47,6 +48,10 @@ private class PerPartitionStorageFilterPartition(
  *
  * @param bloomPartitions for each split, the partitions of `blooms` that report its key
  * @param bloomOrdinal the position of the bloom filter column in the rows of `blooms`
+ * @param expectedFpp set by each task to the largest expected false positive rate of the bloom
+ *                    filters its readers get
+ * @param conditionFpp the largest expected false positive rate of the bloom filters `condition`
+ *                     holds, apart from `bloomFilter`
  */
 private class PerPartitionStorageFilterRDD(
     sc: SparkContext,
@@ -61,7 +66,9 @@ private class PerPartitionStorageFilterRDD(
     condition: Expression,
     bloomFilter: Attribute,
     scanOutput: Seq[Attribute],
-    numSkippedSplits: SQLMetric)
+    numSkippedSplits: SQLMetric,
+    expectedFpp: SQLMetric,
+    conditionFpp: Option[Double])
   extends DataSourceRDD(sc, inputPartitions, partitionReaderFactory, columnarReads, customMetrics,
     None, checkedOutputWidth) {
 
@@ -118,25 +125,27 @@ private class PerPartitionStorageFilterRDD(
           .map(_.getBinary(bloomOrdinal))
           .toSeq
       }
-      merged(bytes).map { bloom =>
+      merged(bytes).map { case (bloom, bloomFpp) =>
         val filter = condition.transformUp {
           case a: Attribute if a.exprId == bloomFilter.exprId => Literal(bloom, BinaryType)
         }
+        StorageFilterPlanning.setExpectedFpp(expectedFpp,
+          math.max(conditionFpp.getOrElse(0.0), bloomFpp))
         StorageFilterRequestImpl(StorageFilterImpl(filter, scanOutput),
           checkedOutputWidth.isDefined)
       }
     })
   }
 
-  // The bloom filters in `bytes` ORed into one. They have the same size, since the aggregate
-  // builds each with the same expected items and bits.
-  private def merged(bytes: Seq[Array[Byte]]): Option[Array[Byte]] = bytes match {
+  // The bloom filters in `bytes` ORed into one, with its expected false positive rate. They have
+  // the same size, since the aggregate builds each with the same expected items and bits.
+  private def merged(bytes: Seq[Array[Byte]]): Option[(Array[Byte], Double)] = bytes match {
     case Seq() => None
-    case Seq(only) => Some(only)
     case first +: rest =>
       val bloom = BloomFilterAggregate.deserialize(first)
       rest.foreach(b => bloom.mergeInPlace(BloomFilterAggregate.deserialize(b)))
-      Some(BloomFilterAggregate.serialize(bloom))
+      val mergedBytes = if (rest.isEmpty) first else BloomFilterAggregate.serialize(bloom)
+      Some((mergedBytes, bloom.expectedFpp()))
   }
 }
 

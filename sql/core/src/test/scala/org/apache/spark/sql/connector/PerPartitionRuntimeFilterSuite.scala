@@ -17,10 +17,13 @@
 
 package org.apache.spark.sql.connector
 
+import java.util.concurrent.ConcurrentLinkedQueue
+
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, TestUtils}
 import org.apache.spark.rdd.SortedMergeCoalescedRDD
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.InternalRow
@@ -41,6 +44,7 @@ import org.apache.spark.sql.connector.read.{Scan, SupportsStorageFilters}
 import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperationInfoImpl, RowLevelOperationTable}
 import org.apache.spark.sql.execution.{ColumnarToRowExec, FormattedMode, ProjectExec, ScalarSubquery => ExecScalarSubquery, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
+import org.apache.spark.sql.execution.datasources.StorageFilterPlanning
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation, GroupPartitionsExec}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec}
@@ -329,6 +333,98 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
       val plan = df.queryExecution.optimizedPlan
       assert(perPartitionFilters(df).size == 1 && !hasGlobalBloomFilter(plan), plan)
       checkAnswer(df, expectedRows)
+    }
+  }
+
+  test("SPARK-62673: each task of a per-partition bloom filter reports the expected false " +
+      "positive rate of the bloom filter it gets") {
+    createTables()
+    // Bloom filters sized for 8 items over the partition keys, at a rate of 30%. Buckets 1 and 3
+    // get 3 keys and 1, so their rates differ, and both are well over the 0.1 ppm the metric
+    // shows at least.
+    withSQLConf(ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS.key -> "8",
+        RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.3") {
+      withoutGlobalBloomFilter("dim") {
+        val df = join()
+        val scan = storageFilterScans(df.queryExecution.executedPlan) match {
+          case Seq(scan) => scan
+          case scans => fail(s"test setup: one scan must get a per-partition bloom filter: $scans")
+        }
+        val metricId = scan.metrics(StorageFilterPlanning.EXPECTED_FPP_METRIC).id
+        // The value each task of the query reported.
+        val reported = new ConcurrentLinkedQueue[Long]()
+        val listener = new SparkListener {
+          override def onTaskEnd(taskEnd: SparkListenerTaskEnd): Unit =
+            taskEnd.taskInfo.accumulables.filter(_.id == metricId).flatMap(_.update)
+              .foreach(v => reported.add(v.asInstanceOf[Long]))
+        }
+        TestUtils.withListener(spark.sparkContext, listener)(_ => checkAnswer(df, expectedRows))
+        // The rates of the bloom filters of the partition keys.
+        val aggregate = scan.bloomFilterAggregate.get
+        val ordinal = aggregate.output.indexWhere(
+          _.exprId == scan.perPartitionBloomFilter.get.bloomFilter.exprId)
+        val blooms = aggregate.executeCollect().filterNot(_.isNullAt(ordinal))
+          .map(row => BloomFilter.readFrom(row.getBinary(ordinal)))
+        val expected =
+          blooms.map(b => StorageFilterPlanning.expectedFppValue(b.expectedFpp())).toSet
+        assert(blooms.length == 2 && expected.size == 2 && expected.min > 10,
+          s"test setup: only buckets 1 and 3 get a bloom filter, of different rates: $expected")
+        assert(reported.asScala.nonEmpty && reported.asScala.toSet == expected,
+          s"the tasks reported ${reported.asScala}, the bloom filters have $expected")
+      }
+    }
+  }
+
+  test("SPARK-62673: each task of a per-partition bloom filter reports the rate of the scan's " +
+      "other bloom filters when it is larger") {
+    // `fact` gets a bloom filter of all the keys of `small` on `x`, as a storage filter, and a
+    // per-partition one on `id`. The former is sized for 10 items at a rate of 30%, so its one
+    // key gives it a rate far over those of the per-partition ones, which are sized for 1,000,000
+    // items at a rate of 0.0001%.
+    createTwoKeyTables()
+    createTableWith("small", Array(Column.create("x", IntegerType),
+      Column.create("flag", IntegerType)), Array.empty)
+    sql("INSERT INTO testcat.ns.small VALUES (0, 1)")
+    withSQLConf(ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "10",
+        RUNTIME_BLOOM_FILTER_FPP.key -> "0.3",
+        RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS.key -> "1000000",
+        RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.000001") {
+      withoutGlobalBloomFilter("dim") {
+        val df = sql("SELECT f.id, f.v FROM testcat.ns.fact f " +
+          "JOIN (SELECT id, flag FROM testcat.ns.dim) d ON f.id = d.id " +
+          "JOIN testcat.ns.small s ON f.x = s.x WHERE d.flag = 1 AND s.flag = 1")
+        val scan = storageFilterScans(df.queryExecution.executedPlan) match {
+          case Seq(scan) => scan
+          case scans => fail(s"test setup: one scan must get a per-partition bloom filter: $scans")
+        }
+        val metricId = scan.metrics(StorageFilterPlanning.EXPECTED_FPP_METRIC).id
+        val reported = new ConcurrentLinkedQueue[Long]()
+        val listener = new SparkListener {
+          override def onTaskEnd(taskEnd: SparkListenerTaskEnd): Unit =
+            taskEnd.taskInfo.accumulables.filter(_.id == metricId).flatMap(_.update)
+              .foreach(v => reported.add(v.asInstanceOf[Long]))
+        }
+        TestUtils.withListener(spark.sparkContext, listener) { _ =>
+          checkAnswer(df, Seq(Row(3, 30), Row(9, 90)))
+        }
+        val global = scan.storageFilters.map(StorageFilterPlanning.withSubqueryResults).flatMap(
+          _.collect { case BloomFilterMightContain(Literal(bytes: Array[Byte], _), _) =>
+            BloomFilter.readFrom(bytes).expectedFpp()
+          })
+        val aggregate = scan.bloomFilterAggregate.get
+        val ordinal = aggregate.output.indexWhere(
+          _.exprId == scan.perPartitionBloomFilter.get.bloomFilter.exprId)
+        val perPartition = aggregate.executeCollect().filterNot(_.isNullAt(ordinal))
+          .map(row => BloomFilter.readFrom(row.getBinary(ordinal)).expectedFpp())
+        assert(global.size == 1 && perPartition.nonEmpty && perPartition.forall(_ < global.head),
+          s"test setup: the bloom filter of `small` must have the larger rate: $global, " +
+            perPartition.mkString(", "))
+        assert(reported.asScala.nonEmpty && reported.asScala.toSet ==
+          Set(StorageFilterPlanning.expectedFppValue(global.head)),
+          s"the tasks reported ${reported.asScala}, the bloom filter of `small` has $global")
+      }
     }
   }
 
