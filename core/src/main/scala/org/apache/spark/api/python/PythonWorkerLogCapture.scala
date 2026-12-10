@@ -58,7 +58,7 @@ private[python] class PythonWorkerLogCapture(
    *
    * @param workerId The worker ID (typically PID as string)
    */
-  def removeAndCloseWorkerLogWriter(workerId: String): Unit = {
+  def removeAndCloseWorkerLogWriter(workerId: String): Unit = synchronized {
     Option(workerLogWriters.remove(workerId)).foreach { case (writer, _) =>
       try {
         writer.close()
@@ -72,9 +72,13 @@ private[python] class PythonWorkerLogCapture(
   }
 
   /**
-   * Closes all active worker log writers.
+   * Closes all active worker log writers. Stopping a factory calls this while its stdout reader
+   * may still be processing a worker's last lines, so writing a line, closing one worker's writer
+   * and closing all writers hold this object's lock: a writer is never used by two threads at
+   * once, and a line processed after the close goes into a new writer, which the worker's end
+   * marker or the end of the stream closes.
    */
-  def closeAllWriters(): Unit = {
+  def closeAllWriters(): Unit = synchronized {
     workerLogWriters.asScala.foreach { case (workerId, (writer, _)) =>
       try {
         writer.close()
@@ -122,13 +126,15 @@ private[python] class PythonWorkerLogCapture(
         val json = parts(2)
 
         try {
-          if (json.isEmpty) {
-            removeAndCloseWorkerLogWriter(workerId)
-          } else {
-            val (writer, seqId) = getOrCreateLogWriter(workerId)
-            writer.writeLog(
-              PythonWorkerLogLine(System.currentTimeMillis(), seqId.getAndIncrement(), json)
-            )
+          synchronized {
+            if (json.isEmpty) {
+              removeAndCloseWorkerLogWriter(workerId)
+            } else {
+              val (writer, seqId) = getOrCreateLogWriter(workerId)
+              writer.writeLog(
+                PythonWorkerLogLine(System.currentTimeMillis(), seqId.getAndIncrement(), json)
+              )
+            }
           }
         } catch {
           case e: Exception =>

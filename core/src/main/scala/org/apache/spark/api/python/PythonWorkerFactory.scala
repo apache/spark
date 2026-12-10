@@ -211,11 +211,14 @@ private[spark] class PythonWorkerFactory(
   }
 
   /**
-   * Hands out a worker, which the caller gives back once, through [[releaseWorker]],
-   * [[stopWorker]] or [[closeWorker]]. Only [[closeWorker]] may come again, after
-   * [[stopWorker]] or [[closeWorker]], as when a task that was killed ends, and then it only
-   * closes the worker again. Cancels a requested stop, see [[stopWhenUnused]]. The caller must
-   * not call it concurrently with [[stopWhenUnused]]; `SparkEnv` calls both under its lock.
+   * Hands out a worker, which the caller gives back through [[releaseWorker]], [[stopWorker]] or
+   * [[closeWorker]]. A worker given back through [[stopWorker]] or [[closeWorker]] may come back
+   * once more through either of them, as when a task that was killed has its worker destroyed and
+   * closed in either order, and that only kills or closes it again; a worker released for reuse
+   * must not come back. Cancels a requested stop, see [[stopWhenUnused]]. The caller must not call
+   * it concurrently with [[stopWhenUnused]], nor with a give-back while a stop is requested, which
+   * could stop the factory before the new worker counts as in use; `SparkEnv` makes all of these
+   * calls under its lock.
    */
   def create(): (PythonWorker, Option[PythonWorkerHandle]) = {
     val created = createWorker()

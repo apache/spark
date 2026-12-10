@@ -308,16 +308,18 @@ class SparkEnv (
     new AtomicReference[VersionedCredentials]()
 
   private[spark] def stop(): Unit = {
-    val shouldStop = synchronized {
+    // A worker given back during the stop can remove its stopped factory from `pythonWorkers`,
+    // so the factories to stop are copied under the lock.
+    val factoriesToStop = synchronized {
       if (isStopped) {
-        false
+        None
       } else {
         isStopped = true
-        true
+        Some(pythonWorkers.values.toSeq)
       }
     }
-    if (shouldStop) {
-      pythonWorkers.values.foreach(_.stop())
+    factoriesToStop.foreach { factories =>
+      factories.foreach(_.stop())
       // After the factories, whose workers import from it, have stopped.
       try {
         if (globalPythonModulesDirectoryMade) {
@@ -445,7 +447,9 @@ class SparkEnv (
    * for reuse ([[releasePythonWorker]]) nor to be killed ([[destroyPythonWorker]]), as at the
    * end of a task that does not reuse its worker. Every worker comes back through at least one
    * of the three, so that its factory knows when none of its workers is in use (SPARK-61998). A
-   * worker that comes back again, as when a task that was killed ends, is only closed again.
+   * worker that was destroyed or closed may come back once more through [[destroyPythonWorker]]
+   * or [[closePythonWorker]], as when a task that was killed has its worker destroyed and closed
+   * in either order, and that only kills or closes it again.
    */
   private[spark] def closePythonWorker(
       pythonExec: String,

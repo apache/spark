@@ -794,6 +794,11 @@ object ArtifactManager extends Logging {
     // Stop the driver's Python workers of the session (SPARK-61998). With artifact isolation,
     // the session UUID is also the UUID of its artifact state. Without it, only worker logging
     // gives the session factories of its own.
+    // TODO: SessionHolder.close() runs this before it stops the session's pipelines and
+    // executions, so a Python worker that a still-running execution or pipeline batch flow of
+    // the session creates afterwards starts a factory that this release does not stop, or
+    // cancels a stop that it requested. Release the session's Python workers again once its
+    // last execution and pipeline flow have ended.
     Option(SparkEnv.get).foreach { env =>
       Utils.tryLogNonFatalError(env.releasePythonWorkers(sparkSessionUUID))
     }

@@ -320,6 +320,34 @@ class PythonWorkerFactorySuite extends SparkFunSuite with SharedSparkContext {
     }
   }
 
+  Seq[(String, (String, PythonWorker) => Unit, (String, PythonWorker) => Unit)](
+    ("destroyed, then closed", destroyWorker, closeWorker),
+    ("closed, then destroyed", closeWorker, destroyWorker)).foreach {
+    case (howReturned, giveBack, giveBackAgain) =>
+      testWithPySpark("SPARK-61998: A worker that comes back twice leaves its factory running " +
+          s"for another worker in use, $howReturned") {
+        val uuid = UUID.randomUUID().toString
+        val (first, firstHandle) = createWorkerAndHandle(uuid)
+        val (second, secondHandle) = createWorkerAndHandle(uuid)
+        val daemon = daemonOf(firstHandle)
+        val factory = factoryOf(uuid)
+        sc.env.releasePythonWorkers(uuid)
+
+        // As when a task that was killed has its worker destroyed and closed.
+        giveBack(uuid, first)
+        giveBackAgain(uuid, first)
+        assert(!first.channel.isOpen)
+        assert(sc.env.pythonWorkerFactories(uuid) === Seq(factory))
+        assert(!factory.isStopped)
+        assert(daemon.isAlive())
+        assert(secondHandle.isAlive())
+
+        releaseWorker(uuid, second)
+        assert(sc.env.pythonWorkerFactories(uuid).isEmpty)
+        assertStopped(factory, daemon)
+      }
+  }
+
   testWithPySpark("SPARK-61998: Releasing a session stops all of its factories") {
     val uuid = UUID.randomUUID().toString
     // Two worker environments of the session that differ in another entry.
@@ -384,6 +412,8 @@ class PythonWorkerFactorySuite extends SparkFunSuite with SharedSparkContext {
   }
 
   testWithPySpark("SPARK-61998: A new worker cancels the requested stop of its factory") {
+    // So that the pool keeps both workers, whatever an earlier test set.
+    sc.conf.remove("spark.python.factory.idleWorkerMaxPoolSize")
     val uuid = UUID.randomUUID().toString
     val first = createWorker(uuid)
     val factory = factoryOf(uuid)

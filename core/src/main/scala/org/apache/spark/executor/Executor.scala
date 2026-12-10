@@ -238,6 +238,9 @@ private[spark] class IsolatedSessionState(
     // daemon when the daemon is used, in the re-created session folder. A notice from the driver
     // when a session ends, or an idle timeout for the factories of isolated sessions, would
     // avoid that restart.
+    // TODO: Only isolated sessions reach this release. The factories that worker logging gives a
+    // session without artifact isolation (by PYSPARK_SPARK_SESSION_UUID) run under the default
+    // session state here, so executors never stop them; the same driver notice would.
     Option(SparkEnv.get).foreach { env =>
       Utils.tryLogNonFatalError(env.releasePythonWorkers(sessionUUID))
     }
