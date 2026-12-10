@@ -53,6 +53,16 @@ trait GraphFrameTestBase extends SharedSparkSession {
     result
   }
 
+  /**
+   * A star: the center 0 and the leaves 1 to `numLeaves`, with an edge from the center to every
+   * leaf. The vertices have only the "id" column, and the edges only "src" and "dst".
+   */
+  protected def starGraph(numLeaves: Int): GraphFrame = {
+    import testImplicits._
+    val leaves = 1L to numLeaves.toLong
+    GraphFrame((0L +: leaves).toDF(ID), leaves.map(leaf => (0L, leaf)).toDF(SRC, DST))
+  }
+
   protected def checkColumnType(schema: StructType, colName: String, dataType: DataType): Unit = {
     val actualDataType = schema(colName).dataType
     assert(

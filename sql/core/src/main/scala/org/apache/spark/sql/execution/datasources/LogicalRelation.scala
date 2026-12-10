@@ -43,9 +43,9 @@ case class LogicalRelation(
     catalogTable: Option[CatalogTable],
     override val isStreaming: Boolean,
     @transient stream: Option[SparkDataStream],
-    // The read-side CHAR/VARCHAR mode of a file scan that normalizes the values it returns. It is
-    // part of the plan, so plans that normalize differently are not the same plan, and it is shown
-    // in the plan as there is no projection above the scan.
+    // The read-side CHAR/VARCHAR mode of a scan that normalizes the values it returns, a file scan
+    // or the scan of a legacy source. It is part of the plan, so plans that normalize differently
+    // are not the same plan, and it is shown in the plan as there is no projection above the scan.
     charVarcharReadMode: Option[CharVarcharReadMode])
   extends LeafNode
   with StreamSourceAwareLogicalPlan

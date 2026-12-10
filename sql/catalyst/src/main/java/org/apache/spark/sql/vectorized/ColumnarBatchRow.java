@@ -92,6 +92,8 @@ public final class ColumnarBatchRow extends InternalRow {
           row.update(i, getTimestampNTZNanos(i));
         } else if (pdt instanceof PhysicalTimestampLTZNanosType) {
           row.update(i, getTimestampLTZNanos(i));
+        } else if (pdt instanceof PhysicalCalendarIntervalType) {
+          row.update(i, getInterval(i));
         } else {
           throw new RuntimeException("Not implemented. " + dt);
         }

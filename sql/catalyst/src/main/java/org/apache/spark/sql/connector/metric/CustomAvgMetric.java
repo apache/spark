@@ -20,6 +20,8 @@ package org.apache.spark.sql.connector.metric;
 import org.apache.spark.annotation.Evolving;
 
 import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
+import java.util.Locale;
 
 /**
  * Built-in `CustomMetric` that computes average of metric values. Note that please extend this
@@ -37,7 +39,8 @@ public abstract class CustomAvgMetric implements CustomMetric {
         sum += taskMetric;
       }
       double average = ((double) sum) / taskMetrics.length;
-      return new DecimalFormat("#0.000").format(average);
+      return new DecimalFormat("#0.000", DecimalFormatSymbols.getInstance(Locale.US))
+          .format(average);
     } else {
       return "0";
     }
