@@ -176,8 +176,11 @@ class ColumnDomainsSuite extends QueryTest with SharedSparkSession with Predicat
     // A data source compares strings by their bytes: not those of a non-binary collation.
     assert(domains("c = 'a'").isEmpty)
     assert(domains("c IS NULL").isEmpty)
-    // A string that is not valid UTF-8 cannot be a bound.
-    assert(domains("s = CAST(X'FF' AS STRING)").isEmpty)
+    // A string that is not valid UTF-8 cannot be a bound. The cast only produces such a string
+    // when it does not validate its input (SPARK-54586).
+    withSQLConf(SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8.key -> "true") {
+      assert(domains("s = CAST(X'FF' AS STRING)").isEmpty)
+    }
     assert(domains("b > X'7F'") == Seq("b: (X'7F', +inf)"))
     assert(domains("b IN (X'', X'0102')") == Seq("b: X'', X'0102'"))
   }

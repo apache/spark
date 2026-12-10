@@ -89,10 +89,30 @@ class BinaryOps(DataTypeOps):
         if isinstance(dtype, CategoricalDtype):
             return _as_categorical_type(index_ops, dtype, spark_type)
         elif isinstance(spark_type, BooleanType):
-            # Cannot cast binary to boolean in Spark.
-            # We should cast binary to str first, and cast it to boolean
-            return index_ops.astype(str).astype(bool)
+            # Spark cannot cast binary to boolean. Compute the result of converting to str and
+            # then to bool from the bytes, without the cast to string, which fails or returns NULL
+            # for invalid UTF-8: a value is True when it is not empty, and a missing value is True
+            # because it was converted to the string "None". The result is a numpy bool.
+            bool_dtype, bool_spark_type = pandas_on_spark_type(bool)
+            col = index_ops.spark.column
+            scol = F.when(col.isNull(), F.lit(True)).otherwise(F.length(col) > 0)
+            return index_ops._with_new_scol(
+                scol,
+                field=index_ops._internal.data_fields[0].copy(
+                    dtype=bool_dtype, spark_type=bool_spark_type
+                ),
+            )
         elif isinstance(spark_type, StringType):
-            return _as_string_type(index_ops, dtype)
+            # Binary->String is nullable when UTF-8 validation is enabled, as invalid UTF-8 gives
+            # NULL (or an error in ANSI mode). A nullable source is nullable either way, so ask
+            # the Spark schema only for a non-nullable source.
+            if index_ops._internal.data_fields[0].nullable:
+                actual_nullable = True
+            else:
+                cast_expr = index_ops.spark.column.cast(spark_type)
+                temp_sdf = index_ops._internal.spark_frame.select(cast_expr)
+                actual_nullable = temp_sdf.schema.fields[0].nullable
+
+            return _as_string_type(index_ops, dtype, nullable=actual_nullable)
         else:
             return _as_other_type(index_ops, dtype, spark_type)

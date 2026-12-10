@@ -2692,6 +2692,64 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         "functionName" -> "`normalize`",
         "form" -> "'NFE'"))
   }
+
+  test("UTF-8 validation functions accept BINARY input") {
+    // scalastyle:off nonascii
+    def bin(bytes: Int*): Literal = Literal.create(bytes.map(_.toByte).toArray, BinaryType)
+    val nullBin = Literal.create(null, BinaryType)
+    val replacement = UTF8String.fromString("\uFFFD")
+
+    // checkEvaluation covers interpreted and codegen evaluation.
+    // Valid UTF-8 bytes: "abc" and the UTF-8 encoding of U+5927 (a 3-byte character).
+    val valid = Seq(Seq(0x61, 0x62, 0x63) -> "abc", Seq(0xE5, 0xA4, 0xA7) -> "\u5927")
+    valid.foreach { case (bytes, str) =>
+      checkEvaluation(IsValidUTF8(bin(bytes: _*)), true)
+      checkEvaluation(MakeValidUTF8(bin(bytes: _*)), UTF8String.fromString(str))
+      checkEvaluation(ValidateUTF8(bin(bytes: _*)), UTF8String.fromString(str))
+      checkEvaluation(TryValidateUTF8(bin(bytes: _*)), UTF8String.fromString(str))
+    }
+
+    // Empty binary.
+    checkEvaluation(IsValidUTF8(bin()), true)
+    checkEvaluation(MakeValidUTF8(bin()), UTF8String.EMPTY_UTF8)
+    checkEvaluation(ValidateUTF8(bin()), UTF8String.EMPTY_UTF8)
+    checkEvaluation(TryValidateUTF8(bin()), UTF8String.EMPTY_UTF8)
+
+    // Invalid bytes: x'80' and x'61C262'.
+    checkEvaluation(IsValidUTF8(bin(0x80)), false)
+    checkEvaluation(MakeValidUTF8(bin(0x80)), replacement)
+    checkEvaluation(TryValidateUTF8(bin(0x80)), null)
+    checkErrorInExpression[SparkIllegalArgumentException](
+      ValidateUTF8(bin(0x80)), "INVALID_UTF8_STRING", Map("str" -> "\\x80"))
+    checkEvaluation(IsValidUTF8(bin(0x61, 0xC2, 0x62)), false)
+    checkEvaluation(
+      MakeValidUTF8(bin(0x61, 0xC2, 0x62)), UTF8String.fromString("a\uFFFDb"))
+    checkEvaluation(TryValidateUTF8(bin(0x61, 0xC2, 0x62)), null)
+    checkErrorInExpression[SparkIllegalArgumentException](
+      ValidateUTF8(bin(0x61, 0xC2, 0x62)), "INVALID_UTF8_STRING", Map("str" -> "\\x61\\xC2\\x62"))
+
+    // NULL input.
+    checkEvaluation(IsValidUTF8(nullBin), null)
+    checkEvaluation(MakeValidUTF8(nullBin), null)
+    checkEvaluation(ValidateUTF8(nullBin), null)
+    checkEvaluation(TryValidateUTF8(nullBin), null)
+    // scalastyle:on nonascii
+  }
+
+  test("UTF-8 validation functions: result type for BINARY and STRING input") {
+    val binary = Literal.create(Array[Byte](0x61), BinaryType)
+    val string = Literal.create("a", StringType)
+    val lcase = Literal.create("a", StringType("UTF8_LCASE"))
+    Seq[Expression => Expression](
+      MakeValidUTF8(_), ValidateUTF8(_), TryValidateUTF8(_)).foreach { f =>
+      assert(f(binary).checkInputDataTypes().isSuccess)
+      assert(f(binary).dataType == StringType)
+      assert(f(string).dataType == StringType)
+      assert(f(lcase).dataType == StringType("UTF8_LCASE"))
+    }
+    assert(IsValidUTF8(binary).checkInputDataTypes().isSuccess)
+    assert(IsValidUTF8(binary).dataType == BooleanType)
+  }
 }
 
 private case class DecimalWrapper(d: Decimal)
