@@ -22,6 +22,7 @@ import java.io.File
 import scala.collection.mutable
 
 import org.apache.hadoop.fs.Path
+import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkContext, SparkException, SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.graph.{GraphFrame, GraphFrameTestBase}
@@ -527,6 +528,38 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
     } finally {
       sc.setJobDescription(null)
     }
+  }
+
+  test("a long lineage in the MEMORY mode logs a warning") {
+    // The warnings of a run: interval 0 disables the lineage cuts.
+    def warnings(
+        mode: GraphConf.StaticDataMode.Value,
+        interval: Int,
+        maxIter: Int): Seq[String] = {
+      val appender = new LogAppender("pregel lineage")
+      withSQLConf(GraphConf.STATIC_DATA_MODE.key -> mode.toString) {
+        withLogAppender(appender, level = Some(Level.WARN)) {
+          withResult(propagation(chain(3)).setMaxIter(maxIter).setCheckpointInterval(interval)) {
+            _ => ()
+          }
+        }
+      }
+      appender.loggingEvents
+        .map(_.getMessage.getFormattedMessage)
+        .filter(_.contains("without a lineage cut"))
+        .toSeq
+    }
+    val memory = GraphConf.StaticDataMode.MEMORY
+    val logged = warnings(memory, interval = 0, maxIter = 5)
+    assert(logged.size === 1, logged)
+    assert(logged.head.contains("up to 5 iterations"), logged)
+    assert(warnings(memory, interval = 5, maxIter = 6).size === 1)
+    // At most 4 iterations without a cut.
+    assert(warnings(memory, interval = 4, maxIter = 6).isEmpty)
+    assert(warnings(memory, interval = 0, maxIter = 4).isEmpty)
+    assert(warnings(memory, interval = 10, maxIter = 4).isEmpty)
+    // The DISK mode cuts the lineage in every iteration.
+    assert(warnings(GraphConf.StaticDataMode.DISK, interval = 0, maxIter = 5).isEmpty)
   }
 
   test("setters take precedence over the configurations") {

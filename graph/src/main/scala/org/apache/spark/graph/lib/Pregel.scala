@@ -21,6 +21,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.{GraphErrors, GraphFrame, GraphUtils}
 import org.apache.spark.graph.GraphFrame.{DST, EDGE, ID, SRC}
+import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
 import org.apache.spark.sql.functions.{array, coalesce, col, explode, expr, lit, max, struct, when}
@@ -63,13 +64,13 @@ import org.apache.spark.storage.StorageLevel
  *     message, and the update expressions are evaluated for it anyway.
  *   - All the update expressions of an iteration are evaluated together: they see the values of
  *     the previous iteration, not the updated values of each other.
- *   - Edges whose "src" or "dst" is not in `GraphFrame.vertices` make the graph invalid,
- *     which is out of contract (see `GraphFrame.validate()`): messages to such a vertex are
- *     dropped, and whether such an edge sends its other messages depends on the vertex
- *     columns that the messages reference and on `setSkipMessagesFromNonActiveVertices`.
+ *   - Edges whose "src" or "dst" is not in `GraphFrame.vertices` make the graph invalid, which is
+ *     out of contract (see `GraphFrame.validate()`): messages to such a vertex are dropped, and
+ *     whether such an edge sends its other messages depends on the vertex columns that the
+ *     messages reference and on `setSkipMessagesFromNonActiveVertices`.
  *   - Spark may evaluate any of the expressions again on the same input, for example when it
- *     recomputes lost data, so all of them must be deterministic: with `rand()`, for example,
- *     the result is undefined.
+ *     recomputes lost data, so all of them must be deterministic: with `rand()`, for example, the
+ *     result is undefined.
  *
  * The run ends after `setMaxIter` iterations, or earlier:
  *   - with `setEarlyStopping`, when an iteration sends no message. That iteration does not update
@@ -114,8 +115,8 @@ import org.apache.spark.storage.StorageLevel
  * so a referenced column of a type that Parquet cannot store, such as `CalendarIntervalType`
  * returned by `make_interval`, fails the run. In the MEMORY mode they are persisted with
  * `getIntermediateStorageLevel`, and the lineage of the vertex state is cut every
- * `getCheckpointInterval` iterations. The intermediate data is released before `run()` returns,
- * and the result does not depend on it.
+ * `getCheckpointInterval` iterations: see `setCheckpointInterval` for how to choose it. The
+ * intermediate data is released before `run()` returns, and the result does not depend on it.
  *
  * @since 4.5.0
  */
@@ -478,9 +479,19 @@ class Pregel private[graph] (private val graph: GraphFrame) {
   /**
    * Sets the checkpoint interval in iterations (default: the "spark.graph.checkpointInterval"
    * configuration). It applies only to the MEMORY mode of "spark.graph.staticDataMode": in the
-   * DISK mode every iteration stores the vertex state into files, which cuts the lineage anyway.
-   * Checkpoints cut the lineage of the vertex state: they are not free, but a growing lineage
-   * makes every iteration slower. A non-positive value disables checkpoints.
+   * DISK mode every iteration stores the vertex state into files, which cuts the lineage anyway,
+   * so the interval does nothing there. A non-positive value disables checkpoints.
+   *
+   * Checkpoints cut the lineage of the vertex state, and they are not free. But between two
+   * checkpoints the query plan grows exponentially, not linearly: every iteration reads the state
+   * of the previous one two or three times (for the source vertices, for the messages and, if the
+   * messages reference them, for the destination vertices), and a persisted state keeps its whole
+   * plan. So the plan of an iteration contains the plan of the state after the last checkpoint up
+   * to 2^k or 3^k times, k iterations later. The planning of such plans runs on the driver, and
+   * its cost does not depend on the data size: with Spark's own query engine, the driver can run
+   * out of memory after about 10 iterations without a checkpoint. A small interval, such as the
+   * default of 2, is recommended. A run logs a warning if more than 4 iterations can follow each
+   * other without a checkpoint.
    *
    * @param value
    *   the number of iterations between checkpoints
@@ -748,6 +759,9 @@ class Pregel private[graph] (private val graph: GraphFrame) {
     val spark = sparkSession
     val staticDataMode = GraphConf.staticDataMode(spark)
     val interval = getCheckpointInterval
+    if (staticDataMode == GraphConf.StaticDataMode.MEMORY) {
+      warnIfLongLineage(interval)
+    }
     val useLocal = getUseLocalCheckpoints
     val storageLevel = getIntermediateStorageLevel
     val prefix = getJobDescriptionPrefix
@@ -816,6 +830,17 @@ class Pregel private[graph] (private val graph: GraphFrame) {
       }
     } finally {
       edges.close()
+    }
+  }
+
+  /**
+   * Warns if more than `MAX_ITERATIONS_WITHOUT_CHECKPOINT` iterations can run without a lineage
+   * cut: the plans grow exponentially between the cuts, see `setCheckpointInterval`.
+   */
+  private def warnIfLongLineage(interval: Int): Unit = {
+    val longest = if (interval > 0) interval.min(maxIter) else maxIter
+    if (longest > MAX_ITERATIONS_WITHOUT_CHECKPOINT) {
+      PregelLogging.warnLongLineage(longest, interval)
     }
   }
 
@@ -983,6 +1008,9 @@ object Pregel {
 
   private val SENT: String = "_pregel_sent"
 
+  // A larger number of iterations without a lineage cut logs a warning in the MEMORY mode.
+  private val MAX_ITERATIONS_WITHOUT_CHECKPOINT: Int = 4
+
   /** The names of the internal columns of the vertex state. */
   private val RESERVED_NAMES: Seq[String] = Seq(MSG_COL_NAME, ACTIVE, RECEIVED)
 
@@ -1036,4 +1064,17 @@ object Pregel {
    * @since 4.5.0
    */
   def edge(colName: String): Column = col(EDGE).getField(colName)
+}
+
+/** The logger of `Pregel`, so that the public class does not expose the `Logging` methods. */
+private object PregelLogging extends Logging {
+
+  def warnLongLineage(iterations: Int, interval: Int): Unit = {
+    logWarning(
+      log"Pregel runs up to ${MDC(LogKeys.NUM_ITERATIONS, iterations)} iterations without a " +
+        log"lineage cut (checkpoint interval ${MDC(LogKeys.CHECKPOINT_INTERVAL, interval)}). " +
+        log"Every iteration reads the state of the previous one more than once, so the query " +
+        log"plans grow exponentially between the cuts, which can exhaust the driver. Set a " +
+        log"smaller interval with setCheckpointInterval or spark.graph.checkpointInterval.")
+  }
 }

@@ -96,7 +96,7 @@ case class BloomFilterAggregate(
             errorSubClass = "VALUE_OUT_OF_RANGE",
             messageParameters = Map(
               "exprName" -> "estimatedNumItems",
-              "valueRange" -> s"[0, positive]",
+              "valueRange" -> s"(0, ${Long.MaxValue}]",
               "currentValue" -> toSQLValue(estimatedNumItems, LongType)
             )
           )
@@ -114,7 +114,7 @@ case class BloomFilterAggregate(
             errorSubClass = "VALUE_OUT_OF_RANGE",
             messageParameters = Map(
               "exprName" -> "numBits",
-              "valueRange" -> s"[0, positive]",
+              "valueRange" -> s"(0, ${Long.MaxValue}]",
               "currentValue" -> toSQLValue(numBits, LongType)
             )
           )
@@ -243,19 +243,23 @@ object BloomFilterAggregate {
 
   /**
    * A bloom filter aggregate of `child` that expects `numItems` items. With `fpp`, it gets the
-   * number of bits those items need for that false positive probability, and 1 at least. Without
-   * it, it gets `numBits`, or the number of bits that `BloomFilter.optimalNumOfBits` gives those
-   * items under the max number of items and bits.
+   * number of bits those items need for that false positive probability, and 1 at least. When
+   * those bits are within the max number of bits, it also gets the number of hash functions of
+   * all those items, even over the max number of items. Without `fpp`, it gets `numBits`, or the
+   * number of bits that `BloomFilter.optimalNumOfBits` gives those items under the max number of
+   * items and bits.
    */
   def sized(
       child: Expression,
       numItems: Long,
       numBits: Option[Long],
-      fpp: Option[Double]): BloomFilterAggregate =
-    fpp.map(BloomFilter.optimalNumOfBits(numItems, _).max(1L)).orElse(numBits)
-      .fold(new BloomFilterAggregate(child, numItems)) { bits =>
-        new BloomFilterAggregate(child, Literal(numItems), Literal(bits))
-      }
+      fpp: Option[Double]): BloomFilterAggregate = {
+    val fppBits = fpp.map(BloomFilter.optimalNumOfBits(numItems, _).max(1L))
+    val capped = !fppBits.exists(_ <= SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
+    fppBits.orElse(numBits).fold(new BloomFilterAggregate(child, numItems)) { bits =>
+      new BloomFilterAggregate(child, Literal(numItems), Literal(bits), 0, 0, capped)
+    }
+  }
 }
 
 private trait BloomFilterUpdater {

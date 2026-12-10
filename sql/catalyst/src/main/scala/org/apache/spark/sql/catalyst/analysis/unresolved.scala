@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{DeduplicateKeySpec, LeafNode
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util._
-import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
+import org.apache.spark.sql.catalyst.util.TypeUtils.{toSQLId, toSQLType}
 import org.apache.spark.sql.connector.catalog.TableWritePrivilege
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.types.{DataType, FileType, Metadata, StructType}
@@ -748,13 +748,13 @@ case class UnresolvedStarExceptOrReplace(
         throw new AnalysisException(
           errorClass = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
           messageParameters = Map(
-            "columnName" -> fileExpr.sql, "dataType" -> fileExpr.dataType.toString))
+            "columnName" -> fileExpr.sql, "dataType" -> toSQLType(fileExpr.dataType)))
       case GetStructField(fieldExpr, _, Some(fieldName)) =>
         getRootColumn(fieldExpr, fieldName +: nestedColumn)
       case e: NamedExpression => e -> nestedColumn
       case other: ExtractValue => throw new AnalysisException(
         errorClass = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
-        messageParameters = Map("columnName" -> other.sql, "dataType" -> other.dataType.toString))
+        messageParameters = Map("columnName" -> other.sql, "dataType" -> toSQLType(other.dataType)))
     }
     // An exceptPair represents the column in expandedCols along with the path of a nestedColumn
     // that should be except-ed. Consider two examples:
@@ -846,8 +846,21 @@ case class UnresolvedStarExceptOrReplace(
                   col.toAttribute -> nestedExcept.tail
               }.get
           }
-          Alias(CreateStruct(
-            filterColumns(extractedFields.toImmutableArraySeq, newExcepts)), col.name)()
+          val newFields = filterColumns(extractedFields.toImmutableArraySeq, newExcepts)
+          val newStruct = CreateStruct(newFields)
+          // Dropping a nested field must not change the nullness of the enclosing struct.
+          // CreateStruct is never nullable, so a NULL struct would otherwise be rebuilt as a
+          // non-NULL struct whose remaining fields are NULL. Guard it the same way UpdateFields
+          // does for DropField. Excluding every field is the exception: the result is an empty
+          // struct, which carries nothing from the input, so it is produced unconditionally.
+          // TODO(SPARK-62637): guard a struct that grouping analytics later makes nullable.
+          // TODO(SPARK-62638): let the optimizer see through the guard.
+          val newCol = if (col.nullable && newFields.nonEmpty) {
+            If(IsNull(col), Literal(null, newStruct.dataType), newStruct)
+          } else {
+            newStruct
+          }
+          Alias(newCol, col.name)()
         // if there are multiple nestedExcepts but one is empty we must have overlapping except
         // columns. throw an error.
         case (_, Some(nestedExcepts)) if nestedExcepts.size > 1 =>
