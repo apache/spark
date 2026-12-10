@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.plans.logical
 
+import java.util.Locale
+
 import org.apache.spark.sql.catalyst.{AliasIdentifier, InternalRow, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{Analyzer, AnsiStringPromotionTypeCoercion, AnsiTypeCoercion, MultiInstanceRelation, Resolver, TypeCoercion, TypeCoercionBase, UnresolvedException, UnresolvedUnaryNode, WidenStatefulOpNullability}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable}
@@ -507,6 +509,11 @@ object Union {
 
   // updating nullability to make all the children consistent
   def mergeChildOutputs(childOutputs: Seq[Seq[Attribute]]): Seq[Attribute] = {
+    // VARCHAR is a STRING whose declared type is in its metadata only in the default mode. With
+    // first-class CHAR/VARCHAR types the declared types are data types, which this leaves alone.
+    val conf = SQLConf.get
+    val mergeVarchar = !conf.getConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH) &&
+      !conf.charVarcharFirstClassTypes
     childOutputs.transpose.map { attrs =>
       val firstAttr = attrs.head
       val nullable = attrs.exists(_.nullable)
@@ -517,49 +524,107 @@ object Union {
         AttributeReference(firstAttr.name, newDt, nullable, firstAttr.metadata)(
           firstAttr.exprId, firstAttr.qualifier)
       }
-      widerVarcharMetadata(attrs).map(merged.withMetadata).getOrElse(merged)
+      if (mergeVarchar) mergeVarcharTypes(attrs, merged) else merged
     }
   }
 
   /**
-   * A VARCHAR column is a string whose declared type is in its metadata, which the output of a
-   * union takes from its first child. When every child declares a VARCHAR type for the column
-   * (with matching effective collations), including VARCHAR nested in arrays, maps and structs,
-   * and the lengths differ, returns the metadata of the first child with the widest length at
-   * each position. Otherwise, for example when a child is a STRING, a NULL literal or a CHAR,
-   * returns None, and the output keeps the metadata of the first child as before.
+   * The output of a union takes the metadata of its first child, which holds the declared type
+   * of a CHAR or VARCHAR column. When every SELECT of the union declares a VARCHAR type, and the
+   * declared types differ only in VARCHAR lengths, this gives the output the widest length at
+   * each position. Otherwise, for example when a SELECT returns a STRING, a CHAR or a NULL
+   * literal, the output keeps the first SELECT's declared type, as before.
+   *
+   * SQL and Spark Connect build `a UNION ALL b UNION ALL c` as nested unions, while classic
+   * `Dataset.union` and CombineUnions build one union, so the result must not depend on the
+   * nesting. A union's output carries two internal keys for an enclosing union: the first
+   * SELECT's declared type when the merge widened it, which an enclosing union that cannot widen
+   * restores, and a mark when the merge could not widen, which makes an enclosing union keep the
+   * first SELECT's declared type too.
+   *
+   * TODO: Tables and views created from a union store only its declared type, so a
+   * union over them widens it even when it came from a union that could not widen.
    */
-  private def widerVarcharMetadata(attrs: Seq[Attribute]): Option[Metadata] = {
-    val rawTypeStrings = attrs.map(a => CharVarcharUtils.getRawTypeString(a.metadata))
-    if (rawTypeStrings.exists(_.isEmpty) || rawTypeStrings.distinct.size <= 1) {
+  private def mergeVarcharTypes(attrs: Seq[Attribute], merged: Attribute): Attribute = {
+    import CharVarcharUtils._
+    val declared = attrs.map(a => getRawTypeString(a.metadata))
+    val notWidened = attrs.exists(_.metadata.contains(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY))
+    if (declared.forall(_.isEmpty) ||
+        (!notWidened && declared.head.isDefined && declared.distinct.size == 1)) {
+      // No declared types, or the same one in every child: the first child's metadata is right.
+      return merged
+    }
+    val first = attrs.head.metadata
+    val firstSelect = if (first.contains(UNION_FIRST_SELECT_TYPE_METADATA_KEY)) {
+      Some(first.getString(UNION_FIRST_SELECT_TYPE_METADATA_KEY))
+    } else {
+      declared.head
+    }
+    def hasVarchar(t: String): Boolean = t.toLowerCase(Locale.ROOT).contains("varchar")
+    val widest = if (notWidened || !declared.forall(_.exists(hasVarchar))) {
       None
     } else {
-      val rawTypes = try {
-        rawTypeStrings.flatten.map(CatalystSqlParser.parseDataType)
+      widestVarcharType(declared.flatten.distinct, merged.dataType)
+    }
+    val builder = new MetadataBuilder().withMetadata(first)
+      .remove(UNION_FIRST_SELECT_TYPE_METADATA_KEY)
+      .remove(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY)
+    (widest, firstSelect) match {
+      case (Some(w), Some(t)) if w.catalogString != t =>
+        builder.putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, w.catalogString)
+          .putString(UNION_FIRST_SELECT_TYPE_METADATA_KEY, t)
+      case (_, Some(t)) =>
+        builder.putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, t)
+        if (widest.isEmpty && hasVarchar(t)) {
+          builder.putBoolean(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY, true)
+        }
+      case (_, None) =>
+        builder.remove(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY)
+    }
+    val metadata = builder.build()
+    if (metadata == merged.metadata) merged else merged.withMetadata(metadata)
+  }
+
+  // A top-level VARCHAR without a collation, as catalogString writes it.
+  private val PLAIN_VARCHAR = "varchar\\((\\d+)\\)".r
+
+  /**
+   * The widest of the given distinct declared types, in the order of the children, or None if
+   * they cannot be widened to one type. Plain top-level VARCHAR types, the common case, need no
+   * parsing, because the union's output is computed again each time analysis reads it; other
+   * types are parsed once each. The widest type must be the union output's data type once
+   * CHAR/VARCHAR are replaced with STRING, which also rejects a type that the parser reads
+   * differently in this session, such as a TIMESTAMP field under
+   * spark.sql.timestampType=TIMESTAMP_NTZ.
+   */
+  private def widestVarcharType(declared: Seq[String], outputType: DataType): Option[DataType] = {
+    val plainLengths = declared.collect { case PLAIN_VARCHAR(n) => n.toInt }
+    val widest = if (plainLengths.length == declared.length) {
+      Some(VarcharType(plainLengths.max))
+    } else {
+      val parsed = try {
+        declared.map(CatalystSqlParser.parseDataType)
       } catch {
         // catalogString leaves struct field names unquoted, so names with special characters
-        // (for example `a.b`) cannot be parsed back here; keep the first child's metadata.
+        // (for example `a.b`) cannot be parsed back.
         case _: ParseException => return None
       }
-      rawTypes.map(Option(_)).reduce { (a, b) =>
+      parsed.map(Option(_)).reduce { (a, b) =>
         for (x <- a; y <- b; wider <- widerVarcharType(x, y)) yield wider
-      }.filter { wider =>
-        // Keep the first child's metadata if it is already widest, and ensure the wider type
-        // describes the same physical data type as the union output.
-        wider != rawTypes.head &&
-          CharVarcharUtils.replaceCharVarcharWithString(wider) ==
-            CharVarcharUtils.replaceCharVarcharWithString(rawTypes.head)
-      }.map { wider =>
-        new MetadataBuilder().withMetadata(attrs.head.metadata)
-          .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, wider.catalogString)
-          .build()
       }
+    }
+    widest.filter { wider =>
+      DataType.equalsIgnoreNullability(
+        CharVarcharUtils.replaceCharVarcharWithString(wider), outputType)
     }
   }
 
   /**
-   * The type with the widest VARCHAR length of two declared types that are the same but for their
-   * VARCHAR lengths (matching effective collations), or None if they differ otherwise.
+   * The type with the widest VARCHAR length of two declared types, or None. At each VARCHAR
+   * position it takes the larger length when both types have the same effective collation there.
+   * It pairs struct fields by position and keeps the first type's field names, combines the
+   * nullability of array elements, map values and struct fields, and returns None when any other
+   * part differs.
    */
   private def widerVarcharType(a: DataType, b: DataType): Option[DataType] = (a, b) match {
     case (x: VarcharType, y: VarcharType) if x.collationId == y.collationId =>

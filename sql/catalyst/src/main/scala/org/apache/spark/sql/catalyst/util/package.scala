@@ -277,7 +277,9 @@ package object util extends Logging {
     MetadataColumn.PRESERVE_ON_UPDATE,
     MetadataColumn.PRESERVE_ON_REINSERT,
     GeneratedColumn.GENERATION_EXPRESSION_METADATA_KEY,
-    GeneratedColumn.AUTO_FILLED_GENERATED_COLUMN_METADATA_KEY
+    GeneratedColumn.AUTO_FILLED_GENERATED_COLUMN_METADATA_KEY,
+    CharVarcharUtils.UNION_FIRST_SELECT_TYPE_METADATA_KEY,
+    CharVarcharUtils.UNION_VARCHAR_NOT_WIDENED_METADATA_KEY
   )
 
   def removeInternalMetadata(schema: StructType, keepFieldIds: Boolean = false): StructType = {

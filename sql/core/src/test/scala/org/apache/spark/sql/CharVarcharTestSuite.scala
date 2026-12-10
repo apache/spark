@@ -24,16 +24,18 @@ import scala.util.Try
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
+import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{
-  Alias, ArrayJoin, Attribute, Concat, EqualTo, Expression, GreaterThan, InSet, Literal,
-  ScalarSubquery, StringRPad, StringToMap, Upper
+  Alias, ArrayJoin, Attribute, AttributeReference, Concat, EqualTo, Expression, GreaterThan,
+  InSet, Literal, ScalarSubquery, StringRPad, StringToMap, Upper
 }
 import org.apache.spark.sql.catalyst.expressions.Cast.toSQLId
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical.{
-  Aggregate, Filter, LogicalPlan, OneRowRelation, Project
+  Aggregate, Filter, LogicalPlan, OneRowRelation, Project, Union
 }
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.Dataset
@@ -1094,6 +1096,22 @@ trait CharVarcharTestSuite extends QueryTest {
     }
   }
 
+  // The schema a table stores in its catalog, with its field metadata.
+  protected def storedSchema(table: String): StructType = {
+    val schemas = spark.table(table).queryExecution.analyzed.collect {
+      case l: LogicalRelation if l.catalogTable.isDefined => l.catalogTable.get.schema
+      case h: HiveTableRelation => h.tableMeta.schema
+      case d: DataSourceV2Relation => CatalogV2Util.v2ColumnsToStructType(d.table.columns())
+    }
+    assert(schemas.length == 1)
+    schemas.head
+  }
+
+  protected def hasUnionMergeMetadata(schema: StructType): Boolean = schema.exists { f =>
+    f.metadata.contains(CharVarcharUtils.UNION_FIRST_SELECT_TYPE_METADATA_KEY) ||
+      f.metadata.contains(CharVarcharUtils.UNION_VARCHAR_NOT_WIDENED_METADATA_KEY)
+  }
+
   test("SPARK-62573: a UNION of VARCHAR columns of different lengths has the widest length") {
     withSQLConf(
         SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
@@ -1101,59 +1119,89 @@ trait CharVarcharTestSuite extends QueryTest {
         SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
       withTable("t3", "t5", "t10", "ts", "tc", "u", "un") {
-        sql(s"CREATE TABLE t3 (v VARCHAR(3), a ARRAY<VARCHAR(3)>, m MAP<VARCHAR(2), VARCHAR(3)>, " +
-          s"s STRUCT<x: VARCHAR(3), i: INT>) USING $format")
+        sql(s"CREATE TABLE t3 (v VARCHAR(3), a ARRAY<VARCHAR(3)>, m MAP<VARCHAR(4), VARCHAR(3)>, " +
+          s"s STRUCT<x: VARCHAR(10), y: VARCHAR(3), i: INT>) USING $format")
         sql(s"CREATE TABLE t5 (v VARCHAR(5)) USING $format")
         sql(s"CREATE TABLE t10 (v VARCHAR(10), a ARRAY<VARCHAR(10)>, " +
-          s"m MAP<VARCHAR(4), VARCHAR(10)>, s STRUCT<x: VARCHAR(10), i: INT>) USING $format")
+          s"m MAP<VARCHAR(2), VARCHAR(10)>, s STRUCT<x: VARCHAR(3), y: VARCHAR(10), i: INT>) " +
+          s"USING $format")
         sql(s"CREATE TABLE ts (v STRING) USING $format")
         sql(s"CREATE TABLE tc (v CHAR(10)) USING $format")
-        sql("INSERT INTO t3 VALUES ('xy', array('xy'), map('k', 'xy'), " +
-          "named_struct('x', 'xy', 'i', 1))")
+        sql("INSERT INTO t3 VALUES ('xy', array('xy'), map('kkkk', 'xy'), " +
+          "named_struct('x', 'abcdefghij', 'y', 'xy', 'i', 1))")
         sql("INSERT INTO t10 VALUES ('abcdefgh', array('abcdefgh'), map('kk', 'abcdefgh'), " +
-          "named_struct('x', 'abcdefgh', 'i', 2))")
+          "named_struct('x', 'xyz', 'y', 'abcdefgh', 'i', 2))")
 
-        def unionType(query: String): DataType = {
-          val field = sql(query).schema.head
-          CharVarcharUtils.getRawType(field.metadata).getOrElse(field.dataType)
-        }
+        def declared(df: DataFrame): Option[String] =
+          CharVarcharUtils.getRawTypeString(df.schema.head.metadata)
+        def declaredSql(query: String): Option[String] = declared(sql(query))
+        def col(table: String): DataFrame = spark.table(table).select("v")
+        def chain(tables: Seq[String]): String =
+          tables.map(t => s"SELECT v FROM $t").mkString(" UNION ALL ")
+
         // The widest length, whatever the order of the children.
-        assert(unionType("SELECT v FROM t3 UNION ALL SELECT v FROM t10") === VarcharType(10))
-        assert(unionType("SELECT v FROM t10 UNION ALL SELECT v FROM t3") === VarcharType(10))
-        assert(unionType("SELECT v FROM t3 UNION SELECT v FROM t10") === VarcharType(10))
-        assert(unionType(
-          "SELECT v FROM t3 UNION ALL SELECT v FROM t5 UNION ALL SELECT v FROM t10") ===
-          VarcharType(10))
-        assert(spark.table("t3").select("v").union(spark.table("t10").select("v"))
-          .schema.head.metadata
-          .getString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) === "varchar(10)")
-        assert(spark.table("t3").select("v").unionByName(spark.table("t10").select("v"))
-          .schema.head.metadata
-          .getString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) === "varchar(10)")
-        // VARCHAR nested in arrays, maps and structs.
-        assert(unionType("SELECT a FROM t3 UNION ALL SELECT a FROM t10") ===
-          ArrayType(VarcharType(10)))
-        assert(unionType("SELECT m FROM t3 UNION ALL SELECT m FROM t10") ===
-          MapType(VarcharType(4), VarcharType(10)))
-        assert(unionType("SELECT s FROM t3 UNION ALL SELECT s FROM t10") ===
-          new StructType().add("x", VarcharType(10)).add("i", IntegerType))
+        assert(declaredSql(chain(Seq("t3", "t10"))) === Some("varchar(10)"))
+        assert(declaredSql(chain(Seq("t10", "t3"))) === Some("varchar(10)"))
+        assert(declaredSql("SELECT v FROM t3 UNION SELECT v FROM t10") === Some("varchar(10)"))
+        assert(declared(col("t3").unionByName(col("t10"))) === Some("varchar(10)"))
+        // Three SELECTs, which SQL builds as nested unions and Dataset.union as one union, with
+        // the widest SELECT in each position.
+        Seq(Seq("t3", "t5", "t10"), Seq("t3", "t10", "t5"), Seq("t10", "t3", "t5")).foreach { ts =>
+          assert(declaredSql(chain(ts)) === Some("varchar(10)"), ts)
+          assert(declared(ts.map(col).reduce(_ union _)) === Some("varchar(10)"), ts)
+        }
+        // A recursive CTE takes the widest length of its anchor and recursive term.
+        val recursive = sql(
+          """WITH RECURSIVE r(v, n) AS (
+            |  SELECT v, 0 FROM t3
+            |  UNION ALL
+            |  SELECT t10.v, r.n + 1 FROM r JOIN t10 ON r.n < 1)
+            |SELECT v FROM r""".stripMargin)
+        assert(declared(recursive) === Some("varchar(10)"))
+        checkAnswer(recursive, Seq(Row("xy"), Row("abcdefgh")))
+        // VARCHAR nested in arrays, maps and structs: each position takes its widest length.
+        assert(declaredSql("SELECT a FROM t3 UNION ALL SELECT a FROM t10") ===
+          Some("array<varchar(10)>"))
+        assert(declaredSql("SELECT m FROM t3 UNION ALL SELECT m FROM t10") ===
+          Some("map<varchar(4),varchar(10)>"))
+        assert(declaredSql("SELECT s FROM t3 UNION ALL SELECT s FROM t10") ===
+          Some("struct<x:varchar(10),y:varchar(10),i:int>"))
 
         // A table created from the union is declared with the widest length, so it can hold its
-        // own rows.
-        sql(s"CREATE TABLE u USING $format AS SELECT v FROM t3 UNION ALL SELECT v FROM t10")
+        // own rows, and does not store the union's internal metadata.
+        val widened = sql(chain(Seq("t3", "t10")))
+        assert(hasUnionMergeMetadata(widened.schema))
+        sql(s"CREATE TABLE u USING $format AS ${chain(Seq("t3", "t10"))}")
         assert(CharVarcharUtils.getRawType(spark.table("u").schema.head.metadata) ===
           Some(VarcharType(10)))
+        assert(!hasUnionMergeMetadata(storedSchema("u")))
         sql("INSERT INTO u SELECT v FROM u")
         checkAnswer(sql("SELECT count(*) FROM u"), Row(4))
 
-        // Unchanged: equal lengths, STRING child, CHAR child, and NULL literal.
-        assert(unionType("SELECT v FROM t3 UNION ALL SELECT v FROM t3") === VarcharType(3))
-        assert(unionType("SELECT v FROM t3 UNION ALL SELECT v FROM ts") === VarcharType(3))
-        assert(unionType("SELECT v FROM t3 UNION ALL SELECT v FROM tc") === VarcharType(3))
-        assert(unionType("SELECT v FROM t3 UNION ALL SELECT NULL") === VarcharType(3))
+        // Unchanged: equal lengths, and a SELECT that returns a STRING, a CHAR or a NULL literal,
+        // which keeps the first SELECT's declared type wherever it is and however the union is
+        // nested: in SQL, in a subquery and through Dataset.union.
+        assert(declaredSql(chain(Seq("t3", "t3"))) === Some("varchar(3)"))
+        val mixed = Seq("SELECT v FROM ts", "SELECT v FROM tc", "SELECT NULL").flatMap { other =>
+          Seq(
+            s"SELECT v FROM t3 UNION ALL $other",
+            s"SELECT v FROM t3 UNION ALL $other UNION ALL SELECT v FROM t10",
+            s"SELECT v FROM t3 UNION ALL SELECT v FROM t10 UNION ALL $other",
+            s"SELECT v FROM (SELECT v FROM t3 UNION ALL $other) UNION ALL SELECT v FROM t10")
+        }
+        mixed.foreach(q => assert(declaredSql(q) === Some("varchar(3)"), q))
+        Seq(Seq("t3", "ts", "t10"), Seq("t3", "t10", "ts"), Seq("t3", "tc", "t10")).foreach { ts =>
+          assert(declared(ts.map(col).reduce(_ union _)) === Some("varchar(3)"), ts)
+        }
+        // CombineUnions flattens nested unions, which must not change the declared types.
+        (mixed :+ chain(Seq("t3", "t5", "t10"))).foreach { q =>
+          val qe = sql(q).queryExecution
+          assert(qe.optimizedPlan.output.map(_.metadata) === qe.analyzed.output.map(_.metadata), q)
+        }
         sql(s"CREATE TABLE un USING $format AS SELECT v FROM t3 UNION ALL SELECT NULL")
         assert(CharVarcharUtils.getRawType(spark.table("un").schema.head.metadata) ===
           Some(VarcharType(3)))
+        assert(!hasUnionMergeMetadata(storedSchema("un")))
       }
     }
   }
@@ -1162,6 +1210,47 @@ trait CharVarcharTestSuite extends QueryTest {
 // Some basic char/varchar tests which doesn't rely on table implementation.
 class BasicCharVarcharTestSuite extends SharedSparkSession {
   import testImplicits._
+
+  test("SPARK-62573: the declared VARCHAR type of a UNION does not depend on its nesting") {
+    withSQLConf(
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      def attr(declared: Option[String]): Attribute = {
+        val metadata = declared.map { t =>
+          new MetadataBuilder()
+            .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, t).build()
+        }.getOrElse(Metadata.empty)
+        AttributeReference("v", StringType, nullable = true, metadata)()
+      }
+      def merge(children: Attribute*): Attribute =
+        Union.mergeChildOutputs(children.map(Seq(_))).head
+      def declared(a: Attribute): Option[String] = CharVarcharUtils.getRawTypeString(a.metadata)
+
+      // None stands for a STRING or NULL child. SQL and Spark Connect build a chain of unions
+      // as nested unions, classic Dataset.union and CombineUnions as one union.
+      val types = Seq(Some("varchar(3)"), Some("varchar(10)"), Some("varchar(5)"), None,
+        Some("char(10)"))
+      for (a <- types; b <- types; c <- types) {
+        val Seq(x, y, z) = Seq(a, b, c).map(attr)
+        val flat = merge(x, y, z)
+        assert(merge(merge(x, y), z).metadata === flat.metadata, (a, b, c))
+        assert(merge(x, merge(y, z)).metadata === flat.metadata, (a, b, c))
+      }
+      for (a <- types; b <- types; c <- types; d <- types) {
+        val Seq(w, x, y, z) = Seq(a, b, c, d).map(attr)
+        val flat = merge(w, x, y, z)
+        assert(merge(merge(merge(w, x), y), z).metadata === flat.metadata, (a, b, c, d))
+        assert(merge(merge(w, x), merge(y, z)).metadata === flat.metadata, (a, b, c, d))
+      }
+      val Seq(v3, v5, v10, s) =
+        Seq(Some("varchar(3)"), Some("varchar(5)"), Some("varchar(10)"), None).map(attr)
+      assert(declared(merge(v3, v10, v5)) === Some("varchar(10)"))
+      assert(declared(merge(merge(v3, s), v10)) === Some("varchar(3)"))
+      assert(declared(merge(merge(v3, v10), s)) === Some("varchar(3)"))
+      assert(declared(merge(s, v3, v10)) === None)
+    }
+  }
 
   private def assertParseExceedLimit(query: String, expectedLimit: String = "5"): Unit = {
     assertParseExceedLimitError(sql(query).collect(), expectedLimit)
@@ -4427,13 +4516,13 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     }
   }
 
-  test("SPARK-62573: UNION of VARCHAR columns with views, collations, and special struct names") {
+  test("SPARK-62573: UNION of VARCHAR columns: views, files, collations and other modes") {
     withSQLConf(
         SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
         SQLConf.CHAR_AS_VARCHAR.key -> "false",
         SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
-      withTable("t3", "t10", "t10_bin", "t3_lcase", "t10_lcase", "tx", "ty") {
+      withTable("t3", "t10", "t10_bin", "t3_lcase", "t10_lcase", "tx", "ty", "tn3", "tn10") {
         withView("v_union") {
           sql(s"CREATE TABLE t3 (v VARCHAR(3)) USING $format")
           sql(s"CREATE TABLE t10 (v VARCHAR(10)) USING $format")
@@ -4442,50 +4531,65 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           sql(s"CREATE TABLE t10_lcase (v VARCHAR(10) COLLATE UTF8_LCASE) USING $format")
           sql(s"CREATE TABLE tx (s STRUCT<x: VARCHAR(3)>) USING $format")
           sql(s"CREATE TABLE ty (s STRUCT<y: VARCHAR(10)>) USING $format")
+          sql(s"CREATE TABLE tn3 (s STRUCT<ts: TIMESTAMP, v: VARCHAR(3)>) USING $format")
+          sql(s"CREATE TABLE tn10 (s STRUCT<ts: TIMESTAMP, v: VARCHAR(10)>) USING $format")
           sql("INSERT INTO t3 VALUES ('xy')")
           sql("INSERT INTO t10 VALUES ('abcdefgh')")
 
-          def unionType(query: String): DataType = {
-            val field = sql(query).schema.head
-            CharVarcharUtils.getRawType(field.metadata).getOrElse(field.dataType)
-          }
+          def declared(df: DataFrame): Option[String] =
+            CharVarcharUtils.getRawTypeString(df.schema.head.metadata)
+          def declaredSql(query: String): Option[String] = declared(sql(query))
 
-          // A view created from the union stores the widest length.
+          // A view created from the union stores the widest length, without the union's internal
+          // metadata.
           sql("CREATE VIEW v_union AS SELECT v FROM t3 UNION ALL SELECT v FROM t10")
-          assert(CharVarcharUtils.getRawType(spark.table("v_union").schema.head.metadata) ===
-            Some(VarcharType(10)))
+          val viewSchema = spark.sessionState.catalog
+            .getTableRawMetadata(TableIdentifier("v_union")).schema
+          assert(viewSchema.head.dataType === VarcharType(10))
+          assert(!hasUnionMergeMetadata(viewSchema))
           checkAnswer(sql("SELECT v FROM v_union"), Seq(Row("xy"), Row("abcdefgh")))
 
-          // Matching effective collations: implicit UTF8_BINARY with explicit UTF8_BINARY,
-          // and matching UTF8_LCASE.
-          assert(unionType("SELECT v FROM t3 UNION ALL SELECT v FROM t10_bin") ===
-            VarcharType(10))
-          assert(unionType("SELECT v FROM t10_bin UNION ALL SELECT v FROM t3") ===
-            VarcharType(10, "UTF8_BINARY"))
-          assert(unionType("SELECT v FROM t3_lcase UNION ALL SELECT v FROM t10_lcase") ===
-            VarcharType(10, "UTF8_LCASE"))
+          // A file written from the union does not store the union's internal metadata.
+          withTempPath { dir =>
+            sql("SELECT v FROM t3 UNION ALL SELECT v FROM t10").write.parquet(dir.getCanonicalPath)
+            assert(!hasUnionMergeMetadata(spark.read.parquet(dir.getCanonicalPath).schema))
+          }
 
-          // Structs with differing field names keep the first child's name with widest length.
-          assert(unionType("SELECT s FROM tx UNION ALL SELECT s FROM ty") ===
-            new StructType().add("x", VarcharType(10)))
+          // The union keeps the first SELECT's form of the same effective collation.
+          assert(declaredSql("SELECT v FROM t3 UNION ALL SELECT v FROM t10_bin") ===
+            Some("varchar(10)"))
+          assert(declaredSql("SELECT v FROM t10_bin UNION ALL SELECT v FROM t3") ===
+            Some("varchar(10) collate UTF8_BINARY"))
+          assert(declaredSql("SELECT v FROM t3_lcase UNION ALL SELECT v FROM t10_lcase") ===
+            Some("varchar(10) collate UTF8_LCASE"))
 
-          // Unparseable raw-type strings (e.g. unquoted special struct field names from
-          // catalogString) fall back to the first child's metadata without throwing ParseException.
-          val sType = new StructType().add("a.b", StringType)
-          val m3 = new MetadataBuilder()
-            .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY,
-              "struct<a.b:varchar(3)>")
-            .build()
-          val m10 = new MetadataBuilder()
-            .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY,
-              "struct<a.b:varchar(10)>")
-            .build()
-          val a3 = org.apache.spark.sql.catalyst.expressions.AttributeReference(
-            "s", sType, nullable = true, metadata = m3)()
-          val a10 = org.apache.spark.sql.catalyst.expressions.AttributeReference(
-            "s", sType, nullable = true, metadata = m10)()
-          val merged = org.apache.spark.sql.catalyst.plans.logical.Union
-            .mergeChildOutputs(Seq(Seq(a3), Seq(a10)))
+          // Struct fields are paired by position and keep the first SELECT's names.
+          assert(declaredSql("SELECT s FROM tx UNION ALL SELECT s FROM ty") ===
+            Some("struct<x:varchar(10)>"))
+
+          // The parser reads a bare TIMESTAMP as TIMESTAMP_NTZ under this setting, so the union
+          // keeps the first SELECT's declared type rather than declare a different timestamp type.
+          withSQLConf(SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_NTZ") {
+            assert(declaredSql("SELECT s FROM tn3 UNION ALL SELECT s FROM tn10") ===
+              Some("struct<ts:timestamp,v:varchar(3)>"))
+          }
+
+          // The legacy configuration keeps the first SELECT's length.
+          withSQLConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> "true") {
+            val df = sql("SELECT v FROM t3 UNION ALL SELECT v FROM t10")
+            assert(declared(df) === Some("varchar(3)"))
+            assert(!hasUnionMergeMetadata(df.schema))
+          }
+
+          // A declared-type string that does not parse, such as a struct field name that
+          // catalogString leaves unquoted, keeps the first child's declared type.
+          def attr(declared: String): AttributeReference = AttributeReference(
+            "s", new StructType().add("a.b", StringType), nullable = true,
+            new MetadataBuilder()
+              .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, declared)
+              .build())()
+          val merged = Union.mergeChildOutputs(
+            Seq(Seq(attr("struct<a.b:varchar(3)>")), Seq(attr("struct<a.b:varchar(10)>"))))
           assert(CharVarcharUtils.getRawTypeString(merged.head.metadata) ===
             Some("struct<a.b:varchar(3)>"))
         }
@@ -4512,6 +4616,45 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
     super.sparkConf
       .set("spark.sql.catalog.testcat", classOf[InMemoryPartitionTableCatalog].getName)
       .set(SQLConf.DEFAULT_CATALOG.key, "testcat")
+  }
+
+  test("SPARK-62573: V2 writes check the declared VARCHAR length of a UNION") {
+    withSQLConf(
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable("t3", "t10", "ts", "w3", "w10") {
+        sql(s"CREATE TABLE t3 (v VARCHAR(3)) USING $format")
+        sql(s"CREATE TABLE t10 (v VARCHAR(10)) USING $format")
+        sql(s"CREATE TABLE ts (v STRING) USING $format")
+        sql(s"CREATE TABLE w3 (v VARCHAR(3)) USING $format")
+        sql(s"CREATE TABLE w10 (v VARCHAR(10)) USING $format")
+        sql("INSERT INTO t3 VALUES ('xy')")
+        sql("INSERT INTO t10 VALUES ('abcdefgh')")
+        sql("INSERT INTO ts VALUES ('abcdefghijklmnop')")
+
+        // V2 writes check the lengths only when the declared types of the query and the table
+        // differ. The union now declares VARCHAR(10), so writing it into VARCHAR(3) checks them.
+        assertLengthCheckFailure(
+          () => sql("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10"), limit = 3)
+        withSQLConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> "true") {
+          sql("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10")
+          checkAnswer(spark.table("w3"), Seq(Row("xy"), Row("abcdefgh")))
+        }
+
+        // A union with a STRING SELECT keeps the first SELECT's VARCHAR(3) however it is nested,
+        // so writing it into VARCHAR(10) still checks the lengths of the STRING values.
+        Seq(
+          "SELECT v FROM t3 UNION ALL SELECT v FROM ts UNION ALL SELECT v FROM t10",
+          "SELECT v FROM t3 UNION ALL SELECT v FROM t10 UNION ALL SELECT v FROM ts",
+          "SELECT v FROM (SELECT v FROM t3 UNION ALL SELECT v FROM ts) UNION ALL SELECT v FROM t10"
+        ).foreach(q => assertLengthCheckFailure(() => sql(s"INSERT INTO w10 $q"), limit = 10))
+        def col(table: String): DataFrame = spark.table(table).select("v")
+        assertLengthCheckFailure(
+          () => col("t3").union(col("ts")).union(col("t10")).writeTo("w10").append(), limit = 10)
+      }
+    }
   }
 
   test("SPARK-58794: VARCHAR widen and CHAR->VARCHAR under standardSemantics") {

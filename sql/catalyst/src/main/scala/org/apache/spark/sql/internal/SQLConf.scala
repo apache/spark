@@ -8994,6 +8994,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(sys.env.get("SPARK_SQL_LEGACY_CREATE_HIVE_TABLE").contains("true"))
 
+  val LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH =
+    buildConf("spark.sql.legacy.union.varcharFirstChildLength")
+      .internal()
+      .doc("When true, a UNION of VARCHAR columns of different lengths keeps the VARCHAR length " +
+        "of its first SELECT, as Spark did before 4.5, instead of the widest length.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_CHAR_VARCHAR_AS_STRING =
     buildConf("spark.sql.legacy.charVarcharAsString")
       .internal()
