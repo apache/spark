@@ -17,6 +17,9 @@
 
 package org.apache.spark.shuffle.streaming
 
+import java.io.IOException
+import java.net.{InetAddress, Socket}
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.Properties
 import java.util.zip.CRC32C
 
@@ -231,6 +234,51 @@ class StreamingShuffleWriterSuite
 
         writer.errorNotifier.getError() shouldBe defined
         writer.errorNotifier.getError().get.getMessage should include("write failed")
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("SPARK-62720: an exception on a connection that is not a registered reader " +
+    "does not fail the writer") {
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val writer = newWriter(sc, context)
+        // The reader of partition 0 is already registered on its own connection.
+        bindMockClient(writer, 0)(_ => ())
+        // A client of another service that reaches this port after the OS reused it sends bytes
+        // that are not a Spark frame, so the frame decoder fails on that connection.
+        val socket = new Socket(InetAddress.getLoopbackAddress, writer.server.getPort)
+        try {
+          socket.setSoTimeout(10000)
+          socket.getOutputStream.write("GET / HTTP/1.1\r\n\r\n".getBytes(UTF_8))
+          // The server closes the connection after the handler sees the exception.
+          socket.getInputStream.read() should be(-1)
+        } finally {
+          socket.close()
+        }
+        writer.errorNotifier.getError() shouldBe empty
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("SPARK-62720: an exception on a registered reader's connection is surfaced " +
+    "through the ErrorNotifier") {
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val writer = newWriter(sc, context)
+        bindMockClient(writer, 0)(_ => ())
+        val client = writer.transportServerHandler.futureClients(0).join()
+
+        writer.transportServerHandler.exceptionCaught(new IOException("Connection reset"), client)
+
+        writer.errorNotifier.getError() shouldBe defined
+        writer.errorNotifier.getError().get.getMessage should include("Connection reset")
       } finally {
         context.markTaskCompleted(None)
       }

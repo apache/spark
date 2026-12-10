@@ -102,6 +102,111 @@ import java.util.Deque;
   public boolean isShiftRightOperator() {
     return complex_type_level_counter == 0 ? true : false;
   }
+
+  /**
+   * When true, optional references (`x?`) are enabled: a `?` that directly follows a name is a
+   * QUESTION_WITH_OPTIONAL_REFERENCES token, see `isOptionalReferenceMarker`.
+   */
+  public boolean optional_references_enabled = false;
+
+  /**
+   * When true, a double-quoted string is an identifier, so a `?` that directly follows it is a
+   * QUESTION_WITH_OPTIONAL_REFERENCES token while optional references are enabled.
+   */
+  public boolean double_quoted_identifiers = false;
+
+  /**
+   * The keywords after which a `?` stays a positional parameter marker, see
+   * `isOptionalReferenceMarker`. A positional parameter marker can follow each of them, and a `?`
+   * directly after it could also mark an optional reference to a column with its name, which the
+   * grammar would prefer. They start a part of a statement that can follow a word that is also a
+   * column, or start one where a column can be:
+   *   - the set quantifiers: `first(DISTINCT?)`, `last(ALL?)`;
+   *   - a subquery: `c IN (SELECT?)`, `c IN (VALUES?)`;
+   *   - the source of EXTRACT, which a function call with a set quantifier also matches:
+   *     `EXTRACT(ALL FROM?)`;
+   *   - the branches of CASE, after a column named `when` or `not`: `CASE WHEN WHEN? THEN? END`,
+   *     `CASE WHEN WHEN THEN THEN? END`, `CASE WHEN a THEN NOT ELSE? END`;
+   *   - the binary operators and the clauses that can follow a column named `not`: `NOT AND?`,
+   *     `NOT LIKE?`, `WHERE NOT HAVING?`, `ON NOT WHERE?`, `EXECUTE IMMEDIATE NOT USING?`.
+   * `OptionalReferencesParserSuite` has a statement for each of them.
+   */
+  public static final java.util.Set<Integer> KEYWORDS_BEFORE_PARAMETER_MARKERS = java.util.Set.of(
+    ALL, AND, BETWEEN, DISTINCT, DIV, ELSE, FROM, HAVING, ILIKE, LIKE, LIMIT, OFFSET, OR, QUALIFY,
+    RLIKE, SELECT, THEN, USING, VALUES, WHEN, WHERE);
+
+  /** The type and the stop index of the last emitted token, on any channel. */
+  private int previousTokenType = Token.INVALID_TYPE;
+  private int previousTokenStopIndex = -2;
+
+  /** The types of the last and of the second to last emitted token on the default channel. */
+  private int lastDefaultChannelTokenType = Token.INVALID_TYPE;
+  private int secondToLastDefaultChannelTokenType = Token.INVALID_TYPE;
+
+  @Override
+  public Token emit() {
+    Token token = super.emit();
+    previousTokenType = token.getType();
+    previousTokenStopIndex = token.getStopIndex();
+    if (token.getChannel() == Token.DEFAULT_CHANNEL) {
+      secondToLastDefaultChannelTokenType = lastDefaultChannelTokenType;
+      lastDefaultChannelTokenType = token.getType();
+    }
+    return token;
+  }
+
+  @Override
+  public void reset() {
+    super.reset();
+    previousTokenType = Token.INVALID_TYPE;
+    previousTokenStopIndex = -2;
+    lastDefaultChannelTokenType = Token.INVALID_TYPE;
+    secondToLastDefaultChannelTokenType = Token.INVALID_TYPE;
+  }
+
+  /**
+   * Returns true if the `?` at the start of the current token directly follows a name, without
+   * whitespace or a comment in between, while optional references are enabled. Such a `?` is a
+   * QUESTION_WITH_OPTIONAL_REFERENCES token. Where the grammar reads a reference before it, it
+   * marks the name as optional, as in `x?`, `s.f?`, `:p?` and `IDENTIFIER(e)?`. Elsewhere, as in
+   * `CASE?`, it is a positional parameter marker. Any other `?` is a QUESTION token, a positional
+   * parameter marker as it is without optional references, so `x ?` is not an optional reference.
+   *
+   * A name is an identifier, a double-quoted identifier if they are enabled, a `)`, which can
+   * close an IDENTIFIER clause, or a keyword, which can be a non-reserved identifier. A `?`
+   * directly after a keyword can be read both ways where a positional parameter marker can follow
+   * the keyword and a column can have its name. Mostly the grammar prefers the keyword, so that
+   * `SELECT DISTINCT?` and `trim(BOTH? FROM s)` keep a positional parameter marker. For the
+   * keywords of `KEYWORDS_BEFORE_PARAMETER_MARKERS` it would prefer the reference, so they are a
+   * name only after a `.` or a `:`, as the name of a field (`s.distinct?`) or of a named parameter
+   * marker (`:distinct?`). Either way, a column with the name of a keyword is quoted to be
+   * optional: `` `distinct`? ``.
+   *
+   * The lexer decides this as it creates the token, so that the main parser and the parameter
+   * substitution see the same tokens, and so that the state that the parser changes in the lexer
+   * as it goes (see `complex_type_level_counter`) is taken into account.
+   */
+  public boolean isOptionalReferenceMarker() {
+    if (!optional_references_enabled || previousTokenStopIndex + 1 != _tokenStartCharIndex) {
+      return false;
+    }
+    switch (previousTokenType) {
+      case IDENTIFIER:
+      case BACKQUOTED_IDENTIFIER:
+      case RIGHT_PAREN:
+        return true;
+      case DOUBLEQUOTED_STRING:
+        return double_quoted_identifiers;
+      default:
+        // The keywords are the tokens from ABSENT to ZONE, see the NOTE before the keywords.
+        if (previousTokenType < ABSENT || previousTokenType > ZONE) {
+          return false;
+        }
+        return !KEYWORDS_BEFORE_PARAMETER_MARKERS.contains(previousTokenType) ||
+          secondToLastDefaultChannelTokenType == DOT ||
+          secondToLastDefaultChannelTokenType == COLON;
+    }
+  }
 }
 
 SEMICOLON: ';';
@@ -116,7 +221,8 @@ BANG: '!';
 
 // NOTE: If you add a new token in the list below, you should update the list of keywords
 // and reserved tag in `docs/sql-ref-ansi-compliance.md#sql-keywords`, and
-// modify `ParserUtils.toExprAlias()` which assumes all keywords are between `ABSENT` and `ZONE`.
+// modify `ParserUtils.toExprAlias()` and `isOptionalReferenceMarker()` above, which assume all
+// keywords are between `ABSENT` and `ZONE`.
 
 //============================
 // Start of the keywords list
@@ -147,9 +253,11 @@ AT: 'AT';
 ATOMIC: 'ATOMIC';
 AUTHORIZATION: 'AUTHORIZATION';
 AUTO: 'AUTO';
+BACKWARD: 'BACKWARD';
 BEGIN: 'BEGIN';
 BERNOULLI: 'BERNOULLI';
 BETWEEN: 'BETWEEN';
+BFILL: 'BFILL';
 BIGINT: 'BIGINT';
 BIN: 'BIN';
 BIN_DISTRIBUTE_RATIO: 'BIN_DISTRIBUTE_RATIO';
@@ -197,6 +305,7 @@ COMPUTE: 'COMPUTE';
 CONCATENATE: 'CONCATENATE';
 CONDITION: 'CONDITION';
 CONDITIONAL: 'CONDITIONAL';
+CONSTANT: 'CONSTANT';
 CONSTRAINT: 'CONSTRAINT';
 CONTAINS: 'CONTAINS';
 CONTINUE: 'CONTINUE';
@@ -257,6 +366,7 @@ ENFORCED: 'ENFORCED';
 ERROR: 'ERROR';
 ESCAPE: 'ESCAPE';
 ESCAPED: 'ESCAPED';
+EVAL: 'EVAL';
 EVOLUTION: 'EVOLUTION';
 EXACT: 'EXACT';
 EXCEPT: 'EXCEPT';
@@ -273,8 +383,10 @@ EXTERNAL: 'EXTERNAL';
 EXTRACT: 'EXTRACT';
 FALSE: 'FALSE';
 FETCH: 'FETCH';
+FFILL: 'FFILL';
 FIELDS: 'FIELDS';
 FILE: 'FILE';
+FILL: 'FILL';
 FILTER: 'FILTER';
 FILEFORMAT: 'FILEFORMAT';
 FIRST: 'FIRST';
@@ -285,11 +397,13 @@ FOR: 'FOR';
 FOREIGN: 'FOREIGN';
 FORMAT: 'FORMAT';
 FORMATTED: 'FORMATTED';
+FORWARD: 'FORWARD';
 FOUND: 'FOUND';
 FROM: 'FROM';
 FULL: 'FULL';
 FUNCTION: 'FUNCTION';
 FUNCTIONS: 'FUNCTIONS';
+GAP: 'GAP';
 GENERATED: 'GENERATED';
 GEOGRAPHY: 'GEOGRAPHY';
 GEOMETRY: 'GEOMETRY';
@@ -329,6 +443,7 @@ INTEGER: 'INTEGER';
 INTO: 'INTO';
 INVOKER: 'INVOKER';
 IS: 'IS';
+IS_GENERATED: 'IS_GENERATED';
 ITEMS: 'ITEMS';
 ITERATE: 'ITERATE';
 JOIN: 'JOIN';
@@ -353,6 +468,7 @@ LEVEL: 'LEVEL';
 LIKE: 'LIKE';
 ILIKE: 'ILIKE';
 LIMIT: 'LIMIT';
+LINEAR: 'LINEAR';
 LINES: 'LINES';
 LIST: 'LIST';
 LOAD: 'LOAD';
@@ -625,6 +741,9 @@ ARROW: '->';
 FAT_ARROW : '=>';
 HENT_START: '/*+';
 HENT_END: '*/';
+// A `?` that directly follows a name while optional references are enabled, see
+// `isOptionalReferenceMarker`. Any other `?` is a positional parameter marker.
+QUESTION_WITH_OPTIONAL_REFERENCES: {isOptionalReferenceMarker()}? '?';
 QUESTION: '?';
 
 STRING_LITERAL

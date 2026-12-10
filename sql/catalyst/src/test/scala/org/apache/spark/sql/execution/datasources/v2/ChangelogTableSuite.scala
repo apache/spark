@@ -154,6 +154,23 @@ class ChangelogTableSuite extends SparkFunSuite {
       table(properties.copy(rowIdNames = Seq("other_id"))))
   }
 
+  test("independent changelog loads with default metadata compare equally") {
+    val first = new InMemoryChangelog("changes", dataColumns, Seq.empty)
+    val second = new InMemoryChangelog("changes", dataColumns, Seq.empty)
+    assert(first == second)
+    assert(first.hashCode() == second.hashCode())
+  }
+
+  test("changelog table forwards the table ID of the connector changelog") {
+    def withId(id: String): ChangelogTable = table().copy(changelog =
+      new InMemoryChangelog("changes", dataColumns, Seq.empty, properties, tableId = id))
+    assert(table().id == null)
+    assert(withId("id-1").id == "id-1")
+    // A recreated table has a new ID, so its changelog does not compare equal.
+    assert(withId("id-1") == withId("id-1"))
+    assert(withId("id-1") != withId("id-2"))
+  }
+
   test("changelog relations compare by connector equality, context, identifier, and options") {
     val catalog = new InMemoryChangelogCatalog
     catalog.initialize("catalog", CaseInsensitiveStringMap.empty())

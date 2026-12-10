@@ -758,3 +758,63 @@ struct<k:int,k:int>
 -- !query output
 1	1
 2	2
+
+
+-- !query
+WITH t AS (SELECT * FROM trades)
+SELECT cur.symbol, cur.trade_time, prev.trade_time AS prev_time, prev.quantity AS prev_quantity
+FROM t cur ASOF JOIN t prev
+  MATCH_CONDITION (cur.trade_time > prev.trade_time)
+  USING (symbol)
+ORDER BY cur.trade_time
+-- !query schema
+struct<symbol:string,trade_time:timestamp,prev_time:timestamp,prev_quantity:int>
+-- !query output
+AAPL	2026-06-29 10:00:11	2026-06-29 10:00:05	100
+
+
+-- !query
+WITH t AS (SELECT * FROM trades)
+SELECT *
+FROM t cur LEFT ASOF JOIN t prev
+  MATCH_CONDITION (cur.trade_time > prev.trade_time)
+  USING (symbol)
+ORDER BY cur.trade_time
+-- !query schema
+struct<symbol:string,trade_time:timestamp,quantity:int,trade_time:timestamp,quantity:int>
+-- !query output
+GOOG	2026-06-29 09:59:59	30	NULL	NULL
+AAPL	2026-06-29 10:00:05	100	NULL	NULL
+AAPL	2026-06-29 10:00:11	200	2026-06-29 10:00:05	100
+MSFT	2026-06-29 10:00:12	50	NULL	NULL
+
+
+-- !query
+WITH t AS (SELECT * FROM trades), u AS (SELECT * FROM t)
+SELECT cur.symbol, cur.trade_time, prev.trade_time AS prev_time
+FROM t cur LEFT ASOF JOIN u prev
+  MATCH_CONDITION (cur.trade_time > prev.trade_time)
+  USING (symbol)
+ORDER BY cur.trade_time
+-- !query schema
+struct<symbol:string,trade_time:timestamp,prev_time:timestamp>
+-- !query output
+GOOG	2026-06-29 09:59:59	NULL
+AAPL	2026-06-29 10:00:05	NULL
+AAPL	2026-06-29 10:00:11	2026-06-29 10:00:05
+MSFT	2026-06-29 10:00:12	NULL
+
+
+-- !query
+WITH d AS (SELECT * FROM deploys)
+SELECT cur.deploy_ts, seq, service, cur.version, prev.version AS prev_version
+FROM d cur LEFT ASOF JOIN d prev
+  MATCH_CONDITION (cur.deploy_ts > prev.deploy_ts)
+  USING (seq, service)
+ORDER BY cur.deploy_ts, seq
+-- !query schema
+struct<deploy_ts:timestamp,seq:int,service:string,version:string,prev_version:string>
+-- !query output
+2026-06-29 10:00:00	1	api	v1.0	NULL
+2026-06-29 10:00:00	2	api	v1.1	NULL
+2026-06-29 10:05:00	1	api	v1.2	v1.0
