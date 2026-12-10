@@ -21,6 +21,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, SinglePartition, UnknownPartitioning}
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.util.ArrayImplicits._
@@ -38,7 +39,8 @@ case class LocalTableScanExec(
     @transient stream: Option[SparkDataStream],
     // When true, the relation is scanned in a single partition, so this node reports a
     // `SinglePartition` output partitioning. Set by the `MarkSingleTaskExecution` optimizer rule.
-    useSingleTask: Boolean = false)
+    useSingleTask: Boolean = false,
+    normalization: Option[CharVarcharReadNormalization] = None)
   extends LeafExecNode
   with StreamSourceAwareSparkPlan
   with InputRDDCodegen {
@@ -50,8 +52,15 @@ case class LocalTableScanExec(
     if (rows.isEmpty) {
       Array.empty
     } else {
-      val proj = UnsafeProjection.create(output, output)
-      rows.map(r => proj(r).copy()).toArray
+      val raw = UnsafeProjection.create(output, output)
+      // LocalScan first materializes the raw rows, including their lazy getters. Only padding
+      // that cannot fail is scan-owned here; failable checks remain in the consuming Project.
+      val project = normalization.fold[InternalRow => InternalRow](raw) { norm =>
+        val pad = norm.rowProjection(output)
+        pad.initialize(0)
+        row => pad(raw(row))
+      }
+      rows.map(row => project(row).copy()).toArray
     }
   }
 
@@ -114,10 +123,10 @@ case class LocalTableScanExec(
   }
 
   override def executeTail(limit: Int): Array[InternalRow] = {
-    val taken: Seq[InternalRow] = unsafeRows.takeRight(limit).toImmutableArraySeq
-    longMetric("numOutputRows").add(taken.size)
+    val taken = unsafeRows.takeRight(limit)
+    longMetric("numOutputRows").add(taken.length)
     sendDriverMetrics()
-    taken.toArray
+    taken
   }
 
   // Input is already UnsafeRows.

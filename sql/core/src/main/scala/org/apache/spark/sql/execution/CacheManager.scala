@@ -274,7 +274,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         isSameName(name, catalogTable.identifier.nameParts, resolver) &&
           (includeTimeTravel || !isTimeTravelRelation(relation))
 
-      case DataSourceV2Relation(_, _, Some(catalog), Some(v2Ident), _, timeTravelSpec) =>
+      case DataSourceV2Relation(_, _, Some(catalog), Some(v2Ident), _, timeTravelSpec, _) =>
         val nameInCache = v2Ident.toQualifiedNameParts(catalog)
         isSameName(name, nameInCache, resolver) && (includeTimeTravel || timeTravelSpec.isEmpty)
 
@@ -468,6 +468,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     val hasReadMode = existsWithSubqueries(plan) {
       case r: LogicalRelation => r.charVarcharReadMode.isDefined
       case r: HiveTableRelation => r.charVarcharReadMode.isDefined
+      case r: DataSourceV2Relation => r.charVarcharReadMode.isDefined
       case _ => false
     }
     Option.when(hasReadMode) {
@@ -476,6 +477,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
           ApplyCharTypePadding.withReadModeAsProjection(r)
         case r: HiveTableRelation if r.charVarcharReadMode.isDefined =>
           ApplyCharTypePadding.withReadModeAsProjection(r)
+        case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
+          r.withReadModeAsProjection
       }
     }
   }
@@ -537,12 +540,12 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private def tryRefreshPlan(spark: SparkSession, plan: LogicalPlan): Option[LogicalPlan] = {
     try {
-      stripRootSubqueryAliases(plan) match {
+      ApplyCharTypePadding.stripV2TablePadding(stripRootSubqueryAliases(plan)) match {
         case r @ ExtractV2CatalogAndIdentifier(catalog, ident)
             if r.timeTravelSpec.isEmpty && !r.table.isInstanceOf[ChangelogTable] =>
           val table = CatalogV2Util.getTable(catalog, ident, options = r.options)
           if (r.table.id == table.id) {
-            Some(DataSourceV2Relation.create(table, Some(catalog), Some(ident), r.options))
+            Some(ApplyCharTypePadding.refreshedTableRead(r, table))
           } else {
             None
           }

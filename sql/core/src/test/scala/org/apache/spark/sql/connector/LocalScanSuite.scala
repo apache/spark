@@ -19,14 +19,18 @@ package org.apache.spark.sql.connector
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, SupportsRead, Table, TableCapability, TableInfo}
-import org.apache.spark.sql.connector.read.{LocalScan, Scan, ScanBuilder}
+import org.apache.spark.sql.connector.read.{LocalScan, Scan, ScanBuilder, SupportsPushDownRequiredColumns}
 import org.apache.spark.sql.execution.LocalTableScanExec
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
+import org.apache.spark.unsafe.types.UTF8String
 
 @DataSourceV2Test
 class LocalScanSuite extends SharedSparkSession {
@@ -52,6 +56,108 @@ class LocalScanSuite extends SharedSparkSession {
     }
     assert(localScan.length == 1)
     checkAnswer(df, TestLocalScanTable.data.map(Row(_)))
+  }
+
+  test("a non-pruning local scan keeps its complete positional row") {
+    val table = new TestLocalScanTable("positional") {
+      override def schema(): StructType = StructType.fromDDL("a INT, b INT")
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = () =>
+        new LocalScan {
+          override def readSchema(): StructType = StructType.fromDDL("A INT, B INT")
+          override def rows(): Array[InternalRow] = Array(InternalRow(11, 22))
+        }
+    }
+    for (flag <- Seq(false, true)) {
+      withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> flag.toString,
+          SQLConf.CASE_SENSITIVE.key -> "false") {
+        val df = Dataset.ofRows(spark, DataSourceV2Relation.create(table, None, None)).select("b")
+        checkAnswer(df, Row(22))
+        val local = df.queryExecution.executedPlan.collectFirst { case s: LocalTableScanExec => s }
+        // Connect can send the local rows directly. Their layout must always match local.output.
+        assert(local.map(_.output.map(_.name)).contains(Seq("a", "b")))
+      }
+    }
+  }
+
+  private def pruningTable(declared: String, reported: String, value: Any): Table =
+    new TestLocalScanTable("pruning") {
+      override def schema(): StructType = new StructType().add("n", declared)
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+        new SupportsPushDownRequiredColumns {
+          // This reader does not honor nested pruning and reports its own field order.
+          override def pruneColumns(required: StructType): Unit = ()
+          override def build(): Scan = new LocalScan {
+            override def readSchema(): StructType = new StructType().add("n", reported)
+            override def rows(): Array[InternalRow] = Array(InternalRow(value))
+          }
+        }
+    }
+
+  private def withCharRead(
+      inScan: Boolean,
+      standard: Boolean = false,
+      preserve: Boolean = false)(f: => Unit): Unit = {
+    withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+      // The test session excludes ConvertToLocalRelation; direct reads require ordinary rules.
+      SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard.toString,
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve.toString,
+      SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+      SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+      SQLConf.PLAN_CHANGE_VALIDATION.key -> "true")(f)
+  }
+
+  test("normalizing a pruned local scan tolerates a collated STRING beside a CHAR") {
+    val table = pruningTable("STRUCT<c: CHAR(2), s: STRING>",
+      "STRUCT<c: STRING, s: STRING COLLATE UTF8_LCASE>",
+      InternalRow(UTF8String.fromString("a"), UTF8String.fromString("Z")))
+    for (inScan <- Seq(false, true)) {
+      withCharRead(inScan) {
+        val df = Dataset.ofRows(spark, DataSourceV2Relation.create(table, None, None))
+        val query = df.selectExpr("n.c", "collation(n.s)")
+        val scan = query.queryExecution.sparkPlan.collectFirst {
+          case s: LocalTableScanExec => s
+        }.get
+        assert(scan.normalization.isEmpty)
+        checkAnswer(query, Row("a ", "SYSTEM.BUILTIN.UTF8_BINARY"))
+      }
+    }
+  }
+
+  test("a pruning reader's field order does not change whole normalized values") {
+    val declared = "STRUCT<a: CHAR(2), b: STRING>"
+    val reported = "STRUCT<b: STRING, a: STRING>"
+    val read = InternalRow(UTF8String.fromString("B"), UTF8String.fromString("A"))
+    val expected = Row("A ", "B")
+    val structs = new GenericArrayData(Array(read))
+    val ints = new GenericArrayData(Array(1))
+    val cases = Seq(
+      pruningTable(declared, reported, read) -> Row(expected),
+      pruningTable(s"ARRAY<$declared>", s"ARRAY<$reported>", structs) -> Row(Seq(expected)),
+      pruningTable(s"MAP<INT,$declared>", s"MAP<INT,$reported>",
+        new ArrayBasedMapData(ints, structs)) -> Row(Map(1 -> expected)),
+      pruningTable(s"MAP<$declared,INT>", s"MAP<$reported,INT>",
+        new ArrayBasedMapData(structs, ints)) -> Row(Map(expected -> 1)))
+    for (inScan <- Seq(false, true); (standard, preserve) <- Seq(
+        (false, false), (false, true), (true, false))) {
+      withCharRead(inScan, standard, preserve) {
+        cases.foreach { case (table, result) =>
+          val df = Dataset.ofRows(spark, DataSourceV2Relation.create(table, None, None))
+          // Both a bare nested read and a projected one keep the ordinary read projection.
+          assert(df.queryExecution.sparkPlan.collectFirst {
+            case s: LocalTableScanExec => s.normalization.isEmpty
+          }.contains(true))
+          checkAnswer(df, result)
+          checkAnswer(df.selectExpr("n AS v"), result)
+        }
+        val scalar = pruningTable("CHAR(2)", "STRING", UTF8String.fromString("A"))
+        val direct = Dataset.ofRows(spark, DataSourceV2Relation.create(scalar, None, None))
+        assert(direct.queryExecution.sparkPlan.collectFirst {
+          case s: LocalTableScanExec => s.normalization.isDefined
+        }.contains(inScan && !standard))
+        checkAnswer(direct, Row("A "))
+      }
+    }
   }
 }
 

@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.SchemaRequiredDataSource
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, InMemoryPartitionTableCatalog}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, InMemoryPartitionTableCatalog, InMemoryTable}
 import org.apache.spark.sql.execution.datasources.{ApplyCharTypePadding, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.{
   DataSourceV2Relation, DataSourceV2ScanRelation, PushDownUtils
@@ -4461,7 +4461,14 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
     }
   }
 
+  // Whether the scan normalizes the CHAR/VARCHAR values it returns, see
+  // DSV2CharVarcharScanTestSuite.
+  protected def readSideInScan: Boolean = false
+
   private def withPrunedV2CharRelation(body: (DataFrame, DataSourceV2Relation) => Unit): Unit = {
+    // A scan that normalizes the values keeps the raw types of the relation, which it normalizes
+    // by, instead of cleaning them for a projection above it.
+    assume(!readSideInScan, "the relation keeps its raw types for the scan that normalizes")
     withTable("std_v2_prune") {
       sql(s"CREATE TABLE std_v2_prune (c CHAR(5), extra INT) USING $format")
       sql("INSERT INTO std_v2_prune VALUES ('ab', 1)")
@@ -4550,6 +4557,75 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         assert(CharVarcharUtils.getRawType(attrsFromCharReadSchema(rel).head.metadata).isDefined,
           "toOutputAttrs must keep the marker on a still-stamped relation")
         assertPrunedScanCharMarker(df, expectMarker = true)
+      }
+    }
+  }
+}
+
+/**
+ * Runs the DSv2 tests with the scan that normalizes the CHAR and VARCHAR values it returns, see
+ * spark.sql.charVarchar.readSideInScan.enabled.
+ */
+@DataSourceV2Test
+class DSV2CharVarcharScanTestSuite extends DSV2CharVarcharTestSuite {
+  override protected def readSideInScan: Boolean = true
+
+  protected override def sparkConf = {
+    super.sparkConf.set(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key, "true")
+  }
+
+  test("V2 read-side padding exposes the same nested schema as its projection") {
+    val nested = StructType(Seq(
+      StructField("c", CharType(2), nullable = false).withComment("stored CHAR"),
+      StructField("i", IntegerType, nullable = false).withComment("stored integer")))
+    val schema = new StructType().add("s", nested).add("a", ArrayType(nested))
+      .add("m", MapType(nested, nested)).add("c", CharType(2), nullable = false)
+    val table = new InMemoryTable("t", schema, Array.empty, java.util.Collections.emptyMap())
+    for ((standard, preserve) <- Seq((false, false), (false, true), (true, false))) {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard.toString,
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve.toString,
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        def analyze(inScan: Boolean): LogicalPlan = {
+          withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString) {
+            val relation = DataSourceV2Relation.create(table, None, None)
+            Dataset.ofRows(spark, relation).queryExecution.analyzed
+          }
+        }
+        val padded = analyze(inScan = false)
+        val read = analyze(inScan = true)
+        assert(read.schema == padded.schema)
+        val field = read.schema("s").dataType.asInstanceOf[StructType]("c")
+        assert(field.nullable && field.getComment().isEmpty)
+
+        val source = read.collectFirst { case r: DataSourceV2Relation => r }.get
+        val stored = source.schema("s").dataType.asInstanceOf[StructType]("c")
+        assert(!stored.nullable && stored.getComment().contains("stored CHAR"))
+      }
+    }
+  }
+
+  test("V2 read-side padding preserves the tagged relation's plan ID") {
+    val schema = new StructType().add("c", CharType(2))
+    val table = new InMemoryTable("t", schema, Array.empty, java.util.Collections.emptyMap())
+    for (inScan <- Seq(false, true)) {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+        val relation = DataSourceV2Relation.create(table, None, None)
+        relation.setTagValue(LogicalPlan.PLAN_ID_TAG, 17L)
+        val read = ApplyCharTypePadding(relation)
+        assert(read.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(17L))
+        val raw = ApplyCharTypePadding.stripV2TablePadding(read).asInstanceOf[DataSourceV2Relation]
+        if (inScan) {
+          assert(read eq raw)
+          assert(raw.withReadModeAsProjection.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(17L))
+        } else {
+          assert(read.isInstanceOf[Project])
+        }
+        val refreshed = ApplyCharTypePadding.refreshedTableRead(raw, table)
+        assert(refreshed.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(17L))
       }
     }
   }

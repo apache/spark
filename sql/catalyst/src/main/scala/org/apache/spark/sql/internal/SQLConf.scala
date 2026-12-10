@@ -9204,22 +9204,25 @@ object SQLConf {
         "also normalize a direct read of table columns, including partition columns, when no " +
         "column is selected twice. An optional filter runs before normalization. It may use " +
         "literals and scalar columns that the read mode does not normalize, with comparisons, " +
-        "IS NULL, IS NOT NULL, AND, OR or NOT that cannot raise an error. This requires an " +
-        "empty spark.sql.optimizer.excludedRules, no optimizer, planner, columnar or adaptive " +
-        "query execution extensions, and no spark.experimental extra optimizations or " +
-        "strategies. Other Hive queries keep the projection during optimization and execution " +
-        "to preserve when checks run. Other relations keep the projection. Before Spark " +
-        "filters a row returned by a normalizing legacy " +
+        "IS NULL, IS NOT NULL, AND, OR or NOT that cannot raise an error. DSv2 batch scans can " +
+        "normalize unfiltered direct reads of whole rows of strings, binary values, and JVM " +
+        "primitive types in source order. Only native row-only DSv2 batch scans run length " +
+        "checks in the scan. Scan-side normalization for Hive and DSv2 requires an empty " +
+        "spark.sql.optimizer.excludedRules, no optimizer, planner, columnar or adaptive query " +
+        "execution extensions, and no spark.experimental extra optimizations or strategies. " +
+        "Other Hive and DSv2 reads keep the projection during optimization and execution to " +
+        "preserve the order of decoding and checking values. Other relations keep the " +
+        "projection. Before Spark filters a row returned by a normalizing legacy " +
         "source scan, the scan copies all its output columns (all table columns for TableScan) " +
         "and normalizes the CHAR/VARCHAR columns the query reads. Even on a row the filter " +
         "rejects, a standard length check can raise EXCEED_LIMIT_LENGTH or padding map keys " +
-        "can raise DUPLICATED_MAP_KEY. The built-in Parquet and ORC scans can return batches " +
-        "when only top-level values need normalization. " +
+        "can raise DUPLICATED_MAP_KEY. The built-in V1 Parquet and ORC scans can return " +
+        "batches when only top-level values need normalization. " +
         "Batch values are normalized on access. Under standard semantics, " +
         "an overlength value in a row rejected by a filter on another column may go unread. " +
         "Whether it raises a length error depends on the physical plan, including whole-stage " +
-        "code generation. A batch scan can offer storage filters on columns it does not " +
-        "normalize. The scan returns rows when it normalizes nested values, or, under standard " +
+        "code generation. A V1 batch scan can offer storage filters on columns it does not " +
+        "normalize. A V1 file scan returns rows for nested normalization or, under standard " +
         "semantics, when it must evaluate filters before the length checks or whole-stage code " +
         "generation is not planned for the filter above it, for example when whole-stage code " +
         "generation is off or the filter holds an expression without code generation. In a row " +
