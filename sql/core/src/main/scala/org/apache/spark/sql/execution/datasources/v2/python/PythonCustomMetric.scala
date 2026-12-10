@@ -39,7 +39,9 @@ class PythonCustomTaskMetric(
 
 
 object PythonCustomMetric {
-  val pythonMetrics: Map[String, SQLMetric] = {
+  // Creates new metrics on every call. Each reader or writer must have its own metrics, as it
+  // reports their values as the values of its task.
+  def newPythonMetrics(): Map[String, SQLMetric] = {
     // Dummy SQLMetrics. The result is manually reported via DSv2 interface
     // via passing the value to `CustomTaskMetric`. Note that `pythonOtherMetricsDesc`
     // is not used when it is reported. It is to reuse existing Python runner.
