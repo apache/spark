@@ -71,10 +71,16 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     val target = AttributeReference("target", renamedType)()
     val expressionId = NamedExpression.newExprId
     var aliasesCreated = 0
-    val projected = InsertionResolution.resolveByNameColumn(input, target, (child, name) => {
-      aliasesCreated += 1
-      Alias(child, name)(exprId = expressionId)
-    })
+    val projected = InsertionResolution.resolveByNameColumn(
+      input,
+      target,
+      (child, name) => {
+        aliasesCreated += 1
+        Alias(child, name)(exprId = expressionId)
+      },
+      "t",
+      caseSensitiveResolution,
+      resolveDifferentArityByPosition = false)
     assert(aliasesCreated == 1)
     assert(projected.exprId == expressionId)
     assert(projected.name == target.name)
@@ -185,6 +191,49 @@ class AnalysisSuite extends AnalysisTest with Matchers {
           condition = "INVALID_PARTITION_OPERATION.PARTITION_MANAGEMENT_IS_UNSUPPORTED",
           parameters = Map("name" -> ("CUSTOM_STRING:" + target.name)))
     }
+  }
+
+  test("not-found search paths preserve the analyzer's error formatter") {
+    val analyzer = new Analyzer(SimpleAnalyzer.catalogManager) {
+      override def toSQLId(names: Seq[String]): String = "CUSTOM_PATH:" + names.mkString(".")
+    }
+    val manager = analyzer.catalogManager
+    val catalogPath = manager.currentCatalog.name() +: manager.currentNamespace.toSeq
+    val queryPath = manager.sqlResolutionPathEntries(catalogPath.head, catalogPath.tail)
+      .map(entry => "CUSTOM_PATH:" + entry.mkString("."))
+    val ddlPath = Seq("CUSTOM_PATH:system.session", "CUSTOM_PATH:" + catalogPath.mkString("."))
+
+    def checkTarget(target: LogicalPlan, relationName: String, path: Seq[String]): Unit = {
+      checkError(
+        exception = intercept[AnalysisException](analyzer.checkAnalysis(target)),
+        condition = "TABLE_OR_VIEW_NOT_FOUND",
+        parameters = Map(
+          "relationName" -> relationName,
+          "searchPath" -> path.mkString("[", ", ", "]")))
+    }
+
+    checkTarget(UnresolvedTable(Seq("missing"), "ALTER TABLE"), "`missing`", ddlPath)
+    checkTarget(
+      UnresolvedTableOrView(
+        Seq("missing"),
+        "DESCRIBE TABLE",
+        allowTempView = true,
+        tableNotFoundSearchPathMode = UnresolvedTableOrViewSearchPathMode.QueryLike),
+      "`missing`",
+      queryPath)
+    checkTarget(
+      UnresolvedRelation(Seq("system", "session", "missing")),
+      "`system`.`session`.`missing`",
+      Seq("CUSTOM_PATH:system.session"))
+  }
+
+  test("temporary-view not-found paths do not evaluate the catalog path") {
+    val path = NotFoundErrorSearchPath.forUnresolvedRelation(
+      catalogManager = SimpleAnalyzer.catalogManager,
+      multipartIdentifier = Seq("system", "session", "missing"),
+      catalogPath = fail("The temporary-view path does not need the current catalog"),
+      errors = QueryCompilationErrors)
+    assert(path == Seq("`system`.`session`"))
   }
 
   test("resolve a table specification without changing option evaluation or other fields") {
@@ -2271,10 +2320,9 @@ case class PreprocessedNamedQuery(sql: String, args: Map[String, Literal]) {
       name -> literal.sql
     }
 
-    val (substituted, _, _) = paramSubstitutor.substitute(
+    paramSubstitutor.substitute(
       sql,
-      namedParams = namedParams)
-    substituted
+      namedParams = namedParams).sqlText
   }
 }
 
@@ -2296,9 +2344,8 @@ case class PreprocessedPositionalQuery(sql: String, args: Seq[Literal]) {
     // Convert Literal args to String values for substitution
     val positionalParams = args.map(_.sql).toList
 
-    val (substituted, _, _) = paramSubstitutor.substitute(
+    paramSubstitutor.substitute(
       sql,
-      positionalParams = positionalParams)
-    substituted
+      positionalParams = positionalParams).sqlText
   }
 }

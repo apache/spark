@@ -70,6 +70,20 @@ private[spark] object Python {
     .booleanConf
     .createWithDefault(false)
 
+  val PYTHON_ISOLATED_SESSION_GLOBAL_PY_FILES_ENABLED =
+    ConfigBuilder("spark.python.isolatedSession.globalPyFiles.enabled")
+      .internal()
+      .doc("When true, the Python workers of a session with artifact isolation, as in Spark " +
+        "Connect and in Scala and Java applications whose sessions don't enable Hive support, " +
+        "can also import the Python files that the application was started with (--py-files " +
+        "or spark.submit.pyFiles), after the session's own Python files. Set to false when " +
+        "starting the application to restore the previous behavior. The core migration guide " +
+        "lists the deployments that this applies to and its cost.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val PYTHON_UNIX_DOMAIN_SOCKET_ENABLED = ConfigBuilder("spark.python.unix.domain.socket.enabled")
     .doc("When set to true, the Python driver uses a Unix domain socket for operations like " +
       "creating or collecting a DataFrame from local data, using accumulators, and executing " +
@@ -165,7 +179,9 @@ private[spark] object Python {
         "while the main task thread reads output from the Python worker, allowing the two " +
         "directions to overlap. This can improve throughput for some workloads " +
         "(e.g., multi-column UDFs or compute-heavy UDFs like ML inference); for light, " +
-        "single-column UDFs the overhead of the extra thread may offset the gain.")
+        "single-column UDFs the overhead of the extra thread may offset the gain. " +
+        "Detailed Python UDF phase timings are not collected in this mode. " +
+        "pythonNumPipelinedTasks counts tasks using this mode.")
       .version("4.3.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

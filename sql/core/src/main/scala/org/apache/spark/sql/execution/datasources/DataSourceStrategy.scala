@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertIntoDir, I
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.PushableExpression
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, PushableExpression}
 import org.apache.spark.sql.classic.{SparkSession, Strategy}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, V1Table}
 import org.apache.spark.sql.connector.catalog.TableCapability._
@@ -269,7 +269,7 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       // 2. Return a new LogicalRelation with the updated HadoopFsRelation
       // This ensures the relation reflects any changes in data source options.
       // Otherwise, leave the cached table relation as is
-      case r @ LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _)
+      case r @ LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _, _)
         if !readFileSourceTableCacheIgnoreOptions &&
           (new CaseInsensitiveStringMap(fsRelation.options.asJava) !=
           new CaseInsensitiveStringMap(dsOptions.asJava)) =>
@@ -387,6 +387,8 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
 object DataSourceStrategy
   extends Strategy with Logging with CastSupport with PredicateHelper with SQLConfHelper {
 
+  // Keep the source kinds that support scan-side normalization in sync with
+  // ApplyCharTypePadding.isScanOwned, which omits the normalization projection for them.
   def apply(plan: LogicalPlan): Seq[execution.SparkPlan] = plan match {
     case PhysicalOperation(projects, filters, l @ LogicalRelationWithTable(t: CatalystScan, _)) =>
       pruneFilterProjectRaw(
@@ -411,6 +413,30 @@ object DataSourceStrategy
         filters,
         (a, _) => toCatalystRDD(l, a, t.buildScan(a.map(_.name).toArray))) :: Nil
 
+    // A TableScan returns every column and filters nothing, so the filters stay above the scan.
+    // The scan normalizes only the columns that the query references, as a pruned scan does.
+    case PhysicalOperation(projects, filters,
+                           l @ LogicalRelationWithTable(baseRelation: TableScan, _))
+        if l.charVarcharReadMode.isDefined =>
+      val required = AttributeSet(projects.flatMap(_.references) ++ filters.flatMap(_.references))
+      val normalization = l.charVarcharReadMode.flatMap { mode =>
+        CharVarcharReadNormalization.fromScanOutput(mode, l.output, l.output, required.contains)
+      }
+      val scan = RowDataSourceScanExec(
+        l.output,
+        l.output.toStructType,
+        Set.empty,
+        Set.empty,
+        PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
+        toCatalystRDD(l, baseRelation.buildScan()),
+        baseRelation,
+        l.stream,
+        None,
+        normalization)
+      val filtered = filters.reduceLeftOption(expressions.And)
+        .map(execution.FilterExec(_, scan)).getOrElse(scan)
+      (if (projects == l.output) filtered else execution.ProjectExec(projects, filtered)) :: Nil
+
     case l @ LogicalRelationWithTable(baseRelation: TableScan, _) =>
       RowDataSourceScanExec(
         l.output,
@@ -421,9 +447,20 @@ object DataSourceStrategy
         toCatalystRDD(l, baseRelation.buildScan()),
         baseRelation,
         l.stream,
+        None,
         None) :: Nil
 
     case _ => Nil
+  }
+
+  // The normalization of the CHAR/VARCHAR values that a scan of `columns` returns, which the
+  // scan applies to the rows the source returns.
+  private def scanNormalization(
+      relation: LogicalRelation,
+      columns: Seq[Attribute]): Option[CharVarcharReadNormalization] = {
+    relation.charVarcharReadMode.flatMap { mode =>
+      CharVarcharReadNormalization.fromOutput(mode, columns)
+    }
   }
 
   // Based on Public API.
@@ -446,8 +483,8 @@ object DataSourceStrategy
   //  1. A `Seq[Attribute]`, containing all required column attributes. Used to handle relation
   //     traits that support column pruning (e.g. `PrunedScan` and `PrunedFilteredScan`).
   //
-  //  2. A `Seq[Expression]`, containing all gathered Catalyst filter expressions, only used for
-  //     `CatalystScan`.
+  //  2. A `Seq[Expression]` for `CatalystScan`: predicates the source may evaluate on raw
+  //     values. A predicate that needs a normalized value stays above the scan.
   //
   //  3. A `Seq[Filter]`, containing all data source `Filter`s that are converted from (possibly a
   //     subset of) Catalyst filter expressions and can be handled by `relation`.  Used to handle
@@ -468,11 +505,27 @@ object DataSourceStrategy
       case a: AttributeReference => relation.attributeMap(a) // Match original case of attributes.
     }}
 
-    val (unhandledPredicates, pushedFilters, handledFilters) =
-      selectFilters(relation.relation, candidatePredicates)
+    val normalizedOutput = AttributeSet(CharVarcharReadNormalization.normalizedAttributes(
+      CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output),
+      relation.output))
+    def readsNormalized(p: Expression): Boolean = p.references.exists(normalizedOutput.contains)
+    // A source can reject NULLs on a top-level CHAR/VARCHAR column without reading its value.
+    // It must not compare raw values or use IS NULL to discard a non-null value before a check.
+    val scanPredicates = candidatePredicates.filter {
+      case expressions.IsNotNull(a: Attribute) if a.dataType.isInstanceOf[StringType] => true
+      case p => !readsNormalized(p)
+    }
+    val (unhandledScanPredicates, pushedFilters, handledFilters) =
+      selectFilters(relation.relation, scanPredicates)
 
-    // Combines all Catalyst filter `Expression`s that are either not convertible to data source
-    // `Filter`s or cannot be handled by `relation`.
+    // Keep filters the source cannot handle and all predicates on normalized columns. Even if
+    // the source handles IS NOT NULL, the scan must still read and check the non-null values.
+    val unhandledPredicates = if (normalizedOutput.isEmpty) {
+      unhandledScanPredicates
+    } else {
+      unhandledScanPredicates.filterNot(readsNormalized) ++
+        candidatePredicates.filter(readsNormalized)
+    }
     val filterCondition = unhandledPredicates.reduceLeftOption(expressions.And)
 
     if (projects.map(_.toAttribute) == projects &&
@@ -493,10 +546,11 @@ object DataSourceStrategy
         pushedFilters.toSet,
         handledFilters,
         PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
-        scanBuilder(requestedColumns, candidatePredicates, pushedFilters),
+        scanBuilder(requestedColumns, scanPredicates, pushedFilters),
         relation.relation,
         relation.stream,
-        relation.catalogTable.map(_.identifier))
+        relation.catalogTable.map(_.identifier),
+        scanNormalization(relation, requestedColumns))
       filterCondition.map(execution.FilterExec(_, scan)).getOrElse(scan)
     } else {
       // A set of column attributes that are only referenced by pushed down filters.  We can
@@ -517,10 +571,11 @@ object DataSourceStrategy
         pushedFilters.toSet,
         handledFilters,
         PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
-        scanBuilder(requestedColumns, candidatePredicates, pushedFilters),
+        scanBuilder(requestedColumns, scanPredicates, pushedFilters),
         relation.relation,
         relation.stream,
-        relation.catalogTable.map(_.identifier))
+        relation.catalogTable.map(_.identifier),
+        scanNormalization(relation, requestedColumns))
       execution.ProjectExec(
         projects, filterCondition.map(execution.FilterExec(_, scan)).getOrElse(scan))
     }

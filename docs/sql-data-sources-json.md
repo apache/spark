@@ -1,7 +1,6 @@
 ---
 layout: global
 title: JSON Files
-displayTitle: JSON Files
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -60,21 +59,6 @@ line must contain a separate, self-contained valid JSON object. For more informa
 For a regular multi-line JSON file, set the `multiLine` option to `true`.
 
 {% include_example json_dataset java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
-</div>
-
-<div data-lang="r"  markdown="1">
-Spark SQL can automatically infer the schema of a JSON dataset and load it as a DataFrame. using
-the `read.json()` function, which loads data from a directory of JSON files where each line of the
-files is a JSON object.
-
-Note that the file that is offered as _a json file_ is not a typical JSON file. Each
-line must contain a separate, self-contained valid JSON object. For more information, please see
-[JSON Lines text format, also called newline-delimited JSON](http://jsonlines.org/).
-
-For a regular multi-line JSON file, set a named parameter `multiLine` to `TRUE`.
-
-{% include_example json_dataset r/RSparkSQLExample.R %}
-
 </div>
 
 <div data-lang="SQL"  markdown="1">
@@ -217,6 +201,12 @@ Data source options of JSON can be set via:
     <td><code>singleVariantColumn</code></td>
     <td>(none)</td>
     <td>If specified, the entire JSON record is parsed and stored as a single column of <code>VariantType</code> with the given column name, instead of being split into individual fields.</td>
+    <td>read</td>
+  </tr>
+  <tr>
+    <td><code>variantPrimitivesAsString</code></td>
+    <td><code>false</code></td>
+    <td>When reading into a <code>VARIANT</code> (see <code>singleVariantColumn</code>, or a <code>VariantType</code> column in the schema), stores JSON numbers and booleans as strings holding their text exactly as written, instead of numeric or boolean values. For example, <code>1e2</code> is kept as the string <code>"1e2"</code> instead of the double <code>100.0</code>, and a number with more digits than a decimal can hold is kept as written instead of being rounded to a double. A number that is accepted only because <code>allowNumericLeadingZeros</code> is enabled is stored without its leading zeros, which the JSON parser drops (for example, <code>007</code> is stored as <code>"7"</code>). JSON nulls remain variant nulls. This option does not affect non-variant columns; see <code>primitivesAsString</code> for those. JSON built-in functions such as <code>from_json</code> also observe this option.</td>
     <td>read</td>
   </tr>
   <tr>

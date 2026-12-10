@@ -25,10 +25,9 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.python.EvalPythonExec.ArgumentMetadata
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StructType, UserDefinedType}
 import org.apache.spark.sql.types.DataType.equalsIgnoreCompatibleCollation
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -72,8 +71,9 @@ private[spark] class BatchIterator[T](iter: Iterator[T], batchSize: Int)
  *   <li> SQL_SCALAR_ARROW_ITER_UDF for Scalar Iterator Arrow UDF
  *   <li> SQL_SCALAR_PANDAS_UDF for Scalar Pandas UDF
  *   <li> SQL_SCALAR_PANDAS_ITER_UDF for Scalar Iterator Pandas UDF
- *   <li> SQL_ARROW_ELEMENTWISE_UDF for a row-at-a-time UDF lifted out of a higher-order function's
- *        lambda (see ExtractPythonUDFFromLambda)
+ *   <li> SQL_ARROW_ELEMENTWISE_UDF for an Arrow Optimized Python UDF lifted out of a
+ *        higher-order function's lambda (see ExtractPythonUDFFromLambda)
+ *   <li> SQL_BATCHED_ELEMENTWISE_UDF for a pickled Python UDF lifted out of such a lambda
  *   <li> SQL_SCALAR_PANDAS_ELEMENTWISE_UDF for a Scalar Pandas UDF lifted out of such a lambda
  *   <li> SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF for a Scalar Iterator Pandas UDF lifted out of one
  *   <li> SQL_SCALAR_ARROW_ELEMENTWISE_UDF for a Scalar Arrow UDF lifted out of such a lambda
@@ -86,26 +86,15 @@ case class ArrowEvalPythonExec(
     requiredChildOutput: Seq[Attribute],
     resultAttrs: Seq[Attribute],
     child: SparkPlan,
-    evalType: Int)(
-    val columnarInputEnabled: Boolean) extends EvalPythonExec with PythonSQLMetrics {
+    evalType: Int,
+    override val evalCondition: Option[Expression] = None)(
+    val columnarInputEnabled: Boolean) extends EvalPythonExec with PythonPhaseMetrics {
   if (!supportedPythonEvalTypes.contains(evalType)) {
     throw SparkException.internalError(s"Unexpected eval type $evalType")
   }
 
-  override protected def additionalMetrics: Map[String, SQLMetric] = {
-    if (evalType == PythonEvalType.SQL_ARROW_BATCHED_UDF &&
-        !conf.legacyPandasConversionUDF && conf.pythonUDFDetailedTimingEnabled) {
-      createPythonPhaseMetrics()
-    } else {
-      Map.empty
-    }
-  }
-
-  // SQL metrics are fixed with the plan; use that decision if the session setting changes later.
   private def pythonRunnerConfMap: Map[String, String] =
-    ArrowPythonRunner.getPythonRunnerConfMap(conf).updated(
-      SQLConf.PYTHON_UDF_DETAILED_TIMING_ENABLED.key,
-      pythonMetrics.contains("pythonNumTimingReports").toString)
+    ArrowPythonRunner.getPythonRunnerConfMap(conf)
 
   private[this] val jobArtifactUUID = JobArtifactSet.getCurrentJobArtifactState.map(_.uuid)
   private[this] val sessionUUID = {
@@ -133,7 +122,14 @@ case class ArrowEvalPythonExec(
   // carried over to its copies, so that any copy, including one that a rule makes
   // after the transitions are inserted, reads its child in the format the planner
   // prepared it for, even if the configuration changes before the plan is executed.
-  override def supportsColumnar: Boolean = columnarInputEnabled && child.supportsColumnar
+  // When a per-row evaluation condition is present (see `EvalOnlyWhen`), the row
+  // path is used so that the condition can skip rows, so columnar input is off.
+  // The columnar writer sends an entire reader batch, even when re-encoding its values.
+  // Widened CHAR values can exceed the configured byte limit; use the bounded row writer.
+  private lazy val readsNormalizedBatches = FileSourceScanExec.mayForwardNormalizedBatch(child)
+  override def supportsColumnar: Boolean =
+    columnarInputEnabled && evalCondition.isEmpty && child.supportsColumnar &&
+      !readsNormalizedBatches
 
   override def supportsRowBased: Boolean = !supportsColumnar || requiredChildOutput.nonEmpty
 
@@ -210,6 +206,7 @@ case class ArrowEvalPythonExec(
     Array(
       PythonEvalType.SQL_ARROW_BATCHED_UDF,
       PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF,
+      PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_ARROW_ELEMENTWISE_UDF,

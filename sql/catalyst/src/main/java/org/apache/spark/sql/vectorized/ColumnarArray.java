@@ -58,7 +58,11 @@ public final class ColumnarArray extends ArrayData {
    * @return The UnsafeArrayData with the null bits set
    */
   private UnsafeArrayData setNullBits(UnsafeArrayData arrayData) {
-    if (data.hasNull()) {
+    if (data.getClass() == ArrowColumnVector.class
+        ? ((ArrowColumnVector) data).hasNull(offset, length) : data.hasNull()) {
+      ColumnVector data = this.data;
+      int offset = this.offset;
+      int length = this.length;
       for (int i = 0; i < length; i++) {
         if (data.isNullAt(offset + i)) {
           arrayData.setNullAt(i);

@@ -44,6 +44,7 @@ object PythonUDF {
     // UDF; only the Python worker treats them element-wise. One eval type per lifted flavor keeps
     // the worker's pandas- vs. Arrow-shaped batching and the iterator contract distinct.
     PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF,
+    PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF,
     PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF,
     PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF,
     PythonEvalType.SQL_SCALAR_ARROW_ELEMENTWISE_UDF,
@@ -143,14 +144,18 @@ object PythonUDF {
 
   /**
    * The eval type a rewritable UDF runs under once lifted out of the lambda. Each maps to the
-   * element-wise flavor that preserves its worker contract: the row-at-a-time types share the one
-   * pickle-based element-wise path, while each vectorized scalar type keeps its own pandas- vs.
-   * Arrow-shaped batching and iterator behavior. An already-lifted element-wise type maps to itself
-   * (re-lifting for a nested lambda keeps the flavor and only bumps the nesting depth). `evalType`
-   * must satisfy [[isElementwiseRewritableEvalType]].
+   * element-wise flavor that preserves its worker contract: a pickled and an Arrow-optimized
+   * row-at-a-time UDF each keep their own type conversion semantics (the pickled one coerces a
+   * result of the wrong type to NULL, the Arrow-optimized one follows Arrow's casting rules and
+   * the legacy pandas conversion setting), while each vectorized scalar type keeps its own pandas-
+   * vs. Arrow-shaped batching and iterator behavior. An already-lifted element-wise type maps to
+   * itself (re-lifting for a nested lambda keeps the flavor and only bumps the nesting depth).
+   * `evalType` must satisfy [[isElementwiseRewritableEvalType]].
    */
   def liftedElementwiseEvalType(evalType: Int): Int = evalType match {
-    case PythonEvalType.SQL_BATCHED_UDF | PythonEvalType.SQL_ARROW_BATCHED_UDF =>
+    case PythonEvalType.SQL_BATCHED_UDF =>
+      PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF
+    case PythonEvalType.SQL_ARROW_BATCHED_UDF =>
       PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF
     case PythonEvalType.SQL_SCALAR_PANDAS_UDF =>
       PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF
