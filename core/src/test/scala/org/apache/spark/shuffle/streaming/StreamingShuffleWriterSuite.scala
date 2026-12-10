@@ -449,4 +449,39 @@ class StreamingShuffleWriterSuite
       }
     }
   }
+
+  test("write exits final termination-ack wait on cooperative task kill without thread interrupt") {
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val writer = newWriter(sc, context, numPartitions = 1)
+        bindMockClient(writer, 0)(_ => ())
+
+        val writeError = new java.util.concurrent.CompletableFuture[Throwable]()
+        val writeThread = new Thread(() => {
+          try {
+            writer.write(Iterator((0, 10)))
+            writeError.complete(null)
+          } catch {
+            case t: Throwable => writeError.complete(t)
+          }
+        })
+        writeThread.setDaemon(true)
+        writeThread.start()
+
+        eventually(Timeout(5.seconds)) {
+          writer.shards(0).lastSentSequenceNum.get() should be(1L)
+        }
+        // Mark the task context interrupted cooperatively without interrupting writeThread.
+        context.markInterrupted("cancelled cooperatively")
+
+        val caught = writeError.get(5, java.util.concurrent.TimeUnit.SECONDS)
+        caught shouldBe a[TaskKilledException]
+        caught.asInstanceOf[TaskKilledException].reason should be("cancelled cooperatively")
+        writeThread.join(5000L)
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
 }

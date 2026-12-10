@@ -571,22 +571,41 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
   private def getVersionedAvailableLocations(
       shuffleId: Int,
       logMissing: Boolean = true): Option[VersionedShuffleLocationResponse] = {
-    val shuffleInfo = shuffleInfos.get(shuffleId)
-    if (shuffleInfo == null) {
+    if (!shuffleInfos.containsKey(shuffleId)) {
       if (logMissing) {
         logMissingShuffleForAvailableLocations(shuffleId)
       }
       return None
     }
-    val state = taskLocations.get(shuffleId)
-    val (shuffleTaskLocationMap, version) = if (state == null) {
-      (Map.empty[Long, StreamingShuffleTaskLocation], 0L)
+    // Capture locations and version together under taskLocations's per-key bucket lock so a
+    // racing writer registration cannot advance the returned version ahead of its map snapshot.
+    var snapshot: Option[VersionedShuffleLocationResponse] = null
+    taskLocations.computeIfPresent(
+      shuffleId,
+      (_: Int, state: ShuffleLocationsState) => {
+        val info = shuffleInfos.get(shuffleId)
+        if (info != null) {
+          snapshot = Some(VersionedShuffleLocationResponse(
+            ShuffleLocationResponse(state.locations.asScala.toMap, info.numMaps),
+            state.version.get()))
+        }
+        state
+      })
+    if (snapshot != null) {
+      snapshot
     } else {
-      (state.locations.asScala.toMap, state.version.get())
+      val shuffleInfo = shuffleInfos.get(shuffleId)
+      if (shuffleInfo == null) {
+        if (logMissing) {
+          logMissingShuffleForAvailableLocations(shuffleId)
+        }
+        None
+      } else {
+        Some(VersionedShuffleLocationResponse(
+          ShuffleLocationResponse(Map.empty, shuffleInfo.numMaps),
+          0L))
+      }
     }
-    Some(VersionedShuffleLocationResponse(
-      ShuffleLocationResponse(shuffleTaskLocationMap, shuffleInfo.numMaps),
-      version))
   }
 
   override def getAvailableShuffleWriterTaskLocations(
@@ -715,9 +734,14 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
 
   // Bounded per-executor cache of the newest writer-location snapshot per shuffleId so lagging
   // or later-scheduled readers on the same executor catch up from memory without extra RPCs.
-  private val latestSnapshots = new ConcurrentHashMap[Int, VersionedShuffleLocationResponse]()
-  private val cachedShuffleOrder = new ConcurrentLinkedQueue[Integer]()
-  private val cachedShuffleCount = new AtomicLong(0L)
+  private val snapshotCacheLock = new Object
+  private val latestSnapshots =
+    new java.util.LinkedHashMap[Int, VersionedShuffleLocationResponse](16, 0.75f, false) {
+      override def removeEldestEntry(
+          eldest: java.util.Map.Entry[Int, VersionedShuffleLocationResponse]): Boolean = {
+        size() > maxCachedShuffles
+      }
+    }
 
   // Coalesce concurrent reader waits on the same executor for the same (shuffleId, afterVersion)
   // into a single in-flight RPC to the driver.
@@ -725,34 +749,28 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
     (Int, Long),
     CompletableFuture[Option[VersionedShuffleLocationResponse]]]()
 
+  private[spark] def numCachedShuffles: Int = snapshotCacheLock.synchronized {
+    latestSnapshots.size()
+  }
+
+  private def getCachedSnapshot(shuffleId: Int): VersionedShuffleLocationResponse = {
+    snapshotCacheLock.synchronized {
+      latestSnapshots.get(shuffleId)
+    }
+  }
+
   private def cacheSnapshot(shuffleId: Int, snapshot: VersionedShuffleLocationResponse): Unit = {
-    var addedNewKey = false
-    latestSnapshots.compute(
-      shuffleId,
-      (_: Int, prev: VersionedShuffleLocationResponse) => {
-        if (prev == null) {
-          addedNewKey = true
-          snapshot
-        } else if (snapshot.version >= prev.version) {
-          snapshot
-        } else {
-          prev
-        }
-      })
-    if (addedNewKey) {
-      cachedShuffleOrder.offer(shuffleId)
-      if (cachedShuffleCount.incrementAndGet() > maxCachedShuffles) {
-        val evicted = cachedShuffleOrder.poll()
-        if (evicted != null && latestSnapshots.remove(evicted) != null) {
-          cachedShuffleCount.decrementAndGet()
-        }
+    snapshotCacheLock.synchronized {
+      val prev = latestSnapshots.get(shuffleId)
+      if (prev == null || snapshot.version >= prev.version) {
+        latestSnapshots.put(shuffleId, snapshot)
       }
     }
   }
 
   private def evictSnapshot(shuffleId: Int): Unit = {
-    if (latestSnapshots.remove(shuffleId) != null) {
-      cachedShuffleCount.decrementAndGet()
+    snapshotCacheLock.synchronized {
+      latestSnapshots.remove(shuffleId)
     }
   }
 
@@ -761,9 +779,9 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
   }
 
   override def stop(): Unit = {
-    latestSnapshots.clear()
-    cachedShuffleOrder.clear()
-    cachedShuffleCount.set(0L)
+    snapshotCacheLock.synchronized {
+      latestSnapshots.clear()
+    }
   }
 
   override def registerShuffleWriterTask(
@@ -798,10 +816,10 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
       shuffleId: Int,
       afterVersion: Long,
       timeoutMs: Long): Option[VersionedShuffleLocationResponse] = {
-    val cached = latestSnapshots.get(shuffleId)
+    val cached = getCachedSnapshot(shuffleId)
     if (cached != null &&
         (cached.version > afterVersion ||
-          cached.response.shuffleTaskLocations.size >= cached.response.numShuffleWriterTasks)) {
+          (cached.response.numShuffleWriterTasks == 0 && afterVersion <= 0L))) {
       return Some(cached)
     }
     val targetAfterVersion = if (cached != null) math.max(afterVersion, cached.version) else {
