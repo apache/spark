@@ -670,11 +670,13 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       enforceFullOutput: Boolean,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Option[NamedExpression] = {
     val nullCheckedInput = checkNullability(input, expected, conf, colPath)
-    // `struct` is only evaluated when `nullCheckedInput` is non-null (guarded by `If(IsNull(...))`
-    // below), so wrap it in `KnownNotNull` whenever `inputType` has a NOT NULL field to preserve
-    // that field's non-nullability through `GetStructField` (including under LEGACY policy).
+    // Under LEGACY store assignment policy, `requiresNullChecks` skips `AssertNotNull`, which
+    // would otherwise downgrade a NOT NULL field inside a nullable struct to nullable via
+    // `GetStructField`. Since `struct` is only evaluated in the non-null branch of
+    // `If(IsNull(nullCheckedInput), ...)`, wrap `nullCheckedInput` in `KnownNotNull` there.
     val structInput =
-      if (nullCheckedInput.nullable && inputType.fields.exists(!_.nullable)) {
+      if (conf.storeAssignmentPolicy == StoreAssignmentPolicy.LEGACY &&
+          nullCheckedInput.nullable && inputType.fields.exists(!_.nullable)) {
         KnownNotNull(nullCheckedInput)
       } else {
         nullCheckedInput
