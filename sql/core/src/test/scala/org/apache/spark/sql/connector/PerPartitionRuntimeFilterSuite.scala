@@ -1037,6 +1037,34 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
     }
   }
 
+  test("SPARK-62757: each per-partition bloom filter with an expected false positive " +
+      "probability gets the number of hash functions of its share of the expected items, even " +
+      "over the max number of items") {
+    createTables()
+    withSQLConf(
+        CBO_ENABLED.key -> "false",
+        RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "300",
+        RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "100",
+        RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.01",
+        LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "3") {
+      withoutGlobalBloomFilter("dim") {
+        val df = join()
+        df.collect()
+        val bloomFilters = storageFilterScans(df.queryExecution.executedPlan)
+          .flatMap(_.bloomFilterAggregate.toSeq.flatMap(_.collect {
+            case a: BaseAggregateExec => a
+          }))
+          .flatMap(_.aggregateExpressions.flatMap(_.collect {
+            case b: BloomFilterAggregate => b.createAggregationBuffer()
+          }))
+          .distinct
+        val numBits = BloomFilter.optimalNumOfBits(200L, 0.01)
+        assert(bloomFilters == Seq(BloomFilter.create(200L, numBits)),
+          "twice the 300 expected items over 3 keys")
+      }
+    }
+  }
+
   test("the scan reads without the bloom filters when the creation side has too few partition " +
       "keys for the size threshold") {
     // The creation side is 4 times the threshold, but `dim` has only 3 partition keys. So a share

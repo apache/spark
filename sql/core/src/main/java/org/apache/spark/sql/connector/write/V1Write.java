@@ -26,6 +26,11 @@ import org.apache.spark.sql.sources.InsertableRelation;
  * <p>
  * Tables that have {@link TableCapability#V1_BATCH_WRITE} in the list of their capabilities
  * must build {@link V1Write}.
+ * <p>
+ * Commands that write through this interface return {@code numOutputRows} minus
+ * {@code numCopiedRows} (existing rows that the write rewrote) as their inserted rows, or -1 if
+ * {@code numOutputRows} is not a supported metric or is less than {@code numCopiedRows}.
+ * Unreported metrics count as 0.
  *
  * @since 3.2.0
  */

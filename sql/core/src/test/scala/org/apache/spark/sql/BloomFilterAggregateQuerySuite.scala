@@ -122,7 +122,7 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
               condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
               parameters = Map(
                 "exprName" -> "estimatedNumItems",
-                "valueRange" -> "[0, positive]",
+                "valueRange" -> s"(0, ${Long.MaxValue}]",
                 "currentValue" -> toSQLValue(numEstimatedItems, LongType),
                 "sqlExpr" -> (s""""bloom_filter_agg(col, CAST($numEstimatedItems AS BIGINT), """ +
                   s"""CAST($numBits AS BIGINT))"""")),
@@ -147,7 +147,7 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
               condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
               parameters = Map(
                 "exprName" -> "numBits",
-                "valueRange" -> "[0, positive]",
+                "valueRange" -> s"(0, ${Long.MaxValue}]",
                 "currentValue" -> toSQLValue(numBits, LongType),
                 "sqlExpr" -> (s""""bloom_filter_agg(col, CAST($numEstimatedItems AS BIGINT), """ +
                   s"""CAST($numBits AS BIGINT))"""")),
