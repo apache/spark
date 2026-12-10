@@ -156,19 +156,12 @@ class FileCastCoercionSuite extends AnalysisTest {
     }
   }
 
-  test("the function forms string(f) and binary(f) read, as the casts they stand for") {
+  test("the function forms string(f) and binary(f) do not read") {
+    // FunctionRegistry.castAlias builds a cast without the user tag, so the rule leaves it.
     Seq(StringType, BinaryType).foreach { to =>
       val cast = Cast(external, to, evalMode = EvalMode.ANSI)
-      cast.setTagValue(Cast.FUNCTION_CAST, ())
-      checkAnalysis(
-        project(cast),
-        rewritten(external, to, EvalMode.ANSI, failOnError = true))
+      assert(FileCastCoercion(cast) eq cast)
     }
-    // The function cast of a value that is not a FILE is not changed.
-    val s = AttributeReference("s", StringType)()
-    val cast = Cast(s, BinaryType, evalMode = EvalMode.ANSI)
-    cast.setTagValue(Cast.FUNCTION_CAST, ())
-    assert(FileCastCoercion(cast) eq cast)
   }
 
   test("a literal is not touched") {

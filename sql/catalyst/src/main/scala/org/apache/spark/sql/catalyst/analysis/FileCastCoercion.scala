@@ -25,9 +25,8 @@ import org.apache.spark.sql.types.{BinaryType, FileType, StringType}
  * Gives a cast of a FILE to BINARY or STRING its meaning, which is to read the bytes of the file.
  * [[Cast]] itself does not accept a FILE as its input, as a cast that the analyzer inserts, for
  * implicit type coercion or store assignment, must never read a file. So a cast that the user
- * wrote, with `CAST`, `TRY_CAST`, `Column.cast` (it has the tag [[Cast.USER_SPECIFIED_CAST]]), or
- * the functions `string(expr)` and `binary(expr)` (the tag [[Cast.FUNCTION_CAST]]), is rewritten
- * to a cast of the bytes:
+ * wrote, with `CAST`, `TRY_CAST`, `::` or `Column.cast` (it has the tag
+ * [[Cast.USER_SPECIFIED_CAST]]), is rewritten to a cast of the bytes:
  *
  * {{{
  *   CAST(f AS STRING)  ==>  CAST(LoadFileContent(f) AS STRING)
@@ -38,7 +37,8 @@ import org.apache.spark.sql.types.{BinaryType, FileType, StringType}
  * does, so it does not check that they are UTF-8.
  *
  * Only a FILE that is the value to cast itself is rewritten. A FILE inside an array, struct or
- * map is not, and the cast of such a value keeps failing.
+ * map is not, and the cast of such a value keeps failing. The functions `string(expr)` and
+ * `binary(expr)` build a cast without that tag, so they keep failing for a FILE too.
  */
 object FileCastCoercion {
 
@@ -54,8 +54,7 @@ object FileCastCoercion {
   }
 
   private def isUserSpecified(cast: Cast): Boolean =
-    cast.containsTag(Cast.USER_SPECIFIED_CAST) || cast.containsTag(Cast.RECOLORED_USER_CAST) ||
-      cast.containsTag(Cast.FUNCTION_CAST)
+    cast.containsTag(Cast.USER_SPECIFIED_CAST) || cast.containsTag(Cast.RECOLORED_USER_CAST)
 }
 
 /**

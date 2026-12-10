@@ -769,7 +769,11 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
             "SELECT CASE WHEN id = 1 THEN f ELSE 'x' END FROM files" ->
               "CASE WHEN id = 1 THEN f ELSE 'x' END",
             "SELECT upper(f) FROM files" ->
-              "upper(f)")
+              "upper(f)",
+            "SELECT string(f) FROM files" ->
+              "string(f)",
+            "SELECT binary(f) FROM files" ->
+              "binary(f)")
           val queries = Seq(
             ("SELECT concat(f, 'x') FROM files", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
               Map("inputSql" -> "\"f\"", "inputType" -> file, "paramIndex" -> "first",
@@ -794,6 +798,11 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
             ("SELECT upper(f) FROM files", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
               Map("inputSql" -> "\"f\"", "inputType" -> file, "paramIndex" -> "first",
                 "requiredType" -> "\"STRING\"", "sqlExpr" -> "\"upper(f)\"")),
+            // The functions that are named like a type are not a cast that the user wrote.
+            ("SELECT string(f) FROM files", "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+              Map("sqlExpr" -> "\"f\"", "srcType" -> file, "targetType" -> "\"STRING\"")),
+            ("SELECT binary(f) FROM files", "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+              Map("sqlExpr" -> "\"f\"", "srcType" -> file, "targetType" -> "\"BINARY\"")),
             ("INSERT INTO strings SELECT f FROM files",
               "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
               Map("tableName" -> "`spark_catalog`.`default`.`strings`", "colName" -> "`s`",
@@ -823,26 +832,27 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("the functions string(f) and binary(f) read like the casts they stand for") {
+  test("the functions string(f) and binary(f) do not read the file") {
     withTempDir { dir =>
       val uri = writeFile(dir, "a.txt", digits)
-      withLiteralFilesView((1, uri, None, None), (2, uri, Some(2L), Some(3L))) {
+      withLiteralFilesView((1, uri, None, None)) {
         Seq("false", "true").foreach { singlePass =>
           withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
             withClue(s"single-pass $singlePass: ") {
-              val rows = sql("SELECT string(f), binary(f) FROM files ORDER BY id").collect()
-              assert(rows.map(_.getString(0)).toSeq === Seq("0123456789", "234"))
-              assert(rows.map(_.getAs[Array[Byte]](1).toSeq).toSeq ===
-                Seq(digits.toSeq, utf8("234").toSeq))
-              assert(spark.table("files").selectExpr("string(f) AS s").collect().length === 2)
+              checkError(
+                exception = intercept[AnalysisException](
+                  spark.table("files").selectExpr("string(f)")),
+                condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+                parameters = Map(
+                  "sqlExpr" -> "\"f\"", "srcType" -> "\"FILE\"", "targetType" -> "\"STRING\""),
+                context = ExpectedContext(fragment = "string(f)", start = 0, stop = 8))
+              // The cast forms read the file.
+              assert(sql("SELECT CAST(f AS STRING), f::string FROM files").collect().toSeq ===
+                Seq(Row("0123456789", "0123456789")))
             }
           }
         }
-        // The implicit casts still fail.
-        Seq("SELECT concat(f, 'x') FROM files", "SELECT f = 'x' FROM files").foreach { query =>
-          intercept[AnalysisException](sql(query))
-        }
-        // The functions of other types are still plain casts.
+        // The functions of other types are unchanged.
         checkAnswer(sql("SELECT string(1), binary('a'), int('7') FROM files LIMIT 1"),
           Row("1", utf8("a"), 7))
         assert(sql("SELECT string(id) FROM files").columns.toSeq === Seq("id"))
