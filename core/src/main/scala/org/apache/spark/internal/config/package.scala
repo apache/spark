@@ -2959,6 +2959,19 @@ package object config {
       .checkValue(_ >= 0, "needs to be a non-negative value")
       .createWithDefault(0)
 
+  private[spark] val LEGACY_RANGE_PARTITIONER_RDD_ID_SEED =
+    ConfigBuilder("spark.rdd.rangePartitioner.legacySeedWithRddId")
+      .internal()
+      .doc("When true, RangePartitioner seeds the samples that pick its range bounds with the " +
+        "RDD id, so the bounds of the same data can change on every execution. When false, the " +
+        "sketch uses partition indexes and the re-sampling seed does not depend on the RDD id; " +
+        "bounds repeat when the input data, partition membership, and row order within each " +
+        "partition are unchanged.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   private[spark] val PUSH_BASED_SHUFFLE_ENABLED =
     ConfigBuilder("spark.shuffle.push.enabled")
       .doc("Set to true to enable push-based shuffle on the client side and this works in " +
@@ -3100,7 +3113,9 @@ package object config {
       .doc("Path to specify the Ivy user directory, used for the local Ivy cache and " +
         "package files from spark.jars.packages. " +
         "This will override the Ivy property ivy.default.ivy.user.dir " +
-        "which defaults to ~/.ivy2.5.2")
+        "which defaults to ~/.ivy2.5.2. " +
+        "SparkSession.addArtifact reads the local repository search path from the session " +
+        "configuration and keeps its runtime cache and downloaded jars session-local.")
       .version("1.3.0")
       .stringConf
       .createWithDefault("~/.ivy2.5.2")
@@ -3110,6 +3125,8 @@ package object config {
       .doc("Path to an Ivy settings file to customize resolution of jars specified " +
         "using spark.jars.packages or ivy:// URIs passed to SparkSession.addArtifact instead " +
         "of the built-in defaults, such as maven central. " +
+        "SparkSession.addArtifact reads this setting from its session, including values " +
+        "inherited from SparkConf. Updates through spark.conf.set are blocked by default. " +
         "For spark.jars.packages, additional repositories from spark.jars.repositories will " +
         "also be included. " +
         "Client-resolved Spark Connect Ivy URIs use this setting only when the settings file is " +
@@ -3126,7 +3143,7 @@ package object config {
     ConfigBuilder("spark.jars.ivyConnectTimeout")
       .doc("Connection timeout for Ivy repository requests made by " +
         "SparkSession.addArtifact. Client-resolved Spark Connect Ivy URIs do not use this " +
-        "setting. This must be set before the SparkContext starts.")
+        "setting. The session configuration value is captured on first use of the artifact APIs.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .timeConf(TimeUnit.MILLISECONDS)
@@ -3139,7 +3156,7 @@ package object config {
     ConfigBuilder("spark.jars.ivyReadTimeout")
       .doc("Read timeout for Ivy repository requests made by SparkSession.addArtifact. " +
         "Client-resolved Spark Connect Ivy URIs do not use this setting. " +
-        "This must be set before the SparkContext starts.")
+        "The session configuration value is captured on first use of the artifact APIs.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .timeConf(TimeUnit.MILLISECONDS)

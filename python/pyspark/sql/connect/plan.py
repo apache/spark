@@ -421,15 +421,19 @@ class Read(LogicalPlan):
         table_name: str,
         options: Optional[Dict[str, str]] = None,
         is_streaming: Optional[bool] = None,
+        source_name: Optional[str] = None,
     ) -> None:
         super().__init__(None)
         self.table_name = table_name
         self.options = options or {}
         self._is_streaming = is_streaming
+        self._source_name = source_name
 
     def plan(self, session: "SparkConnectClient") -> proto.Relation:
         plan = self._create_proto_relation()
         plan.read.named_table.unparsed_identifier = self.table_name
+        if self._source_name is not None:
+            plan.read.named_table.source_name = self._source_name
         if self._is_streaming is not None:
             plan.read.is_streaming = self._is_streaming
         for k, v in self.options.items():
@@ -685,7 +689,6 @@ class WithColumns(LogicalPlan):
         metadata: Optional[Sequence[str]] = None,
     ) -> None:
         assert isinstance(columnNames, list)
-        assert len(columnNames) > 0
         assert all(isinstance(c, str) for c in columnNames)
 
         assert isinstance(columns, list)
@@ -3214,9 +3217,12 @@ class PythonDataSource:
         self._python_ver = python_ver
 
     def to_plan(self, session: "SparkConnectClient") -> proto.PythonDataSource:
+        from pyspark.sql.datasource import _lookup_support
+
         ds = proto.PythonDataSource()
         ds.command = CloudPickleSerializer().dumps(self._data_source)
         ds.python_ver = self._python_ver
+        ds.implements_lookup_reader, ds.implements_reader = _lookup_support(self._data_source)
         return ds
 
 

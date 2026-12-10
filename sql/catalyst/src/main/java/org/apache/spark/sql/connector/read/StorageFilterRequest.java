@@ -26,7 +26,7 @@ import org.apache.spark.annotation.Evolving;
  * {@link PartitionReaderFactory#createReader(InputPartition, StorageFilterRequest)} or
  * {@link PartitionReaderFactory#createColumnarReader(InputPartition, StorageFilterRequest)}.
  *
- * @since 5.0.0
+ * @since 4.5.0
  */
 @Evolving
 public interface StorageFilterRequest extends Serializable {
@@ -44,7 +44,7 @@ public interface StorageFilterRequest extends Serializable {
    * <p>
    * Spark asks for it only where whole-stage codegen is on and the scan's output still fits it with
    * the column. Without it, the reader may still apply the filter, and the plan above the scan
-   * checks every row the reader returns.
+   * checks the filter, or a condition that implies it, on every row the reader returns.
    */
   boolean appendsCheckedColumn();
 }

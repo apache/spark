@@ -93,11 +93,13 @@ class MapStatusChecksumSuite extends SparkFunSuite {
 
     // Reversed ids are metadata writeForChecksum refuses to encode, rather than hash into a
     // value that would depend on the order a reducer happened to rebuild them in.
+    // Keep the mapper's original checksum so verification handles the corrupted metadata.
     setField(status, "hugeBlockIds", ids.reverse)
     val e = intercept[MetadataFetchFailedException] {
-      verifyChecksum(restampChecksum(status), checksumConf())
+      verifyChecksum(status, checksumConf())
     }
     assert(e.getMessage.contains("invalid metadata"))
+    assert(e.getMessage.contains("Huge block ids are not in increasing order"))
   }
 
   test("newChecksum rejects unsupported algorithm names") {

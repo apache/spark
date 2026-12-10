@@ -476,8 +476,10 @@ object FunctionRegistry {
     expression[Expm1]("expm1"),
     expressionBuilder("floor", FloorExpressionBuilder),
     expression[Factorial]("factorial"),
+    expression[Gcd]("gcd"),
     expression[Hex]("hex"),
     expression[Hypot]("hypot"),
+    expression[Lcm]("lcm"),
     expression[Logarithm]("log"),
     expression[Log10]("log10"),
     expression[Log1p]("log1p"),
@@ -515,6 +517,8 @@ object FunctionRegistry {
     expression[TryMod]("try_mod"),
     expression[TrySubtract]("try_subtract"),
     expression[TryMultiply]("try_multiply"),
+    expression[TryAbs]("try_abs"),
+    expression[TryNegative]("try_negative"),
     expression[Unhex]("unhex")
   )
 
@@ -718,6 +722,7 @@ object FunctionRegistry {
     expression[XxHash64]("xxhash64"),
     expression[Xxh364]("xxh3_64"),
     expression[Xxh3128]("xxh3_128"),
+    expression[FarmFingerprint]("farm_fingerprint"),
     expression[Sha1]("sha", true),
     expression[Sha1]("sha1"),
     expression[Sha2]("sha2")
@@ -901,7 +906,9 @@ object FunctionRegistry {
     expression[Rank]("rank"),
     expression[DenseRank]("dense_rank"),
     expression[PercentRank]("percent_rank"),
-    expressionBuilder("counter_diff", CounterDiffExpressionBuilder)
+    expressionBuilder("counter_diff", CounterDiffExpressionBuilder),
+    expressionBuilder("interpolate_ffill", InterpolateFFillExpressionBuilder),
+    expressionBuilder("interpolate_bfill", InterpolateBFillExpressionBuilder)
   )
 
   private def generatorExpressions: Seq[FunctionRegistryEntry] = Seq(
@@ -941,11 +948,10 @@ object FunctionRegistry {
     expression[StructsToCsv]("to_csv")
   )
 
-  // Built-in forms of the SQL:2016 JSON constructor and path functions. `AstBuilder` routes the
-  // eligible flat clause-free calls here so a same-named routine can shadow them. Clause-bearing
-  // forms, and the nested/implicit-JSON clause-free forms (routing deferred to SPARK-59243), are
-  // still built directly by the grammar -- except the `json_object` comma form, whose nested
-  // producer value also routes here (carrying a `JsonImplicitFormatCarrier`).
+  // Built-in forms of the SQL:2016 JSON constructor and path functions. `AstBuilder` routes
+  // clause-free calls here so a same-named routine can shadow them; a call with a nested JSON
+  // producer argument routes as a `RoutedJsonConstructor`. Calls with a clause or explicit
+  // FORMAT JSON always mean the built-in.
   private val routedSqlJsonFunctionEntries: Seq[FunctionRegistryEntry] = Seq(
     expressionBuilder("json_value", JsonValueExpressionBuilder),
     expressionBuilder("json_query", JsonQueryExpressionBuilder),
@@ -1230,7 +1236,12 @@ object FunctionRegistry {
 
   private def registerInternalExpressions(): Unit = {
     registerInternalExpression[Product]("product")
-    registerInternalExpression[BloomFilterAggregate]("bloom_filter_agg")
+    // `DataFrameStatFunctions.bloomFilter` gets the bloom filter of the size it asks for. The max
+    // numbers of items and bits of runtime bloom filters do not cap it.
+    val (bloomFilterInfo, bloomFilterBuilder) =
+      FunctionRegistryBase.build[BloomFilterAggregate]("bloom_filter_agg", None)
+    internal.registerFunction(FunctionIdentifier("bloom_filter_agg"), bloomFilterInfo,
+      bloomFilterBuilder.andThen(_.copy(capped = false)))
     registerInternalExpression[CollectTopK]("collect_top_k")
     registerInternalExpression[TimestampAdd]("timestampadd")
     registerInternalExpression[TimestampDiff]("timestampdiff")
@@ -1244,6 +1255,7 @@ object FunctionRegistry {
     registerInternalExpression[MonotonicallyIncreasingID]("distributed_id", setAlias = true)
     registerInternalExpression[DistributedSequenceID]("distributed_sequence_id")
     registerInternalExpression[PandasProduct]("pandas_product")
+    registerInternalExpression[PandasMod]("pandas_mod")
     registerInternalExpression[PandasStddev]("pandas_stddev")
     registerInternalExpression[PandasVariance]("pandas_var")
     registerInternalExpression[PandasSkewness]("pandas_skew")
@@ -1257,6 +1269,7 @@ object FunctionRegistry {
     registerInternalExpression[VectorScaleShift]("ml_vector_scale_shift")
     registerInternalExpression[VectorDotProduct]("ml_vector_dot_product")
     registerInternalExpression[VectorPosExplode]("ml_vector_posexplode")
+    registerInternalExpression[VectorToArray]("vector_to_array")
   }
 
   registerInternalExpressions()

@@ -163,6 +163,20 @@ object StaticSQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  private[spark] val SPARK_SESSION_EXTENSIONS_DEFAULT_LIST =
+    buildStaticConf("spark.sql.extensions.defaultList")
+      .doc("A comma-separated list of classes that implement " +
+        "Function1[SparkSessionExtensions, Unit] used to configure Spark Session extensions. The " +
+        "classes must have a no-args constructor. These extensions are applied ahead of the ones " +
+        "specified in spark.sql.extensions. When the same extension appears in both configs, " +
+        "every occurrence of it here is dropped with a warning; repeats within a single config " +
+        "are still applied as many times as listed.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .stringConf
+      .toSequence
+      .createOptional
+
   val SPARK_SESSION_EXTENSIONS = buildStaticConf("spark.sql.extensions")
     .doc("A comma-separated list of classes that implement " +
       "Function1[SparkSessionExtensions, Unit] used to configure Spark Session extensions. The " +
@@ -170,7 +184,11 @@ object StaticSQLConf {
       "applied in the specified order. For the case of rules and planner strategies, they are " +
       "applied in the specified order. For the case of parsers, the last parser is used and each " +
       "parser can delegate to its predecessor. For the case of function name conflicts, the last " +
-      "registered function name is used.")
+      "registered function name is used. Extensions listed in " +
+      "spark.sql.extensions.defaultList are applied ahead of this list; when an extension is " +
+      "listed in both configs, it is applied only at its positions in this list. Note that " +
+      "spark.conf.get(\"spark.sql.extensions\") / SET spark.sql.extensions shows only the value " +
+      "of this key, not the combined list.")
     .version("2.2.0")
     .stringConf
     .toSequence
@@ -255,6 +273,19 @@ object StaticSQLConf {
       .internal()
       .doc("The maximum degree of parallelism to execute ResultQueryStageExec in AQE")
       .version("4.0.0")
+      .intConf
+      .checkValue(thres => thres > 0 && thres <= 1024, "The threshold must be in (0,1024].")
+      .createWithDefault(1024)
+
+  val CTE_MATERIALIZATION_MAX_THREAD_THRESHOLD =
+    buildStaticConf("spark.sql.cteReuse.maxThreadThreshold")
+      .internal()
+      .doc("The size of the AdaptiveSparkPlanExec thread pool used for CTE materialization " +
+        "and reuse. This pool is isolated from the main QueryStageCreator thread pool. A " +
+        "relatively large default size of 1024 is chosen to minimize the risk of deadlocks " +
+        "caused by deeply nested CTEs exhausting the available threads.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .intConf
       .checkValue(thres => thres > 0 && thres <= 1024, "The threshold must be in (0,1024].")
       .createWithDefault(1024)

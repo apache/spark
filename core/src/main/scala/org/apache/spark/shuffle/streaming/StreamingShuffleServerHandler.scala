@@ -23,6 +23,7 @@ import java.util.concurrent.CompletableFuture
 import io.netty.buffer.{ByteBuf, Unpooled}
 
 import org.apache.spark.TaskContext
+import org.apache.spark.internal.LogKeys
 import org.apache.spark.network.client.{RpcResponseCallback, TransportClient}
 import org.apache.spark.network.server.{RpcHandler, StreamManager}
 import org.apache.spark.network.shuffle.streaming.{CreditControlMessage, StreamingShuffleMessage, TerminationAckMessage}
@@ -73,8 +74,8 @@ class StreamingShuffleServerHandler(
           futureClients(creditControlMessage.shuffleReaderId).complete(client)
         case terminationAck: TerminationAckMessage =>
           logInfo(
-            s"Received termination ack message from shuffle reader " +
-              s"${terminationAck.shuffleReaderId}"
+            log"Received termination ack message from shuffle reader " +
+              log"${MDC(LogKeys.SHUFFLE_READER_ID, terminationAck.shuffleReaderId)}"
           )
           onTerminationAckReceived(terminationAck.shuffleReaderId, terminationAck.getSeqNum)
         case _ =>
@@ -95,8 +96,21 @@ class StreamingShuffleServerHandler(
   }
 
   override def exceptionCaught(cause: Throwable, client: TransportClient): Unit = {
-    logError(log"Streaming shuffle server handler caught exception.", cause)
-    errorNotifier.markError(cause)
+    // Only an error on a registered reader's connection fails the writer. Any other connection,
+    // e.g. a client of another service that reached this port after the OS reused it, carries
+    // none of this writer's data. The transport layer closes it after this call, so a reader
+    // that has not registered yet sees the close and fails its own task.
+    val isRegisteredReader = futureClients.exists { f =>
+      f.isDone && !f.isCompletedExceptionally && (f.join() eq client)
+    }
+    if (isRegisteredReader) {
+      logError(log"Streaming shuffle server handler caught exception.", cause)
+      errorNotifier.markError(cause)
+    } else {
+      logWarning(log"Streaming shuffle server handler ignored an exception in connection from " +
+        log"${MDC(LogKeys.SOCKET_ADDRESS, client.getSocketAddress)}, which is not a registered " +
+        log"shuffle reader. The connection will be closed.")
+    }
   }
 
   // not needed for streaming shuffle

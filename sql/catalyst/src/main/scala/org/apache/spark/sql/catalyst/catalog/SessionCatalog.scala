@@ -19,8 +19,9 @@ package org.apache.spark.sql.catalyst.catalog
 
 import java.lang.reflect.InvocationTargetException
 import java.net.URI
+import java.time.Duration
 import java.util.Locale
-import java.util.concurrent.{Callable, ExecutionException, TimeUnit}
+import java.util.concurrent.{Callable, ExecutionException}
 import javax.annotation.concurrent.GuardedBy
 
 import scala.collection.mutable
@@ -380,7 +381,7 @@ class SessionCatalog(
       .maximumSize(cacheSize)
 
     if (cacheTTL > 0) {
-      builder = builder.expireAfterWrite(cacheTTL, TimeUnit.SECONDS)
+      builder = builder.expireAfterWrite(Duration.ofSeconds(cacheTTL))
     }
 
     builder.build[QualifiedTableName, LogicalPlan]()
@@ -1201,7 +1202,8 @@ class SessionCatalog(
       ** For legacy behavior, we cast the column to the expected type using safe cast only.
       ** For schema compensation, we cast the column to the expected type using any cast
       *  in ansi mode.
-      ** For schema (type) evolution, we take the column as is.
+      ** For schema (type) evolution, we take the column as is. Its CHAR/VARCHAR type replaces
+      *  the stored one once it is resolved, see `ViewResolution.withQueryCharVarcharTypes`.
       */
       case SchemaBinding => UpCast(col, toField.dataType)
       case SchemaUnsupported => if (conf.viewSchemaCompensation) {
@@ -1213,6 +1215,10 @@ class SessionCatalog(
       case SchemaTypeEvolution => col
       case other => throw SparkException.internalError("Unexpected ViewSchemaMode")
     }
+    // TODO: views stored before SPARK-60876 can lack the CHAR/VARCHAR type of an outer column
+    // returned by a subquery. The stored metadata wins here until their schemas are migrated,
+    // except in TYPE EVOLUTION: `ViewResolution.withQueryCharVarcharTypes` takes the CHAR/VARCHAR
+    // type from the resolved query column and keeps the rest of the stored metadata.
     Alias(cast, toField.name)(explicitMetadata = Some(toField.metadata))
   }
   private def fromCatalogTable(metadata: CatalogTable, isTempView: Boolean): View = {
@@ -1902,6 +1908,14 @@ class SessionCatalog(
       function = function,
       applySessionOverrides = false,
       alwaysSetAnsiValue = true)
+    // Except that, like for the body of a view or a SQL table function, an explicit setting of the
+    // caller decides whether the body may have optional references (`x?`), since their resolution
+    // does not check the config.
+    val callerConf = SQLConf.get
+    if (callerConf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION) &&
+        callerConf.contains(SQLConf.OPTIONAL_REFERENCES_ENABLED.key)) {
+      conf.setConf(SQLConf.OPTIONAL_REFERENCES_ENABLED, callerConf.optionalReferencesEnabled)
+    }
     SQLConf.withExistingConf(conf) {
       val inputParam = function.inputParam
       val returnType = function.getScalarFuncReturnType
@@ -2582,6 +2596,12 @@ class SessionCatalog(
       }
     }
 
+  // Records a temp function that resolution builds. See `AnalysisContext.boundTempFunctionNames`.
+  private def recordBoundTempFunction[T](name: String, result: Option[T]): Option[T] = {
+    if (result.isDefined) AnalysisContext.get.boundTempFunctionNames += name
+    result
+  }
+
   /** Resolves the function identifier for the given kind and unqualified name. */
   private def functionIdentifierForKind(
       kind: SessionFunctionKind,
@@ -2685,7 +2705,9 @@ class SessionCatalog(
       None
     } else if (isTempFunctionIdentifier(ident)) {
       synchronized {
-        handleViewContext(ident.funcName, Option(functionRegistry.lookupFunction(ident, arguments)))
+        recordBoundTempFunction(ident.funcName, handleViewContext(
+          ident.funcName,
+          Option(functionRegistry.lookupFunction(ident, arguments))))
       }
     } else {
       Some(functionRegistry.lookupFunction(ident, arguments))
@@ -2703,9 +2725,9 @@ class SessionCatalog(
       None
     } else if (isTempFunctionIdentifier(ident)) {
       synchronized {
-        handleViewContext(
+        recordBoundTempFunction(ident.funcName, handleViewContext(
           ident.funcName,
-          Option(tableFunctionRegistry.lookupFunction(ident, arguments)))
+          Option(tableFunctionRegistry.lookupFunction(ident, arguments))))
       }
     } else {
       Some(tableFunctionRegistry.lookupFunction(ident, arguments))
