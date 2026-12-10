@@ -17,7 +17,10 @@
 package org.apache.spark.sql.execution.benchmark
 
 import org.apache.spark.benchmark.Benchmark
-import org.apache.spark.sql.{DataFrame, Encoders}
+import org.apache.spark.sql.{Column, DataFrame, Encoders}
+import org.apache.spark.sql.catalyst.expressions.{Expression, TaggingExpression}
+import org.apache.spark.sql.classic.ExpressionUtils
+import org.apache.spark.sql.functions.{expr, lit, struct}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.FileRefInternals
 
@@ -31,21 +34,36 @@ private case class InlineStruct(
     checksum: String,
     inline: Array[Byte])
 
+// Declares its child nullable. It is the means to give the STRUCT baselines the nullability of a
+// FILE, so that both are stored with the same Parquet layout (Parquet stores a field as required
+// exactly when Spark declares it NOT NULL, and all fields of a FILE are optional). It must not be
+// foldable: Catalyst's KnownNullable is foldable when its child is, so ConstantFolding would
+// replace the constant content_type with a NOT NULL literal and that field would stay required.
+private case class AlwaysNullable(child: Expression) extends TaggingExpression {
+  override def nullable: Boolean = true
+  override def foldable: Boolean = false
+  override protected def withNewChildInternal(newChild: Expression): AlwaysNullable =
+    copy(child = newChild)
+}
+
 /**
  * Synthetic benchmark of storing the FILE type in Parquet (umbrella SPARK-59132).
  *
  * A FILE is stored as a group of its six fields (uri, offset, size, content_type, checksum and
  * inline), so the benchmark compares it with a STRUCT of the same six fields, and with a STRING
- * that holds only the uri, which is the cheapest way to keep a reference to a file. Each column
- * comes in two variants: one with the inline field null, and one with a small inline payload.
+ * that holds only the uri, which is the cheapest way to keep a reference to a file. The FILE and
+ * the STRUCT each come in two variants: one with the inline field null, and one with a small
+ * inline payload. The STRUCT columns are declared with the nullability of a FILE (all six fields
+ * nullable, as the FILE writes them), so that both are stored with the same Parquet layout.
  *
- * The values of a pair are identical, but the two variants are generated differently. The
- * variants with the inline field null come from SQL expressions (a FILE is a cast of a struct of
- * the other five fields, as the cast cannot set `inline`). A FILE with a payload can only be
- * built as a `FileRef`, through a Dataset map and the FILE encoder, so the STRUCT with a payload
- * is also built through a Dataset map and encoder, from a case class of the six fields. Both pay
- * the same object creation and encoding in the write, so the write times of the two payload
- * variants are comparable with each other but not with the variants with a null inline.
+ * The STRUCT and the FILE of a variant hold identical values, but the two variants are generated
+ * differently. The variants with the inline field null come from SQL expressions (a FILE is a
+ * cast of a struct of the other five fields, as the cast cannot set `inline`). A FILE with a
+ * payload can only be built as a `FileRef`, through a Dataset map and the FILE encoder, so the
+ * STRUCT with a payload is also built through a Dataset map and encoder, from a case class of the
+ * six fields. Both pay the same object creation and encoding in the write, so the write times of
+ * the two payload variants are comparable with each other but not with the variants with a null
+ * inline.
  *
  * The groups are:
  *   - writing the column to Parquet;
@@ -93,7 +111,14 @@ object FileTypeBenchmark extends SqlBasedBenchmark {
     "checksum" -> "concat('MD5:', lpad(hex(id), 32, '0'))")
   private val publicFields = fieldExprs.map { case (n, e) => s"'$n', $e" }.mkString(", ")
 
-  private def structCol: String = s"named_struct($publicFields, 'inline', cast(null as binary))"
+  private def nullable(c: Column): Column = ExpressionUtils.column(
+    AlwaysNullable(ExpressionUtils.expression(c)))
+
+  // The STRUCT baseline with the inline field null: the same field expressions as the FILE, each
+  // declared nullable (see AlwaysNullable) as the fields of a FILE are, with no added per-row work.
+  private def structCol: Column = struct(
+    fieldExprs.map { case (n, e) => nullable(expr(e)).as(n) } :+
+      lit(null).cast("binary").as("inline"): _*)
 
   private def fileCol: String = s"cast(named_struct($publicFields) as file)"
 
@@ -116,7 +141,10 @@ object FileTypeBenchmark extends SqlBasedBenchmark {
     spark.range(rows).map { id =>
       InlineStruct(uriOf(id), id, sizeOf(id), "application/octet-stream", checksumOf(id),
         payloadOf(id))
-    }.selectExpr("struct(uri, offset, size, content_type, checksum, inline) as c")
+    }.select(
+      // The column is declared nullable, as the column of a FILE is (see AlwaysNullable).
+      nullable(struct($"uri", $"offset", $"size", $"content_type", $"checksum", $"inline"))
+        .as("c"))
   }
 
   // The name of a column kind and how to generate it.
@@ -125,7 +153,7 @@ object FileTypeBenchmark extends SqlBasedBenchmark {
   private def kinds: Seq[Kind] = Seq(
     Kind("STRING uri", n => spark.range(n).selectExpr(s"$uriExpr as c"), "c"),
     Kind("STRUCT, inline null",
-      n => spark.range(n).selectExpr(s"$structCol as c"), "c.uri"),
+      n => spark.range(n).select(structCol.as("c")), "c.uri"),
     Kind("STRUCT, inline payload", structWithInline, "c.uri"),
     Kind("FILE, inline null", n => spark.range(n).selectExpr(s"$fileCol as c"), "c.uri"),
     Kind("FILE, inline payload", fileWithInline, "c.uri"))
