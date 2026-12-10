@@ -31,7 +31,7 @@ import scala.util.{Random, Try}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FSDataInputStream, Path}
-import org.rocksdb.{AbstractSlice, CompressionType, ReadOptions, RocksDB => NativeRocksDB, RocksIterator, RocksMutableObject}
+import org.rocksdb.{AbstractSlice, CompressionType, FlushOptions, ReadOptions, RocksDB => NativeRocksDB, RocksIterator, RocksMutableObject}
 import org.scalactic.source.Position
 import org.scalatest.PrivateMethodTester
 import org.scalatest.Tag
@@ -54,7 +54,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.tags.ExtendedSQLTest
 import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.types.UTF8String
-import org.apache.spark.util.{SparkConfWithEnv, TaskCompletionListener, TaskCompletionListenerException, ThreadUtils, Utils}
+import org.apache.spark.util.{NextIterator, SparkConfWithEnv, TaskCompletionListener, TaskCompletionListenerException, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
 
 class NoOverwriteFileSystemBasedCheckpointFileManager(path: Path, hadoopConf: Configuration)
@@ -5323,9 +5323,15 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
     val upperBounds = mutable.ArrayBuffer.empty[Option[AbstractSlice[_]]]
     val closeCounts = mutable.ArrayBuffer.empty[Int]
     @volatile var nativeCloseCalls = 0
+    // The number of the next native iterator refreshes that fail.
+    @volatile var failingRefreshes = 0
+    // Whether new native iterators ignore the upper bound of their read options, as a RocksDB
+    // that ignored a bound would.
+    @volatile var ignoreUpperBounds = false
 
     override def newIterator(options: ReadOptions): RocksIterator = {
-      val iterator = innerRocks.newIterator(options)
+      val unboundedOptions = if (ignoreUpperBounds) Some(new ReadOptions()) else None
+      val iterator = innerRocks.newIterator(unboundedOptions.getOrElse(options))
       val index = closeCounts.size
       closeCounts += 0
       val trackedIterator = new RocksIterator(innerRocks, iterator.getNativeHandle) {
@@ -5336,11 +5342,20 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
           } finally {
             disOwnNativeHandle()
             iterator.close()
+            unboundedOptions.foreach(_.close())
           }
           if (failingCloses.contains(index)) {
             throw new IOException(
               if (index == 0) "scan close failure" else s"scan close failure $index")
           }
+        }
+
+        override def refresh(): Unit = {
+          if (failingRefreshes > 0) {
+            failingRefreshes -= 1
+            throw new IOException("refresh failure")
+          }
+          super.refresh()
         }
       }
       iterators += trackedIterator
@@ -5404,7 +5419,305 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
     }
   }
 
-  test("scan cleanup and native DB closure are serialized") {
+  test("reusable probe scans refresh bounds and grow their bound storage") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "one")
+        db.put("ba", "two")
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              assert(db.prefixScan("b".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("ba" -> "two"))
+              db.put("aa", "updated")
+              db.remove("ba")
+              assert(db.rangeScan(Some("a".getBytes), Some("b".getBytes), reuseIterator = true)
+                .map(toStr).toList === List("aa" -> "updated"))
+              assert(db.prefixScan("b".getBytes, reuseIterator = true).isEmpty)
+              assert(tracking.iterators.size === 1)
+              val longKey = "c" * 100
+              db.put(longKey, "large")
+              assert(db.prefixScan(longKey.getBytes, reuseIterator = true).map(toStr).toList ===
+                List(longKey -> "large"))
+              assert(tracking.iterators.size === 2)
+              assert(tracking.closeCounts.toList === List(1, 0))
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("aa" -> "updated"))
+              assert(tracking.iterators.size === 2)
+              // An unbounded scan is not pooled.
+              assert(db.rangeScan(None, None, reuseIterator = true).map(toStr).toList ===
+                List("aa" -> "updated", longKey -> "large"))
+              assert(tracking.iterators.size === 3)
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+          assert(tracking.closeCounts.forall(_ == 1))
+          assert(tracking.readOptions.forall(!_.isOwningHandle))
+        }
+      }
+    }
+  }
+
+  gridTest("reusable probe scans close idle and borrowed iterators on task completion")(
+    for (borrowed <- Seq(false, true); outcome <- Seq("success", "failure", "cancellation"))
+      yield (borrowed, outcome)) { case (borrowed, outcome) =>
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              val scan = db.prefixScan("a".getBytes, reuseIterator = true)
+              assert(scan.hasNext)
+              if (!borrowed) scan.toList
+              else assert(db.prefixScan("a".getBytes, reuseIterator = true).hasNext)
+              val failure = if (outcome == "failure") {
+                val error = new IOException("probe task failure")
+                context.markTaskFailed(error)
+                Some(error)
+              } else {
+                None
+              }
+              if (outcome == "cancellation") context.markInterrupted("probe cancellation")
+              context.markTaskCompleted(failure)
+              scan.closeIfNeeded()
+              assert(tracking.closeCounts.forall(_ == 1))
+              assert(tracking.readOptions.forall(!_.isOwningHandle))
+              assert(tracking.upperBounds.toList.flatten.forall(!ownsHandle(_)))
+              assert(db.numPooledScanIterators === 0)
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("a reusable range scan ends at its bound even if RocksDB does not")(
+      Seq((false, true), (true, true), (true, false))) { case (useColumnFamilies, bounded) =>
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath, useColumnFamilies = useColumnFamilies) { db =>
+        val cf = StateStore.DEFAULT_COL_FAMILY_NAME
+        Seq("a1", "a2", "b1", "c1").foreach(db.put(_, "value", cf))
+        if (useColumnFamilies) {
+          // Keys of a column family created later, with a larger id, sort after the default one's.
+          db.createColFamilyIfAbsent("other", isInternal = false)
+          db.put("a0", "value", "other")
+        }
+        withScanTracking(db) { tracking =>
+          tracking.ignoreUpperBounds = true
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              def keys(from: String, until: Option[String]): List[String] = db.rangeScan(
+                Some(from.getBytes), until.map(_.getBytes), cf, reuseIterator = true)
+                .map(toStr).map(_._1).toList
+              if (bounded) {
+                assert(keys("a", Some("c")) === List("a1", "a2", "b1"))
+                // The pooled iterator is reused with a shorter bound.
+                assert(keys("a", Some("b")) === List("a1", "a2"))
+              } else {
+                // The bound is the end of the column family.
+                assert(keys("a", None) === List("a1", "a2", "b1", "c1"))
+                assert(keys("b", None) === List("b1", "c1"))
+              }
+              assert(tracking.iterators.size === 1)
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("reusable scans honor each new bound over memtable and SST data")(
+    for (reuse <- Seq(false, true); layout <- Seq("memtable", "flushed", "levels"))
+      yield (reuse, layout)) { case (reuse, layout) =>
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        def nativeDB: NativeRocksDB = nativeDBField.get(db).asInstanceOf[NativeRocksDB]
+        def key(i: Int): String = f"k$i%05d"
+        val value = "v" * 100
+        def flush(): Unit = {
+          val options = new FlushOptions().setWaitForFlush(true)
+          try nativeDB.flush(options) finally options.close()
+        }
+        layout match {
+          case "memtable" =>
+            (0 until 2000).foreach(i => db.put(key(i), value))
+          case "flushed" =>
+            (0 until 2000).foreach(i => db.put(key(i), value))
+            flush()
+          case "levels" =>
+            (0 until 1000).foreach(i => db.put(key(i), value))
+            flush()
+            nativeDB.compactRange()
+            (1000 until 2000).foreach(i => db.put(key(i), value))
+            flush()
+        }
+        def filesAtLevel(level: Int): Int =
+          nativeDB.getProperty(s"rocksdb.num-files-at-level$level").toInt
+        layout match {
+          case "memtable" => assert((0 to 6).forall(filesAtLevel(_) == 0))
+          case "flushed" => assert(filesAtLevel(0) > 0)
+          case "levels" => assert(filesAtLevel(0) > 0 && (1 to 6).exists(filesAtLevel(_) > 0))
+        }
+        def keys(scan: Iterator[ByteArrayPair]): Seq[String] = scan.map(toStr(_)._1).toList
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              def range(from: Int, until: Int): NextIterator[ByteArrayPair] = db.rangeScan(
+                Some(key(from).getBytes), Some(key(until).getBytes), reuseIterator = reuse)
+              // Keys of a range scan run to its end, where a pooled native iterator stops by
+              // itself, not only because the scan checks its own end.
+              def rangeKeys(from: Int, until: Int): Seq[String] = {
+                val result = keys(range(from, until))
+                if (reuse) assert(!tracking.iterators.head.isValid)
+                result
+              }
+              assert(rangeKeys(10, 12) === (10 until 12).map(key))
+              // A longer bound after a short one that ended inside the first data block.
+              assert(rangeKeys(20, 300) === (20 until 300).map(key))
+              // A shorter bound, sought forward in the block the previous scan stopped in.
+              val partial = range(1001, 1900)
+              assert(keys(partial.take(2)) === Seq(key(1001), key(1002)))
+              partial.closeIfNeeded()
+              assert(rangeKeys(1005, 1008) === (1005 until 1008).map(key))
+              // A backward seek with a bound in another file, then a prefix scan.
+              assert(rangeKeys(500, 1500) === (500 until 1500).map(key))
+              assert(keys(db.prefixScan(key(150).getBytes, reuseIterator = reuse)) ===
+                Seq(key(150)))
+              assert(tracking.iterators.size === (if (reuse) 1 else 6))
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  test("a failed refresh closes the pooled iterator and the next scan pools a new one") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "1")
+        db.put("ab", "2")
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).toList.size === 2)
+              tracking.failingRefreshes = 1
+              val error = intercept[IOException] {
+                db.prefixScan("a".getBytes, reuseIterator = true)
+              }
+              assert(error.getMessage === "refresh failure")
+              assert(tracking.closeCounts.toList === List(1))
+              assert(db.numPooledScanIterators === 0)
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("aa" -> "1", "ab" -> "2"))
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).toList.size === 2)
+              assert(tracking.iterators.size === 2)
+              assert(db.numPooledScanIterators === 1)
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+          assert(tracking.closeCounts.toList === List(1, 1))
+        }
+      }
+    }
+  }
+
+  test("reusable scans outside a task are not pooled") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "1")
+        withScanTracking(db) { tracking =>
+          assert(TaskContext.get() == null)
+          assert(db.prefixScan("a".getBytes, reuseIterator = true).map(toStr).toList ===
+            List("aa" -> "1"))
+          assert(db.rangeScan(Some("a".getBytes), Some("b".getBytes), reuseIterator = true)
+            .map(toStr).toList === List("aa" -> "1"))
+          assert(db.numPooledScanIterators === 0)
+          assert(tracking.iterators.size === 2)
+          assert(tracking.closeCounts.toList === List(1, 1))
+        }
+      }
+    }
+  }
+
+  test("a closed reusable scan does not read the iterator a later scan reuses") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "1")
+        db.put("ab", "2")
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              val closed = db.prefixScan("a".getBytes, reuseIterator = true)
+              assert(toStr(closed.next()) === ("aa" -> "1"))
+              closed.closeIfNeeded()
+              // The later scan reuses the pooled iterator the closed scan read.
+              val later = db.prefixScan("a".getBytes, reuseIterator = true)
+              assert(later.hasNext)
+              assert(tracking.iterators.size === 1)
+              assert(!closed.hasNext)
+              assert(later.map(toStr).toList === List("aa" -> "1", "ab" -> "2"))
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  test("a partially consumed reusable scan makes later scans use fresh iterators") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "1")
+        db.put("ab", "2")
+        db.put("ba", "3")
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              val partial = db.prefixScan("a".getBytes, reuseIterator = true)
+              assert(toStr(partial.next()) === ("aa" -> "1"))
+              db.put("a0", "0")
+              // The pooled iterator is in use, so these scans read fresh iterators.
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("a0" -> "0", "aa" -> "1", "ab" -> "2"))
+              assert(db.prefixScan("b".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("ba" -> "3"))
+              assert(tracking.iterators.size === 3)
+              assert(tracking.closeCounts.toList === List(0, 1, 1))
+              // The partial scan is not moved by the others.
+              assert(partial.map(toStr).toList === List("ab" -> "2"))
+              // Once it is done, the pooled iterator is reused and sees the latest writes.
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("a0" -> "0", "aa" -> "1", "ab" -> "2"))
+              assert(tracking.iterators.size === 3)
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+          assert(tracking.closeCounts.forall(_ == 1))
+          assert(tracking.readOptions.forall(!_.isOwningHandle))
+        }
+      }
+    }
+  }
+
+  gridTest("scan cleanup and native DB closure are serialized")(Seq(false, true)) { reuse =>
     withTempDir { dir =>
       withDB(dir.getCanonicalPath) { db =>
         db.put("aa", "value")
@@ -5416,7 +5729,12 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
         }) { tracking =>
           val context = TaskContext.empty()
           TaskContext.withTaskContext(context) {
-            assert(db.prefixScan("a".getBytes).hasNext)
+            if (reuse) {
+              // An exhausted reusable scan leaves its pooled iterator open and idle.
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).toList.nonEmpty)
+            } else {
+              assert(db.prefixScan("a".getBytes).hasNext)
+            }
           }
           val cleanupResult = Promise[Unit]()
           val dbCloseResult = Promise[Unit]()
@@ -5458,7 +5776,7 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
     }
   }
 
-  test("a scan close failure does not prevent DB closure") {
+  gridTest("a scan close failure does not prevent DB closure")(Seq(false, true)) { reuse =>
     withTempDir { dir =>
       withDB(dir.getCanonicalPath) { db =>
         db.put("aa", "value")
@@ -5466,7 +5784,7 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
           val context = TaskContext.empty()
           try {
             TaskContext.withTaskContext(context) {
-              assert(db.prefixScan("a".getBytes).hasNext)
+              assert(db.prefixScan("a".getBytes, reuseIterator = reuse).hasNext)
             }
             // RocksDB.close() catches and logs any exception, so call closeDB directly to check
             // that it does not throw the scan close failure when ignoreException is true.
@@ -5474,6 +5792,7 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
             assert(tracking.closeCounts.toList === List(1))
             assert(tracking.nativeCloseCalls === 1)
             assert(tracking.readOptions.forall(!_.isOwningHandle))
+            assert(tracking.upperBounds.toList.flatten.forall(!ownsHandle(_)))
           } finally {
             context.markTaskCompleted(None)
           }
@@ -5646,10 +5965,14 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
             TaskContext.withTaskContext(barrierContext) {
               assert(db.prefixScan("a".getBytes).hasNext)
               assert(db.rangeScan(Some("a".getBytes), Some("b".getBytes)).hasNext)
+              // An exhausted reusable scan leaves its pooled iterator idle.
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).toList.size === 2)
             }
             assert(db.numTrackedScans(barrierContext) === Some(2))
+            assert(db.numPooledScanIterators === 1)
             taskContext.markTaskCompleted(None)
-            assert(tracking.closeCounts.toList === List(1, 1))
+            assert(db.numPooledScanIterators === 0)
+            assert(tracking.closeCounts.toList === List(1, 1, 1))
             assert(tracking.readOptions.forall(!_.isOwningHandle))
             assert(tracking.upperBounds.toList.flatten.forall(!ownsHandle(_)))
             assert(db.numTrackedScans(barrierContext) === None)

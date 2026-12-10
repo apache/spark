@@ -4689,6 +4689,24 @@ object SQLConf {
       .checkValue(v => v == 1 || v == 2, "Must be 1 or 2")
       .createWithDefault(2)
 
+  val STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS =
+    buildConf("spark.sql.streaming.stateStore.rocksdb.reuseJoinProbeIterators.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("When true, the probes of stream-stream joins with state format version 4 reuse one " +
+        "RocksDB iterator per task and column family instead of creating one per probe: each " +
+        "probe resets the iterator's upper bound, refreshes it to see the latest writes and " +
+        "seeks it. A probe that overlaps an unfinished one uses a separate iterator, so a " +
+        "probe that is neither fully consumed nor closed makes the later probes of its task on " +
+        "the same column family use separate iterators until it is consumed or closed. " +
+        "Between probes, and from the task's last probe until the task ends, the reused " +
+        "iterator keeps the RocksDB version it last refreshed to, so a memtable flushed by the " +
+        "commit stays in memory and SST files removed by compaction stay on disk until the " +
+        "task ends or the RocksDB instance is closed or loads another version.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val STREAMING_AGGREGATION_STATE_FORMAT_VERSION =
     buildConf("spark.sql.streaming.aggregation.stateFormatVersion")
       .internal()
@@ -10866,6 +10884,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def stateStoreSkipNullsForStreamStreamJoins: Boolean =
     getConf(STATE_STORE_SKIP_NULLS_FOR_STREAM_STREAM_JOINS)
+
+  def stateStoreRocksDBReuseJoinProbeIterators: Boolean =
+    getConf(STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS)
 
   def stateStoreCoordinatorMultiplierForMinVersionDiffToLog: Long =
     getConf(STATE_STORE_COORDINATOR_MULTIPLIER_FOR_MIN_VERSION_DIFF_TO_LOG)
