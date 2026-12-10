@@ -128,7 +128,7 @@ class ViewResolver(
     val resolvedChild = ViewResolution.withQueryCharVarcharTypes(
       unresolvedView.desc,
       ViewResolution.withV2ViewColumnTypes(unresolvedView.desc, resolvedViewQuery))
-    if (resolvedChild ne resolvedViewQuery) {
+    if ((resolvedChild ne resolvedViewQuery) || resolvedChild.output != scopes.current.output) {
       scopes.overwriteCurrent(output = Some(resolvedChild.output))
     }
     resolvedChild.setAnalyzed()

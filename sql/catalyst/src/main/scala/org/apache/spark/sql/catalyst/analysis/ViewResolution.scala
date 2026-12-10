@@ -18,19 +18,43 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Cast, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
+  Attribute,
+  AttributeSet,
+  Cast,
+  Expression,
+  NamedExpression
+}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   CTERelationRef,
-  LeafNode,
+  Deduplicate,
+  Distinct,
+  Except,
+  Filter,
+  GlobalLimit,
+  Intersect,
+  Join,
+  LocalLimit,
   LogicalPlan,
+  Offset,
   Project,
+  RebalancePartitions,
+  RepartitionOperation,
+  ResolvedHint,
+  Sample,
+  Sort,
+  SubqueryAlias,
+  UnaryNode,
   UnionBase,
   View,
-  WithCTE
+  WithCTE,
+  WithWindowDefinition
 }
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2RelationBase
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
 import org.apache.spark.sql.types.{DataType, MetadataBuilder}
@@ -112,10 +136,9 @@ object ViewResolution {
       desc.viewSchemaMode match {
         case SchemaEvolution | SchemaTypeEvolution => p
         case _ =>
-          lazy val hasUnion = p.child.exists(_.isInstanceOf[UnionBase])
           p.mapExpressions {
             case a @ Alias(cast @ Cast(column: NamedExpression, _, _, _), _) =>
-              withFixedColumnType(a, cast, column, p.child, hasUnion)
+              withFixedColumnType(a, cast, column, p.child)
             case other => other
           }
       }
@@ -126,21 +149,20 @@ object ViewResolution {
       alias: Alias,
       cast: Cast,
       column: NamedExpression,
-      queryChild: LogicalPlan,
-      hasUnion: => Boolean): Alias = {
+      queryChild: LogicalPlan): Alias = {
     val stored = CharVarcharUtils.getRawTypeString(alias.metadata)
     if (stored.isEmpty || CharVarcharUtils.hasCharVarchar(cast.dataType)) return alias
 
     // Unlike a user-written CAST(c AS STRING), this view-generated cast doesn't erase the
     // annotation: the alias puts it back. Drop an identity cast so filters can reach the scan,
-    // provided no union branch underneath produces values outside the declared bound.
+    // provided the underlying column is provably produced with the declared bound.
     val sameType = cast.dataType == column.dataType
     lazy val bound = CharVarcharUtils.restoreCharVarcharTypes(cast.dataType, alias.metadata)
     val sameDeclared =
       (sameType && stored == CharVarcharUtils.getRawTypeString(column.metadata)) ||
         DataType.equalsIgnoreNullability(
           bound, CharVarcharUtils.restoreCharVarcharTypes(column.dataType, column.metadata))
-    if (sameDeclared && (!hasUnion || columnMatchesAllBranches(column, bound, queryChild))) {
+    if (sameDeclared && columnSatisfiesBound(column, bound, queryChild)) {
       return if (sameType) alias.withNewChild(column) else alias
     }
 
@@ -157,16 +179,40 @@ object ViewResolution {
     alias.withNewChild(cast.copy(child = cast.copy(dataType = target)))
   }
 
-  // `Union.mergeChildOutputs` copies the leftmost branch's metadata onto the union's output even
-  // when another branch produces unpadded STRING or a different CHAR/VARCHAR length. Trace a
-  // column through any union producing it so a fixed v2 view drops its cast only when every branch
-  // actually satisfies `bound`.
-  private def columnMatchesAllBranches(
+  // Drop a fixed v2 view's bound cast only when the underlying column is provably produced with
+  // `bound` (from a table scan whose declared type equals `bound` or an inner cast that already
+  // enforces `bound`) through operators that preserve column values. Unknown operators and
+  // expressions fail closed so the view keeps its cast.
+  private def columnSatisfiesBound(
       column: NamedExpression,
       bound: DataType,
       plan: LogicalPlan): Boolean = {
     def restored(a: Attribute): DataType =
       CharVarcharUtils.restoreCharVarcharTypes(a.dataType, a.metadata)
+
+    def isScanRelation(node: LogicalPlan): Boolean = node match {
+      case _: NormalizeableRelation | _: DataSourceV2RelationBase => true
+      case _ => false
+    }
+
+    def isReadSidePaddingExpr(expr: Expression, validRefs: AttributeSet): Boolean = {
+      expr.references.nonEmpty && expr.references.subsetOf(validRefs) &&
+        expr.exists {
+          case CharVarcharUtils.ReadSidePaddingOrCheck(_, _, _) => true
+          case _ => false
+        }
+    }
+
+    // Fixed-point analysis runs `ApplyCharTypePadding` inside view resolution, wrapping a
+    // non-scan-normalized relation in a `Project` whose aliases carry the raw metadata while the
+    // relation below has its metadata cleared. Match that wrapper so both analyzers agree.
+    def isReadSidePaddingProject(p: Project): Boolean = {
+      isScanRelation(p.child) && p.projectList.exists {
+        case a @ Alias(expr, _) =>
+          a.explicitMetadata.isDefined && isReadSidePaddingExpr(expr, p.child.outputSet)
+        case _ => false
+      }
+    }
 
     def check(
         target: Attribute,
@@ -178,60 +224,86 @@ object ViewResolution {
         check(target, expected, w.plan, updatedDefs)
       case ref: CTERelationRef =>
         val idx = ref.output.indexWhere(_.exprId == target.exprId)
-        if (idx < 0) {
-          true
-        } else {
-          cteDefs.get(ref.cteId).forall { defPlan =>
-            idx < defPlan.output.length && {
-              val defAttr = defPlan.output(idx)
-              DataType.equalsIgnoreNullability(expected, restored(defAttr)) &&
-                check(defAttr, expected, defPlan, cteDefs)
-            }
+        idx >= 0 && cteDefs.get(ref.cteId).exists { defPlan =>
+          idx < defPlan.output.length && {
+            val defAttr = defPlan.output(idx)
+            DataType.equalsIgnoreNullability(expected, restored(defAttr)) &&
+              check(defAttr, expected, defPlan, cteDefs)
           }
         }
       case u: UnionBase =>
         val idx = u.output.indexWhere(_.exprId == target.exprId)
-        if (idx < 0) {
-          true
-        } else {
-          u.children.forall { branch =>
-            idx < branch.output.length && {
-              val branchAttr = branch.output(idx)
-              DataType.equalsIgnoreNullability(expected, restored(branchAttr)) &&
-                check(branchAttr, expected, branch, cteDefs)
-            }
+        idx >= 0 && u.children.nonEmpty && u.children.forall { branch =>
+          idx < branch.output.length && {
+            val branchAttr = branch.output(idx)
+            DataType.equalsIgnoreNullability(expected, restored(branchAttr)) &&
+              check(branchAttr, expected, branch, cteDefs)
           }
+        }
+      case v: View =>
+        check(target, expected, v.child, Map.empty)
+      case p: Project if isReadSidePaddingProject(p) =>
+        p.projectList.find(_.exprId == target.exprId) match {
+          case Some(a @ Alias(expr, _)) =>
+            a.explicitMetadata.isDefined &&
+              DataType.equalsIgnoreNullability(expected, restored(a.toAttribute)) &&
+              isReadSidePaddingExpr(expr, p.child.outputSet)
+          case Some(a: Attribute) =>
+            p.child.outputSet.contains(a) &&
+              DataType.equalsIgnoreNullability(expected, restored(a))
+          case _ => false
         }
       case p: Project =>
         p.projectList.find(_.exprId == target.exprId) match {
+          case Some(a: Attribute) => check(a, expected, p.child, cteDefs)
           case Some(Alias(inner: Attribute, _)) => check(inner, expected, p.child, cteDefs)
           case Some(Alias(Cast(inner: Attribute, dt, _, _), _)) if inner.dataType == dt =>
             check(inner, expected, p.child, cteDefs)
-          case Some(Alias(expr, _)) =>
-            expr.references.forall { ref =>
-              val refType = restored(ref)
-              !CharVarcharUtils.hasCharVarchar(refType) || check(ref, refType, p.child, cteDefs)
-            }
-          case Some(a: Attribute) => check(a, expected, p.child, cteDefs)
-          case _ => true
+          case Some(Alias(Cast(Cast(inner, innerTarget, _, _), _, _, _), _))
+              if inner.dataType != innerTarget &&
+                CharVarcharUtils.hasCharVarchar(innerTarget) &&
+                DataType.equalsIgnoreNullability(expected, innerTarget) =>
+            true
+          case Some(Alias(Cast(inner, innerTarget, _, _), _))
+              if inner.dataType != innerTarget &&
+                CharVarcharUtils.hasCharVarchar(innerTarget) &&
+                DataType.equalsIgnoreNullability(expected, innerTarget) =>
+            true
+          case _ => false
         }
       case a: Aggregate =>
         a.aggregateExpressions.find(_.exprId == target.exprId) match {
           case Some(Alias(inner: Attribute, _)) => check(inner, expected, a.child, cteDefs)
           case Some(inner: Attribute) => check(inner, expected, a.child, cteDefs)
-          case _ => true
+          case _ => false
         }
-      case _: LeafNode => true
-      case other =>
-        other.children.find(_.outputSet.contains(target)) match {
-          case Some(child) => check(target, expected, child, cteDefs)
-          case None => true
+      case j: Join =>
+        if (j.left.outputSet.contains(target)) {
+          check(target, expected, j.left, cteDefs)
+        } else if (j.right.outputSet.contains(target)) {
+          check(target, expected, j.right, cteDefs)
+        } else {
+          false
         }
+      case Except(left, _, false) => check(target, expected, left, cteDefs)
+      case Intersect(left, _, false) => check(target, expected, left, cteDefs)
+      case u: UnaryNode if u.isInstanceOf[SubqueryAlias] || u.isInstanceOf[Filter] ||
+          u.isInstanceOf[Sort] || u.isInstanceOf[LocalLimit] || u.isInstanceOf[GlobalLimit] ||
+          u.isInstanceOf[Offset] || u.isInstanceOf[Distinct] || u.isInstanceOf[Deduplicate] ||
+          u.isInstanceOf[Sample] || u.isInstanceOf[RepartitionOperation] ||
+          u.isInstanceOf[RebalancePartitions] || u.isInstanceOf[ResolvedHint] ||
+          u.isInstanceOf[WithWindowDefinition] =>
+        check(target, expected, u.child, cteDefs)
+      case r if isScanRelation(r) =>
+        r.output.find(_.exprId == target.exprId).exists { a =>
+          DataType.equalsIgnoreNullability(expected, restored(a))
+        }
+      case _ => false
     }
 
     column match {
       case attr: Attribute => check(attr, bound, plan, Map.empty)
-      case _ => true
+      case _ => false
     }
   }
 

@@ -20,11 +20,20 @@ package org.apache.spark.sql.execution.command.v2
 import org.apache.spark.{SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.SchemaUnsupported
+import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, TableCatalog, View}
 import org.apache.spark.sql.execution.{command, FileSourceScanExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CharType, StructField, StructType, TimestampType, VarcharType}
+import org.apache.spark.sql.test.{ExamplePoint, ExamplePointUDT}
+import org.apache.spark.sql.types.{
+  CharType,
+  StringType,
+  StructField,
+  StructType,
+  TimestampType,
+  VarcharType
+}
 import org.apache.spark.tags.DataSourceV2Test
 
 @DataSourceV2Test
@@ -550,22 +559,63 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
           sql(s"CREATE VIEW $v WITH SCHEMA $mode AS SELECT s FROM $v2Src")
           checkAnswer(sql(s"SELECT count(*) FROM $v"), Row(1))
         }
+
+        // Evolution views over CHAR with CHAR_AS_VARCHAR enabled and over named_struct must store
+        // the query's actual CHAR types so schema sync succeeds on read.
+        val charSrc = "spark_catalog.default.src_evo_char_as_varchar"
+        withTable(charSrc) {
+          sql(s"CREATE TABLE $charSrc (c CHAR(5)) USING parquet")
+          sql(s"INSERT INTO $charSrc VALUES ('ab')")
+          Seq(false, true).foreach { preserve =>
+            withSQLConf(
+              SQLConf.CHAR_AS_VARCHAR.key -> "true",
+              SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve.toString) {
+              Seq("EVOLUTION", "TYPE EVOLUTION").zipWithIndex.foreach { case (mode, i) =>
+                val v = s"$catalog.$namespace.v2_evo_char_as_varchar_${preserve}_$i"
+                sql(s"CREATE VIEW $v WITH SCHEMA $mode AS SELECT c FROM $charSrc")
+                checkAnswer(sql(s"SELECT c FROM $v"), Row("ab   "))
+              }
+            }
+          }
+          val nsName = "v2_evo_named_struct_char"
+          sql(s"CREATE VIEW $catalog.$namespace.$nsName WITH SCHEMA EVOLUTION " +
+            s"AS SELECT named_struct('a', c) AS s FROM $charSrc")
+          assert(viewCatalog.getStoredView(Array(namespace), nsName).columns().head.dataType() ===
+            StructType(Seq(StructField("a", CharType(5)))))
+          checkAnswer(sql(s"SELECT s.a FROM $catalog.$namespace.$nsName"), Row("ab   "))
+        }
       }
     }
   }
 
-  test("SPARK-62436: V2 view over UNION ALL of CHAR and unpadded STRING pads and enforces bound") {
+  test("SPARK-62436: V2 view over UNION ALL and other non-passthrough plans enforces bound") {
     val src = "spark_catalog.default.src_union_char"
+    val v2Src = s"$nonPartitionCatalog.$namespace.src_v2_passthrough_char"
+    val v1View = "spark_catalog.default.v1_widened_char"
+    val v1SubqView = "spark_catalog.default.v1_subq_union_char"
+    val v1UnpivotView = "spark_catalog.default.v1_unpivot_struct_char"
     val view = s"$catalog.$namespace.v2_union_char"
     val cteView = s"$catalog.$namespace.v2_union_char_cte"
+    val rollupView = s"$catalog.$namespace.v2_union_char_rollup"
+    val lateralView = s"$catalog.$namespace.v2_union_char_lateral"
+    val scalarSubqView = s"$catalog.$namespace.v2_union_char_scalar_subq"
+    val unpivotView = s"$catalog.$namespace.v2_unpivot_struct_char"
+    val overV1View = s"$catalog.$namespace.v2_over_v1_widened_char"
+    val passthroughV2View = s"$catalog.$namespace.v2_passthrough_v2_table"
     val overflowView = s"$catalog.$namespace.v2_union_char_overflow"
     withSQLConf(defaultCharVarcharConfs: _*) {
-      withTable(src) {
+      withTable(src, v2Src) {
         sql(s"CREATE TABLE $src (c CHAR(3)) USING parquet")
         sql(s"CREATE VIEW $view AS SELECT c FROM $src UNION ALL SELECT 'x' AS c")
         sql(s"CREATE VIEW $cteView AS " +
           s"WITH u AS (SELECT c FROM $src UNION ALL SELECT 'x' AS c) SELECT c FROM u")
+        sql(s"CREATE VIEW $rollupView AS " +
+          s"SELECT c FROM (SELECT c FROM $src UNION ALL SELECT 'x' AS c) GROUP BY ROLLUP(c)")
+        sql(s"CREATE VIEW $lateralView AS " +
+          s"SELECT l.c FROM (SELECT 1) t, " +
+          s"LATERAL (SELECT c FROM $src UNION ALL SELECT 'x' AS c) l")
         sql(s"CREATE VIEW $overflowView AS SELECT c FROM $src UNION ALL SELECT 'toolong' AS c")
+
         withBothViewAnalyzers {
           Seq(view, cteView).foreach { v =>
             withClue(v) {
@@ -576,11 +626,110 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
                 Seq(Row(1)))
             }
           }
+          assert(sql(s"SELECT count(*) FROM $rollupView WHERE c = 'x  '").collect().toSeq ===
+            Seq(Row(1)))
           checkError(
             exception = intercept[SparkRuntimeException](sql(s"SELECT c FROM $overflowView")
               .collect()),
             condition = "EXCEED_LIMIT_LENGTH",
             parameters = Map("limit" -> "3"))
+        }
+        // Scan-owned read normalization avoids the unrelated single-pass PlanRewriter +
+        // LateralJoin + ApplyCharTypePadding attribute-rewriting mismatch when testing both
+        // analyzers; also verify fixed-point with scan-owned normalization off.
+        Seq(
+          ("false", "false"),
+          ("true", "true")
+        ).foreach { case (singlePass, scanNorm) =>
+          withClue(s"lateral singlePass=$singlePass scanNorm=$scanNorm: ") {
+            withSQLConf(
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+              SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> scanNorm) {
+              assert(sql(s"SELECT c FROM $lateralView").collect().toSeq === Seq(Row("x  ")))
+              assert(sql(s"SELECT count(*) FROM $lateralView WHERE c = 'x  '").collect().toSeq ===
+                Seq(Row(1)))
+            }
+          }
+        }
+
+        // Scalar subquery returning a struct over a UNION ALL (hidden inside the subquery plan):
+        // the fixed V2 view must keep its cast and pad 'x' to 'x  ' when read under legacy typing.
+        withView(v1SubqView) {
+          withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+            sql(s"CREATE VIEW $v1SubqView AS SELECT c FROM $src")
+            sql(s"CREATE VIEW $scalarSubqView AS " +
+              s"SELECT (SELECT named_struct('c', c) FROM $v1SubqView LIMIT 1) AS s")
+          }
+          sql(s"CREATE OR REPLACE VIEW $v1SubqView AS " +
+            s"SELECT c FROM $src UNION ALL SELECT 'x' AS c")
+          withSQLConf(SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "true") {
+            withBothViewAnalyzers {
+              assert(sql(s"SELECT s.c FROM $scalarSubqView").collect().toSeq === Seq(Row("x  ")))
+            }
+          }
+        }
+
+        // UNPIVOT merges struct field metadata from the first column via StructType.unionLikeMerge
+        // with no UnionBase in the plan; the fixed V2 view must keep its cast and pad 'x'.
+        withView(v1UnpivotView) {
+          withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+            sql(s"CREATE VIEW $v1UnpivotView AS " +
+              s"SELECT named_struct('c', c) AS a, named_struct('c', c) AS b FROM $src")
+            sql(s"CREATE VIEW $unpivotView AS " +
+              s"SELECT s FROM $v1UnpivotView UNPIVOT (s FOR k IN (a, b))")
+          }
+          sql(s"CREATE OR REPLACE VIEW $v1UnpivotView AS " +
+            s"SELECT named_struct('c', c) AS a, named_struct('c', 'x') AS b FROM $src")
+          sql(s"INSERT INTO $src VALUES ('a')")
+          withSQLConf(SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "true") {
+            withBothViewAnalyzers {
+              assert(sql(s"SELECT s.c FROM $unpivotView").collect().toSeq ===
+                Seq(Row("a  "), Row("x  ")))
+            }
+          }
+        }
+
+        // Fixed V2 view over a V1 view whose underlying table later widened from CHAR(3) to
+        // CHAR(10) must still enforce the V2 view's CHAR(3) bound.
+        withView(v1View) {
+          sql(s"CREATE VIEW $v1View AS SELECT c FROM $src")
+          sql(s"CREATE VIEW $overV1View AS SELECT c FROM $v1View")
+          sql(s"DROP TABLE $src")
+          sql(s"CREATE TABLE $src (c CHAR(10)) USING parquet")
+          sql(s"INSERT INTO $src VALUES ('toolong')")
+          withBothViewAnalyzers {
+            checkError(
+              exception = intercept[SparkRuntimeException](sql(s"SELECT c FROM $overV1View")
+                .collect()),
+              condition = "EXCEED_LIMIT_LENGTH",
+              parameters = Map("limit" -> "3"))
+          }
+        }
+
+        // Passthrough V2 view over a V2 table (padded via ApplyCharTypePadding projection) and
+        // over a V1 table with scan-owned normalization off/on still drop the view's cast.
+        sql(s"CREATE TABLE $v2Src (c CHAR(3), v VARCHAR(3)) $defaultUsing")
+        sql(s"INSERT INTO $v2Src VALUES ('x', 'y')")
+        sql(s"CREATE VIEW $passthroughV2View AS SELECT c, v FROM $v2Src")
+        val v2Analyzed = spark.table(passthroughV2View).queryExecution.analyzed
+        assert(!v2Analyzed.exists(_.expressions.exists(_.exists(_.isInstanceOf[Cast]))))
+        checkAnswer(spark.table(passthroughV2View), Row("x  ", "y"))
+
+        sql(s"DROP TABLE $src")
+        sql(s"CREATE TABLE $src (c CHAR(3)) USING parquet")
+        sql(s"INSERT INTO $src VALUES ('x')")
+        val v1ScanView = s"$catalog.$namespace.v2_passthrough_v1_scan_norm"
+        sql(s"CREATE VIEW $v1ScanView AS SELECT c FROM $src")
+        Seq("false", "true").foreach { scanNorm =>
+          withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> scanNorm) {
+            withBothViewAnalyzers {
+              val analyzed = sql(s"SELECT c FROM $v1ScanView").queryExecution.analyzed
+              assert(!analyzed.exists(_.expressions.exists(_.exists(_.isInstanceOf[Cast]))))
+              assert(sql(s"SELECT c FROM $v1ScanView").collect().toSeq === Seq(Row("x  ")))
+            }
+          }
         }
       }
     }
@@ -588,15 +737,25 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
 
   test("SPARK-62436: V2 INSERT into CHAR destination enforces length regardless of column name") {
     val src = "spark_catalog.default.src_v2_write_len"
+    val okSrc = "spark_catalog.default.src_v2_write_len_ok"
     val view = s"$catalog.$namespace.v2_write_len"
+    val okView = s"$catalog.$namespace.v2_write_len_ok"
     val dst = s"$nonPartitionCatalog.$namespace.dst_v2_write_len"
-    withSQLConf(defaultCharVarcharConfs: _*) {
+    withSQLConf(
+        (defaultCharVarcharConfs :+
+          (SQLConf.STORE_ASSIGNMENT_POLICY.key ->
+            SQLConf.StoreAssignmentPolicy.ANSI.toString)): _*) {
       withTempPath { path =>
         Seq("toolong").toDF("c").write.parquet(path.toString)
-        withTable(src, dst) {
+        withTable(src, okSrc, dst) {
           sql(s"CREATE TABLE $src (c CHAR(5)) USING parquet LOCATION '$path'")
           sql(s"CREATE VIEW $view AS SELECT c FROM $src")
+          sql(s"CREATE TABLE $okSrc (c CHAR(5)) USING parquet")
+          sql(s"INSERT INTO $okSrc VALUES ('ab')")
+          sql(s"CREATE VIEW $okView AS SELECT c FROM $okSrc")
           sql(s"CREATE TABLE $dst (c CHAR(5)) $defaultUsing")
+          sql(s"INSERT INTO $dst SELECT c FROM $okView")
+          checkAnswer(spark.table(dst), Row("ab   "))
           Seq(s"SELECT c FROM $view", s"SELECT c AS renamed FROM $view").foreach { query =>
             withClue(query) {
               checkError(
@@ -607,6 +766,51 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
           }
         }
       }
+    }
+  }
+
+  test("SPARK-62436: V2 INSERT preserves UDT beside CHAR and parses reserved keyword fields") {
+    val udtDst = s"$nonPartitionCatalog.$namespace.dst_v2_udt_char"
+    val kwView = s"$catalog.$namespace.v2_kw_struct_char"
+    withSQLConf(
+        (defaultCharVarcharConfs ++ Seq(
+          SQLConf.STORE_ASSIGNMENT_POLICY.key -> SQLConf.StoreAssignmentPolicy.ANSI.toString,
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "true")): _*) {
+      withTable(udtDst) {
+        val charStructType = StructType(Seq(
+          StructField("u", new ExamplePointUDT()),
+          StructField("c", CharType(5))))
+        val strStructType = StructType(Seq(
+          StructField("u", new ExamplePointUDT()),
+          StructField("c", StringType)))
+        withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+          spark.createDataFrame(
+            spark.sparkContext.parallelize(Seq(Row(Row(new ExamplePoint(1.0, 2.0), "ab")))),
+            StructType(Seq(StructField("s", charStructType))))
+            .writeTo(udtDst).create()
+        }
+        val okDf = spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(Row(Row(new ExamplePoint(1.0, 2.0), "cd")))),
+          StructType(Seq(StructField("s", strStructType))))
+        okDf.writeTo(udtDst).append()
+        checkAnswer(spark.table(udtDst),
+          Seq(Row(Row(new ExamplePoint(1.0, 2.0), "ab   ")),
+            Row(Row(new ExamplePoint(1.0, 2.0), "cd   "))))
+
+        val tooLongDf = spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(Row(Row(new ExamplePoint(1.0, 2.0), "toolong")))),
+          StructType(Seq(StructField("s", strStructType))))
+        checkError(
+          exception = intercept[SparkRuntimeException](tooLongDf.writeTo(udtDst).append()),
+          condition = "EXCEED_LIMIT_LENGTH",
+          parameters = Map("limit" -> "5"))
+      }
+
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        sql(s"CREATE VIEW $kwView AS SELECT named_struct('select', CAST('x' AS CHAR(5))) AS s")
+      }
+      checkAnswer(sql(s"SELECT s.`select` FROM $kwView"), Row("x    "))
     }
   }
 

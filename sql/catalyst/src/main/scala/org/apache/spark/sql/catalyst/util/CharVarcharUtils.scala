@@ -209,9 +209,9 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   }
 
   // `catalogString` leaves struct field names unquoted (as Hive expects), so use the physical
-  // schema to quote field names that need escaping before parsing the annotation, and keep
-  // non-string leaf types (such as TimestampType, which `parseDataType` would otherwise resolve
-  // via `spark.sql.timestampType`) from the physical schema.
+  // schema to quote field names before parsing the annotation, and restore physical details that
+  // `parseDataType` drops or re-interprets: TimestampType (which would otherwise follow
+  // `spark.sql.timestampType`), UserDefinedType, and nested nullability.
   private[sql] def getRawType(dataType: => DataType, metadata: Metadata): Option[DataType] = {
     getRawTypeString(metadata).map { raw =>
       val dt = dataType
@@ -224,17 +224,27 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     (physical, parsed) match {
       case (TimestampType, TimestampNTZType) => TimestampType
       case (p: TimestampLTZNanosType, r: TimestampNTZNanosType) if p.precision == r.precision => p
+      case (p: UserDefinedType[_], r)
+          if DataType.equalsIgnoreNullability(p.sqlType, mergeParsedRawType(p.sqlType, r)) => p
       case (StructType(pFields), StructType(rFields)) if pFields.length == rFields.length =>
         StructType(rFields.zip(pFields).map { case (rf, pf) =>
-          if (rf.name == pf.name) rf.copy(dataType = mergeParsedRawType(pf.dataType, rf.dataType))
-          else rf
+          if (rf.name == pf.name) {
+            rf.copy(
+              dataType = mergeParsedRawType(pf.dataType, rf.dataType),
+              nullable = pf.nullable)
+          } else {
+            rf
+          }
         })
-      case (ArrayType(pEt, _), a @ ArrayType(rEt, _)) =>
-        a.copy(elementType = mergeParsedRawType(pEt, rEt))
-      case (MapType(pKt, pVt, _), m @ MapType(rKt, rVt, _)) =>
+      case (ArrayType(pEt, pContainsNull), a @ ArrayType(rEt, _)) =>
+        a.copy(
+          elementType = mergeParsedRawType(pEt, rEt),
+          containsNull = pContainsNull)
+      case (MapType(pKt, pVt, pValueContainsNull), m @ MapType(rKt, rVt, _)) =>
         m.copy(
           keyType = mergeParsedRawType(pKt, rKt),
-          valueType = mergeParsedRawType(pVt, rVt))
+          valueType = mergeParsedRawType(pVt, rVt),
+          valueContainsNull = pValueContainsNull)
       case (_, r) => r
     }
   }
@@ -274,16 +284,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
   // Annotations record `catalogString` with unquoted struct field names, e.g. struct<a.b:char(5)>.
   // Only rewrite an exact catalogString-shaped declaration: the physical schema supplies the field
-  // boundaries, even if a name itself contains commas, colons or backticks. Already quoted SQL is
-  // left alone.
+  // boundaries, even if a name contains special characters, backticks, or SQL reserved keywords
+  // under `spark.sql.ansi.enforceReservedKeywords`. Already quoted SQL is left alone.
   private def quoteRawFieldNames(dataType: => DataType, raw: String): String = {
     if (!raw.contains("struct<")) return raw
     val dt = dataType
-    val needsQuoting = dt.existsRecursively {
-      case s: StructType => s.fields.exists(f => QuotingUtils.needQuote(f.name))
-      case _ => false
-    }
-    if (!needsQuoting) return raw
     val result = new java.lang.StringBuilder(raw.length)
     var pos = 0
     def take(token: String, spelling: String): Boolean = {
@@ -298,11 +303,12 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         copy("struct<") && fields.indices.forall { i =>
           val field = fields(i)
           (i == 0 || copy(",")) &&
-            take(field.name + ":", QuotingUtils.quoteIfNeeded(field.name) + ":") &&
+            take(field.name + ":", QuotingUtils.quoteIdentifier(field.name) + ":") &&
             visit(field.dataType)
         } && copy(">")
       case ArrayType(et, _) => copy("array<") && visit(et) && copy(">")
       case MapType(kt, vt, _) => copy("map<") && visit(kt) && copy(",") && visit(vt) && copy(">")
+      case u: UserDefinedType[_] => visit(u.sqlType)
       case _: StringType =>
         // The annotation can have CHAR(n) or VARCHAR(n) where the physical type is STRING.
         val start = pos
@@ -325,40 +331,31 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     StructType(fields)
   }
 
-  private def applyCharAsVarchar(
-      field: StructField,
-      rawType: DataType,
-      conf: SQLConf): StructField = {
-    if (conf.getConf(SQLConf.CHAR_AS_VARCHAR)) {
-      field.copy(
-        dataType = replaceCharWithVarchar(rawType),
-        metadata = cleanMetadata(field.metadata))
-    } else {
-      field.copy(dataType = rawType)
-    }
-  }
-
   def getRawSchema(schema: StructType, conf: SQLConf): StructType = {
     val fields = schema.map { field =>
-      getRawType(field.dataType, field.metadata)
-        .map(applyCharAsVarchar(field, _, conf))
-        .getOrElse(field)
+      getRawType(field.dataType, field.metadata).map { dt =>
+        if (conf.getConf(SQLConf.CHAR_AS_VARCHAR)) {
+          field.copy(
+            dataType = replaceCharWithVarchar(dt),
+            metadata = cleanMetadata(field.metadata))
+        } else {
+          field.copy(dataType = dt)
+        }
+      }.getOrElse(field)
     }
     StructType(fields)
   }
 
   /**
-   * Like [[getRawSchema(StructType, SQLConf)]], but restores CHAR/VARCHAR lengths onto each
-   * field's physical type via `restoreCharVarcharTypes` so nested field comments and nullability
-   * are preserved.
+   * Like `getRawSchema(StructType)`, but restores CHAR/VARCHAR types onto each field's physical
+   * type via [[restoreCharVarcharTypes]] so nested field comments, nullability and per-field
+   * annotations (such as `named_struct`) are preserved. Does not apply `spark.sql.charAsVarchar`,
+   * because evolution views must store their query's exact types to avoid failing schema sync on
+   * read.
    */
-  private[sql] def restoreRawSchema(schema: StructType, conf: SQLConf): StructType = {
+  private[sql] def restoreRawSchema(schema: StructType): StructType = {
     StructType(schema.map { field =>
-      if (getRawTypeString(field.metadata).isDefined) {
-        applyCharAsVarchar(field, restoreCharVarcharTypes(field.dataType, field.metadata), conf)
-      } else {
-        field
-      }
+      field.copy(dataType = restoreCharVarcharTypes(field.dataType, field.metadata))
     })
   }
 

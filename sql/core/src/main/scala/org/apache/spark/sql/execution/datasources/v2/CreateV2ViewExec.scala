@@ -95,7 +95,6 @@ private[v2] trait V2ViewPreparation extends LeafV2CommandExec {
 
     val aliasedPlanSchema = aliasPlan(
       session, query, userSpecifiedColumns, retainMetadata = retainColumnMetadata).schema
-    val conf = session.sessionState.conf
     val aliasedSchema =
       if (viewSchemaMode == SchemaEvolution || viewSchemaMode == SchemaTypeEvolution) {
         // Evolution views return their query's columns without casting, and schema sync compares
@@ -103,9 +102,9 @@ private[v2] trait V2ViewPreparation extends LeafV2CommandExec {
         // TODO: evolution views stored before this change keep types parsed from the annotation
         // alone (without nested comments or NOT NULL), so schema sync still fails for such a
         // column until the view is recreated.
-        CharVarcharUtils.restoreRawSchema(aliasedPlanSchema, conf)
+        CharVarcharUtils.restoreRawSchema(aliasedPlanSchema)
       } else {
-        CharVarcharUtils.getRawSchema(aliasedPlanSchema, conf)
+        CharVarcharUtils.getRawSchema(aliasedPlanSchema, session.sessionState.conf)
       }
     SchemaUtils.checkColumnNameDuplication(
       aliasedSchema.fieldNames.toImmutableArraySeq, session.sessionState.conf.resolver)

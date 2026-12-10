@@ -135,7 +135,7 @@ object FakeV2SessionCatalog extends TableCatalog with FunctionCatalog with Suppo
  *                   concrete tables. This pins one table state while allowing references to keep
  *                   different read-specific options.
  * @param v2ViewCache A mapping from the relation cache key of a v2 view with CHAR/VARCHAR columns,
- *                    loaded for a batch read, to its [[CachedV2View]] entry holding the raw stored
+ *                    loaded for a batch read, to its `CachedV2View` entry holding the raw stored
  *                    [[CatalogTable]] and the unexpanded view plan built for each typing mode, so
  *                    that a later reference under other CHAR/VARCHAR settings is re-typed without
  *                    loading the view from its catalog again.

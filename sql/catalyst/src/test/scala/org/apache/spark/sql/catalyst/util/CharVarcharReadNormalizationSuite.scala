@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
+import org.apache.spark.sql.catalyst.encoders.ExamplePointUDT
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, BoundReference, CodegenObjectFactoryMode, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.internal.SQLConf
@@ -101,6 +102,43 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     assert(CharVarcharUtils.restoreCharVarcharTypes(StringType, lcaseCharMd) === StringType)
     assert(CharVarcharUtils.restoreCharVarcharTypes(StringType("UNICODE"), lcaseVarcharMd) ===
       StringType("UNICODE"))
+
+    // Reserved SQL keyword struct field names must parse when ANSI reserved keywords are enforced.
+    val kwStruct = StructType(Seq(
+      StructField("select", CharType(5), nullable = false),
+      StructField("from", VarcharType(3))))
+    val kwField = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
+      StructType(Seq(StructField("s", kwStruct)))).head
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "true") {
+      assert(CharVarcharUtils.getRawType(kwField.dataType, kwField.metadata) === Some(kwStruct))
+      assert(CharVarcharUtils.restoreCharVarcharTypes(kwField.dataType, kwField.metadata) ===
+        kwStruct)
+    }
+
+    // getRawType(dataType, metadata) keeps UserDefinedType, TimestampType and nested nullability
+    // from the physical schema, while still rejecting mismatched UDT metadata.
+    val udtStruct = StructType(Seq(
+      StructField("u", new ExamplePointUDT(), nullable = false),
+      StructField("ts", TimestampType, nullable = false),
+      StructField("c", CharType(5), nullable = false),
+      StructField("a", ArrayType(VarcharType(3), containsNull = false)),
+      StructField("m", MapType(CharType(2), TimestampType, valueContainsNull = false))))
+    val udtField = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
+      StructType(Seq(StructField("s", udtStruct)))).head
+    withSQLConf(SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_NTZ") {
+      assert(CharVarcharUtils.getRawType(udtField.dataType, udtField.metadata) === Some(udtStruct))
+      assert(CharVarcharUtils.getRawSchema(StructType(Seq(udtField))).head.dataType === udtStruct)
+    }
+    val mismatchedUdt = AttributeReference(
+      "u",
+      new ExamplePointUDT(),
+      nullable = true,
+      attr("u", CharType(3)).metadata)()
+    intercept[SparkException] {
+      CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, Seq(mismatchedUdt))
+    }
   }
 
   test("mode resolves from the configs the way ApplyCharTypePadding applies them") {
