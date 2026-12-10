@@ -1080,8 +1080,10 @@ class CastWithAnsiOffSuite extends CastSuiteBase {
         StructField("invalid", BinaryType, nullable = false))))
 
       val targetStruct = StructType(Seq(
-        StructField("valid", StringType, nullable = false),
-        StructField("invalid", StringType, nullable = true))) // Must allow null now
+        // A LEGACY cast from BINARY returns NULL for invalid UTF-8, so a field cannot be NOT NULL.
+        StructField("valid", StringType, nullable = true),
+        StructField("invalid", StringType, nullable = true)))
+      assert(cast(structLiteral, targetStruct).resolved)
 
       val result = cast(structLiteral, targetStruct).eval()
       val resultRow = result.asInstanceOf[InternalRow]
@@ -1092,25 +1094,6 @@ class CastWithAnsiOffSuite extends CastSuiteBase {
       assert(resultRow.isNullAt(1))
     }
   }
-
-  test("SPARK-54586: forceNullable for Binary->String") {
-    // With validation enabled in LEGACY mode, should be nullable
-    withSQLConf(
-      SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8.key -> "false",
-      SQLConf.ANSI_ENABLED.key -> "false") {
-      assert(Cast.forceNullable(BinaryType, StringType) === true,
-        "forceNullable should return true for Binary->String in LEGACY mode with validation")
-    }
-
-    // With validation disabled in LEGACY mode, should NOT be nullable
-    withSQLConf(
-      SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8.key -> "true",
-      SQLConf.ANSI_ENABLED.key -> "false") {
-      assert(Cast.forceNullable(BinaryType, StringType) === false,
-        "forceNullable should return false for Binary->String without validation")
-    }
-  }
-
   test("SPARK-54586: cast binary to CHAR/VARCHAR with length constraints") {
     withSQLConf(
       SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8.key -> "false",

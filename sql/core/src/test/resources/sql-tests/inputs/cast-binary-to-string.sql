@@ -3,7 +3,7 @@
 
 -- Test UTF-8 validation when casting binary to string
 -- Tests for SPARK-54586: Validate UTF-8 when casting BinaryType to StringType
--- The default behavior (allowInvalidUtf8=false) ensures StringType always contains valid UTF-8
+-- Default (allowInvalidUtf8=false): a BINARY-to-STRING cast returns valid UTF-8, NULL or an error
 
 -- Valid UTF-8 should work in all modes
 CREATE TEMPORARY VIEW valid_utf8 AS VALUES

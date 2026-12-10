@@ -172,16 +172,24 @@ class BinaryOpsTestsMixin:
         cat_type = CategoricalDtype(categories=[b"2", b"3", b"1"])
         self.assert_eq(pser.astype(cat_type), psser.astype(cat_type))
 
+    def test_astype_bool(self):
+        # A binary is True when it is not empty, whether or not it is valid UTF-8, and a missing
+        # value is True. A cast to string would be NULL or fail for b"\x80" with validation.
+        pser = pd.Series([b"\x80", b"", b"1"])
+        for ansi in ["true", "false"]:
+            with self.sql_conf({"spark.sql.ansi.enabled": ansi}):
+                psser = ps.from_pandas(pser)
+                self.assert_eq(psser.astype(bool).to_list(), [True, False, True])
+                self.assert_eq(pser.astype(bool), psser.astype(bool))
+                self.assert_eq(
+                    ps.from_pandas(pd.Series([b"1", None, b""])).astype(bool).to_list(),
+                    [True, True, False],
+                )
+
     def test_astype_binary_to_string_with_validation(self):
         """Test Binary->String cast with UTF-8 validation enabled in LEGACY mode"""
-        from pyspark.sql import SparkSession
-
-        spark = SparkSession.getActiveSession()
-
-        try:
-            # Set LEGACY mode (ANSI=false) where invalid UTF-8 returns NULL
-            spark.conf.set("spark.sql.ansi.enabled", "false")
-
+        # LEGACY mode (ANSI=false) where invalid UTF-8 returns NULL
+        with self.sql_conf({"spark.sql.ansi.enabled": "false"}):
             pser = pd.Series([b"valid"])
             psser = ps.from_pandas(pser)
             result = psser.astype(str)
@@ -196,21 +204,16 @@ class BinaryOpsTestsMixin:
                 result_field.nullable,
                 "Binary->String cast should be nullable in LEGACY mode with validation enabled",
             )
-        finally:
-            # Reset to default (ANSI mode in Spark 4)
-            spark.conf.unset("spark.sql.ansi.enabled")
 
     def test_astype_binary_to_string_without_validation(self):
         """Test Binary->String cast with UTF-8 validation disabled in LEGACY mode"""
-        from pyspark.sql import SparkSession
-
-        spark = SparkSession.getActiveSession()
-
-        try:
-            # Set LEGACY mode and disable validation
-            spark.conf.set("spark.sql.ansi.enabled", "false")
-            spark.conf.set("spark.sql.legacy.castBinaryToString.allowInvalidUtf8", "true")
-
+        # LEGACY mode and no validation
+        with self.sql_conf(
+            {
+                "spark.sql.ansi.enabled": "false",
+                "spark.sql.legacy.castBinaryToString.allowInvalidUtf8": "true",
+            }
+        ):
             pser = pd.Series([b"data"])
             psser = ps.from_pandas(pser)
             result = psser.astype(str)
@@ -226,10 +229,6 @@ class BinaryOpsTestsMixin:
                 result_field.nullable,
                 "Binary->String cast should not be nullable when validation is disabled",
             )
-        finally:
-            # Reset configs
-            spark.conf.unset("spark.sql.legacy.castBinaryToString.allowInvalidUtf8")
-            spark.conf.unset("spark.sql.ansi.enabled")
 
     def test_neg(self):
         self.assertRaises(TypeError, lambda: -self.psser)
