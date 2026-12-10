@@ -6014,6 +6014,53 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
     }
   }
 
+  Seq("completes", "has its scans closed before it ends").foreach { howEnded =>
+    test(s"pooled iterators are scoped to their task when the first task $howEnded") {
+      withTempDir { dir =>
+        withDB(dir.getCanonicalPath) { db =>
+          db.put("aa", "1")
+          db.put("ab", "2")
+          db.put("ba", "3")
+          withScanTracking(db) { tracking =>
+            val firstTask = TaskContext.empty()
+            val secondTask = TaskContext.empty()
+            try {
+              TaskContext.withTaskContext(firstTask) {
+                // An exhausted scan leaves the first task's pooled iterator idle.
+                assert(db.prefixScan("b".getBytes, reuseIterator = true).map(toStr).toList ===
+                  List("ba" -> "3"))
+              }
+              // The second task's pooled iterator stays borrowed by a scan read halfway.
+              val borrowed = TaskContext.withTaskContext(secondTask) {
+                val scan = db.prefixScan("a".getBytes, reuseIterator = true)
+                assert(toStr(scan.next()) === ("aa" -> "1"))
+                scan
+              }
+              assert(db.numPooledScanIterators === 2)
+
+              if (howEnded == "completes") {
+                firstTask.markTaskCompleted(None)
+              } else {
+                db.closeScanIterators(firstTask)
+              }
+              assert(db.numPooledScanIterators === 1)
+              assert(tracking.closeCounts.toList === List(1, 0))
+              assert(tracking.iterators.last.isOwningHandle)
+              assert(borrowed.map(toStr).toList === List("ab" -> "2"))
+
+              secondTask.markTaskCompleted(None)
+              assert(db.numPooledScanIterators === 0)
+              assert(tracking.closeCounts.toList === List(1, 1))
+            } finally {
+              firstTask.markTaskCompleted(None)
+              secondTask.markTaskCompleted(None)
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("scans registered after task completion are closed immediately") {
     withTempDir { dir =>
       withDB(dir.getCanonicalPath) { db =>

@@ -4696,9 +4696,12 @@ object SQLConf {
       .doc("When true, the probes of stream-stream joins with state format version 4 reuse one " +
         "RocksDB iterator per task and column family instead of creating one per probe: each " +
         "probe resets the iterator's upper bound, refreshes it to see the latest writes and " +
-        "seeks it. A probe that overlaps an unfinished one uses a separate iterator, so a " +
-        "probe that is neither fully consumed nor closed makes the later probes of its task on " +
-        "the same column family use separate iterators until it is consumed or closed. " +
+        "seeks it. A range probe on a reused iterator also compares each key it reads with its " +
+        "upper bound and ends at the first key at or past it, one unsigned byte-array " +
+        "comparison per key, because RocksDB does not document whether it honors a bound " +
+        "rewritten in place. A probe that overlaps an unfinished one uses a separate iterator, " +
+        "so a probe that is neither fully consumed nor closed makes the later probes of its " +
+        "task on the same column family use separate iterators until it is consumed or closed. " +
         "Between probes, and from the task's last probe until the task ends, the reused " +
         "iterator keeps the RocksDB version it last refreshed to, so a memtable flushed by the " +
         "commit stays in memory and SST files removed by compaction stay on disk until the " +

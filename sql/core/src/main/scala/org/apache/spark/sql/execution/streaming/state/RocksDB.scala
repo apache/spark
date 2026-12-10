@@ -2060,12 +2060,14 @@ class RocksDB(
       newScanIterator(seekTarget, upperBoundBytes, cfName, reuseIterator)
     // A pooled iterator's upper bound is rewritten in place for each scan, which RocksDB documents
     // neither way, so a scan of a pooled iterator also ends at its bound itself.
-    val endKeyCheck = if (pooled) upperBoundBytes else None
+    // Null unless pooled, so that a scan of its own iterator makes one null check per key.
+    val pooledEndKey: Array[Byte] = if (pooled) upperBoundBytes.orNull else null
 
     registerScanIterator(new ScanIterator(releaseResources, pooled) {
       override protected def getNext(): ByteArrayPair = {
         val rawKey = if (iter.isValid) iter.key else null
-        if (rawKey != null && endKeyCheck.forall(Arrays.compareUnsigned(rawKey, _) < 0)) {
+        if (rawKey != null &&
+            (pooledEndKey == null || Arrays.compareUnsigned(rawKey, pooledEndKey) < 0)) {
           val key = if (useColumnFamilies) {
             decodeStateRowWithPrefix(rawKey)._1
           } else {
