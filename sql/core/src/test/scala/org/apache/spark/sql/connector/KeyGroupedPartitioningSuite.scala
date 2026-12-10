@@ -4004,6 +4004,105 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62737: a standing pair is kept in either join order") {
+    // `l` is bucketed twice on `a` (4 and 8 buckets), `r` once on `x` (8 buckets). `bucket(8, a)`
+    // pairs with `bucket(8, x)` as it stands, and `bucket(4, a)` only through a reduce; the
+    // standing pair is taken, so both join orders run on 8 partitions and reduce nothing.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("a", LongType), Column.create("v", LongType)),
+        Array(bucket(4, "a"), bucket(8, "a")))
+      sql("INSERT INTO testcat.ns.l VALUES (0, 0), (1, 1), (4, 4), (5, 5), (12, 12)")
+      createTable("r", Array(Column.create("x", LongType), Column.create("w", LongType)),
+        Array(bucket(8, "x")))
+      sql("INSERT INTO testcat.ns.r VALUES (0, 10), (4, 14), (5, 15), (7, 17)")
+      Seq(
+        "SELECT l.a, l.v, r.w FROM testcat.ns.l l JOIN testcat.ns.r r ON l.a = r.x",
+        "SELECT l.a, l.v, r.w FROM testcat.ns.r r JOIN testcat.ns.l l ON l.a = r.x").foreach {
+        query =>
+          withSQLConf(
+              SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+              SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+              SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+            val df = sql(query)
+            checkAnswer(df, Seq(Row(0L, 0L, 10L), Row(4L, 4L, 14L), Row(5L, 5L, 15L)))
+            val plan = df.queryExecution.executedPlan
+            assert(collectAllShuffles(plan).isEmpty, s"the pair is storage-partitioned:\n$plan")
+            assert(collectAllGroupPartitions(plan).flatMap(_.joinKeyPositions) === Seq(Seq(1)),
+              s"`l` keeps `bucket(8, a)`:\n$plan")
+            assert(collectAllGroupPartitions(plan).forall(_.reducers.isEmpty),
+              s"nothing is reduced:\n$plan")
+          }
+      }
+    }
+  }
+
+  test("SPARK-62737: a standing pair that covers the join keys wins over a reduce") {
+    // The largest matching gives `bucket(4, y)` to `bucket(8, a)` through a reduce, which leaves
+    // `b` uncovered. The standing matching keeps `bucket(4, a)` and `bucket(4, b)` and pairs every
+    // position, so the join is planned instead of shuffled.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("a", LongType), Column.create("b", LongType),
+        Column.create("v", LongType)), Array(bucket(4, "a"), bucket(8, "a"), bucket(4, "b")))
+      sql("INSERT INTO testcat.ns.l VALUES (0, 0, 0), (1, 1, 1), (4, 0, 4), (5, 1, 5), " +
+        "(12, 0, 12)")
+      createTable("r", Array(Column.create("x", LongType), Column.create("y", LongType),
+        Column.create("w", LongType)), Array(bucket(4, "x"), bucket(4, "y")))
+      sql("INSERT INTO testcat.ns.r VALUES (0, 0, 10), (4, 0, 14), (5, 1, 15), (7, 1, 17)")
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+        val df = sql("SELECT l.a, l.b, l.v, r.w FROM testcat.ns.l l JOIN testcat.ns.r r " +
+          "ON l.a = r.x AND l.b = r.y AND l.a = r.y")
+        checkAnswer(df, Seq(Row(0L, 0L, 0L, 10L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty, s"the pair is storage-partitioned:\n$plan")
+        assert(collectAllGroupPartitions(plan).flatMap(_.joinKeyPositions) === Seq(Seq(0, 2)),
+          s"`l` keeps `bucket(4, a)` and `bucket(4, b)`:\n$plan")
+      }
+    }
+  }
+
+  test("SPARK-62737: the matching keeps the plan of an in-order pair") {
+    // `l` is partitioned by `[identity(c), bucket(8, c), bucket(8, a)]` and `r` by
+    // `[identity(y), bucket(4, y), bucket(8, y)]`, joined on `a` and `c` against `y`. The standing
+    // matching pairs two positions and needs a reduce for the third, so the index-aligned pairing
+    // is kept, which reduces `bucket(8, c)` and keeps `bucket(8, a)`, the key of the GROUP BY
+    // above.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("a", LongType), Column.create("c", LongType)),
+        Array(identity("c"), bucket(8, "c"), bucket(8, "a")))
+      sql("INSERT INTO testcat.ns.l VALUES " +
+        (0 until 64).map(i => s"(${i % 13}, ${i % 7})").mkString(", "))
+      createTable("r", Array(Column.create("y", LongType), Column.create("w", LongType)),
+        Array(identity("y"), bucket(4, "y"), bucket(8, "y")))
+      sql("INSERT INTO testcat.ns.r VALUES " + (0 until 20).map(i => s"($i, $i)").mkString(", "))
+      val query = "SELECT a, count(*) FROM (SELECT l.a, l.c, r.w FROM testcat.ns.l l " +
+        "LEFT JOIN testcat.ns.r r ON l.a = r.y AND l.c = r.y) GROUP BY a"
+      val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+        spark.sql(query).collect().toSeq
+      }
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty, s"the pair is storage-partitioned:\n$plan")
+        val join = collect(plan) { case j: SortMergeJoinExec => j }.head
+        assert(join.outputPartitioning.numPartitions === 45,
+          s"the in-order pair keeps `bucket(8, a)`:\n$plan")
+        assert(collectAllGroupPartitions(plan).map(_.outputPartitioning.numPartitions).sorted ===
+          Seq(8, 45, 45), s"the aggregate runs on 8 partitions:\n$plan")
+      }
+    }
+  }
+
   test("SPARK-62737: a reordered side is paired through a reduce") {
     // `l` reports `[a, bucket(8, b)]` and `r` the same keys the other way round, with a coarser
     // bucket: `[bucket(4, y), x]`. The pair is planned by reordering `r`, and then reduces `l`'s

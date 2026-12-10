@@ -1258,8 +1258,8 @@ case class KeyedPartitioning(
       // either. An expression that *is* a cluster key is the identity form, which cannot serve as
       // a template but does pair as it stands through `isKeyCompatible`'s identity clause,
       // unless it is a transform `canPairAsItsKey` refuses.
-      // `projectedOnto` returns `None` for a layout that may hold undeclared rows, so such a
-      // layout stays unprojected here.
+      // `projectedOnto` never projects a layout that may hold undeclared rows. It returns `None`,
+      // or this spec itself when the positions keep every index in order.
       result.projectedOnto(joinKeyPositions).getOrElse(result)
     } else {
       result
@@ -2577,12 +2577,13 @@ case class KeyedShuffleSpec(
    * undeclared rows is kept whole in its own order or the pair is refused, and nothing is
    * projected when both sides may.
    *
-   * Positions are decided in order, and each prefers the partners that pair as they stand (the
-   * identity form, or the same function in the reference form) over those only a reduce pairs, then
-   * the lower index. So sides whose positions pair as they stand position by position stay
-   * unprojected. The preference is per position: an earlier position may take, through a reduce, a
-   * partner a later one would pair as it stands, e.g. `[bucket(8, a), bucket(4, a)]` against
-   * `[bucket(4, x)]` keeps `bucket(8, a)` and reduces it.
+   * Which pairs are tried is decided in three steps. A matching over only the partners that pair
+   * as they stand (the identity form, or the same function in the reference form) is taken when
+   * it pairs as many positions as the largest matching, so sides whose positions pair as they
+   * stand position by position stay unprojected. Otherwise the index-aligned pairing is kept when
+   * [[areKeysCompatible]] accepts it, which keeps every position in its place. Otherwise the
+   * largest matching is taken. For example, `[bucket(8, a), bucket(4, a)]` against
+   * `[bucket(4, x)]` keeps `bucket(4, a)`.
    * {{{
    *   l.a = r.x AND l.a = r.y AND l.c = r.x, clustered on (a, a, c) and (x, y, x)
    *     this:  [bucket(4, a), bucket(4, c)]   partners: 0 -> [0, 1], 1 -> [0]
@@ -2598,7 +2599,7 @@ case class KeyedShuffleSpec(
    * only a reduce lines up still pairs unless a side may hold undeclared rows.
    *
    * A projected side must still pass `KeyedPartitioning.mayCoPartition`, and the projected pair
-   * [[areKeysCompatible]]. Only the first largest matching is tried. Dropping a position can make
+   * [[areKeysCompatible]]. One matching is tried, chosen as above. Dropping a position can make
    * the layout coarser than shuffling both sides: `[bucket(4, a), bucket(8, a)]` against
    * `[bucket(4, x)]` runs on at most 4 partitions, the trade the subset permission makes for a
    * single child too.
@@ -2612,17 +2613,35 @@ case class KeyedShuffleSpec(
     // Downgraded for a marked side as `areKeysCompatible` does, so the matching and the final check
     // below agree on which positions pair.
     val allowReduce = !thisMarked && !otherMarked
-    // `from`'s positions matched to `to`'s, in `from`'s order. Each position's partners come in
-    // preference order: those that pair as they stand, then those only a reduce pairs.
     def matching(from: KeyedShuffleSpec, to: KeyedShuffleSpec): Seq[(Int, Int)] = {
       val toSize = to.partitioning.expressions.length
-      val candidates = from.partitioning.expressions.indices.map { i =>
-        val (exact, reduced) = (0 until toSize)
+      val partners = from.partitioning.expressions.indices.map { i =>
+        (0 until toSize)
           .filter(j => from.isKeyCompatible(i, to, j, allowReduce))
           .partition(j => !allowReduce || from.isKeyCompatible(i, to, j, allowReduce = false))
-        exact ++ reduced
       }
-      KeyedPartitioning.maximumMatching(candidates, toSize)
+      val largest = KeyedPartitioning.maximumMatching(
+        partners.map { case (exact, reduced) => exact ++ reduced }, toSize)
+      lazy val exactOnly = KeyedPartitioning.maximumMatching(partners.map(_._1), toSize)
+      // The pairing, in order of preference:
+      // 1. `!allowReduce`: a side that may hold undeclared rows pairs only as it stands, so
+      //    nothing is reduced and the largest matching is the pairing.
+      // 2. `exactOnly.size == largest.size`: the partners that pair as they stand reach the
+      //    largest size on their own, so taking them loses no position and does no reduce.
+      // 3. `from.areKeysCompatible(to, allowReduce)`: some position needs a reduce, and the
+      //    layouts are compatible at equal indices. Keep that pairing, as it can be finer than a
+      //    largest matching that drops or reorders positions.
+      // 4. Otherwise no pairing at equal indices is admitted, so no pairing is owed: take a
+      //    largest matching, dropping or reordering positions as needed.
+      if (!allowReduce) {
+        largest
+      } else if (exactOnly.size == largest.size) {
+        exactOnly
+      } else if (from.areKeysCompatible(to, allowReduce)) {
+        from.partitioning.expressions.indices.map(i => (i, i))
+      } else {
+        largest
+      }
     }
     // A marked `other` runs the matching, which is the only way it keeps its own order.
     val pairs = if (otherMarked) matching(other, this).map(_.swap) else matching(this, other)
