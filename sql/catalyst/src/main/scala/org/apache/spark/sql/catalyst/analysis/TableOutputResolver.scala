@@ -670,8 +670,17 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       enforceFullOutput: Boolean,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Option[NamedExpression] = {
     val nullCheckedInput = checkNullability(input, expected, conf, colPath)
+    // `struct` is only evaluated when `nullCheckedInput` is non-null (guarded by `If(IsNull(...))`
+    // below), so wrap it in `KnownNotNull` whenever `inputType` has a NOT NULL field to preserve
+    // that field's non-nullability through `GetStructField` (including under LEGACY policy).
+    val structInput =
+      if (nullCheckedInput.nullable && inputType.fields.exists(!_.nullable)) {
+        KnownNotNull(nullCheckedInput)
+      } else {
+        nullCheckedInput
+      }
     val fields = inputType.zipWithIndex.map { case (f, i) =>
-      Alias(GetStructField(nullCheckedInput, i, Some(f.name)), f.name)()
+      Alias(GetStructField(structInput, i, Some(f.name)), f.name)()
     }
     val defaultValueMode = if (fillDefaultValue) RECURSE else NONE
     // Generated columns cannot be nested, so the auto-filled set is always empty here.

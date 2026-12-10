@@ -112,13 +112,14 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     withSQLConf(
       SQLConf.ANSI_ENABLED.key -> "true",
       SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "true") {
-      assert(CharVarcharUtils.getRawType(kwField.dataType, kwField.metadata) === Some(kwStruct))
+      assert(DataType.equalsIgnoreNullability(
+        CharVarcharUtils.getRawType(kwField.dataType, kwField.metadata).get, kwStruct))
       assert(CharVarcharUtils.restoreCharVarcharTypes(kwField.dataType, kwField.metadata) ===
         kwStruct)
     }
 
-    // getRawType(dataType, metadata) keeps UserDefinedType, TimestampType, nested nullability
-    // and nested field metadata from the physical schema, while rejecting mismatched UDT metadata.
+    // getRawType(dataType, metadata) keeps UserDefinedType and TimestampType from the physical
+    // schema (matching parseDataType nullability), while rejecting mismatched UDT metadata.
     val udtStruct = StructType(Seq(
       StructField("u", new ExamplePointUDT(), nullable = false),
       StructField("ts", TimestampType, nullable = false),
@@ -128,8 +129,12 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     val udtField = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
       StructType(Seq(StructField("s", udtStruct)))).head
     withSQLConf(SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_NTZ") {
-      assert(CharVarcharUtils.getRawType(udtField.dataType, udtField.metadata) === Some(udtStruct))
-      assert(CharVarcharUtils.getRawSchema(StructType(Seq(udtField))).head.dataType === udtStruct)
+      assert(DataType.equalsIgnoreNullability(
+        CharVarcharUtils.getRawType(udtField.dataType, udtField.metadata).get, udtStruct))
+      assert(DataType.equalsIgnoreNullability(
+        CharVarcharUtils.getRawSchema(StructType(Seq(udtField))).head.dataType, udtStruct))
+      assert(CharVarcharUtils.restoreCharVarcharTypes(udtField.dataType, udtField.metadata) ===
+        udtStruct)
     }
     val mismatchedUdt = AttributeReference(
       "u",

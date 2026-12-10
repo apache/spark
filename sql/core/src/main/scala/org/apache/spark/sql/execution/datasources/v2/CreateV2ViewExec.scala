@@ -97,9 +97,9 @@ private[v2] trait V2ViewPreparation extends LeafV2CommandExec {
       session, query, userSpecifiedColumns, retainMetadata = retainColumnMetadata).schema
     val aliasedSchema =
       if (viewSchemaMode == SchemaEvolution || viewSchemaMode == SchemaTypeEvolution) {
-        // Evolution views return their query's columns without casting, so restore per-field
-        // annotations (such as `named_struct`) without applying `spark.sql.charAsVarchar` so
-        // schema sync matches the query's actual types on read.
+        // Evolution views return their query's columns without casting, and schema sync compares
+        // nested field comments and nullability against the stored schema. Also restore per-field
+        // annotations (such as `named_struct`) without applying `spark.sql.charAsVarchar`.
         // TODO: evolution views stored before this change keep types parsed from the annotation
         // alone (without nested comments or NOT NULL), so schema sync still fails for such a
         // column until the view is recreated.

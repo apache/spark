@@ -57,7 +57,17 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2RelationBase
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
-import org.apache.spark.sql.types.{DataType, MetadataBuilder}
+import org.apache.spark.sql.types.{
+  ArrayType,
+  CharType,
+  DataType,
+  MapType,
+  MetadataBuilder,
+  NullType,
+  StringType,
+  StructType,
+  VarcharType
+}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 object ViewResolution {
@@ -88,24 +98,31 @@ object ViewResolution {
    * types the view was created with.
    */
   def withQueryCharVarcharTypes(desc: CatalogTable, child: LogicalPlan): LogicalPlan = {
-    child match {
-      case project: Project if desc.viewSchemaMode == SchemaTypeEvolution =>
-        project.mapExpressions {
-          case alias @ Alias(column: NamedExpression, name) =>
-            val metadata = new MetadataBuilder()
-              .withMetadata(CharVarcharUtils.cleanMetadata(alias.metadata))
-            CharVarcharUtils.getRawTypeString(column.metadata).foreach { rawType =>
-              metadata.putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType)
-            }
-            Alias(column, name)(
-              exprId = alias.exprId,
-              qualifier = alias.qualifier,
-              explicitMetadata = Some(metadata.build()),
-              nonInheritableMetadataKeys = alias.nonInheritableMetadataKeys)
-          case other => other
-        }
-      case _ => child
+    if (desc.viewSchemaMode != SchemaTypeEvolution) return child
+    def updateProject(project: Project): Project = {
+      project.mapExpressions {
+        case alias @ Alias(column: NamedExpression, name) =>
+          val metadata = new MetadataBuilder()
+            .withMetadata(CharVarcharUtils.cleanMetadata(alias.metadata))
+          CharVarcharUtils.getRawTypeString(column.metadata).foreach { rawType =>
+            metadata.putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType)
+          }
+          Alias(column, name)(
+            exprId = alias.exprId,
+            qualifier = alias.qualifier,
+            explicitMetadata = Some(metadata.build()),
+            nonInheritableMetadataKeys = alias.nonInheritableMetadataKeys)
+        case other => other
+      }
     }
+    def unwrap(plan: LogicalPlan): LogicalPlan = plan match {
+      case w @ WithCTE(inner, _) =>
+        val updated = unwrap(inner)
+        if (updated eq inner) w else w.copy(plan = updated)
+      case project: Project => updateProject(project)
+      case other => other
+    }
+    unwrap(child)
   }
 
   /**
@@ -131,25 +148,39 @@ object ViewResolution {
    */
   private[analysis] def withV2ViewColumnTypes(
       desc: CatalogTable,
-      query: LogicalPlan): LogicalPlan = query match {
-    case p: Project if desc.multipartIdentifier.isDefined && p.resolved =>
-      desc.viewSchemaMode match {
-        case SchemaEvolution | SchemaTypeEvolution => p
-        case _ =>
-          p.mapExpressions {
-            case a @ Alias(cast @ Cast(column: NamedExpression, _, _, _), _) =>
-              withFixedColumnType(a, cast, column, p.child)
-            case other => other
-          }
-      }
-    case _ => query
+      query: LogicalPlan): LogicalPlan = {
+    if (desc.multipartIdentifier.isEmpty || !query.resolved) return query
+    desc.viewSchemaMode match {
+      case SchemaEvolution | SchemaTypeEvolution => query
+      case mode =>
+        val isBinding = mode == SchemaBinding ||
+          (mode == SchemaUnsupported && !SQLConf.get.viewSchemaCompensation)
+        def unwrap(plan: LogicalPlan, cteDefs: Map[Long, LogicalPlan]): LogicalPlan = plan match {
+          // `CTESubstitution` lifts non-inlined CTEs (e.g. multi-reference, MATERIALIZED, or
+          // recursive) above the view's top-level `Project`. Reconcile that `Project` with the
+          // outer CTE definitions in scope.
+          case w @ WithCTE(inner, defs) =>
+            val updated = unwrap(inner, cteDefs ++ defs.map(d => d.id -> d.child))
+            if (updated eq inner) w else w.copy(plan = updated)
+          case p: Project =>
+            p.mapExpressions {
+              case a @ Alias(cast @ Cast(column: NamedExpression, _, _, _), _) =>
+                withFixedColumnType(a, cast, column, p.child, cteDefs, isBinding)
+              case other => other
+            }
+          case other => other
+        }
+        unwrap(query, Map.empty)
+    }
   }
 
   private def withFixedColumnType(
       alias: Alias,
       cast: Cast,
       column: NamedExpression,
-      queryChild: LogicalPlan): Alias = {
+      queryChild: LogicalPlan,
+      cteDefs: Map[Long, LogicalPlan],
+      isBinding: Boolean): Alias = {
     val stored = CharVarcharUtils.getRawTypeString(alias.metadata)
     if (stored.isEmpty || CharVarcharUtils.hasCharVarchar(cast.dataType)) return alias
 
@@ -162,7 +193,7 @@ object ViewResolution {
       (sameType && stored == CharVarcharUtils.getRawTypeString(column.metadata)) ||
         DataType.equalsIgnoreNullability(
           bound, CharVarcharUtils.restoreCharVarcharTypes(column.dataType, column.metadata))
-    if (sameDeclared && columnSatisfiesBound(column, bound, queryChild)) {
+    if (sameDeclared && columnSatisfiesBound(column, bound, queryChild, cteDefs)) {
       return if (sameType) alias.withNewChild(column) else alias
     }
 
@@ -171,12 +202,36 @@ object ViewResolution {
     // padding short values. The same check applies inside structs, arrays and maps.
     val conf = SQLConf.get
     if (!CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) return alias
+    if (isBinding && !canUpCastToBound(column.dataType, bound)) {
+      throw QueryCompilationErrors.upCastFailureError(column.sql, column, bound, Nil)
+    }
     val target = if (CharVarcharReadMode.fromConf(conf).isDefined) bound else {
       CharVarcharUtils.replaceCharWithVarchar(bound)
     }
     // The inner cast enforces the declared bound; the outer one keeps the view's STRING
     // representation, including field metadata and nullability for complex types.
     alias.withNewChild(cast.copy(child = cast.copy(dataType = target)))
+  }
+
+  // Under `WITH SCHEMA BINDING`, `SessionCatalog` emitted `UpCast(col, StringType)` because the
+  // v2 view's CHAR/VARCHAR column was lowered to annotated STRING. `UpCastRule` allows any
+  // AtomicType or CalendarIntervalType to up-cast to plain STRING, but not to CHAR/VARCHAR. Reject
+  // non-string -> CHAR/VARCHAR changes here so `SELECT count(*)` fails analysis as `UpCast` would
+  // against the raw CHAR/VARCHAR type, while still allowing string -> CHAR/VARCHAR to enforce the
+  // stored bound at runtime.
+  private def canUpCastToBound(from: DataType, bound: DataType): Boolean = (from, bound) match {
+    case (NullType, _) => true
+    case (_: StringType, _: CharType | _: VarcharType) => true
+    case (StructType(fromFields), StructType(toFields)) =>
+      fromFields.length == toFields.length &&
+        fromFields.zip(toFields).forall { case (f1, f2) =>
+          (!f1.nullable || f2.nullable) && canUpCastToBound(f1.dataType, f2.dataType)
+        }
+    case (ArrayType(fromEt, fn), ArrayType(toEt, tn)) =>
+      (!fn || tn) && canUpCastToBound(fromEt, toEt)
+    case (MapType(fromKt, fromVt, fn), MapType(toKt, toVt, tn)) =>
+      (!fn || tn) && canUpCastToBound(fromKt, toKt) && canUpCastToBound(fromVt, toVt)
+    case _ => Cast.canUpCast(from, bound)
   }
 
   // Drop a fixed v2 view's bound cast only when the underlying column is provably produced with
@@ -186,7 +241,8 @@ object ViewResolution {
   private def columnSatisfiesBound(
       column: NamedExpression,
       bound: DataType,
-      plan: LogicalPlan): Boolean = {
+      plan: LogicalPlan,
+      initialCteDefs: Map[Long, LogicalPlan]): Boolean = {
     def restored(a: Attribute): DataType =
       CharVarcharUtils.restoreCharVarcharTypes(a.dataType, a.metadata)
 
@@ -302,7 +358,7 @@ object ViewResolution {
     }
 
     column match {
-      case attr: Attribute => check(attr, bound, plan, Map.empty)
+      case attr: Attribute => check(attr, bound, plan, initialCteDefs)
       case _ => false
     }
   }

@@ -525,15 +525,21 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
 
         val expectedWithComment =
           StructType(Seq(StructField("k", VarcharType(5)).withComment("key")))
-        Seq(evoName, teName, defName, bindName).foreach { n =>
+        val expectedWithoutComment = StructType(Seq(StructField("k", VarcharType(5))))
+        Seq(evoName, teName).foreach { n =>
           assert(viewCatalog.getStoredView(Array(namespace), n).columns().head.dataType() ===
             expectedWithComment, n)
           checkAnswer(sql(s"SELECT count(*) FROM $catalog.$namespace.$n"), Row(1))
         }
+        Seq(defName, bindName).foreach { n =>
+          assert(viewCatalog.getStoredView(Array(namespace), n).columns().head.dataType() ===
+            expectedWithoutComment, n)
+          checkAnswer(sql(s"SELECT count(*) FROM $catalog.$namespace.$n"), Row(1))
+        }
 
         // Compensation view over STRUCT<v: VARIANT NOT NULL, c: VARCHAR(5) COMMENT 'key'> keeps
-        // both NOT NULL and the sibling comment so reading the unchanged table needs no struct
-        // cast (which ANSI cast would reject for VARIANT NOT NULL).
+        // nullable VARIANT in getRawSchema (matching parseDataType), so reading the unchanged
+        // table, dropping the comment, and widening VARCHAR(5) to VARCHAR(10) all succeed.
         val variantV1Src = "spark_catalog.default.src_variant_not_null_comment"
         val variantV2Src = s"$nonPartitionCatalog.$namespace.src_v2_variant_not_null_comment"
         val variantV1CompView = "spark_catalog.default.v1_variant_not_null_comp"
@@ -554,6 +560,28 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
             checkAnswer(sql(s"SELECT count(*) FROM $variantV1CompView"), Row(0))
             checkAnswer(sql(s"SELECT count(*) FROM $variantV2CompView"), Row(0))
             checkAnswer(sql(s"SELECT count(*) FROM $variantV2OnV2CompView"), Row(0))
+
+            // Removing only the sibling comment must still allow reading the view.
+            sql(s"DROP TABLE $variantV1Src")
+            sql(s"CREATE TABLE $variantV1Src " +
+              "(s STRUCT<v: VARIANT NOT NULL, c: VARCHAR(5)>) USING parquet")
+            checkAnswer(sql(s"SELECT count(*) FROM $variantV1CompView"), Row(0))
+            checkAnswer(sql(s"SELECT count(*) FROM $variantV2CompView"), Row(0))
+
+            // Widening the VARCHAR sibling must also succeed and enforce the stored VARCHAR(5).
+            sql(s"DROP TABLE $variantV1Src")
+            sql(s"CREATE TABLE $variantV1Src " +
+              "(s STRUCT<v: VARIANT NOT NULL, c: VARCHAR(10) COMMENT 'key'>) USING parquet")
+            sql(s"INSERT INTO $variantV1Src SELECT named_struct('v', parse_json('1'), 'c', 'ab')")
+            checkAnswer(sql(s"SELECT count(*) FROM $variantV2CompView"), Row(1))
+            checkAnswer(sql(s"SELECT s.c FROM $variantV2CompView"), Row("ab"))
+            sql(s"INSERT INTO $variantV1Src " +
+              "SELECT named_struct('v', parse_json('2'), 'c', 'toolong')")
+            checkError(
+              exception = intercept[SparkRuntimeException](
+                sql(s"SELECT s.c FROM $variantV2CompView").collect()),
+              condition = "EXCEED_LIMIT_LENGTH",
+              parameters = Map("limit" -> "5"))
           }
         }
 
@@ -788,19 +816,37 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
 
           // Under LEGACY storeAssignmentPolicy, compatible schemas still run write-side
           // CHAR/VARCHAR length checks while incompatible writes keep rejecting LEGACY.
-          withSQLConf(
-              SQLConf.STORE_ASSIGNMENT_POLICY.key ->
-                SQLConf.StoreAssignmentPolicy.LEGACY.toString) {
-            sql(s"INSERT INTO $dst SELECT c FROM $okView")
-            checkAnswer(spark.table(dst), Seq(Row("ab   "), Row("ab   ")))
-            checkError(
-              exception = intercept[SparkRuntimeException](
-                sql(s"INSERT INTO $dst SELECT c FROM $view")),
-              condition = "EXCEED_LIMIT_LENGTH",
-              parameters = Map("limit" -> "5"))
-            val e = intercept[AnalysisException](
-              sql(s"INSERT INTO $dst SELECT c AS renamed FROM $view"))
-            assert(e.getCondition === "_LEGACY_ERROR_TEMP_1000")
+          val srcStruct = s"$nonPartitionCatalog.$namespace.src_v2_legacy_req_varchar"
+          val dstStruct = s"$nonPartitionCatalog.$namespace.dst_v2_legacy_req_varchar"
+          withTable(srcStruct, dstStruct) {
+            sql(s"CREATE TABLE $srcStruct (s STRUCT<k: VARCHAR(5) NOT NULL>) $defaultUsing")
+            sql(s"CREATE TABLE $dstStruct (s STRUCT<k: VARCHAR(5) NOT NULL>) $defaultUsing")
+            sql(s"INSERT INTO $srcStruct VALUES (named_struct('k', 'ab')), (NULL)")
+
+            withSQLConf(
+                SQLConf.STORE_ASSIGNMENT_POLICY.key ->
+                  SQLConf.StoreAssignmentPolicy.LEGACY.toString) {
+              sql(s"INSERT INTO $dst SELECT c FROM $okView")
+              checkAnswer(spark.table(dst), Seq(Row("ab   "), Row("ab   ")))
+              checkError(
+                exception = intercept[SparkRuntimeException](
+                  sql(s"INSERT INTO $dst SELECT c FROM $view")),
+                condition = "EXCEED_LIMIT_LENGTH",
+                parameters = Map("limit" -> "5"))
+              val e = intercept[AnalysisException](
+                sql(s"INSERT INTO $dst SELECT c AS renamed FROM $view"))
+              assert(e.getCondition === "_LEGACY_ERROR_TEMP_1000")
+
+              // Copying between two V2 tables with the same nullable STRUCT containing a NOT NULL
+              // VARCHAR field must succeed under LEGACY for positional insert, by-name append,
+              // and overwrite (preserving inner non-nullability via KnownNotNull).
+              sql(s"INSERT INTO $dstStruct SELECT * FROM $srcStruct")
+              sql(s"INSERT INTO $dstStruct BY NAME SELECT s FROM $srcStruct")
+              checkAnswer(spark.table(dstStruct),
+                Seq(Row(Row("ab")), Row(null), Row(Row("ab")), Row(null)))
+              sql(s"INSERT OVERWRITE $dstStruct SELECT * FROM $srcStruct")
+              checkAnswer(spark.table(dstStruct), Seq(Row(Row("ab")), Row(null)))
+            }
           }
 
           // First-class CHAR/VARCHAR V2 writes with matching schemas clean metadata without
@@ -809,6 +855,60 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
             sql(s"INSERT INTO $dst SELECT c FROM $okSrc")
             checkAnswer(spark.table(dst), Seq(Row("ab   "), Row("ab   "), Row("ab   ")))
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62436: V2 BINDING view rejects incompatible type change and CTE views enforce " +
+      "bound") {
+    val src = "spark_catalog.default.src_binding_incompat"
+    val bindView = s"$catalog.$namespace.v2_binding_incompat"
+    val multiCteView = s"$catalog.$namespace.v2_multi_ref_cte_varchar2"
+    val matCteView = s"$catalog.$namespace.v2_materialized_cte_varchar2"
+    val teCteView = s"$catalog.$namespace.v2_te_cte_varchar2"
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      withTable(src) {
+        sql(s"CREATE TABLE $src (c VARCHAR(2), s STRUCT<k: CHAR(3)>) USING parquet")
+        sql(s"CREATE VIEW $bindView WITH SCHEMA BINDING AS SELECT c, s FROM $src")
+        // Multi-reference and MATERIALIZED CTEs lift WithCTE above the view's top-level Project.
+        sql(s"CREATE VIEW $multiCteView AS " +
+          s"WITH u AS (SELECT c FROM $src) SELECT a.c FROM u a JOIN u b ON a.c = b.c")
+        sql(s"CREATE VIEW $matCteView AS " +
+          s"WITH u AS MATERIALIZED (SELECT c FROM $src) SELECT c FROM u")
+        sql(s"CREATE VIEW $teCteView WITH SCHEMA TYPE EVOLUTION AS " +
+          s"WITH u AS MATERIALIZED (SELECT c FROM $src) SELECT c FROM u")
+
+        sql(s"DROP TABLE $src")
+        sql(s"CREATE TABLE $src (c VARCHAR(10), s STRUCT<k: CHAR(3)>) USING parquet")
+        sql(s"INSERT INTO $src SELECT 'abcdef', named_struct('k', 'ab')")
+        withBothViewAnalyzers {
+          Seq(multiCteView, matCteView).foreach { v =>
+            withClue(v) {
+              checkError(
+                exception = intercept[SparkRuntimeException](sql(s"SELECT c FROM $v").collect()),
+                condition = "EXCEED_LIMIT_LENGTH",
+                parameters = Map("limit" -> "2"))
+            }
+          }
+          assert(CharVarcharUtils.getRawType(spark.table(teCteView).schema("c").metadata)
+            .contains(VarcharType(10)))
+          assert(sql(s"SELECT c FROM $teCteView").collect().toSeq === Seq(Row("abcdef")))
+        }
+
+        // Changing CHAR/VARCHAR to INT on a WITH SCHEMA BINDING view must fail analysis even
+        // on SELECT count(*) (UpCastRule rejects INT -> CHAR/VARCHAR).
+        sql(s"DROP TABLE $src")
+        sql(s"CREATE TABLE $src (c INT, s STRUCT<k: CHAR(3)>) USING parquet")
+        withBothViewAnalyzers {
+          val e = intercept[AnalysisException](sql(s"SELECT count(*) FROM $bindView").collect())
+          assert(e.getCondition === "CANNOT_UP_CAST_DATATYPE")
+        }
+        sql(s"DROP TABLE $src")
+        sql(s"CREATE TABLE $src (c VARCHAR(2), s STRUCT<k: INT>) USING parquet")
+        withBothViewAnalyzers {
+          val e = intercept[AnalysisException](sql(s"SELECT count(*) FROM $bindView").collect())
+          assert(e.getCondition === "CANNOT_UP_CAST_DATATYPE")
         }
       }
     }
