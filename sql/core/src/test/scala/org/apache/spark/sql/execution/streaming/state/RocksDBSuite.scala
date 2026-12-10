@@ -5437,9 +5437,9 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
             // Wait until the db close either went ahead or blocks on the scan cleanup.
             eventually(timeout(10.seconds)) {
               val threadInfo =
-                ManagementFactory.getThreadMXBean.getThreadInfo(dbCloseThread.threadId)
+                ManagementFactory.getThreadMXBean.getThreadInfo(dbCloseThread.getId)
               assert(tracking.nativeCloseCalls > 0 ||
-                Option(threadInfo).exists(_.getLockOwnerId == cleanupThread.threadId))
+                Option(threadInfo).exists(_.getLockOwnerId == cleanupThread.getId))
             }
             assert(tracking.nativeCloseCalls === 0)
           } finally {
