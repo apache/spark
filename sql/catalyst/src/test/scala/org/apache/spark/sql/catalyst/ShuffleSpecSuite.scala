@@ -116,6 +116,69 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     assert(unbucketed.reducers(unbucketed).isEmpty)
   }
 
+  /**
+   * A bucket-like reducible function that reduces from the finer side onto the greatest common
+   * divisor of the two bucket counts, which is a two-sided reduce, and implements no reducer from
+   * the coarser side. Local to the suite for the same reason as `FakeBucket`.
+   */
+  private class FinerSideBucket extends ScalarFunction[java.lang.Long]
+      with ReducibleFunction[java.lang.Long, java.lang.Long] {
+    override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+    override def resultType(): DataType = LongType
+    override def name(): String = "test.finerSideBucket"
+    override def canonicalName(): String = name()
+    override def produceResult(input: InternalRow): java.lang.Long = input.getLong(1)
+    override def reducer(
+        thisNumBuckets: Int,
+        other: ReducibleFunction[_, _],
+        otherNumBuckets: Int): Reducer[java.lang.Long, java.lang.Long] = {
+      if (thisNumBuckets < otherNumBuckets) {
+        throw new UnsupportedOperationException("no reducer from the coarser side")
+      }
+      val gcd = BigInt(thisNumBuckets).gcd(BigInt(otherNumBuckets)).toInt
+      new Reducer[java.lang.Long, java.lang.Long] {
+        override def reduce(v: java.lang.Long): java.lang.Long = v % gcd
+        override def resultType(): DataType = LongType
+      }
+    }
+  }
+
+  test("SPARK-62858: a reducer from one direction does not pair with one that implements none") {
+    val a = $"a".long
+    val fn = new FinerSideBucket
+    val bucket12 = TransformExpression(fn, Seq(a), Some(12))
+    val bucket8 = TransformExpression(fn, Seq(a), Some(8))
+    assert(bucket12.reducers(bucket8).isDefined, "test setup: the finer side has a reducer")
+    assert(bucket8.reducers(bucket12).isEmpty, "test setup: the coarser side implements none")
+    def spec(expression: Expression): KeyedShuffleSpec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(expression), Seq(InternalRow(0L), InternalRow(1L))),
+      ClusteredDistribution(Seq(a)))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+      // The reducer is two-sided, so reducing only the finer side would pair keys from two key
+      // spaces. With no answer from the coarser side, Spark cannot tell, and the pair has no
+      // reducer in either order, for the compatibility check and the reduce alike.
+      Seq((bucket12, bucket8), (bucket8, bucket12)).foreach { case (left, right) =>
+        assert(!left.isCompatible(right), s"$left vs $right")
+        assert(left.pairReducers(right) == ((None, None)), s"$left vs $right")
+        assert(!spec(left).areKeysCompatible(spec(right), allowReduce = true), s"$left vs $right")
+        assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
+      }
+
+      // Positive control: a reducer with `null` from the other direction is a one-side reduce.
+      val bucket8Fake = TransformExpression(new FakeBucket, Seq(a), Some(8))
+      val bucket4Fake = TransformExpression(new FakeBucket, Seq(a), Some(4))
+      assert(bucket8Fake.isCompatible(bucket4Fake))
+      assert(bucket4Fake.isCompatible(bucket8Fake))
+      val (finer, coarser) = bucket8Fake.pairReducers(bucket4Fake)
+      assert(finer.isDefined && coarser.isEmpty)
+      assert(spec(bucket8Fake).reducersBothWays(spec(bucket4Fake))._1.isDefined)
+    }
+  }
+
   test("SPARK-59289: createShuffleSpec keeps a member that only satisfies after a projection") {
     val a = AttributeReference("a", IntegerType)()
     val b = AttributeReference("b", IntegerType)()

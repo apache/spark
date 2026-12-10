@@ -2642,8 +2642,7 @@ case class KeyedShuffleSpec(
             (None, None)
 
           case (e1: TransformExpression, e2: TransformExpression) =>
-            val thisReducer = e1.reducers(e2)
-            val otherReducer = e2.reducers(e1)
+            val (thisReducer, otherReducer) = e1.pairReducers(e2)
 
             val thisResult = thisReducer.map { reducer =>
               if (otherReducer.isEmpty) {

@@ -57,6 +57,13 @@ import org.apache.spark.annotation.Evolving;
  * A function implements only the overload for its kind: a bucket function the bucket overload,
  * and every other function the one-argument overload. Each overload throws
  * {@link UnsupportedOperationException} by default, which Spark reads as no reducer.
+ * <p>
+ * Spark asks both functions of a pair for a reducer onto the other. A reducer from one of them,
+ * with {@code null} from the other, is read as r(f_source(x)) = f_target(x), so only the source
+ * side is reduced. A pair that needs a reducer on each side, such as two bucket counts that
+ * reduce onto their greatest common divisor, returns one from each function. A reducer is not
+ * used when the other function implements no reducer for the pair, since Spark then cannot tell
+ * whether that reducer is one-sided.
  *
  * @param <I> reducer function input type
  * @param <O> reducer function output type

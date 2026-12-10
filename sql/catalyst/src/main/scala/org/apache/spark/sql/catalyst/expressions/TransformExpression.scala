@@ -110,22 +110,40 @@ case class TransformExpression(
    * [[TransformExpression]]'s function.
    *
    * This is true if both are instances of [[ReducibleFunction]] and there exists a [[Reducer]] r(x)
-   * such that r(t1(x)) = t2(x), or r(t2(x)) = t1(x), for all input x.
+   * such that r(t1(x)) = t2(x), or r(t2(x)) = t1(x), for all input x, or reducers r1(x) and r2(x)
+   * such that r1(t1(x)) = r2(t2(x)). It asks [[pairReducers]], so a reducer from one direction does
+   * not count when the other direction implements none.
    *
    * @param other the transform expression to compare to
    * @return true if compatible, false if not
    */
-  def isCompatible(other: TransformExpression): Boolean = {
-    if (isSameFunction(other)) {
-      true
-    } else {
-      (function, other.function) match {
-        case (f: ReducibleFunction[_, _], o: ReducibleFunction[_, _]) =>
-          val thisReducer = reducer(f, numBucketsOpt, o, other.numBucketsOpt)
-          val otherReducer = reducer(o, other.numBucketsOpt, f, numBucketsOpt)
-          thisReducer.isDefined || otherReducer.isDefined
-        case _ => false
-      }
+  def isCompatible(other: TransformExpression): Boolean = isSameFunction(other) || {
+    val (thisReducer, otherReducer) = pairReducers(other)
+    thisReducer.isDefined || otherReducer.isDefined
+  }
+
+  /**
+   * The reducers of both directions: this transform's onto `other`, and `other`'s onto this one.
+   *
+   * A reducer in one direction alone is read as a one-side reduce, `r(f1(x)) = f2(x)`, and
+   * `KeyedShuffleSpec.reducersBothWays` pairs the reduced keys with the other side's keys as they
+   * are. Only the other direction's `null` says the reducer is alone. A direction that throws
+   * `UnsupportedOperationException` implements no reducer, which says nothing about whether the
+   * reducer is one-sided or needs one from the other side too, as a gcd of bucket counts does, and
+   * read as one-sided that would pair keys from two different key spaces. So a reducer counts only
+   * if the other direction answered, and otherwise the pair has no reducer in either direction.
+   */
+  def pairReducers(other: TransformExpression)
+      : (Option[Reducer[_, _]], Option[Reducer[_, _]]) = {
+    import TransformExpression.{Reducible, Unimplemented}
+    (reducerAnswer(other), other.reducerAnswer(this)) match {
+      case (Reducible(_), Unimplemented) =>
+        TransformExpression.logOneDirection(function, other.function)
+        (None, None)
+      case (Unimplemented, Reducible(_)) =>
+        TransformExpression.logOneDirection(other.function, function)
+        (None, None)
+      case (a, b) => (a.reducer, b.reducer)
     }
   }
 
@@ -136,33 +154,30 @@ case class TransformExpression(
    * A [[Reducer]] exists for a transform expression function if it is
    * 'reducible' on the other expression function.
    * <p>
+   * This answers one direction only, so it does not decide a pair: use [[pairReducers]].
+   *
    * @return reducer function or None if not reducible on the other transform expression
    */
-  def reducers(other: TransformExpression): Option[Reducer[_, _]] = {
-    (function, other.function) match {
-      case(e1: ReducibleFunction[_, _], e2: ReducibleFunction[_, _]) =>
-        reducer(e1, numBucketsOpt, e2, other.numBucketsOpt)
-      case _ => None
-    }
-  }
+  def reducers(other: TransformExpression): Option[Reducer[_, _]] = reducerAnswer(other).reducer
 
-  // Return a Reducer for a reducible function on another reducible function
-  private def reducer(
-      thisFunction: ReducibleFunction[_, _],
-      thisNumBucketsOpt: Option[Int],
-      otherFunction: ReducibleFunction[_, _],
-      otherNumBucketsOpt: Option[Int]): Option[Reducer[_, _]] = {
-    try {
-      Option((thisNumBucketsOpt, otherNumBucketsOpt) match {
-        case (Some(numBuckets), Some(otherNumBuckets)) =>
-          thisFunction.reducer(numBuckets, otherFunction, otherNumBuckets)
-        case _ => thisFunction.reducer(otherFunction)
-      })
-    } catch {
-      // Both `reducer` overloads throw this by default, meaning no reducer.
-      case _: UnsupportedOperationException =>
-        TransformExpression.logNoReducer(thisFunction, otherFunction)
-        None
+  /** What the connector answers when asked for a reducer from this transform onto `other`. */
+  private def reducerAnswer(other: TransformExpression): TransformExpression.ReducerAnswer = {
+    import TransformExpression._
+    (function, other.function) match {
+      case (thisFunction: ReducibleFunction[_, _], otherFunction: ReducibleFunction[_, _]) =>
+        try {
+          Option((numBucketsOpt, other.numBucketsOpt) match {
+            case (Some(numBuckets), Some(otherNumBuckets)) =>
+              thisFunction.reducer(numBuckets, otherFunction, otherNumBuckets)
+            case _ => thisFunction.reducer(otherFunction)
+          }).fold[ReducerAnswer](NotReducible)(Reducible(_))
+        } catch {
+          // Both `reducer` overloads throw this by default, meaning no reducer is implemented.
+          case _: UnsupportedOperationException =>
+            logNoReducer(thisFunction, otherFunction)
+            Unimplemented
+        }
+      case _ => NotReducible
     }
   }
 
@@ -323,8 +338,8 @@ object TransformExpression extends Logging {
    * `mismatch:functionClass:argumentTypes:declaredTypes` and its `unreachable:` counterpart for a
    * method that cannot be invoked, since one class can declare other input types per instance,
    * e.g. one per column type, `failure:functionClass:failureClass`, so that a function class
-   * that fails in another way is warned about again, and
-   * `noreducer:functionClass:functionClass`.
+   * that fails in another way is warned about again, `noreducer:functionClass:functionClass`,
+   * and `onedirection:functionClass:functionClass`.
    */
   private val loggedOnce: java.util.Set[String] = ConcurrentHashMap.newKeySet[String]()
 
@@ -445,6 +460,19 @@ object TransformExpression extends Logging {
     }
   }
 
+  /**
+   * Logs that `reducing` has a reducer onto `other` that Spark does not use, because `other`
+   * implements no reducer back, once per pair of function classes. See `pairReducers`.
+   */
+  private def logOneDirection(reducing: BoundFunction, other: BoundFunction): Unit = {
+    logOnce(s"onedirection:${reducing.getClass.getName}:${other.getClass.getName}",
+      log.isDebugEnabled) {
+      logDebug(s"${reducing.getClass.getName} has a reducer onto ${other.getClass.getName}, " +
+        "which implements no reducer back, so Spark cannot tell whether the reducer is " +
+        "one-sided and does not reduce the pair")
+    }
+  }
+
   /** Logs that a call of `function` failed to resolve, see `evaluableFunction`. */
   private def logCannotResolve(function: BoundFunction, e: Throwable): Unit = {
     logOnce(s"failure:${function.getClass.getName}:${e.getClass.getName}", log.isWarnEnabled) {
@@ -454,6 +482,20 @@ object TransformExpression extends Logging {
     }
     logDebug(log"Cannot resolve a call of the " + transformLabel(function), e)
   }
+
+  /** What a connector answers when asked for a reducer in one direction, see `pairReducers`. */
+  private sealed trait ReducerAnswer {
+    def reducer: Option[Reducer[_, _]] = this match {
+      case Reducible(r) => Some(r)
+      case _ => None
+    }
+  }
+  /** The connector returned a reducer. */
+  private case class Reducible(r: Reducer[_, _]) extends ReducerAnswer
+  /** The connector returned `null`: there is no reducer in this direction. */
+  private case object NotReducible extends ReducerAnswer
+  /** The connector threw `UnsupportedOperationException`: it implements no reducer here. */
+  private case object Unimplemented extends ReducerAnswer
 
   /**
    * Whether `e` is a partition expression whose keys a join reduced onto a key space that no
