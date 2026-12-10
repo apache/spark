@@ -1789,13 +1789,15 @@ private[spark] class DAGScheduler(
                 // Terminal stages normally drain notifications before their StageCompleted event.
                 discardPipelinedTaskCompletions(stage)
                 dependentStageMap.values.foreach(_.parents -= stage)
+                if (isPipelinedGroupMember(stage)) {
+                  taskScheduler match {
+                    case impl: TaskSchedulerImpl => impl.clearPipelinedStageExecutorLoss(stageId)
+                    case _ =>
+                  }
+                }
               }
               // data structures based on StageId
               stageIdToStage -= stageId
-              taskScheduler match {
-                case impl: TaskSchedulerImpl => impl.clearPipelinedStageExecutorLoss(stageId)
-                case _ =>
-              }
               logDebug("After removal of stage %d, remaining stages = %d"
                 .format(stageId, stageIdToStage.size))
             }
