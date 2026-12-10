@@ -6637,7 +6637,7 @@
     "subClass" : {
       "CONTENT_TOO_LARGE" : {
         "message" : [
-          "The file at path <path> has <size> bytes, which exceeds the maximum of <maxBytes> bytes that can be read."
+          "Cannot read <size> bytes of the file at path <path>, more than the maximum of <maxBytes> bytes that can be read."
         ]
       },
       "FAILED_TO_READ_FILE" : {
@@ -6658,6 +6658,11 @@
       "INVALID_FILE_REFERENCE" : {
         "message" : [
           "The FILE value references no data. It must set `inline` or a non-empty `uri`."
+        ]
+      },
+      "NEGATIVE_BYTE_RANGE" : {
+        "message" : [
+          "The FILE value has a negative byte range: offset <offset>, size <size>."
         ]
       },
       "OFFSET_WITHOUT_SIZE" : {

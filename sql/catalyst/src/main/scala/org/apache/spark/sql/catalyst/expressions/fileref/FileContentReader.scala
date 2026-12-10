@@ -31,12 +31,8 @@ object FileContentSource {
   /** The bytes are stored in the value itself. */
   case class Inline(bytes: Array[Byte]) extends FileContentSource
 
-  /**
-   * The bytes are in the file at `uri`. `offset` and `size` are as in the FILE value: absent
-   * fields are `None`.
-   */
-  case class Located(uri: String, offset: Option[Long], size: Option[Long])
-    extends FileContentSource
+  /** The bytes that `request` asks for are in the file at `uri`. */
+  case class Located(uri: String, request: FileByteRequest) extends FileContentSource
 }
 
 /**
@@ -45,7 +41,9 @@ object FileContentSource {
  *   - `inline` set (even empty): the value is its own content. No file is read, and the bound on
  *     the size does not apply.
  *   - otherwise a non-empty `uri`: the bytes in `[offset, offset + size)` of the file, read through
- *     a [[FileStorageInterface]], or the whole file when `offset` and `size` are absent.
+ *     a [[FileStorageInterface]], or the whole file when `offset` and `size` are both absent. An
+ *     absent `offset` is 0. `size` is required whenever `offset` is set, 0 included, and neither
+ *     is negative.
  *   - otherwise the value references no data, which is an error.
  */
 object FileContentReader {
@@ -60,20 +58,36 @@ object FileContentReader {
     } else {
       FileContentSource.Located(
         row.getUTF8String(FileType.URI_INDEX).toString,
-        getOptionalLong(row, FileType.OFFSET_INDEX),
-        getOptionalLong(row, FileType.SIZE_INDEX))
+        byteRequest(
+          getOptionalLong(row, FileType.OFFSET_INDEX),
+          getOptionalLong(row, FileType.SIZE_INDEX)))
     }
   }
 
+  // The rules for the offset and the size of a FILE value are applied here, before any storage is
+  // called, so that a value is valid or not whatever the file is.
+  private def byteRequest(offset: Option[Long], size: Option[Long]): FileByteRequest =
+    (offset, size) match {
+      case (None, None) => FileByteRequest.WholeFile
+      case (Some(o), None) => throw QueryExecutionErrors.loadFileContentOffsetWithoutSizeError(o)
+      case (_, Some(length)) =>
+        val start = offset.getOrElse(0L)
+        if (start < 0 || length < 0) {
+          throw QueryExecutionErrors.loadFileContentNegativeByteRangeError(start, length)
+        }
+        FileByteRequest.ByteRange(start, length)
+    }
+
   /**
-   * Reads the bytes of the non-null FILE `row`. A file that has more than `maxBytes` bytes, or
-   * more than the largest byte array, is an error.
+   * Reads the bytes of the non-null FILE `row`. A value that asks for more than `maxBytes` bytes,
+   * or more than the largest byte array, which is its range or the whole file when it has no size,
+   * is an error before any byte is read. Inline bytes are not limited.
    */
   def read(row: InternalRow, storage: => FileStorageInterface, maxBytes: Long): Array[Byte] = {
     resolve(row) match {
       case FileContentSource.Inline(bytes) => bytes
-      case FileContentSource.Located(uri, offset, size) =>
-        storage.getFileContent(uri, maxBytes, size, offset)
+      case FileContentSource.Located(uri, request) =>
+        storage.getFileContent(uri, maxBytes, request)
     }
   }
 

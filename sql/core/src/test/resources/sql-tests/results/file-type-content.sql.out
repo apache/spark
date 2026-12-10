@@ -10,6 +10,10 @@ UNION ALL
 SELECT 4 AS id, CAST(named_struct('uri', '', 'offset', CAST(NULL AS BIGINT), 'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE) AS f
 UNION ALL
 SELECT 5 AS id, CAST(NULL AS FILE) AS f
+UNION ALL
+SELECT 6 AS id, CAST(named_struct('uri', 'file:///no/such/dir/d.bin', 'offset', 0L, 'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE) AS f
+UNION ALL
+SELECT 7 AS id, CAST(named_struct('uri', 'file:///no/such/dir/e.bin', 'offset', -1L, 'size', 2L, 'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE) AS f
 -- !query schema
 struct<>
 -- !query output
@@ -86,22 +90,70 @@ NULL
 
 
 -- !query
+SELECT CAST(f AS BINARY) FROM files WHERE id = 6
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE",
+  "sqlState" : "22KD1",
+  "messageParameters" : {
+    "offset" : "0"
+  }
+}
+
+
+-- !query
+SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 6
+-- !query schema
+struct<TRY_CAST(f AS BINARY):binary>
+-- !query output
+NULL
+
+
+-- !query
 SELECT CAST(f AS STRING) FROM files WHERE id = 3
 -- !query schema
 struct<>
 -- !query output
 org.apache.spark.SparkRuntimeException
 {
-  "errorClass" : "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+  "errorClass" : "LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE",
   "sqlState" : "22KD1",
   "messageParameters" : {
-    "path" : "file:///no/such/dir/c.bin"
+    "offset" : "0",
+    "size" : "-1"
   }
 }
 
 
 -- !query
 SELECT TRY_CAST(f AS STRING) FROM files WHERE id = 3
+-- !query schema
+struct<TRY_CAST(f AS STRING):string>
+-- !query output
+NULL
+
+
+-- !query
+SELECT CAST(f AS STRING) FROM files WHERE id = 7
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE",
+  "sqlState" : "22KD1",
+  "messageParameters" : {
+    "offset" : "-1",
+    "size" : "2"
+  }
+}
+
+
+-- !query
+SELECT TRY_CAST(f AS STRING) FROM files WHERE id = 7
 -- !query schema
 struct<TRY_CAST(f AS STRING):string>
 -- !query output
@@ -154,6 +206,8 @@ struct<id:int>
 3
 4
 5
+6
+7
 
 
 -- !query
@@ -194,15 +248,21 @@ Project [cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x]
                :- Union false, false
                :  :- Union false, false
                :  :  :- Union false, false
-               :  :  :  :- Project [1 AS id#x, cast(named_struct(uri, file:///no/such/dir/a.bin, offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
-               :  :  :  :  +- OneRowRelation
-               :  :  :  +- Project [2 AS id#x, cast(named_struct(uri, file:///no/such/dir/b.bin, offset, 5, size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :  :- Union false, false
+               :  :  :  :  :- Union false, false
+               :  :  :  :  :  :- Project [1 AS id#x, cast(named_struct(uri, file:///no/such/dir/a.bin, offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :  :  :  :  +- OneRowRelation
+               :  :  :  :  :  +- Project [2 AS id#x, cast(named_struct(uri, file:///no/such/dir/b.bin, offset, 5, size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :  :  :     +- OneRowRelation
+               :  :  :  :  +- Project [3 AS id#x, cast(named_struct(uri, file:///no/such/dir/c.bin, offset, cast(null as bigint), size, -1, content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :  :     +- OneRowRelation
+               :  :  :  +- Project [4 AS id#x, cast(named_struct(uri, , offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
                :  :  :     +- OneRowRelation
-               :  :  +- Project [3 AS id#x, cast(named_struct(uri, file:///no/such/dir/c.bin, offset, cast(null as bigint), size, -1, content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  +- Project [5 AS id#x, cast(null as file) AS f#x]
                :  :     +- OneRowRelation
-               :  +- Project [4 AS id#x, cast(named_struct(uri, , offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  +- Project [6 AS id#x, cast(named_struct(uri, file:///no/such/dir/d.bin, offset, 0, size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
                :     +- OneRowRelation
-               +- Project [5 AS id#x, cast(null as file) AS f#x]
+               +- Project [7 AS id#x, cast(named_struct(uri, file:///no/such/dir/e.bin, offset, -1, size, 2, content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
                   +- OneRowRelation
 
 == Optimized Logical Plan ==
@@ -233,15 +293,21 @@ Project [id#x, cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x]
             :- Union false, false
             :  :- Union false, false
             :  :  :- Union false, false
-            :  :  :  :- Project [1 AS id#x, cast(named_struct(uri, file:///no/such/dir/a.bin, offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
-            :  :  :  :  +- OneRowRelation
-            :  :  :  +- Project [2 AS id#x, cast(named_struct(uri, file:///no/such/dir/b.bin, offset, 5, size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+            :  :  :  :- Union false, false
+            :  :  :  :  :- Union false, false
+            :  :  :  :  :  :- Project [1 AS id#x, cast(named_struct(uri, file:///no/such/dir/a.bin, offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+            :  :  :  :  :  :  +- OneRowRelation
+            :  :  :  :  :  +- Project [2 AS id#x, cast(named_struct(uri, file:///no/such/dir/b.bin, offset, 5, size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+            :  :  :  :  :     +- OneRowRelation
+            :  :  :  :  +- Project [3 AS id#x, cast(named_struct(uri, file:///no/such/dir/c.bin, offset, cast(null as bigint), size, -1, content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+            :  :  :  :     +- OneRowRelation
+            :  :  :  +- Project [4 AS id#x, cast(named_struct(uri, , offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
             :  :  :     +- OneRowRelation
-            :  :  +- Project [3 AS id#x, cast(named_struct(uri, file:///no/such/dir/c.bin, offset, cast(null as bigint), size, -1, content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+            :  :  +- Project [5 AS id#x, cast(null as file) AS f#x]
             :  :     +- OneRowRelation
-            :  +- Project [4 AS id#x, cast(named_struct(uri, , offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+            :  +- Project [6 AS id#x, cast(named_struct(uri, file:///no/such/dir/d.bin, offset, 0, size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
             :     +- OneRowRelation
-            +- Project [5 AS id#x, cast(null as file) AS f#x]
+            +- Project [7 AS id#x, cast(named_struct(uri, file:///no/such/dir/e.bin, offset, -1, size, 2, content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
                +- OneRowRelation
 
 == Optimized Logical Plan ==
@@ -254,7 +320,11 @@ Union false, false
 :  +- OneRowRelation
 :- Project [4 AS id#x, loadfilecontent({"uri":""}) AS CAST(f AS BINARY)#x]
 :  +- OneRowRelation
-+- Project [5 AS id#x, null AS CAST(f AS BINARY)#x]
+:- Project [5 AS id#x, null AS CAST(f AS BINARY)#x]
+:  +- OneRowRelation
+:- Project [6 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/d.bin","offset":0}) AS CAST(f AS BINARY)#x]
+:  +- OneRowRelation
++- Project [7 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/e.bin","offset":-1,"size":2}) AS CAST(f AS BINARY)#x]
    +- OneRowRelation
 
 == Physical Plan ==
@@ -267,7 +337,11 @@ Union false, false
 :  +- *Scan OneRowRelation[]
 :- *Project [4 AS id#x, loadfilecontent({"uri":""}) AS CAST(f AS BINARY)#x]
 :  +- *Scan OneRowRelation[]
-+- *Project [5 AS id#x, null AS CAST(f AS BINARY)#x]
+:- *Project [5 AS id#x, null AS CAST(f AS BINARY)#x]
+:  +- *Scan OneRowRelation[]
+:- *Project [6 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/d.bin","offset":0}) AS CAST(f AS BINARY)#x]
+:  +- *Scan OneRowRelation[]
++- *Project [7 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/e.bin","offset":-1,"size":2}) AS CAST(f AS BINARY)#x]
    +- *Scan OneRowRelation[]
 
 

@@ -337,6 +337,14 @@ object Cast extends QueryErrorsBase {
   val RECOLORED_USER_CAST = new TreeNodeTag[Unit]("recolored_user_cast")
 
   /**
+   * Marks a cast that the user wrote as a function, such as `string(expr)` or `binary(expr)`. It
+   * is not [[USER_SPECIFIED_CAST]], which would change the column name and the truncation to
+   * CHAR and VARCHAR of these functions. `FileCastCoercion` reads it, so that a function cast of
+   * a FILE reads like a `CAST`.
+   */
+  val FUNCTION_CAST = new TreeNodeTag[Unit]("function_cast")
+
+  /**
    * Returns true iff we can cast `from` type to `to` type.
    */
   def canCast(from: DataType, to: DataType): Boolean = (from, to) match {

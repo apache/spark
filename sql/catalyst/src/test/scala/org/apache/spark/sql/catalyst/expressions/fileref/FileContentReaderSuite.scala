@@ -17,12 +17,17 @@
 package org.apache.spark.sql.catalyst.expressions.fileref
 
 import java.io.{File, FileNotFoundException, IOException}
+import java.lang.management.ManagementFactory
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.{AccessDeniedException, Files}
+import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue}
+
+import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, FSDataInputStream, FSDataOutputStream, Path}
+import org.apache.hadoop.fs.impl.OpenFileParameters
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.util.Progressable
 
@@ -111,11 +116,29 @@ class FileContentReaderSuite extends SparkFunSuite {
 
   test("resolve: the uri with its range when there are no inline bytes") {
     assert(FileContentReader.resolve(fileRow("/a/b")) ===
-      FileContentSource.Located("/a/b", None, None))
+      FileContentSource.Located("/a/b", FileByteRequest.WholeFile))
     assert(FileContentReader.resolve(fileRow("/a/b", 3L, 4L)) ===
-      FileContentSource.Located("/a/b", Some(3L), Some(4L)))
-    assert(FileContentReader.resolve(fileRow("/a/b", offset = 0L)) ===
-      FileContentSource.Located("/a/b", Some(0L), None))
+      FileContentSource.Located("/a/b", FileByteRequest.ByteRange(3L, 4L)))
+    // An absent offset is 0.
+    assert(FileContentReader.resolve(fileRow("/a/b", size = 4L)) ===
+      FileContentSource.Located("/a/b", FileByteRequest.ByteRange(0L, 4L)))
+  }
+
+  test("resolve: the rules for the offset and the size apply to the value, not to the file") {
+    // A size is required whenever an offset is set, an offset of 0 included.
+    Seq(0L, 3L).foreach { offset =>
+      checkLoadError("LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE", Map("offset" -> offset.toString)) {
+        FileContentReader.resolve(fileRow("/a/b", offset = offset))
+      }
+    }
+    // A negative offset or size is rejected, an absent offset being 0.
+    Seq[(java.lang.Long, java.lang.Long)](
+      (-1L, 2L), (2L, -1L), (null, -3L), (0L, -1L)).foreach { case (offset, size) =>
+      checkLoadError("LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE",
+        Map("offset" -> (if (offset == null) "0" else offset.toString), "size" -> size.toString)) {
+        FileContentReader.resolve(fileRow("/a/b", offset, size))
+      }
+    }
   }
 
   test("resolve: a value without inline bytes and without a uri references no data") {
@@ -136,7 +159,6 @@ class FileContentReaderSuite extends SparkFunSuite {
   test("a whole file") {
     withFile(digits) { uri =>
       assert(text(read(fileRow(uri))) === "0123456789")
-      assert(text(read(fileRow(uri, offset = 0L))) === "0123456789")
       assert(text(read(fileRow(uri, 0L, 10L))) === "0123456789")
     }
   }
@@ -171,12 +193,12 @@ class FileContentReaderSuite extends SparkFunSuite {
         Map("path" -> uri, "offset" -> "11", "length" -> "0", "fileLength" -> "10")) {
         read(fileRow(uri, 11L, 0L))
       }
-      checkLoadError("LOAD_FILE_ERROR.INVALID_BYTE_RANGE",
-        Map("path" -> uri, "offset" -> "-1", "length" -> "2", "fileLength" -> "10")) {
+      checkLoadError("LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE",
+        Map("offset" -> "-1", "size" -> "2")) {
         read(fileRow(uri, -1L, 2L))
       }
-      checkLoadError("LOAD_FILE_ERROR.INVALID_BYTE_RANGE",
-        Map("path" -> uri, "offset" -> "0", "length" -> "-3", "fileLength" -> "10")) {
+      checkLoadError("LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE",
+        Map("offset" -> "0", "size" -> "-3")) {
         read(fileRow(uri, size = -3L))
       }
       // An offset and a size whose sum overflows are rejected as too large before any read.
@@ -198,25 +220,105 @@ class FileContentReaderSuite extends SparkFunSuite {
 
   test("a size is required whenever an offset is set") {
     withFile(digits) { uri =>
-      checkLoadError("LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE", Map("offset" -> "3")) {
-        read(fileRow(uri, offset = 3L))
+      Seq(0L, 3L).foreach { offset =>
+        checkLoadError("LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE", Map("offset" -> offset.toString)) {
+          read(fileRow(uri, offset = offset))
+        }
       }
     }
+  }
+
+  test("a negative range is rejected before the storage is called") {
+    // The file does not exist, and the error is not FILE_NOT_EXISTS.
+    val uri = "file:///does/not/exist"
+    checkLoadError("LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE", Map("offset" -> "0", "size" -> "-1")) {
+      read(fileRow(uri, size = -1L))
+    }
+    val failing = new FileStorageInterface {
+      override def getFileContent(
+          path: String, maxBytes: Long, request: FileByteRequest): Array[Byte] =
+        fail("The storage must not be called.")
+    }
+    checkLoadError("LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE", Map("offset" -> "-4", "size" -> "1")) {
+      FileContentReader.read(fileRow(uri, -4L, 1L), failing, maxBound)
+    }
+    checkLoadError("LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE", Map("offset" -> "0")) {
+      FileContentReader.read(fileRow(uri, offset = 0L), failing, maxBound)
+    }
+  }
+
+  // The bytes that the current thread has allocated, or None if the JVM does not count them.
+  private def allocatedBytes(): Option[Long] = {
+    ManagementFactory.getThreadMXBean match {
+      case bean: com.sun.management.ThreadMXBean if bean.isThreadAllocatedMemorySupported =>
+        Some(bean.getThreadAllocatedBytes(Thread.currentThread().getId))
+      case _ => None
+    }
+  }
+
+  // The bytes that `body` allocates on the current thread.
+  private def allocatedBy(body: => Unit): Long = {
+    val before = allocatedBytes()
+    assume(before.isDefined, "The JVM does not count the bytes allocated by a thread.")
+    body
+    allocatedBytes().get - before.get
   }
 
   test("a forged size does not allocate memory for it") {
     withFile(digits) { uri =>
       // A size at the bound, on a file of 10 bytes, fails when the stream ends, without a buffer
-      // of 2GB, and in the same way if the offset is set.
-      checkLoadError("LOAD_FILE_ERROR.SHORT_READ",
-        Map("path" -> uri, "offset" -> "0", "expectedBytes" -> maxBound.toString,
-          "actualBytes" -> "10")) {
-        read(fileRow(uri, 0L, maxBound))
+      // of 2GB. The array grows with the bytes that are read, so far less than 1MB is allocated.
+      val allocated = allocatedBy {
+        checkLoadError("LOAD_FILE_ERROR.SHORT_READ",
+          Map("path" -> uri, "offset" -> "0", "expectedBytes" -> maxBound.toString,
+            "actualBytes" -> "10")) {
+          read(fileRow(uri, 0L, maxBound))
+        }
       }
+      assert(allocated < (1L << 20), s"The read allocated $allocated bytes.")
+      // With an offset, the range check against the length of the file rejects the range before
+      // the file is opened.
       checkLoadError("LOAD_FILE_ERROR.INVALID_BYTE_RANGE",
         Map("path" -> uri, "offset" -> "2", "length" -> maxBound.toString, "fileLength" -> "10")) {
         read(fileRow(uri, 2L, maxBound))
       }
+    }
+  }
+
+  test("a range that has been checked against the file is buffered once") {
+    val size = 8 << 20
+    val content = new Array[Byte](size)
+    scala.util.Random.nextBytes(content)
+    withFile(content) { uri =>
+      // Warm up, so that the classes that the read loads are not counted.
+      read(fileRow(uri, 1L, 16L))
+      Seq(fileRow(uri), fileRow(uri, 1L, size - 1L)).foreach { row =>
+        var result: Array[Byte] = null
+        val allocated = allocatedBy { result = read(row) }
+        assert(result.length === (if (row.isNullAt(1)) size else size - 1))
+        assert(java.util.Arrays.equals(result, 0, result.length, content,
+          size - result.length, size))
+        // The array of the result, and a little for the stream, not a second copy of the bytes.
+        assert(allocated < size * 1.5, s"The read allocated $allocated bytes for $size bytes.")
+      }
+    }
+  }
+
+  test("the files are opened with the status that the read has fetched") {
+    withFile(digits) { uri =>
+      val conf = hadoopConf
+      conf.set("fs.file.impl", classOf[FileContentReaderSuite.RecordingFileSystem].getName)
+      def openedBy(row: InternalRow): Seq[String] = {
+        FileContentReaderSuite.RecordingFileSystem.opened.clear()
+        assert(text(read(row, conf = conf)).nonEmpty)
+        FileContentReaderSuite.RecordingFileSystem.opened.asScala.toSeq
+      }
+      // The whole file and a range after the start are opened with the status that was fetched,
+      // and return the same bytes as before.
+      assert(openedBy(fileRow(uri)).head === "openFile with status")
+      assert(openedBy(fileRow(uri, 3L, 4L)).head === "openFile with status")
+      // A range from the start does not know the file, so it opens it as it is.
+      assert(openedBy(fileRow(uri, 0L, 4L)) === Seq("open"))
     }
   }
 
@@ -277,6 +379,14 @@ class FileContentReaderSuite extends SparkFunSuite {
         assert(e.getMessageParameters.get("path") === uri)
       }
     }
+    // A file system that reports the length of a directory as 0, as HDFS and object stores do,
+    // gives the same error, not a range that is outside an empty file.
+    Seq(fileRow("fake:///dir"), fileRow("fake:///dir", 0L, 4L),
+        fileRow("fake:///dir", 2L, 4L)).foreach { row =>
+      val e = intercept[SparkRuntimeException](read(row))
+      assert(e.getCondition === "LOAD_FILE_ERROR.FAILED_TO_READ_FILE", row)
+      assert(e.getMessageParameters.get("path") === "fake:///dir")
+    }
   }
 
   test("a file that cannot be read by the user") {
@@ -306,12 +416,18 @@ class FileContentReaderSuite extends SparkFunSuite {
   }
 
   test("a uri without a scheme resolves against the default file system") {
+    // The default file system is the fake one, which refuses `/denied`, and which the local file
+    // system, the default of a configuration without `fs.defaultFS`, would not.
+    val conf = hadoopConf
+    conf.set("fs.defaultFS", "fake:///")
+    checkLoadError("LOAD_FILE_ERROR.READ_UNAUTHORIZED", Map("path" -> "/denied")) {
+      read(fileRow("/denied"), conf = conf)
+    }
+    // Without it, the path is a local one.
     withTempDir { dir =>
       Files.write(new File(dir, "rel.txt").toPath, digits)
-      val conf = hadoopConf
-      conf.set("fs.defaultFS", "file:///")
       val relative = new Path(dir.getAbsolutePath, "rel.txt").toUri.getPath
-      assert(text(read(fileRow(relative), conf = conf)) === "0123456789")
+      assert(text(read(fileRow(relative))) === "0123456789")
     }
   }
 
@@ -329,9 +445,30 @@ class FileContentReaderSuite extends SparkFunSuite {
 
 object FileContentReaderSuite {
 
+  /** A local file system that records how its files are opened. */
+  class RecordingFileSystem extends DebugFilesystem {
+    override def open(path: Path, bufferSize: Int): FSDataInputStream = {
+      RecordingFileSystem.opened.add("open")
+      super.open(path, bufferSize)
+    }
+
+    override protected def openFileWithOptions(
+        path: Path,
+        parameters: OpenFileParameters): CompletableFuture[FSDataInputStream] = {
+      RecordingFileSystem.opened.add(
+        if (parameters.getStatus != null) "openFile with status" else "openFile")
+      super.openFileWithOptions(path, parameters)
+    }
+  }
+
+  object RecordingFileSystem {
+    val opened = new ConcurrentLinkedQueue[String]()
+  }
+
   /**
    * A file system with three files: `/big` reports a length of 3GB and has no content, `/denied`
-   * refuses to be opened, and `/broken` fails to open with an IOException.
+   * refuses to be opened, and `/broken` fails to open with an IOException. `/dir` is a directory
+   * of length 0.
    */
   class FakeFileSystem extends FileSystem {
     private val fakeUri = URI.create("fake:///")
@@ -340,6 +477,7 @@ object FileContentReaderSuite {
 
     override def getFileStatus(path: Path): FileStatus = path.getName match {
       case "big" => new FileStatus(3L << 30, false, 1, 128L << 20, 0L, path)
+      case "dir" => new FileStatus(0L, true, 1, 128L << 20, 0L, path)
       case _ => new FileStatus(10L, false, 1, 128L << 20, 0L, path)
     }
 

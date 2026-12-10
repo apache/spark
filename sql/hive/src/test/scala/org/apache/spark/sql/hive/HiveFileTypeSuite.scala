@@ -85,6 +85,47 @@ class HiveFileTypeSuite extends QueryTest with TestHiveSingleton {
     }
   }
 
+  test("a partition filter that reads a file is not used to prune Hive partitions") {
+    withTempDir { dir =>
+      val x = new java.io.File(dir, "x.txt")
+      java.nio.file.Files.write(x.toPath, "x".getBytes("UTF-8"))
+      val missing = new java.io.File(dir, "missing.txt").toURI.toString
+      def stringOf(uri: String): String =
+        s"CAST(CAST(named_struct('uri', '$uri', 'offset', CAST(NULL AS BIGINT), " +
+          "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
+          "'checksum', CAST(NULL AS STRING)) AS FILE) AS STRING)"
+      withTable("ht") {
+        sql("CREATE TABLE ht (id INT) PARTITIONED BY (p STRING, q STRING) STORED AS TEXTFILE")
+        sql("INSERT INTO ht PARTITION (p = 'x', q = 'a') VALUES (1)")
+        sql("INSERT INTO ht PARTITION (p = 'y', q = 'a') VALUES (2)")
+        sql("INSERT INTO ht PARTITION (p = 'x', q = 'b') VALUES (3)")
+        // The planning does not read the file, and the tasks fail on the missing one.
+        val df = sql(s"SELECT id FROM ht WHERE p = ${stringOf(missing)}")
+        df.queryExecution.optimizedPlan
+        df.queryExecution.executedPlan
+        df.explain(true)
+        val e = intercept[Throwable](df.collect())
+        val conditions = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).collect {
+          case t: org.apache.spark.SparkThrowable => t.getCondition
+        }.toSeq
+        assert(conditions.contains("LOAD_FILE_ERROR.FILE_NOT_EXISTS"), conditions)
+        // The filter that reads a file stays above the scan, so that the rows of the partitions
+        // that it rejects are not returned, and the other partition filter still prunes.
+        checkAnswer(
+          sql(s"SELECT id FROM ht WHERE q = 'a' AND p = ${stringOf(x.toURI.toString)}"),
+          Row(1))
+        checkAnswer(
+          sql(s"SELECT id FROM ht WHERE p = ${stringOf(x.toURI.toString)}"),
+          Seq(Row(1), Row(3)))
+        withSQLConf("spark.sql.hive.metastorePartitionPruning" -> "false") {
+          checkAnswer(
+            sql(s"SELECT id FROM ht WHERE q = 'a' AND p = ${stringOf(x.toURI.toString)}"),
+            Row(1))
+        }
+      }
+    }
+  }
+
   test("a data source Parquet table in the Hive catalog stores FILE") {
     withSource {
       withTable("t") {

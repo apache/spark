@@ -3882,7 +3882,8 @@ object DecimalAggregates extends Rule[LogicalPlan] {
 object ConvertToLocalRelation extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(LOCAL_RELATION), ruleId) {
-    // An expression that reads a file is evaluated by the tasks, never while planning.
+    // An expression that reads a file is evaluated by the tasks, never while planning, as it is
+    // for the other evaluators on the driver, see LoadFileContent.readsFile.
     case Project(projectList, LocalRelation(output, data, isStreaming, stream))
         if !projectList.exists(hasUnevaluableExpr) &&
           !projectList.exists(_.containsPattern(LOAD_FILE_CONTENT)) =>

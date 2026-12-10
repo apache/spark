@@ -22,23 +22,33 @@ import java.nio.file.Files
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.{SparkRuntimeException, SparkThrowable}
-import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
+import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, Literal}
 import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
-import org.apache.spark.sql.execution.ExtendedMode
+import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+import org.apache.spark.sql.execution.{ExtendedMode, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{StreamTest, Trigger}
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
+import org.apache.spark.util.SerializableConfiguration
 
 /**
  * Tests for the cast of a FILE to BINARY and STRING, which reads the bytes of the file: through
  * the analyzers, the Parquet data source, the code generation modes and streaming.
  */
-class FileTypeContentSuite extends StreamTest {
+class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
   import testImplicits._
+
+  private def readsFile(plan: SparkPlan): Boolean =
+    plan.expressions.exists(_.exists(_.isInstanceOf[LoadFileContent]))
 
   private val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
 
@@ -155,7 +165,8 @@ class FileTypeContentSuite extends StreamTest {
     withTempDir { dir =>
       withFilesView((1, ref(writeFile(dir, "bin", bytes)))) {
         checkAnswer(sql("SELECT CAST(f AS BINARY) FROM files"), Row(bytes))
-        // The cast to STRING does not validate or change the bytes, as a cast of a BINARY does.
+        // The cast to STRING does not validate or change the bytes, as the cast of a BINARY does
+        // not.
         checkAnswer(
           sql("SELECT CAST(CAST(f AS STRING) AS BINARY), " +
             "is_valid_utf8(CAST(f AS BINARY)), is_valid_utf8(CAST(f AS STRING)) FROM files"),
@@ -321,12 +332,23 @@ class FileTypeContentSuite extends StreamTest {
               // The cast to STRING of the missing file fails, so TRY_CAST selects the NULLs.
               val tryQuery = query.replace("CAST(f AS STRING)", "TRY_CAST(f AS STRING)")
               checkAnswer(sql(tryQuery), expected)
-              // The read happens after a shuffle, too.
+              // The files are read before the shuffle of a repartition ...
               checkAnswer(sql(tryQuery).repartition(3, $"id").orderBy("id"), expected)
-              checkAnswer(
-                sql(s"SELECT id, TRY_CAST(f AS STRING) FROM (SELECT * FROM files " +
-                  "DISTRIBUTE BY id) ORDER BY id").select($"id", $"id"),
-                Seq(Row(1, 1), Row(2, 2), Row(3, 3), Row(4, 4)))
+              // ... and after the one of DISTRIBUTE BY: the read is in the stage after the
+              // exchange, which the ORDER BY then follows with another one.
+              val afterShuffle = sql("SELECT id, TRY_CAST(f AS STRING) AS s, " +
+                "TRY_CAST(f AS BINARY) AS b FROM (SELECT * FROM files DISTRIBUTE BY id) " +
+                "ORDER BY id")
+              checkAnswer(afterShuffle, expected)
+              val plan = afterShuffle.queryExecution.executedPlan
+              val exchange = find(plan) {
+                case e: ShuffleExchangeExec => e.outputPartitioning.isInstanceOf[HashPartitioning]
+                case _ => false
+              }
+              assert(exchange.isDefined, plan)
+              // The read is not below the exchange, but above it.
+              assert(find(exchange.get)(readsFile).isEmpty, plan)
+              assert(find(plan)(readsFile).isDefined, plan)
             }
           }
         }
@@ -372,6 +394,136 @@ class FileTypeContentSuite extends StreamTest {
     }
     checkAnswer(df.selectExpr("id", "TRY_CAST(f AS BINARY) AS b"),
       Seq(Row(1, null), Row(2, null)))
+  }
+
+  // A FILE of unknown mode that refers to the whole file at `uri`, which is a SQL expression.
+  private def fileLiteral(uri: String): String =
+    s"CAST(named_struct('uri', $uri, 'offset', CAST(NULL AS BIGINT), " +
+      "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
+      "'checksum', CAST(NULL AS STRING)) AS FILE)"
+
+  // Optimizing, planning and explaining a query do not read the file, only running it does.
+  private def checkNotReadWhilePlanned(query: String, missing: String): Unit = {
+    val df = sql(query)
+    val qe = df.queryExecution
+    qe.analyzed
+    qe.optimizedPlan
+    qe.sparkPlan
+    qe.executedPlan
+    assert(qe.explainString(ExtendedMode).contains("loadfilecontent"))
+    assert(qe.optimizedPlan.exists(_.expressions.exists(_.exists(_.isInstanceOf[LoadFileContent]))))
+    checkLoadError("LOAD_FILE_ERROR.FILE_NOT_EXISTS", Map("path" -> missing)) {
+      df.collect()
+    }
+  }
+
+  test("a partition filter that reads a file does not read it while the query is planned") {
+    withTempDir { dir =>
+      val x = writeFile(dir, "x.txt", utf8("x"))
+      val missing = new File(dir, "missing.txt").toURI.toString
+      withTable("pt") {
+        sql("CREATE TABLE pt (id INT, p STRING) USING parquet PARTITIONED BY (p)")
+        sql("INSERT INTO pt VALUES (1, 'x'), (2, 'y'), (3, 'x')")
+        val filter = (uri: String) => s"p = CAST(${fileLiteral(s"'$uri'")} AS STRING)"
+        Seq("parquet", "").foreach { v1List =>
+          withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> v1List) {
+            withClue(s"v1 sources '$v1List': ") {
+              checkNotReadWhilePlanned(s"SELECT id FROM pt WHERE ${filter(missing)}", missing)
+              // The filter is evaluated by the tasks, so the answer is the same as it was.
+              checkAnswer(sql(s"SELECT id FROM pt WHERE ${filter(x)}"), Seq(Row(1), Row(3)))
+              checkAnswer(
+                sql(s"SELECT id FROM pt WHERE ${filter(x)} AND id > 1"), Seq(Row(3)))
+              // A filter that reads no file still prunes.
+              val pruned = sql("SELECT id FROM pt WHERE p = 'x'").queryExecution.executedPlan
+              assert(pruned.toString.contains("PartitionFilters: [isnotnull(p"), pruned)
+            }
+          }
+        }
+        // The files of a table that is read by its path are listed by the file index.
+        withTempPath { path =>
+          sql("SELECT id, p FROM pt").write.partitionBy("p").parquet(path.getCanonicalPath)
+          val query = s"SELECT id FROM parquet.`${path.getCanonicalPath}`"
+          checkNotReadWhilePlanned(s"$query WHERE ${filter(missing)}", missing)
+          checkAnswer(sql(s"$query WHERE ${filter(x)}"), Seq(Row(1), Row(3)))
+        }
+      }
+    }
+  }
+
+  test("a VALUES cell that reads a file is evaluated by the tasks") {
+    withTempDir { dir =>
+      val x = writeFile(dir, "x.txt", utf8("x"))
+      val missing = new File(dir, "missing.txt").toURI.toString
+      // The date makes the cell one that the analysis could evaluate.
+      val cell = (uri: String) => "CAST(" +
+        fileLiteral(s"CASE WHEN current_date() IS NOT NULL THEN '$uri' END") + " AS STRING)"
+      checkNotReadWhilePlanned(s"SELECT * FROM VALUES (${cell(missing)}) AS v(s)", missing)
+      checkAnswer(sql(s"SELECT * FROM VALUES (${cell(x)}), ('y') AS v(s)"),
+        Seq(Row("x"), Row("y")))
+      checkAnswer(sql(s"SELECT s FROM VALUES (1, ${cell(x)}) AS v(i, s)"), Row("x"))
+      // Without the evaluation of such cells by the tasks, the cell cannot be evaluated.
+      withSQLConf(SQLConf.INLINE_TABLE_NON_FOLDABLE_EXPRESSIONS_ENABLED.key -> "false") {
+        val e = intercept[AnalysisException](sql(s"SELECT * FROM VALUES (${cell(x)}) AS v(s)"))
+        assert(e.getCondition ===
+          "INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE")
+      }
+      // Cells that read no file are evaluated as before.
+      withSQLConf(SQLConf.INLINE_TABLE_NON_FOLDABLE_EXPRESSIONS_ENABLED.key -> "false") {
+        assert(sql("SELECT * FROM VALUES (current_date()), (DATE'2000-01-01') AS v(d)")
+          .queryExecution.optimizedPlan.exists(_.isInstanceOf[LocalRelation]))
+      }
+    }
+  }
+
+  test("an option of a table that reads a file is not constant") {
+    withTempDir { dir =>
+      val x = writeFile(dir, "x.txt", utf8("x"))
+      withTable("opts") {
+        val e = intercept[AnalysisException] {
+          sql(s"CREATE TABLE opts (i INT) USING parquet " +
+            s"OPTIONS (k = CAST(${fileLiteral(s"'$x'")} AS STRING))")
+        }
+        assert(e.getCondition === "INVALID_SQL_SYNTAX.OPTION_IS_INVALID")
+        assert(e.getMessageParameters.get("key") === "k")
+        // An option that is a constant is stored as before.
+        sql("CREATE TABLE opts (i INT) USING parquet OPTIONS (k = CAST('v' AS STRING))")
+        assert(spark.sessionState.catalog.getTableMetadata(TableIdentifier("opts"))
+          .storage.properties.get("k") === Some("v"))
+      }
+    }
+  }
+
+  test("TRY_CAST fails the task when the reader cannot be set up, not only when a read fails") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      // The Hadoop configuration of the expression is in a broadcast that was destroyed.
+      // scalastyle:off hadoopconfiguration
+      val bound = spark.sparkContext.broadcast(
+        new SerializableConfiguration(spark.sparkContext.hadoopConfiguration))
+      // scalastyle:on hadoopconfiguration
+      bound.destroy()
+      val row = InternalRow(UTF8String.fromString(uri), null, null, null, null, null)
+      Seq(true, false).foreach { failOnError =>
+        val load = LoadFileContent(Literal.create(row, FileType()), failOnError, Some(bound))
+        intercept[SparkException](load.eval(InternalRow.empty))
+      }
+      // A failed read is still NULL, and the interrupt check is unchanged.
+      val missing = new File(dir, "missing.txt").toURI.toString
+      val failed = InternalRow(UTF8String.fromString(missing), null, null, null, null, null)
+      val live = spark.sparkContext.broadcast(
+        // scalastyle:off hadoopconfiguration
+        new SerializableConfiguration(spark.sparkContext.hadoopConfiguration))
+        // scalastyle:on hadoopconfiguration
+      try {
+        assert(LoadFileContent(Literal.create(failed, FileType()), false, Some(live))
+          .eval(InternalRow.empty) === null)
+        intercept[SparkRuntimeException](
+          LoadFileContent(Literal.create(failed, FileType()), true, Some(live))
+            .eval(InternalRow.empty))
+      } finally {
+        live.destroy()
+      }
+    }
   }
 
   private def loadsIn(plan: LogicalPlan): Seq[LoadFileContent] = {
@@ -459,11 +611,7 @@ class FileTypeContentSuite extends StreamTest {
             "SELECT CASE WHEN id = 1 THEN f ELSE 'x' END FROM files" ->
               "CASE WHEN id = 1 THEN f ELSE 'x' END",
             "SELECT upper(f) FROM files" ->
-              "upper(f)",
-            "SELECT string(f) FROM files" ->
-              "string(f)",
-            "SELECT binary(f) FROM files" ->
-              "binary(f)")
+              "upper(f)")
           val queries = Seq(
             ("SELECT concat(f, 'x') FROM files", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
               Map("inputSql" -> "\"f\"", "inputType" -> file, "paramIndex" -> "first",
@@ -488,11 +636,6 @@ class FileTypeContentSuite extends StreamTest {
             ("SELECT upper(f) FROM files", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
               Map("inputSql" -> "\"f\"", "inputType" -> file, "paramIndex" -> "first",
                 "requiredType" -> "\"STRING\"", "sqlExpr" -> "\"upper(f)\"")),
-            // The functions that are named like a type are not a cast that the user wrote.
-            ("SELECT string(f) FROM files", "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-              Map("sqlExpr" -> "\"f\"", "srcType" -> file, "targetType" -> "\"STRING\"")),
-            ("SELECT binary(f) FROM files", "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-              Map("sqlExpr" -> "\"f\"", "srcType" -> file, "targetType" -> "\"BINARY\"")),
             ("INSERT INTO strings SELECT f FROM files",
               "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
               Map("tableName" -> "`spark_catalog`.`default`.`strings`", "colName" -> "`s`",
@@ -518,6 +661,33 @@ class FileTypeContentSuite extends StreamTest {
           }
           assert(sql("SELECT * FROM strings").isEmpty)
         }
+      }
+    }
+  }
+
+  test("the functions string(f) and binary(f) read like the casts they stand for") {
+    withTempDir { dir =>
+      val uri = writeFile(dir, "a.txt", digits)
+      withLiteralFilesView((1, uri, None, None), (2, uri, Some(2L), Some(3L))) {
+        Seq("false", "true").foreach { singlePass =>
+          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+            withClue(s"single-pass $singlePass: ") {
+              val rows = sql("SELECT string(f), binary(f) FROM files ORDER BY id").collect()
+              assert(rows.map(_.getString(0)).toSeq === Seq("0123456789", "234"))
+              assert(rows.map(_.getAs[Array[Byte]](1).toSeq).toSeq ===
+                Seq(digits.toSeq, utf8("234").toSeq))
+              assert(spark.table("files").selectExpr("string(f) AS s").collect().length === 2)
+            }
+          }
+        }
+        // The implicit casts still fail.
+        Seq("SELECT concat(f, 'x') FROM files", "SELECT f = 'x' FROM files").foreach { query =>
+          intercept[AnalysisException](sql(query))
+        }
+        // The functions of other types are still plain casts.
+        checkAnswer(sql("SELECT string(1), binary('a'), int('7') FROM files LIMIT 1"),
+          Row("1", utf8("a"), 7))
+        assert(sql("SELECT string(id) FROM files").columns.toSeq === Seq("id"))
       }
     }
   }
@@ -615,7 +785,8 @@ class FileTypeContentSuite extends StreamTest {
     withTempDir { dir =>
       val uri = writeFile(dir, "a.txt", digits)
       val local = filesDf((1, ref(uri)), (2, ref(uri, 5L, 2L)), (3, null))
-      // A local relation is read when it is planned, with the same configuration.
+      // The tasks of the projection over a local relation read the files, with the configuration
+      // that was bound at analysis.
       checkAnswer(local.select($"id", $"f".cast("string")),
         Seq(Row(1, "0123456789"), Row(2, "56"), Row(3, null)))
       checkAnswer(local.repartition(2).select($"id", $"f".cast("binary")),
@@ -706,23 +877,34 @@ class FileTypeContentSuite extends StreamTest {
     withTempDir { dir =>
       val uri = writeFile(dir, "a.txt", digits)
       val missing = new File(dir, "missing.txt").toURI.toString
+      val key = SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key
       val inputData = MemoryStream[FileRef]
       val result = inputData.toDF().select($"value".try_cast("binary").as("b"))
+      // Each run processes the rows that were added before it started and ends, so that no
+      // assertion depends on when the stream thread first looks for data.
       testStream(result)(
         AddData(inputData, ref(uri), ref(missing)),
+        StartStream(Trigger.AvailableNow()),
+        awaitTermination(),
         CheckAnswer(digits, null),
-        StopStream,
         // A restart reads the new configuration, which fails the read.
-        StartStream(Trigger.AvailableNow(),
-          additionalConfs = Map(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "5")),
         AddData(inputData, ref(uri)),
+        StartStream(Trigger.AvailableNow(), additionalConfs = Map(key -> "5")),
+        awaitTermination(),
         CheckNewAnswer(null: Array[Byte]),
-        StopStream,
-        StartStream(Trigger.AvailableNow(),
-          additionalConfs = Map(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key ->
-            SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.defaultValueString)),
+        // The limit is not set in the next restart, and does not stay in the shared session.
+        Execute("unset the limit") { _ => spark.conf.unset(key) },
         AddData(inputData, ref(uri)),
+        StartStream(Trigger.AvailableNow()),
+        awaitTermination(),
         CheckNewAnswer(digits))
+      // The limit of the restart is not left in the session that the next test uses.
+      assert(spark.conf.get(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ) ===
+        SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.defaultValue.get)
     }
+  }
+
+  private def awaitTermination(): AssertOnQuery = Execute("AwaitTermination") { q =>
+    q.awaitTermination()
   }
 }

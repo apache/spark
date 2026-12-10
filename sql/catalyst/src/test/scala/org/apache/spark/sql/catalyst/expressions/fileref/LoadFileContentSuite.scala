@@ -136,6 +136,9 @@ class LoadFileContentSuite extends SparkFunSuite with ExpressionEvalHelper {
       val failures = Seq(
         (fileRow(missing), "LOAD_FILE_ERROR.FILE_NOT_EXISTS", Map("path" -> missing)),
         (fileRow(uri, offset = 3L), "LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE", Map("offset" -> "3")),
+        (fileRow(uri, offset = 0L), "LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE", Map("offset" -> "0")),
+        (fileRow(uri, size = -1L), "LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE",
+          Map("offset" -> "0", "size" -> "-1")),
         (fileRow(uri, 8L, 4L), "LOAD_FILE_ERROR.INVALID_BYTE_RANGE",
           Map("path" -> uri, "offset" -> "8", "length" -> "4", "fileLength" -> "10")),
         (fileRow(uri, 0L, 20L), "LOAD_FILE_ERROR.SHORT_READ",

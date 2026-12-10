@@ -26,6 +26,7 @@ import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.analysis.AnalysisContext
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.planning._
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, InsertIntoDir, InsertIntoStatement, LogicalPlan, ScriptTransformation, Statistics, SubqueryAlias}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -350,15 +351,21 @@ private[hive] trait HiveStrategies {
         // Filter out all predicates that only deal with partition keys, these are given to the
         // hive table scan operator to be used for partition pruning.
         val partitionKeyIds = AttributeSet(relation.partitionCols)
+        // A filter that reads a file is not used for pruning, as the driver does not read files
+        // to prune partitions, so it stays above the scan for the tasks, as
+        // PruneHiveTablePartitions does not apply it either.
         val normalizedFilters = DataSourceStrategy.normalizeExprs(
-          filters.filter(_.deterministic), relation.output)
+          filters.filter(f => f.deterministic && !LoadFileContent.readsFile(f)), relation.output)
 
         val partitionKeyFilters = DataSourceStrategy.getPushedDownFilters(relation.partitionCols,
           normalizedFilters)
 
         pruneFilterProject(
           projectList,
-          filters.filter(f => f.references.isEmpty || !f.references.subsetOf(partitionKeyIds)),
+          filters.filter { f =>
+            f.references.isEmpty || !f.references.subsetOf(partitionKeyIds) ||
+              LoadFileContent.readsFile(f)
+          },
           identity[Seq[Expression]],
           HiveTableScanExec(_, relation, partitionKeyFilters.toSeq)(sparkSession)) :: Nil
       case _ =>

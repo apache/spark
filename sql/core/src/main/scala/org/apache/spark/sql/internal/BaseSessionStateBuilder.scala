@@ -208,8 +208,6 @@ abstract class BaseSessionStateBuilder(
     )
 
     override val singlePassPostHocResolutionRules: Seq[Rule[LogicalPlan]] =
-      // First, while the query of a command is still its child: the rules that follow make
-      // commands that hold it in a way that a rule does not reach.
       BindFileTypeHadoopConf(session) +:
       DetectAmbiguousSelfJoin +:
       ApplyCharTypePadding +:
@@ -252,6 +250,9 @@ abstract class BaseSessionStateBuilder(
         customResolutionRules
 
     override val postHocResolutionRules: Seq[Rule[LogicalPlan]] =
+      // First, while the query of a command is still its child: DataSourceAnalysis, which
+      // follows, turns CTAS and INSERT OVERWRITE DIRECTORY with a data source into commands that
+      // hold their query as an inner child, which a rule does not reach.
       BindFileTypeHadoopConf(session) +:
       DetectAmbiguousSelfJoin +:
         QualifyLocationWithWarehouse(catalog) +:

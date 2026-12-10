@@ -139,9 +139,36 @@ class FileCastCoercionSuite extends AnalysisTest {
     }
   }
 
-  test("a cast whose child is not resolved yet is left alone") {
-    val cast = userCast(UnresolvedAttribute("f"), StringType)
-    assert(FileCastCoercionRule.transform.applyOrElse(cast, (e: Expression) => e) eq cast)
+  test("the rule is defined for the cast of a resolved FILE only") {
+    val transform = FileCastCoercionRule.transform
+    // Other expressions, a cast of another type and a cast whose child is not resolved yet cost
+    // a failed type test, and are left to the other rules.
+    assert(!transform.isDefinedAt(Literal(1)))
+    assert(!transform.isDefinedAt(AttributeReference("s", StringType)()))
+    assert(!transform.isDefinedAt(userCast(AttributeReference("s", StringType)(), BinaryType)))
+    assert(!transform.isDefinedAt(userCast(UnresolvedAttribute("f"), StringType)))
+    Seq(external, unknown).foreach { attr =>
+      Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY).foreach { mode =>
+        val cast = userCast(attr, StringType, mode)
+        assert(transform.isDefinedAt(cast))
+        assert(transform(cast).asInstanceOf[Cast].child.isInstanceOf[LoadFileContent])
+      }
+    }
+  }
+
+  test("the function forms string(f) and binary(f) read, as the casts they stand for") {
+    Seq(StringType, BinaryType).foreach { to =>
+      val cast = Cast(external, to, evalMode = EvalMode.ANSI)
+      cast.setTagValue(Cast.FUNCTION_CAST, ())
+      checkAnalysis(
+        project(cast),
+        rewritten(external, to, EvalMode.ANSI, failOnError = true))
+    }
+    // The function cast of a value that is not a FILE is not changed.
+    val s = AttributeReference("s", StringType)()
+    val cast = Cast(s, BinaryType, evalMode = EvalMode.ANSI)
+    cast.setTagValue(Cast.FUNCTION_CAST, ())
+    assert(FileCastCoercion(cast) eq cast)
   }
 
   test("a literal is not touched") {

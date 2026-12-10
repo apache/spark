@@ -25,8 +25,9 @@ import org.apache.spark.sql.types.{BinaryType, FileType, StringType}
  * Gives a cast of a FILE to BINARY or STRING its meaning, which is to read the bytes of the file.
  * [[Cast]] itself does not accept a FILE as its input, as a cast that the analyzer inserts, for
  * implicit type coercion or store assignment, must never read a file. So a cast that the user
- * wrote, with `CAST`, `TRY_CAST`, or `Column.cast` (it has the tag [[Cast.USER_SPECIFIED_CAST]]),
- * is rewritten to a cast of the bytes:
+ * wrote, with `CAST`, `TRY_CAST`, `Column.cast` (it has the tag [[Cast.USER_SPECIFIED_CAST]]), or
+ * the functions `string(expr)` and `binary(expr)` (the tag [[Cast.FUNCTION_CAST]]), is rewritten
+ * to a cast of the bytes:
  *
  * {{{
  *   CAST(f AS STRING)  ==>  CAST(LoadFileContent(f) AS STRING)
@@ -53,15 +54,20 @@ object FileCastCoercion {
   }
 
   private def isUserSpecified(cast: Cast): Boolean =
-    cast.containsTag(Cast.USER_SPECIFIED_CAST) || cast.containsTag(Cast.RECOLORED_USER_CAST)
+    cast.containsTag(Cast.USER_SPECIFIED_CAST) || cast.containsTag(Cast.RECOLORED_USER_CAST) ||
+      cast.containsTag(Cast.FUNCTION_CAST)
 }
 
 /**
  * Applies [[FileCastCoercion]] to the casts whose child has been resolved.
  */
 object FileCastCoercionRule extends TypeCoercionRule {
+  // Only a cast of a resolved FILE is rewritten, so that any other expression costs one failed
+  // type test, as the rule is tried on every expression of every analysis, also when the FILE type
+  // is off.
   override val transform: PartialFunction[Expression, Expression] = {
-    case cast: Cast if !cast.childrenResolved => cast
-    case withChildrenResolved => FileCastCoercion(withChildrenResolved)
+    case cast @ Cast(child, _, _, _)
+        if cast.childrenResolved && child.dataType.isInstanceOf[FileType] =>
+      FileCastCoercion(cast)
   }
 }

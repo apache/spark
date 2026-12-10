@@ -28,7 +28,12 @@ import org.apache.spark.util.SerializableConfiguration
  * Gives the [[LoadFileContent]] expressions of a plan the Hadoop configuration of the session, in
  * a broadcast, so that a task reads a file with the same file system settings and credentials as
  * a scan of a table does, including the ones that are not Spark configuration. One broadcast
- * serves all the expressions of the plan. Expressions that already have a configuration keep it.
+ * serves the expressions of one analysis run. A subquery or view that the analyzer analyzes on its
+ * own gets its own, and so does each analysis of a plan, also one that only asks for the schema or
+ * explains the plan. Expressions that already have a configuration keep it.
+ *
+ * A projection or filter with such an expression over a local relation is evaluated by a job
+ * with that configuration, not on the driver.
  *
  * It is a post-hoc resolution rule of the fixed-point analyzer and of the single-pass analyzer.
  */

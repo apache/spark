@@ -25,6 +25,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, DynamicPruning, DynamicPruningExpression, Expression, ExpressionSet, GetStructField, Literal, NamedExpression, PythonUDF, SchemaPruning, SubqueryExpression, V2ExpressionUtils}
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.logical.SampleMethod
 import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -656,6 +657,8 @@ object PushDownUtils extends Logging {
       includeSubquery: Boolean = false): Boolean =
     f.deterministic &&
       !f.exists(_.isInstanceOf[PythonUDF]) &&
+      // The tasks read files, not the driver that evaluates a partition filter.
+      !LoadFileContent.readsFile(f) &&
       (includeSubquery || !SubqueryExpression.hasSubquery(f))
 
   /**

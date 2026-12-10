@@ -230,6 +230,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map.empty)
   }
 
+  def loadFileContentNegativeByteRangeError(offset: Long, size: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE",
+      messageParameters = Map("offset" -> offset.toString, "size" -> size.toString))
+  }
+
   def loadFileContentOffsetWithoutSizeError(offset: Long): Throwable = {
     new SparkRuntimeException(
       errorClass = "LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE",

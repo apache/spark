@@ -129,11 +129,35 @@ class FileTypeContentExecutorSuite extends QueryTest {
       driverHadoopConf.unset(s"fs.$SCHEME.impl")
     }
   }
+
+  test("a setting of the session, not of the SparkContext, reaches the executors") {
+    val key = s"fs.$SESSION_SCHEME.impl"
+    spark.conf.set(key, classOf[SessionProxyFileSystem].getName)
+    try {
+      withTempDir { dir =>
+        val file = new File(dir, "a.txt")
+        Files.write(file.toPath, "0123456789".getBytes(StandardCharsets.UTF_8))
+        val uri = s"$SESSION_SCHEME://${file.getAbsolutePath}"
+        val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
+        val rows = Seq(Row(1, new FileRef(uri, 3L, 4L, null, null)))
+        withTempPath { path =>
+          spark.createDataFrame(rows.asJava, schema).write.parquet(path.getCanonicalPath)
+          val df = spark.read.parquet(path.getCanonicalPath)
+            .selectExpr("id", "CAST(f AS STRING) AS s").repartition(2)
+          checkAnswer(df, Seq(Row(1, "3456")))
+        }
+      }
+    } finally {
+      spark.conf.unset(key)
+    }
+  }
 }
 
 object FileTypeContentExecutorSuite {
 
   val SCHEME = "proxylocal"
+
+  val SESSION_SCHEME = "sessionlocal"
 
   /** Reads the files of the local file system through the scheme `proxylocal`. */
   class ProxyFileSystem extends FileSystem {
@@ -141,7 +165,9 @@ object FileTypeContentExecutorSuite {
 
     private def toLocal(path: Path): Path = new Path(path.toUri.getPath)
 
-    override def getUri: URI = URI.create(s"$SCHEME:///")
+    protected def scheme: String = SCHEME
+
+    override def getUri: URI = URI.create(s"$scheme:///")
 
     override def getFileStatus(path: Path): FileStatus = {
       val status = local.getFileStatus(toLocal(path))
@@ -179,5 +205,10 @@ object FileTypeContentExecutorSuite {
 
     override def mkdirs(f: Path, permission: FsPermission): Boolean =
       throw new UnsupportedOperationException
+  }
+
+  /** The same file system under a scheme that only the configuration of the session sets. */
+  class SessionProxyFileSystem extends ProxyFileSystem {
+    override protected def scheme: String = SESSION_SCHEME
   }
 }

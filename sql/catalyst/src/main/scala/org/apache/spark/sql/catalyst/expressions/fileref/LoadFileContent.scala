@@ -18,11 +18,9 @@ package org.apache.spark.sql.catalyst.expressions.fileref
 
 import java.nio.channels.ClosedByInterruptException
 
-import scala.util.control.NonFatal
-
 import org.apache.hadoop.conf.Configuration
 
-import org.apache.spark.{SparkConf, SparkEnv, SparkException, TaskContext}
+import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkThrowable, TaskContext}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.sql.catalyst.InternalRow
@@ -38,9 +36,13 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  * analyzer puts it under the user's `CAST(file AS BINARY|STRING)`, see
  * [[org.apache.spark.sql.catalyst.analysis.FileCastCoercion]]; it is never written in a query.
  *
- * The expression reads when it is evaluated, on the task that evaluates it, so that it can be
- * pushed down or reordered as any other deterministic expression. It is not foldable, so that the
- * optimizer never reads a file while it plans.
+ * The expression reads when it is evaluated, so that it can be pushed down or reordered as any
+ * other deterministic expression. It is not foldable, so that the optimizer never folds a read
+ * into a constant, and the planners that evaluate a deterministic expression on the driver while a
+ * query is planned, which are partition pruning, the evaluation of the rows of VALUES and of the
+ * OPTIONS of a table, leave an expression that reads a file, see [[LoadFileContent.readsFile]],
+ * to the tasks. Operators that evaluate every expression on the driver while a query runs, such
+ * as the projection of a top-N collect, are not changed.
  *
  * A value near the largest size, 2147483632 bytes, can still fail after the read, when a row that
  * holds it is written, as the size of a row is limited as well. That failure is not a
@@ -120,8 +122,12 @@ case class LoadFileContent(
     try {
       FileContentReader.read(row, storage, maxBytes)
     } catch {
-      // An interrupted task must stop, not turn into NULLs.
-      case NonFatal(e) if !failOnError && !LoadFileContent.isInterrupt(e) => null
+      // Only a failed read is NULL, not a failure to set the reader up, such as the fetch of the
+      // Hadoop configuration, which fails the task. An interrupted task must stop, not turn into
+      // NULLs.
+      case e: SparkThrowable
+          if !failOnError && LoadFileContent.isReadError(e) && !LoadFileContent.isInterrupt(e) =>
+        null
     }
   }
 
@@ -142,6 +148,16 @@ case class LoadFileContent(
 }
 
 object LoadFileContent {
+
+  /**
+   * Whether evaluating `e` reads a file. The planners that evaluate a deterministic expression on
+   * the driver while a query is planned, to prune partitions or to evaluate a constant, leave such
+   * an expression to the tasks, so that no file is read while a query is optimized or explained.
+   */
+  def readsFile(e: Expression): Boolean = e.containsPattern(LOAD_FILE_CONTENT)
+
+  private def isReadError(e: SparkThrowable): Boolean =
+    Option(e.getCondition).exists(_.startsWith("LOAD_FILE_ERROR"))
 
   private def isInterrupt(e: Throwable): Boolean = {
     val context = TaskContext.get()
