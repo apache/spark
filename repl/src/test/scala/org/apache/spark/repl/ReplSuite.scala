@@ -375,6 +375,19 @@ class ReplSuite extends SparkFunSuite {
     assertContains(debugLogMessage1, out)
   }
 
+  test("SPARK-62814: Spark context setLogLevel invalidates default level") {
+    Main.initializeForcefully(true, false)
+    Main.sparkContext = new SparkContext("local", "repl-test")
+    Main.sparkContext.setLogLevel("INFO")
+
+    try {
+      assert(Logging.sparkShellThresholdLevel == null)
+    } finally {
+      Main.sparkContext.stop()
+      Main.sparkContext = null
+    }
+  }
+
   test("propagation of local properties") {
     // A mock ILoop that doesn't install the SIGINT handler.
     class ILoop(out: PrintWriter) extends SparkILoop(null, out)

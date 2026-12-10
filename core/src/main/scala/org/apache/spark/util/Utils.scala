@@ -61,7 +61,7 @@ import org.apache.hadoop.util.RunJar
 import org.apache.hadoop.yarn.conf.YarnConfiguration
 import org.apache.logging.log4j.{Level, LogManager}
 import org.apache.logging.log4j.core.LoggerContext
-import org.apache.logging.log4j.core.config.{Configurator, LoggerConfig}
+import org.apache.logging.log4j.core.config.Configurator
 import org.slf4j.Logger
 
 import org.apache.spark.{SPARK_VERSION, _}
@@ -2404,7 +2404,8 @@ private[spark] object Utils
    * configure a new log4j level
    */
   def setLogLevel(l: Level): Unit = {
-    val (ctx, loggerConfig) = getLogContext
+    val ctx = LogManager.getContext(false).asInstanceOf[LoggerContext]
+    val loggerConfig = ctx.getConfiguration().getLoggerConfig(LogManager.ROOT_LOGGER_NAME)
     loggerConfig.setLevel(l)
     ctx.updateLoggers()
 
@@ -2412,11 +2413,8 @@ private[spark] object Utils
     Logging.sparkShellThresholdLevel = null
   }
 
-
-  def setLogLevelIfNeeded(newLogLevel: String): Unit = {
-    if (newLogLevel != Utils.getLogLevel) {
-      Utils.setLogLevel(Level.toLevel(newLogLevel))
-    }
+  def setLogLevel(newLogLevel: String): Unit = {
+    Utils.setLogLevel(Level.toLevel(newLogLevel))
   }
 
   /**
@@ -2434,19 +2432,6 @@ private[spark] object Utils
     if (levels.nonEmpty) {
       Configurator.setLevel(levels.asJava)
     }
-  }
-
-  private lazy val getLogContext: (LoggerContext, LoggerConfig) = {
-    val ctx = LogManager.getContext(false).asInstanceOf[LoggerContext]
-    (ctx, ctx.getConfiguration().getLoggerConfig(LogManager.ROOT_LOGGER_NAME))
-  }
-
-  /**
-   * Get current log level
-   */
-  def getLogLevel: String = {
-    val (_, loggerConfig) = getLogContext
-    loggerConfig.getLevel.name
   }
 
   /**
