@@ -1792,6 +1792,10 @@ private[spark] class DAGScheduler(
               }
               // data structures based on StageId
               stageIdToStage -= stageId
+              taskScheduler match {
+                case impl: TaskSchedulerImpl => impl.clearPipelinedStageExecutorLoss(stageId)
+                case _ =>
+              }
               logDebug("After removal of stage %d, remaining stages = %d"
                 .format(stageId, stageIdToStage.size))
             }
@@ -2455,6 +2459,16 @@ private[spark] class DAGScheduler(
     }
 
   /**
+   * Whether any non-driver executor with a live task in `stageIds` has gone inactive (or a stage
+   * in `stageIds` already aborted on executor loss). Extracted as a seam for unit tests.
+   */
+  protected def hasLostExecutorWithLiveTask(stageIds: scala.collection.Set[Int]): Boolean =
+    taskScheduler match {
+      case impl: TaskSchedulerImpl => impl.hasLostExecutorWithLiveTask(stageIds)
+      case _ => false
+    }
+
+  /**
    * Whether `stage` is a member of a pipelined group -- i.e. it is connected to another stage by a
    * [[PipelinedShuffleDependency]], either as the producer (it writes such a shuffle) or as a
    * consumer (one of its direct parent shuffle dependencies is pipelined). Members run
@@ -2549,7 +2563,6 @@ private[spark] class DAGScheduler(
   }
 
   private[scheduler] def handleBeginEvent(task: Task[_], taskInfo: TaskInfo): Unit = {
-    stageIdToStage.get(task.stageId).foreach(_.launchedExecutorIds += taskInfo.executorId)
     listenerBus.post(SparkListenerTaskStart(task.stageId, task.stageAttemptId, taskInfo))
   }
 
@@ -5330,7 +5343,7 @@ private[spark] class DAGScheduler(
         val message = s"Job aborted due to stage failure: $reason"
         val groupLost = exception.exists(_.isInstanceOf[PipelinedGroupLostException]) ||
           (job.hasPipelinedDependency && isPipelinedGroupMember(failedStage) &&
-            pipelinedGroupHasLostExecutor(job))
+            jobIdToStageIds.get(job.jobId).exists(hasLostExecutorWithLiveTask))
         if (groupLost) {
           new PipelinedGroupLostException(message, exception.orNull)
         } else {
@@ -5343,34 +5356,6 @@ private[spark] class DAGScheduler(
       logInfo(log"Ignoring failure of ${MDC(FAILED_STAGE, failedStage)} because all jobs " +
         log"depending on it are done")
     }
-  }
-
-  private def isExecutorLostForPipelinedGroup(execId: String): Boolean = {
-    if (SparkContext.isDriver(execId)) {
-      false
-    } else {
-      val schedulerInactive = taskScheduler match {
-        case impl: TaskSchedulerImpl => !impl.isExecutorAlive(execId)
-        case other => other.getExecutorDecommissionState(execId).isDefined
-      }
-      val backendInactive = sc.schedulerBackend match {
-        case client: ExecutorAllocationClient => !client.isExecutorActive(execId)
-        case _ => false
-      }
-      schedulerInactive || backendInactive
-    }
-  }
-
-  private def pipelinedGroupHasLostExecutor(job: ActiveJob): Boolean = {
-    val stageIds = jobIdToStageIds.getOrElse(job.jobId, new HashSet[Int])
-    val stageLost = stageIds.exists { stageId =>
-      stageIdToStage.get(stageId).exists(
-        _.launchedExecutorIds.exists(isExecutorLostForPipelinedGroup))
-    }
-    stageLost || (taskScheduler match {
-      case impl: TaskSchedulerImpl => impl.hasLostExecutorInStages(stageIds)
-      case _ => false
-    })
   }
 
   private def updateStageInfoForPushBasedShuffle(stage: Stage): Unit = {

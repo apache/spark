@@ -132,14 +132,10 @@ private[scheduler] abstract class Stage(
     }
   }
 
-  /** Executors that have launched at least one task in the current stage attempt. */
-  private[scheduler] val launchedExecutorIds = new HashSet[String]
-
   /** Creates a new attempt for this stage by creating a new StageInfo with a new attempt ID. */
   def makeNewStageAttempt(
       numPartitionsToCompute: Int,
       taskLocalityPreferences: Seq[Seq[TaskLocation]] = Seq.empty): Unit = {
-    launchedExecutorIds.clear()
     val metrics = new TaskMetrics
     metrics.register(rdd.sparkContext)
     _latestInfo = StageInfo.fromStage(

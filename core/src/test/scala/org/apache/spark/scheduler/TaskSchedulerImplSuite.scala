@@ -2984,6 +2984,56 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       "a finished task set is no longer held by the task scheduler")
   }
 
+  test("LossReasonPending immediately aborts live pipelined task sets with " +
+      "PipelinedGroupLostException while leaving regular task sets running") {
+    val taskScheduler = setupScheduler(numCores = 2)
+    taskScheduler.submitTasks(FakeTask.createTaskSet(1, stageId = 0, stageAttemptId = 0))
+    taskScheduler.submitTasks(pipelinedTaskSet(1, stageId = 1, stageAttemptId = 0))
+    val regularTsm = taskScheduler.taskSetManagerForAttempt(0, 0).get
+    val pipelinedTsm = taskScheduler.taskSetManagerForAttempt(1, 0).get
+
+    val launched = taskScheduler.resourceOffers(
+      IndexedSeq(
+        new WorkerOffer("executor0", "host0", 1),
+        new WorkerOffer("executor1", "host1", 1))).flatten
+    assert(launched.length === 2)
+    val pipelinedExec = launched.find(_.name.contains("stage 1.0")).get.executorId
+
+    taskScheduler.executorLost(pipelinedExec, LossReasonPending)
+    assert(pipelinedTsm.isZombie)
+    assert(failedTaskSet)
+    assert(failedTaskSetException.exists(_.isInstanceOf[PipelinedGroupLostException]))
+    assert(taskScheduler.hasLostExecutorWithLiveTask(Set(1)))
+    taskScheduler.clearPipelinedStageExecutorLoss(1)
+    assert(!taskScheduler.hasLostExecutorWithLiveTask(Set(1)))
+    assert(!regularTsm.isZombie)
+  }
+
+  test("hasLostExecutorWithLiveTask checks live group tasks and ignores finished tasks") {
+    val taskScheduler = setupScheduler(numCores = 2)
+    taskScheduler.submitTasks(FakeTask.createTaskSet(2, stageId = 0, stageAttemptId = 0))
+    val tsm = taskScheduler.taskSetManagerForAttempt(0, 0).get
+    val launched = taskScheduler.resourceOffers(
+      IndexedSeq(
+        new WorkerOffer("executor0", "host0", 1),
+        new WorkerOffer("executor1", "host1", 1))).flatten
+    assert(launched.length === 2)
+    val finishedOnExec0 = launched.find(_.executorId == "executor0").get
+    val valueSer = SparkEnv.get.serializer.newInstance()
+    tsm.handleSuccessfulTask(
+      finishedOnExec0.taskId,
+      new DirectTaskResult[Int](valueSer.serialize(0), Seq.empty, Array.emptyLongArray))
+
+    // executor0's task in stage 0 already finished, so losing executor0 must not mark stage 0 as
+    // having lost an executor with a live task.
+    taskScheduler.executorDecommission("executor0", ExecutorDecommissionInfo("done", None))
+    assert(!taskScheduler.hasLostExecutorWithLiveTask(Set(0)))
+
+    // executor1 still has a running task in stage 0, so losing executor1 marks stage 0 lost.
+    taskScheduler.executorDecommission("executor1", ExecutorDecommissionInfo("live", None))
+    assert(taskScheduler.hasLostExecutorWithLiveTask(Set(0)))
+  }
+
   test("error() with no active task sets reports a cluster manager failure") {
     val taskScheduler = setupScheduler()
     // No task set has been submitted, so `error` cannot abort anything and throws instead.

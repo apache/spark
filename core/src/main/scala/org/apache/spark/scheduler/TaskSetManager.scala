@@ -1153,6 +1153,7 @@ private[spark] class TaskSetManager(
             .format(index, taskSet.id, effectiveMaxTaskFailures, failureReasonString)
         val abortException = reason match {
           case _: ExecutorLostFailure | _: ExecutorShutdownFailure if taskSet.isPipelined =>
+            sched.recordPipelinedStageExecutorLoss(taskSet.stageId)
             Some(new PipelinedGroupLostException(abortMessage))
           case _ => failureException
         }

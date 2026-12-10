@@ -418,6 +418,12 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     @volatile var executorsHeldForTest: Boolean = false
     override protected def executorsHeld: Boolean = executorsHeldForTest
 
+    @volatile var hasLostExecutorWithLiveTaskForTest: scala.collection.Set[Int] => Boolean =
+      _ => false
+    override protected def hasLostExecutorWithLiveTask(
+        stageIds: scala.collection.Set[Int]): Boolean =
+      hasLostExecutorWithLiveTaskForTest(stageIds)
+
     /**
      * Schedules shuffle merge finalize.
      */
@@ -9042,8 +9048,8 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertDataStructuresEmpty()
   }
 
-  test("pipelined shuffle: peer failure after a group executor goes inactive surfaces " +
-      "PipelinedGroupLostException") {
+  test("pipelined shuffle: peer failure after a group executor with a live task goes inactive " +
+      "surfaces PipelinedGroupLostException") {
     val producerRdd = new MyRDD(sc, 2, Nil)
     val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
     val consumerRdd = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
@@ -9051,22 +9057,14 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     val producerTs = taskSets.head
     val consumerTs =
       taskSets.find(ts => scheduler.stageIdToStage(ts.stageId).rdd eq consumerRdd).get
-
-    // Record that consumer task 0 launched on exec1 and producer task 0 launched on exec0.
-    runEvent(BeginEvent(producerTs.tasks(0),
-      new TaskInfo(0, 0, 0, 0, 0L, "exec0", "host0", TaskLocality.ANY, false)))
-    runEvent(BeginEvent(consumerTs.tasks(0),
-      new TaskInfo(1, 0, 0, 0, 0L, "exec1", "host1", TaskLocality.ANY, false)))
-
-    // exec1 goes inactive before ExecutorLostFailure arrives, and producer on exec0 fails first on
-    // its broken streaming connection.
-    taskScheduler.executorDecommission("exec1", ExecutorDecommissionInfo("lost", None))
+    val myScheduler = scheduler.asInstanceOf[MyDAGScheduler]
+    myScheduler.hasLostExecutorWithLiveTaskForTest = _.contains(consumerTs.stageId)
     try {
       failed(producerTs, "Connection reset by peer")
       assert(failure.isInstanceOf[PipelinedGroupLostException],
         s"expected PipelinedGroupLostException when a group executor is lost, got: $failure")
     } finally {
-      taskScheduler.executorsPendingDecommission.clear()
+      myScheduler.hasLostExecutorWithLiveTaskForTest = _ => false
     }
     sc.listenerBus.waitUntilEmpty(10000)
     assertDataStructuresEmpty()

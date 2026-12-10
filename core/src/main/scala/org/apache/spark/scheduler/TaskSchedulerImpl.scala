@@ -124,6 +124,7 @@ private[spark] class TaskSchedulerImpl(
   // TaskSetManagers are not thread safe, so any access to one should be synchronized
   // on this class.  Protected by `this`
   private val taskSetsByStageIdAndAttempt = new HashMap[Int, HashMap[Int, TaskSetManager]]
+  private val pipelinedStagesLostExecutor = new HashSet[Int]
 
   // keyed by taskset
   // value is true if the task set has not rejected any resources due to locality
@@ -306,6 +307,7 @@ private[spark] class TaskSchedulerImpl(
     this.synchronized {
       val manager = createTaskSetManager(taskSet, maxTaskFailures)
       val stage = taskSet.stageId
+      pipelinedStagesLostExecutor -= stage
       val stageTaskSets =
         taskSetsByStageIdAndAttempt.getOrElseUpdate(stage, new HashMap[Int, TaskSetManager])
 
@@ -1223,21 +1225,34 @@ private[spark] class TaskSchedulerImpl(
     executorIdToRunningTaskIds.contains(execId) && !isExecutorDecommissioned(execId)
   }
 
+  private[scheduler] def recordPipelinedStageExecutorLoss(stageId: Int): Unit = synchronized {
+    pipelinedStagesLostExecutor += stageId
+  }
+
+  private[scheduler] def clearPipelinedStageExecutorLoss(stageId: Int): Unit = synchronized {
+    pipelinedStagesLostExecutor -= stageId
+  }
+
   /**
-   * Whether any non-driver executor that launched a task in `stageIds` is no longer active.
+   * Whether any non-driver executor with a currently running task in `stageIds` is no longer
+   * active (or a pipelined stage in `stageIds` already aborted on executor loss before its
+   * TaskSetManager was retired). Executors whose tasks in `stageIds` already finished before the
+   * loss are ignored so an unrelated subsequent task failure is not misattributed to executor loss.
    */
-  private[scheduler] def hasLostExecutorInStages(
+  private[scheduler] def hasLostExecutorWithLiveTask(
       stageIds: scala.collection.Set[Int]): Boolean = synchronized {
     stageIds.exists { stageId =>
-      taskSetsByStageIdAndAttempt.get(stageId).exists(_.values.exists { tsm =>
-        tsm.executorIdToTaskIds.keysIterator.exists { execId =>
-          !SparkContext.isDriver(execId) &&
-            (!isExecutorAlive(execId) || (backend match {
-              case client: ExecutorAllocationClient => !client.isExecutorActive(execId)
-              case _ => false
-            }))
-        }
-      })
+      pipelinedStagesLostExecutor.contains(stageId) ||
+        taskSetsByStageIdAndAttempt.get(stageId).exists(_.values.exists { tsm =>
+          tsm.executorIdToTaskIds.exists { case (execId, taskIds) =>
+            !SparkContext.isDriver(execId) &&
+              (!isExecutorAlive(execId) || (backend match {
+                case client: ExecutorAllocationClient => !client.isExecutorActive(execId)
+                case _ => false
+              })) &&
+              taskIds.iterator.exists(tid => tsm.taskInfos.get(tid).exists(_.running))
+          }
+        })
     }
   }
 
