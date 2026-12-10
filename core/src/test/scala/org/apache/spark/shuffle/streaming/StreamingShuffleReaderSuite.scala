@@ -40,6 +40,7 @@ import org.apache.spark.LocalSparkContext.withSpark
 import org.apache.spark.internal.config.SHUFFLE_MANAGER_INCREMENTAL
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
+import org.apache.spark.network.client.TransportClient
 import org.apache.spark.network.shuffle.streaming.{DataMessage, StreamingShuffleMessage, TerminationControlMessage}
 import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcTimeout}
 import org.apache.spark.shuffle.ShuffleHandle
@@ -359,6 +360,47 @@ class StreamingShuffleReaderSuite
       assert(!appender.loggingEvents.exists(
         _.getMessage.getFormattedMessage.contains("Task discovery thread failed.")))
       assert(reader.errorNotifier.getError().isEmpty)
+    }
+  }
+
+  test("SPARK-62724: client creation stopped while connecting to a shuffle writer does not " +
+      "report an error") {
+    withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
+      // The only shuffle writer has registered, so task discovery creates a client for it.
+      val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+      tracker.registerShuffle(shuffleId = 0, numMaps = 1, numReduces = 1, jobId = 0)
+      val location = StreamingShuffleTaskLocation("exec-1", "localhost", 1)
+      tracker.registerShuffleWriterTask(shuffleId = 0, mapId = 0, location = location)
+      val rdd = sc.parallelize(1 to 4).map(x => (x, x))
+      val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+      val context = createTaskContext(sc.conf, 0)
+      val connecting = new CountDownLatch(1)
+      val appender = new LogAppender("client creation")
+      withLogAppender(appender) {
+        val reader = new StreamingShuffleReader[Int, Int](
+            new StreamingShuffleHandle(0, dep), context, reducePartitionId = 0) {
+          // Stands in for a connection to the shuffle writer that is still being set up.
+          override protected def createClient(
+              mapId: Int,
+              remoteHost: String,
+              remotePort: Int): TransportClient = {
+            connecting.countDown()
+            Thread.sleep(60000)
+            throw new IllegalStateException("The client creation was not interrupted.")
+          }
+        }
+        try {
+          assert(connecting.await(10, TimeUnit.SECONDS))
+        } finally {
+          // Completing the task stops discovery and then interrupts the client creation.
+          context.markTaskCompleted(None)
+        }
+        assert(reader.clientCreationExecutor.isTerminated)
+        assert(!appender.loggingEvents.exists(
+          _.getMessage.getFormattedMessage.contains("Error creating transport client")))
+        assert(reader.errorNotifier.getError().isEmpty)
+      }
     }
   }
 }

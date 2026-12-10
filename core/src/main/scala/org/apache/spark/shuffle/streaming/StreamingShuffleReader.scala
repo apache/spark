@@ -284,9 +284,14 @@ class StreamingShuffleReader[K, C](
                       }).exceptionally(th => {
                         val errorMsg = s"Error creating transport client to shuffle writer" +
                           s" with id ${mapId} and location ${location}."
-                        // The real exception is likely wrapped in CompletionException
-                        logError(errorMsg, th.getCause)
-                        errorNotifier.markError(th.getCause)
+                        if (taskDiscoveryShouldStop &&
+                            Utils.getRootCause(th).isInstanceOf[InterruptedException]) {
+                          logInfo(log"Client creation was interrupted to stop.")
+                        } else {
+                          // The real exception is likely wrapped in CompletionException
+                          logError(errorMsg, th.getCause)
+                          errorNotifier.markError(th.getCause)
+                        }
                         throw new RuntimeException(errorMsg)
                       })
                     clientFutureMap.put(mapId, future)
