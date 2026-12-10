@@ -3,53 +3,53 @@ Parquet write/read of FILE
 ================================================================================================
 
 OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V74 80-Core Processor
+AMD EPYC 7763 64-Core Processor
 Save to Parquet:                          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-STRING uri                                         1167           1167           0          4.3         233.5       1.0X
-STRUCT, inline null                                3561           3561           0          1.4         712.1       0.3X
-STRUCT, inline payload                             5011           5011           0          1.0        1002.2       0.2X
-FILE, inline null                                  3613           3613           0          1.4         722.6       0.3X
-FILE, inline payload                               5141           5141           0          1.0        1028.2       0.2X
+STRING uri                                         1489           1489           0          3.4         297.8       1.0X
+STRUCT, inline null                                5023           5023           0          1.0        1004.7       0.3X
+STRUCT, inline payload                             6593           6593           0          0.8        1318.6       0.2X
+FILE, inline null                                  5092           5092           0          1.0        1018.4       0.3X
+FILE, inline payload                               6415           6415           0          0.8        1283.0       0.2X
 
 OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V74 80-Core Processor
+AMD EPYC 7763 64-Core Processor
 Load all fields from Parquet:                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------------
-STRING uri, vectorized                                    349            371          26         14.3          69.8       1.0X
-STRING uri, vectorized, nested off                        335            350          24         14.9          67.1       1.0X
-STRING uri, row-based                                     554            556           2          9.0         110.8       0.6X
-STRUCT, inline null, vectorized                           865            873           8          5.8         172.9       0.4X
-STRUCT, inline null, vectorized, nested off              1769           1789          17          2.8         353.9       0.2X
-STRUCT, inline null, row-based                           1628           1639          11          3.1         325.6       0.2X
-STRUCT, inline payload, vectorized                       1124           1135          16          4.4         224.9       0.3X
-STRUCT, inline payload, vectorized, nested off           1966           1988          21          2.5         393.2       0.2X
-STRUCT, inline payload, row-based                        1889           1892           2          2.6         377.9       0.2X
-FILE, inline null, vectorized                             915            921           5          5.5         183.1       0.4X
-FILE, inline null, vectorized, nested off                1730           1750          26          2.9         345.9       0.2X
-FILE, inline null, row-based                             1634           1690          94          3.1         326.7       0.2X
-FILE, inline payload, vectorized                         1154           1210          64          4.3         230.7       0.3X
-FILE, inline payload, vectorized, nested off             1953           1983          33          2.6         390.6       0.2X
-FILE, inline payload, row-based                          1917           1920           6          2.6         383.4       0.2X
+STRING uri, vectorized                                    480            545         105         10.4          96.0       1.0X
+STRING uri, vectorized, nested off                        420            425           4         11.9          83.9       1.1X
+STRING uri, row-based                                     674            679           7          7.4         134.7       0.7X
+STRUCT, inline null, vectorized                          1097           1114          16          4.6         219.3       0.4X
+STRUCT, inline null, vectorized, nested off              2292           2324          53          2.2         458.4       0.2X
+STRUCT, inline null, row-based                           2173           2180           7          2.3         434.6       0.2X
+STRUCT, inline payload, vectorized                       1410           1416           5          3.5         282.1       0.3X
+STRUCT, inline payload, vectorized, nested off           2473           2577         178          2.0         494.7       0.2X
+STRUCT, inline payload, row-based                        2372           2402          33          2.1         474.4       0.2X
+FILE, inline null, vectorized                            1227           1231           5          4.1         245.5       0.4X
+FILE, inline null, vectorized, nested off                2208           2237          40          2.3         441.7       0.2X
+FILE, inline null, row-based                             2042           2131         146          2.4         408.5       0.2X
+FILE, inline payload, vectorized                         1454           1577         155          3.4         290.8       0.3X
+FILE, inline payload, vectorized, nested off             2517           2548          28          2.0         503.4       0.2X
+FILE, inline payload, row-based                          2367           2407          37          2.1         473.4       0.2X
 
 OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V74 80-Core Processor
+AMD EPYC 7763 64-Core Processor
 Load only the uri from Parquet:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------------
-STRING uri, vectorized                                    353            354           2         14.1          70.7       1.0X
-STRING uri, vectorized, nested off                        375            398          33         13.3          75.0       0.9X
-STRING uri, row-based                                     561            564           3          8.9         112.1       0.6X
-STRUCT, inline null, vectorized                           362            382          25         13.8          72.4       1.0X
-STRUCT, inline null, vectorized, nested off               900            912          18          5.6         180.1       0.4X
-STRUCT, inline null, row-based                            857            868          15          5.8         171.4       0.4X
-STRUCT, inline payload, vectorized                        368            379          12         13.6          73.6       1.0X
-STRUCT, inline payload, vectorized, nested off            897            922          40          5.6         179.5       0.4X
-STRUCT, inline payload, row-based                         827            836          10          6.0         165.3       0.4X
-FILE, inline null, vectorized                             637            643           7          7.8         127.4       0.6X
-FILE, inline null, vectorized, nested off                1896           1987         148          2.6         379.3       0.2X
-FILE, inline null, row-based                             1836           1843           7          2.7         367.2       0.2X
-FILE, inline payload, vectorized                          789            820          46          6.3         157.7       0.4X
-FILE, inline payload, vectorized, nested off             2217           2226          13          2.3         443.4       0.2X
-FILE, inline payload, row-based                          2131           2147          24          2.3         426.3       0.2X
+STRING uri, vectorized                                    447            449           2         11.2          89.3       1.0X
+STRING uri, vectorized, nested off                        458            480          30         10.9          91.6       1.0X
+STRING uri, row-based                                     697            723          36          7.2         139.3       0.6X
+STRUCT, inline null, vectorized                           461            473          17         10.9          92.1       1.0X
+STRUCT, inline null, vectorized, nested off              1117           1141          29          4.5         223.5       0.4X
+STRUCT, inline null, row-based                           1018           1039          21          4.9         203.7       0.4X
+STRUCT, inline payload, vectorized                        468            489          32         10.7          93.7       1.0X
+STRUCT, inline payload, vectorized, nested off           1115           1141          30          4.5         223.0       0.4X
+STRUCT, inline payload, row-based                        1005           1023          29          5.0         200.9       0.4X
+FILE, inline null, vectorized                             858            862           6          5.8         171.6       0.5X
+FILE, inline null, vectorized, nested off                2422           2445          30          2.1         484.3       0.2X
+FILE, inline null, row-based                             2248           2255           9          2.2         449.6       0.2X
+FILE, inline payload, vectorized                         1019           1047          29          4.9         203.7       0.4X
+FILE, inline payload, vectorized, nested off             2704           2716          15          1.8         540.9       0.2X
+FILE, inline payload, row-based                          2618           2641          27          1.9         523.6       0.2X
 
 
