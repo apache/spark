@@ -1087,8 +1087,6 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
         # Python's `None and x` short-circuits to None; Spark's three-valued
         # `null AND false` is false. A literal None operand must force a
         # fallback rather than silently diverge.
-        import warnings as _warnings
-
         from pyspark.sql.types import StructField, StructType
 
         def none_and(x):
@@ -1102,10 +1100,7 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
         long_schema = StructType([StructField("a", LongType(), nullable=True)])
         with self.sql_conf(_TRANSPILE_ON):
             for func in (none_and, maybe_none_and):
-                with _warnings.catch_warnings(record=True):
-                    _warnings.simplefilter("always")
-                    pudf = UserDefinedFunction(func, BooleanType())
-                self.assertEqual([], pudf.transpiled, "None in and/or must not transpile")
+                pudf, _ = self._fallback_reason(func, BooleanType())
                 df = self.spark.createDataFrame([Row(a=-5)], schema=long_schema)
                 [result] = df.select(pudf("a")).collect()
                 self.assertIsNone(result[0])
@@ -3102,18 +3097,16 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
 
         # The NaN check must not hide an error in the other operand.
         def gt_mod(x, y, z):
-            return x > (y % z) if x is not None and y is not None and z is not None else False
+            return x > y % z
 
         nan = float("nan")
         rows = [(nan, 1.0), (1.0, nan), (nan, nan), (2.0, 1.0), (1.0, 2.0)]
         self.assertEqual(
             [gt(*r) for r in rows], self._vals(gt, BooleanType(), "x double, y double", rows)
         )
-        with self.sql_conf(_TRANSPILE_ON):
-            df = self.spark.createDataFrame([(nan, 7, 0)], "x double, y long, z long")
-            u = self._transpiled_udf(gt_mod, BooleanType())
-            with self.assertRaisesRegex(Exception, "REMAINDER_BY_ZERO"):
-                df.select(u("x", "y", "z")).collect()
+        self._raises(
+            gt_mod, "x double, y long, z long", [(nan, 7, 0)], "remainder_by_zero", BooleanType()
+        )
 
     def test_udf_transpile_loose_keeps_null(self):
         # SPARK-61913: in loose mode a NULL operand stays NULL through the NaN guard and
@@ -3169,11 +3162,10 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
             return x > 0 and y < 5
 
         loose = {"spark.sql.experimental.optimizer.transpileNullStrictness": "loose"}
-        for func, conf in [(narrowed, {}), (two_columns, loose)]:
+        df = self.spark.range(3).selectExpr("id as x", "id as y")
+        for func, conf, cols in [(narrowed, {}, ["x"]), (two_columns, loose, ["x", "y"])]:
             with self.subTest(func=func.__name__), self.sql_conf({**_TRANSPILE_ON, **conf}):
                 u = self._transpiled_udf(func, BooleanType())
-                df = self.spark.range(3).selectExpr("id as x", "id as y")
-                cols = df.columns[: func.__code__.co_argcount]
                 self.assertNotIn("CASE WHEN", self._optimized_plan(df.select(u(*cols))))
 
     def test_udf_transpile_null_narrowing_through_and_or(self):
