@@ -34,6 +34,21 @@ if have_pyarrow:
     pyarrow_requirement_message,
 )
 class CogroupedMapInArrowTestsFuncMixin:
+    expected_grouped_rows = (
+        ("min", 0, 0),
+        ("max", 2, 3),
+        ("len", 2, 2),
+        ("sum", 2, 3),
+        ("min", 4, 6),
+        ("max", 6, 6),
+        ("len", 2, 1),
+        ("sum", 10, 6),
+        ("min", 8, 9),
+        ("max", 8, 9),
+        ("len", 1, 1),
+        ("sum", 8, 9),
+    )
+
     @property
     def left(self):
         return self.spark.range(0, 10, 2, 3).withColumn("v", sf.col("id") * 10)
@@ -98,23 +113,7 @@ class CogroupedMapInArrowTestsFuncMixin:
 
 class CogroupedMapInArrowTestsMixin(CogroupedMapInArrowTestsFuncMixin):
     def test_apply_in_arrow(self):
-        self.do_test_apply_in_arrow(
-            self.cogrouped,
-            [
-                ("min", 0, 0),
-                ("max", 2, 3),
-                ("len", 2, 2),
-                ("sum", 2, 3),
-                ("min", 4, 6),
-                ("max", 6, 6),
-                ("len", 2, 1),
-                ("sum", 10, 6),
-                ("min", 8, 9),
-                ("max", 8, 9),
-                ("len", 1, 1),
-                ("sum", 8, 9),
-            ],
-        )
+        self.do_test_apply_in_arrow(self.cogrouped, self.expected_grouped_rows)
 
     def test_apply_in_arrow_empty_groupby(self):
         grouped_left_df = self.left.groupBy()
