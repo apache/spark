@@ -26,6 +26,7 @@ import org.apache.spark.deploy.k8s.Config._
 import org.apache.spark.deploy.k8s.Constants._
 import org.apache.spark.deploy.k8s.submit._
 import org.apache.spark.internal.config._
+import org.apache.spark.internal.config.Python.PYSPARK_EXECUTOR_MEMORY
 import org.apache.spark.ui.SparkUI
 import org.apache.spark.util.Utils
 
@@ -83,7 +84,15 @@ private[spark] class BasicDriverFeatureStep(conf: KubernetesDriverConf)
     } else {
       0
     }
-  private val driverTotalMemoryMiB = driverMemoryMiB + memoryOverheadMiB + offHeapMemoryMiB
+  private val pysparkMemoryMiB =
+    if (KubernetesUtils.isDriverPodOnlyMode(conf.sparkConf) &&
+        conf.mainAppResource.isInstanceOf[PythonMainAppResource]) {
+      conf.get(PYSPARK_EXECUTOR_MEMORY).getOrElse(0L)
+    } else {
+      0L
+    }
+  private val driverTotalMemoryMiB =
+    driverMemoryMiB + memoryOverheadMiB + offHeapMemoryMiB + pysparkMemoryMiB
 
   override def configurePod(pod: SparkPod): SparkPod = {
     val driverCustomEnvs = KubernetesUtils.buildEnvVars(
