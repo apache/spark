@@ -32,12 +32,13 @@ import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{NamedStreamingRelation, NameStreamingSources, RelationTimeTravel, UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, ExpressionEncoder}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.logical
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
 import org.apache.spark.sql.catalyst.streaming.{Unassigned, UserProvided}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.SparkConnectTestUtils
 import org.apache.spark.sql.connect.common.InvalidPlanInput
@@ -825,24 +826,46 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
   }
 
   test("a LocalRelation with FILE values needs the FILE type flag") {
-    val schema = StructType(Seq(StructField("f", FileType.external)))
-    val relations = Seq(
-      createLocalRelationProto(schema, fileInternalRows(schema)),
-      createLocalRelationProto(
-        DataTypeUtils.toAttributes(schema),
-        fileInternalRows(schema),
-        schema = Some(schema)),
-      proto.Relation
-        .newBuilder()
-        .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(schema.json))
-        .build())
-    relations.foreach { relation =>
-      withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false") {
-        checkError(
-          exception = intercept[AnalysisException](transform(relation)),
-          condition = "UNSUPPORTED_FILE_TYPE")
+    // A FILE at the top level and nested in a struct field, an array element and a map value.
+    val file = FileType.external
+    val schemas = Seq(
+      StructType(Seq(StructField("f", file))),
+      StructType(Seq(StructField("s", StructType(Seq(StructField("f", file)))))),
+      StructType(Seq(StructField("a", ArrayType(file)))),
+      StructType(Seq(StructField("m", MapType(StringType, file)))))
+    def nestedRows(schema: StructType): Seq[InternalRow] = {
+      val toInternal = ExpressionEncoder(AgnosticEncoders.FileRefEncoder()).createSerializer()
+      val f = toInternal(fileRows.head).copy().getStruct(0, FileType.FIELDS.length)
+      val value: scala.Any = schema.head.dataType match {
+        case _: FileType => f
+        case _: StructType => new GenericInternalRow(Array[scala.Any](f))
+        case _: ArrayType => new GenericArrayData(Array[scala.Any](f, null))
+        case _: MapType =>
+          new ArrayBasedMapData(
+            new GenericArrayData(Array[scala.Any](UTF8String.fromString("k"))),
+            new GenericArrayData(Array[scala.Any](f)))
       }
-      assert(Dataset.ofRows(spark, transform(relation)).schema === schema)
+      Seq(UnsafeProjection.create(schema)(new GenericInternalRow(Array[scala.Any](value))).copy())
+    }
+    schemas.foreach { schema =>
+      val relations = Seq(
+        createLocalRelationProto(schema, nestedRows(schema)),
+        createLocalRelationProto(
+          DataTypeUtils.toAttributes(schema),
+          nestedRows(schema),
+          schema = Some(schema)),
+        proto.Relation
+          .newBuilder()
+          .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(schema.json))
+          .build())
+      relations.foreach { relation =>
+        withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+          checkError(
+            exception = intercept[AnalysisException](transform(relation)),
+            condition = "UNSUPPORTED_FILE_TYPE")
+        }
+        assert(Dataset.ofRows(spark, transform(relation)).schema === schema)
+      }
     }
   }
 

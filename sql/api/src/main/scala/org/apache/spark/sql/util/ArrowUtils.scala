@@ -722,6 +722,11 @@ private[sql] object ArrowUtils {
         if (isNtz) TimestampNTZNanosType(precision) else TimestampLTZNanosType(precision)
       case ArrowType.Struct.INSTANCE if isVariantField(field) =>
         VariantType
+      // The FILE check runs, whatever spark.sql.fileType.enabled is, on every Arrow struct node
+      // of every conversion that the CalendarInterval, nanosecond-timestamp and Variant
+      // recognizers above do not claim. A struct without six children costs one child-count
+      // comparison in isFileField, and no cheaper test keeps FILE recognition, so keep that
+      // test first.
       case ArrowType.Struct.INSTANCE if isFileField(field) =>
         val mode = field.getChildren.get(FileType.URI_INDEX).getMetadata.get(fileModeKey) match {
           case "external" => FileTypeMode.EXTERNAL
