@@ -7849,6 +7849,7 @@ object SQLConf {
         "Spark 4.4 and earlier. When set to false, a join keyword after PIVOT or UNPIVOT " +
         "starts the join.")
       .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
