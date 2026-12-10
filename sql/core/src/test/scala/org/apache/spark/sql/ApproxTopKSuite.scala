@@ -275,6 +275,15 @@ class ApproxTopKSuite extends SharedSparkSession {
     checkAnswer(
       sql(s"SELECT sort_array(approx_top_k(expr, 10, 10)) FROM ($input)"),
       Row(Row(0, 3) +: (3 to 9).map(Row(_, 1))))
+    // The legacy conf also keeps item 9, whose lower bound equals the maximum error.
+    withSQLConf(SQLConf.LEGACY_APPROX_TOP_K_KEEP_ITEMS_AT_MAXIMUM_ERROR.key -> "true") {
+      checkAnswer(
+        sql(s"SELECT approx_top_k(expr, 5, 5) FROM ($input)"),
+        Row(Seq(Row(0, 3), Row(9, 2))))
+      checkAnswer(
+        sql(s"SELECT approx_top_k_estimate(approx_top_k_accumulate(expr, 5), 5) FROM ($input)"),
+        Row(Seq(Row(0, 3), Row(9, 2))))
+    }
   }
 
   /////////////////////////////////
