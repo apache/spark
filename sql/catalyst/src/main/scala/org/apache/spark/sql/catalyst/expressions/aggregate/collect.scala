@@ -36,6 +36,7 @@ import org.apache.spark.sql.errors.DataTypeErrors.{toSQLId, toSQLType}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.StringTypeWithCollation
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.types.{ByteArray, UTF8String}
 import org.apache.spark.util.BoundedPriorityQueue
 
@@ -124,7 +125,8 @@ case class CollectList(
     mutableAggBufferOffset: Int = 0,
     inputAggBufferOffset: Int = 0,
     ignoreNulls: Boolean = true) extends Collect[mutable.ArrayBuffer[Any]]
-  with UnaryLike[Expression] {
+  with UnaryLike[Expression]
+  with BufferSizeAccountedAggregate {
 
   def this(child: Expression) = this(child, 0, 0, true)
 
@@ -140,12 +142,36 @@ case class CollectList(
       input: InternalRow): mutable.ArrayBuffer[Any] = {
     val value = child.eval(input)
     if (value != null) {
-      buffer += convertToBufferElement(value)
+      val element = convertToBufferElement(value)
+      buffer += element
+      if (bufferSizer != null) accountAppended(element, buffer.size)
     } else if (!ignoreNulls) {
       // RESPECT NULLS: preserve null values in result
       buffer += null
+      if (bufferSizer != null) accountAppended(null, buffer.size)
     }
     buffer
+  }
+
+  // Out of line, so that `update` stays as small as without accounting.
+  private def accountAppended(element: Any, newSize: Int): Unit =
+    addAccountedBufferBytes(bufferSizer.listAppendedBytes(element, newSize))
+
+  override protected def accountedValueType: DataType = bufferElementType
+
+  override protected def accountedValuesMayBeShared: Boolean =
+    BufferValueSharing.mayShareValues(child)
+
+  override def merge(
+      buffer: mutable.ArrayBuffer[Any],
+      other: mutable.ArrayBuffer[Any]): mutable.ArrayBuffer[Any] = {
+    val sizer = bufferSizer
+    if (sizer != null) {
+      // In Final mode `other` is a deserialized partial: its values are views into the partial's
+      // bytes, which the sizer counts once.
+      addAccountedBufferBytes(sizer.listElementsBytes(other, buffer.size))
+    }
+    super.merge(buffer, other)
   }
 
   override def withNewMutableAggBufferOffset(newMutableAggBufferOffset: Int): ImperativeAggregate =
@@ -205,7 +231,8 @@ case class CollectSet(
     mutableAggBufferOffset: Int = 0,
     inputAggBufferOffset: Int = 0,
     ignoreNulls: Boolean = true)
-  extends Collect[mutable.HashSet[Any]] with QueryErrorsBase with UnaryLike[Expression] {
+  extends Collect[mutable.HashSet[Any]] with QueryErrorsBase with UnaryLike[Expression]
+  with BufferSizeAccountedAggregate {
 
   def this(child: Expression) = this(child, 0, 0, true)
 
@@ -226,10 +253,68 @@ case class CollectSet(
       input: InternalRow): mutable.HashSet[Any] = {
     val value = child.eval(input)
     if (value != null) {
-      buffer += convertToBufferElement(value)
+      val sizer = bufferSizer
+      val element = convertToBufferElement(value)
+      val sizeBefore = if (sizer != null) buffer.size else 0
+      buffer += element
+      if (sizer != null && buffer.size > sizeBefore) {
+        addAccountedBufferBytes(sizer.setAddedBytes(element, buffer.size))
+      }
     } else if (!ignoreNulls) {
       // RESPECT NULLS: preserve null value in result
-      buffer += null
+      val sizer = bufferSizer
+      if (sizer == null) {
+        buffer += null
+      } else if (buffer.add(null)) {
+        addAccountedBufferBytes(sizer.setAddedBytes(null, buffer.size))
+      }
+    }
+    buffer
+  }
+
+  // With collation keys, the buffer keeps CollationKeyedElement wrappers.
+  override protected def accountedValueType: DataType =
+    if (needsCollationKey) null else bufferElementType
+
+  // A double or float is kept as a new box of its bits (convertToBufferElement), whatever its
+  // input shares.
+  override protected def accountedValuesMayBeShared: Boolean = child.dataType match {
+    case DoubleType | FloatType => false
+    case _ => BufferValueSharing.mayShareValues(child)
+  }
+
+  override def merge(
+      buffer: mutable.HashSet[Any],
+      other: mutable.HashSet[Any]): mutable.HashSet[Any] = {
+    val sizer = bufferSizer
+    if (sizer == null) super.merge(buffer, other) else accountedMerge(buffer, other, sizer)
+  }
+
+  // Out of line, so that `merge` stays as small as without accounting. Into an empty buffer (a
+  // group's first partial) every value of `other` is new: `++=` adds them all, reusing the hash
+  // codes `other` keeps, and one pass counts them in the order the loop below would. Into a
+  // non-empty buffer, element by element, so that each value the set adds is counted: the same
+  // lookups and inserts as `++=`, which on Scala 2.13 reuses `other`'s hash codes (`add` computes
+  // them again) but doesn't grow the table as it adds, so its chains grow instead.
+  private def accountedMerge(
+      buffer: mutable.HashSet[Any],
+      other: mutable.HashSet[Any],
+      sizer: BufferElementSizer): mutable.HashSet[Any] = {
+    val values = other.iterator
+    if (buffer.isEmpty) {
+      buffer ++= other
+      var newSize = 0
+      while (values.hasNext) {
+        newSize += 1
+        addAccountedBufferBytes(sizer.setMergedBytes(values.next(), newSize))
+      }
+    } else {
+      while (values.hasNext) {
+        val value = values.next()
+        if (buffer.add(value)) {
+          addAccountedBufferBytes(sizer.setMergedBytes(value, buffer.size))
+        }
+      }
     }
     buffer
   }
@@ -243,11 +328,18 @@ case class CollectSet(
 
   // Projects a value to its collation- and float-normalized dedup key bytes. injectCollationKey
   // handles collated strings nested at any depth; NormalizeFloatingNumbers folds them in too.
+  // Each key gets an array of its own: the projection reuses its buffer, which getBytes returns
+  // as it is when the key fills it, and a later key would then overwrite a stored wrapper's key.
   @transient private lazy val collationKeyBytes: Any => Array[Byte] = {
     val ref = BoundReference(0, child.dataType, nullable = true)
     val proj = UnsafeProjection.create(
       Seq(CollationKey.injectCollationKey(NormalizeFloatingNumbers.normalize(ref))))
-    (value: Any) => proj(InternalRow(value)).getBytes
+    (value: Any) => {
+      val row = proj(InternalRow(value))
+      val key = new Array[Byte](row.getSizeInBytes)
+      row.writeToMemory(key, Platform.BYTE_ARRAY_OFFSET)
+      key
+    }
   }
 
   @transient private lazy val complexNormalizer: Any => Any = {
