@@ -361,7 +361,7 @@ class SQLConfSuite extends SharedSparkSession {
       },
       condition = "INVALID_CONF_VALUE.REQUIREMENT",
       parameters = Map(
-        "confName" -> "spark.sql.adaptive.shuffle.targetPostShuffleInputSize",
+        "confName" -> "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         "confValue" -> "-1024b",
         "confRequirement" -> "advisoryPartitionSizeInBytes must be positive")
     )
@@ -374,7 +374,7 @@ class SQLConfSuite extends SharedSparkSession {
       },
       condition = "INVALID_CONF_VALUE.TYPE_MISMATCH",
       parameters = Map(
-        "confName" -> "spark.sql.adaptive.shuffle.targetPostShuffleInputSize",
+        "confName" -> "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         "confValue" -> "90000000000g",
         "confType" -> s"bytes in ${ByteUnit.BYTE}")
     )
@@ -386,7 +386,7 @@ class SQLConfSuite extends SharedSparkSession {
       },
       condition = "INVALID_CONF_VALUE.TYPE_MISMATCH",
       parameters = Map(
-        "confName" -> "spark.sql.adaptive.shuffle.targetPostShuffleInputSize",
+        "confName" -> "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         "confValue" -> "-90000000000g",
         "confType" -> s"bytes in ${ByteUnit.BYTE}")
     )
