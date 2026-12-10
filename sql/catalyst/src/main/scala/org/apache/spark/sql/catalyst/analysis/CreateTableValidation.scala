@@ -21,10 +21,9 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.logical.{V2CreateTableAsSelectPlan, V2CreateTablePlan}
 import org.apache.spark.sql.catalyst.util.{FileTypeColumnUsage, TypeUtils, WriteDistributionAndOrdering}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
-import org.apache.spark.sql.connector.expressions.{BucketTransform, ClusterByTransform, NamedReference, SortedBucketTransform, SortOrder, Transform}
+import org.apache.spark.sql.connector.expressions.{BucketTransform, ClusterByTransform, NamedReference, SortedBucketTransform}
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
 
@@ -73,7 +72,29 @@ private[sql] object CreateTableValidation {
       case _ =>
         TypeUtils.checkFileTypeHasQualifier(create.tableSchema)
     }
-    checkNoFileTypeInTableLayout(create.tableSchema, create.partitioning, create.writeOrdering)
+    // FILE is not comparable, so it cannot be a partition, bucket, bucket sort, clustering or
+    // write-ordering column.
+    def checkNoFileTypeInColumns(refs: Seq[NamedReference], usage: FileTypeColumnUsage): Unit =
+      refs.foreach { ref =>
+        create.tableSchema.findNestedField(ref.fieldNames.toImmutableArraySeq).foreach {
+          case (parentPath, field) =>
+            TypeUtils.checkNoFileTypeInColumnUsage(parentPath :+ field.name, field.dataType, usage)
+        }
+      }
+    create.partitioning.foreach {
+      case clusterBy: ClusterByTransform =>
+        checkNoFileTypeInColumns(clusterBy.references.toSeq, FileTypeColumnUsage.ClusteringColumn)
+      case bucket: BucketTransform =>
+        checkNoFileTypeInColumns(bucket.columns, FileTypeColumnUsage.BucketColumn)
+      case bucket: SortedBucketTransform =>
+        checkNoFileTypeInColumns(bucket.columns, FileTypeColumnUsage.BucketColumn)
+        checkNoFileTypeInColumns(bucket.sortedColumns, FileTypeColumnUsage.BucketSortColumn)
+      case transform =>
+        checkNoFileTypeInColumns(transform.references.toSeq, FileTypeColumnUsage.PartitionColumn)
+    }
+    checkNoFileTypeInColumns(
+      create.writeOrdering.toSeq.flatMap(_.expression.references.toSeq),
+      FileTypeColumnUsage.WriteOrderingColumn)
 
     // Validate generated column expressions
     create.columns.foreach { col =>
@@ -101,37 +122,5 @@ private[sql] object CreateTableValidation {
         genExpr.validate(col.name, col.dataType, create.columns)
       }
     }
-  }
-
-  /**
-   * Fails if a partition, bucket, bucket sort, clustering or write-ordering column of a table with
-   * `schema` holds a FILE, as FILE is not comparable. Shared by the analyzer and by the
-   * Declarative Pipelines, which create tables without a [[V2CreateTablePlan]].
-   */
-  def checkNoFileTypeInTableLayout(
-      schema: StructType,
-      partitioning: Seq[Transform],
-      writeOrdering: Seq[SortOrder] = Seq.empty): Unit = {
-    def checkNoFileTypeInColumns(refs: Seq[NamedReference], usage: FileTypeColumnUsage): Unit =
-      refs.foreach { ref =>
-        schema.findNestedField(ref.fieldNames.toImmutableArraySeq).foreach {
-          case (parentPath, field) =>
-            TypeUtils.checkNoFileTypeInColumnUsage(parentPath :+ field.name, field.dataType, usage)
-        }
-      }
-    partitioning.foreach {
-      case clusterBy: ClusterByTransform =>
-        checkNoFileTypeInColumns(clusterBy.references.toSeq, FileTypeColumnUsage.ClusteringColumn)
-      case bucket: BucketTransform =>
-        checkNoFileTypeInColumns(bucket.columns, FileTypeColumnUsage.BucketColumn)
-      case bucket: SortedBucketTransform =>
-        checkNoFileTypeInColumns(bucket.columns, FileTypeColumnUsage.BucketColumn)
-        checkNoFileTypeInColumns(bucket.sortedColumns, FileTypeColumnUsage.BucketSortColumn)
-      case transform =>
-        checkNoFileTypeInColumns(transform.references.toSeq, FileTypeColumnUsage.PartitionColumn)
-    }
-    checkNoFileTypeInColumns(
-      writeOrdering.flatMap(_.expression.references.toSeq),
-      FileTypeColumnUsage.WriteOrderingColumn)
   }
 }

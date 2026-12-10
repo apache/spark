@@ -27,10 +27,11 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, ListAgg, Measure}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.catalyst.trees.TreeNode
 import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StoredExpressionText, StringUtils, TypeUtils}
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog, SupportsWrite, TableCapability}
 import org.apache.spark.sql.connector.catalog.constraints.Check
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
@@ -1039,6 +1040,14 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             if (write.table.skipSchemaResolution) {
               TypeUtils.checkNoUnknownFileTypeWrite(write.query.schema)
             }
+
+          // A streaming write also hands the schema of its query to the connector without
+          // matching it to the table, so the same applies to a sink that accepts any schema. A V1
+          // sink does not implement SupportsWrite and does not report capabilities.
+          case write: WriteToStream
+              if write.sink.isInstanceOf[SupportsWrite] &&
+                write.sink.capabilities.contains(TableCapability.ACCEPT_ANY_SCHEMA) =>
+            TypeUtils.checkNoUnknownFileTypeWrite(write.inputQuery.schema)
 
           case a: AddCheckConstraint if !a.checkConstraint.deterministic =>
             a.checkConstraint.child.failAnalysis(

@@ -24,8 +24,9 @@ import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{CreateTableValidation, NoSuchTableException, PersistedView, Resolver}
-import org.apache.spark.sql.catalyst.util.TypeUtils
+import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, PersistedView, Resolver}
+import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
+import org.apache.spark.sql.catalyst.util.{FileTypeColumnUsage, TypeUtils}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{
   CatalogV2Util,
@@ -46,7 +47,7 @@ import org.apache.spark.sql.pipelines.util.{
   SchemaMergingUtils
 }
 import org.apache.spark.sql.pipelines.util.SchemaInferenceUtils.diffSchemas
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{FileType, StructField, StructType}
 
 /**
  * `DatasetManager` is responsible for materializing tables in the catalog based on the given
@@ -291,6 +292,38 @@ object DatasetManager extends Logging {
   }
 
   /**
+   * Fails if a partition or clustering column of a table with `schema` holds a FILE, as FILE is
+   * not comparable. Columns are found as CREATE TABLE finds them in the session catalog: with
+   * `resolver`, a partition column through structs and a clustering column through structs and
+   * the struct elements of arrays. A column that is not found is left to the catalog, which
+   * reports it. Only a schema that holds a FILE is checked.
+   */
+  private def checkNoFileTypeInPartitionAndClusteringColumns(
+      schema: StructType,
+      partitioning: Seq[Transform],
+      clustering: Seq[ClusterByTransform],
+      resolver: Resolver): Unit = {
+    if (schema.existsRecursively(_.isInstanceOf[FileType])) {
+      def find(struct: StructType, path: Seq[String]): Option[(Seq[String], StructField)] =
+        struct.fields.find(f => resolver(f.name, path.head)).flatMap { field =>
+          (path.tail, field.dataType) match {
+            case (Seq(), _) => Some(Seq(field.name) -> field)
+            case (tail, s: StructType) => find(s, tail).map { case (p, f) => (field.name +: p, f) }
+            case _ => None
+          }
+        }
+      partitioning.flatMap(_.references.toSeq).map(_.fieldNames.toSeq).filter(_.nonEmpty)
+        .flatMap(find(schema, _))
+        .foreach { case (path, field) =>
+          TypeUtils.checkNoFileTypeInColumnUsage(
+            path, field.dataType, FileTypeColumnUsage.PartitionColumn)
+        }
+      TypeUtils.checkNoFileTypeClusteringColumn(
+        schema, ClusterBySpec(clustering.flatMap(_.references.toSeq)), resolver)
+    }
+  }
+
+  /**
    * Materializes a table in the catalog. This method will create or update the table in the
    * catalog based on the given table and context.
    * @param resolvedDataflowGraph The resolved [[DataflowGraph]] used for table metadata.
@@ -337,16 +370,17 @@ object DatasetManager extends Logging {
 
     val allTransforms = partitioning ++ clustering
 
-    // Pipelines create and evolve tables without a V2CreateTablePlan, so the checks that it makes
-    // on the schema a table stores run here. They run before the table is truncated or changed.
-    // A declared schema is checked as a table definition, a schema inferred from the query as
-    // the columns of a write.
+    // Pipelines create and evolve tables without a V2CreateTablePlan, so the FILE checks that
+    // CREATE TABLE makes on the columns a table stores and on its partition and clustering
+    // columns run here. They run before the table is truncated or changed. A declared schema is
+    // checked as a table definition, a schema inferred from the query as the columns of a write.
     if (table.specifiedSchema.isDefined) {
       TypeUtils.checkFileTypeHasQualifier(outputSchema)
     } else {
       TypeUtils.checkNoUnknownFileTypeWrite(outputSchema)
     }
-    CreateTableValidation.checkNoFileTypeInTableLayout(outputSchema, allTransforms)
+    checkNoFileTypeInPartitionAndClusteringColumns(
+      outputSchema, partitioning, clustering, context.spark.sessionState.conf.resolver)
 
     val existingTableOpt = loadTableIfExists(catalog, identifier)
 

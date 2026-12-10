@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryCatalog, TableInfo}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.execution.python.{UserDefinedPythonFunction, UserDefinedPythonTableFunction}
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.expressions.{MutableAggregationBuffer, UserDefinedAggregateFunction}
 import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
@@ -39,6 +40,7 @@ import org.apache.spark.sql.types.{ArrayType, DataType, FileType, IntegerType, L
  * routines declare a plain FILE, and FILE is not comparable.
  */
 class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
+  import testImplicits._
 
   override protected def sparkConf: SparkConf =
     super.sparkConf.set("spark.sql.catalog.testcat", classOf[InMemoryCatalog].getName)
@@ -226,6 +228,55 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
       sql(s"INSERT INTO testcat.t SELECT 2 AS id, CAST(NULL AS FILE EXTERNAL) AS f")
       sql("SELECT 3 AS id, CAST(NULL AS FILE EXTERNAL) AS f").writeTo("testcat.t").append()
       assert(spark.table("testcat.t").count() === 3)
+    }
+  }
+
+  test("a streaming write to a table that accepts any schema checks its FILE") {
+    def startStream(exprs: Seq[String]): Unit = {
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        input.toDF().selectExpr(exprs: _*)
+          .writeStream
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .toTable("testcat.t")
+          .stop()
+      }
+    }
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      Seq(
+        Seq("value AS id", "CAST(NULL AS FILE) AS f") -> "[`f`]",
+        Seq("value AS id", "named_struct('a', CAST(NULL AS FILE)) AS s") -> "[`s`.`a`]"
+      ).foreach { case (exprs, colNames) =>
+        checkError(
+          exception = intercept[AnalysisException](startStream(exprs)),
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          sqlState = Some("42K01"),
+          parameters = Map("colNames" -> colNames))
+      }
+      // The table is not changed.
+      assert(spark.table("testcat.t").schema === new StructType().add("id", IntegerType))
+      assert(spark.table("testcat.t").count() === 0)
+    }
+  }
+
+  test("a streaming write to a table that accepts any schema can carry a FILE EXTERNAL") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        val query = input.toDF().selectExpr("value AS id", "CAST(NULL AS FILE EXTERNAL) AS f")
+          .writeStream
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .toTable("testcat.t")
+        try {
+          input.addData(1, 2)
+          query.processAllAvailable()
+        } finally {
+          query.stop()
+        }
+      }
+      assert(spark.table("testcat.t").count() === 2)
     }
   }
 

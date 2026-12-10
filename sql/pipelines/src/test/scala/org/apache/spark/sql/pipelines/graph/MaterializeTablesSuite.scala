@@ -1100,19 +1100,39 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       schema: StructType,
       specified: Boolean = true,
       partitionCols: Option[Seq[String]] = None,
-      clusterCols: Option[Seq[String]] = None): Unit = {
+      clusterCols: Option[Seq[String]] = None,
+      materializedView: Boolean = false,
+      fullRefresh: Boolean = false): Unit = {
     val row = Row.fromSeq(Seq.fill(schema.length)(null))
     val df = spark.createDataFrame(spark.sparkContext.parallelize(Seq(row)), schema)
-    materializeGraph(
-      new TestGraphRegistrationContext(spark) {
+    val graph = new TestGraphRegistrationContext(spark) {
+      if (materializedView) {
+        registerMaterializedView(
+          name,
+          query = dfFlowFunc(df),
+          specifiedSchema = if (specified) Option(schema) else None,
+          partitionCols = partitionCols,
+          clusterCols = clusterCols)
+      } else {
         registerTable(
           name,
           query = Option(dfFlowFunc(df)),
           specifiedSchema = if (specified) Option(schema) else None,
           partitionCols = partitionCols,
           clusterCols = clusterCols)
-      }.resolveToDataflowGraph(),
-      storageRoot = storageRoot)
+      }
+    }.resolveToDataflowGraph()
+    val contextOpt = if (fullRefresh) {
+      Option(TestPipelineUpdateContext(
+        spark = spark,
+        unresolvedGraph = graph,
+        refreshTables = NoTables,
+        fullRefreshTables = AllTables,
+        storageRoot = storageRoot))
+    } else {
+      None
+    }
+    materializeGraph(graph, contextOpt = contextOpt, storageRoot = storageRoot)
   }
 
   private def checkFileError(
@@ -1172,6 +1192,96 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       materializeFileTable("t_file_cluster", schema, clusterCols = Some(Seq("f")))
     }
     assert(!tableExists("t_file_part") && !tableExists("t_file_cluster"))
+  }
+
+  private val arrayOfStructs = new StructType()
+    .add("id", IntegerType)
+    .add("arr", ArrayType(new StructType().add("x", IntegerType)))
+
+  private def clusteringOf(name: String): Seq[Seq[String]] = {
+    val catalog = spark.sessionState.catalogManager.currentCatalog.asInstanceOf[TableCatalog]
+    val identifier = Identifier.of(Array(TestGraphRegistrationContext.DEFAULT_DATABASE), name)
+    catalog.loadTable(identifier).partitioning().toSeq.flatMap {
+      case c: ClusterByTransform => c.references.toSeq.map(_.fieldNames.toSeq)
+      case _ => Seq.empty
+    }
+  }
+
+  for (fileTypeEnabled <- Seq(true, false)) {
+    test("a table clustered by a field of an array of structs can be materialized and " +
+        s"refreshed - FILE type enabled = $fileTypeEnabled") {
+      withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> fileTypeEnabled.toString) {
+        val name = s"t_arr_cluster_$fileTypeEnabled"
+        materializeFileTable(name, arrayOfStructs, clusterCols = Some(Seq("arr.x")))
+        assert(clusteringOf(name) === Seq(Seq("arr", "x")))
+        materializeFileTable(name, arrayOfStructs, clusterCols = Some(Seq("arr.x")))
+        assert(clusteringOf(name) === Seq(Seq("arr", "x")))
+      }
+    }
+  }
+
+  test("a table with a FILE column can be clustered by a field of an array of structs") {
+    val schema = arrayOfStructs.add("f", FileType.external)
+    materializeFileTable("t_file_arr_cluster", schema, clusterCols = Some(Seq("arr.x")))
+    assert(clusteringOf("t_file_arr_cluster") === Seq(Seq("arr", "x")))
+  }
+
+  test("a FILE partition or clustering column named in another case is rejected") {
+    val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
+    checkFileError("FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.CLUSTERING_COLUMN", "0A000",
+        Map("colName" -> "`f`", "dataType" -> "\"FILE EXTERNAL\"")) {
+      materializeFileTable("t_file_cluster_case", schema, clusterCols = Some(Seq("F")))
+    }
+    checkFileError("FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.PARTITION_COLUMN", "0A000",
+        Map("colName" -> "`f`", "dataType" -> "\"FILE EXTERNAL\"")) {
+      materializeFileTable("t_file_part_case", schema, partitionCols = Some(Seq("F")))
+    }
+    assert(!tableExists("t_file_cluster_case") && !tableExists("t_file_part_case"))
+  }
+
+  test("a FILE field of an array of structs cannot be a clustering column") {
+    val schema = new StructType().add("id", IntegerType)
+      .add("arr", ArrayType(new StructType().add("f", FileType.external)))
+    checkFileError("FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.CLUSTERING_COLUMN", "0A000",
+        Map("colName" -> "`arr`.`f`", "dataType" -> "\"FILE EXTERNAL\"")) {
+      materializeFileTable("t_file_arr_f", schema, clusterCols = Some(Seq("arr.f")))
+    }
+    assert(!tableExists("t_file_arr_f"))
+  }
+
+  test("a partition column that is not a struct field is left to the catalog") {
+    val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
+    val ex = intercept[TableMaterializationException] {
+      materializeFileTable("t_file_part_path", schema, partitionCols = Some(Seq("id.x")))
+    }
+    assert(ex.cause match {
+      case e: SparkThrowable => e.getCondition != "INVALID_FIELD_NAME" &&
+        !e.getCondition.startsWith("FILE_TYPE_")
+      case _ => true
+    })
+  }
+
+  for (materializedView <- Seq(true, false)) {
+    test("a rejected re-materialization leaves the rows and schema of a " +
+        (if (materializedView) "materialized view" else "streaming table on a full refresh") +
+        " as they were") {
+      val name = if (materializedView) "t_file_keep_mv" else "t_file_keep_st"
+      val base = new StructType().add("id", IntegerType)
+      materializeFileTable(
+        name, base, materializedView = materializedView, fullRefresh = !materializedView)
+      val qualified = s"${TestGraphRegistrationContext.DEFAULT_DATABASE}.$name"
+      sql(s"INSERT INTO $qualified VALUES (1), (2)")
+      checkFileError("FILE_TYPE_UNKNOWN_WRITE", "42K01", Map("colNames" -> "[`f`]")) {
+        materializeFileTable(
+          name,
+          base.add("f", FileType()),
+          specified = false,
+          materializedView = materializedView,
+          fullRefresh = !materializedView)
+      }
+      assert(spark.table(qualified).schema === base)
+      assert(spark.table(qualified).count() === 2)
+    }
   }
 
   test("evolving a streaming table to add a FILE column requires FILE EXTERNAL") {
