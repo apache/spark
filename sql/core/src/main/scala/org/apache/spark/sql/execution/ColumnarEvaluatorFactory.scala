@@ -31,7 +31,8 @@ import org.apache.spark.util.CompletionIterator
 class ColumnarToRowEvaluatorFactory(
     childOutput: Seq[Attribute],
     numOutputRows: SQLMetric,
-    numInputBatches: SQLMetric)
+    numInputBatches: SQLMetric,
+    filter: Option[FilterEvaluatorFactory] = None)
     extends PartitionEvaluatorFactory[ColumnarBatch, InternalRow] {
 
   override def createEvaluator(): PartitionEvaluator[ColumnarBatch, InternalRow] = {
@@ -47,12 +48,16 @@ class ColumnarToRowEvaluatorFactory(
       // Releases each batch once all its rows have been returned, before the next batch is
       // fetched, as the generated code of ColumnarToRowExec does in advanceBatch: flatMap checks
       // the iterator of the current batch, which runs its completion, before the next batch.
-      inputs.head.flatMap { input =>
+      val rows = inputs.head.flatMap { input =>
         numInputBatches += 1
         numOutputRows += input.numRows()
         CompletionIterator[InternalRow, Iterator[InternalRow]](
-          input.rowIterator().asScala.map(toUnsafe), input.closeIfFreeable())
+          input.rowIterator().asScala, input.closeIfFreeable())
       }
+      // The row view reads columns on demand. A rejected row must not have the CHAR/VARCHAR
+      // values of columns the filter never reads padded or checked. Materialize only the rows it
+      // returns.
+      filter.fold(rows)(_.createEvaluator().eval(partitionIndex, rows)).map(toUnsafe)
     }
   }
 }

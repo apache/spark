@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Spark Configuration
 title: Configuration
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
@@ -203,7 +202,11 @@ of the most common options to set are:
     (e.g. python process that goes with a PySpark driver) and memory used by other non-driver
     processes running in the same container. The maximum memory size of container to running
     driver is determined by the sum of <code>spark.driver.memoryOverhead</code>
-    and <code>spark.driver.memory</code>.
+    and <code>spark.driver.memory</code>. In Kubernetes driver-pod-only mode
+    (e.g. <code>spark.kubernetes.driver.master=local[*]</code>), the sum also includes
+    <code>spark.memory.offHeap.size</code> when <code>spark.memory.offHeap.enabled=true</code>
+    and, for PySpark applications, <code>spark.executor.pyspark.memory</code>,
+    so <code>spark.driver.memoryOverhead</code> does not need to include them.
   </td>
   <td>2.3.0</td>
 </tr>
@@ -539,8 +542,8 @@ of the most common options to set are:
   <td>stdout,stderr</td>
   <td>
     Comma-separated list of the console output kind for driver that needs to redirect
-    to logging system. Supported values are `stdout`, `stderr`. It only takes affect when
-    `spark.plugins` is configured with `RedirectConsolePlugin`.
+    to logging system. Supported values are <code>stdout</code>, <code>stderr</code>. It only takes affect when
+    <code>spark.plugins</code> is configured with <code>RedirectConsolePlugin</code>.
   </td>
   <td>4.1.0</td>
 </tr>
@@ -707,10 +710,10 @@ Apart from these, the following properties are also available, and may be useful
     option. Spark properties should be set using a SparkConf object or the spark-defaults.conf file
     used with the spark-submit script. Maximum heap size settings can be set with spark.executor.memory.
 
-    The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
+    {% raw %}The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
     application ID and {{EXECUTOR_ID}} will be replaced by executor ID. For example, to enable
     verbose gc logging to a file named for the executor ID of the app in /tmp, pass a 'value' of:
-    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>
+    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>{% endraw %}
   </td>
   <td>3.0.0</td>
 </tr>
@@ -725,10 +728,10 @@ Apart from these, the following properties are also available, and may be useful
     option. Spark properties should be set using a SparkConf object or the spark-defaults.conf file
     used with the spark-submit script. Maximum heap size settings can be set with spark.executor.memory.
 
-    The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
+    {% raw %}The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
     application ID and {{EXECUTOR_ID}} will be replaced by executor ID. For example, to enable
     verbose gc logging to a file named for the executor ID of the app in /tmp, pass a 'value' of:
-    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>
+    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>{% endraw %}
 
     <code>spark.executor.defaultJavaOptions</code> will be prepended to this configuration.
   </td>
@@ -798,8 +801,8 @@ Apart from these, the following properties are also available, and may be useful
   <td>stdout,stderr</td>
   <td>
     Comma-separated list of the console output kind for executor that needs to redirect
-    to logging system. Supported values are `stdout`, `stderr`. It only takes affect when
-    `spark.plugins` is configured with `RedirectConsolePlugin`.
+    to logging system. Supported values are <code>stdout</code>, <code>stderr</code>. It only takes affect when
+    <code>spark.plugins</code> is configured with <code>RedirectConsolePlugin</code>.
   </td>
   <td>4.1.0</td>
 </tr>
@@ -998,7 +1001,7 @@ Apart from these, the following properties are also available, and may be useful
   <td>
     The interval (in seconds) for Python workers to dump their tracebacks.
     If it's positive, the Python worker will periodically dump the traceback into
-    its `stderr`. The default is `0` that means it is disabled.
+    its <code>stderr</code>. The default is <code>0</code> that means it is disabled.
   </td>
   <td>4.1.0</td>
 </tr>
@@ -1567,7 +1570,7 @@ Apart from these, the following properties are also available, and may be useful
     Whether the ExternalShuffleService re-resolves the path of a shuffle or RDD block file when
     serving it, and refuses the file if the resolved path is no longer under the executor's
     registered local directories. Disabling it skips the path canonicalization done on each
-    block fetch.
+    block fetch. Removing a block always checks its path, whatever this setting says.
   </td>
   <td>4.1.4</td>
 </tr>
@@ -1949,7 +1952,7 @@ Apart from these, the following properties are also available, and may be useful
     which will be also effective when accessing the application on history server. The new log urls must be
     permanent, otherwise you might have dead link for executor log urls.
     <p/>
-    For now, only YARN and K8s cluster manager supports this configuration
+    For now, only the YARN and K8s cluster managers support this configuration
   </td>
   <td>3.0.0</td>
 </tr>
@@ -3833,7 +3836,7 @@ Command types in proto.</td>
   <td>
     1024
   </td>
-  <td>Sets the maximum stack trace size to display when `spark.sql.pyspark.jvmStacktrace.enabled` is true.</td>
+  <td>Sets the maximum stack trace size to display when <code>spark.sql.pyspark.jvmStacktrace.enabled</code> is true.</td>
   <td>3.5.0</td>
 </tr>
 <tr>
@@ -3873,7 +3876,7 @@ Command types in proto.</td>
   <td>
     1024
   </td>
-  <td>Sets the maximum size of metadata fields. For instance, it restricts metadata fields in `ErrorInfo`.</td>
+  <td>Sets the maximum size of metadata fields. For instance, it restricts metadata fields in <code>ErrorInfo</code>.</td>
   <td>4.0.0</td>
 </tr>
 <tr>
@@ -4055,62 +4058,6 @@ External users can query the static sql config values via `SparkSession.conf` or
 </tr>
 </table>
 
-### SparkR (deprecated)
-
-<table class="spark-config">
-<thead><tr><th>Property Name</th><th>Default</th><th>Meaning</th><th>Since Version</th></tr></thead>
-<tr>
-  <td><code>spark.r.numRBackendThreads</code></td>
-  <td>2</td>
-  <td>
-    Number of threads used by RBackend to handle RPC calls from SparkR package.
-  </td>
-  <td>1.4.0</td>
-</tr>
-<tr>
-  <td><code>spark.r.command</code></td>
-  <td>Rscript</td>
-  <td>
-    Executable for executing R scripts in cluster modes for both driver and workers.
-  </td>
-  <td>1.5.3</td>
-</tr>
-<tr>
-  <td><code>spark.r.driver.command</code></td>
-  <td>spark.r.command</td>
-  <td>
-    Executable for executing R scripts in client modes for driver. Ignored in cluster modes.
-  </td>
-  <td>1.5.3</td>
-</tr>
-<tr>
-  <td><code>spark.r.shell.command</code></td>
-  <td>R</td>
-  <td>
-    Executable for executing sparkR shell in client modes for driver. Ignored in cluster modes. It is the same as environment variable <code>SPARKR_DRIVER_R</code>, but take precedence over it.
-    <code>spark.r.shell.command</code> is used for sparkR shell while <code>spark.r.driver.command</code> is used for running R script.
-  </td>
-  <td>2.1.0</td>
-</tr>
-<tr>
-  <td><code>spark.r.backendConnectionTimeout</code></td>
-  <td>6000</td>
-  <td>
-    Connection timeout set by R process on its connection to RBackend in seconds.
-  </td>
-  <td>2.1.0</td>
-</tr>
-<tr>
-  <td><code>spark.r.heartBeatInterval</code></td>
-  <td>100</td>
-  <td>
-    Interval for heartbeats sent from SparkR backend to R process to prevent connection timeout.
-  </td>
-  <td>2.1.0</td>
-</tr>
-
-</table>
-
 ### GraphX
 
 <table class="spark-config">
@@ -4165,11 +4112,6 @@ The following variables can be set in `spark-env.sh`:
     <td><code>PYSPARK_DRIVER_PYTHON</code></td>
     <td>Python binary executable to use for PySpark in driver only (default is <code>PYSPARK_PYTHON</code>).
     Property <code>spark.pyspark.driver.python</code> take precedence if it is set</td>
-  </tr>
-  <tr>
-    <td><code>SPARKR_DRIVER_R</code></td>
-    <td>R binary executable to use for SparkR shell (default is <code>R</code>).
-    Property <code>spark.r.shell.command</code> take precedence if it is set</td>
   </tr>
   <tr>
     <td><code>SPARK_LOCAL_IP</code></td>

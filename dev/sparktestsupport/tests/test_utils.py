@@ -17,6 +17,7 @@
 
 import os
 import unittest
+from argparse import ArgumentTypeError
 from unittest import mock
 
 from sparktestsupport import modules
@@ -26,6 +27,7 @@ from sparktestsupport.utils import (
     determine_modules_to_test,
     determine_shell_script_test_goals,
     identify_changed_files_from_git_commits,
+    parse_test_modules,
 )
 
 
@@ -41,9 +43,12 @@ class DetermineModulesForFilesTests(unittest.TestCase):
         cases = {
             "docs/js/main.js": {modules.docs, modules.lint_js},
             "dev/lint-js": {modules.lint_js},
-            "dev/spark-test-image/lint/Dockerfile": {modules.lint_js},
-            "ui-test/tests/__snapshots__/utils.test.js.snap": {modules.lint_js},
-            "ui-test/package.json": set(),
+            "dev/spark-test-image/lint/Dockerfile": {
+                modules.lint_js,
+                modules.lint_java,
+            },
+            "ui-test/tests/utils.test.js": {modules.lint_js, modules.ui_test},
+            "ui-test/tests/__snapshots__/utils.test.js.snap": {modules.ui_test},
         }
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
@@ -53,6 +58,71 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             determine_modules_for_files(["python/docs/source/_static/copybutton.js"]),
         )
 
+    def test_lint_java_module_selection(self):
+        cases = {
+            "core/src/main/java/org/apache/spark/JobExecutionStatus.java": {
+                modules.core,
+                modules.lint_java,
+            },
+            "common/tags/src/main/scala/org/apache/spark/annotation/package-info.java": {
+                modules.tags,
+                modules.lint_java,
+            },
+            "core/src/main/scala/org/apache/spark/SparkContext.scala": {
+                modules.core,
+                modules.ui_test,
+            },
+            "sql/core/src/test/resources/log4j2.properties": {modules.sql, modules.lint_java},
+            "project/build.properties": {modules.build, modules.lint_java},
+            "dev/checkstyle.xml": {modules.lint_java},
+            "dev/lint-java": {modules.lint_java},
+            "pom.xml": {modules.build, modules.lint_java},
+        }
+        for filename, expected in cases.items():
+            with self.subTest(filename=filename):
+                self.assertEqual(determine_modules_for_files([filename]), expected)
+
+    def test_ui_test_module_selection(self):
+        cases = {
+            "ui-test/package.json": {modules.ui_test},
+            "core/src/main/resources/org/apache/spark/ui/static/utils.js": {
+                modules.core,
+                modules.lint_js,
+                modules.ui_test,
+            },
+            "project/SparkBuild.scala": {modules.build, modules.ui_test},
+            "docs/css/custom.css": {modules.docs, modules.ui_test},
+        }
+        for filename, expected in cases.items():
+            with self.subTest(filename=filename):
+                self.assertEqual(determine_modules_for_files([filename]), expected)
+        self.assertNotIn(
+            modules.ui_test,
+            determine_modules_for_files(["python/pyspark/sql/dataframe.py"]),
+        )
+
+    def test_build_module_selection(self):
+        for filename in (
+            "build/mvn",
+            "project/SparkBuild.scala",
+            ".sbtopts",
+            "dev/test-dependencies.sh",
+            "sql/core/pom.xml",
+        ):
+            with self.subTest(filename=filename):
+                self.assertIn(modules.build, determine_modules_for_files([filename]))
+
+    def test_rust_sdk_module_selection(self):
+        self.assertIn(
+            modules.ShellScriptTestGoal("dev/test-rust-sdk"),
+            determine_shell_script_test_goals([modules.root], modules.TestStage.PRE_BUILD),
+        )
+        self.assertEqual(
+            (modules.ShellScriptTestGoal("dev/test-rust-sdk"),),
+            determine_shell_script_test_goals([modules.rust_sdk], modules.TestStage.PRE_BUILD),
+        )
+        self.assertEqual(determine_modules_for_files(["dev/test-rust-sdk"]), {modules.rust_sdk})
+
 
 class IdentifyChangedFilesFromGitHistoryTests(unittest.TestCase):
     def changed_modules(self, patch_sha, target_ref):
@@ -60,10 +130,26 @@ class IdentifyChangedFilesFromGitHistoryTests(unittest.TestCase):
         return determine_modules_for_files(changed_files)
 
     def test_graphx_commit_selects_graphx_module(self):
-        self.assertEqual(self.changed_modules("fc0a1475ef", "5da21f07"), {modules.graphx})
+        self.assertEqual(
+            self.changed_modules("fc0a1475ef", "5da21f07"),
+            {modules.graphx, modules.ui_test},
+        )
 
     def test_unmatched_commit_selects_root_module(self):
         self.assertIn(modules.root, self.changed_modules("50a0496a43", "6765ef9"))
+
+    def test_renamed_file_lists_both_paths(self):
+        # 65bd338c62b moves getGpusResources.sh from resources/ to scripts/ with no other changes.
+        changed_files = identify_changed_files_from_git_commits(
+            "65bd338c62b", target_ref="c647f9011c2"
+        )
+        self.assertCountEqual(
+            changed_files,
+            [
+                "examples/src/main/resources/getGpusResources.sh",
+                "examples/src/main/scripts/getGpusResources.sh",
+            ],
+        )
 
 
 class DetermineModulesToTestTests(unittest.TestCase):
@@ -98,13 +184,12 @@ class DetermineModulesToTestTests(unittest.TestCase):
             "pyspark-structured-streaming-connect",
             "pyspark-testing",
             "repl",
-            "sparkr",
             "sql",
             "sql-kafka-0-10",
         }
         for changed, deduplicated in (
             ([modules.sql], True),
-            ([modules.sparkr, modules.sql], False),
+            ([modules.repl, modules.sql], False),
         ):
             with self.subTest(changed=changed, deduplicated=deduplicated):
                 result = determine_modules_to_test(changed, deduplicated=deduplicated)
@@ -146,7 +231,6 @@ class DetermineModulesToTestTests(unittest.TestCase):
             "pyspark-testing",
             "repl",
             "root",
-            "sparkr",
             "sql",
             "sql-kafka-0-10",
             "streaming",
@@ -155,6 +239,30 @@ class DetermineModulesToTestTests(unittest.TestCase):
         }
         result = determine_modules_to_test([modules.sql, modules.core], deduplicated=False)
         self.assertCountEqual([module.name for module in result], expected)
+
+
+class ParseTestModulesTests(unittest.TestCase):
+    def test_resolves_known_names_in_input_order(self):
+        self.assertEqual(
+            parse_test_modules("graphx,core,graphx"),
+            [modules.graphx, modules.core],
+        )
+
+    def test_unknown_names_keep_input_order(self):
+        with self.assertRaises(ArgumentTypeError) as error:
+            parse_test_modules("core,does-not-exist,also-missing,does-not-exist")
+        message = str(error.exception)
+        self.assertIn("unrecognized module(s): 'does-not-exist', 'also-missing'", message)
+        supported = message.split("Supported modules: ", 1)[1]
+        self.assertEqual(
+            supported.split(", "),
+            sorted(module.name for module in modules.all_modules),
+        )
+
+    def test_blank_value_fails(self):
+        with self.assertRaises(ArgumentTypeError) as error:
+            parse_test_modules(" , ")
+        self.assertEqual(str(error.exception), "no module names were provided")
 
 
 class DetermineShellScriptTestGoalsTests(unittest.TestCase):

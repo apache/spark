@@ -30,17 +30,19 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
 
 import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticException, SparkDateTimeException, SparkException, SparkNumberFormatException, SparkRuntimeException}
+import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, GenericRow, Hex}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CodegenObjectFactoryMode, GenericRow, Hex}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, Project, RepartitionByExpression, Sort}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LogicalPlan, Project, RepartitionByExpression, Sort, Union}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
-import org.apache.spark.sql.execution.{CommandResultExec, OneRowRelationExec, UnionExec}
+import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.{CommandResultExec, OneRowRelationExec, SortExec, UnionExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate._
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
@@ -49,7 +51,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InsertIntoH
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.orc.OrcScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
-import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, CartesianProductExec, SortMergeJoinExec}
 import org.apache.spark.sql.expressions.Aggregator
 import org.apache.spark.sql.functions._
@@ -2701,11 +2703,12 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         sql("SELECT nvl(1, 2, 3)")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("nvl"),
         "expectedNum" -> "2",
         "actualNum" -> "3",
-        "docroot" -> SPARK_DOC_ROOT
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
       ),
       context = ExpectedContext(
         start = 7,
@@ -3377,6 +3380,28 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       val ifQuery =
         "select if(id = 0, false, (1 / id + 1 / id) > 0) and id >= 0 from range(0, 1, 1, 1)"
       checkAnswer(sql(ifQuery), Row(false))
+    }
+  }
+
+  test("SPARK-60418: subexpression elimination respects IN short-circuit") {
+    // `IN` evaluates the list elements until one matches, so an element past the match is never
+    // evaluated. `1 / id` is repeated inside such an element, so it is a common subexpression
+    // that only that element needs. For id = 0 the first element matches, so `1 / id` should
+    // never be computed; recursing into every child of the `IN` hoisted it out of the list and
+    // raised [DIVIDE_BY_ZERO]. The second query is the shape the JIRA reported, where two `IN`s
+    // share the element, so the element is common while neither `IN` is. ANSI mode is pinned on
+    // because that is what turns the extra evaluation into a failure: with it off the division
+    // returns null and both answers hold either way.
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_SKIP_FOR_SHORTCUT_EXPR.key -> "true") {
+      val inQuery = "select id in (id, 1 / id + 1 / id) from range(0, 1, 1, 1)"
+      checkAnswer(sql(inQuery), Row(true))
+
+      val sharedQuery = "select id in (id, 1 / id), id in (id, 1 / id, 7) " +
+        "from range(0, 1, 1, 1)"
+      checkAnswer(sql(sharedQuery), Row(true, true))
     }
   }
 
@@ -5068,6 +5093,9 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   test("SPARK-52956: Preserve alias metadata when collapsing projects") {
     withTable("t1") {
       sql("CREATE TABLE t1(col1 TIMESTAMP);")
+      sql("INSERT INTO t1 VALUES (TIMESTAMP '2025-01-01 00:00:00');")
+      val ts = Timestamp.valueOf("2025-01-01 00:00:00")
+      val expected = Seq(Row(ts, ts), Row(ts, ts))
 
       val query = """WITH cte AS (
                     |      SELECT col1, col1 FROM t1
@@ -5084,27 +5112,32 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         val finalPlan =
           basePlan.toDF("col_0", "col_1").select("col_0", "col_1").toDF("col1", "col1")
         finalPlan.queryExecution.assertOptimized()
+        assert(
+          finalPlan.queryExecution.optimizedPlan.exists {
+            case p: Project => p.projectList.exists(_.metadata.contains("__is_duplicate"))
+            case _ => false
+          }
+        )
+        checkAnswer(finalPlan, expected)
       }
 
       withSQLConf(
         SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
         SQLConf.PRESERVE_ALIAS_METADATA_WHEN_COLLAPSING_PROJECTS.key -> "false"
       ) {
-        // With the flag set to false, __is_duplicate metadata will not be preserved in Project
-        // nodes under Union. This will cause RemoveRedundantAliases to remove aliases of duplicate
-        // columns and leave Union unresolved.
-        val e = intercept[SparkException] {
-          val basePlan = sql(query)
-          val finalPlan =
-            basePlan.toDF("col_0", "col_1").select("col_0", "col_1").toDF("col1", "col1")
-          finalPlan.queryExecution.assertOptimized()
-        }
-        assert(e.getCondition.contains("PLAN_VALIDATION_FAILED_RULE_IN_BATCH"))
+        // With the flag set to false, __is_duplicate metadata is dropped when collapsing projects
+        // under Union, while RemoveRedundantAliases still keeps the Union branches resolved.
+        val basePlan = sql(query)
+        val finalPlan =
+          basePlan.toDF("col_0", "col_1").select("col_0", "col_1").toDF("col1", "col1")
+        finalPlan.queryExecution.assertOptimized()
         assert(
-          e.getMessage.contains(
-            "org.apache.spark.sql.catalyst.optimizer.RemoveRedundantAliases"
-          )
+          !finalPlan.queryExecution.optimizedPlan.exists {
+            case p: Project => p.projectList.exists(_.metadata.contains("__is_duplicate"))
+            case _ => false
+          }
         )
+        checkAnswer(finalPlan, expected)
       }
     }
   }
@@ -5184,6 +5217,275 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     val df = sql("SELECT col1 FROM values(1) WHERE 1 IN (SELECT col1 UNION SELECT col1);")
 
     checkAnswer(df, Row(1))
+  }
+
+  // Same-name aliases of each `Union` branch in the optimized plan. These are the aliases the
+  // rule keeps to keep a branch's output distinct.
+  private def unionBranchAliasNames(plan: LogicalPlan): Seq[Seq[String]] = {
+    val union = plan.collectFirst { case u: Union => u }.get
+    union.children.map { branch =>
+      branch.collect { case p: Project => p.projectList }.flatten.collect {
+        case Alias(attr: Attribute, name) if attr.name == name => name
+      }
+    }
+  }
+
+  test("SPARK-62383: identical Union branches that re-alias an output keep their exchange") {
+    // Both branches re-alias an output, so both are protected and already share the exchange;
+    // this guards that behavior, not a fix-specific regression.
+    val repartitioned = "SELECT /*+ REPARTITION(4) */ id AS id FROM range(0, 100)"
+    val query =
+      s"""SELECT id, id AS id2 FROM ($repartitioned)
+         |UNION ALL
+         |SELECT id, id AS id2 FROM ($repartitioned)
+         |""".stripMargin
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      val df = sql(query)
+      checkAnswer(df, (0L until 100L).flatMap(i => Seq(Row(i, i), Row(i, i))))
+      // Both branches keep the same-name `id AS id` below their REPARTITION.
+      assert(unionBranchAliasNames(df.queryExecution.optimizedPlan) ==
+        Seq(Seq("id"), Seq("id")), df.queryExecution.optimizedPlan)
+      val plan = df.queryExecution.executedPlan
+      assert(plan.collect {
+        case s: ShuffleExchangeExec => s
+      }.size == 1, plan)
+      assert(plan.collect {
+        case r: ReusedExchangeExec => r
+      }.size == 1, plan)
+    }
+  }
+
+  test("SPARK-62383: an alias-free first Union branch does not change the later branches") {
+    val repartitioned = "SELECT /*+ REPARTITION(4) */ id AS id FROM range(0, 100)"
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      // The first branch has no alias, so the two later branches must both be handled as
+      // non-first and stay identical. Protecting the first branch that happens to carry an alias
+      // splits them and loses the exchange reuse.
+      val triple = sql(
+        s"""SELECT id FROM range(0, 5)
+           |UNION ALL
+           |SELECT id FROM ($repartitioned)
+           |UNION ALL
+           |SELECT id FROM ($repartitioned)
+           |""".stripMargin)
+      checkAnswer(triple,
+        (0L until 100L).flatMap(i => Seq(Row(i), Row(i))) ++ (0L until 5L).map(Row(_)))
+      // Both later branches strip their copy of `id AS id`, so they stay identical.
+      assert(unionBranchAliasNames(triple.queryExecution.optimizedPlan) ==
+        Seq(Seq(), Seq(), Seq()), triple.queryExecution.optimizedPlan)
+      val plan = triple.queryExecution.executedPlan
+      assert(plan.collect {
+        case s: ShuffleExchangeExec => s
+      }.size == 1, plan)
+      assert(plan.collect {
+        case r: ReusedExchangeExec => r
+      }.size == 1, plan)
+    }
+  }
+
+  test("SPARK-62383: RemoveRedundantAliases keeps Union valid with barriers and double aliases") {
+    withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT 1L AS x, 2L AS id, 3L AS id
+            |UNION ALL
+            |(SELECT /*+ REPARTITION(2) */ 0L AS x, id, id AS id FROM range(10, 12))
+            |""".stripMargin),
+        Seq(Row(1L, 2L, 3L), Row(0L, 10L, 10L), Row(0L, 11L, 11L)))
+      checkAnswer(
+        sql(
+          """SELECT 1L AS x, 2L AS id, 3L AS id
+            |UNION ALL
+            |(SELECT 0L AS x, id, id AS id FROM range(10, 12) ORDER BY id)
+            |""".stripMargin),
+        Seq(Row(1L, 2L, 3L), Row(0L, 10L, 10L), Row(0L, 11L, 11L)))
+      checkAnswer(
+        sql(
+          """SELECT 1L AS id, 2L AS id
+            |UNION ALL
+            |SELECT id AS id, id AS id FROM range(10, 12)
+            |""".stripMargin),
+        Seq(Row(1L, 2L), Row(10L, 10L), Row(11L, 11L)))
+      checkAnswer(
+        sql(
+          """SELECT *, x + 1L AS x1 FROM (
+            |  (SELECT /*+ REPARTITION(2) */ 1L AS x, id, id AS id FROM range(1, 2))
+            |  UNION ALL
+            |  (SELECT 0L AS x, id, id AS id FROM range(10, 12) ORDER BY id)
+            |)
+            |""".stripMargin),
+        Seq(Row(1L, 1L, 1L, 2L), Row(0L, 10L, 10L, 1L), Row(0L, 11L, 11L, 1L)))
+    }
+  }
+
+  test("SPARK-62383: a plain Union branch after a re-aliasing first branch keeps the exchange") {
+    val repartitioned = "SELECT /*+ REPARTITION(4) */ id AS id FROM range(0, 100)"
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      // The first branch re-aliases an output, so it does not consume the first-branch handling.
+      // The second branch gets it and keeps `id AS id` below its REPARTITION, so the two
+      // exchanges still match and the second branch reuses the first one.
+      Seq(
+        s"""SELECT id, id AS id2 FROM ($repartitioned)
+           |UNION ALL
+           |SELECT id, id + 1 AS id2 FROM ($repartitioned)
+           |""".stripMargin ->
+          (0L until 100L).flatMap(i => Seq(Row(i, i), Row(i, i + 1))),
+        s"""SELECT id, id + 1 AS id2 FROM ($repartitioned)
+           |UNION ALL
+           |SELECT id, id AS id2 FROM ($repartitioned)
+           |""".stripMargin ->
+          (0L until 100L).flatMap(i => Seq(Row(i, i + 1), Row(i, i)))
+      ).foreach { case (query, expected) =>
+        val df = sql(query)
+        checkAnswer(df, expected)
+        // Both branches keep the same-name `id AS id` below their REPARTITION.
+        assert(unionBranchAliasNames(df.queryExecution.optimizedPlan) ==
+          Seq(Seq("id"), Seq("id")), df.queryExecution.optimizedPlan)
+        val plan = df.queryExecution.executedPlan
+        assert(plan.collect {
+          case s: ShuffleExchangeExec => s
+        }.size == 1, plan)
+        assert(plan.collect {
+          case r: ReusedExchangeExec => r
+        }.size == 1, plan)
+      }
+    }
+  }
+
+  test("SPARK-62383: a protected Union branch keeps its inner aliases") {
+    val s = "SELECT /*+ REPARTITION(4) */ id AS id, id % 3 AS v FROM range(0, 100)"
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+      SQLConf.REMOVE_REDUNDANT_SORTS_ENABLED.key -> "true") {
+      // The second branch re-aliases `k`, so it is protected. It keeps the inner `id AS id` of
+      // its copy of `s` and still matches the first branch's copy, which the first-branch
+      // handling keeps.
+      val df = sql(
+        s"""SELECT id, id + 1 AS id2 FROM ($s)
+           |UNION ALL
+           |SELECT k, k AS k2 FROM (SELECT id % 10 AS k FROM ($s))
+           |""".stripMargin)
+      checkAnswer(df, (0L until 100L).flatMap(i => Seq(Row(i, i + 1), Row(i % 10, i % 10))))
+      // Both branches keep `id AS id` in their copy of `s`.
+      assert(unionBranchAliasNames(df.queryExecution.optimizedPlan) ==
+        Seq(Seq("id"), Seq("id")), df.queryExecution.optimizedPlan)
+      val plan = df.queryExecution.executedPlan
+      assert(plan.collect {
+        case s: ShuffleExchangeExec => s
+      }.size == 1, plan)
+      assert(plan.collect {
+        case r: ReusedExchangeExec => r
+      }.size == 1, plan)
+
+      // No subtree is shared here. The protected branch keeps its aliases, so no shuffle or sort
+      // is introduced.
+      val ordered = sql(
+        """SELECT c, c AS c2 FROM (
+          |  SELECT id AS id, id + 1 AS c FROM (SELECT id FROM range(0, 6)) t5 ORDER BY id
+          |) q
+          |UNION ALL
+          |SELECT id, id FROM range(0, 3)
+          |""".stripMargin)
+      checkAnswer(ordered,
+        (0L until 6L).map(i => Row(i + 1, i + 1)) ++ (0L until 3L).map(i => Row(i, i)))
+      // The protected branch keeps `id AS id`.
+      assert(unionBranchAliasNames(ordered.queryExecution.optimizedPlan) ==
+        Seq(Seq("id"), Seq("id")), ordered.queryExecution.optimizedPlan)
+      val orderedPlan = ordered.queryExecution.executedPlan
+      assert(orderedPlan.collect {
+        case s: ShuffleExchangeExec => s
+      }.isEmpty, orderedPlan)
+      assert(orderedPlan.collect {
+        case s: SortExec => s
+      }.isEmpty, orderedPlan)
+
+      // The other shared-subtree shape: both branches are protected.
+      val bothProtected = sql(
+        s"""SELECT id, id AS id2, v FROM ($s)
+           |UNION ALL
+           |SELECT v, v AS v2, id + 1 FROM ($s)
+           |""".stripMargin)
+      checkAnswer(bothProtected,
+        (0L until 100L).flatMap(i => Seq(Row(i, i, i % 3), Row(i % 3, i % 3, i + 1))))
+      assert(unionBranchAliasNames(bothProtected.queryExecution.optimizedPlan) ==
+        Seq(Seq("id"), Seq("id")), bothProtected.queryExecution.optimizedPlan)
+      val bothProtectedPlan = bothProtected.queryExecution.executedPlan
+      assert(bothProtectedPlan.collect {
+        case s: ShuffleExchangeExec => s
+      }.size == 1, bothProtectedPlan)
+      assert(bothProtectedPlan.collect {
+        case r: ReusedExchangeExec => r
+      }.size == 1, bothProtectedPlan)
+    }
+  }
+
+  test("SPARK-62383: a nested Union under a protected branch keeps its exchange") {
+    val repartitioned = "SELECT /*+ REPARTITION(4) */ id AS id FROM range(0, 100)"
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      val df = sql(
+        s"""SELECT 1L AS id, 2L AS id2
+           |UNION ALL
+           |SELECT id, id AS id2 FROM (
+           |  SELECT id FROM ($repartitioned)
+           |  UNION ALL
+           |  SELECT id FROM ($repartitioned)
+           |) GROUP BY id
+           |""".stripMargin)
+      checkAnswer(df, Seq(Row(1L, 2L)) ++ (0L until 100L).map(i => Row(i, i)))
+      // The outer branch re-aliases `id`, so it and the inner Union are protected; the inner
+      // Union's two branches both keep `id AS id` and share one exchange.
+      assert(unionBranchAliasNames(df.queryExecution.optimizedPlan) ==
+        Seq(Seq(), Seq("id", "id")), df.queryExecution.optimizedPlan)
+      val plan = df.queryExecution.executedPlan
+      assert(plan.collect {
+        case s: ShuffleExchangeExec => s
+      }.size == 2, plan)
+      assert(plan.collect {
+        case r: ReusedExchangeExec => r
+      }.size == 1, plan)
+    }
+  }
+
+  test("SPARK-62383: identical colliding Union branches keep their exchange") {
+    withTable("t62383") {
+      sql("CREATE TABLE t62383 (id LONG, z LONG) USING parquet")
+      sql("INSERT INTO t62383 VALUES (1L, 2L), (3L, 4L)")
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+        // Both branches repeat `id`, so the later one is redone with its whole output protected
+        // and keeps every output alias, exactly like the first branch.
+        val branch = "SELECT /*+ REPARTITION(2) */ 0L AS x, id, id AS id, z AS z FROM t62383"
+        val df = sql(s"$branch UNION ALL $branch")
+        checkAnswer(df, Seq(Row(0L, 1L, 1L, 2L), Row(0L, 3L, 3L, 4L),
+          Row(0L, 1L, 1L, 2L), Row(0L, 3L, 3L, 4L)))
+        // The later branch keeps both output aliases, exactly like the first branch.
+        assert(unionBranchAliasNames(df.queryExecution.optimizedPlan) ==
+          Seq(Seq("id", "z"), Seq("id", "z")), df.queryExecution.optimizedPlan)
+        val plan = df.queryExecution.executedPlan
+        assert(plan.collect {
+          case s: ShuffleExchangeExec => s
+        }.size == 1, plan)
+        assert(plan.collect {
+          case r: ReusedExchangeExec => r
+        }.size == 1, plan)
+      }
+    }
   }
 
   test("SPARK-53734: Prefer table column over LCA when resolving array index") {
@@ -5399,6 +5701,64 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       checkAnswer(
         sql("SELECT * FROM (SELECT id FROM range(3) OFFSET 0) ORDER BY id"),
         Seq(Row(0), Row(1), Row(2)))
+    }
+  }
+
+  // Runs a REPEATABLE sample over ORDER BY twice, and once as a CTE read twice in one query.
+  private def repeatableSampleOverOrderBy(): (Set[Long], Set[Long], Long) = {
+    var result: (Set[Long], Set[Long], Long) = null
+    withTable("t") {
+      spark.range(0, 20000, 1, 4).selectExpr("id AS k", "concat('v', id) AS v")
+        .write.format("parquet").saveAsTable("t")
+      withSQLConf(
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+          SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+          SQLConf.RANGE_EXCHANGE_SAMPLE_SIZE_PER_PARTITION.key -> "100") {
+        val sampled = "(SELECT * FROM (SELECT * FROM t ORDER BY k) " +
+          "TABLESAMPLE (10 PERCENT) REPEATABLE (42))"
+        def run(): Set[Long] = sql(s"SELECT k FROM $sampled").collect().map(_.getLong(0)).toSet
+        val leftover = sql(s"WITH s AS $sampled SELECT count(*) FROM " +
+          "(SELECT k FROM s EXCEPT SELECT k FROM s WHERE v IS NOT NULL)").head().getLong(0)
+        result = (run(), run(), leftover)
+      }
+    }
+    result
+  }
+
+  test("SPARK-61561: TABLESAMPLE REPEATABLE over ORDER BY returns the same rows " +
+      "on every execution") {
+    val (first, second, leftover) = repeatableSampleOverOrderBy()
+    assert(first.size > 1000 && first.size < 3000)
+    assert(first === second && leftover === 0L)
+  }
+
+  test("SPARK-61561: with the legacy RDD-id seed on, TABLESAMPLE REPEATABLE over ORDER BY " +
+      "can return different rows across executions") {
+    withSparkContextConf(LEGACY_RANGE_PARTITIONER_RDD_ID_SEED.key -> "true") {
+      val (first, second, leftover) = repeatableSampleOverOrderBy()
+      assert(first !== second)
+      assert(leftover > 0L)
+    }
+  }
+
+  test("SPARK-62092: a limit pushed into an outer join keeps the top rows of ORDER BY LIMIT") {
+    // sorted_t has four files of 250 values each, in descending order, so no file starts with 0
+    // to 4. A local limit in place of LIMIT 5 would keep the first rows of each file.
+    withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTable("sorted_t", "join_r") {
+        sql("CREATE TABLE sorted_t USING parquet AS SELECT id AS a FROM range(999, -1, -1, 4)")
+        sql("CREATE TABLE join_r USING parquet AS SELECT id AS b FROM range(0, 1000, 1, 4)")
+        val top5 = "(SELECT a FROM sorted_t ORDER BY a LIMIT 5)"
+        Seq(
+          s"SELECT l.a FROM $top5 l LEFT JOIN join_r r ON l.a = r.b LIMIT 3",
+          s"SELECT l.a FROM join_r r RIGHT JOIN $top5 l ON l.a = r.b LIMIT 3").foreach { query =>
+          val rows = sql(query).collect().map(_.getLong(0))
+          assert(rows.length == 3 && rows.forall(_ < 5), rows.mkString(", "))
+        }
+      }
     }
   }
 }

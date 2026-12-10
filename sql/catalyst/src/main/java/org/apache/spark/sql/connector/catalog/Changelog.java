@@ -30,9 +30,13 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap;
  * the properties declared by the connector.
  * <p>
  * Spark uses the connector's {@code equals} and {@code hashCode} implementations when comparing
- * changelog reads for plan reuse. Implementations that override these methods must include all
- * captured state affecting the schema, metadata, and data read. Spark also compares the requested
- * changelog context and each relation's read options.
+ * changelog reads for plan reuse, for example to match a query against a cached Dataset.
+ * Spark loads an open-ended changelog again for each query execution, so the loaded instance
+ * changes between executions. Implementations must therefore define value-based {@code equals}
+ * and {@code hashCode} over all captured state affecting the schema, metadata, and data read,
+ * including {@link #id()}. Two loads that read the same data must be equal. With the default
+ * identity equality, a reloaded changelog never matches a cached Dataset of the same read.
+ * Spark also compares the requested changelog context and each relation's read options.
  * <p>
  * The columns returned by {@link #columns()} must include the following metadata columns:
  * <ul>
@@ -126,6 +130,20 @@ public interface Changelog {
 
   /** A name to identify this changelog. */
   String name();
+
+  /**
+   * An ID of the table that this changelog reads. Spark uses it to reliably check if two
+   * changelog objects read the same metastore entity, for example when it reloads the changelog
+   * of an already analyzed query. The contract is the same as for {@link Table#id()}: if the
+   * table is dropped and recreated again with the same name, the new ID must be different.
+   * Connectors should return the ID of the underlying table. This method must return null if
+   * connectors don't support the notion of table ID. Spark skips the table ID check in that case.
+   *
+   * @since 4.5.0
+   */
+  default String id() {
+    return null;
+  }
 
   /**
    * Returns the columns of this changelog, including data columns and the required
@@ -232,7 +250,7 @@ public interface Changelog {
    * <p>
    * The default implementation returns an empty array.
    *
-   * @since 4.5.0
+   * @since 4.4.0
    */
   default MetadataColumn[] metadataColumns() {
     return new MetadataColumn[0];

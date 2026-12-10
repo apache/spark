@@ -20,7 +20,7 @@ package org.apache.spark.sql.connector
 import java.sql.Timestamp
 import java.time.{Duration, LocalDate, Period}
 import java.util
-import java.util.Locale
+import java.util.{Locale, TimeZone}
 
 import scala.concurrent.duration.MICROSECONDS
 import scala.jdk.CollectionConverters._
@@ -34,15 +34,15 @@ import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableExceptio
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, CatalogUtils}
 import org.apache.spark.sql.catalyst.expressions.{DynamicPruning, GetStructField}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.ColumnStat
+import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, ColumnStat}
 import org.apache.spark.sql.catalyst.statsEstimation.StatsEstimationTestBase
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.catalog.{Column => ColumnV2, _}
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.connector.catalog.CatalogV2Util.withDefaultOwnership
-import org.apache.spark.sql.connector.expressions.{LiteralValue, Transform}
+import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Extract => V2Extract, LiteralValue, Transform}
 import org.apache.spark.sql.errors.QueryErrorsBase
-import org.apache.spark.sql.execution.FilterExec
+import org.apache.spark.sql.execution.{CommandExecutionMode, FilterExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelationWithTable}
@@ -1109,6 +1109,77 @@ class DataSourceV2SQLSuiteV1Filter
       spark.table("source"))
   }
 
+  test("CreateTableAsSelect: if not exists on an existing table returns zero counts") {
+    // testcat_atomic is a staging catalog
+    Seq("testcat", "testcat_atomic").foreach { catalogName =>
+      val t = s"$catalogName.table_name"
+      withTable(t) {
+        checkAnswer(
+          sql(s"CREATE TABLE IF NOT EXISTS $t USING foo AS SELECT id, data FROM source"),
+          Row(3L, 3L))
+        checkAnswer(
+          sql(s"CREATE TABLE IF NOT EXISTS $t USING foo AS SELECT id, data FROM source2"),
+          Row(0L, 0L))
+        checkAnswer(spark.table(t), spark.table("source"))
+      }
+    }
+  }
+
+  test("ReplaceTableAsSelect: a non-staging catalog returns the counts") {
+    val t = "testcat.table_name"
+    withSQLConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "false") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t USING foo AS SELECT id, data FROM source2")
+        val result = sql(s"REPLACE TABLE $t USING foo AS SELECT id, data FROM source")
+        assert(result.schema === StructType(Seq(
+          StructField("num_affected_rows", LongType, nullable = false),
+          StructField("num_inserted_rows", LongType, nullable = false))))
+        checkAnswer(result, Row(3L, 3L))
+        checkAnswer(spark.table(t), spark.table("source"))
+      }
+    }
+  }
+
+  test("legacy DSv2 command output is empty") {
+    val t = "legacyrow.t"
+    val ctas = "testcat.legacy_ctas"
+    val atomic = "testcat_atomic.legacy_ctas"
+    withSQLConf(
+        SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "true",
+        "spark.sql.catalog.legacyrow" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable(t, ctas, atomic) {
+        def checkCommand(statement: String, table: String, expected: Row*): Unit = {
+          val result = sql(statement)
+          assert(result.schema.isEmpty, statement)
+          checkAnswer(result, Seq.empty[Row])
+          checkAnswer(spark.table(table), expected)
+        }
+
+        checkCommand(s"CREATE TABLE $t AS SELECT 1 AS pk, 'a' AS dep", t, Row(1, "a"))
+        checkCommand(s"INSERT INTO $t VALUES (2, 'b')", t, Row(1, "a"), Row(2, "b"))
+        checkCommand(s"INSERT OVERWRITE $t VALUES (3, 'c'), (4, 'd')",
+          t, Row(3, "c"), Row(4, "d"))
+        checkCommand(s"UPDATE $t SET dep = 'e' WHERE pk = 3", t, Row(3, "e"), Row(4, "d"))
+        checkCommand(s"DELETE FROM $t WHERE pk < 4", t, Row(4, "d"))
+        checkCommand(
+          s"""MERGE INTO $t AS target
+             |USING (SELECT * FROM VALUES (4, 'f'), (5, 'g') AS s(pk, dep)) AS source
+             |ON target.pk = source.pk
+             |WHEN MATCHED THEN UPDATE SET *
+             |WHEN NOT MATCHED THEN INSERT *""".stripMargin,
+          t, Row(4, "f"), Row(5, "g"))
+        checkCommand(s"REPLACE TABLE $t AS SELECT 6 AS pk, 'h' AS dep", t, Row(6, "h"))
+        checkCommand(s"DELETE FROM $t", t)
+
+        checkCommand(s"CREATE TABLE $ctas AS SELECT 1 AS id", ctas, Row(1))
+        checkCommand(s"CREATE TABLE IF NOT EXISTS $ctas AS SELECT 2 AS id", ctas, Row(1))
+        checkCommand(s"CREATE TABLE $atomic AS SELECT 1 AS id", atomic, Row(1))
+        checkCommand(s"CREATE TABLE IF NOT EXISTS $atomic AS SELECT 2 AS id", atomic, Row(1))
+        checkCommand(s"REPLACE TABLE $atomic AS SELECT 3 AS id", atomic, Row(3))
+      }
+    }
+  }
+
   test("CreateTableAsSelect: use default catalog for v2 sources when default catalog is set") {
     spark.conf.set(SQLConf.DEFAULT_CATALOG.key, "testcat")
 
@@ -1729,7 +1800,8 @@ class DataSourceV2SQLSuiteV1Filter
               exception = intercept[ParseException] {
                 sql(sql1)
               },
-              condition = "_LEGACY_ERROR_TEMP_0032",
+              condition = "DUPLICATE_TABLE_PATH",
+              sqlState = "42613",
               parameters = Map("pathOne" -> "foo", "pathTwo" -> "bar"),
               context = ExpectedContext(
                 fragment = sql1,
@@ -1742,7 +1814,8 @@ class DataSourceV2SQLSuiteV1Filter
               exception = intercept[ParseException] {
                 sql(sql2)
               },
-              condition = "_LEGACY_ERROR_TEMP_0032",
+              condition = "DUPLICATE_TABLE_PATH",
+              sqlState = "42613",
               parameters = Map("pathOne" -> "foo", "pathTwo" -> "bar"),
               context = ExpectedContext(
                 fragment = sql2,
@@ -2323,6 +2396,57 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-61560: column default and generation expression with a time-zone-dependent " +
+      "expression in another session time zone") {
+    // The V2 forms describe the default and the generated value rather than a source evaluation,
+    // so they are kept whatever the session time zone.
+    assert(TimeZone.getDefault.getID == "America/Los_Angeles")
+    val tblName = "my_tab"
+    val t = s"testcat.$tblName"
+    def v2Columns(): Map[String, ColumnV2] = catalog("testcat").asTableCatalog
+      .loadTable(Identifier.of(Array(), tblName)).columns().map(c => c.name -> c).toMap
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      Seq("CREATE TABLE", "REPLACE TABLE").foreach { statement =>
+        withTable(t) {
+          if (statement == "REPLACE TABLE") {
+            sql(s"CREATE TABLE $t (a INT) USING foo")
+          }
+          sql(
+            s"""
+               |$statement $t (
+               |  ts TIMESTAMP,
+               |  d DATE DEFAULT CAST(TIMESTAMP '2024-01-01 00:00:00' AS DATE),
+               |  h INT DEFAULT hour(TIMESTAMP '2024-01-01 21:00:00'),
+               |  ts_date DATE GENERATED ALWAYS AS (CAST(ts AS DATE)),
+               |  ts_hour INT GENERATED ALWAYS AS (hour(ts))
+               |) USING foo
+               |""".stripMargin)
+          val columns = v2Columns()
+          assert(columns("d").defaultValue().getExpression.isInstanceOf[V2Cast], statement)
+          assert(columns("h").defaultValue().getExpression.isInstanceOf[V2Extract], statement)
+          assert(columns("ts_date").columnGenerationExpression().getExpression
+            .isInstanceOf[V2Cast], statement)
+          assert(columns("ts_hour").columnGenerationExpression().getExpression
+            .isInstanceOf[V2Extract], statement)
+
+          // The in-memory catalog keeps only the SQL of a default set by ALTER TABLE, so read the
+          // V2 form from the table change the command hands to the catalog.
+          val plan = spark.sessionState.sqlParser.parsePlan(
+            s"ALTER TABLE $t ALTER COLUMN h SET DEFAULT hour(TIMESTAMP '2024-01-01 22:00:00')")
+          val qe = spark.sessionState.executePlan(plan, CommandExecutionMode.SKIP)
+          val newDefault = qe.optimizedPlan.collectFirst {
+            case a: AlterColumns => a.changes.collectFirst {
+              case c: TableChange.UpdateColumnDefaultValue => c.newCurrentDefault()
+            }
+          }.flatten.getOrElse {
+            fail(s"Expected a default value change, but got: ${qe.optimizedPlan}")
+          }
+          assert(newDefault.getExpression.isInstanceOf[V2Extract], statement)
+        }
+      }
+    }
+  }
+
   test("SPARK-48824: Column cannot have both an identity column spec and a default value") {
     val tblName = "my_tab"
     val tableDefinition =
@@ -2797,6 +2921,32 @@ class DataSourceV2SQLSuiteV1Filter
         parameters = Map(
           "table" -> "testcat.ns1.ns2.tbl",
           "filters" -> "[(id + CAST(p AS long)) >= 0, (id + CAST(p AS long)) <= 4]"))
+    }
+  }
+
+  test("SPARK-61560: DeleteFrom: a time-zone-dependent condition in another session time zone") {
+    // The condition has to reach the source, so Spark cannot keep `hour(ts)` to evaluate it in the
+    // session time zone: the DELETE fails and deletes nothing.
+    assert(TimeZone.getDefault.getID == "America/Los_Angeles")
+    val t = s"${catalogAndNamespace}tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, ts timestamp) USING foo")
+      sql(s"INSERT INTO $t VALUES (1L, TIMESTAMP '2024-01-01 21:00:00'), " +
+        "(2L, TIMESTAMP '2024-01-01 22:00:00')")
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "Pacific/Honolulu") {
+        val error = analysisException(s"DELETE FROM $t WHERE hour(ts) = 21")
+        assert(error.getCondition == "_LEGACY_ERROR_TEMP_1109")
+        assert(error.getMessageParameters.get("f").startsWith("(hour(ts"))
+        assert(spark.table(t).count() === 2)
+        // The legacy conf hands the condition to the table, which does not support it.
+        withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true") {
+          checkError(
+            exception = analysisException(s"DELETE FROM $t WHERE hour(ts) = 21"),
+            condition = "_LEGACY_ERROR_TEMP_1110",
+            parameters = Map("table" -> t, "filters" -> "[EXTRACT(HOUR FROM ts) = 21]"))
+        }
+        assert(spark.table(t).count() === 2)
+      }
     }
   }
 
@@ -5136,47 +5286,37 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
-  test("SPARK-40045: Move the post-Scan Filters to the far right") {
-    val t1 = s"${catalogAndNamespace}table"
-    withUserDefinedFunction("udfStrLen" -> true) {
-      withTable(t1) {
-        spark.udf.register("udfStrLen", (str: String) => str.length)
-        sql(s"CREATE TABLE $t1 (id bigint, data string) USING $v2Format")
-        sql(s"INSERT INTO $t1 VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+  gridTest("SPARK-40045: post-scan filter order")(
+      for {
+        preserveOrder <- Seq(false, true)
+        udfFirst <- Seq(false, true)
+      } yield (preserveOrder, udfFirst)) { case (preserveOrder, udfFirst) =>
+    withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
+      val t1 = s"${catalogAndNamespace}table"
+      withUserDefinedFunction("udfStrLen" -> true) {
+        withTable(t1) {
+          spark.udf.register("udfStrLen", (str: String) => str.length)
+          sql(s"CREATE TABLE $t1 (id bigint, data string) USING $v2Format")
+          sql(s"INSERT INTO $t1 VALUES (1, 'a'), (2, 'b'), (3, 'c')")
 
-        val filterBefore = spark.sql(
-          s"""
-             |SELECT id, data FROM $t1
-             |WHERE udfStrLen(data) = 1
-             |and id = 2
-             |""".stripMargin
-        )
-        val conditionBefore =
-          find(filterBefore.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
-            .head.asInstanceOf[FilterExec]
-            .condition
-        val expressionsBefore = splitConjunctivePredicates(conditionBefore)
-        assert(expressionsBefore.length == 3
-          && expressionsBefore(0).toString.trim.startsWith("isnotnull(id")
-          && expressionsBefore(1).toString.trim.startsWith("(id")
-          && expressionsBefore(2).toString.trim.startsWith("(udfStrLen(data"))
-
-        val filterAfter = spark.sql(
-          s"""
-             |SELECT id, data FROM $t1
-             |WHERE id = 2
-             |and udfStrLen(data) = 1
-             |""".stripMargin
-        )
-        val conditionAfter =
-          find(filterAfter.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
-            .head.asInstanceOf[FilterExec]
-            .condition
-        val expressionsAfter = splitConjunctivePredicates(conditionAfter)
-        assert(expressionsAfter.length == 3
-          && expressionsAfter(0).toString.trim.startsWith("isnotnull(id")
-          && expressionsAfter(1).toString.trim.startsWith("(id")
-          && expressionsAfter(2).toString.trim.startsWith("(udfStrLen(data"))
+          val predicates = if (udfFirst) {
+            Seq("udfStrLen(data) = 1", "id = 2")
+          } else {
+            Seq("id = 2", "udfStrLen(data) = 1")
+          }
+          val df = sql(s"SELECT id, data FROM $t1 WHERE ${predicates.mkString(" AND ")}")
+          val condition = find(df.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
+            .head.asInstanceOf[FilterExec].condition
+          val expressions = splitConjunctivePredicates(condition).map(_.toString.trim)
+          val expected = if (preserveOrder && udfFirst) {
+            Seq("isnotnull(id", "(udfStrLen(data", "(id")
+          } else {
+            Seq("isnotnull(id", "(id", "(udfStrLen(data")
+          }
+          assert(expressions.corresponds(expected)(_.startsWith(_)),
+            s"Unexpected filter order: $expressions")
+          checkAnswer(df, Row(2L, "b"))
+        }
       }
     }
   }
@@ -5366,9 +5506,15 @@ class DataSourceV2SQLSuiteV1Filter
 
   test("SPARK-49211: V2 Catalog support CTAS") {
     def checkCTAS(tableName: String, path: String): Unit = {
-      sql("CREATE TABLE " + tableName + " USING PARQUET LOCATION '" + path +
-        "' AS SELECT 1, 2, 3")
-      checkAnswer(sql("SELECT * FROM " + tableName), Row(1, 2, 3))
+      withSQLConf(
+          SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "false",
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
+        val result = sql("CREATE TABLE " + tableName + " USING PARQUET LOCATION '" + path +
+          "' AS SELECT 1, 2, 3")
+        assert(result.schema.fieldNames.toSeq === Seq("num_affected_rows", "num_inserted_rows"))
+        checkAnswer(result, Row(-1L, -1L))
+        checkAnswer(sql("SELECT * FROM " + tableName), Row(1, 2, 3))
+      }
     }
 
     // Reset CatalogManager to clear the materialized `spark_catalog` instance, so that we can

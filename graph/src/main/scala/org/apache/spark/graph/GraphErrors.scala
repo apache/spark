@@ -59,9 +59,7 @@ private[graph] object GraphErrors {
   def ambiguousColumnError(columnName: String, numMatches: Int): AnalysisException = {
     new AnalysisException(
       errorClass = "AMBIGUOUS_COLUMN_OR_FIELD",
-      messageParameters = Map(
-        "name" -> quoteIdentifier(columnName),
-        "n" -> numMatches.toString))
+      messageParameters = Map("name" -> quoteIdentifier(columnName), "n" -> numMatches.toString))
   }
 
   def unsupportedIdTypeError(
@@ -116,6 +114,63 @@ private[graph] object GraphErrors {
       messageParameters = Map("columnName" -> quoteIdentifier(columnName)))
   }
 
+  def noMessagesError(operation: String, methods: Seq[String]): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "GRAPH_NO_MESSAGES",
+      messageParameters =
+        Map("operation" -> operation, "methods" -> methods.map(m => s"`$m`").mkString(", ")))
+  }
+
+  def duplicateAccumulatorNameError(name: String): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_INVALID_ACCUMULATOR_NAME.DUPLICATE",
+      messageParameters = Map("accumulatorName" -> quoteIdentifier(name)))
+  }
+
+  def reservedAccumulatorNameError(
+      name: String,
+      operation: String,
+      reservedNames: Seq[String]): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_INVALID_ACCUMULATOR_NAME.RESERVED",
+      messageParameters = Map(
+        "accumulatorName" -> quoteIdentifier(name),
+        "operation" -> operation,
+        "reservedNames" -> reservedNames.map(quoteIdentifier).mkString(", ")))
+  }
+
+  def accumulatorIsVertexColumnError(name: String): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_INVALID_ACCUMULATOR_NAME.VERTEX_COLUMN",
+      messageParameters = Map("accumulatorName" -> quoteIdentifier(name)))
+  }
+
+  def reservedColumnNameError(
+      dataFrameKind: String,
+      columnName: String,
+      operation: String,
+      reservedNames: Seq[String]): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_RESERVED_COLUMN_NAME",
+      messageParameters = Map(
+        "dataFrameKind" -> dataFrameKind,
+        "columnName" -> quoteIdentifier(columnName),
+        "operation" -> operation,
+        "reservedNames" -> reservedNames.map(quoteIdentifier).mkString(", ")))
+  }
+
+  def missingParameterError(
+      operation: String,
+      parameter: String,
+      methods: Seq[String]): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "GRAPH_MISSING_PARAMETER",
+      messageParameters = Map(
+        "operation" -> operation,
+        "parameter" -> parameter,
+        "methods" -> methods.map(m => s"`$m`").mkString(", ")))
+  }
+
   private def toSQLType(dataType: DataType): String = "\"" + dataType.sql + "\""
 
   def nullIdsError(dataFrameKind: String, columns: Seq[String]): SparkRuntimeException = {
@@ -129,9 +184,7 @@ private[graph] object GraphErrors {
   def duplicateVerticesError(count: Long, idColumn: String): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "GRAPH_INVALID.DUPLICATE_VERTICES",
-      messageParameters = Map(
-        "count" -> count.toString,
-        "idColumn" -> quoteIdentifier(idColumn)))
+      messageParameters = Map("count" -> count.toString, "idColumn" -> quoteIdentifier(idColumn)))
   }
 
   def edgeVerticesCountMismatchError(
@@ -139,9 +192,8 @@ private[graph] object GraphErrors {
       vertexCount: Long): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "GRAPH_INVALID.EDGE_VERTICES_COUNT_MISMATCH",
-      messageParameters = Map(
-        "edgeVertexCount" -> edgeVertexCount.toString,
-        "vertexCount" -> vertexCount.toString))
+      messageParameters =
+        Map("edgeVertexCount" -> edgeVertexCount.toString, "vertexCount" -> vertexCount.toString))
   }
 
   def edgeVertexNotInVerticesError(

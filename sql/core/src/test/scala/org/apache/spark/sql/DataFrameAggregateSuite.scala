@@ -32,7 +32,7 @@ import org.scalatest.matchers.must.Matchers.the
 import org.scalatestplus.scalacheck.ScalaCheckDrivenPropertyChecks
 
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, Partial}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, KllSketchTestUtils, Partial}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand}
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
@@ -2036,6 +2036,22 @@ class DataFrameAggregateSuite extends SharedSparkSession
       ),
       Row("Java", 2012, 2012) :: Row("dotNET", 2012, 2012) :: Nil
     )
+  }
+
+  test("SPARK-61530: approximate percentiles with NaN across partitions") {
+    val finite = Seq(1.0, 2.0, 3.0, 4.0)
+    val partitions = Seq(finite, Seq(Double.NaN))
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      for (parts <- Seq(partitions, partitions.reverse, Seq(finite :+ Double.NaN))) {
+        val df = spark.sparkContext.parallelize(parts, parts.size).flatMap(_.iterator).toDF("value")
+        val expected = Seq(1.0, 3.0, Double.NaN)
+        checkAnswer(
+          df.selectExpr(
+            "percentile_approx(value, array(0D, 0.5D, 1D), 1000000)",
+            "approx_percentile(value, array(0D, 0.5D, 1D), 1000000)"),
+          Row(expected, expected))
+      }
+    }
   }
 
   test("approx_percentile") {
@@ -4390,6 +4406,25 @@ class DataFrameAggregateSuite extends SharedSparkSession
   }
 
   Seq("bigint", "float", "double").foreach { valueType =>
+    test(s"kll_sketch_merge_$valueType result has the k of left and the smallest min K") {
+      def agg(n: Int, k: Int, name: String): DataFrame = spark.range(n).selectExpr(
+        s"kll_sketch_agg_$valueType(CAST(id AS $valueType), $k) AS $name")
+      // small is compacted, so merging it into big lowers the min K.
+      val df = agg(10, 1000, "big").crossJoin(agg(100000, 100, "small"))
+      def kAndMinK(l: String, r: String): Seq[String] = {
+        val summary = df.selectExpr(
+          s"kll_sketch_to_string_$valueType(kll_sketch_merge_$valueType($l, $r))")
+          .head().getString(0)
+        Seq("K", "Dynamic min K").map { name =>
+          s"(?m)^ *$name +: ([0-9]+)".r.findFirstMatchIn(summary).get.group(1)
+        }
+      }
+      assert(kAndMinK("big", "small") == Seq("1000", "100"))
+      assert(kAndMinK("small", "big") == Seq("100", "100"))
+    }
+  }
+
+  Seq("bigint", "float", "double").foreach { valueType =>
     test(s"kll_sketch $valueType getters with NULL requests") {
       val sketchDf = spark.range(-10, 20, 10).agg(
         expr(s"kll_sketch_agg_$valueType(CAST(id AS $valueType))").as("sketch"))
@@ -4446,6 +4481,88 @@ class DataFrameAggregateSuite extends SharedSparkSession
               Row(expected))
           }
         }
+      }
+    }
+
+    test(s"kll_sketch_get_quantile_$valueType returns NULL for an empty sketch") {
+      withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "false") {
+        val function = s"kll_sketch_get_quantile_$valueType"
+        val sketchAgg = s"kll_sketch_agg_$valueType(CAST(v AS $valueType))"
+        // kll_sketch_agg_* returns a valid empty sketch for a group whose values are all NULL.
+        val grouped = Seq(("a", Some(-10L)), ("a", Some(0L)), ("a", Some(10L)), ("b", None))
+          .toDF("k", "v").groupBy("k").agg(expr(sketchAgg).as("sketch"))
+        val quantiles = grouped.selectExpr("k", s"kll_sketch_get_n_$valueType(sketch)",
+          s"$function(sketch, 0.5D)", s"$function(sketch, array(0.0D, 1.0D))",
+          s"$function(sketch, CAST(array() AS ARRAY<DOUBLE>))")
+        checkAnswer(quantiles, Seq(
+          Row("a", 3L, 0, Seq(-10, 10), Seq.empty), Row("b", 0L, null, null, null)))
+        assert(quantiles.schema.drop(2).forall(_.nullable))
+        Seq("1.5D", "array(0.5D, -0.5D)").foreach { rank =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              grouped.where($"k" === "b").selectExpr(s"$function(sketch, $rank)").collect()
+            },
+            condition = "KLL_SKETCH_INVALID_QUANTILE_RANGE",
+            parameters = Map("functionName" -> toSQLId(function)))
+        }
+      }
+    }
+
+    test(s"kll_sketch_get_quantile_$valueType fails on an empty sketch in legacy mode") {
+      withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "true") {
+        val function = s"kll_sketch_get_quantile_$valueType"
+        val sketchAgg = s"kll_sketch_agg_$valueType(CAST(v AS $valueType))"
+        val grouped = Seq(("a", Some(7L)), ("b", None)).toDF("k", "v")
+          .groupBy("k").agg(expr(sketchAgg).as("sketch"))
+        val emptyRankArray = "CAST(array() AS ARRAY<DOUBLE>)"
+        val quantiles = grouped.where($"k" === "a").selectExpr(
+          s"$function(sketch, 0.5D)",
+          s"$function(sketch, array(0.0D, 1.0D))",
+          s"$function(sketch, $emptyRankArray)",
+          s"$function(CAST(NULL AS BINARY), 0.5D)",
+          s"$function(sketch, CAST(NULL AS DOUBLE))")
+        assert(quantiles.schema.map(_.nullable) == Seq(false, false, false, true, true))
+        checkAnswer(quantiles, Row(7L, Seq(7L, 7L), Seq.empty, null, null))
+
+        // The legacy DataSketches path checks emptiness before it checks any rank.
+        val emptySketch = grouped.where($"k" === "b")
+        Seq("0.5D", "array(0.5D)", emptyRankArray, "1.5D", "array(0.5D, -0.5D)").foreach { rank =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              emptySketch.selectExpr(s"$function(sketch, $rank)").collect()
+            },
+            condition = "KLL_INVALID_INPUT_SKETCH_BUFFER",
+            parameters = Map("function" -> toSQLId(function)))
+        }
+      }
+    }
+  }
+
+  test("kll_sketch_get_quantile count excludes empty sketches") {
+    withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "false") {
+      val grouped = Seq(("a", Some(1L)), ("b", None)).toDF("k", "v")
+        .groupBy("k").agg(kll_sketch_agg_bigint($"v").as("sketch"))
+      // Without nullable metadata, the optimizer replaces these with count(1), returning 2.
+      checkAnswer(grouped.selectExpr(
+        "count(kll_sketch_get_quantile_bigint(sketch, 0.5D))",
+        "count(kll_sketch_get_quantile_bigint(sketch, array(0.5D)))"), Row(1L, 1L))
+    }
+  }
+
+  test("kll_sketch_get_quantile validates inputs for an empty sketch") {
+    withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "false") {
+      val function = "kll_sketch_get_quantile_bigint"
+      val noRows = spark.range(0).agg(kll_sketch_agg_bigint($"id").as("sketch"))
+      checkAnswer(noRows.selectExpr(
+        s"$function(sketch, 0.5D)", s"$function(sketch, array(0.5D, NULL))",
+        s"$function(CAST(NULL AS BINARY), 1.5D)"), Row(null, null, null))
+      Seq("X''", "substr(sketch, 1, 4)").foreach { buffer =>
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            noRows.selectExpr(s"$function($buffer, 1.5D)").collect()
+          },
+          condition = "KLL_INVALID_INPUT_SKETCH_BUFFER",
+          parameters = Map("function" -> toSQLId(function)))
       }
     }
   }
@@ -4533,19 +4650,22 @@ class DataFrameAggregateSuite extends SharedSparkSession
   }
 
   test("kll_merge_agg with different k values") {
-    // Create sketches with different k values
-    val df1 = Seq(1, 2, 3).toDF("value")
-    val df2 = Seq(4, 5, 6).toDF("value")
+    withSQLConf(SQLConf.LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K.key -> "false") {
+      // Create sketches with different k values
+      val df1 = Seq(1, 2, 3).toDF("value")
+      val df2 = Seq(4, 5, 6).toDF("value")
 
-    val sketch1 = df1.agg(kll_sketch_agg_bigint($"value", 200).alias("sketch"))
-    val sketch2 = df2.agg(kll_sketch_agg_bigint($"value", 400).alias("sketch"))
+      val sketch1 = df1.agg(kll_sketch_agg_bigint($"value", 200).alias("sketch"))
+      val sketch2 = df2.agg(kll_sketch_agg_bigint($"value", 400).alias("sketch"))
 
-    // Merge sketches with different k values (should adopt from first sketch)
-    val merged = sketch1.union(sketch2)
-      .agg(kll_merge_agg_bigint($"sketch").alias("merged_sketch"))
+      // The k = 400 sketch comes first, so a first-input rule would give k = 400.
+      val merged = sketch2.union(sketch1)
+        .agg(kll_merge_agg_bigint($"sketch").alias("merged_sketch"))
 
-    val n = merged.select(kll_sketch_get_n_bigint($"merged_sketch")).collect()(0)(0)
-    assert(n == 6L)
+      val bytes = merged.select($"merged_sketch").collect()(0).getAs[Array[Byte]](0)
+      val s = KllSketchTestUtils.heapify("bigint", bytes)
+      assert((s.getK, s.getN) == ((200, 6L)))
+    }
   }
 
   test("kll_merge_agg with null values") {
