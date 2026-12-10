@@ -66,8 +66,9 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
   private val oneSidedRange = "leftKey = rightKey AND rightTime <= leftTime + INTERVAL 10 SECONDS"
 
   private def expectRejected(side: String): StreamAction = ExpectFailure[AnalysisException](
-    e => assert(e.getMessage.contains(
-      s"the state of the $side input of a stream-stream join has no cutoff")),
+    e => checkError(e.asInstanceOf[AnalysisException],
+      condition = "STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.NO_CUTOFF",
+      sqlState = Some("0A000"), parameters = Map("side" -> side)),
     typeIsSuperClass = true)
 
   // Only the right input has no cutoff. A window on the left time, which the output watermark

@@ -4877,9 +4877,13 @@ object SQLConf {
         "instead of failing. Such an input is never evicted: the join keys have no watermark, " +
         "and either no range condition bounds it by the other input's watermark or its event " +
         "time is only inside a struct, array or map column. Such a query can drop joined rows " +
-        "as late. For an input evicted by a watermarked join key, the check only logs a " +
-        "warning, when the join condition writes that key as the input's event-time column " +
-        "plus a positive interval of a fixed length. The checkpoint " +
+        "as late. Whatever this conf's value, an input evicted by a watermarked join key is " +
+        "never rejected; the check logs a warning for it only when the join condition writes " +
+        "that key as the input's event-time column plus a positive interval, or a positive " +
+        "timestampadd quantity of microseconds through hours, of a fixed length (a shift of a " +
+        "day or more has a fixed length only in a session time zone with a fixed offset, such " +
+        "as UTC), the join has another equality, and the operator after the join reads that " +
+        "event time; it does not check other keys yet. The checkpoint " +
         "records the session value, false by default, and pins it across restarts. A checkpoint " +
         "written before this conf existed restores true, so that a query restarted from it " +
         "keeps running.")
