@@ -363,15 +363,17 @@ class ParquetFileTypeSuite extends QueryTest with SharedSparkSession {
           schema).write.parquet(path)
         withSourceAndReader { (source, reader) =>
           withClue(s"$source, $reader: ") {
-            spark.read.schema(schema).parquet(path).createOrReplaceTempView("docs_t")
-            val df = sql("SELECT d.f.uri FROM docs_t LATERAL VIEW explode(docs) e AS d")
-            val readSchema = df.queryExecution.executedPlan.collectFirst {
-              case s: FileSourceScanExec => s.requiredSchema
-              case s: BatchScanExec => s.scan.readSchema()
-            }.get
-            assert(readSchema === new StructType().add("docs",
-              ArrayType(new StructType().add("f", FileType.external))))
-            checkAnswer(df, Seq(Row(f1.uri), Row(null)))
+            withTempView("docs_t") {
+              spark.read.schema(schema).parquet(path).createOrReplaceTempView("docs_t")
+              val df = sql("SELECT d.f.uri FROM docs_t LATERAL VIEW explode(docs) e AS d")
+              val readSchema = df.queryExecution.executedPlan.collectFirst {
+                case s: FileSourceScanExec => s.requiredSchema
+                case s: BatchScanExec => s.scan.readSchema()
+              }.get
+              assert(readSchema === new StructType().add("docs",
+                ArrayType(new StructType().add("f", FileType.external))))
+              checkAnswer(df, Seq(Row(f1.uri), Row(null)))
+            }
           }
         }
       }

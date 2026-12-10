@@ -464,10 +464,12 @@ object GeneratorNestedColumnAliasing {
                 "with original generator output.")
             val updatedGenerate = rewrittenG.copy(generatorOutput = updatedGeneratorOutput)
 
-            // Replace nested column accessor with generator output.
+            // Replace nested column accessor with generator output. The pushed field was picked
+            // by canonical form, which ignores the field name as spelled in the query, so reads
+            // that differ only in letter case (`d.f` and `d.F`) must be matched the same way.
             val attrExprIdsOnGenerator = attrToExtractValuesOnGenerator.keys.map(_.exprId).toSet
             val updatedProject = p.withNewChildren(Seq(updatedGenerate)).transformExpressions {
-              case f: GetStructField if nestedFieldsOnGenerator.contains(f) =>
+              case f: GetStructField if f.semanticEquals(nestedFieldOnGenerator) =>
                 updatedGenerate.output
                   .find(a => attrExprIdsOnGenerator.contains(a.exprId))
                   .getOrElse(f)

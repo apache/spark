@@ -27,7 +27,8 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.Cross
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.{ArrayType, FileType, IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, FileType, IntegerType, StringType,
+  StructField, StructType}
 
 class NestedColumnAliasingSuite extends SchemaPruningTest {
 
@@ -84,7 +85,7 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
     testFileTypeFieldPushDown((input: LogicalPlan) => input.repartition(1))
   }
 
-  test("A FILE that a generator produces is not pushed into the generator") {
+  test("A field read of a FILE that a generator produces is not pushed into the generator") {
     val files = AttributeReference("files", ArrayType(FileType.external))()
     val relation = LocalRelation(AttributeReference("id", IntegerType)(), files)
     val query = relation
@@ -100,11 +101,13 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
       .select($"f".getField("uri"))
       .analyze
     comparePlans(optimized, expected)
+  }
 
-    // The whole FILE is read, and pushed into the generator as it is.
+  test("A FILE or another field of a struct that a generator produces is pushed") {
     val docs = AttributeReference("docs", ArrayType(
       StructType(Seq(StructField("f", FileType.external), StructField("n", IntegerType)))))()
     val docsRelation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+    // The whole FILE is read, and pushed into the generator as it is.
     val wholeQuery = docsRelation
       .generate(Explode(docs), outputNames = Seq("d"))
       .select($"d".getField("f"))
@@ -179,8 +182,82 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
       .select($"d".getField("f").getField("uri"), $"d".getField("n"))
       .analyze
     val mixedOptimized = Optimize.execute(mixedQuery)
-    assert(mixedOptimized.resolved)
-    assert(!mixedOptimized.expressions.exists(_.exists(_.isInstanceOf[GetArrayStructFields])))
+    val mixedExpected = relation
+      .select(docs)
+      .generate(Explode(docs), unrequiredChildIndex = Seq(0), outputNames = Seq("d"))
+      .select($"d".getField("f").getField("uri").as("d.f.uri"), $"d".getField("n").as("d.n"))
+      .analyze
+    comparePlans(mixedOptimized, mixedExpected)
+  }
+
+  // Every attribute that an operator reads must have the data type its child produces. A read
+  // that keeps the type of an element before a field was pushed into the generator breaks this.
+  private def assertReferencesMatchChildren(plan: LogicalPlan): Unit = {
+    plan.foreach { op =>
+      val childOutput = op.children.flatMap(_.output).map(a => a.exprId -> a.dataType).toMap
+      op.expressions.flatMap(_.collect { case a: AttributeReference => a }).foreach { a =>
+        childOutput.get(a.exprId).foreach { dt =>
+          assert(dt == a.dataType, s"${a.name} reads ${a.dataType} but the child has $dt:\n$op")
+        }
+      }
+    }
+  }
+
+  private def testCaseVariantReads(
+      elementType: StructType,
+      selects: Seq[(String, Seq[String])]): Unit = {
+    val docs = AttributeReference("docs", ArrayType(elementType))()
+    val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+    Seq(
+      (Explode(docs), Seq("d")),
+      (PosExplode(docs), Seq("pos", "d"))).foreach { case (generator, names) =>
+      selects.foreach { case (label, paths) =>
+        val projections = paths.map { path =>
+          path.split('.').foldLeft($"d": Expression) { (e, n) =>
+            UnresolvedExtractValue(e, Literal(n))
+          }
+        }
+        // The position is read too, as ColumnPruning handles a Generate whose output is not
+        // all read before the rule gets to it.
+        val withPos = if (names.contains("pos")) $"pos" +: projections else projections
+        val query = relation.generate(generator, outputNames = names)
+          .select(withPos: _*).analyze
+        val optimized = Optimize.execute(query)
+        withClue(s"$label, ${generator.prettyName}: ") {
+          assert(optimized.resolved)
+          // Exactly one field is pushed into the generator.
+          assert(optimized.flatMap(_.expressions.flatMap(_.collect {
+            case a @ Alias(_: GetArrayStructFields, _) => a
+          })).size == 1)
+          assertReferencesMatchChildren(optimized)
+        }
+      }
+    }
+  }
+
+  test("Reads of an exploded struct that differ in letter case use the pushed field") {
+    val fileElement = StructType(Seq(
+      StructField("name", StringType),
+      StructField("f", FileType.external),
+      StructField("payload", BinaryType)))
+    testCaseVariantReads(fileElement, Seq(
+      "d.f with d.F.uri" -> Seq("f", "F.uri"),
+      "d.F with d.f.uri" -> Seq("F", "f.uri")))
+    val deeper = StructType(Seq(
+      StructField("name", StringType),
+      StructField("s", StructType(Seq(
+        StructField("f", FileType.external), StructField("x", IntegerType)))),
+      StructField("payload", BinaryType)))
+    testCaseVariantReads(deeper, Seq(
+      "d.s.f with d.S.f.uri" -> Seq("s.f", "S.f.uri"),
+      "d.s with d.S.f.uri" -> Seq("s", "S.f.uri")))
+    // The same holds for a plain struct, which the rule handled before FILE was involved.
+    val plain = StructType(Seq(
+      StructField("name", StringType),
+      StructField("s", StructType(Seq(
+        StructField("x", IntegerType), StructField("y", IntegerType)))),
+      StructField("payload", BinaryType)))
+    testCaseVariantReads(plain, Seq("d.s with d.S.x" -> Seq("s", "S.x")))
   }
 
   test("Pushing multiple nested field projection") {
