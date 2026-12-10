@@ -34,6 +34,7 @@ Data Types
     TimeType
     DecimalType
     DoubleType
+    FileRef
     FileType
     FileTypeMode
     FloatType

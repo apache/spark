@@ -6699,6 +6699,19 @@
     },
     "sqlState" : "22023"
   },
+  "MALFORMED_FILE_REF" : {
+    "message" : [
+      "FileType value is malformed."
+    ],
+    "subClass" : {
+      "EMPTY_VALUE" : {
+        "message" : [
+          "The FILE value is empty: it has neither a file reference nor file content."
+        ]
+      }
+    },
+    "sqlState" : "22023"
+  },
   "MALFORMED_LOG_FILE" : {
     "message" : [
       "Log file was malformed: failed to read correct log version from <text>."

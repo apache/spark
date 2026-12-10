@@ -619,6 +619,34 @@
     ],
     "sqlState": "54000"
   },
+  "MALFORMED_FILE_REF": {
+    "message": [
+      "FileType value is malformed."
+    ],
+    "sub_class": {
+      "MISSING_URI_KEY": {
+        "message": [
+          "The dict is missing the required 'uri' key."
+        ]
+      },
+      "URI_NOT_STRING": {
+        "message": [
+          "The 'uri' field must be a string, but got <actualType>."
+        ]
+      },
+      "WRONG_ARITY": {
+        "message": [
+          "Expected <expected> fields, but got <actual>."
+        ]
+      },
+      "WRONG_TYPE": {
+        "message": [
+          "Expected <expected>, but got <actualType>."
+        ]
+      }
+    },
+    "sqlState": "22023"
+  },
   "MALFORMED_GEOGRAPHY": {
     "message": [
       "Geography binary is malformed. Please check the data source is valid."

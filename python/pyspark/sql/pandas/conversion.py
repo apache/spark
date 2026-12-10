@@ -34,10 +34,12 @@ from warnings import warn
 from pyspark.errors import PySparkTypeError, PySparkValueError
 from pyspark.errors.exceptions.captured import unwrap_spark_exception
 from pyspark.sql.pandas.serializers import ArrowCollectSerializer
-from pyspark.sql.pandas.types import _dedup_names
+from pyspark.sql.pandas.types import _dedup_names, _file_ref_dict
 from pyspark.sql.types import (
     ArrayType,
     DataType,
+    FileRef,
+    FileType,
     MapType,
     StringType,
     StructType,
@@ -945,11 +947,49 @@ class SparkConversionMixin:
 
         # Create the Spark schema from list of names passed in with Arrow types
         if isinstance(schema, (list, tuple)):
+            # FileRef-typed pandas columns surface as `dtype=object` and PyArrow has no
+            # inference rule for FileRef: `pa.Schema.from_pandas(pdf)` would fail with
+            # "did not recognize Python value type". Replace FileRef objects with their
+            # underlying dict shape in a shallow copy of pdf so PyArrow can infer the
+            # column as a struct; the per-column loop below substitutes FileType() (UNKNOWN
+            # mode) for those columns. Pass an explicit StructType schema for another mode;
+            # for an all-None column, no value is available to infer from: PyArrow falls
+            # back to NullType and the FileType identity is lost.
+            def _file_ref_to_dict(v: Any) -> Any:
+                # Accept FileRef and dict alike: a heterogeneous column (FileRef + dict
+                # mixed) is unusual but possible, and a `v.uri` access on a dict would
+                # raise AttributeError with a confusing pandas trace. Mirrors the
+                # dict-pass-through arm in `_create_converter_from_pandas`.
+                if v is None:
+                    return None
+                if isinstance(v, dict):
+                    return v
+                return _file_ref_dict(v)
+
+            # Detection drives off the first non-None value in each named column. A
+            # dict-first / FileRef-later column would NOT be detected and `pa.Schema.from_pandas`
+            # would still fail on the trailing FileRef; pass an explicit StructType schema in
+            # that case.
+            file_ref_columns = {
+                name
+                for name, (_, series) in zip(schema, pdf.items())
+                if isinstance(next((v for v in series if v is not None), None), FileRef)
+            }
+            if file_ref_columns:
+                pdf = pdf.assign(
+                    **{name: pdf[name].map(_file_ref_to_dict) for name in file_ref_columns}
+                )
             arrow_schema = pa.Schema.from_pandas(pdf, preserve_index=False)
             struct = StructType()
             if infer_pandas_dict_as_map:
                 spark_type: Union[MapType, DataType]
                 for name, field in zip(schema, arrow_schema):
+                    # A FileRef column is a struct in the Arrow schema, which would be read as
+                    # a map below. Substitute FileType() so the converters stay on the FileType
+                    # path.
+                    if name in file_ref_columns:
+                        struct.add(name, FileType(), nullable=True)
+                        continue
                     field_type = field.type
                     if isinstance(field_type, pa.StructType):
                         if len(field_type) == 0:
@@ -966,6 +1006,11 @@ class SparkConversionMixin:
                     struct.add(name, spark_type, nullable=field.nullable)
             else:
                 for name, field in zip(schema, arrow_schema):
+                    # Substitute FileType() so the converters dispatch to the FILE arm instead
+                    # of treating the column as a plain struct.
+                    if name in file_ref_columns:
+                        struct.add(name, FileType(), nullable=True)
+                        continue
                     struct.add(
                         name,
                         from_arrow_type(field.type, prefer_timestamp_ntz),

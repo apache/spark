@@ -54,6 +54,8 @@ from pyspark.sql.types import (
     DayTimeIntervalType,
     DecimalType,
     DoubleType,
+    FileRef,
+    FileType,
     FloatType,
     Geography,
     GeographyType,
@@ -649,6 +651,8 @@ class LocalDataToArrowConversion:
             return True
         elif isinstance(dataType, GeographyType):
             return True
+        elif isinstance(dataType, FileType):
+            return True
         else:
             return False
 
@@ -1013,6 +1017,27 @@ class LocalDataToArrowConversion:
 
             return convert_geometry
 
+        elif isinstance(dataType, FileType):
+            from pyspark.sql.pandas.types import _file_ref_dict
+
+            def convert_file_ref(value: Any) -> Any:
+                if value is None:
+                    if not nullable:
+                        raise PySparkValueError(f"input for {dataType} must not be None")
+                    return None
+                elif isinstance(value, FileRef):
+                    return _file_ref_dict(value)
+                else:
+                    raise PySparkValueError(
+                        errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                        messageParameters={
+                            "expected": "FileRef",
+                            "actualType": type(value).__name__,
+                        },
+                    )
+
+            return convert_file_ref
+
         elif not nullable:
 
             def convert_other(value: Any) -> Any:
@@ -1277,6 +1302,8 @@ class ArrowTableToRowsConversion:
             return True
         elif isinstance(dataType, GeometryType):
             return True
+        elif isinstance(dataType, FileType):
+            return True
         else:
             return False
 
@@ -1522,6 +1549,36 @@ class ArrowTableToRowsConversion:
                     raise PySparkValueError(errorClass="MALFORMED_GEOMETRY")
 
             return convert_geometry
+
+        elif isinstance(dataType, FileType):
+
+            def convert_file_ref(value: Any) -> Any:
+                if value is None:
+                    return None
+                if isinstance(value, FileRef):
+                    return value
+                if (
+                    isinstance(value, dict)
+                    and "uri" in value
+                    and (value["uri"] is None or isinstance(value["uri"], str))
+                ):
+                    return FileRef(
+                        value["uri"],
+                        value.get("offset"),
+                        value.get("size"),
+                        value.get("content_type"),
+                        value.get("checksum"),
+                        value.get("inline"),
+                    )
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                    messageParameters={
+                        "expected": "FileRef or dict with 'uri'",
+                        "actualType": type(value).__name__,
+                    },
+                )
+
+            return convert_file_ref
 
         else:  # pragma: no cover
             assert False, f"Need converter for {dataType} but failed to find one."

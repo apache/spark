@@ -40,6 +40,9 @@ from pyspark.sql.types import (
     DayTimeIntervalType,
     DecimalType,
     DoubleType,
+    FileRef,
+    FileType,
+    FileTypeMode,
     FloatType,
     Geography,
     GeographyType,
@@ -99,6 +102,26 @@ def _with_timestamp_nanos_precision(
         merged[timestamp_nanos_precision_key] = str(dt.precision).encode("utf-8")
         return merged
     return metadata
+
+
+# Arrow field metadata of the ``uri`` child that tags a struct as a FILE value, and the key of the
+# tag that carries the mode of the FILE. This is the layout of the Arrow serialization of FILE in
+# ``org.apache.spark.sql.util.ArrowUtils``.
+_ARROW_FILE_TAG_KEY = b"file"
+_ARROW_FILE_TAG_VAL = b"true"
+_ARROW_FILE_MODE_KEY = b"file_mode"
+
+
+def _file_ref_dict(value: FileRef) -> Dict[str, Any]:
+    """The fields of a FILE value as a dict keyed by field name, for an Arrow struct builder."""
+    return {
+        "uri": value.uri,
+        "offset": value.offset,
+        "size": value.size,
+        "content_type": value.content_type,
+        "checksum": value.checksum,
+        "inline": value._inline,
+    }
 
 
 def to_arrow_metadata(metadata: Optional[Dict[str, Any]] = None) -> Optional[Dict[bytes, bytes]]:
@@ -281,6 +304,25 @@ def to_arrow_type(
             ),
         ]
         arrow_type = pa.struct(fields)
+    elif isinstance(dt, FileType):
+        string_type = pa.large_string() if prefers_large_types else pa.string()
+        fields = [
+            pa.field(
+                "uri",
+                string_type,
+                nullable=True,
+                metadata={
+                    _ARROW_FILE_TAG_KEY: _ARROW_FILE_TAG_VAL,
+                    _ARROW_FILE_MODE_KEY: dt.mode.value.encode("utf-8"),
+                },
+            ),
+            pa.field("offset", pa.int64()),
+            pa.field("size", pa.int64()),
+            pa.field("content_type", string_type),
+            pa.field("checksum", string_type),
+            pa.field("inline", pa.large_binary() if prefers_large_types else pa.binary()),
+        ]
+        arrow_type = pa.struct(fields)
     else:
         raise PySparkTypeError(
             errorClass="UNSUPPORTED_DATA_TYPE_FOR_ARROW_CONVERSION",
@@ -383,6 +425,58 @@ def is_geography(at: "pa.DataType") -> bool:
         )
         for field in at
     ) and any(field.name == "srid" for field in at)
+
+
+def is_file_ref(at: "pa.DataType") -> bool:
+    """Check if a PyArrow struct data type represents a FILE value.
+
+    The check is strict: the struct has exactly the fields of :attr:`FileType.FIELDS` in order,
+    with the types of the Arrow layout of FILE, all nullable, and the ``uri`` field is tagged.
+    """
+    import pyarrow.types as types
+
+    assert types.is_struct(at)
+
+    if at.num_fields != len(FileType.FIELDS) or [f.name for f in at] != list(FileType.FIELDS):
+        return False
+    if not all(f.nullable for f in at):
+        return False
+    uri = at.field("uri")
+    if uri.metadata is None or uri.metadata.get(_ARROW_FILE_TAG_KEY) != _ARROW_FILE_TAG_VAL:
+        return False
+
+    def is_string_like(t: "pa.DataType") -> bool:
+        return (
+            types.is_string(t)
+            or types.is_large_string(t)
+            or (hasattr(types, "is_string_view") and types.is_string_view(t))
+        )
+
+    def is_binary_like(t: "pa.DataType") -> bool:
+        return (
+            types.is_binary(t)
+            or types.is_large_binary(t)
+            or (hasattr(types, "is_binary_view") and types.is_binary_view(t))
+        )
+
+    return (
+        is_string_like(uri.type)
+        and types.is_int64(at.field("offset").type)
+        and types.is_int64(at.field("size").type)
+        and is_string_like(at.field("content_type").type)
+        and is_string_like(at.field("checksum").type)
+        and is_binary_like(at.field("inline").type)
+    )
+
+
+def _file_ref_mode(at: "pa.DataType") -> FileTypeMode:
+    """The mode of a FILE struct, from the ``file_mode`` tag of its ``uri`` field."""
+    mode = at.field("uri").metadata.get(_ARROW_FILE_MODE_KEY)
+    if mode is not None:
+        for m in FileTypeMode:
+            if m.value.encode("utf-8") == mode:
+                return m
+    return FileTypeMode.UNKNOWN
 
 
 def from_arrow_type(
@@ -494,6 +588,8 @@ def from_arrow_type(
                 return GeographyType("ANY")
             else:
                 return GeographyType(srid)
+        elif is_file_ref(at):
+            return FileType(_file_ref_mode(at))
         return StructType(
             [
                 StructField(
@@ -1356,6 +1452,42 @@ def _create_converter_to_pandas(
 
             return convert_geometry
 
+        elif isinstance(dt, FileType):
+
+            def to_int(value: Any) -> Optional[int]:
+                # Without integer_object_nulls, pandas gives an int64 field that has nulls as a
+                # float: 5.0 for 5, and None for null. toPandas does not set the option, and the
+                # worker sets it only on PyArrow 13 and later.
+                return None if value is None else int(value)
+
+            def convert_file_ref(value: Any) -> Any:
+                if value is None:
+                    return None
+                if isinstance(value, FileRef):
+                    return value
+                if (
+                    isinstance(value, dict)
+                    and "uri" in value
+                    and (value["uri"] is None or isinstance(value["uri"], str))
+                ):
+                    return FileRef(
+                        value["uri"],
+                        to_int(value.get("offset")),
+                        to_int(value.get("size")),
+                        value.get("content_type"),
+                        value.get("checksum"),
+                        value.get("inline"),
+                    )
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                    messageParameters={
+                        "expected": "FileRef or dict with 'uri'",
+                        "actualType": type(value).__name__,
+                    },
+                )
+
+            return convert_file_ref
+
         else:
             return None
 
@@ -1673,6 +1805,31 @@ def _create_converter_from_pandas(
                 return {"srid": value.srid, "wkb": value.wkb}
 
             return convert_geometry
+
+        elif isinstance(dt, FileType):
+
+            def convert_file_ref(value: Any) -> Any:
+                # Arrow struct builder accepts a dict keyed by field name. The outer
+                # wrapper (`pser.apply(... if x is not None else None)`) handles bulk None
+                # filtering, but be defensive here too in case the wrapper hands us
+                # something unexpected: a stray None, an already-converted dict, or
+                # anything else. Mirrors the symmetry of `_create_converter_to_pandas`
+                # for FILE.
+                if value is None:
+                    return None
+                if isinstance(value, dict):
+                    return value
+                if isinstance(value, FileRef):
+                    return _file_ref_dict(value)
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                    messageParameters={
+                        "expected": "FileRef or dict with 'uri'",
+                        "actualType": type(value).__name__,
+                    },
+                )
+
+            return convert_file_ref
 
         return None
 

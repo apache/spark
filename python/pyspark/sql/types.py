@@ -118,6 +118,7 @@ __all__ = [
     "GeometryType",
     "FileType",
     "FileTypeMode",
+    "FileRef",
 ]
 
 
@@ -2225,8 +2226,15 @@ class FileType(DataType):
     Notes
     -----
     FILE is behind the ``spark.sql.fileType.enabled`` preview flag (disabled by default); while it
-    is off, DDL, casts and tables holding FILE raise an error. FILE values are not supported in
-    PySpark yet: they cannot be created, collected or converted to Arrow.
+    is off, DDL, casts and tables holding FILE raise an error.
+
+    A FILE value is a :class:`FileRef` in Python, physically a struct with six fields: ``uri``,
+    ``offset``, ``size``, ``content_type``, ``checksum`` and ``inline``. Python functions that
+    work on Arrow data directly, such as ``arrow_udf`` and ``mapInArrow``, see a FILE value
+    as that struct, with no :class:`FileRef` wrapper. The Arrow struct of a FILE tags its ``uri``
+    field with the metadata ``file`` (``"true"``) and ``file_mode`` (``"external"`` or
+    ``"unknown"``), and a function must return a struct with the same fields and the tags of the
+    FILE type that it declares.
 
     Examples
     --------
@@ -2249,6 +2257,10 @@ class FileType(DataType):
             )
         self.mode = mode
 
+    # Physical field names, matching ``org.apache.spark.sql.types.FileType.FIELDS`` on the JVM.
+    # Single source of truth for the Python-side conversion code.
+    FIELDS = ("uri", "offset", "size", "content_type", "checksum", "inline")
+
     @classmethod
     def external(cls) -> "FileType":
         """Returns an external :class:`FileType`."""
@@ -2266,6 +2278,68 @@ class FileType(DataType):
         if self.mode == FileTypeMode.EXTERNAL:
             return "FileType(FileTypeMode.EXTERNAL)"
         return "FileType()"
+
+    def needConversion(self) -> bool:
+        return True
+
+    def fromInternal(self, obj: Any) -> Optional["FileRef"]:
+        if obj is None:
+            return None
+        if isinstance(obj, FileRef):
+            return obj
+        # The pickle / StructType path sends a 6-element tuple or Row (positional).
+        # The Arrow path sends a dict keyed by field name. Accept both. Either may carry a null
+        # uri: a FILE value can store its bytes inline instead of naming a file.
+        if isinstance(obj, dict):
+            if "uri" not in obj:
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.MISSING_URI_KEY",
+                    messageParameters={},
+                )
+            uri = obj["uri"]
+            if uri is not None and not isinstance(uri, str):
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.URI_NOT_STRING",
+                    messageParameters={"actualType": type(uri).__name__},
+                )
+            return FileRef(
+                uri,
+                obj.get("offset"),
+                obj.get("size"),
+                obj.get("content_type"),
+                obj.get("checksum"),
+                obj.get("inline"),
+            )
+        if len(obj) != len(FileType.FIELDS):
+            raise PySparkValueError(
+                errorClass="MALFORMED_FILE_REF.WRONG_ARITY",
+                messageParameters={
+                    "expected": str(len(FileType.FIELDS)),
+                    "actual": str(len(obj)),
+                },
+            )
+        if obj[0] is not None and not isinstance(obj[0], str):
+            raise PySparkValueError(
+                errorClass="MALFORMED_FILE_REF.URI_NOT_STRING",
+                messageParameters={"actualType": type(obj[0]).__name__},
+            )
+        return FileRef(obj[0], obj[1], obj[2], obj[3], obj[4], obj[5])
+
+    def toInternal(self, obj: Any) -> Any:
+        # Returns a positional tuple so the JVM Python-UDF return path
+        # (`EvaluatePython.makeFromJavaDefault` for FileType) can match the
+        # `c.getClass.isArray` branch. pyrolite encodes Python tuples as Java
+        # `Object[]` but Python dicts as `HashMap`, which would silently null out.
+        # Connect's `LocalDataToArrowConversion` builds the dict shape itself for
+        # pyarrow, so it does not depend on this method.
+        if obj is None:
+            return None
+        if not isinstance(obj, FileRef):
+            raise PySparkValueError(
+                errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                messageParameters={"expected": "FileRef", "actualType": type(obj).__name__},
+            )
+        return (obj.uri, obj.offset, obj.size, obj.content_type, obj.checksum, obj._inline)
 
 
 class UserDefinedType(DataType):
@@ -2468,6 +2542,102 @@ class VariantVal:
         """
         value, metadata = VariantUtils.parse_json(json_str)
         return VariantVal(value, metadata)
+
+
+class FileRef:
+    """
+    A class to represent a FILE reference value in Python. Mirrors the Java class
+    ``org.apache.spark.sql.types.FileRef``.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    uri : str or None
+        The opaque URI to the file, or ``None`` when the value does not name one. A valid FILE
+        value without a ``uri`` stores its bytes inline; one with neither is invalid, and is
+        rejected when it is converted to a FILE value in Spark.
+    offset : int, optional
+        The start of the referenced byte range.
+    size : int, optional
+        The size of the file in bytes.
+    content_type : str, optional
+        The MIME/content type of the file.
+    checksum : str, optional
+        An algorithm-tagged integrity token for the file, e.g. ``"ETAG:<etag>"``.
+
+    Examples
+    --------
+    >>> from pyspark.sql.types import FileRef
+    >>> ref = FileRef("s3://bucket/a.pdf", 0, 1024, "application/pdf", "ETAG:etag1")
+    >>> ref.uri
+    's3://bucket/a.pdf'
+    >>> ref.size
+    1024
+    """
+
+    def __init__(
+        self,
+        uri: Optional[str],
+        offset: Optional[int] = None,
+        size: Optional[int] = None,
+        content_type: Optional[str] = None,
+        checksum: Optional[str] = None,
+        _inline: Optional[bytes] = None,
+    ):
+        if uri is not None and not isinstance(uri, str):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "uri",
+                    "expected_type": "str or None",
+                    "arg_type": type(uri).__name__,
+                },
+            )
+        self.uri = uri
+        self.offset = offset
+        self.size = size
+        self.content_type = content_type
+        self.checksum = checksum
+        # Internal: the bytes of the file, when the value stores them instead of naming a file.
+        self._inline = _inline
+
+    def __repr__(self) -> str:
+        # Omit _inline, which can be large or binary; __eq__ and __hash__ still use it.
+        return "FileRef(%r, %r, %r, %r, %r)" % (
+            self.uri,
+            self.offset,
+            self.size,
+            self.content_type,
+            self.checksum,
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, FileRef):
+            return NotImplemented
+        return (
+            self.uri == other.uri
+            and self.offset == other.offset
+            and self.size == other.size
+            and self.content_type == other.content_type
+            and self.checksum == other.checksum
+            and self._inline == other._inline
+        )
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.uri,
+                self.offset,
+                self.size,
+                self.content_type,
+                self.checksum,
+                self._inline,
+            )
+        )
 
 
 class Geography:
@@ -3648,6 +3818,7 @@ _acceptable_types = {
     StructType: (tuple, list, dict),
     GeometryType: (Geometry,),
     GeographyType: (Geography,),
+    FileType: (FileRef,),
     VariantType: (
         bool,
         int,

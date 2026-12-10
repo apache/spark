@@ -94,6 +94,8 @@ from pyspark.sql.types import (
     CharType,
     DataType,
     DayTimeIntervalType,
+    FileRef,
+    FileType,
     MapType,
     Row,
     StringType,
@@ -671,6 +673,15 @@ class SparkSession:
                     )
                     for t in data.dtypes
                 ]
+                # FileRef-typed pandas columns surface as `dtype=object`. Without an explicit
+                # schema, PyArrow inference fails on FileRef. Detect FileRef-bearing columns
+                # and infer FileType() (UNKNOWN mode) so the converter and arrow type machinery
+                # picks them up. Pass an explicit schema for another mode.
+                for i, (_, series) in enumerate(data.items()):
+                    if spark_types[i] is None and len(series) > 0:
+                        first = next((v for v in series if v is not None), None)
+                        if isinstance(first, FileRef):
+                            spark_types[i] = FileType()
 
             safecheck = configs["spark.sql.execution.pandas.convertToArrowArraySafely"]
 
