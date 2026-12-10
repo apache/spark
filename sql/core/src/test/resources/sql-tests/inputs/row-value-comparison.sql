@@ -100,12 +100,20 @@ FROM row_values ORDER BY id;
 SELECT id, (id, 0) < (100000000000000000000, 0), (0, id) > (0, -100000000000000000000)
 FROM range(1) GROUP BY ROLLUP(id) ORDER BY id;
 
--- The equality of a leading pair is coerced like the ordering, here comparing strings.
+-- Every row value comparison coerces a pair as its ordering does, here comparing strings, so
+-- exactly one of <, = and > holds for the same rows. A scalar = compares them as timestamps.
 SET spark.sql.ansi.enabled=false;
 SET spark.sql.legacy.typeCoercion.datetimeToString.enabled=true;
 SELECT ('2024-01-02', 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
   ('2024-01-02', 1) > (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
   '2024-01-02' < CAST('2024-01-02' AS TIMESTAMP_LTZ);
+SELECT ('2024-01-02', 0) = (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 0) <> (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 0) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 0) > (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  (0, CAST('2024-01-02' AS TIMESTAMP_LTZ)) = (0, '2024-01-02'),
+  (0, CAST('2024-01-02' AS TIMESTAMP_LTZ)) > (0, '2024-01-02'),
+  '2024-01-02' = CAST('2024-01-02' AS TIMESTAMP_LTZ);
 RESET spark.sql.legacy.typeCoercion.datetimeToString.enabled;
 RESET spark.sql.ansi.enabled;
 

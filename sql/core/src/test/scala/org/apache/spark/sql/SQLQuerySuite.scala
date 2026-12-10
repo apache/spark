@@ -5841,6 +5841,13 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
               "(IF(rand() < 2, '2024-01-02', ''), 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)"),
             Row(true, false, true) :: Nil,
             checkToRDD = false)
+          // = and <> coerce the pair as the orderings do, so they agree with them.
+          QueryTest.checkAnswer(
+            sql("SELECT ('2024-01-02', 0) = (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 0) <> (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 0) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)"),
+            Row(false, true, true) :: Nil,
+            checkToRDD = false)
         }
       }
     }

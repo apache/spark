@@ -21,7 +21,8 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.types.{BooleanType, DataType, IntegralType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegralType, StringType, TimestampLTZNanosType, TimestampType}
 
 /**
  * A comparison (`=`, `<>`, `<`, `<=`, `>` or `>=`) between two row value constructors of the same
@@ -34,10 +35,10 @@ import org.apache.spark.sql.types.{BooleanType, DataType, IntegralType}
  * `IF(a < x, TRUE, IF(NOT a > x, b < y, NOT a > x))`, which gives the same result, NULL included:
  * a NULL field makes both `a < x` and `a > x` NULL. A leading pair counts as equal when neither
  * strict comparison holds, rather than when `a = x` does, so both of its tests are coerced as
- * orderings: `=` can coerce a pair to another type, such as a string and a timestamp. Only the
- * predicate of IF is always evaluated, and it reads each field once, so subexpression elimination
- * does not evaluate a field early that an enclosing AND or OR operand guards, such as `10 / x` in
- * `x = 0 OR (10 / x, b) < (5, 1)`.
+ * orderings, and `=` and `<>` coerce each pair as the orderings do (see [[fieldEquality]]).
+ * Only the predicate of IF is always evaluated, and it reads each field once, so subexpression
+ * elimination does not evaluate a field early that an enclosing AND or OR operand guards, such as
+ * `10 / x` in `x = 0 OR (10 / x, b) < (5, 1)`.
  *
  * The IF form reads every field but the last more than once, and two reads of a nondeterministic
  * field can disagree. So when such a field is nondeterministic, `comparison` reads the fields
@@ -96,7 +97,35 @@ object RowValueComparison {
   val isNullFunctionName = "row_value_is_null"
   val isNotNullFunctionName = "row_value_is_not_null"
 
+  /** The internal function the parser uses for each pair of fields of `=` and `<>`. */
+  val fieldEqualityFunctionName = "row_value_field_eq"
+
   val symbols: Set[String] = Set("=", "<>") ++ orderingFunctionNames.keySet
+
+  /**
+   * `l = r` for a pair of row value fields, coerced as an ordering of the pair is, so that every
+   * row value comparison of two rows agrees on each pair. With ANSI off and
+   * `spark.sql.legacy.typeCoercion.datetimeToString.enabled`, a scalar `=` compares a string and a
+   * TIMESTAMP_LTZ as timestamps, but `<` compares them as strings (see
+   * `StringPromotionTypeCoercion`), so `('2024-01-02', 0)` would be both equal to and less than
+   * `(CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)`. Here that pair is compared as strings.
+   */
+  def fieldEquality(l: Expression, r: Expression): Expression = {
+    val conf = SQLConf.get
+    def isLtz(dataType: DataType): Boolean =
+      dataType == TimestampType || dataType.isInstanceOf[TimestampLTZNanosType]
+    def asString(timestamp: Expression, stringType: StringType): Expression =
+      Cast(timestamp, stringType, Option(conf.sessionLocalTimeZone))
+    if (conf.ansiEnabled || !conf.castDatetimeToString) {
+      EqualTo(l, r)
+    } else {
+      (l.dataType, r.dataType) match {
+        case (s: StringType, t) if isLtz(t) => EqualTo(l, asString(r, s))
+        case (t, s: StringType) if isLtz(t) => EqualTo(asString(l, s), r)
+        case _ => EqualTo(l, r)
+      }
+    }
+  }
 
   /** Builds `row_value_lt` and its siblings, whose arguments are the fields of both rows. */
   def fromFunctionArguments(symbol: String, fields: Seq[Expression]): RowValueComparison = {
@@ -114,7 +143,8 @@ object RowValueComparison {
         s"Row value comparison needs two rows of one degree, got $left and $right.")
     }
     def equal(leftFields: Seq[Expression], rightFields: Seq[Expression]): Expression =
-      leftFields.zip(rightFields).map { case (l, r) => EqualTo(l, r) }.reduce[Expression](And(_, _))
+      leftFields.zip(rightFields).map { case (l, r) => fieldEquality(l, r) }
+        .reduce[Expression](And(_, _))
     val comparison = symbol match {
       case "=" => equal(left, right)
       case "<>" => Not(equal(left, right))

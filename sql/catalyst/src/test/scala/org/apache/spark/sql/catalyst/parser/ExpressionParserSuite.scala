@@ -601,13 +601,16 @@ class ExpressionParserSuite extends AnalysisTest {
   }
 
   test("row value comparisons compare field by field") {
-    def ordering(name: String, fields: Expression*): Expression =
+    def internal(name: String, fields: Expression*): Expression =
       UnresolvedFunction(Seq(name), fields, isDistinct = false, isInternal = true)
-    assertEqual("(a, b) = (x, y)", $"a" === $"x" && $"b" === $"y")
-    assertEqual("(a, b) == (x, y)", $"a" === $"x" && $"b" === $"y")
-    assertEqual("(a, b) <> (x, y)", !($"a" === $"x" && $"b" === $"y"))
-    assertEqual("(a, b) != (x, y)", !($"a" === $"x" && $"b" === $"y"))
-    assertEqual("(a, b, c) = (x, y, z)", $"a" === $"x" && $"b" === $"y" && $"c" === $"z")
+    def ordering(name: String, fields: Expression*): Expression = internal(name, fields: _*)
+    // Each pair of `=` and `<>` is compared once its fields are resolved.
+    def eq(l: Expression, r: Expression): Expression = internal("row_value_field_eq", l, r)
+    assertEqual("(a, b) = (x, y)", eq($"a", $"x") && eq($"b", $"y"))
+    assertEqual("(a, b) == (x, y)", eq($"a", $"x") && eq($"b", $"y"))
+    assertEqual("(a, b) <> (x, y)", !(eq($"a", $"x") && eq($"b", $"y")))
+    assertEqual("(a, b) != (x, y)", !(eq($"a", $"x") && eq($"b", $"y")))
+    assertEqual("(a, b, c) = (x, y, z)", eq($"a", $"x") && eq($"b", $"y") && eq($"c", $"z"))
     assertEqual("(a, b) < (x, y)", ordering("row_value_lt", $"a", $"b", $"x", $"y"))
     assertEqual("(a, b) <= (x, y)", ordering("row_value_le", $"a", $"b", $"x", $"y"))
     assertEqual("(a, b) > (x, y)", ordering("row_value_gt", $"a", $"b", $"x", $"y"))
@@ -615,11 +618,11 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("(a, b, c) < (x, y, z)",
       ordering("row_value_lt", $"a", $"b", $"c", $"x", $"y", $"z"))
     // Aliases and redundant parentheses do not hide a row value constructor.
-    assertEqual("(a AS p, b AS q) = (x, y)", $"a" === $"x" && $"b" === $"y")
-    assertEqual("((a, b)) = (((x, y)))", $"a" === $"x" && $"b" === $"y")
+    assertEqual("(a AS p, b AS q) = (x, y)", eq($"a", $"x") && eq($"b", $"y"))
+    assertEqual("((a, b)) = (((x, y)))", eq($"a", $"x") && eq($"b", $"y"))
     // The inner fields of a nested row value are compared as structs.
     assertEqual("((a, b), c) = ((x, y), z)",
-      CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y")) && $"c" === $"z")
+      eq(CreateStruct(Seq($"a", $"b")), CreateStruct(Seq($"x", $"y"))) && eq($"c", $"z"))
 
     // Null-safe equality, different degrees, star fields and STRUCT-typed values compare structs.
     assertEqual("(a, b) <=> (x, y)",

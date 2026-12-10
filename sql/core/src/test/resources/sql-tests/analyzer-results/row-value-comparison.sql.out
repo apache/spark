@@ -506,6 +506,19 @@ Project [((2024-01-02, 1) < (cast(2024-01-02 as timestamp), 0)) AS ((2024-01-02,
 
 
 -- !query
+SELECT ('2024-01-02', 0) = (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 0) <> (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 0) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 0) > (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  (0, CAST('2024-01-02' AS TIMESTAMP_LTZ)) = (0, '2024-01-02'),
+  (0, CAST('2024-01-02' AS TIMESTAMP_LTZ)) > (0, '2024-01-02'),
+  '2024-01-02' = CAST('2024-01-02' AS TIMESTAMP_LTZ)
+-- !query analysis
+Project [((2024-01-02 = cast(cast(2024-01-02 as timestamp) as string)) AND (0 = 0)) AS ((2024-01-02 = CAST(2024-01-02 AS TIMESTAMP)) AND (0 = 0))#x, NOT ((2024-01-02 = cast(cast(2024-01-02 as timestamp) as string)) AND (0 = 0)) AS (NOT ((2024-01-02 = CAST(2024-01-02 AS TIMESTAMP)) AND (0 = 0)))#x, ((2024-01-02, 0) < (cast(2024-01-02 as timestamp), 0)) AS ((2024-01-02, 0) < (CAST(2024-01-02 AS TIMESTAMP), 0))#x, ((2024-01-02, 0) > (cast(2024-01-02 as timestamp), 0)) AS ((2024-01-02, 0) > (CAST(2024-01-02 AS TIMESTAMP), 0))#x, ((0 = 0) AND (cast(cast(2024-01-02 as timestamp) as string) = 2024-01-02)) AS ((0 = 0) AND (CAST(2024-01-02 AS TIMESTAMP) = 2024-01-02))#x, ((0, cast(2024-01-02 as timestamp)) > (0, 2024-01-02)) AS ((0, CAST(2024-01-02 AS TIMESTAMP)) > (0, 2024-01-02))#x, (cast(2024-01-02 as timestamp) = cast(2024-01-02 as timestamp)) AS (2024-01-02 = CAST(2024-01-02 AS TIMESTAMP))#x]
++- OneRowRelation
+
+
+-- !query
 RESET spark.sql.legacy.typeCoercion.datetimeToString.enabled
 -- !query analysis
 ResetCommand spark.sql.legacy.typeCoercion.datetimeToString.enabled

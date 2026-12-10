@@ -3940,9 +3940,14 @@ class AstBuilder extends DataTypeAstBuilder
     def ordering(symbol: String): Expression = UnresolvedFunction(
       Seq(RowValueComparison.orderingFunctionNames(symbol)), left ++ right, isDistinct = false,
       isInternal = true)
+    // Each pair is compared once its fields are resolved, so that it is coerced as an ordering of
+    // the pair would be (see RowValueComparison.fieldEquality).
+    def equal(l: Expression, r: Expression): Expression = UnresolvedFunction(
+      Seq(RowValueComparison.fieldEqualityFunctionName), Seq(l, r), isDistinct = false,
+      isInternal = true)
     operator match {
       case SqlBaseParser.EQ =>
-        left.zip(right).map { case (l, r) => EqualTo(l, r) }.reduce[Expression](And(_, _))
+        left.zip(right).map { case (l, r) => equal(l, r) }.reduce[Expression](And(_, _))
       case SqlBaseParser.NEQ | SqlBaseParser.NEQJ =>
         Not(compareRowValues(left, SqlBaseParser.EQ, right))
       case SqlBaseParser.LT => ordering("<")

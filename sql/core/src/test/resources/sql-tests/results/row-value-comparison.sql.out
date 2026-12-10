@@ -503,6 +503,20 @@ true	false	true
 
 
 -- !query
+SELECT ('2024-01-02', 0) = (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 0) <> (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 0) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 0) > (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  (0, CAST('2024-01-02' AS TIMESTAMP_LTZ)) = (0, '2024-01-02'),
+  (0, CAST('2024-01-02' AS TIMESTAMP_LTZ)) > (0, '2024-01-02'),
+  '2024-01-02' = CAST('2024-01-02' AS TIMESTAMP_LTZ)
+-- !query schema
+struct<((2024-01-02 = CAST(2024-01-02 AS TIMESTAMP)) AND (0 = 0)):boolean,(NOT ((2024-01-02 = CAST(2024-01-02 AS TIMESTAMP)) AND (0 = 0))):boolean,((2024-01-02, 0) < (CAST(2024-01-02 AS TIMESTAMP), 0)):boolean,((2024-01-02, 0) > (CAST(2024-01-02 AS TIMESTAMP), 0)):boolean,((0 = 0) AND (CAST(2024-01-02 AS TIMESTAMP) = 2024-01-02)):boolean,((0, CAST(2024-01-02 AS TIMESTAMP)) > (0, 2024-01-02)):boolean,(2024-01-02 = CAST(2024-01-02 AS TIMESTAMP)):boolean>
+-- !query output
+false	true	true	false	false	true	true
+
+
+-- !query
 RESET spark.sql.legacy.typeCoercion.datetimeToString.enabled
 -- !query schema
 struct<>

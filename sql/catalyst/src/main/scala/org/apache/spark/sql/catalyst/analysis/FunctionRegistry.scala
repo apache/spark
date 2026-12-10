@@ -1276,7 +1276,8 @@ object FunctionRegistry {
 
   /**
    * The parser compares row value constructors with these, e.g. `(a, b) < (x, y)` is
-   * `row_value_lt(a, b, x, y)`, and `(t.*, c) = (x, y, z)` is
+   * `row_value_lt(a, b, x, y)`, `(a, b) = (x, y)` is
+   * `row_value_field_eq(a, x) AND row_value_field_eq(b, y)`, and `(t.*, c) = (x, y, z)` is
    * `row_values_compare('=', (t.*, c), (x, y, z))` once the star is expanded.
    */
   private def registerRowValueComparisons(): Unit = {
@@ -1297,6 +1298,11 @@ object FunctionRegistry {
       case arguments =>
         throw QueryCompilationErrors.wrongNumArgsError(
           compareRowsFunctionName, Seq(3), arguments.length)
+    })
+    register(fieldEqualityFunctionName, {
+      case Seq(left, right) => fieldEquality(left, right)
+      case arguments => throw QueryCompilationErrors.wrongNumArgsError(
+        fieldEqualityFunctionName, Seq(2), arguments.length)
     })
     Seq(isNullFunctionName -> true, isNotNullFunctionName -> false).foreach {
       case (name, isNull) =>
