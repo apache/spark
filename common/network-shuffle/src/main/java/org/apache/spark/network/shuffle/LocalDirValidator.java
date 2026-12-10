@@ -19,6 +19,7 @@ package org.apache.spark.network.shuffle;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -39,7 +40,8 @@ import org.apache.spark.internal.MDC;
  * neither be a root nor contain one. When app scoping is required, it must also be within the
  * registering application's own directory (the {@code appId} must appear as a path segment). When
  * no roots are configured there is nothing to contain the entries against and they are accepted.
- * An empty array is always allowed.
+ * When roots are configured but none can be canonicalized, null and every non-empty localDirs array
+ * are rejected. An empty array is always allowed.
  *
  * The block resolver also applies it to executors reloaded from its state store.
  */
@@ -49,20 +51,49 @@ class LocalDirValidator {
   /** A validator without configured roots, which accepts every local dir. */
   static final LocalDirValidator ACCEPT_ALL = new LocalDirValidator(null, false);
 
+  private final boolean hasConfiguredRoots;
   private final List<Path> allowedLocalDirRoots;
   private final boolean requireAppScopedLocalDirs;
 
   LocalDirValidator(String[] allowedLocalDirs, boolean requireAppScopedLocalDirs) {
-    this.allowedLocalDirRoots = canonicalizeRoots(allowedLocalDirs);
+    boolean configured = false;
+    List<Path> roots = new ArrayList<>();
+    if (allowedLocalDirs != null) {
+      for (String root : allowedLocalDirs) {
+        if (root == null || root.isEmpty()) {
+          continue;
+        }
+        configured = true;
+        try {
+          roots.add(new File(root).getCanonicalFile().toPath());
+        } catch (IOException | InvalidPathException e) {
+          logger.warn("Ignoring local dir root that could not be canonicalized: {}",
+            e, MDC.of(LogKeys.PATH, root));
+        }
+      }
+    }
+    if (configured && roots.isEmpty()) {
+      logger.error("None of the configured local dir roots could be canonicalized; " +
+        "rejecting all non-empty executor localDirs");
+    }
+    this.hasConfiguredRoots = configured;
+    this.allowedLocalDirRoots = roots;
     this.requireAppScopedLocalDirs = requireAppScopedLocalDirs;
   }
 
   void validate(String[] localDirs, String appId) {
-    if (allowedLocalDirRoots.isEmpty()) {
+    if (!hasConfiguredRoots) {
       return;
     }
     if (localDirs == null) {
       throw new IllegalArgumentException("localDirs must not be null");
+    }
+    if (localDirs.length == 0) {
+      return;
+    }
+    if (allowedLocalDirRoots.isEmpty()) {
+      throw new IllegalArgumentException(
+        "No configured local directories could be canonicalized; rejecting localDirs");
     }
     for (String localDir : localDirs) {
       if (localDir == null || localDir.isEmpty()) {
@@ -104,23 +135,5 @@ class LocalDirValidator {
       }
     }
     return false;
-  }
-
-  private static List<Path> canonicalizeRoots(String[] allowedLocalDirs) {
-    List<Path> roots = new ArrayList<>();
-    if (allowedLocalDirs != null) {
-      for (String root : allowedLocalDirs) {
-        if (root == null || root.isEmpty()) {
-          continue;
-        }
-        try {
-          roots.add(new File(root).getCanonicalFile().toPath());
-        } catch (IOException e) {
-          logger.warn("Ignoring local dir root that could not be canonicalized: {}",
-            MDC.of(LogKeys.PATH, root));
-        }
-      }
-    }
-    return roots;
   }
 }
