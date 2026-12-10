@@ -95,12 +95,11 @@ object UnsupportedOperationChecker extends Logging {
       p: LogicalPlan, outputMode: OutputMode): Option[UnsafeUpstreamOperator] = p match {
     case f: FlatMapGroupsWithState
         if f.isStreaming && f.timeout == GroupStateTimeout.EventTimeTimeout =>
-      // mapGroupsWithState always runs in Update mode.
       val api = if (f.isMapGroupsWithState) "mapGroupsWithState" else "flatMapGroupsWithState"
-      Some(withEventTimeTimeout(api, f.outputMode))
+      Some(withEventTimeTimeout(api))
     case f: FlatMapGroupsInPandasWithState
         if f.isStreaming && f.timeout == GroupStateTimeout.EventTimeTimeout =>
-      Some(withEventTimeTimeout("applyInPandasWithState", f.outputMode))
+      Some(withEventTimeTimeout("applyInPandasWithState"))
     case a: Aggregate if a.isStreaming && outputMode != InternalOutputModes.Append =>
       Some(emittingUpdates(isDistinct = false, outputMode))
     // Since the Distinct node will be replaced to Aggregate in the optimizer rule
@@ -112,26 +111,14 @@ object UnsupportedOperationChecker extends Logging {
     case _ => None
   }
 
-  /**
-   * @param api the operator with an event time timeout
-   * @param operatorOutputMode the output mode of the operator, not of the query
-   */
-  private def withEventTimeTimeout(
-      api: String, operatorOutputMode: OutputMode): UnsafeUpstreamOperator = {
-    if (operatorOutputMode == InternalOutputModes.Update) {
-      UnsafeUpstreamOperator(
-        s"$api in Update mode with an event time timeout",
-        "It can emit a row for a key again in every trigger, and rows older than the " +
-          "watermark, which the downstream operator can take as new rows or drop as late.",
-        "use transformWithState in Append mode with an event time column instead")
-    } else {
-      UnsafeUpstreamOperator(
-        s"$api with an event time timeout",
-        "It can emit rows older than the watermark, which the downstream operator can drop " +
-          "as late.",
-        "use transformWithState with an event time column instead")
-    }
-  }
+  // Spark cannot check what the user function emits, in any output mode of the operator, so
+  // the cause does not depend on that mode.
+  private def withEventTimeTimeout(api: String): UnsafeUpstreamOperator =
+    UnsafeUpstreamOperator(
+      s"$api with an event time timeout",
+      "Its function can emit rows older than the watermark, or a row for a key again in a " +
+        "later trigger, which the downstream operator can drop as late or take as new rows.",
+      "use transformWithState with an event time column instead")
 
   private def emittingUpdates(
       isDistinct: Boolean, outputMode: OutputMode): UnsafeUpstreamOperator = {
@@ -169,10 +156,11 @@ object UnsupportedOperationChecker extends Logging {
   /**
    * Checks for chained stateful operators that can return wrong results: a stateful operator
    * after an aggregation or distinct in Update or Complete output mode, whose re-emitted rows
-   * it takes as new rows, or after an operator with an event time timeout, which can emit rows
-   * older than the watermark that it can drop as late and, in Update mode, can also re-emit
-   * rows for a key. Such a query always fails, unless all streaming unsupported-operation
-   * checks are turned off with `spark.sql.streaming.unsupportedOperationCheck`.
+   * it takes as new rows, or after an operator with an event time timeout, whose user function
+   * can emit rows older than the watermark, which it can drop as late, or a row for a key again,
+   * which it takes as a new row. Spark cannot check what such a function emits, in any output
+   * mode. Such a query always fails, unless all streaming unsupported-operation checks are
+   * turned off with `spark.sql.streaming.unsupportedOperationCheck`.
    *
    * The retired config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` used to
    * turn this check into a warning. Do not reintroduce a way to skip this check.

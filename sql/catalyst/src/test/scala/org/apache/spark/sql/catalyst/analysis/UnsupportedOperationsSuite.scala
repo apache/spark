@@ -1134,11 +1134,10 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     val eventTimeTimeoutPandas = FlatMapGroupsInPandasWithState(att, Seq(att), Seq(att),
       new StructType(), Append, GroupStateTimeout.EventTimeTimeout(), streamRelation)
     val reEmits = "emits rows again in later triggers"
-    val lateRows = "rows older than the watermark"
+    val functionCause = "Its function can emit rows older than the watermark, or a row for a " +
+      "key again in a later trigger"
     val appendOutputMode = "To fix the query, run the query in Append output mode."
     val tws = "To fix the query, use transformWithState with an event time column instead."
-    val twsAppend = "To fix the query, use transformWithState in Append mode with an event " +
-      "time column instead."
     // (plan, output mode, upstream operator, phrases of the cause and the fix)
     val cases = Seq(
       (Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation)), Update,
@@ -1152,16 +1151,14 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         Aggregate(Seq(attributeWithWatermark), aggExprs("c"), streamRelation)), Update,
         "a streaming aggregation in Update output mode", Seq(reEmits, appendOutputMode)),
       (Aggregate(Nil, aggExprs("c"), eventTimeTimeoutFmgws(isMapGroupsWithState = false, Append)),
-        Append, "flatMapGroupsWithState with an event time timeout", Seq(lateRows, tws)),
+        Append, "flatMapGroupsWithState with an event time timeout", Seq(functionCause, tws)),
       (Aggregate(Nil, aggExprs("c"), eventTimeTimeoutPandas), Append,
-        "applyInPandasWithState with an event time timeout", Seq(lateRows, tws)),
+        "applyInPandasWithState with an event time timeout", Seq(functionCause, tws)),
       (Aggregate(Nil, aggExprs("c"), eventTimeTimeoutFmgws(isMapGroupsWithState = true, Update)),
-        Update, "mapGroupsWithState in Update mode with an event time timeout",
-        Seq("a row for a key again in every trigger", lateRows, twsAppend)),
+        Update, "mapGroupsWithState with an event time timeout", Seq(functionCause, tws)),
       (Deduplicate(Seq(attributeWithWatermark),
         eventTimeTimeoutFmgws(isMapGroupsWithState = false, Update)), Update,
-        "flatMapGroupsWithState in Update mode with an event time timeout",
-        Seq("a row for a key again in every trigger", lateRows, twsAppend)))
+        "flatMapGroupsWithState with an event time timeout", Seq(functionCause, tws)))
     cases.foreach { case (plan, outputMode, upstream, phrases) =>
       val e = intercept[AnalysisException] {
         UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit(
@@ -1172,13 +1169,15 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       phrases.foreach(phrase => assert(e.message.contains(phrase), e.message))
       assert(e.message.contains("see the entry for SPARK-62617 in the Structured Streaming " +
         "migration guide"), e.message)
-      Seq("checkCorrectness", "global watermark", "programming guide")
+      // Spark cannot check what a user function emits, so no output mode avoids the cause.
+      Seq("checkCorrectness", "global watermark", "programming guide", "in Update mode",
+        "every trigger")
         .foreach(phrase => assert(!e.message.contains(phrase), e.message))
     }
   }
 
-  // The Append mode replacement that the migration guide suggests for flatMapGroupsWithState
-  // in Update mode passes the other checks when the query also runs in Append output mode.
+  // flatMapGroupsWithState in Append mode with a processing time timeout, which the migration
+  // guide suggests, passes the other checks only when the query also runs in Append output mode.
   assertSupportedInStreamingPlan(
     "flatMapGroupsWithState(Append) with processing time timeout followed by dedup " +
       "(with event-time) in Append mode",

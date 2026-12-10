@@ -147,10 +147,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     Complete mode, both emit every row at each trigger. The downstream operator takes each emitted
     row as a new row, and can also drop rows older than the watermark as late.
   - `flatMapGroupsWithState`, `mapGroupsWithState` or `applyInPandasWithState` with an event time
-    timeout. It can emit rows older than the watermark, which the downstream operator can drop as
-    late. `mapGroupsWithState`, which always runs in Update mode, and `flatMapGroupsWithState` or
-    `applyInPandasWithState` in Update mode can also emit a row for a key again in every trigger in
-    which the key gets new rows, and the downstream operator takes each emitted row as a new row.
+    timeout. Its user function can emit rows with event times older than the watermark, which the
+    downstream operator can drop as late, and it can emit a row for a key again in a later trigger,
+    which the downstream operator takes as a new row. This holds in any output mode of the operator:
+    Spark cannot check what the function emits.
 
   A `distinct` here is a SQL `SELECT DISTINCT` or `UNION`. The Dataset method `distinct()` is an
   alias for `dropDuplicates()`, which emits each row only once, and does not count as such an
@@ -166,16 +166,17 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     streaming aggregation and `distinct` must group by a column that has a watermark,
     `mapGroupsWithState` must be replaced with `flatMapGroupsWithState` in Append mode, streaming
     data cannot be sorted, and a real-time trigger cannot be used.
-  - For an event time timeout, use `transformWithState` with an event time column instead. If the
-    operator runs in Update mode, use `transformWithState` in Append mode, or, if the logic does not
-    need event time, use `flatMapGroupsWithState` (in place of `mapGroupsWithState`) or
-    `applyInPandasWithState` in Append mode with a processing time timeout or no timeout, so that it
-    emits each row once. Then run the query in Append output mode if it has no streaming aggregation
-    or `distinct`.
+  - For an event time timeout, use `transformWithState` with an event time column instead. It fails
+    the query when its function emits a row older than the watermark. If the logic does not need
+    event time, use a processing time timeout or no timeout instead, replace `mapGroupsWithState`,
+    whose output rows are updates, with `flatMapGroupsWithState` in Append mode, and run the query
+    in Append output mode if it has no streaming aggregation or `distinct`. Either way, Spark cannot
+    check what the function emits: make it emit each row once, and never with an event time older
+    than the watermark.
   - In all cases, you can instead run the downstream stateful operator in a separate query that
     reads the output of the upstream operator from a sink. After an aggregation or `distinct` in
-    Update or Complete output mode, or an operator in Update mode, that query reads a row again each
-    time it is written, so it must handle updated rows.
+    Update or Complete output mode, or a function that emits a row for a key again, that query reads
+    a row again each time it is written, so it must handle updated rows.
 
   A rewrite that adds, removes or replaces a stateful operator must start from a new checkpoint
   location. (See [SPARK-62617](https://issues.apache.org/jira/browse/SPARK-62617) for more details.)
