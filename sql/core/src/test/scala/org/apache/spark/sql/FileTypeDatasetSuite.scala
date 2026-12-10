@@ -20,7 +20,7 @@ package org.apache.spark.sql
 import scala.beans.BeanProperty
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.{SparkConf, SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.{SparkConf, SparkRuntimeException}
 import org.apache.spark.sql.connector.catalog.InMemoryCatalog
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -98,18 +98,14 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
     assert(df.collect().map(_.getFile(0)).toSeq === Seq(f2))
   }
 
-  test("aggregates that hash a FILE value fail with an error that names FILE") {
+  test("aggregates that hash a FILE value fail at analysis, also over null values") {
     val df = Seq(FileRecord(1, f1, Nil), FileRecord(2, f2, Nil)).toDF().repartition(2)
+    val nulls = Seq(FileRecord(1, null, Nil), FileRecord(2, null, Nil)).toDF().repartition(2)
     Seq("approx_count_distinct(file)", "count(DISTINCT file)").foreach { agg =>
-      val e = intercept[Exception](df.selectExpr(agg).collect())
-      val causes = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq
-      assert(causes.exists {
-        case u: SparkUnsupportedOperationException => u.getCondition == "UNSUPPORTED_DATATYPE"
-        case _ => false
-      }, s"$agg: $e")
-      // Null FILE values hash to the seed, so these aggregates still run over them.
-      val nulls = Seq(FileRecord(1, null, Nil), FileRecord(2, null, Nil)).toDF().repartition(2)
-      checkAnswer(nulls.selectExpr(agg), Row(0L))
+      Seq(df, nulls).foreach { input =>
+        val e = intercept[AnalysisException](input.selectExpr(agg).collect())
+        assert(e.getCondition === "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE", s"$agg: $e")
+      }
     }
   }
 

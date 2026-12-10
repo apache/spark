@@ -116,7 +116,9 @@ case class RowDataSourceScanExec(
     rdd: RDD[InternalRow],
     @transient relation: BaseRelation,
     @transient stream: Option[SparkDataStream],
-    tableIdentifier: Option[TableIdentifier])
+    tableIdentifier: Option[TableIdentifier],
+    // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
+    normalization: Option[CharVarcharReadNormalization] = None)
   extends DataSourceScanExec with InputRDDCodegen {
 
   override lazy val metrics: Map[String, SQLMetric] = {
@@ -141,23 +143,47 @@ case class RowDataSourceScanExec(
     })
   }
 
+  // The rows of `rdd` with their CHAR/VARCHAR values normalized, see `normalization`. The
+  // projection is not thread-safe, so it is created per partition.
+  private lazy val normalizedRdd: RDD[InternalRow] = normalization match {
+    case Some(norm) =>
+      val scanOutput = output
+      rdd.mapPartitionsWithIndexInternal { (index, iter) =>
+        val projection = norm.rowProjection(scanOutput)
+        projection.initialize(index)
+        iter.map(row => projection(row): InternalRow)
+      }
+    case None => rdd
+  }
+
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
 
-    rdd.mapPartitionsWithIndexInternal { (index, iter) =>
-      val proj = UnsafeProjection.create(schema)
-      proj.initialize(index)
-      iter.map( r => {
-        numOutputRows += 1
-        proj(r)
-      })
+    // The projection of the normalization returns UnsafeRows already.
+    if (normalization.isDefined) {
+      normalizedRdd.mapPartitionsInternal { iter =>
+        iter.map { r =>
+          numOutputRows += 1
+          r
+        }
+      }
+    } else {
+      normalizedRdd.mapPartitionsWithIndexInternal { (index, iter) =>
+        val proj = UnsafeProjection.create(schema)
+        proj.initialize(index)
+        iter.map( r => {
+          numOutputRows += 1
+          proj(r)
+        })
+      }
     }
   }
 
-  // Input can be InternalRow, has to be turned into UnsafeRows.
-  override protected val createUnsafeProjection: Boolean = true
+  // Input can be InternalRow, has to be turned into UnsafeRows, unless the normalization
+  // returns UnsafeRows already.
+  override protected val createUnsafeProjection: Boolean = normalization.isEmpty
 
-  override def inputRDD: RDD[InternalRow] = rdd
+  override def inputRDD: RDD[InternalRow] = normalizedRdd
 
   private def seqToString(seq: Seq[Any]): String = seq.mkString("[", ", ", "]")
 
@@ -205,6 +231,11 @@ case class RowDataSourceScanExec(
 
     Map("ReadSchema" -> requiredSchema.catalogString,
       "PushedFilters" -> pushedFilters) ++
+      // Only for a scan that normalizes CHAR/VARCHAR values, which has no projection to show it.
+      normalization.map { norm =>
+        "ReadSideNormalization" ->
+          s"${norm.mode}(${norm.columns.map(column => output(column.ordinal).name).mkString(", ")})"
+      } ++
       pushedDownOperators.aggregation.fold(Map[String, String]()) { v =>
         Map("PushedAggregates" -> seqToString(
           v.aggregateExpressions.map(_.describe()).toImmutableArraySeq),
