@@ -72,18 +72,18 @@ private[sql] object WriteOutputResolution {
         readGenerationExpr)
     }
     val (projection, autoFilledGenCols) = resolveOutput(StoredExpressionText.parse)
-    val cleanedTable = v2Write.table match {
+    val rebuiltTable = v2Write.table match {
       case r: DataSourceV2Relation =>
         val cleaned = r.output.map(CharVarcharUtils.cleanAttrMetadata)
         val newOutput = GeneratedColumn.markAutoFilledGeneratedColumns(cleaned, autoFilledGenCols)
-        if (newOutput != r.output) {
+        if (projection != v2Write.query || newOutput != r.output) {
           val cleanedRelation = r.copy(output = newOutput)
           cleanedRelation.copyTagsFrom(r)
-          cleanedRelation
+          Some(cleanedRelation)
         } else {
-          r
+          None
         }
-      case other => other
+      case _ => None
     }
     if (projection != v2Write.query) {
       v2Write
@@ -93,11 +93,9 @@ private[sql] object WriteOutputResolution {
           generationExpressions,
           resolveOutput(StoredExpressionText.parseWithSessionAnsi)._1,
           analyze))
-        .withNewTable(cleanedTable)
-    } else if (cleanedTable ne v2Write.table) {
-      v2Write.withNewTable(cleanedTable)
+        .withNewTable(rebuiltTable.getOrElse(v2Write.table))
     } else {
-      v2Write
+      rebuiltTable.map(v2Write.withNewTable).getOrElse(v2Write)
     }
   }
 
