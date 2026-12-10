@@ -159,18 +159,20 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
     }
   }
 
-  // Builds one buffer, accounted as ObjectAggregationIterator does: the accounted bytes plus the
-  // empty buffer the aggregate starts from, which accounting leaves out.
+  // Builds `buffers` buffers of one aggregate, accounted as ObjectAggregationIterator does: the
+  // accounted bytes plus the empty buffers the aggregate starts from, which accounting leaves out.
+  // The baseline is what the buffers retain together, so a box they share counts once.
   private def check[T <: AnyRef](
       name: String,
       agg: TypedImperativeAggregate[T] with BufferSizeAccountedAggregate,
-      floor: Double)(build: (TypedImperativeAggregate[T], T) => T): Unit = {
+      floor: Double,
+      buffers: Int = 1)(build: (TypedImperativeAggregate[T], T) => T): Unit = {
     val size = new AccountedSize
     agg.startBufferAccounting(size)
-    val buffer = build(agg, agg.createAggregationBuffer())
+    val built = Array.fill[AnyRef](buffers)(build(agg, agg.createAggregationBuffer()))
     agg.stopBufferAccounting()
-    val accounted = size.bytes + JvmLayout.retained(agg.createAggregationBuffer())
-    val baseline = JvmLayout.retained(buffer)
+    val accounted = size.bytes + buffers * JvmLayout.retained(agg.createAggregationBuffer())
+    val baseline = JvmLayout.retained(built) - JvmLayout.retained(new Array[AnyRef](buffers))
     val ratio = accounted.toDouble / baseline
     logInfo(f"$name: accounted $accounted, baseline $baseline, ratio $ratio%.3f")
     assert(ratio <= 1.0, s"$name: accounted $accounted > baseline $baseline")
@@ -487,6 +489,37 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
     }
   }
 
+  test("SPARK-62487: boxes the JVM caches count 0, at both ends of the cache") {
+    // Integer, Short and Long.valueOf return one shared box for each value from -128 to 127,
+    // which the baseline counts once. The values cycle through both ends of the cache and 0, so
+    // counting a box for each, or for those at one end only, exceeds it. 8192 values fill the
+    // list's capacity, which accounting doesn't see: the floor applies to them too. A set holds
+    // each value once, as the baseline counts it, so a check takes 1000 sets together.
+    val cachedValues = Seq(-128, 0, 127)
+    for ((dataType, box) <- Seq[(DataType, Int => Any)](
+        (IntegerType, i => i),
+        (DateType, i => i),
+        (ShortType, i => i.toShort),
+        (LongType, i => i.toLong))) {
+      val values = (0 until 8192).map(i => box(cachedValues(i % cachedValues.length)))
+      check(s"cached $dataType, copied", collectList(dataType), primitiveFloor) {
+        update(_, _, values)
+      }
+      check(s"cached $dataType, 512 partials x 16", collectList(dataType), primitiveFloor) {
+        mergePartials(_, _, values.grouped(16).toSeq)
+      }
+      check(s"cached $dataType, 1000 sets, copied", collectSet(dataType), primitiveFloor,
+          buffers = 1000) {
+        update(_, _, cachedValues.map(box))
+      }
+      // The first partial goes into the empty buffer with ++=, the second value by value.
+      check(s"cached $dataType, 1000 sets of 2 partials", collectSet(dataType), primitiveFloor,
+          buffers = 1000) {
+        mergePartials(_, _, Seq(Seq(box(-128), box(0)), Seq(box(0), box(127))))
+      }
+    }
+  }
+
   test("SPARK-62487: binary values a user-defined function returns count 0, fresh ones too") {
     // A UDF can return one cached object for many rows, so the binary values it returns count
     // 0 even when each row's is new: only the buffer itself (its slots) is counted, which keeps
@@ -743,7 +776,8 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
 
   // The simple names of the concrete DataType classes in org.apache.spark.sql.types, on every
   // classpath entry that has the package. A user-defined type is named UserDefinedType, and a
-  // subclass of StringType StringType: values of those are of their sqlType, or strings.
+  // subclass of StringType other than CharType and VarcharType is named StringType: values of
+  // those are of their sqlType, or strings.
   private def concreteDataTypeClasses(): Set[String] = {
     val pkg = "org/apache/spark/sql/types/"
     val loader = classOf[DataType].getClassLoader

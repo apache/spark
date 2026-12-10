@@ -54,15 +54,17 @@ import org.apache.spark.util.{SizeEstimator, Utils}
  *    doesn't copy (boxed numbers, decimals, binary, variants, intervals, nanosecond timestamps),
  *    at any depth: other rows may reference the same objects (see [[BufferValueSharing]]).
  *  - Containers: an ArrayBuffer's slot for each value beyond its first 16 (its spare capacity is
- *    not counted), and a hash set's node and 4/3 table slots for each value it adds beyond its
- *    initial table, which is the least that adding with `+=` or `add` leaves. While accounting,
- *    collect_set merges into a non-empty buffer with `add`, so that it counts each value the set
- *    adds: Scala 2.13's `++=` of a mutable.HashSet sizes the table for the added set alone and
- *    doesn't grow it as it adds. Into an empty buffer, where every value is new, it merges with
- *    `++=`, which sizes the table for all of them (at least 4/3 slots per value), and counts each
- *    value in one pass. The empty buffer itself is not counted.
+ *    not counted), and a hash set's node for each value it adds (Scala 2.13's mutable.HashSet has
+ *    one per value) and, for each value it adds beyond its first 14 (see `setAddedBytes`), 4/3
+ *    table slots, the least table per value that adding with `+=` or `add` leaves. While
+ *    accounting, collect_set merges into a non-empty buffer with `add`, so that it counts each
+ *    value the set adds: Scala 2.13's `++=` of a mutable.HashSet sizes the table for the added set
+ *    alone and doesn't grow it as it adds. Into an empty buffer, where every value is new, it
+ *    merges with `++=`, which sizes the table for all of them (at least 4/3 slots per value), and
+ *    counts each value in one pass. The empty buffer itself is not counted.
  *  - It fails open: once sizing a value throws, that value and every later one count 0, and the
- *    aggregation goes on unaffected.
+ *    aggregation goes on unaffected. A collect_list merge sizes the partial buffer in one call, so
+ *    there the whole partial counts 0, its slots and the values before the failing one included.
  */
 private[sql] final class BufferElementSizer(
     valueType: DataType,
@@ -312,8 +314,9 @@ private[sql] object BufferElementSizer extends Logging {
 
   private[aggregate] def logSizingFailure(e: Throwable): Unit = {
     if (sizingFailureLogged.compareAndSet(false, true)) {
-      logWarning(log"Buffer size accounting failed to size a value: the value and the later " +
-        log"values of its aggregate in the task count 0. Logged once per JVM.", e)
+      logWarning(log"Buffer size accounting failed to size a value: the value (or, in a " +
+        log"collect_list merge, its whole partial buffer) and the later values of its " +
+        log"aggregate in the task count 0. Logged once per JVM.", e)
     }
   }
 

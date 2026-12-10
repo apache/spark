@@ -431,10 +431,6 @@ object SizeEstimator extends Logging {
     layout
   }
 
-  /** The size of an array of class `arrayClass` and `length` elements. */
-  private[spark] def arraySize(arrayClass: Class[_], length: Long): Long =
-    arrayLayout(arrayClass).size(length)
-
   /** The size of an object reference: 4 with compressed oops, else 8. */
   private[spark] lazy val referenceSize: Long = arrayLayout(classOf[Array[AnyRef]]).indexScale
 

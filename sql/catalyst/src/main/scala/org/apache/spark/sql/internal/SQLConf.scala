@@ -5111,7 +5111,8 @@ object SQLConf {
         "those. With any other part (a literal, a user-defined function, array_repeat, " +
         "arithmetic or any other function), which can return one object for many rows or array " +
         "slots, they count 0. A value the accounting fails to size counts 0, as does every " +
-        "later value of its aggregate in the task; the query is unaffected. Strings, " +
+        "later value of its aggregate in the task and, in a collect_list merge, the whole " +
+        "partial buffer that holds it; the query is unaffected. Strings, " +
         "geometry and geography values (other than those such deeply nested structs, arrays " +
         "and maps hold), the binary, double and float values that collect_set " +
         "keeps directly (it copies them or boxes their bits), the grouping keys and, in Final " +

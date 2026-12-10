@@ -123,14 +123,13 @@ class SizeEstimatorLayoutSuite extends SparkFunSuite {
           (classOf[Array[Int]], () => new Array[Int](length)),
           (classOf[Array[Long]], () => new Array[Long](length)),
           (classOf[Array[AnyRef]], () => new Array[AnyRef](length)))) {
-        val (helper, real) =
-          (SizeEstimator.arraySize(arrayClass, length), JvmAllocation.bytesPerAllocation(make))
-        assert(helper == real, s"${arrayClass.getName} of $length: arraySize $helper, real $real")
+        val (helper, real) = (SizeEstimator.arrayLayout(arrayClass).size(length),
+          JvmAllocation.bytesPerAllocation(make))
+        assert(helper == real, s"${arrayClass.getName} of $length: size $helper, real $real")
       }
     }
-    val pointers = SizeEstimator.arraySize(classOf[Array[AnyRef]], 64) -
-      SizeEstimator.arraySize(classOf[Array[AnyRef]], 0)
-    assert(SizeEstimator.referenceSize * 64 == pointers)
+    val references = SizeEstimator.arrayLayout(classOf[Array[AnyRef]])
+    assert(SizeEstimator.referenceSize * 64 == references.size(64) - references.size(0))
     assert(SizeEstimator.referenceSize == (if (compressedOops) 4 else 8))
   }
 

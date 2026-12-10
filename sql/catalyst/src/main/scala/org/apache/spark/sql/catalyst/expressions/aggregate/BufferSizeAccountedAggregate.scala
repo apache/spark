@@ -51,7 +51,8 @@ private[sql] final class AccountedSize {
  * phase.
  *
  * Accounting never fails a query: a value it fails to size counts 0, as does every later value of
- * the instance (see [[BufferElementSizer]]).
+ * the instance, and a collect_list merge that meets such a value counts its whole partial buffer
+ * as 0 (see [[BufferElementSizer]]).
  */
 private[sql] trait BufferSizeAccountedAggregate {
   // Both are task-local: set on the executor's own copy of the aggregate, never serialized.
