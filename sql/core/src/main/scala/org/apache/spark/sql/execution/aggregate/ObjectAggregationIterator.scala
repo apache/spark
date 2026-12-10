@@ -62,9 +62,10 @@ class ObjectAggregationIterator(
 
   private[this] var aggBufferIterator: Iterator[AggregationBufferEntry] = _
 
-  // Remember spill data size of this task before execute this operator so that we can
-  // figure out how many bytes we spilled for this operator.
-  private val spillSizeBefore = TaskContext.get().taskMetrics().memoryBytesSpilled
+  // Set only when falling back to sort-based aggregation. Their spill sizes are this operator's
+  // own spills, reported as the `spill size` metric.
+  private[this] var initialSorter: UnsafeKVExternalSorter = _
+  private[this] var sortBasedAggregationStore: SortBasedAggregator = _
 
   // Hacking the aggregation mode to call AggregateFunction.merge to merge two aggregation buffers
   private val mergeAggregationBuffers: (InternalRow, InternalRow) => Unit = {
@@ -87,8 +88,11 @@ class ObjectAggregationIterator(
   processInputs()
 
   TaskContext.get().addTaskCompletionListener[Unit](_ => {
-    // At the end of the task, update the task's spill size.
-    spillSize.set(TaskContext.get().taskMetrics().memoryBytesSpilled - spillSizeBefore)
+    // At the end of the task, report only this operator's spills, so that a spill of another
+    // operator in the same task is not reported as this aggregation's spill size.
+    val initialSorterSpill = Option(initialSorter).map(_.getSpillSize).getOrElse(0L)
+    val inputSorterSpill = Option(sortBasedAggregationStore).map(_.spillSize).getOrElse(0L)
+    spillSize.set(initialSorterSpill + inputSorterSpill)
   })
 
   override final def hasNext: Boolean = {
@@ -155,10 +159,6 @@ class ObjectAggregationIterator(
     val groupingSchema = DataTypeUtils.fromAttributes(groupingExpressions.map(_.toAttribute))
     val hashMap = ObjectAggregationMap.create(groupingSchema)
 
-    // If in-memory map is unable to stores all aggregation buffer, fallback to sort-based
-    // aggregation backed by sorted physical storage.
-    var sortBasedAggregationStore: SortBasedAggregator = null
-
     if (groupingExpressions.isEmpty) {
       // If there is no grouping expressions, we can just reuse the same buffer over and over again.
       val groupingKey = groupingProjection.apply(null)
@@ -191,11 +191,10 @@ class ObjectAggregationIterator(
       }
 
       if (sortBased) {
-        val sortIteratorFromHashMap = hashMap
-          .dumpToExternalSorter(groupingAttributes, aggregateFunctions.toImmutableArraySeq)
-          .sortedIterator()
+        initialSorter = hashMap.dumpToExternalSorter(
+          groupingAttributes, aggregateFunctions.toImmutableArraySeq)
         sortBasedAggregationStore = new SortBasedAggregator(
-          sortIteratorFromHashMap,
+          initialSorter.sortedIterator(),
           DataTypeUtils.fromAttributes(originalInputAttributes),
           DataTypeUtils.fromAttributes(groupingAttributes),
           processRow,
@@ -247,6 +246,9 @@ class SortBasedAggregator(
   def addInput(groupingKey: UnsafeRow, inputRow: UnsafeRow): Unit = {
     inputSorter.insertKV(groupingKey, inputRow)
   }
+
+  /** Total bytes this aggregator has spilled to disk. */
+  def spillSize: Long = inputSorter.getSpillSize
 
   /**
    * Returns a destructive iterator of AggregationBufferEntry.
