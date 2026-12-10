@@ -17,6 +17,10 @@
 
 package org.apache.spark.internal.config
 
+import scala.jdk.CollectionConverters._
+
+import org.apache.spark.SparkIllegalArgumentException
+
 // ====================================================================================
 //                      The guideline for naming configurations
 // ====================================================================================
@@ -257,7 +261,14 @@ private[spark] class FallbackConfigEntry[T] (
     prependedKey,
     prependSeparator,
     alternatives,
-    fallback.valueConverter,
+    // The converter of the fallback names the fallback's key in its errors, but the value it
+    // converts here is the one of this key.
+    s => try fallback.valueConverter(s) catch {
+      case e: SparkIllegalArgumentException
+          if e.getMessageParameters.get("confName") == fallback.key =>
+        throw new SparkIllegalArgumentException(
+          e.getCondition, e.getMessageParameters.asScala.toMap.updated("confName", key))
+    },
     fallback.stringConverter,
     doc,
     isPublic,
