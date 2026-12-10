@@ -17,15 +17,18 @@
 
 package org.apache.spark.sql.execution.streaming.operators.stateful.join
 
+import java.util.Locale
+
 import scala.reflect.ClassTag
+import scala.util.Try
 
 import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ZippedPartitionsBaseRDD, ZippedPartitionsPartition}
 import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, Literal, PredicateHelper, TimestampAddInterval}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, Literal, PredicateHelper, TimestampAdd, TimestampAddInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
-import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MILLIS, MICROS_PER_MINUTE, MICROS_PER_SECOND}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, WatermarkSupport}
@@ -171,7 +174,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       eventTimeWatermarkForEviction: Option[Long],
       allowMultipleEventTimeColumns: Boolean,
       inexactTermsAsExact: Boolean,
-      seesThroughUnixTimeFunctions: Boolean): (Option[Long], Option[Long]) = {
+      seesThroughUnixTimeFunctions: Boolean,
+      accountsForKeyShift: Boolean): (Option[Long], Option[Long]) = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -187,12 +191,24 @@ object StreamingSymmetricHashJoinHelper extends Logging {
 
     def getOneSideStateWatermark(
         oneSideInputAttributes: Seq[Attribute],
-        otherSideInputAttributes: Seq[Attribute]): Option[Long] = {
+        otherSideInputAttributes: Seq[Attribute],
+        oneSideKeys: Seq[Expression]): Option[Long] = {
       val isWatermarkDefinedOnInput = oneSideInputAttributes.exists(_.metadata.contains(delayKey))
       val isWatermarkDefinedOnJoinKey = joinKeyOrdinalForWatermark.isDefined
 
       if (isWatermarkDefinedOnJoinKey) { // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
-        eventTimeWatermarkForEviction
+        // Eviction removes a row once its key is at or below the watermark. When the key is the
+        // event time shifted forward, the state still holds rows with the event time down to
+        // the watermark minus the shift, and the join can still emit them.
+        val shiftMicros = if (accountsForKeyShift) {
+          forwardShiftOfEventTimeMicros(
+            oneSideKeys(joinKeyOrdinalForWatermark.get), oneSideInputAttributes)
+        } else {
+          None
+        }
+        // Rounded up to whole milliseconds, so that the reported watermark stays a lower bound.
+        val shiftMillis = shiftMicros.map(micros => -Math.floorDiv(-micros, MICROS_PER_MILLIS))
+        eventTimeWatermarkForEviction.map(_ - shiftMillis.getOrElse(0L))
       } else if (isWatermarkDefinedOnInput) { // case 2 in the StreamingSymmetricHashJoinExec docs
         StreamingJoinHelper.getStateValueWatermark(
           attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
@@ -206,10 +222,56 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       }
     }
 
-    val leftStateWatermark = getOneSideStateWatermark(leftAttributes, rightAttributes)
-    val rightStateWatermark = getOneSideStateWatermark(rightAttributes, leftAttributes)
+    val leftStateWatermark = getOneSideStateWatermark(leftAttributes, rightAttributes, leftKeys)
+    val rightStateWatermark =
+      getOneSideStateWatermark(rightAttributes, leftAttributes, rightKeys)
 
     (leftStateWatermark, rightStateWatermark)
+  }
+
+  /**
+   * The length in microseconds by which `key` shifts an event time of `input` forward, when
+   * `key` is exactly that event time plus one constant of a fixed, positive length: a day-time
+   * interval, or a TIMESTAMPADD quantity in a unit up to HOUR. None for every other key, such as
+   * the event time itself, or a shift by months, by TIMESTAMPADD days or by a CalendarInterval.
+   */
+  private[join] def forwardShiftOfEventTimeMicros(
+      key: Expression,
+      input: Seq[Attribute]): Option[Long] = {
+    // The watermark comes from the input's output, not from the key's reference.
+    def isEventTime(e: Expression): Boolean = e match {
+      case a: Attribute => a.dataType == TimestampType &&
+        input.exists(i => i.semanticEquals(a) && i.metadata.contains(delayKey))
+      case _ => false
+    }
+    // A fresh copy, as ConstantFolding makes, keeps the state of a stateful expression unchanged.
+    // A constant that fails to evaluate gives no shift.
+    def constant(e: Expression): Option[Any] = if (e.foldable) {
+      Try(e.freshCopyIfContainsStatefulExpression().eval()).toOption.flatMap(Option(_))
+    } else {
+      None
+    }
+    val micros = key match {
+      case TimestampAddInterval(start, interval, _)
+          if isEventTime(start) && interval.dataType.isInstanceOf[DayTimeIntervalType] =>
+        constant(interval).collect { case m: Long => m }
+      case TimestampAdd(unit, quantity, start, _) if isEventTime(start) =>
+        val microsPerUnit = unit.toUpperCase(Locale.ROOT) match {
+          case "MICROSECOND" => Some(1L)
+          case "MILLISECOND" => Some(MICROS_PER_MILLIS)
+          case "SECOND" => Some(MICROS_PER_SECOND)
+          case "MINUTE" => Some(MICROS_PER_MINUTE)
+          case "HOUR" => Some(MICROS_PER_HOUR)
+          case _ => None
+        }
+        for {
+          perUnit <- microsPerUnit
+          q <- constant(quantity).collect { case q: Long => q }
+          m <- Try(Math.multiplyExact(q, perUnit)).toOption
+        } yield m
+      case _ => None
+    }
+    micros.filter(_ > 0)
   }
 
   /** Get the predicates defining the state watermarks for both sides of the join */

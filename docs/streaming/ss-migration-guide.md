@@ -88,6 +88,18 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   of 10 minutes. Queries restarted from checkpoints written by earlier Spark versions keep their
   previous behavior.
 
+- Since Spark 4.5, a stream-stream join that evicts its state by an equality on a watermarked
+  column reports a lower output watermark when one input's side of that equality is its own
+  event-time column shifted forward by a constant of fixed length: a day-time interval, or
+  `timestampadd` in a unit up to `HOUR`. With `leftTime = rightTime + INTERVAL 1 SECOND`, the join
+  keeps a right row until `rightTime + INTERVAL 1 SECOND` is at or below the watermark, so it can
+  still output right rows whose `rightTime` is up to one second below the watermark. Earlier
+  versions reported the watermark itself as the output watermark, so a later stateful operator,
+  such as a window aggregation on `rightTime`, dropped those joined rows as late. Now the output
+  watermark is the watermark minus the shift, so such an operator keeps those rows, and emits its
+  results later, by up to the shift. Queries restarted from checkpoints written by earlier Spark
+  versions keep their previous behavior.
+
 - Since Spark 4.5, a struct that `SELECT * EXCEPT` or the `|> DROP` pipe operator rebuilds when it
   excludes some of the struct's fields is NULL when the input struct is NULL, and is nullable
   whenever the input struct column is nullable, even if no input is NULL. Previously, it was a
