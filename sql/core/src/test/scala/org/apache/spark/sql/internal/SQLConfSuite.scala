@@ -361,7 +361,7 @@ class SQLConfSuite extends SharedSparkSession {
       },
       condition = "INVALID_CONF_VALUE.REQUIREMENT",
       parameters = Map(
-        "confName" -> "spark.sql.adaptive.shuffle.targetPostShuffleInputSize",
+        "confName" -> "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         "confValue" -> "-1024b",
         "confRequirement" -> "advisoryPartitionSizeInBytes must be positive")
     )
@@ -374,7 +374,7 @@ class SQLConfSuite extends SharedSparkSession {
       },
       condition = "INVALID_CONF_VALUE.TYPE_MISMATCH",
       parameters = Map(
-        "confName" -> "spark.sql.adaptive.shuffle.targetPostShuffleInputSize",
+        "confName" -> "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         "confValue" -> "90000000000g",
         "confType" -> s"bytes in ${ByteUnit.BYTE}")
     )
@@ -386,7 +386,7 @@ class SQLConfSuite extends SharedSparkSession {
       },
       condition = "INVALID_CONF_VALUE.TYPE_MISMATCH",
       parameters = Map(
-        "confName" -> "spark.sql.adaptive.shuffle.targetPostShuffleInputSize",
+        "confName" -> "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         "confValue" -> "-90000000000g",
         "confType" -> s"bytes in ${ByteUnit.BYTE}")
     )
@@ -693,8 +693,8 @@ class SQLConfSuite extends SharedSparkSession {
       val e = intercept[IllegalArgumentException] {
         withSQLConf(key -> value) {}
       }
-      // The value is checked by the fallback, so the error names its key.
-      assert(e.getMessage.contains(PYTHON_WORKER_IDLE_TIMEOUT_SECONDS.key))
+      // The value is checked by the fallback, but the error names the key that was set.
+      assert(e.getMessage.contains(key))
       assert(e.getMessage.contains(s"at most $maxSeconds seconds"))
     }
   }
