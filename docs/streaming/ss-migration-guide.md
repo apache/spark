@@ -137,6 +137,21 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   warning. To fix such a query by changing its join condition, start the fixed query from a new
   checkpoint, because the join's state stores its rows by the values of the equality's keys.
 
+- Since Spark 4.5, a stream-stream join with state format version 4
+  (`spark.sql.streaming.join.stateFormatVersion` set to 4) fails to restart with
+  `STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE` when its watermark changed in a way that orders
+  the state of an input differently: the watermark moved to another column of the input, was
+  added to an input, or moved into or out of the join keys. State format version 4 stores each
+  row under the value of the watermarked join key, else of the input's event time, else a random
+  bucket, so after such a change the restarted query looked up and evicted the stored rows by the
+  wrong values: it could miss matches, and an outer join could never emit a stored row with
+  NULLs. To run the changed query, start it from a new checkpoint. A change of the watermark
+  delay, a renamed watermarked column, and removing the watermark from an input whose unmatched
+  rows the join does not emit still restart. The check reads which columns carried a watermark
+  from the checkpoint's state schema, so it does not run when
+  `spark.sql.streaming.stateStore.stateSchemaCheck` is `false`, and it cannot tell a change that
+  was later reverted.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a watermark defined on a window column, such as

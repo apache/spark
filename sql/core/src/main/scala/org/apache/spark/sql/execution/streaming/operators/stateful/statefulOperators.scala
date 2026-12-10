@@ -1808,6 +1808,42 @@ trait SchemaValidationUtils extends Logging {
   // schema are nullable. If Avro encoding is used, we want to enforce nullability
   def getColFamilySchemas(shouldBeNullable: Boolean): Map[String, StateStoreColFamilySchema]
 
+  /**
+   * The state schema files that the operator metadata lists for `batchId`, oldest first, or none
+   * when the operator has no metadata yet.
+   */
+  def stateSchemaFilePathsFromMetadata(
+      hadoopConf: Configuration,
+      batchId: Long,
+      info: StatefulOperatorStateInfo,
+      operatorStateMetadataVersion: Int = 2,
+      isRealTimeMode: Boolean = false): List[Path] = {
+    val metadataPath = new Path(info.checkpointLocation, s"${info.operatorId}")
+    // RTM can leave metadata for an uncommitted attempt of the current batch, so only metadata
+    // from the previous committed batch is safe to use for schema validation.
+    val metadataBatchId = if (isRealTimeMode) batchId - 1 else batchId
+    val metadataReader = OperatorStateMetadataReader.createReader(
+      metadataPath, hadoopConf, operatorStateMetadataVersion, metadataBatchId)
+    val operatorStateMetadata = try {
+      metadataReader.read()
+    } catch {
+      // If this is the first time we are running the query, there will be no metadata
+      // and this error is expected. In this case, we return None.
+      case _: Exception if batchId == 0 =>
+        None
+    }
+
+    operatorStateMetadata match {
+      case Some(metadata) =>
+        metadata match {
+          case v2: OperatorStateMetadataV2 =>
+            v2.stateStoreInfo.head.stateSchemaFilePaths.map(new Path(_))
+          case _ => List.empty
+        }
+      case None => List.empty
+    }
+  }
+
   def validateAndWriteStateSchema(
       hadoopConf: Configuration,
       batchId: Long,
@@ -1825,30 +1861,8 @@ trait SchemaValidationUtils extends Logging {
     val newSchemas = getColFamilySchemas(usingAvro)
     val newStateSchemaFilePath =
       new Path(stateSchemaDir, s"${batchId}_${UUID.randomUUID().toString}")
-    val metadataPath = new Path(info.checkpointLocation, s"${info.operatorId}")
-    // RTM can leave metadata for an uncommitted attempt of the current batch, so only metadata
-    // from the previous committed batch is safe to use for schema validation.
-    val metadataBatchId = if (isRealTimeMode) batchId - 1 else batchId
-    val metadataReader = OperatorStateMetadataReader.createReader(
-      metadataPath, hadoopConf, operatorStateMetadataVersion, metadataBatchId)
-    val operatorStateMetadata = try {
-      metadataReader.read()
-    } catch {
-      // If this is the first time we are running the query, there will be no metadata
-      // and this error is expected. In this case, we return None.
-      case _: Exception if batchId == 0 =>
-        None
-    }
-
-    val oldStateSchemaFilePaths: List[Path] = operatorStateMetadata match {
-      case Some(metadata) =>
-        metadata match {
-          case v2: OperatorStateMetadataV2 =>
-            v2.stateStoreInfo.head.stateSchemaFilePaths.map(new Path(_))
-          case _ => List.empty
-        }
-      case None => List.empty
-    }
+    val oldStateSchemaFilePaths = stateSchemaFilePathsFromMetadata(
+      hadoopConf, batchId, info, operatorStateMetadataVersion, isRealTimeMode)
     // state schema file written here, writing the new schema list we passed here
     List(StateSchemaCompatibilityChecker.
       validateAndMaybeEvolveStateSchema(info, hadoopConf,

@@ -8767,6 +8767,12 @@
     ],
     "sqlState" : "55019"
   },
+  "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE" : {
+    "message" : [
+      "The checkpoint orders the state format version 4 state of the <side> input of the stream-stream join by <checkpointOrder>, but this query orders it by <queryOrder>, because the watermark or the join keys changed. The query would read and evict the stored rows by the wrong timestamps. Start the query from a new checkpoint."
+    ],
+    "sqlState" : "55019"
+  },
   "STREAMING_OUTPUT_MODE" : {
     "message" : [
       "Invalid streaming output mode: <outputMode>."

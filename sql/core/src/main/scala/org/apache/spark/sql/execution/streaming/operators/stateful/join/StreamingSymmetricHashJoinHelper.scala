@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, 
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLId
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.operators.stateful.WatermarkSupport.watermarkExpression
@@ -397,6 +398,69 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     } yield expr
 
     (keyCutoff, valueCutoff)
+  }
+
+  /**
+   * What state format version 4 orders the state of an input by. It stores each row of the input
+   * under a timestamp: the value of the watermarked join key, else of the input's event time,
+   * else a random bucket. It indexes the rows by that timestamp to evict them, and a probe of a
+   * time-interval join scans a range of them, so a restart must keep the order. Two orders are
+   * equal when they order the state the same way: `name` only appears in error messages.
+   */
+  sealed trait JoinStateOrder {
+    /** Describes the order in an error message. */
+    def sql: String
+  }
+
+  object JoinStateOrder {
+    /** By the watermarked join key at `keyOrdinal`. */
+    case class ByKey(keyOrdinal: Int)(val name: String) extends JoinStateOrder {
+      override def sql: String = s"the watermarked join key ${toSQLId(Seq(name))}"
+    }
+
+    /** By the event time, at `ordinal` of the input. */
+    case class ByEventTime(ordinal: Int)(val name: String) extends JoinStateOrder {
+      override def sql: String = s"the event time ${toSQLId(Seq(name))}"
+    }
+
+    /** By a random bucket, for an input with neither an event time nor a watermarked key. */
+    case object Unordered extends JoinStateOrder {
+      override def sql: String = "random buckets"
+    }
+
+    /**
+     * The orders of both inputs by the rule of state format version 4, from which columns of
+     * each input carry a watermark: as [[findJoinKeyOrdinalForWatermark]], the first join key
+     * that carries one, on the left input and then on the right, else the input's first column
+     * that carries one, else random buckets.
+     *
+     * @param leftColumns the name of each column of the left input, and whether it carries a
+     *                    watermark
+     * @param rightColumns the same for the right input
+     * @param leftKeyColumns for each join key of the left input, the ordinal of the column that
+     *                       it is, or None for a key that is not a column of the input
+     * @param rightKeyColumns the same for the right input
+     * @param keyNames the name of each join key, for error messages
+     */
+    def fromWatermarkedColumns(
+        leftColumns: Seq[(String, Boolean)],
+        rightColumns: Seq[(String, Boolean)],
+        leftKeyColumns: Seq[Option[Int]],
+        rightKeyColumns: Seq[Option[Int]],
+        keyNames: Seq[String]): (JoinStateOrder, JoinStateOrder) = {
+      def watermarkedKey(keyColumns: Seq[Option[Int]], columns: Seq[(String, Boolean)]) =
+        Some(keyColumns.indexWhere(_.exists(columns(_)._2))).filter(_ >= 0)
+      val keyOrdinal = watermarkedKey(leftKeyColumns, leftColumns)
+        .orElse(watermarkedKey(rightKeyColumns, rightColumns))
+      def order(columns: Seq[(String, Boolean)]): JoinStateOrder = keyOrdinal match {
+        case Some(ordinal) => ByKey(ordinal)(keyNames(ordinal))
+        case None => columns.indexWhere(_._2) match {
+          case -1 => Unordered
+          case ordinal => ByEventTime(ordinal)(columns(ordinal)._1)
+        }
+      }
+      (order(leftColumns), order(rightColumns))
+    }
   }
 
   private[join] def findJoinKeyOrdinalForWatermark(
