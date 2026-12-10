@@ -122,7 +122,9 @@ case class SizePerPartitionStorageFilters(
       case aggregate: BaseAggregateExec =>
         aggregate.transformExpressions {
           case b: BloomFilterAggregate =>
-            b.withNewChildren(BloomFilterAggregate.sized(b.child, numItems, numBits, fpp).children)
+            BloomFilterAggregate.sized(b.child, numItems, numBits, fpp).copy(
+              mutableAggBufferOffset = b.mutableAggBufferOffset,
+              inputAggBufferOffset = b.inputAggBufferOffset)
         }.withNewChildren(Seq(withSize(aggregate.child, numItems, numBits, fpp)))
       case other => other
     }
