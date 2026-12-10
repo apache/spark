@@ -25,7 +25,9 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReferences
 import org.apache.spark.sql.catalyst.expressions.aggregate.NoOp
+import org.apache.spark.sql.catalyst.util.LinearInterpolation
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
+import org.apache.spark.sql.types.DateType
 import org.apache.spark.util.ArrayImplicits._
 
 
@@ -734,15 +736,17 @@ final class UnboundedFollowingWindowFunctionFrame(
 /**
  * The frame of the INTERPOLATE window functions. It fills the NULL values of every INTERPOLATE
  * function of a window, in the window order. The window operator reads each partition once and
- * calls the frame for each row, and each INTERPOLATE_BFILL function reads the partition once more
- * with its own forward iterator, so a window with k BFILL functions reads each partition at most
- * 1 + k times.
+ * calls the frame for each row, and each INTERPOLATE_BFILL or INTERPOLATE_LINEAR function reads
+ * the partition once more with its own forward iterator, so a window with k BFILL or LINEAR
+ * functions reads each partition at most 1 + k times.
  *
  * A source is a row with a value and a non-NULL ORDER BY value. A NULL value gets the value of
- * the nearest source before it in the window order for INTERPOLATE_FFILL, and of the nearest
- * source after it for INTERPOLATE_BFILL, or NULL when there is none. A row with a NULL ORDER BY
- * value keeps its value. Each BFILL function has an iterator that only moves forward and finds
- * the next source, so each row is read a fixed number of times, also when the buffer has spilled.
+ * the nearest source before it in the window order for INTERPOLATE_FFILL, the value of the
+ * nearest source after it for INTERPOLATE_BFILL, and the value on the line between both for
+ * INTERPOLATE_LINEAR, see [[LinearInterpolation]]. It gets NULL when a source it needs does not
+ * exist. A row with a NULL ORDER BY value keeps its value. Each BFILL or LINEAR function has an
+ * iterator that only moves forward and finds the next source, so each row is read a fixed number
+ * of times, also when the buffer has spilled.
  *
  * @param target to write results to.
  * @param ordinal the position in `target` of the result of the first function.
@@ -760,35 +764,58 @@ final class InterpolateWindowFunctionFrame(
 
   private[this] val numFunctions = functions.length
   private[this] val isBfill = functions.map(_.isInstanceOf[InterpolateBFill])
+  private[this] val isLinear = functions.map(_.isInstanceOf[InterpolateLinear])
+  private[this] val timeIsDate = functions.map(_.order.head.dataType == DateType)
 
-  // For each function, 2 fields. The value, and whether the ORDER BY value is NULL.
-  private[this] def inputsOf(f: InterpolateFunction): Seq[Expression] =
-    Seq(f.child, IsNull(f.order.head))
-  /** The field of `inputsOf` that holds the value of the function at `slot`. */
-  private[this] def valueField(slot: Int): Int = 2 * slot
-  /** The field of `inputsOf` that says whether the ORDER BY value at `slot` is NULL. */
-  private[this] def orderIsNullField(slot: Int): Int = 2 * slot + 1
+  // For each function, the value and whether the ORDER BY value is NULL. A LINEAR function also
+  // has the ORDER BY value.
+  private[this] def inputsOf(function: InterpolateFunction): Seq[Expression] = {
+    val fields = Seq(function.child, IsNull(function.order.head))
+    if (function.isInstanceOf[InterpolateLinear]) fields :+ function.order.head else fields
+  }
+  // The first field of each function in the row projection. An ahead projection holds one
+  // function, whose fields start at 0.
+  private[this] val rowStart = functions.map(inputsOf(_).length).scanLeft(0)(_ + _).init
+  /** The field that holds the value of the function whose fields start at `start`. */
+  private[this] def valueField(start: Int): Int = start
+  /** The field that says whether the ORDER BY value of that function is NULL. */
+  private[this] def orderIsNullField(start: Int): Int = start + 1
+  /** The field that holds the ORDER BY value of that function, for LINEAR only. */
+  private[this] def timeField(start: Int): Int = start + 2
   private[this] def projection(fs: Seq[InterpolateFunction]): MutableProjection =
     newMutableProjection(fs.flatMap(inputsOf), inputSchema)
   private[this] val rowInputs = projection(functions.toImmutableArraySeq)
-  // Only BFILL functions read rows ahead, so only they get an ahead projection.
-  private[this] val aheadInputs = functions.map { f =>
-    if (f.isInstanceOf[InterpolateBFill]) projection(Seq(f)) else null
+  // Only BFILL and LINEAR functions read rows ahead, so only they get an ahead projection.
+  private[this] val aheadInputs = functions.map { function =>
+    if (function.isInstanceOf[InterpolateBFill] || function.isInstanceOf[InterpolateLinear]) {
+      projection(Seq(function))
+    } else {
+      null
+    }
   }
 
-  /** Whether the row is a source of the function at `slot` in `row`. */
-  private[this] def isSource(row: InternalRow, slot: Int): Boolean =
-    !row.isNullAt(valueField(slot)) && !row.getBoolean(orderIsNullField(slot))
+  /** Whether the row is a source of the function whose fields start at `start` in `row`. */
+  private[this] def isSource(row: InternalRow, start: Int): Boolean =
+    !row.isNullAt(valueField(start)) && !row.getBoolean(orderIsNullField(start))
+
+  /**
+   * The ORDER BY value of LINEAR function `i`, whose fields start at `start` in `row`, in days or
+   * microseconds.
+   */
+  private[this] def time(row: InternalRow, i: Int, start: Int): Long =
+    if (timeIsDate(i)) row.getInt(timeField(start)) else row.getLong(timeField(start))
 
   /** Rows of the partition currently being processed. */
   private[this] var input: ExternalAppendOnlyUnsafeRowArray = null
 
-  // For each FFILL function, the value of the last source so far.
+  // For each FFILL or LINEAR function, the value and the time of the last source so far.
   private[this] val previous = new Array[Any](numFunctions)
+  private[this] val previousTime = new Array[Long](numFunctions)
 
-  // For each BFILL function, the value of the first source after the current row, the index of
-  // its row, and the iterator that found it.
+  // For each BFILL or LINEAR function, the value and the time of the first source after the
+  // current row, the index of its row, and the iterator that found it.
   private[this] val next = new Array[Any](numFunctions)
+  private[this] val nextTime = new Array[Long](numFunctions)
   private[this] val nextSource = new Array[Int](numFunctions)
   private[this] val aheadIterators = new Array[Iterator[UnsafeRow]](numFunctions)
   private[this] val aheadIndex = new Array[Int](numFunctions)
@@ -844,8 +871,27 @@ final class InterpolateWindowFunctionFrame(
         aheadIndex(i) += 1
         if (isSource(inputs, 0)) {
           next(i) = InternalRow.copyValue(inputs.get(valueField(0), functions(i).dataType))
+          if (isLinear(i)) {
+            nextTime(i) = time(inputs, i, 0)
+          }
           nextSource(i) = aheadIndex(i) - 1
         }
+      }
+    }
+  }
+
+  /** The LINEAR value of function `i` at `time`, or NULL when a side has no source. */
+  private[this] def line(i: Int, index: Int, time: Long): Any = {
+    if (previous(i) == null) {
+      null
+    } else {
+      findNext(i, index)
+      if (next(i) == null) {
+        null
+      } else {
+        // The helper orders the two sources by time, so a DESC window gets the same line.
+        LinearInterpolation.interpolate(functions(i).dataType, previous(i), previousTime(i),
+          next(i), nextTime(i), time)
       }
     }
   }
@@ -854,16 +900,23 @@ final class InterpolateWindowFunctionFrame(
     val inputs = rowInputs(current)
     var i = 0
     while (i < numFunctions) {
-      val result = if (!inputs.isNullAt(valueField(i)) || inputs.getBoolean(orderIsNullField(i))) {
+      val start = rowStart(i)
+      val result = if (!inputs.isNullAt(valueField(start)) ||
+          inputs.getBoolean(orderIsNullField(start))) {
         // A row with a value or with a NULL ORDER BY value keeps its value.
-        val value = inputs.get(valueField(i), functions(i).dataType)
-        if (!isBfill(i) && isSource(inputs, i)) {
+        val value = inputs.get(valueField(start), functions(i).dataType)
+        if (!isBfill(i) && isSource(inputs, start)) {
           previous(i) = InternalRow.copyValue(value)
+          if (isLinear(i)) {
+            previousTime(i) = time(inputs, i, start)
+          }
         }
         value
       } else if (isBfill(i)) {
         findNext(i, index)
         next(i)
+      } else if (isLinear(i)) {
+        line(i, index, time(inputs, i, start))
       } else {
         previous(i)
       }

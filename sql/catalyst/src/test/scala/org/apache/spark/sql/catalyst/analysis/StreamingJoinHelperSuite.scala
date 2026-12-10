@@ -227,6 +227,50 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(!hasCalendarInterval(rightTime >= leftTime))
   }
 
+  test("SPARK-62839: the least and the most by which adding one constant moves a time") {
+    val time = AttributeReference("time", TimestampType)()
+    val quantity = AttributeReference("quantity", LongType)()
+    val hour = 3600L * 1000000L
+    def dayTime(micros: Long, zone: Option[String] = Some("America/Los_Angeles")): Expression =
+      TimestampAddInterval(time, Literal(micros, DayTimeIntervalType()), zone)
+    def calendar(months: Int, days: Int, micros: Long, zone: String): Expression =
+      TimestampAddInterval(time,
+        Literal(new CalendarInterval(months, days, micros), CalendarIntervalType), Some(zone))
+    import StreamingJoinHelper.constantTimeShiftMicros
+
+    // Exact lengths.
+    assert(constantTimeShiftMicros(dayTime(1000000L)) === Some((1000000L, 1000000L)))
+    assert(constantTimeShiftMicros(dayTime(-2 * hour)) === Some((-2 * hour, -2 * hour)))
+    assert(constantTimeShiftMicros(dayTime(MICROS_PER_DAY, Some("UTC"))) ===
+      Some((MICROS_PER_DAY, MICROS_PER_DAY)))
+    assert(constantTimeShiftMicros(calendar(0, 0, 1000000L, "America/Los_Angeles")) ===
+      Some((1000000L, 1000000L)))
+    assert(constantTimeShiftMicros(TimestampAdd("minute", Literal(2L), time)) ===
+      Some((120000000L, 120000000L)))
+    // Whole days in a zone whose offset changes, give or take its range of UTC offsets.
+    assert(constantTimeShiftMicros(dayTime(MICROS_PER_DAY)) ===
+      Some((MICROS_PER_DAY - hour, MICROS_PER_DAY + hour)))
+    assert(constantTimeShiftMicros(dayTime(36 * hour)) === Some((35 * hour, 37 * hour)))
+    assert(constantTimeShiftMicros(calendar(0, 1, hour, "America/Los_Angeles")) ===
+      Some((MICROS_PER_DAY, MICROS_PER_DAY + 2 * hour)))
+    // A zone that cannot be resolved counts as having every offset from -18 to +18 hours.
+    assert(constantTimeShiftMicros(dayTime(MICROS_PER_DAY, None)) ===
+      Some((MICROS_PER_DAY - 36 * hour, MICROS_PER_DAY + 36 * hour)))
+    // Not known: months, TIMESTAMPADD in DAY or a longer unit, a constant whose value is not
+    // known, and a shift beyond the range of microseconds.
+    assert(constantTimeShiftMicros(calendar(1, 0, 0L, "UTC")).isEmpty)
+    assert(constantTimeShiftMicros(
+      TimestampAddYMInterval(time, Literal(1, YearMonthIntervalType()))).isEmpty)
+    assert(constantTimeShiftMicros(TimestampAdd("DAY", Literal(1L), time)).isEmpty)
+    assert(constantTimeShiftMicros(TimestampAdd("HOUR", quantity, time)).isEmpty)
+    assert(constantTimeShiftMicros(TimestampAdd("HOUR", Literal(Long.MaxValue), time)).isEmpty)
+    assert(constantTimeShiftMicros(dayTime(Long.MaxValue)).isEmpty)
+    assert(constantTimeShiftMicros(time).isEmpty)
+    // A TIMESTAMPADD in a unit up to HOUR adds an exact length whatever its quantity, so it is
+    // not a calendar interval even when its quantity is not known.
+    assert(!StreamingJoinHelper.hasCalendarInterval(TimestampAdd("HOUR", quantity, time)))
+  }
+
   test("V4 range scan offsets come only from comparisons that give exact offsets") {
     val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
     val leftTime = AttributeReference("leftTime", TimestampType, metadata = metadata)()
