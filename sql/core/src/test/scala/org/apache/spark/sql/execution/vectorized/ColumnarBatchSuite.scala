@@ -2105,6 +2105,25 @@ class ColumnarBatchSuite extends SparkFunSuite {
   }
 
   testVector(
+    "SPARK-62730: ColumnarBatchRow and ColumnarRow copy() CalendarIntervalType values",
+    2,
+    new StructType().add("i", CalendarIntervalType)) { column =>
+      val interval = new CalendarInterval(1, 2, 3L)
+      val intervalColumn = column.getChild(0)
+      intervalColumn.putInterval(0, interval)
+      intervalColumn.putNull(1)
+
+      val batchRow = new ColumnarBatchRow(Array(intervalColumn))
+      batchRow.rowId = 0
+      assert(batchRow.copy().getInterval(0) === interval)
+      batchRow.rowId = 1
+      assert(batchRow.copy().isNullAt(0))
+
+      assert(column.getStruct(0).copy().getInterval(0) === interval)
+      assert(column.getStruct(1).copy().isNullAt(0))
+  }
+
+  testVector(
     "SPARK-55897: ColumnarRow.get with primitive-backed UDT",
     10,
     new StructType().add("name", StringType).add("udt_field", IntegerType)) { column =>
