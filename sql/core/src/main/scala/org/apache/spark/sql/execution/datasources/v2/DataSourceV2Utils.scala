@@ -31,13 +31,15 @@ import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, SessionConfigSupport, StagedTable, StagingTableCatalog, SupportsCatalogOptions, SupportsRead, Table, TableProvider}
-import org.apache.spark.sql.connector.catalog.TableCapability.BATCH_READ
-import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.connector.catalog.TableCapability.{BATCH_READ, EXTERNAL_LOOKUP}
+import org.apache.spark.sql.connector.metric.CustomTaskMetric
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.command.DDLUtils
-import org.apache.spark.sql.execution.datasources.DataSource
+import org.apache.spark.sql.execution.datasources.{DataSource, FileFormat}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.sources.{RelationProvider, SchemaRelationProvider}
 import org.apache.spark.sql.types.{LongType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
@@ -152,6 +154,22 @@ private[sql] object DataSourceV2Utils extends Logging {
     table match {
       case _: SupportsRead if table.supports(BATCH_READ) =>
         Option(DataSourceV2Relation.create(table, catalog, ident, dsOptions, timeTravelSpec))
+      // With external lookup joins disabled, the table is read as a table without batch reads.
+      case _: SupportsRead
+          if table.supports(EXTERNAL_LOOKUP) && ExternalLookupRelations.lookupJoinsEnabled =>
+        // The V1 fallback would serve batch reads of a lookup-only table, which the table does
+        // not declare, so the provider must not offer one.
+        provider match {
+          case _: RelationProvider | _: SchemaRelationProvider | _: FileFormat |
+              _: FileDataSourceV2 =>
+            throw QueryCompilationErrors.invalidDataSourceExternalLookupError(
+              table.name(),
+              "LOOKUP_ONLY_TABLE_WITH_V1_READ",
+              Map("provider" -> provider.getClass.getName))
+          case _ =>
+        }
+        Option(ExternalLookupRelation(
+          DataSourceV2Relation.create(table, catalog, ident, dsOptions, timeTravelSpec)))
       case _ => None
     }
   }
@@ -218,9 +236,14 @@ private[sql] object DataSourceV2Utils extends Logging {
   /**
    * If `table` is a StagedTable, commit the staged changes and report the commit metrics.
    * Do nothing if the table is not a StagedTable.
+   *
+   * @return the commit metrics the staged table reported, or an empty array if `table` is not a
+   *         StagedTable.
    */
   def commitStagedChanges(
-      sparkContext: SparkContext, table: Table, metrics: Map[String, SQLMetric]): Unit = {
+      sparkContext: SparkContext,
+      table: Table,
+      metrics: Map[String, SQLMetric]): Array[CustomTaskMetric] = {
     table match {
       case stagedTable: StagedTable =>
         stagedTable.commitStagedChanges()
@@ -234,7 +257,9 @@ private[sql] object DataSourceV2Utils extends Logging {
           val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
           SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, metrics.values.toSeq)
         }
+        driverMetrics
       case _ =>
+        Array.empty
     }
   }
 

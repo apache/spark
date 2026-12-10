@@ -39,6 +39,7 @@ from typing import (
 )
 
 from pyspark import inheritable_thread_target, keyword_only, since
+from pyspark.errors import PySparkValueError
 from pyspark.ml import functions as MF
 from pyspark.ml.base import Estimator, Model, PredictionModel, Predictor, _PredictorParams
 from pyspark.ml.common import inherit_doc
@@ -48,6 +49,7 @@ from pyspark.ml.param.shared import (
     HasBlockSize,
     HasElasticNetParam,
     HasFitIntercept,
+    HasIntermediateStorageLevel,
     HasMaxBlockSizeInMB,
     HasMaxIter,
     HasParallelism,
@@ -607,6 +609,7 @@ class _LinearSVCParams(
     HasAggregationDepth,
     HasThreshold,
     HasMaxBlockSizeInMB,
+    HasIntermediateStorageLevel,
 ):
     """
     Params for :py:class:`LinearSVC` and :py:class:`LinearSVCModel`.
@@ -738,12 +741,14 @@ class LinearSVC(
         weightCol: Optional[str] = None,
         aggregationDepth: int = 2,
         maxBlockSizeInMB: float = 0.0,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ):
         """
         __init__(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
                  maxIter=100, regParam=0.0, tol=1e-6, rawPredictionCol="rawPrediction", \
                  fitIntercept=True, standardization=True, threshold=0.0, weightCol=None, \
-                 aggregationDepth=2, maxBlockSizeInMB=0.0):
+                 aggregationDepth=2, maxBlockSizeInMB=0.0, \
+                 intermediateStorageLevel="MEMORY_AND_DISK"):
         """
         super().__init__()
         self._java_obj = self._new_java_obj(
@@ -770,12 +775,14 @@ class LinearSVC(
         weightCol: Optional[str] = None,
         aggregationDepth: int = 2,
         maxBlockSizeInMB: float = 0.0,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "LinearSVC":
         """
         setParams(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
                   maxIter=100, regParam=0.0, tol=1e-6, rawPredictionCol="rawPrediction", \
                   fitIntercept=True, standardization=True, threshold=0.0, weightCol=None, \
-                  aggregationDepth=2, maxBlockSizeInMB=0.0):
+                  aggregationDepth=2, maxBlockSizeInMB=0.0, \
+                  intermediateStorageLevel="MEMORY_AND_DISK"):
         Sets params for Linear SVM Classifier.
         """
         kwargs = self._input_kwargs
@@ -846,6 +853,13 @@ class LinearSVC(
         Sets the value of :py:attr:`maxBlockSizeInMB`.
         """
         return self._set(maxBlockSizeInMB=value)
+
+    @since("4.4.0")
+    def setIntermediateStorageLevel(self, value: str) -> "LinearSVC":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
 
 
 class LinearSVCModel(
@@ -952,6 +966,7 @@ class _LogisticRegressionParams(
     HasAggregationDepth,
     HasThreshold,
     HasMaxBlockSizeInMB,
+    HasIntermediateStorageLevel,
 ):
     """
     Params for :py:class:`LogisticRegression` and :py:class:`LogisticRegressionModel`.
@@ -1263,6 +1278,7 @@ class LogisticRegression(
         lowerBoundsOnIntercepts: Optional[Vector] = ...,
         upperBoundsOnIntercepts: Optional[Vector] = ...,
         maxBlockSizeInMB: float = ...,
+        intermediateStorageLevel: str = ...,
     ): ...
 
     @overload
@@ -1289,6 +1305,7 @@ class LogisticRegression(
         lowerBoundsOnIntercepts: Optional[Vector] = ...,
         upperBoundsOnIntercepts: Optional[Vector] = ...,
         maxBlockSizeInMB: float = ...,
+        intermediateStorageLevel: str = ...,
     ): ...
 
     @keyword_only
@@ -1316,6 +1333,7 @@ class LogisticRegression(
         lowerBoundsOnIntercepts: Optional[Vector] = None,
         upperBoundsOnIntercepts: Optional[Vector] = None,
         maxBlockSizeInMB: float = 0.0,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ):
         """
         __init__(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
@@ -1325,7 +1343,8 @@ class LogisticRegression(
                  aggregationDepth=2, family="auto", \
                  lowerBoundsOnCoefficients=None, upperBoundsOnCoefficients=None, \
                  lowerBoundsOnIntercepts=None, upperBoundsOnIntercepts=None, \
-                 maxBlockSizeInMB=0.0):
+                 maxBlockSizeInMB=0.0, \
+                 intermediateStorageLevel="MEMORY_AND_DISK"):
         If the threshold and thresholds Params are both set, they must be equivalent.
         """
         super().__init__()
@@ -1360,6 +1379,7 @@ class LogisticRegression(
         lowerBoundsOnIntercepts: Optional[Vector] = ...,
         upperBoundsOnIntercepts: Optional[Vector] = ...,
         maxBlockSizeInMB: float = ...,
+        intermediateStorageLevel: str = ...,
     ) -> "LogisticRegression": ...
 
     @overload
@@ -1386,6 +1406,7 @@ class LogisticRegression(
         lowerBoundsOnIntercepts: Optional[Vector] = ...,
         upperBoundsOnIntercepts: Optional[Vector] = ...,
         maxBlockSizeInMB: float = ...,
+        intermediateStorageLevel: str = ...,
     ) -> "LogisticRegression": ...
 
     @keyword_only
@@ -1414,6 +1435,7 @@ class LogisticRegression(
         lowerBoundsOnIntercepts: Optional[Vector] = None,
         upperBoundsOnIntercepts: Optional[Vector] = None,
         maxBlockSizeInMB: float = 0.0,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "LogisticRegression":
         """
         setParams(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
@@ -1423,7 +1445,8 @@ class LogisticRegression(
                   aggregationDepth=2, family="auto", \
                   lowerBoundsOnCoefficients=None, upperBoundsOnCoefficients=None, \
                   lowerBoundsOnIntercepts=None, upperBoundsOnIntercepts=None, \
-                  maxBlockSizeInMB=0.0):
+                  maxBlockSizeInMB=0.0, \
+                  intermediateStorageLevel="MEMORY_AND_DISK"):
         Sets params for logistic regression.
         If the threshold and thresholds Params are both set, they must be equivalent.
         """
@@ -1524,6 +1547,13 @@ class LogisticRegression(
         Sets the value of :py:attr:`maxBlockSizeInMB`.
         """
         return self._set(maxBlockSizeInMB=value)
+
+    @since("4.4.0")
+    def setIntermediateStorageLevel(self, value: str) -> "LogisticRegression":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
 
 
 class LogisticRegressionModel(
@@ -1801,13 +1831,15 @@ class DecisionTreeClassifier(
         weightCol: Optional[str] = None,
         leafCol: str = "",
         minWeightFractionPerNode: float = 0.0,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ):
         """
         __init__(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
                  probabilityCol="probability", rawPredictionCol="rawPrediction", \
                  maxDepth=5, maxBins=32, minInstancesPerNode=1, minInfoGain=0.0, pruneTree=True, \
                  maxMemoryInMB=256, cacheNodeIds=False, checkpointInterval=10, impurity="gini", \
-                 seed=None, weightCol=None, leafCol="", minWeightFractionPerNode=0.0)
+                 seed=None, weightCol=None, leafCol="", minWeightFractionPerNode=0.0, \
+                 intermediateStorageLevel="MEMORY_AND_DISK")
         """
         super().__init__()
         self._java_obj = self._new_java_obj(
@@ -1839,13 +1871,15 @@ class DecisionTreeClassifier(
         weightCol: Optional[str] = None,
         leafCol: str = "",
         minWeightFractionPerNode: float = 0.0,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "DecisionTreeClassifier":
         """
         setParams(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
                   probabilityCol="probability", rawPredictionCol="rawPrediction", \
                   maxDepth=5, maxBins=32, minInstancesPerNode=1, minInfoGain=0.0, pruneTree=True, \
                   maxMemoryInMB=256, cacheNodeIds=False, checkpointInterval=10, impurity="gini", \
-                  seed=None, weightCol=None, leafCol="", minWeightFractionPerNode=0.0)
+                  seed=None, weightCol=None, leafCol="", minWeightFractionPerNode=0.0, \
+                  intermediateStorageLevel="MEMORY_AND_DISK")
         Sets params for the DecisionTreeClassifier.
         """
         kwargs = self._input_kwargs
@@ -1917,6 +1951,13 @@ class DecisionTreeClassifier(
         Sets the value of :py:attr:`checkpointInterval`.
         """
         return self._set(checkpointInterval=value)
+
+    @since("4.4.0")
+    def setIntermediateStorageLevel(self, value: str) -> "DecisionTreeClassifier":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
 
     def setSeed(self, value: int) -> "DecisionTreeClassifier":
         """
@@ -2107,6 +2148,7 @@ class RandomForestClassifier(
         minWeightFractionPerNode: float = 0.0,
         weightCol: Optional[str] = None,
         bootstrap: Optional[bool] = True,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ):
         """
         __init__(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
@@ -2114,7 +2156,8 @@ class RandomForestClassifier(
                  maxDepth=5, maxBins=32, minInstancesPerNode=1, minInfoGain=0.0, pruneTree=True, \
                  maxMemoryInMB=256, cacheNodeIds=False, checkpointInterval=10, impurity="gini", \
                  numTrees=20, featureSubsetStrategy="auto", seed=None, subsamplingRate=1.0, \
-                 leafCol="", minWeightFractionPerNode=0.0, weightCol=None, bootstrap=True)
+                 leafCol="", minWeightFractionPerNode=0.0, weightCol=None, bootstrap=True, \
+                 intermediateStorageLevel="MEMORY_AND_DISK")
         """
         super().__init__()
         self._java_obj = self._new_java_obj(
@@ -2150,6 +2193,7 @@ class RandomForestClassifier(
         minWeightFractionPerNode: float = 0.0,
         weightCol: Optional[str] = None,
         bootstrap: Optional[bool] = True,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "RandomForestClassifier":
         """
         setParams(self, featuresCol="features", labelCol="label", predictionCol="prediction", \
@@ -2157,7 +2201,8 @@ class RandomForestClassifier(
                   maxDepth=5, maxBins=32, minInstancesPerNode=1, minInfoGain=0.0, pruneTree=True, \
                   maxMemoryInMB=256, cacheNodeIds=False, checkpointInterval=10, seed=None, \
                   impurity="gini", numTrees=20, featureSubsetStrategy="auto", subsamplingRate=1.0, \
-                  leafCol="", minWeightFractionPerNode=0.0, weightCol=None, bootstrap=True)
+                  leafCol="", minWeightFractionPerNode=0.0, weightCol=None, bootstrap=True, \
+                  intermediateStorageLevel="MEMORY_AND_DISK")
         Sets params for linear classification.
         """
         kwargs = self._input_kwargs
@@ -2255,6 +2300,13 @@ class RandomForestClassifier(
         Sets the value of :py:attr:`checkpointInterval`.
         """
         return self._set(checkpointInterval=value)
+
+    @since("4.4.0")
+    def setIntermediateStorageLevel(self, value: str) -> "RandomForestClassifier":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
 
     @since("3.0.0")
     def setWeightCol(self, value: str) -> "RandomForestClassifier":
@@ -2585,6 +2637,7 @@ class GBTClassifier(
         leafCol: str = "",
         minWeightFractionPerNode: float = 0.0,
         weightCol: Optional[str] = None,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ):
         """
         __init__(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
@@ -2593,7 +2646,8 @@ class GBTClassifier(
                  lossType="logistic", maxIter=20, stepSize=0.1, seed=None, subsamplingRate=1.0, \
                  impurity="variance", featureSubsetStrategy="all", validationTol=0.01, \
                  validationIndicatorCol=None, leafCol="", minWeightFractionPerNode=0.0, \
-                 weightCol=None)
+                 weightCol=None, \
+                 intermediateStorageLevel="MEMORY_AND_DISK")
         """
         super().__init__()
         self._java_obj = self._new_java_obj(
@@ -2629,6 +2683,7 @@ class GBTClassifier(
         leafCol: str = "",
         minWeightFractionPerNode: float = 0.0,
         weightCol: Optional[str] = None,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "GBTClassifier":
         """
         setParams(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
@@ -2637,7 +2692,8 @@ class GBTClassifier(
                   lossType="logistic", maxIter=20, stepSize=0.1, seed=None, subsamplingRate=1.0, \
                   impurity="variance", featureSubsetStrategy="all", validationTol=0.01, \
                   validationIndicatorCol=None, leafCol="", minWeightFractionPerNode=0.0, \
-                  weightCol=None)
+                  weightCol=None, \
+                  intermediateStorageLevel="MEMORY_AND_DISK")
         Sets params for Gradient Boosted Tree Classification.
         """
         kwargs = self._input_kwargs
@@ -2730,6 +2786,13 @@ class GBTClassifier(
         Sets the value of :py:attr:`checkpointInterval`.
         """
         return self._set(checkpointInterval=value)
+
+    @since("4.4.0")
+    def setIntermediateStorageLevel(self, value: str) -> "GBTClassifier":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
 
     @since("1.4.0")
     def setSeed(self, value: int) -> "GBTClassifier":
@@ -3082,6 +3145,7 @@ class _MultilayerPerceptronParams(
     HasStepSize,
     HasSolver,
     HasBlockSize,
+    HasIntermediateStorageLevel,
 ):
     """
     Params for :py:class:`MultilayerPerceptronClassifier`.
@@ -3230,12 +3294,14 @@ class MultilayerPerceptronClassifier(
         initialWeights: Optional[Vector] = None,
         probabilityCol: str = "probability",
         rawPredictionCol: str = "rawPrediction",
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ):
         """
         __init__(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
                  maxIter=100, tol=1e-6, seed=None, layers=None, blockSize=128, stepSize=0.03, \
                  solver="l-bfgs", initialWeights=None, probabilityCol="probability", \
-                 rawPredictionCol="rawPrediction")
+                 rawPredictionCol="rawPrediction", \
+                 intermediateStorageLevel="MEMORY_AND_DISK")
         """
         super().__init__()
         self._java_obj = self._new_java_obj(
@@ -3262,12 +3328,14 @@ class MultilayerPerceptronClassifier(
         initialWeights: Optional[Vector] = None,
         probabilityCol: str = "probability",
         rawPredictionCol: str = "rawPrediction",
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "MultilayerPerceptronClassifier":
         """
         setParams(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
                   maxIter=100, tol=1e-6, seed=None, layers=None, blockSize=128, stepSize=0.03, \
                   solver="l-bfgs", initialWeights=None, probabilityCol="probability", \
-                  rawPredictionCol="rawPrediction"):
+                  rawPredictionCol="rawPrediction", \
+                  intermediateStorageLevel="MEMORY_AND_DISK")
         Sets params for MultilayerPerceptronClassifier.
         """
         kwargs = self._input_kwargs
@@ -3327,6 +3395,13 @@ class MultilayerPerceptronClassifier(
         Sets the value of :py:attr:`solver`.
         """
         return self._set(solver=value)
+
+    @since("4.5.0")
+    def setIntermediateStorageLevel(self, value: str) -> "MultilayerPerceptronClassifier":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
 
 
 class MultilayerPerceptronClassificationModel(
@@ -3410,7 +3485,7 @@ class MultilayerPerceptronClassificationTrainingSummary(
     pass
 
 
-class _OneVsRestParams(_ClassifierParams, HasWeightCol):
+class _OneVsRestParams(_ClassifierParams, HasWeightCol, HasIntermediateStorageLevel):
     """
     Params for :py:class:`OneVsRest` and :py:class:`OneVsRestModelModel`.
     """
@@ -3497,10 +3572,12 @@ class OneVsRest(
         classifier: Optional[Classifier[CM]] = None,
         weightCol: Optional[str] = None,
         parallelism: int = 1,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ):
         """
         __init__(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
-                 rawPredictionCol="rawPrediction", classifier=None, weightCol=None, parallelism=1):
+                 rawPredictionCol="rawPrediction", classifier=None, weightCol=None, \
+                 parallelism=1, intermediateStorageLevel="MEMORY_AND_DISK")
         """
         super().__init__()
         self._setDefault(parallelism=1)
@@ -3519,10 +3596,12 @@ class OneVsRest(
         classifier: Optional[Classifier[CM]] = None,
         weightCol: Optional[str] = None,
         parallelism: int = 1,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "OneVsRest":
         """
         setParams(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
-                  rawPredictionCol="rawPrediction", classifier=None, weightCol=None, parallelism=1):
+                  rawPredictionCol="rawPrediction", classifier=None, weightCol=None, \
+                  parallelism=1, intermediateStorageLevel="MEMORY_AND_DISK")
         Sets params for OneVsRest.
         """
         kwargs = self._input_kwargs
@@ -3571,7 +3650,24 @@ class OneVsRest(
         """
         return self._set(parallelism=value)
 
+    @since("4.5.0")
+    def setIntermediateStorageLevel(self, value: str) -> "OneVsRest":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
+
     def _fit(self, dataset: DataFrame) -> "OneVsRestModel":
+        storageLevel = StorageLevel.fromString(self.getIntermediateStorageLevel())
+        if storageLevel == StorageLevel.NONE:
+            raise PySparkValueError(
+                errorClass="VALUE_ALLOWED",
+                messageParameters={
+                    "arg_name": "intermediateStorageLevel",
+                    "disallowed_value": "'NONE'",
+                },
+            )
+
         labelCol = self.getLabelCol()
         featuresCol = self.getFeaturesCol()
         predictionCol = self.getPredictionCol()
@@ -3600,7 +3696,7 @@ class OneVsRest(
 
         with _cache_spark_dataset(
             multiclassLabeled,
-            storageLevel=StorageLevel.MEMORY_AND_DISK,
+            storageLevel=storageLevel,
             enable=handlePersistence,
         ) as multiclassLabeled:
 
@@ -3685,6 +3781,7 @@ class OneVsRest(
             rawPredictionCol=rawPredictionCol,
             classifier=classifier,
             parallelism=parallelism,
+            intermediateStorageLevel=java_stage.getIntermediateStorageLevel(),
         )
         if java_stage.isDefined(java_stage.getParam("weightCol")):
             py_stage.setWeightCol(java_stage.getWeightCol())
@@ -3705,6 +3802,7 @@ class OneVsRest(
         )
         _java_obj.setClassifier(cast(_JavaClassifier, self.getClassifier())._to_java())
         _java_obj.setParallelism(self.getParallelism())
+        _java_obj.setIntermediateStorageLevel(self.getIntermediateStorageLevel())
         _java_obj.setFeaturesCol(self.getFeaturesCol())
         _java_obj.setLabelCol(self.getLabelCol())
         _java_obj.setPredictionCol(self.getPredictionCol())
@@ -3824,6 +3922,13 @@ class OneVsRestModel(
         """
         return self._set(rawPredictionCol=value)
 
+    @since("4.5.0")
+    def setIntermediateStorageLevel(self, value: str) -> "OneVsRestModel":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
+
     def __init__(self, models: List[ClassificationModel]):
         super().__init__()
         self.models = models
@@ -3851,6 +3956,16 @@ class OneVsRestModel(
         )
 
     def _transform(self, dataset: DataFrame) -> DataFrame:
+        storageLevel = StorageLevel.fromString(self.getIntermediateStorageLevel())
+        if storageLevel == StorageLevel.NONE:
+            raise PySparkValueError(
+                errorClass="VALUE_ALLOWED",
+                messageParameters={
+                    "arg_name": "intermediateStorageLevel",
+                    "disallowed_value": "'NONE'",
+                },
+            )
+
         # determine the input columns: these need to be passed through
         origCols = dataset.columns
 
@@ -3862,7 +3977,7 @@ class OneVsRestModel(
         handlePersistence = dataset.storageLevel == StorageLevel(False, False, False, False)
         with _cache_spark_dataset(
             newDataset,
-            storageLevel=StorageLevel.MEMORY_AND_DISK,
+            storageLevel=storageLevel,
             enable=handlePersistence,
         ) as newDataset:
             # update the accumulator column with the result of prediction of models
@@ -3936,7 +4051,10 @@ class OneVsRestModel(
             JavaParams._from_java(model) for model in java_stage.models()
         ]
         py_stage = cls(models=models).setPredictionCol(predictionCol).setFeaturesCol(featuresCol)
-        py_stage._set(labelCol=labelCol)
+        py_stage._set(
+            labelCol=labelCol,
+            intermediateStorageLevel=java_stage.getIntermediateStorageLevel(),
+        )
         if java_stage.isDefined(java_stage.getParam("weightCol")):
             py_stage._set(weightCol=java_stage.getWeightCol())
         py_stage._set(classifier=classifier)
@@ -3972,6 +4090,7 @@ class OneVsRestModel(
         _java_obj.set("classifier", cast(_JavaClassifier, self.getClassifier())._to_java())
         _java_obj.set("featuresCol", self.getFeaturesCol())
         _java_obj.set("labelCol", self.getLabelCol())
+        _java_obj.set("intermediateStorageLevel", self.getIntermediateStorageLevel())
         _java_obj.set("predictionCol", self.getPredictionCol())
         if self.isDefined(self.weightCol) and self.getWeightCol():
             _java_obj.set("weightCol", self.getWeightCol())
@@ -4042,6 +4161,7 @@ class OneVsRestModelWriter(MLWriter):
 class FMClassifier(
     _JavaProbabilisticClassifier["FMClassificationModel"],
     _FactorizationMachinesParams,
+    HasIntermediateStorageLevel,
     JavaMLWritable,
     JavaMLReadable["FMClassifier"],
 ):
@@ -4129,13 +4249,15 @@ class FMClassifier(
         solver: str = "adamW",
         thresholds: Optional[List[float]] = None,
         seed: Optional[int] = None,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ):
         """
         __init__(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
                  probabilityCol="probability", rawPredictionCol="rawPrediction", \
                  factorSize=8, fitIntercept=True, fitLinear=True, regParam=0.0, \
                  miniBatchFraction=1.0, initStd=0.01, maxIter=100, stepSize=1.0, \
-                 tol=1e-6, solver="adamW", thresholds=None, seed=None)
+                 tol=1e-6, solver="adamW", thresholds=None, seed=None, \
+                 intermediateStorageLevel="MEMORY_AND_DISK")
         """
         super().__init__()
         self._java_obj = self._new_java_obj(
@@ -4166,13 +4288,15 @@ class FMClassifier(
         solver: str = "adamW",
         thresholds: Optional[List[float]] = None,
         seed: Optional[int] = None,
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "FMClassifier":
         """
         setParams(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
                   probabilityCol="probability", rawPredictionCol="rawPrediction", \
                   factorSize=8, fitIntercept=True, fitLinear=True, regParam=0.0, \
                   miniBatchFraction=1.0, initStd=0.01, maxIter=100, stepSize=1.0, \
-                  tol=1e-6, solver="adamW", thresholds=None, seed=None)
+                  tol=1e-6, solver="adamW", thresholds=None, seed=None, \
+                  intermediateStorageLevel="MEMORY_AND_DISK")
         Sets Params for FMClassifier.
         """
         kwargs = self._input_kwargs
@@ -4258,10 +4382,18 @@ class FMClassifier(
         """
         return self._set(regParam=value)
 
+    @since("4.4.0")
+    def setIntermediateStorageLevel(self, value: str) -> "FMClassifier":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
+
 
 class FMClassificationModel(
     _JavaProbabilisticClassificationModel[Vector],
     _FactorizationMachinesParams,
+    HasIntermediateStorageLevel,
     JavaMLWritable,
     JavaMLReadable["FMClassificationModel"],
     HasTrainingSummary,

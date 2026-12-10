@@ -199,17 +199,25 @@ object OffsetSeqMetadata extends Logging {
   private[checkpointing] val relevantSQLConfs = Seq(
     STATE_STORE_PROVIDER_CLASS, STREAMING_MULTIPLE_WATERMARK_POLICY,
     FLATMAPGROUPSWITHSTATE_STATE_FORMAT_VERSION, STREAMING_AGGREGATION_STATE_FORMAT_VERSION,
-    STREAMING_JOIN_STATE_FORMAT_VERSION, STATE_STORE_COMPRESSION_CODEC,
+    STREAMING_JOIN_STATE_FORMAT_VERSION, STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS,
+    STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT,
+    STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS,
+    STATE_STORE_COMPRESSION_CODEC,
     STATE_STORE_ROCKSDB_FORMAT_VERSION, STATE_STORE_ROCKSDB_MERGE_OPERATOR_VERSION,
     STATEFUL_OPERATOR_USE_STRICT_DISTRIBUTION,
     PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN, STREAMING_STATE_STORE_ENCODING_FORMAT,
+    PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN,
+    CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION,
     STATE_STORE_ROW_CHECKSUM_ENABLED, PROTOBUF_EXTENSIONS_SUPPORT_ENABLED,
     ENABLE_STREAMING_SOURCE_EVOLUTION,
     STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT,
     DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER,
     ALLOW_EXCEPT_ON_STREAMING_DATAFRAME,
+    LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS,
+    STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION,
     REGEX_PATTERN_COST_ESTIMATE_VERSION,
-    AVOID_DOUBLE_FILTER_EVAL
+    AVOID_DOUBLE_FILTER_EVAL,
+    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF
   )
 
   /**
@@ -272,9 +280,14 @@ object OffsetSeqMetadata extends Logging {
       StreamingAggregationStateManager.legacyVersion.toString,
     STREAMING_JOIN_STATE_FORMAT_VERSION.key ->
       SymmetricHashJoinStateManager.legacyVersion.toString,
+    STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> "false",
+    STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true",
+    STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key -> "true",
     STATE_STORE_COMPRESSION_CODEC.key -> CompressionCodec.LZ4,
     STATEFUL_OPERATOR_USE_STRICT_DISTRIBUTION.key -> "false",
     PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN.key -> "true",
+    PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key -> "true",
+    CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true",
     STREAMING_STATE_STORE_ENCODING_FORMAT.key -> "unsaferow",
     STATE_STORE_ROW_CHECKSUM_ENABLED.key -> "false",
     STATE_STORE_ROCKSDB_MERGE_OPERATOR_VERSION.key -> "1",
@@ -283,7 +296,11 @@ object OffsetSeqMetadata extends Logging {
     STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key -> "false",
     DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER.key -> "false",
     ALLOW_EXCEPT_ON_STREAMING_DATAFRAME.key -> "true",
-    REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0"
+    // A batch DataFrame as-of join on column names kept both key columns before this config.
+    LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS.key -> "true",
+    STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true",
+    REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0",
+    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF.key -> "false"
   )
 
   /**
@@ -341,6 +358,22 @@ object OffsetSeqMetadata extends Logging {
       numPartitions: Int): OffsetSeqMetadataV2 = {
     val conf = metadata.conf.updated(SHUFFLE_PARTITIONS.key, numPartitions.toString)
     metadata.copy(conf = conf)
+  }
+
+  /**
+   * Sets the values of the metadata in `conf`, as `setSessionConf` does, without logging them: for
+   * a copy of the configuration of a query, which `setSessionConf` sets with them later.
+   */
+  def setConfWithoutLogging(metadata: OffsetSeqMetadataBase, conf: SQLConf): Unit = {
+    val keys = relevantSQLConfs.map(entry => entry.key -> entry.key) ++
+      rebindSQLConfsOffsetLogToSession.map { case (inOffsetLog, inSession) =>
+        inOffsetLog.key -> inSession.key
+      }
+    keys.foreach { case (keyInOffsetLog, keyInSession) =>
+      metadata.conf.get(keyInOffsetLog)
+        .orElse(defaultValueForMissingConf(metadata, keyInOffsetLog))
+        .foreach(conf.setConfString(keyInSession, _))
+    }
   }
 
   /** Set the SparkSession configuration with the values in the metadata */

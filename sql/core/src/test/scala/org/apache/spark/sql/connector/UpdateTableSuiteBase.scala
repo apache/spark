@@ -19,38 +19,49 @@ package org.apache.spark.sql.connector
 
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.internal.config
-import org.apache.spark.sql.{sources, AnalysisException, Row}
+import org.apache.spark.sql.{sources, AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.{ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.trees.TreePattern.WITH_EXPRESSION
-import org.apache.spark.sql.connector.catalog.{Aborted, Column, ColumnDefaultValue, Committed, InMemoryTable, TableChange, TableInfo}
-import org.apache.spark.sql.connector.expressions.{GeneralScalarExpression, LiteralValue}
+import org.apache.spark.sql.connector.catalog.{Aborted, Column, ColumnDefaultValue, Committed, InMemoryTable, TableChange}
+import org.apache.spark.sql.connector.expressions.{GeneralScalarExpression, LiteralValue, Transform}
 import org.apache.spark.sql.connector.write.UpdateSummary
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
 
 abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
 
   import testImplicits._
 
-  protected def deltaUpdate: Boolean = false
+  protected def deltaBasedUpdate: Boolean = false
 
   protected def getUpdateSummary(): UpdateSummary = {
     val t = catalog.loadTable(ident).asInstanceOf[InMemoryTable]
     t.commits.last.writeSummary.get.asInstanceOf[UpdateSummary]
   }
 
-  protected def checkUpdateMetrics(
+  private def checkUpdateMetrics(
       numUpdatedRows: Long,
       numCopiedRows: Long): Unit = {
     val summary = getUpdateSummary()
     assert(summary.numUpdatedRows() === numUpdatedRows,
       s"Expected numUpdatedRows=$numUpdatedRows, got ${summary.numUpdatedRows()}")
-    val expectedCopied = if (deltaUpdate) 0L else numCopiedRows
+    val expectedCopied = if (deltaBasedUpdate) 0L else numCopiedRows
     assert(summary.numCopiedRows() === expectedCopied,
       s"Expected numCopiedRows=$expectedCopied, got ${summary.numCopiedRows()}")
+  }
+
+  protected def validateUpdate(
+      result: DataFrame,
+      numUpdatedRows: Long,
+      numCopiedRows: Long): DataFrame = {
+    assert(result.schema === StructType(Seq(
+      StructField("num_affected_rows", LongType, nullable = false))))
+    checkAnswer(result, Row(numUpdatedRows))
+    checkUpdateMetrics(numUpdatedRows, numCopiedRows)
+    result
   }
 
   test("update table containing added column with default value") {
@@ -78,7 +89,10 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
 
     sql(s"ALTER TABLE $tableNameAsString ALTER COLUMN txt SET DEFAULT 'new-text'")
 
-    sql(s"UPDATE $tableNameAsString SET txt = DEFAULT WHERE pk IN (2, 8, 11)")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET txt = DEFAULT WHERE pk IN (2, 8, 11)"),
+      numUpdatedRows = 1,
+      numCopiedRows = 1)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
@@ -88,17 +102,14 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         Row(3, 300, "hr", "explicit-text"),
         Row(4, 400, "software", "explicit-text"),
         Row(5, 500, "hr", null)))
-
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 1)
   }
 
   test("update table with expression-based default values") {
     val columns = Array(
-      Column.create("pk", IntegerType),
+      Column.create("pk", IntegerType, false),
       Column.create("salary", IntegerType),
       Column.create("dep", StringType))
-    val tableInfo = new TableInfo.Builder().withColumns(columns).build()
-    catalog.createTable(ident, tableInfo)
+    createTable(columns, Array.empty[Transform])
 
     append("pk INT, salary INT, dep STRING",
       """{ "pk": 1, "salary": 100, "dep": "hr" }
@@ -158,11 +169,12 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
   test("update empty tables") {
     createTable("pk INT NOT NULL, salary INT, dep STRING")
 
-    sql(s"UPDATE $tableNameAsString SET dep = 'invalid' WHERE salary <= 1")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET dep = 'invalid' WHERE salary <= 1"),
+      numUpdatedRows = 0,
+      numCopiedRows = 0)
 
     checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 0, numCopiedRows = 0)
   }
 
   test("update with basic filters") {
@@ -172,13 +184,14 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "salary": 300, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET dep = 'invalid' WHERE salary <= 100")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET dep = 'invalid' WHERE salary <= 100"),
+      numUpdatedRows = 1,
+      numCopiedRows = 1)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 100, "invalid") :: Row(2, 200, "software") :: Row(3, 300, "hr") :: Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 1)
   }
 
   test("SPARK-59962: update with a condition reading a computed value twice") {
@@ -193,16 +206,18 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "salary": 300, "dep": "hr" }
         |""".stripMargin)
 
+    var result: DataFrame = null
     val (cond, groupFilterCond) = executeAndKeepConditions {
-      sql(s"UPDATE $tableNameAsString SET dep = 'x' WHERE (salary + pk) BETWEEN 150 AND 250")
+      result = sql(
+        s"UPDATE $tableNameAsString SET dep = 'x' WHERE (salary + pk) BETWEEN 150 AND 250")
     }
+    validateUpdate(result, numUpdatedRows = 1, numCopiedRows = 0)
     assert(!cond.containsPattern(WITH_EXPRESSION), s"condition: $cond")
     assert(groupFilterCond.exists(_.containsPattern(WITH_EXPRESSION)),
       s"group filter condition: $groupFilterCond")
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 100, "hr") :: Row(2, 200, "x") :: Row(3, 300, "hr") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 0)
 
     val (_, constantGroupFilterCond) = executeAndKeepConditions {
       sql(s"UPDATE $tableNameAsString SET dep = 'y' WHERE 1 BETWEEN 0 AND 2")
@@ -221,13 +236,15 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "salary": 300, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString AS t SET t.salary = -1 WHERE t.salary <= 100 OR t.dep = 'hr'")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString AS t SET t.salary = -1 " +
+        "WHERE t.salary <= 100 OR t.dep = 'hr'"),
+      numUpdatedRows = 2,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, "hr") :: Row(2, 200, "software") :: Row(3, -1, "hr") :: Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 0)
   }
 
   test("update aligns assignments") {
@@ -236,13 +253,52 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 2, "c1": 22, "c2": 222, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET `c2` = c2 - 2, c1 = `c1` - 1 WHERE pk <=> 1")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET `c2` = c2 - 2, c1 = `c1` - 1 WHERE pk <=> 1"),
+      numUpdatedRows = 1,
+      numCopiedRows = 1)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 10, 109, "hr") :: Row(2, 22, 222, "hr") :: Nil)
+  }
 
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 1)
+  test("SPARK-60978: update keeps columns whose names differ only by case") {
+    // such a table can only be created and read in a case-sensitive session
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      createAndInitTable("pk INT NOT NULL, salary INT, SALARY INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "SALARY": 200, "dep": "hr" }
+          |{ "pk": 2, "salary": 300, "SALARY": 400, "dep": "hr" }
+          |""".stripMargin)
+    }
+
+    // the statement does not name the colliding columns so it is not ambiguous
+    sql(s"UPDATE $tableNameAsString SET pk = 3 WHERE pk = 1")
+
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Row(3, 100, 200, "hr") :: Row(2, 300, 400, "hr") :: Nil)
+    }
+  }
+
+  test("SPARK-60979: update keeps columns whose names differ only by case and type") {
+    // such a table can only be created and read in a case-sensitive session
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      createAndInitTable("pk INT NOT NULL, salary INT NOT NULL, SALARY STRING, dep STRING",
+        """{ "pk": 1, "salary": 100, "SALARY": null, "dep": "hr" }
+          |{ "pk": 2, "salary": 300, "SALARY": "x", "dep": "hr" }
+          |""".stripMargin)
+    }
+
+    // the statement does not name the colliding columns so it is not ambiguous
+    sql(s"UPDATE $tableNameAsString SET pk = 3 WHERE pk = 1")
+
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Row(3, 100, null, "hr") :: Row(2, 300, "x", "hr") :: Nil)
+    }
   }
 
   test("update non-existing records") {
@@ -252,13 +308,14 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "salary": null, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE salary > 1000")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE salary > 1000"),
+      numUpdatedRows = 0,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 100, "hr") :: Row(2, 200, "hardware") :: Row(3, null, "hr") :: Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 0, numCopiedRows = 0)
   }
 
   test("update with literal false condition") {
@@ -268,13 +325,14 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "salary": null, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE false")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE false"),
+      numUpdatedRows = 0,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 100, "hr") :: Row(2, 200, "hardware") :: Row(3, null, "hr") :: Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 0, numCopiedRows = 0)
   }
 
   test("update with literal true condition") {
@@ -284,13 +342,14 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "salary": null, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE true")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE true"),
+      numUpdatedRows = 3,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, "hr") :: Row(2, -1, "hardware") :: Row(3, -1, "hr") :: Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 3, numCopiedRows = 0)
   }
 
   test("update without condition") {
@@ -300,13 +359,14 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "salary": null, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET salary = -1")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET salary = -1"),
+      numUpdatedRows = 3,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, "hr") :: Row(2, -1, "hardware") :: Row(3, -1, "hr") :: Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 3, numCopiedRows = 0)
   }
 
   test("update with NULL conditions on partition columns") {
@@ -317,18 +377,22 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |""".stripMargin)
 
     // should not update any rows as NULL is never equal to NULL
-    sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE dep = NULL")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE dep = NULL"),
+      numUpdatedRows = 0,
+      numCopiedRows = 0)
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 100, null) :: Row(2, 200, "hr") :: Row(3, 300, "hardware") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 0, numCopiedRows = 0)
 
     // should update one matching row with a null-safe condition
-    sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE dep <=> NULL")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE dep <=> NULL"),
+      numUpdatedRows = 1,
+      numCopiedRows = 0)
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, null) :: Row(2, 200, "hr") :: Row(3, 300, "hardware") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 0)
   }
 
   test("update with NULL conditions on data columns") {
@@ -339,18 +403,22 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |""".stripMargin)
 
     // should not update any rows as NULL is never equal to NULL
-    sql(s"UPDATE $tableNameAsString SET dep = 'invalid' WHERE salary = NULL")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET dep = 'invalid' WHERE salary = NULL"),
+      numUpdatedRows = 0,
+      numCopiedRows = 0)
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, null, "hr") :: Row(2, 200, "hr") :: Row(3, 300, "hardware") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 0, numCopiedRows = 0)
 
     // should update one matching row with a null-safe condition
-    sql(s"UPDATE $tableNameAsString SET dep = 'invalid' WHERE salary <=> NULL")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET dep = 'invalid' WHERE salary <=> NULL"),
+      numUpdatedRows = 1,
+      numCopiedRows = 1)
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, null, "invalid") :: Row(2, 200, "hr") :: Row(3, 300, "hardware") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 1)
   }
 
   test("update with IN and NOT IN predicates") {
@@ -360,23 +428,29 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "salary": null, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE salary IN (100, null)")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE salary IN (100, null)"),
+      numUpdatedRows = 1,
+      numCopiedRows = 1)
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, "hr") :: Row(2, 200, "hardware") :: Row(3, null, "hr") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 1)
 
-    sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE salary NOT IN (null, 1)")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE salary NOT IN (null, 1)"),
+      numUpdatedRows = 0,
+      numCopiedRows = 0)
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, "hr") :: Row(2, 200, "hardware") :: Row(3, null, "hr") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 0, numCopiedRows = 0)
 
-    sql(s"UPDATE $tableNameAsString SET salary = 100 WHERE salary NOT IN (1, 10)")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET salary = 100 WHERE salary NOT IN (1, 10)"),
+      numUpdatedRows = 2,
+      numCopiedRows = 1)
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 100, "hr") :: Row(2, 100, "hardware") :: Row(3, null, "hr") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 1)
   }
 
   test("metric values are stable across stage retries") {
@@ -402,14 +476,14 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
 
         withSparkContextConf(
             config.Tests.INJECT_SHUFFLE_FETCH_FAILURES.key -> "true") {
-          sql(
-            s"""UPDATE $tableNameAsString
+          validateUpdate(
+            sql(s"""UPDATE $tableNameAsString
                |SET salary = salary + 100
                |WHERE pk IN (SELECT pk FROM source)
-               |""".stripMargin)
+               |""".stripMargin),
+            numUpdatedRows = 2,
+            numCopiedRows = 2)
         }
-
-        checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 2)
 
         checkAnswer(
           sql(s"SELECT * FROM $tableNameAsString"),
@@ -430,41 +504,48 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       """{ "pk": 1, "s": { "c1": 2, "c2": { "a": [1,2], "m": { "a": "b" } } }, "dep": "hr" }""")
 
     // update primitive, array, map columns inside a struct
-    sql(s"UPDATE $tableNameAsString SET s.c1 = -1, s.c2.m = map('k', 'v'), s.c2.a = array(-1)")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString " +
+        "SET s.c1 = -1, s.c2.m = map('k', 'v'), s.c2.a = array(-1)"),
+      numUpdatedRows = 1,
+      numCopiedRows = 0)
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, Row(-1, Row(Seq(-1), Map("k" -> "v"))), "hr") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 0)
 
     // set primitive, array, map columns to NULL (proper casts should be in inserted)
-    sql(s"UPDATE $tableNameAsString SET s.c1 = NULL, s.c2 = NULL WHERE pk = 1")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET s.c1 = NULL, s.c2 = NULL WHERE pk = 1"),
+      numUpdatedRows = 1,
+      numCopiedRows = 0)
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, Row(null, null), "hr") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 0)
 
     // assign an entire struct
-    sql(
-      s"""UPDATE $tableNameAsString
+    validateUpdate(
+      sql(s"""UPDATE $tableNameAsString
          |SET s = named_struct('c1', 1, 'c2', named_struct('a', array(1), 'm', null))
-         |""".stripMargin)
+         |""".stripMargin),
+      numUpdatedRows = 1,
+      numCopiedRows = 0)
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, Row(1, Row(Seq(1), null)), "hr") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 0)
   }
 
   test("update fields inside NULL structs") {
     createAndInitTable("pk INT NOT NULL, s STRUCT<n1: INT, n2: INT>, dep STRING",
       """{ "pk": 1, "s": null, "dep": "hr" }""")
 
-    sql(s"UPDATE $tableNameAsString SET s.n1 = -1 WHERE pk = 1")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET s.n1 = -1 WHERE pk = 1"),
+      numUpdatedRows = 1,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, Row(-1, null), "hr") :: Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 0)
   }
 
   test("update refreshes relation cache") {
@@ -490,7 +571,10 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
           Row(1, 100, "hr") :: Row(2, 100, "hr") :: Nil)
 
         // update some records in the table
-        sql(s"UPDATE $tableNameAsString SET salary = salary + 10 WHERE salary <= 100")
+        validateUpdate(
+          sql(s"UPDATE $tableNameAsString SET salary = salary + 10 WHERE salary <= 100"),
+          numUpdatedRows = 2,
+          numCopiedRows = 1)
 
         // verify the update was successful
         checkAnswer(
@@ -499,8 +583,6 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
             Row(2, 110, "hr") ::
             Row(3, 200, "hardware") ::
             Row(4, 300, "hr") :: Nil)
-
-        checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 1)
 
         // verify the view reflects the changes in the table
         checkAnswer(sql("SELECT * FROM temp"), Nil)
@@ -514,13 +596,14 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 2, "salary": 200, "complex": { "c1": 200, "c2": "v2" }, "dep": "software" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE complex.c1 = salary + 200")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE complex.c1 = salary + 200"),
+      numUpdatedRows = 1,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, Row(300, "v1"), "hr") :: Row(2, 200, Row(200, "v2"), "software") :: Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 0)
   }
 
   test("SPARK-60673: update with metadata columns in the condition and assignments") {
@@ -531,19 +614,23 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": 1, "dep": "software" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET id = -1 WHERE _partition = 'hr' AND id < 2")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET id = -1 WHERE _partition = 'hr' AND id < 2"),
+      numUpdatedRows = 1,
+      numCopiedRows = 1)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, "hr") :: Row(2, 2, "hr") :: Row(3, 1, "software") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 1)
 
-    sql(s"UPDATE $tableNameAsString t SET t.id = t.index + 10 WHERE t.pk = 3")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString t SET t.id = t.index + 10 WHERE t.pk = 3"),
+      numUpdatedRows = 1,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, "hr") :: Row(2, 2, "hr") :: Row(3, 10, "software") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 0)
   }
 
   test("SPARK-60721: update with assignments to metadata columns") {
@@ -584,6 +671,30 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       Row(1, -1, "hr") :: Row(2, 2, "software") :: Nil)
   }
 
+  test("SPARK-61683: update of a table accepting any schema rejects metadata column assignments") {
+    createAndInitTable("pk INT NOT NULL, id INT, dep STRING",
+      """{ "pk": 1, "id": 1, "dep": "hr" }
+        |{ "pk": 2, "id": 2, "dep": "software" }
+        |""".stripMargin)
+    sql(s"ALTER TABLE $tableNameAsString SET TBLPROPERTIES ('accept-any-schema' = 'true')")
+
+    // Spark does not align the assignments for such a table, so this SET clause lists every column
+    // of the target table, including the metadata columns that AddMetadataColumns adds to it
+    val updateStmt = s"UPDATE $tableNameAsString " +
+      "SET pk = pk, id = -1, dep = dep, index = 5, _partition = _partition WHERE pk = 1"
+    val e = intercept[AnalysisException](sql(updateStmt))
+    assert(e.getCondition == "DATATYPE_MISMATCH.INVALID_ROW_LEVEL_OPERATION_ASSIGNMENTS")
+    assert(e.getMessage.contains("Cannot assign to metadata column 'index'"))
+
+    withSQLConf(SQLConf.LEGACY_IGNORE_METADATA_COLUMN_ASSIGNMENTS.key -> "true") {
+      sql(updateStmt)
+    }
+
+    checkAnswer(
+      sql(s"SELECT * FROM $tableNameAsString"),
+      Row(1, -1, "hr") :: Row(2, 2, "software") :: Nil)
+  }
+
   test("update with IN subqueries") {
     withTempView("updated_id", "updated_dep") {
       createAndInitTable("pk INT NOT NULL, id INT, dep STRING",
@@ -598,31 +709,33 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       val updatedDepDF = Seq("software", "hr").toDF()
       updatedDepDF.createOrReplaceTempView("updated_dep")
 
-      sql(
-        s"""UPDATE $tableNameAsString
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString
            |SET dep = 'invalid'
            |WHERE
            | id IN (SELECT * FROM updated_id)
            | AND
            | dep IN (SELECT * FROM updated_dep)
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 1,
+        numCopiedRows = 1)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "invalid") :: Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 1)
 
-      sql(
-        s"""UPDATE $tableNameAsString
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString
            |SET dep = 'invalid'
            |WHERE
            | id IS NULL
            | OR
            | id IN (SELECT value + 2 FROM updated_id)
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 2,
+        numCopiedRows = 0)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "invalid") :: Row(2, 2, "invalid") :: Row(3, null, "invalid") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 0)
     }
   }
 
@@ -637,18 +750,18 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       val updatedEmployeeDF = Seq((None, "hr"), (Some(1), "hr")).toDF()
       updatedEmployeeDF.createOrReplaceTempView("updated_employee")
 
-      sql(
-        s"""UPDATE $tableNameAsString
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString
            |SET dep = 'invalid'
            |WHERE
            | (id, dep) IN (SELECT * FROM updated_employee)
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 1,
+        numCopiedRows = 1)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "invalid") :: Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-
-      checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 1)
     }
   }
 
@@ -666,40 +779,43 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       val updatedDepDF = Seq("software", "hr").toDF()
       updatedDepDF.createOrReplaceTempView("updated_dep")
 
-      sql(
-        s"""UPDATE $tableNameAsString
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString
            |SET dep = 'invalid'
            |WHERE
            | id NOT IN (SELECT * FROM updated_id)
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 0,
+        numCopiedRows = 0)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "hr") :: Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 0, numCopiedRows = 0)
 
-      sql(
-        s"""UPDATE $tableNameAsString
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString
            |SET dep = 'invalid'
            |WHERE
            | id NOT IN (SELECT * FROM updated_id WHERE value IS NOT NULL)
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 2,
+        numCopiedRows = 1)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "invalid") :: Row(2, 2, "invalid") :: Row(3, null, "hr") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 1)
 
-      sql(
-        s"""UPDATE $tableNameAsString
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString
            |SET dep = 'hr'
            |WHERE
            | id NOT IN (SELECT * FROM updated_id)
            | OR
            | dep IN ('software', 'invalid')
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 2,
+        numCopiedRows = 0)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "hr") :: Row(2, 2, "hr") :: Row(3, null, "hr") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 0)
     }
   }
 
@@ -717,51 +833,55 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       val updatedDepDF = Seq("software", "hr").toDF()
       updatedDepDF.createOrReplaceTempView("updated_dep")
 
-      sql(
-        s"""UPDATE $tableNameAsString t
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString t
            |SET dep = 'invalid'
            |WHERE
            | EXISTS (SELECT 1 FROM updated_id d WHERE t.id = d.value)
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 0,
+        numCopiedRows = 0)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "hr") :: Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 0, numCopiedRows = 0)
 
-      sql(
-        s"""UPDATE $tableNameAsString t
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString t
            |SET dep = 'invalid'
            |WHERE
            | EXISTS (SELECT 1 FROM updated_id d WHERE t.id = d.value + 2)
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 1,
+        numCopiedRows = 1)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "invalid") :: Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 1)
 
-      sql(
-        s"""UPDATE $tableNameAsString t
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString t
            |SET dep = 'invalid'
            |WHERE
            | EXISTS (SELECT 1 FROM updated_id d WHERE t.id = d.value) OR t.id IS NULL
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 1,
+        numCopiedRows = 0)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "invalid") :: Row(2, 2, "hardware") :: Row(3, null, "invalid") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 0)
 
-      sql(
-        s"""UPDATE $tableNameAsString t
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString t
            |SET dep = 'invalid'
            |WHERE
            | EXISTS (SELECT 1 FROM updated_id di WHERE t.id = di.value)
            | AND
            | EXISTS (SELECT 1 FROM updated_dep dd WHERE t.dep = dd.value)
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 0,
+        numCopiedRows = 0)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "invalid") :: Row(2, 2, "hardware") :: Row(3, null, "invalid") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 0, numCopiedRows = 0)
     }
   }
 
@@ -779,42 +899,45 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       val updatedDepDF = Seq("software", "hr").toDF()
       updatedDepDF.createOrReplaceTempView("updated_dep")
 
-      sql(
-        s"""UPDATE $tableNameAsString t
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString t
            |SET dep = 'invalid'
            |WHERE
            | NOT EXISTS (SELECT 1 FROM updated_id di WHERE t.id = di.value + 2)
            | AND
            | NOT EXISTS (SELECT 1 FROM updated_dep dd WHERE t.dep = dd.value)
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 1,
+        numCopiedRows = 0)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "hr") :: Row(2, 2, "invalid") :: Row(3, null, "hr") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 0)
 
-      sql(
-        s"""UPDATE $tableNameAsString t
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString t
            |SET dep = 'invalid'
            |WHERE
            | NOT EXISTS (SELECT 1 FROM updated_id d WHERE t.id = d.value + 2)
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 2,
+        numCopiedRows = 1)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "hr") :: Row(2, 2, "invalid") :: Row(3, null, "invalid") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 1)
 
-      sql(
-        s"""UPDATE $tableNameAsString t
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString t
            |SET dep = 'invalid'
            |WHERE
            | NOT EXISTS (SELECT 1 FROM updated_id d WHERE t.id = d.value + 2)
            | OR
            | t.id = 1
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 3,
+        numCopiedRows = 0)
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "invalid") :: Row(2, 2, "invalid") :: Row(3, null, "invalid") :: Nil)
-      checkUpdateMetrics(numUpdatedRows = 3, numCopiedRows = 0)
     }
   }
 
@@ -829,18 +952,18 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       val updatedIdDF = Seq(Some(1), Some(100), None).toDF()
       updatedIdDF.createOrReplaceTempView("updated_id")
 
-      sql(
-        s"""UPDATE $tableNameAsString t
+      validateUpdate(
+        sql(s"""UPDATE $tableNameAsString t
            |SET dep = 'invalid'
            |WHERE
            | id <= (SELECT min(value) FROM updated_id)
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 1,
+        numCopiedRows = 1)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "invalid") :: Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-
-      checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 1)
     }
   }
 
@@ -852,13 +975,14 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |""".stripMargin)
 
     // rand() always generates values in [0, 1) range
-    sql(s"UPDATE $tableNameAsString SET value = rand() WHERE id <= 2")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET value = rand() WHERE id <= 2"),
+      numUpdatedRows = 2,
+      numCopiedRows = 1)
 
     checkAnswer(
       sql(s"SELECT count(*) FROM $tableNameAsString WHERE value < 2.0"),
       Row(2) :: Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 1)
   }
 
   test("SPARK-53538: update with nondeterministic assignments and no wholestage codegen") {
@@ -873,13 +997,14 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
     createAndInitTable(schema, data)
 
     // rand() always generates values in [0, 1) range
-    sql(s"UPDATE $tableNameAsString SET value = rand() WHERE id <= 2")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET value = rand() WHERE id <= 2"),
+      numUpdatedRows = 2,
+      numCopiedRows = 1)
 
     checkAnswer(
       sql(s"SELECT count(*) FROM $tableNameAsString WHERE value < 2.0"),
       Row(2) :: Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 1)
   }
 
   test("update with default values") {
@@ -897,18 +1022,20 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": 3, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET id = DEFAULT WHERE dep = 'hr'")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET id = DEFAULT WHERE dep = 'hr'"),
+      numUpdatedRows = 2,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 42, "hr") :: Row(2, 2, "software") :: Row(3, 42, "hr") :: Nil)
-
-    checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 0)
   }
 
   test("update with current_timestamp default value using DEFAULT keyword") {
     sql(s"""CREATE TABLE $tableNameAsString
-      | (pk INT NOT NULL, current_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""".stripMargin)
+      | (pk INT NOT NULL, current_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP)
+      |$extraTablePropertiesClause""".stripMargin)
     append("pk INT NOT NULL, current_timestamp TIMESTAMP",
       """{ "pk": 1, "i": false, "current_timestamp": "2023-01-01 10:00:00" }
         |{ "pk": 2, "i": true, "current_timestamp": "2023-01-01 11:00:00" }
@@ -942,15 +1069,33 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "s": { "n_c": "ccc", "n_vc": "ccc" }, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET s.n_c = 'x', s.n_vc = 'y' WHERE dep = 'hr'")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET s.n_c = 'x', s.n_vc = 'y' WHERE dep = 'hr'"),
+      numUpdatedRows = 2,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, Row("x  ", "y"), "hr") ::
         Row(2, Row("bbb", "bbb"), "software") ::
         Row(3, Row("x  ", "y"), "hr") :: Nil)
+  }
 
-    checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 0)
+  test("SPARK-61462: update with a condition on a CHAR column") {
+    createTable("pk INT NOT NULL, c CHAR(3), id INT, dep STRING")
+
+    append("pk INT NOT NULL, c STRING, id INT, dep STRING",
+      """{ "pk": 1, "c": "a", "id": 1, "dep": "hr" }
+        |{ "pk": 2, "c": "x", "id": 2, "dep": "software" }
+        |{ "pk": 3, "c": "b", "id": 3, "dep": "hr" }
+        |""".stripMargin)
+
+    // the new values that an UPDATE projects on top of the read relation are not paddings
+    sql(s"UPDATE $tableNameAsString SET id = -1 WHERE c IN ('a', 'b', 'c')")
+
+    checkAnswer(
+      sql(s"SELECT * FROM $tableNameAsString"),
+      Row(1, "a  ", -1, "hr") :: Row(2, "x  ", 2, "software") :: Row(3, "b  ", -1, "hr") :: Nil)
   }
 
   test("SPARK-60708: update char/varchar table with metadata columns") {
@@ -962,19 +1107,23 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": 3, "dep": "hr", "name": "c" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET id = -1 WHERE id IN (1, 2) AND _partition = 'hr'")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET id = -1 WHERE id IN (1, 2) AND _partition = 'hr'"),
+      numUpdatedRows = 1,
+      numCopiedRows = 1)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, "hr", "a") :: Row(2, 2, "software", "b") :: Row(3, 3, "hr", "c") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 1)
 
-    sql(s"UPDATE $tableNameAsString t SET t.id = t.index + 10 WHERE t.pk = 2")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString t SET t.id = t.index + 10 WHERE t.pk = 2"),
+      numUpdatedRows = 1,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, "hr", "a") :: Row(2, 10, "software", "b") :: Row(3, 3, "hr", "c") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 1, numCopiedRows = 0)
   }
 
   test("SPARK-60708: update char/varchar table with an outer metadata reference") {
@@ -995,6 +1144,129 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, -1, "hr", "a") :: Row(2, 2, "software", "b") :: Row(3, 3, "hr", "c") :: Nil)
+  }
+
+  test("SPARK-61479: update with conditions on CHAR columns stored without padding") {
+    withTempView("updated") {
+      createTable("pk INT NOT NULL, c CHAR(3), id INT, dep STRING")
+      // read-side padding also covers values that are not padded in the storage, so the rows to
+      // update must be found by comparing the padded values
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        append("pk INT NOT NULL, c STRING, id INT, dep STRING",
+          """{ "pk": 1, "c": "a", "id": 1, "dep": "hr" }
+            |{ "pk": 2, "c": "b", "id": 2, "dep": "software" }
+            |{ "pk": 3, "c": "x", "id": 3, "dep": "hr" }
+            |{ "pk": 4, "c": "y", "id": 4, "dep": "finance" }
+            |""".stripMargin)
+      }
+
+      sql(s"UPDATE $tableNameAsString SET id = -1 WHERE c IN ('a', 'b', 'c')")
+
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Row(1, "a  ", -1, "hr") :: Row(2, "b  ", -1, "software") ::
+          Row(3, "x  ", 3, "hr") :: Row(4, "y  ", 4, "finance") :: Nil)
+
+      Seq("x  ").toDF("v").createOrReplaceTempView("updated")
+
+      sql(s"UPDATE $tableNameAsString SET id = -2 WHERE c IN (SELECT v FROM updated)")
+
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Row(1, "a  ", -1, "hr") :: Row(2, "b  ", -1, "software") ::
+          Row(3, "x  ", -2, "hr") :: Row(4, "y  ", 4, "finance") :: Nil)
+
+      Seq("y  ").toDF("v").createOrReplaceTempView("updated")
+
+      sql(
+        s"""UPDATE $tableNameAsString t
+           |SET id = -3
+           |WHERE EXISTS (SELECT 1 FROM updated WHERE updated.v = t.c)
+           |""".stripMargin)
+
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Row(1, "a  ", -1, "hr") :: Row(2, "b  ", -1, "software") ::
+          Row(3, "x  ", -2, "hr") :: Row(4, "y  ", -3, "finance") :: Nil)
+
+      // only the conditions read the padded values, the rows keep what is stored
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        checkAnswer(
+          sql(s"SELECT c FROM $tableNameAsString"),
+          Row("a") :: Row("b") :: Row("x") :: Row("y") :: Nil)
+      }
+    }
+  }
+
+  test("SPARK-61479: update with a condition on a CHAR partition column stored without padding") {
+    createTable("pk INT NOT NULL, id INT, dep CHAR(8)")
+    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+      append("pk INT NOT NULL, id INT, dep STRING",
+        """{ "pk": 1, "id": 1, "dep": "hr" }
+          |{ "pk": 2, "id": 2, "dep": "software" }
+          |""".stripMargin)
+    }
+
+    sql(s"UPDATE $tableNameAsString SET id = -1 WHERE dep = 'hr'")
+
+    checkAnswer(
+      sql(s"SELECT * FROM $tableNameAsString"),
+      Row(1, -1, "hr      ") :: Row(2, 2, "software") :: Nil)
+  }
+
+  test("SPARK-61479: update with values from CHAR columns stored without padding") {
+    createTable("pk INT NOT NULL, c CHAR(3), id INT, v STRING, dep STRING")
+    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+      append("pk INT NOT NULL, c STRING, id INT, v STRING, dep STRING",
+        """{ "pk": 1, "c": "a", "id": 1, "dep": "hr" }
+          |{ "pk": 2, "c": "b", "id": 2, "dep": "software" }
+          |""".stripMargin)
+    }
+
+    sql(s"UPDATE $tableNameAsString SET v = c, id = IF(c = 'a', 10, 20)")
+
+    checkAnswer(
+      sql(s"SELECT pk, id, v FROM $tableNameAsString"),
+      Row(1, 10, "a  ") :: Row(2, 20, "b  ") :: Nil)
+  }
+
+  test("SPARK-61479: update reads CHAR columns as the read-side configs define") {
+    createTable("pk INT NOT NULL, c CHAR(3), id INT, dep STRING")
+    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+      append("pk INT NOT NULL, c STRING, id INT, dep STRING",
+        """{ "pk": 1, "c": "a", "id": 1, "dep": "hr" }
+          |""".stripMargin)
+    }
+
+    Seq(
+      Seq(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") -> 1,
+      Seq(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") -> 1,
+      Seq(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") -> 3,
+      Seq(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") -> 3
+    ).foreach { case (confs, expectedLength) =>
+      withSQLConf(confs: _*) {
+        sql(s"UPDATE $tableNameAsString SET id = length(c)")
+      }
+      checkAnswer(sql(s"SELECT id FROM $tableNameAsString"), Row(expectedLength))
+    }
+  }
+
+  test("SPARK-61935: update checks NOT NULL for a Scala UDF with a primitive input") {
+    withUserDefinedFunction("plus1" -> true) {
+      spark.udf.register("plus1", (x: Int) => x + 1)
+      createAndInitTable("pk INT NOT NULL, salary INT NOT NULL, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }
+          |{ "pk": 2, "salary": 200, "dep": "software" }
+          |""".stripMargin)
+      val e = intercept[SparkRuntimeException] {
+        sql(s"UPDATE $tableNameAsString SET salary = plus1(IF(pk = 1, NULL, salary)) WHERE pk = 1")
+      }
+      assert(e.getCondition == "NOT_NULL_ASSERT_VIOLATION")
+    }
   }
 
   test("update with NOT NULL checks") {
@@ -1105,7 +1377,7 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
 
     // check target table was scanned correctly
     val targetTxnTable = txnTables(tableNameAsString)
-    val expectedNumTargetScans = if (deltaUpdate) 2 else 3
+    val expectedNumTargetScans = if (deltaBasedUpdate) 2 else 3
     assert(targetTxnTable.scanEvents.size == expectedNumTargetScans)
 
     // check target table scans for UPDATE condition (dep = 'hr')
@@ -1117,7 +1389,7 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
 
     // check source table was scanned correctly
     val sourceTxnTable = txnTables(sourceNameAsString)
-    val expectedNumSourceScans = if (deltaUpdate) 2 else 4
+    val expectedNumSourceScans = if (deltaBasedUpdate) 2 else 4
     assert(sourceTxnTable.scanEvents.size == expectedNumSourceScans)
 
     // check source table scans in CTE (salary > 100)
@@ -1165,7 +1437,7 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
 
     // check source table was scanned correctly (dep = 'hr' filter in the subquery)
     val sourceTxnTable = txnTables(sourceNameAsString)
-    val expectedNumSourceScans = if (deltaUpdate) 2 else 4
+    val expectedNumSourceScans = if (deltaBasedUpdate) 2 else 4
     assert(sourceTxnTable.scanEvents.size == expectedNumSourceScans)
 
     val numSubquerySourceScans = sourceTxnTable.scanEvents.flatten.count {
@@ -1176,7 +1448,7 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
 
     // check target table was scanned correctly
     val targetTxnTable = txnTables(tableNameAsString)
-    val expectedNumTargetScans = if (deltaUpdate) 2 else 3
+    val expectedNumTargetScans = if (deltaBasedUpdate) 2 else 3
     assert(targetTxnTable.scanEvents.size == expectedNumTargetScans)
 
     // check txn state was propagated correctly
@@ -1300,7 +1572,7 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
 
       // check target table was scanned correctly
       val targetTxnTable = txnTables(tableNameAsString)
-      val expectedNumTargetScans = if (deltaUpdate) 4 else 7
+      val expectedNumTargetScans = if (deltaBasedUpdate) 4 else 7
       assert(targetTxnTable.scanEvents.size == expectedNumTargetScans)
 
       // check target table scans as UPDATE target (dep = 'hr')
@@ -1308,7 +1580,7 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         case sources.EqualTo("dep", "hr") => true
         case _ => false
       }
-      val expectedNumUpdateTargetScans = if (deltaUpdate) 2 else 3
+      val expectedNumUpdateTargetScans = if (deltaBasedUpdate) 2 else 3
       assert(numUpdateTargetScans == expectedNumUpdateTargetScans)
 
       // check target table scans in view as source (pk < 10)
@@ -1316,12 +1588,12 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
         case sources.LessThan("pk", 10L) => true
         case _ => false
       }
-      val expectedNumViewTargetScans = if (deltaUpdate) 2 else 4
+      val expectedNumViewTargetScans = if (deltaBasedUpdate) 2 else 4
       assert(numViewTargetScans == expectedNumViewTargetScans)
 
       // check source table scans in view
       val sourceTxnTable = txnTables(sourceNameAsString)
-      val expectedNumSourceScans = if (deltaUpdate) 2 else 4
+      val expectedNumSourceScans = if (deltaBasedUpdate) 2 else 4
       assert(sourceTxnTable.scanEvents.size == expectedNumSourceScans)
 
       // check txn state was propagated correctly
