@@ -216,11 +216,14 @@ class SQLFunctionSuite extends SharedSparkSession {
             "RETURN SELECT coalesce(lbl.x?, 0)"
         ).foreach { createFunction =>
           Seq("", "DECLARE x INT DEFAULT 7; ").foreach { declare =>
-            val e = intercept[AnalysisException] {
-              sql(s"BEGIN lbl: BEGIN $declare$createFunction; END; END")
-            }
-            assert(e.getCondition.startsWith("UNRESOLVED_COLUMN"), e.getMessage)
-            assert(e.getMessageParameters.get("objectName") == "`lbl`.`x`", e.getMessage)
+            checkError(
+              exception = intercept[AnalysisException] {
+                sql(s"BEGIN lbl: BEGIN $declare$createFunction; END; END")
+              },
+              condition = "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+              sqlState = Some("42703"),
+              parameters = Map("objectName" -> "`lbl`.`x`"),
+              queryContext = Array(ExpectedContext(fragment = "lbl.x?")))
           }
         }
         assert(!spark.catalog.functionExists("persistent_label_var_fn"))

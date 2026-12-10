@@ -104,7 +104,8 @@ object OptionalReferences {
    * plans of their subquery expressions and in the plans and expressions that an operator keeps
    * outside of its children and expressions, or None: the common table expressions of
    * `UnresolvedWith`, the query of a command such as EXPLAIN or DESCRIBE QUERY, and the window
-   * specifications of a WINDOW clause.
+   * specifications of a WINDOW clause. The plans of subquery expressions are inner children of the
+   * operator as well, and are searched once, as a part of its expressions.
    */
   def unresolvedOptionalReference(plan: LogicalPlan): Option[Expression] = {
     val expressions = plan match {
@@ -121,8 +122,6 @@ object OptionalReferences {
       .flatMap(expression => unresolvedOptionalReference(expression))
       .nextOption()
       .orElse {
-        // The subquery plans of the operator are inner children as well, and the search of its
-        // expressions has covered them, so that every plan is searched once.
         val subqueryPlans = plan.expressions.flatMap(_.collect {
           case subquery: SubqueryExpression => subquery.plan
         })

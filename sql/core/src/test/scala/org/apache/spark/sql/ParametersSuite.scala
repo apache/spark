@@ -2890,6 +2890,7 @@ class ParametersSuite extends SharedSparkSession {
       checkError(
         exception = intercept[ParseException](spark.sql(query, Map("p" -> 1))),
         condition = "PARSE_SYNTAX_ERROR",
+        sqlState = "42601",
         parameters = Map("error" -> "end of input", "hint" -> ""),
         context = ExpectedContext(fragment = query, start = 0, stop = query.length - 1))
     }

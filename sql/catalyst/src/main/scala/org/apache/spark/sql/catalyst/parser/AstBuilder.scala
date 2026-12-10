@@ -4774,7 +4774,7 @@ class AstBuilder extends DataTypeAstBuilder
   override def visitDereference(ctx: DereferenceContext): Expression = withOrigin(ctx) {
     // Only the last part of a name can be optional, and a field of an optional reference cannot
     // be extracted, see `OptionalReferences`.
-    rejectOptionalMarker(ctx.base, ctx)
+    rejectOptionalMarker(ctx.base, Some(ctx))
     // Use getIdentifierText to handle both regular identifiers and IDENTIFIER('literal')
     val attr = getIdentifierText(ctx.fieldName)
     expression(ctx.base) match {
@@ -4815,7 +4815,7 @@ class AstBuilder extends DataTypeAstBuilder
     }
     val potentialAlias = parsedPath.get.collect { case Named(name) => name }.lastOption
     // A path cannot be extracted from an optional reference, see `OptionalReferences`.
-    rejectOptionalMarker(ctx.col, ctx)
+    rejectOptionalMarker(ctx.col, Some(ctx))
     val node = SemiStructuredExtract(expression(ctx.col), path)
     potentialAlias.map { colName => Alias(node, colName)() }.getOrElse(node)
   }
@@ -4870,10 +4870,10 @@ class AstBuilder extends DataTypeAstBuilder
    */
   private def rejectOptionalMarker(
       ctx: PrimaryExpressionContext,
-      reference: ParserRuleContext = null): Unit = {
+      reference: Option[ParserRuleContext] = None): Unit = {
     firstOptionalMarker(ctx).foreach { marker =>
       throw QueryParsingErrors.unexpectedOptionalReferenceMarkerError(
-        Option(reference).getOrElse(ctx), marker)
+        reference.getOrElse(ctx), marker)
     }
   }
 
@@ -4897,7 +4897,7 @@ class AstBuilder extends DataTypeAstBuilder
    */
   override def visitSubscript(ctx: SubscriptContext): Expression = withOrigin(ctx) {
     // A subscript cannot be extracted from an optional reference, see `OptionalReferences`.
-    rejectOptionalMarker(ctx.value, ctx)
+    rejectOptionalMarker(ctx.value, Some(ctx))
     UnresolvedExtractValue(expression(ctx.value), expression(ctx.index))
   }
 

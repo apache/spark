@@ -282,6 +282,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
     checkError(
       exception = intercept[ParseException](CatalystSqlParser.parsePlan("SELECT ':' +")),
       condition = "PARSE_SYNTAX_ERROR",
+      sqlState = "42601",
       parameters = Map("error" -> "end of input", "hint" -> ""))
   }
 
@@ -315,6 +316,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
       checkError(
         exception = intercept[ParseException](substitutor.substitute(sql)),
         condition = "PARSE_SYNTAX_ERROR",
+        sqlState = "42601",
         parameters = Map("error" -> "end of input", "hint" -> ""))
     }
     checkError(
@@ -322,6 +324,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
         substitutor.substitute("SELECT CAST(1 AS DECIMAL(:p, 2)), 'x:y'")
       },
       condition = "UNBOUND_SQL_PARAMETER",
+      sqlState = "42P02",
       parameters = Map("name" -> "p"),
       context = ExpectedContext(":p", 25, 26))
     checkError(
@@ -329,11 +332,13 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
         substitutor.substitute("SELECT :a, ?", expectationType = ParameterExpectation.Unknown)
       },
       condition = "INVALID_QUERY_MIXED_QUERY_PARAMETERS",
+      sqlState = "42613",
       parameters = Map.empty)
     // An unclosed comment is reported by the substitution, as before.
     checkError(
       exception = intercept[ParseException](substitutor.substitute("SELECT 1 /* a:b")),
       condition = "UNCLOSED_BRACKETED_COMMENT",
+      sqlState = "42601",
       parameters = Map.empty)
   }
 
@@ -355,11 +360,13 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
           expectationType = ParameterExpectation.Unknown)
       },
       condition = "INVALID_QUERY_MIXED_QUERY_PARAMETERS",
+      sqlState = "42613",
       parameters = Map.empty)
     // An unclosed comment after an early marker is still reported.
     checkError(
       exception = intercept[ParseException](substitutor.substitute("SELECT :p /* a?b")),
       condition = "UNCLOSED_BRACKETED_COMMENT",
+      sqlState = "42601",
       parameters = Map.empty)
   }
 

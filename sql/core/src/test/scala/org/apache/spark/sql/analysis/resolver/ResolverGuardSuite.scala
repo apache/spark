@@ -1029,7 +1029,8 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase with SqlScriptingTestUti
     }
   }
 
-  gridTest("Optional references")(Seq(true, false)) { enabled =>
+  gridTest("Optional references are admitted only while their single-pass resolution is enabled")(
+      Seq(true, false)) { enabled =>
     val expectedReason = if (enabled) None else Some("optional reference")
     withSQLConf(
       SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",

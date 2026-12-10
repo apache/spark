@@ -7410,12 +7410,12 @@
     "subClass" : {
       "IN_DDL" : {
         "message" : [
-          "Column and parameter defaults, generation expressions, CHECK constraints, table options, and metric view definitions must not contain optional references."
+          "It is stored with the object definition. Reference the name without `?`."
         ]
       },
       "IN_DML" : {
         "message" : [
-          "Statements that modify existing rows, and conditions that select the rows to replace, must not contain optional references."
+          "A missing name must not change which rows are modified. Reference it without `?`."
         ]
       }
     },

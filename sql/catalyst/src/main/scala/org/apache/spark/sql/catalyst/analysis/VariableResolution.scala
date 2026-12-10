@@ -206,6 +206,19 @@ class VariableResolution(
       .exists(_.isScopeLabel(normalizeNameParts(qualifier).head))
   }
 
+  /**
+   * Whether a label of a SQL script can qualify a name for [[isVariableQualifier]]. It cannot in
+   * the query of a view that is read or defined, in the body of a persistent SQL function that is
+   * called or created, or in the body of a procedure that runs with the namespace of its
+   * definition: they cannot see the variables of the script that runs them, so a definition that
+   * depends on a label fails when it is created rather than when it is read or called.
+   */
+  def canResolveScopeLabels: Boolean = {
+    val context = AnalysisContext.get
+    context.catalogAndNamespace.isEmpty && !context.isViewDefinition &&
+      !context.isPersistentSQLFunctionBody
+  }
+
   // Variable names and scope labels are case insensitive unless the analysis is case sensitive.
   private def normalizeNameParts(nameParts: Seq[String]): Seq[String] = {
     if (conf.caseSensitiveAnalysis) {

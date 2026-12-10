@@ -477,6 +477,11 @@ object Analyzer {
    *  - `applySessionOverrides` overlays the active session's retained resolution configs via
    *    [[retainResolutionConfigsForAnalysis]], gated on
    *    [[SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION]].
+   *
+   * Under the same gate, and also when the body is parsed, an explicit setting of
+   * [[SQLConf.OPTIONAL_REFERENCES_ENABLED]] in the active session replaces the captured one, like
+   * for the body of a view: it decides whether the body is parsed and resolved with optional
+   * references (`x?`).
    */
   def buildSQLFunctionConf(
       function: SQLFunction,
@@ -490,6 +495,10 @@ object Analyzer {
     if (applySessionOverrides &&
         conf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION)) {
       retainResolutionConfigsForAnalysis(newConf = functionConf, existingConf = conf)
+    }
+    if (conf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION) &&
+        conf.contains(SQLConf.OPTIONAL_REFERENCES_ENABLED.key)) {
+      functionConf.setConf(SQLConf.OPTIONAL_REFERENCES_ENABLED, conf.optionalReferencesEnabled)
     }
     functionConf
   }
@@ -4774,12 +4783,16 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
  * If the expression hosting [[TempResolvedColumn]] is not resolved, [[TempResolvedColumn]] will
  * remain with `hasTried` as false. We should strip [[TempResolvedColumn]], so that users can see
  * the reason why the expression is not resolved, e.g. type mismatch.
+ *
+ * A subquery plan that still has unresolved optional references (`x?`) is left unchanged, see
+ * `ResolveOptionalReferences.isUnfinishedSubqueryPlan`: HAVING and ORDER BY can still resolve
+ * these columns when the plan is resolved again, after its unresolvable optional references are
+ * replaced.
  */
 object RemoveTempResolvedColumn extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (ResolveOptionalReferences.isUnfinishedSubqueryPlan(plan)) {
-      // HAVING and ORDER BY can still resolve these columns when the subquery plan is resolved
-      // again, after its unresolvable optional references are replaced.
+    if (conf.optionalReferencesEnabled &&
+        ResolveOptionalReferences.isUnfinishedSubqueryPlan(plan)) {
       plan
     } else {
       plan.resolveExpressionsWithPruning(_.containsPattern(TEMP_RESOLVED_COLUMN)) {

@@ -310,9 +310,15 @@ class DataFrameSuite extends SharedSparkSession
           () => df.selectExpr("id?"),
           () => df.select(expr("id?")),
           () => df.where("id? IS NULL")).foreach { query =>
-          val e = intercept[AnalysisException](query())
-          assert(e.getCondition == "PARSE_SYNTAX_ERROR", e.getMessage)
-          assert(e.getMessageParameters.get("error") == "'?'", e.getMessage)
+          // The hint depends on whether the parser can recover at the `?`.
+          checkError(
+            exception = intercept[AnalysisException](query()),
+            condition = "PARSE_SYNTAX_ERROR",
+            sqlState = Some("42601"),
+            parameters = Map(
+              "error" -> java.util.regex.Pattern.quote("'?'"),
+              "hint" -> "(: extra input '\\?')?"),
+            matchPVals = true)
         }
       }
     }

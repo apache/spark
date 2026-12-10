@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql
 
+import java.util.regex.Pattern
+
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.classic.Dataset
@@ -34,11 +36,11 @@ import org.apache.spark.sql.test.SharedSparkSession
 
 /**
  * Tests of optional references (`x?`) that the golden file `optional-references.sql`, which covers
- * the queries, cannot express: a second analysis of the same unresolved plan, a query that only the
- * fixed-point analyzer resolves, errors whose context is relative to text that is parsed apart from
- * the statement, such as the parameter list of a SQL function and the source of a metric view,
- * names qualified with the current catalog, which differs between the test modes of the golden
- * file, and a session that does not set the config, which RESET cannot give over JDBC.
+ * the queries, cannot express: a second analysis of the same unresolved plan, a query whose error
+ * differs between the analyzers, errors whose context is relative to text that is parsed
+ * apart from the statement, such as the parameter list of a SQL function and the source of a
+ * metric view, names qualified with the current catalog, which differs between the test modes of
+ * the golden file, and a session that does not set the config, which RESET cannot give over JDBC.
  */
 class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
 
@@ -69,19 +71,17 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
   test("SPARK-61494: a HAVING name whose prefix is a column of the SELECT list is not optional") {
     // `s.y` first resolves to the column `y` of `s`, which is not grouped, so HAVING resolves the
     // name again against the SELECT list, where `s` is a struct without a field `y`. A field is
-    // not optional, so the name fails with or without `?`. The single-pass resolver does not
-    // resolve such a qualified name against the SELECT list, with or without `?`, so this runs
-    // the fixed-point analyzer.
-    withSQLConf(
-      SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
-      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
-      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+    // not optional, so the name fails as it does without `?`. The error itself differs between the
+    // single-pass and fixed-point analyzers, with or without `?`, so this compares the two.
+    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
       val query = "SELECT named_struct('x', 1) AS s FROM VALUES (1, 2) AS s(k, y) GROUP BY k " +
         "HAVING s.y%s IS NULL"
-      val conditions = Seq("?", "").map { marker =>
-        intercept[AnalysisException](sql(query.format(marker)).collect()).getCondition
+      val Seq(withMarker, withoutMarker) = Seq("?", "").map { marker =>
+        intercept[AnalysisException](sql(query.format(marker)).collect())
       }
-      assert(conditions == Seq("FIELD_NOT_FOUND", "FIELD_NOT_FOUND"))
+      assert(withMarker.getCondition == withoutMarker.getCondition, withMarker.getMessage)
+      assert(withMarker.getMessageParameters == withoutMarker.getMessageParameters,
+        withMarker.getMessage)
     }
   }
 
@@ -106,9 +106,17 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
           s"$catalog.default.id",
           s"$catalog.qualified_t.missing").foreach { name =>
           Seq(s"$name?", name).foreach { reference =>
-            val e = intercept[AnalysisException](sql(s"SELECT $reference FROM qualified_t"))
-            assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", e.getMessage)
-            assert(e.getMessageParameters.get("objectName") == toSQLId(name), e.getMessage)
+            val sqlText = s"SELECT $reference FROM qualified_t"
+            checkError(
+              exception = intercept[AnalysisException](sql(sqlText)),
+              condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+              sqlState = Some("42703"),
+              parameters = Map(
+                "objectName" -> Pattern.quote(toSQLId(name)),
+                "proposal" -> ".*"),
+              matchPVals = true,
+              queryContext = Array(ExpectedContext(
+                fragment = reference, start = 7, stop = 7 + reference.length - 1)))
           }
         }
       }
@@ -133,20 +141,32 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
         checkError(
           exception = intercept[ParseException](sql("SELECT id? FROM captured_v")),
           condition = "PARSE_SYNTAX_ERROR",
+          sqlState = "42601",
           parameters = Map("error" -> "'?'", "hint" -> ""))
         checkAnswer(sql("SELECT * FROM captured_v"), Row(1, null))
         checkAnswer(sql("SELECT captured_fn()"), Row(10))
         checkAnswer(sql("SELECT * FROM captured_table_fn()"), Row(10))
 
+        val viewContext = ExpectedContext("VIEW", "captured_v", 14, 23, "captured_v")
         withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "false") {
+          // The `?` of each body is a syntax error, which a view reports as such.
+          checkError(
+            exception = intercept[AnalysisException](sql("SELECT * FROM captured_v").collect()),
+            condition = "PARSE_SYNTAX_ERROR",
+            sqlState = Some("42601"),
+            parameters = Map("error" -> "'?'", "hint" -> ""),
+            queryContext = Array(viewContext))
           Seq(
-            "SELECT * FROM captured_v",
-            "SELECT captured_fn()",
-            "SELECT * FROM captured_table_fn()").foreach { query =>
-            intercept[AnalysisException](sql(query).collect())
+            "SELECT captured_fn()" -> "captured_fn()",
+            "SELECT * FROM captured_table_fn()" -> "captured_table_fn()"
+          ).foreach { case (query, call) =>
+            checkError(
+              exception = intercept[AnalysisException](sql(query).collect()),
+              condition = "PARSE_SYNTAX_ERROR",
+              sqlState = Some("42601"),
+              parameters = Map("error" -> "'?'", "hint" -> ""),
+              queryContext = Array(ExpectedContext(fragment = call)))
           }
-          val e = intercept[AnalysisException](sql("SELECT * FROM captured_v").collect())
-          assert(e.getCondition == "PARSE_SYNTAX_ERROR", e.getMessage)
         }
       }
     }
@@ -169,9 +189,12 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
         val e = intercept[AnalysisException] {
           sql(s"CREATE VIEW mv WITH METRICS LANGUAGE YAML AS $$$$\n$yaml\n$$$$")
         }
-        assert(e.getCondition == "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DDL", e.getMessage)
-        assert(e.getMessageParameters.get("context") == "METRIC VIEW", e.getMessage)
-        assert(e.getQueryContext.map(_.fragment).toSeq == Seq("missing?"), e.getMessage)
+        checkError(
+          exception = e,
+          condition = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DDL",
+          sqlState = Some("0A000"),
+          parameters = Map("context" -> "METRIC VIEW"),
+          queryContext = Array(ExpectedContext(fragment = "missing?", start = 22, stop = 29)))
         assert(!spark.catalog.tableExists("mv"))
       }
     }

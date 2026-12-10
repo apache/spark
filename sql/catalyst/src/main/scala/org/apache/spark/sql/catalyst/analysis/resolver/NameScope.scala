@@ -1741,7 +1741,8 @@ class NameScopeStack(
           resolver = conf.resolver,
           isVariableQualifier = variableResolution.isVariableQualifier(
             _,
-            includeScopeLabels = !parameters.restrictTempVariableResolutionToReferredNames)
+            includeScopeLabels = !parameters.restrictTempVariableResolutionToReferredNames &&
+              variableResolution.canResolveScopeLabels)
         )) {
         Some(
           NameTarget(

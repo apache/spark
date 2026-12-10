@@ -155,6 +155,7 @@ class SparkSqlParser extends AbstractSqlParser {
           case PositionalParameterContext(params) => params.nonEmpty
           case HybridParameterContext(args, _) => args.nonEmpty
         }
+
         if (SQLConf.get.legacyParameterSubstitutionConstantsOnly) {
           // Legacy mode: Parameters are detected but substitution is deferred to analysis phase.
           // Only set hasParameters if the context actually contains parameters.

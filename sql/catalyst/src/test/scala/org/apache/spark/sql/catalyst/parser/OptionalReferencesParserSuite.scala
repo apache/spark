@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.parser
 
 import java.util.Locale
+import java.util.regex.Pattern
 
 import scala.jdk.CollectionConverters._
 
@@ -106,12 +107,16 @@ class OptionalReferencesParserSuite extends PlanTest {
   private def checkUnexpectedMarker(sqlText: String, position: Int)(parse: String => Any): Unit = {
     assert(sqlText.charAt(position) == '?')
     val exception = intercept[ParseException](parse(sqlText))
-    assert(exception.getCondition == "PARSE_SYNTAX_ERROR")
-    assert(exception.getMessageParameters.get("error") == "'?'")
-    assert(exception.getQueryContext.isEmpty)
+    // The hint depends on whether the parser can recover at the `?`.
+    checkError(
+      exception = exception,
+      condition = "PARSE_SYNTAX_ERROR",
+      sqlState = Some("42601"),
+      parameters = Map("error" -> Pattern.quote("'?'"), "hint" -> "(: extra input '\\?')?"),
+      matchPVals = true)
+    // `checkError` does not check the position of a syntax error.
     assert(exception.start.line.contains(1))
     assert(exception.start.startPosition.contains(position))
-    assert(exception.getMessage.contains(sqlText))
   }
 
   /** Like [[checkUnexpectedMarker]], at the first `?` of `sqlText`. */
@@ -167,7 +172,7 @@ class OptionalReferencesParserSuite extends PlanTest {
         "IDENTIFIER('t' || '.c')?",
         "s.IDENTIFIER('x' || 'y')?"
       ).foreach(checkUnexpectedFirstMarker(_)(parseExpression))
-      intercept[ParseException](parseExpression("IDENTIFIER('abs')?(1)"))
+      checkUnexpectedFirstMarker("IDENTIFIER('abs')?(1)")(parseExpression)
     }
     withSQLConf(
       SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
@@ -290,9 +295,13 @@ class OptionalReferencesParserSuite extends PlanTest {
         case (sqlText, position) =>
           checkUnexpectedMarker(sqlText, position)(parseExpression)
       }
-      Seq("t.*?", "x? -> x").foreach { sqlText =>
-        intercept[ParseException](parseExpression(sqlText))
-      }
+      checkUnexpectedFirstMarker("t.*?")(parseExpression)
+      // The name of a lambda parameter is not a reference, so the error is at the arrow.
+      checkError(
+        exception = intercept[ParseException](parseExpression("x? -> x")),
+        condition = "PARSE_SYNTAX_ERROR",
+        sqlState = "42601",
+        parameters = Map("error" -> "'->'", "hint" -> ""))
     }
   }
 

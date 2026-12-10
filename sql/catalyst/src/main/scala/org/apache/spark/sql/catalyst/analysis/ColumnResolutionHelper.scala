@@ -355,6 +355,10 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     case _ => e
   }
 
+  /**
+   * Resolves the references of `selectList` to the lateral column aliases that it defines. The
+   * alias of an optional reference (`x?`) that is not found is not a lateral column alias.
+   */
   protected def resolveLateralColumnAlias(selectList: Seq[Expression]): Seq[Expression] = {
     if (!conf.getConf(SQLConf.LATERAL_COLUMN_ALIAS_IMPLICIT_ENABLED)) return selectList
 
@@ -408,7 +412,6 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     }
 
     selectList.map {
-      // The alias of an optional reference that is not found is not a lateral column alias.
       case a: Alias if !OptionalReferences.isNullReferenceAlias(a) =>
         val result = resolve(a)
         val lowerCasedName = a.name.toLowerCase(Locale.ROOT)

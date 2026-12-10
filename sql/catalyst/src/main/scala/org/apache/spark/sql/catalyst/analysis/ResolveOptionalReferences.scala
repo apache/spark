@@ -102,7 +102,9 @@ class ResolveOptionalReferences(
    * The traversal is top-down so that an operator is only considered while its children are the
    * ones that the "Resolution" batch resolved its references against. An operator above a
    * replaced one waits for `resolveAgain`, which can still resolve its references in other ways,
-   * for example as lateral column aliases or as variables.
+   * for example as lateral column aliases or as variables. A lateral join only wraps the plan of
+   * its subquery: its join condition can reference the output of the subquery, which is not known
+   * yet.
    */
   private def replaceUnresolvableOptionalReferences(plan: LogicalPlan): LogicalPlan = {
     plan.resolveOperatorsDown {
@@ -111,7 +113,6 @@ class ResolveOptionalReferences(
         replaceInAggregateExpressions(aggregate)
       case lateralJoin: LateralJoin
           if lateralJoin.left.resolved && !lateralJoin.right.plan.resolved =>
-        // The join condition can reference the output of the subquery, which is not known yet.
         if (hasUnresolvedOptionalReferences(lateralJoin.right.plan)) {
           lateralJoin.copy(right = wrapSubqueryPlan(lateralJoin.right))
         } else {
@@ -143,7 +144,8 @@ class ResolveOptionalReferences(
   /**
    * Replaces the optional references of `expression` that resolve to NULL against
    * `attributeGroups`.
-   * A top-level reference keeps its name through an [[Alias]] of its last name part.
+   * A top-level reference keeps its name through an [[Alias]] of its last name part. The NULL
+   * keeps the position of the reference, so that an error about it points there.
    *
    * {{{
    *   -- `t` has no column `name`.
@@ -163,9 +165,8 @@ class ResolveOptionalReferences(
           resolver = conf.resolver,
           isVariableQualifier = variableResolution.isVariableQualifier(
             _,
-            includeScopeLabels = canResolveScopeLabels)
+            includeScopeLabels = variableResolution.canResolveScopeLabels)
         ) =>
-      // The NULL keeps the position of the reference, so that an error about it points there.
       CurrentOrigin.withOrigin(unresolvedAttribute.origin) {
         val nullReference = OptionalReferences.nullReference()
         if (isTopLevel) {
@@ -280,18 +281,6 @@ object ResolveOptionalReferences {
       case other =>
         other.children.exists(isOrHasUnresolvedOptionalReference)
     })
-  }
-
-  /**
-   * Whether a label of a SQL script can qualify a name. It cannot in the query of a view that is
-   * read or defined, or in the body of a persistent SQL function that is called or created: they
-   * cannot see the variables of a script, so a definition that depends on a label fails when it
-   * is created rather than when it is read or called.
-   */
-  private def canResolveScopeLabels: Boolean = {
-    val context = AnalysisContext.get
-    context.catalogAndNamespace.isEmpty && !context.isViewDefinition &&
-      !context.isPersistentSQLFunctionBody
   }
 
   private def isPlanOfSubquery: Boolean = AnalysisContext.get.isSubqueryPlan
