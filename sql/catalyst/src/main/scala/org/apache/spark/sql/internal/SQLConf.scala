@@ -4798,6 +4798,20 @@ object SQLConf {
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
       .createWithDefault(2)
 
+  val STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION =
+    buildConf("spark.sql.streaming.join.legacy.acceptUnsafeWatermarkDirection")
+      .internal()
+      .doc("When false, a streaming query fails when it starts if the eviction of one of its " +
+        "stream-stream joins is known to lose matches or never output unmatched rows, see the " +
+        "error condition STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE. When true, the check " +
+        "only logs a warning. A streaming query records the value in its checkpoint when it " +
+        "first starts. A checkpoint written by an earlier version has no value and restores " +
+        "true, so such a query keeps running as before.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val STREAMING_SESSION_WINDOW_MERGE_SESSIONS_IN_LOCAL_PARTITION =
     buildConf("spark.sql.streaming.sessionWindow.merge.sessions.in.local.partition")
       .doc("When true, streaming session window sorts and merge sessions in local partition " +

@@ -1369,6 +1369,15 @@ This is similar to the [guarantees provided by watermarking on aggregations](#se
 A watermark delay of "2 hours" guarantees that the engine will never drop any data that is less than
  2 hours delayed. But data delayed by more than 2 hours may or may not get processed.
 
+With watermarks on both inputs and an equality on a watermarked column, the join removes a row of
+an input from its state by that equality alone. If the other input's side of that equality is its
+event-time column, or the end of its window, shifted backward by constants, such as
+`leftTime = rightTime - INTERVAL 10 SECONDS`, a later row of the other input that is within its
+watermark delay can miss a row that the join already removed, so the join loses that match. Such a
+query fails when it starts. To fix it, move the shift to the other side of the equality, as in
+`leftTime + INTERVAL 10 SECONDS = rightTime`. Other forms of that equality are not checked yet
+(see SPARK-62794).
+
 ##### Outer Joins with Watermarking
 While the watermark + event-time constraints is optional for inner joins, for outer joins
 they must be specified. This is because for generating the NULL results in outer join, the
@@ -1376,6 +1385,16 @@ engine must know when an input row is not going to match with anything in the fu
 watermark + event-time constraints must be specified for generating correct results. Therefore,
 a query with outer-join will look quite like the ad-monetization example earlier, except that
 there will be an additional parameter specifying it to be an outer-join.
+
+The watermark that bounds the state of an input whose unmatched rows the join outputs must be the
+other input's. A query fails when it starts in these cases: the join has an equality on a
+watermarked column and the other input has no watermark; the other input's side of the equality
+that the join evicts by is that input's event-time column, or the end of its window, shifted
+backward by constants; or the join has no such equality, and no time range condition bounds the
+input's event-time column by the other input's watermark, as
+`leftTime >= rightTime - INTERVAL 1 HOUR` does. A full outer join needs this for both inputs, so it
+needs watermarks on both. Other forms of the equality are not checked yet (see SPARK-62794), nor
+are the cases that SPARK-62002, SPARK-61989 and SPARK-61990 track.
 
 <div class="codetabs">
 
@@ -1553,8 +1572,8 @@ regarding watermark delays and whether data will be dropped or not.
   <tr>
     <td style="vertical-align: middle;">Full Outer</td>
     <td style="vertical-align: middle;">
-      Conditionally supported, must specify watermark on one side + time constraints for correct
-      results, optionally specify watermark on the other side for all state cleanup
+      Conditionally supported, must specify watermark on both sides + time constraints for
+      correct results
     </td>
   </tr>
   <tr>
