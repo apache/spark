@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, DeleteFromTableWithFilters, LogicalPlan, ReplaceData, RowLevelWrite, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -50,9 +50,10 @@ object OptimizeMetadataOnlyDeleteFromTable extends Rule[LogicalPlan] with Predic
             logDebug(s"Switching to delete with filters: " +
               s"${filtersOpt.get.mkString("[", ", ", "]")}")
             DeleteFromTableWithFilters(
-              relation, filtersOpt.get.toImmutableArraySeq, relation.options)
+              relation, filtersOpt.get.toImmutableArraySeq, rowLevelPlan.output, relation.options)
           } else {
-            tryDeleteWithPartitionPredicates(table, relation, normalizedPredicates)
+            tryDeleteWithPartitionPredicates(
+              table, relation, normalizedPredicates, rowLevelPlan.output)
               .getOrElse {
                 logDebug(s"Falling back to row-level delete on ${relation.table.name()}")
                 rowLevelPlan
@@ -60,7 +61,7 @@ object OptimizeMetadataOnlyDeleteFromTable extends Rule[LogicalPlan] with Predic
           }
 
         case _: TruncatableTable if cond == TrueLiteral =>
-          DeleteFromTable(relation, cond)
+          DeleteFromTable(relation, cond, rowLevelPlan.output)
 
         case _ =>
           rowLevelPlan
@@ -77,7 +78,8 @@ object OptimizeMetadataOnlyDeleteFromTable extends Rule[LogicalPlan] with Predic
   private def tryDeleteWithPartitionPredicates(
       table: SupportsDeleteV2,
       relation: DataSourceV2Relation,
-      normalizedPredicates: Seq[Expression]): Option[LogicalPlan] = {
+      normalizedPredicates: Seq[Expression],
+      output: Seq[Attribute]): Option[LogicalPlan] = {
     for {
       partitionFields <- PushDownUtils.getPartitionPredicateSchema(relation)
       flattenedFilters = PushDownUtils.flattenNestedPartitionFilters(
@@ -93,7 +95,7 @@ object OptimizeMetadataOnlyDeleteFromTable extends Rule[LogicalPlan] with Predic
     } yield {
       logDebug(s"Switching to delete with PartitionPredicate filters: " +
         s"${combined.mkString("[", ", ", "]")}")
-      DeleteFromTableWithFilters(relation, combined.toImmutableArraySeq, relation.options)
+      DeleteFromTableWithFilters(relation, combined.toImmutableArraySeq, output, relation.options)
     }
   }
 
@@ -113,11 +115,11 @@ object OptimizeMetadataOnlyDeleteFromTable extends Rule[LogicalPlan] with Predic
     type ReturnType = (RowLevelWrite, RowLevelOperation.Command, Expression, LogicalPlan)
 
     def unapply(plan: LogicalPlan): Option[ReturnType] = plan match {
-      case rd @ ReplaceData(_, cond, _, originalTable, _, _, _) =>
+      case rd @ ReplaceData(_, cond, _, originalTable, _, _, _, _) =>
         val command = rd.operation.command
         Some(rd, command, cond, originalTable)
 
-      case wd @ WriteDelta(_, cond, _, originalTable, _, _, _) =>
+      case wd @ WriteDelta(_, cond, _, originalTable, _, _, _, _) =>
         val command = wd.operation.command
         Some(wd, command, cond, originalTable)
 

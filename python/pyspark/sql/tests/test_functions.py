@@ -2652,18 +2652,23 @@ class FunctionsTestsMixin:
 
     def test_kll_merge_agg_with_different_k(self):
         """Test kll_merge_agg with different k values"""
-        df1 = self.spark.createDataFrame([1, 2, 3], "INT")
-        df2 = self.spark.createDataFrame([4, 5, 6], "INT")
+        with self.sql_conf({"spark.sql.legacy.kllMergeAgg.firstInputK": False}):
+            df1 = self.spark.createDataFrame([1, 2, 3], "INT")
+            df2 = self.spark.createDataFrame([4, 5, 6], "INT")
 
-        # Create sketches with different k values
-        sketch1 = df1.agg(F.kll_sketch_agg_bigint("value", 200).alias("sketch"))
-        sketch2 = df2.agg(F.kll_sketch_agg_bigint("value", 400).alias("sketch"))
+            # Create sketches with different k values
+            sketch1 = df1.agg(F.kll_sketch_agg_bigint("value", 200).alias("sketch"))
+            sketch2 = df2.agg(F.kll_sketch_agg_bigint("value", 400).alias("sketch"))
 
-        # Merge sketches with different k values (should adopt from first sketch)
-        merged = sketch1.union(sketch2).agg(F.kll_merge_agg_bigint("sketch").alias("merged"))
+            # The k = 400 sketch comes first, so a first-input rule would give k = 400.
+            merged = sketch2.union(sketch1).agg(F.kll_merge_agg_bigint("sketch").alias("merged"))
 
-        n = merged.select(F.kll_sketch_get_n_bigint("merged")).first()[0]
-        self.assertEqual(n, 6)
+            n = merged.select(F.kll_sketch_get_n_bigint("merged")).first()[0]
+            self.assertEqual(n, 6)
+            k = merged.select(
+                F.regexp_extract(F.kll_sketch_to_string_bigint("merged"), r"K +: ([0-9]+)", 1)
+            ).first()[0]
+            self.assertEqual(k, "200")
 
     def test_kll_merge_agg_with_nulls(self):
         """Test kll_merge_agg with null values"""

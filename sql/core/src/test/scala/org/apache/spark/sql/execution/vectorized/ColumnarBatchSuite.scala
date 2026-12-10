@@ -36,10 +36,11 @@ import org.apache.spark.{SparkFunSuite, SparkUnsupportedOperationException}
 import org.apache.spark.memory.MemoryMode
 import org.apache.spark.sql.{RandomDataGenerator, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
+import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.types.ops.TestStructBackedType
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, DateTimeUtils, GenericArrayData, MapData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, ArrayBasedMapData, DateTimeUtils, GenericArrayData, MapData}
 import org.apache.spark.sql.execution.RowToColumnConverter
+import org.apache.spark.sql.execution.datasources.CharVarcharColumnVector
 import org.apache.spark.sql.execution.datasources.parquet.VectorizedPlainValuesReader
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.ArrowUtils
@@ -1295,6 +1296,88 @@ class ColumnarBatchSuite extends SparkFunSuite {
     }}
   }
 
+  test("CHAR/VARCHAR batch views preserve reader-specific cleanup") {
+    val calls = mutable.ArrayBuffer.empty[String]
+    val source = new ChildrenOnlyColumnVector(StringType, Array.empty) {
+      override def getUTF8String(rowId: Int): UTF8String = {
+        assert(rowId == 1, "only row 1 may be requested")
+        UTF8String.fromString("x ")
+      }
+      override def closeIfFreeable(): Unit = calls += "vector.closeIfFreeable"
+      override def close(): Unit = calls += "vector.close"
+    }
+    val batch = new ColumnarBatch(Array(source), 2) {
+      override def closeIfFreeable(): Unit = calls += "batch.closeIfFreeable"
+      override def close(): Unit = calls += "batch.close"
+    }
+    val normalize = (s: UTF8String) => s.trimRight()
+    val view = CharVarcharColumnVector.wrapBatch(batch, Seq(0 -> normalize))
+    assert(view.getRow(1).getUTF8String(0).toString == "x")
+
+    view.closeIfFreeable()
+    view.column(0).closeIfFreeable()
+    view.column(0).close()
+    view.close()
+    assert(calls == Seq(
+      "batch.closeIfFreeable", "vector.closeIfFreeable", "vector.close", "batch.close"))
+  }
+
+  test("CHAR/VARCHAR batch views lazily normalize a reused constant once per batch") {
+    val source = new ConstantColumnVector(2, StringType)
+    val batch = new ColumnarBatch(Array(source), 2)
+    var evaluations = 0
+    val normalize = (s: UTF8String) => {
+      evaluations += 1
+      s.trimRight()
+    }
+    def nextColumn(): ColumnVector = {
+      CharVarcharColumnVector.wrapBatch(batch, Seq(0 -> normalize)).column(0)
+    }
+
+    Seq("a", "b").zipWithIndex.foreach { case (value, index) =>
+      source.setUtf8String(UTF8String.fromString(value + " "))
+      val column = nextColumn()
+      assert(evaluations == index)
+      assert(column.getUTF8String(1).toString == value)
+      assert(column.getUTF8String(0).toString == value)
+      assert(evaluations == index + 1)
+      column.closeIfFreeable()
+    }
+
+    source.setNull()
+    val column = nextColumn()
+    assert(column.hasNull && column.numNulls() == 2 && column.isNullAt(1))
+    assert(column.getUTF8String(1) == null)
+    assert(evaluations == 2)
+    batch.close()
+  }
+
+  testVector("CHAR/VARCHAR batch views reuse only the last normalized row", 3, StringType) {
+    source =>
+      source.putByteArray(0, "a ".getBytes(StandardCharsets.UTF_8))
+      source.putNull(1)
+      source.putByteArray(2, "b ".getBytes(StandardCharsets.UTF_8))
+      val batch = new ColumnarBatch(Array(source), 3)
+      var evaluations = 0
+      val normalize = (s: UTF8String) => {
+        evaluations += 1
+        s.trimRight()
+      }
+      def view(): ColumnVector = CharVarcharColumnVector.wrapBatch(batch, Seq(0 -> normalize))
+        .column(0)
+      val col = view()
+      assert(col.getUTF8String(0).toString == "a")
+      assert(col.getUTF8String(0).toString == "a")
+      assert(evaluations == 1)
+      assert(col.getUTF8String(1) == null)
+      assert(col.getUTF8String(2).toString == "b")
+      assert(col.getUTF8String(0).toString == "a")
+      assert(evaluations == 3)
+      source.putByteArray(0, "c ".getBytes(StandardCharsets.UTF_8))
+      assert(view().getUTF8String(0).toString == "c")
+      assert(evaluations == 4)
+  }
+
   test("ColumnarBatch customization") {
     (MemoryMode.ON_HEAP :: MemoryMode.OFF_HEAP :: Nil).foreach { memMode => {
       val schema = new StructType()
@@ -2422,6 +2505,25 @@ class ColumnarBatchSuite extends SparkFunSuite {
   }
 
   testVector(
+    "SPARK-62730: ColumnarBatchRow and ColumnarRow copy() CalendarIntervalType values",
+    2,
+    new StructType().add("i", CalendarIntervalType)) { column =>
+      val interval = new CalendarInterval(1, 2, 3L)
+      val intervalColumn = column.getChild(0)
+      intervalColumn.putInterval(0, interval)
+      intervalColumn.putNull(1)
+
+      val batchRow = new ColumnarBatchRow(Array(intervalColumn))
+      batchRow.rowId = 0
+      assert(batchRow.copy().getInterval(0) === interval)
+      batchRow.rowId = 1
+      assert(batchRow.copy().isNullAt(0))
+
+      assert(column.getStruct(0).copy().getInterval(0) === interval)
+      assert(column.getStruct(1).copy().isNullAt(0))
+  }
+
+  testVector(
     "SPARK-55897: ColumnarRow.get with primitive-backed UDT",
     10,
     new StructType().add("name", StringType).add("udt_field", IntegerType)) { column =>
@@ -2506,6 +2608,40 @@ class ColumnarBatchSuite extends SparkFunSuite {
         assert(row.getLong(1) === 15L)
       } finally {
         col.close()
+      }
+    }
+  }
+
+  test("SPARK-62034: appendObjects appends each row of a value by the vector's data type") {
+    val wide = Decimal(BigDecimal("99999999999999999999999999999999999999"), 38, 0)
+    val struct = new StructType().add("x", IntegerType).add("y", StringType)
+    Seq[(DataType, Any)](
+      IntegerType -> 7,
+      DecimalType(38, 0) -> wide,
+      BinaryType -> Array[Byte](1, 2),
+      struct -> InternalRow(1, null),
+      ArrayType(IntegerType) -> new GenericArrayData(Array[Any](1, null, 3)),
+      ArrayType(struct) -> new GenericArrayData(Array[Any](InternalRow(1, null), null)),
+      MapType(StringType, IntegerType) -> ArrayBasedMapData(
+        Array[Any](UTF8String.fromString("a"), UTF8String.fromString("b")), Array[Any](null, 2)),
+      MapType(StringType, DecimalType(38, 0)) -> ArrayBasedMapData(
+        Array[Any](UTF8String.fromString("a")), Array[Any](wide))
+    ).foreach { case (dt, value) =>
+      val toUnsafe = UnsafeProjection.create(Array(dt))
+      val expected = toUnsafe(InternalRow(value)).copy()
+      Seq(MemoryMode.ON_HEAP, MemoryMode.OFF_HEAP).foreach { mode =>
+        val vector = allocate(4, dt, mode)
+        try {
+          vector.appendObjects(3, value)
+          assert(vector.getElementsAppended == 3, s"$dt, $mode")
+          val row = new ColumnarBatchRow(Array(vector))
+          (0 until 3).foreach { i =>
+            row.rowId = i
+            assert(toUnsafe(row) == expected, s"$dt, $mode, row $i")
+          }
+        } finally {
+          vector.close()
+        }
       }
     }
   }

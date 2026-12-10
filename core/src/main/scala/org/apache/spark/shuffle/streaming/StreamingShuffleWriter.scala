@@ -115,7 +115,7 @@ class StreamingShuffleWriter[K, V](
         context,
         errorNotifier))
 
-  private[streaming] val server: TransportServer = startShuffleServer()
+  private[streaming] val (serverContext, server) = startShuffleServer()
 
   private val memoryConsumer = new MemoryConsumer(
     context.taskMemoryManager(), BUFFER_SIZE.longValue(), MemoryMode.OFF_HEAP) {
@@ -146,7 +146,7 @@ class StreamingShuffleWriter[K, V](
     cleanupResources()
   }
 
-  private def startShuffleServer(): TransportServer = {
+  private def startShuffleServer(): (TransportContext, TransportServer) = {
     val role = conf.get(EXECUTOR_ID).map { id =>
       if (SparkContext.isDriver(id)) "driver" else "executor"
     }
@@ -178,7 +178,7 @@ class StreamingShuffleWriter[K, V](
     logInfo(log"Created shuffle server for writer ${MDC(LogKeys.SHUFFLE_WRITER_ID,
       shuffleWriterId)} at ${MDC(LogKeys.TASK_LOCATION, taskLocation)}" +
       log" for shuffle ${MDC(LogKeys.SHUFFLE_ID, streamingShuffleHandle.shuffleId)}")
-    server
+    (serverContext, server)
   }
 
   /** A buffer with metadata. Not thread safe: only supports single-threaded access. */
@@ -408,6 +408,9 @@ class StreamingShuffleWriter[K, V](
     }
     Utils.tryLogNonFatalError {
       server.close()
+    }
+    Utils.tryLogNonFatalError {
+      serverContext.close()
     }
     Utils.tryLogNonFatalError {
       val list = new java.util.ArrayList[ByteBuf]()

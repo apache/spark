@@ -24,6 +24,7 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.connector.catalog.Column
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
@@ -162,6 +163,33 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       .build()
   }
 
+  /**
+   * Adds the CHAR/VARCHAR types of the V2 `columns` to the attributes of `output` with the same
+   * names. `TableOutputResolver.applyColumnMetadata` removes them from the query of a write. An
+   * expression stored with the table, such as a CHECK condition or a generation expression,
+   * resolved against the result pads a string literal compared with a CHAR column, as the write
+   * pads the stored values. A write that treats CHAR as STRING does not pad the values, so the
+   * types are removed instead, also those of a query that reads a CHAR column and already matches
+   * the table: `ApplyCharTypePadding` skips such a write, but not an expression analyzed under the
+   * fixed settings of `StoredExpressionText`.
+   */
+  def withCharVarcharTypes(output: Seq[Attribute], columns: Array[Column]): Seq[Attribute] = {
+    val conf = SQLConf.get
+    // standardSemantics takes precedence over legacy charVarcharAsString.
+    if (conf.charVarcharAsString && !conf.charVarcharStandardSemantics) {
+      output.map(a => a.withMetadata(cleanMetadata(a.metadata)))
+    } else {
+      val charVarcharColumns = columns.filter(c => hasCharVarchar(c.dataType()))
+      output.map { a =>
+        charVarcharColumns.find(c => conf.resolver(c.name(), a.name)).fold(a) { c =>
+          a.withMetadata(new MetadataBuilder().withMetadata(a.metadata)
+            .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, c.dataType().catalogString)
+            .build())
+        }
+      }
+    }
+  }
+
   def getRawTypeString(metadata: Metadata): Option[String] = {
     if (metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY)) {
       Some(metadata.getString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY))
@@ -271,23 +299,30 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   }
 
   def stringLengthCheck(expr: Expression, dt: DataType): Expression = {
+    lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
     processStringForCharVarchar(
       expr,
       dt,
       charFuncName = Some("charTypeWriteSideCheck"),
-      varcharFuncName = Some("varcharTypeWriteSideCheck"))
+      varcharFuncName = Some("varcharTypeWriteSideCheck"),
+      firstClassTypes = firstClassTypes)
   }
 
+  // `firstClassTypes` decides whether the expressions it builds, the padding and the checks
+  // alike, return CHAR/VARCHAR or STRING, and the element type of the lambda variable for arrays
+  // and maps. It is by-name, so that it is only evaluated where an expression is built. Callers
+  // pass a lazy val, so that it is evaluated at most once.
   private def processStringForCharVarchar(
       expr: Expression,
       dt: DataType,
       charFuncName: Option[String],
-      varcharFuncName: Option[String]): Expression = {
+      varcharFuncName: Option[String],
+      firstClassTypes: => Boolean): Expression = {
     dt match {
       case c: CharType if charFuncName.isDefined =>
         StaticInvoke(
           classOf[CharVarcharCodegenUtils],
-          if (SQLConf.get.charVarcharFirstClassTypes) {
+          if (firstClassTypes) {
             c
           } else {
             c.toStringType
@@ -299,7 +334,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case v: VarcharType if varcharFuncName.isDefined =>
         StaticInvoke(
           classOf[CharVarcharCodegenUtils],
-          if (SQLConf.get.charVarcharFirstClassTypes) {
+          if (firstClassTypes) {
             v
           } else {
             v.toStringType
@@ -311,7 +346,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case StructType(fields) =>
         val struct = CreateNamedStruct(fields.zipWithIndex.flatMap { case (f, i) =>
           Seq(Literal(f.name), processStringForCharVarchar(
-            GetStructField(expr, i, Some(f.name)), f.dataType, charFuncName, varcharFuncName))
+            GetStructField(expr, i, Some(f.name)),
+            f.dataType,
+            charFuncName,
+            varcharFuncName,
+            firstClassTypes))
         }.toImmutableArraySeq)
         if (struct.valExprs.forall(_.isInstanceOf[GetStructField])) {
           // No field needs char/varchar processing, just return the original expression.
@@ -321,15 +360,16 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         }
 
       case ArrayType(et, containsNull) =>
-        processStringForCharVarcharInArray(expr, et, containsNull, charFuncName, varcharFuncName)
+        processStringForCharVarcharInArray(
+          expr, et, containsNull, charFuncName, varcharFuncName, firstClassTypes)
 
       case MapType(kt, vt, valueContainsNull) =>
         val keys = MapKeys(expr)
         val newKeys = processStringForCharVarcharInArray(
-          keys, kt, containsNull = false, charFuncName, varcharFuncName)
+          keys, kt, containsNull = false, charFuncName, varcharFuncName, firstClassTypes)
         val values = MapValues(expr)
         val newValues = processStringForCharVarcharInArray(
-          values, vt, valueContainsNull, charFuncName, varcharFuncName)
+          values, vt, valueContainsNull, charFuncName, varcharFuncName, firstClassTypes)
         if (newKeys.fastEquals(keys) && newValues.fastEquals(values)) {
           // If map key/value does not need char/varchar processing, return the original expression.
           expr
@@ -359,9 +399,12 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       et: DataType,
       containsNull: Boolean,
       charFuncName: Option[String],
-      varcharFuncName: Option[String]): Expression = {
-    val param = NamedLambdaVariable("x", replaceCharVarcharWithString(et), containsNull)
-    val funcBody = processStringForCharVarchar(param, et, charFuncName, varcharFuncName)
+      varcharFuncName: Option[String],
+      firstClassTypes: => Boolean): Expression = {
+    val elementType = if (firstClassTypes) et else replaceCharVarcharWithStringAlways(et)
+    val param = NamedLambdaVariable("x", elementType, containsNull)
+    val funcBody =
+      processStringForCharVarchar(param, et, charFuncName, varcharFuncName, firstClassTypes)
     if (funcBody.fastEquals(param)) {
       // If array element does not need char/varchar processing, return the original expression.
       arr
@@ -377,18 +420,45 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     // alone. Keying off attr.dataType instead would re-pad an already-padded scan on every pass and
     // break the Once strategy's idempotence check.
     getRawType(attr.metadata).map { dt =>
-      if (SQLConf.get.charVarcharStandardSemantics) {
-        // Pad CHAR and enforce length limits for CHAR/VARCHAR (trim trailing blanks first).
-        processStringForCharVarchar(
-          attr,
-          dt,
-          charFuncName = Some(CHAR_TYPE_READ_SIDE_CHECK),
-          varcharFuncName = Some(VARCHAR_TYPE_READ_SIDE_CHECK))
+      val mode = if (SQLConf.get.charVarcharStandardSemantics) {
+        CharVarcharReadMode.Check
       } else {
-        processStringForCharVarchar(
-          attr, dt, charFuncName = Some(READ_SIDE_PADDING), varcharFuncName = None)
+        CharVarcharReadMode.Padding
       }
+      lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
+      addPaddingForScan(attr, dt, mode, firstClassTypes)
     }.getOrElse(attr)
+  }
+
+  /**
+   * Returns the read-side normalization of `expr`, a value of the raw type `rawType`, in the
+   * given mode: the read-side CHAR padding, or the read-side CHAR/VARCHAR checks. Unlike the
+   * overload for an attribute, building the expression does not read the session configs, so a
+   * scan can build it when it executes. `firstClassTypes` decides whether the normalization, in
+   * either mode, returns CHAR/VARCHAR or STRING, and has to agree with the type of `expr`. It is
+   * by-name and only evaluated where an expression is built. Evaluating a map still reads the map
+   * key dedup policy, because padding can make keys equal.
+   */
+  private[sql] def addPaddingForScan(
+      expr: Expression,
+      rawType: DataType,
+      mode: CharVarcharReadMode,
+      firstClassTypes: => Boolean): Expression = mode match {
+    case CharVarcharReadMode.Check =>
+      // Pad CHAR and enforce length limits for CHAR/VARCHAR (trim trailing blanks first).
+      processStringForCharVarchar(
+        expr,
+        rawType,
+        charFuncName = Some(CHAR_TYPE_READ_SIDE_CHECK),
+        varcharFuncName = Some(VARCHAR_TYPE_READ_SIDE_CHECK),
+        firstClassTypes = firstClassTypes)
+    case CharVarcharReadMode.Padding =>
+      processStringForCharVarchar(
+        expr,
+        rawType,
+        charFuncName = Some(READ_SIDE_PADDING),
+        varcharFuncName = None,
+        firstClassTypes = firstClassTypes)
   }
 
   /**
@@ -402,6 +472,37 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         Some((child, n))
       case _ => None
     }
+  }
+
+  /**
+   * Matches what [[addPaddingForScan]] wraps a column in: the read-side CHAR padding, or under
+   * standard CHAR/VARCHAR semantics one of the read-side checks. Extracts the wrapped expression,
+   * the length, and whether shorter values are padded to that length, as the padding and the CHAR
+   * check do. Unlike [[ReadSidePadding]] it also matches the checks, which trim trailing spaces and
+   * fail on values still longer than the length, so it must not be used to compile padding.
+   */
+  private[sql] object ReadSidePaddingOrCheck {
+    def unapply(e: Expression): Option[(Expression, Int, Boolean)] = e match {
+      case s @ StaticInvoke(_, _, name, Seq(child, Literal(n: Int, _)), _, _, _, _, None)
+          if s.staticObject == classOf[CharVarcharCodegenUtils] =>
+        name match {
+          case READ_SIDE_PADDING | CHAR_TYPE_READ_SIDE_CHECK => Some((child, n, true))
+          case VARCHAR_TYPE_READ_SIDE_CHECK => Some((child, n, false))
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
+  /**
+   * Strips a cast of a CHAR, VARCHAR or STRING value to a STRING of the same collation, such as
+   * the one a comparison with a STRING adds when CHAR and VARCHAR are first-class types. Such a
+   * cast returns the value unchanged, so the result is unique, or estimated, as the child is.
+   */
+  def stripCastToPlainString(e: Expression): Expression = e match {
+    case Cast(child, to: StringType, _, _) if StringHelper.plainStringType(child.dataType) == to =>
+      child
+    case _ => e
   }
 
   /**
