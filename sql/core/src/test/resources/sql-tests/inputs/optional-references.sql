@@ -345,6 +345,14 @@ SELECT id, (SELECT max(i.id) AS id FROM people i WHERE i.id = o.id GROUP BY i.ad
 FROM people o ORDER BY id;
 -- A subquery can reference the alias of a generator of the query around it.
 SELECT explode(array(1, 2)) AS e, (SELECT max(id) FROM people WHERE id = e?) AS m;
+-- The query of a view is not a part of a subquery that reads it, so an optional reference in it
+-- does not resolve to a column of the query around the subquery.
+CREATE TEMPORARY VIEW optional_v AS SELECT id, deleted_at? AS d FROM people;
+SELECT t.id FROM VALUES (1, 5) AS t(id, deleted_at)
+WHERE EXISTS (SELECT 1 FROM optional_v v WHERE v.id = t.id AND v.d IS NULL);
+SELECT t.id, (SELECT max(v.d) FROM optional_v v WHERE v.id = t.id) AS d
+FROM VALUES (1, 5) AS t(id, deleted_at);
+DROP VIEW optional_v;
 
 -- Lambda functions.
 SELECT transform(array(named_struct('a', 1)), x -> x.a?) AS a;
@@ -382,6 +390,8 @@ DROP TEMPORARY VARIABLE fn_variable;
 
 -- SQL pipe syntax.
 FROM people |> SELECT id, missing?;
+FROM people |> EXTEND missing?, id?;
+FROM people |> AGGREGATE count(*) AS c GROUP BY missing?, id?;
 FROM people |> WHERE missing? IS NULL |> EXTEND missing? AS m |> AGGREGATE count(m) AS cnt;
 
 -- Spark has no try-cast operator, so `?` followed by `::` is an optional reference that is cast.

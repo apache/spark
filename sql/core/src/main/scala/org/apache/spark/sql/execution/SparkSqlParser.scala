@@ -68,9 +68,10 @@ class SparkSqlParser extends AbstractSqlParser {
    */
   def parseWithParameters[T](
       command: String,
-      parameterContext: ParameterContext)
+      parameterContext: ParameterContext,
+      optionalReferences: Boolean = false)
       (toResult: SqlBaseParser => T): T = {
-    parseInternal(command, Some(parameterContext))(toResult)
+    parseInternal(command, Some(parameterContext), optionalReferences)(toResult)
   }
 
   /**
@@ -83,8 +84,8 @@ class SparkSqlParser extends AbstractSqlParser {
    */
   override def parsePlanWithParameters(
       sqlText: String,
-      parameterContext: ParameterContext): LogicalPlan = AbstractParser.withOptionalReferences {
-    parseWithParameters(sqlText, parameterContext) { parser =>
+      parameterContext: ParameterContext): LogicalPlan = {
+    parseWithParameters(sqlText, parameterContext, optionalReferences = true) { parser =>
       val ctx = parser.compoundOrSingleStatement()
       withErrorHandling(ctx, Some(sqlText)) {
         astBuilder.visitCompoundOrSingleStatement(ctx) match {
@@ -98,8 +99,9 @@ class SparkSqlParser extends AbstractSqlParser {
     }
   }
 
-  protected override def parse[T](command: String)(toResult: SqlBaseParser => T): T = {
-    parseInternal(command, None)(toResult)
+  protected override def parse[T](command: String, optionalReferences: Boolean)(
+      toResult: SqlBaseParser => T): T = {
+    parseInternal(command, None, optionalReferences)(toResult)
   }
 
   /**
@@ -140,7 +142,8 @@ class SparkSqlParser extends AbstractSqlParser {
    */
   private def parseInternal[T](
       command: String,
-      parameterContext: Option[ParameterContext])
+      parameterContext: Option[ParameterContext],
+      optionalReferences: Boolean)
       (toResult: SqlBaseParser => T): T = {
 
     // Step 1: Apply variable substitution to expand any variable references.
@@ -192,7 +195,7 @@ class SparkSqlParser extends AbstractSqlParser {
     // Parse with the origin containing position mapper.
     // CurrentOrigin.withOrigin automatically restores the previous origin.
     CurrentOrigin.withOrigin(originToUse) {
-      super.parse(paramSubstituted)(toResult)
+      super.parse(paramSubstituted, optionalReferences)(toResult)
     }
   }
 }

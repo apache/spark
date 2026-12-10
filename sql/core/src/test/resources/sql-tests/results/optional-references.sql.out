@@ -1836,6 +1836,40 @@ struct<e:int,m:int>
 
 
 -- !query
+CREATE TEMPORARY VIEW optional_v AS SELECT id, deleted_at? AS d FROM people
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT t.id FROM VALUES (1, 5) AS t(id, deleted_at)
+WHERE EXISTS (SELECT 1 FROM optional_v v WHERE v.id = t.id AND v.d IS NULL)
+-- !query schema
+struct<id:int>
+-- !query output
+1
+
+
+-- !query
+SELECT t.id, (SELECT max(v.d) FROM optional_v v WHERE v.id = t.id) AS d
+FROM VALUES (1, 5) AS t(id, deleted_at)
+-- !query schema
+struct<id:int,d:void>
+-- !query output
+1	NULL
+
+
+-- !query
+DROP VIEW optional_v
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 SELECT transform(array(named_struct('a', 1)), x -> x.a?) AS a
 -- !query schema
 struct<a:array<int>>
@@ -2029,6 +2063,24 @@ struct<id:int,missing:void>
 -- !query output
 1	NULL
 2	NULL
+
+
+-- !query
+FROM people |> EXTEND missing?, id?
+-- !query schema
+struct<id:int,addr:struct<city:string,zip:string>,missing:void,id:int>
+-- !query output
+1	{"city":"SF","zip":"94105"}	NULL	1
+2	{"city":"NYC","zip":"10001"}	NULL	2
+
+
+-- !query
+FROM people |> AGGREGATE count(*) AS c GROUP BY missing?, id?
+-- !query schema
+struct<missing:void,id:int,c:bigint>
+-- !query output
+NULL	1	1
+NULL	2	1
 
 
 -- !query

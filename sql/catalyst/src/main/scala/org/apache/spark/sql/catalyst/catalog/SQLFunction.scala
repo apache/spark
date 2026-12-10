@@ -27,7 +27,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction._
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, ExpressionInfo, ScalarSubquery}
-import org.apache.spark.sql.catalyst.parser.{AbstractParser, ParserInterface}
+import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.{DataType, ExplicitUTF8BinaryStringType, StructType}
@@ -90,7 +90,7 @@ case class SQLFunction(
     // this is a scalar function, we skip a level of subquery expression wrapping by using the
     // referenced expression directly.
     val parsedExpression =
-      exprText.map(text => AbstractParser.withOptionalReferences(parser.parseExpression(text)))
+      exprText.map(parser.parseExpressionWithOptionalReferences)
     val parsedQuery = queryText.map(parser.parsePlan)
     (parsedExpression, parsedQuery) match {
       case (None, Some(Project(expr :: Nil, _: OneRowRelation)))

@@ -49,7 +49,7 @@ object MetricViewPlanner {
 
   /**
    * Rejects the optional references (`x?`) of the SQL source of a metric view; its expressions
-   * are parsed without them, see `AbstractParser.withOptionalReferences`. Unlike the query of a
+   * are parsed without them, with `parseExpression`. Unlike the query of a
    * view, which is analyzed on its own, the definition is resolved as a part of each query that
    * reads the metric view, so a `?` that matched nothing when the metric view was created could
    * resolve against the session of a reader, e.g. to one of its variables.

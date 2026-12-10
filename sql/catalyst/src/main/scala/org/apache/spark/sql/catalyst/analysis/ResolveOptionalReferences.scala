@@ -18,11 +18,13 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
   Attribute,
   Expression,
   LambdaFunction,
   LateralColumnAliasReference,
   NamedExpression,
+  PipeExpression,
   SubqueryExpression
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
@@ -144,13 +146,17 @@ class ResolveOptionalReferences(
   /**
    * Replaces the optional references of `expression` that resolve to NULL against
    * `attributeGroups`.
-   * A top-level reference keeps its name through an [[Alias]] of its last name part. The NULL
-   * keeps the position of the reference, so that an error about it points there.
+   * A top-level reference keeps its name through an [[Alias]] of its last name part, also as an
+   * item of a SQL pipe EXTEND, which the parser wraps in a [[PipeExpression]]. The wrapper is
+   * dropped then: it only checks that the item has no aggregate function, and a NULL has none. The
+   * NULL keeps the position of the reference, so that an error about it points there.
    *
    * {{{
    *   -- `t` has no column `name`.
    *   SELECT name?, t.name?, upper(name?) FROM t;
    *   -- null AS name, null AS name, upper(null)
+   *   FROM t |> EXTEND name?;
+   *   -- null AS name
    * }}}
    */
   private def replace(
@@ -174,6 +180,13 @@ class ResolveOptionalReferences(
         } else {
           nullReference
         }
+      }
+    case unresolvedAlias @ UnresolvedAlias(
+          pipeExpression @ PipeExpression(reference: UnresolvedAttribute, false, _), _)
+        if isTopLevel =>
+      replace(reference, attributeGroups, isTopLevel = true) match {
+        case alias: Alias => alias
+        case other => unresolvedAlias.copy(child = pipeExpression.copy(child = other))
       }
     case lambdaFunction: LambdaFunction if !lambdaFunction.bound =>
       lambdaFunction

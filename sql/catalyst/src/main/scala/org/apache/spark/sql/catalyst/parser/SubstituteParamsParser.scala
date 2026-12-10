@@ -79,9 +79,8 @@ class SubstituteParamsParser extends Logging {
 
     // Use shared parser configuration to ensure consistency with main parser, which parses the
     // statement with optional references.
-    AbstractParser.withOptionalReferences {
-      AbstractParser.configureParser(parser, sqlText, tokenStream, SQLConf.get)
-    }
+    AbstractParser.configureParser(
+      parser, sqlText, tokenStream, SQLConf.get, optionalReferences = true)
 
     // Use shared two-stage parsing strategy for consistent error handling.
     val ctx = AbstractParser.executeWithTwoStageStrategy(parser, tokenStream,

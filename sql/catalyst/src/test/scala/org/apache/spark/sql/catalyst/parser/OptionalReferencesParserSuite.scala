@@ -54,7 +54,7 @@ class OptionalReferencesParserSuite extends PlanTest {
 
   /** Parses `sqlText` like the body of a SQL function, which can have optional references. */
   private def parseExpression(sqlText: String): Expression =
-    AbstractParser.withOptionalReferences(CatalystSqlParser.parseExpression(sqlText))
+    CatalystSqlParser.parseExpressionWithOptionalReferences(sqlText)
 
   private def parsePlan(sqlText: String, optionalReferences: Boolean): LogicalPlan = {
     var plan: LogicalPlan = null
@@ -263,12 +263,6 @@ class OptionalReferencesParserSuite extends PlanTest {
           val Seq(name) = parse("SELECT x? FROM t").expressions
           assertMultipartName(name, Seq("x"), expectedOptional = true)
         }
-      // An expression that is parsed during the parse of a statement belongs to the statement.
-      AbstractParser.withOptionalReferences {
-        assertMultipartName(
-          CatalystSqlParser.parseExpression("x?"), Seq("x"), expectedOptional = true)
-      }
-      checkUnexpectedMarker("x?", position = 1)(CatalystSqlParser.parseExpression)
     }
   }
 

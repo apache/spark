@@ -2118,6 +2118,70 @@ Project [e#x, scalar-subquery#x [e#x] AS m#x]
 
 
 -- !query
+CREATE TEMPORARY VIEW optional_v AS SELECT id, deleted_at? AS d FROM people
+-- !query analysis
+CreateViewCommand `optional_v`, SELECT id, deleted_at? AS d FROM people, false, false, LocalTempView, UNSUPPORTED, true
+   +- Project [id#x, null AS d#x]
+      +- SubqueryAlias people
+         +- View (`people`, [id#x, addr#x])
+            +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
+               +- Project [id#x, addr#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [id#x, addr#x]
+
+
+-- !query
+SELECT t.id FROM VALUES (1, 5) AS t(id, deleted_at)
+WHERE EXISTS (SELECT 1 FROM optional_v v WHERE v.id = t.id AND v.d IS NULL)
+-- !query analysis
+Project [id#x]
++- Filter exists#x [id#x]
+   :  +- Project [1 AS 1#x]
+   :     +- Filter ((id#x = outer(id#x)) AND isnull(d#x))
+   :        +- SubqueryAlias v
+   :           +- SubqueryAlias optional_v
+   :              +- View (`optional_v`, [id#x, d#x])
+   :                 +- Project [cast(id#x as int) AS id#x, cast(d#x as void) AS d#x]
+   :                    +- Project [id#x, null AS d#x]
+   :                       +- SubqueryAlias people
+   :                          +- View (`people`, [id#x, addr#x])
+   :                             +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
+   :                                +- Project [id#x, addr#x]
+   :                                   +- SubqueryAlias t
+   :                                      +- LocalRelation [id#x, addr#x]
+   +- SubqueryAlias t
+      +- LocalRelation [id#x, deleted_at#x]
+
+
+-- !query
+SELECT t.id, (SELECT max(v.d) FROM optional_v v WHERE v.id = t.id) AS d
+FROM VALUES (1, 5) AS t(id, deleted_at)
+-- !query analysis
+Project [id#x, scalar-subquery#x [id#x] AS d#x]
+:  +- Aggregate [max(d#x) AS max(d)#x]
+:     +- Filter (id#x = outer(id#x))
+:        +- SubqueryAlias v
+:           +- SubqueryAlias optional_v
+:              +- View (`optional_v`, [id#x, d#x])
+:                 +- Project [cast(id#x as int) AS id#x, cast(d#x as void) AS d#x]
+:                    +- Project [id#x, null AS d#x]
+:                       +- SubqueryAlias people
+:                          +- View (`people`, [id#x, addr#x])
+:                             +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
+:                                +- Project [id#x, addr#x]
+:                                   +- SubqueryAlias t
+:                                      +- LocalRelation [id#x, addr#x]
++- SubqueryAlias t
+   +- LocalRelation [id#x, deleted_at#x]
+
+
+-- !query
+DROP VIEW optional_v
+-- !query analysis
+DropTempViewCommand optional_v, false
+
+
+-- !query
 SELECT transform(array(named_struct('a', 1)), x -> x.a?) AS a
 -- !query analysis
 Project [transform(array(named_struct(a, 1)), lambdafunction(lambda x#x.a, lambda x#x, false)) AS a#x]
@@ -2320,6 +2384,30 @@ DropVariable false
 FROM people |> SELECT id, missing?
 -- !query analysis
 Project [id#x, null AS missing#x]
++- SubqueryAlias people
+   +- View (`people`, [id#x, addr#x])
+      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
+         +- Project [id#x, addr#x]
+            +- SubqueryAlias t
+               +- LocalRelation [id#x, addr#x]
+
+
+-- !query
+FROM people |> EXTEND missing?, id?
+-- !query analysis
+Project [id#x, addr#x, null AS missing#x, id#x]
++- SubqueryAlias people
+   +- View (`people`, [id#x, addr#x])
+      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
+         +- Project [id#x, addr#x]
+            +- SubqueryAlias t
+               +- LocalRelation [id#x, addr#x]
+
+
+-- !query
+FROM people |> AGGREGATE count(*) AS c GROUP BY missing?, id?
+-- !query analysis
+Aggregate [null, id#x], [null AS missing#x, id#x, count(1) AS c#xL]
 +- SubqueryAlias people
    +- View (`people`, [id#x, addr#x])
       +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
