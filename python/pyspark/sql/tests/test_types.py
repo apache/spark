@@ -4126,6 +4126,66 @@ class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
                 messageParameters={"sizeLimit": "64"},
             )
 
+    def test_infer_type_list_respects_prefer_timestamp_ntz(self):
+        # SPARK-62845: the flags of _infer_type must reach the elements of a list.
+        naive = datetime.datetime(2020, 11, 1, 1, 30)
+
+        self.assertEqual(_infer_type(naive, prefer_timestamp_ntz=True), TimestampNTZType())
+        self.assertEqual(_infer_type(naive), TimestampType())
+
+        for nested, expected in [
+            ([naive], ArrayType(TimestampNTZType())),
+            ([[naive]], ArrayType(ArrayType(TimestampNTZType()))),
+            ([{"a": naive}], ArrayType(MapType(StringType(), TimestampNTZType()))),
+        ]:
+            with self.subTest(nested=nested):
+                self.assertEqual(_infer_type(nested, prefer_timestamp_ntz=True), expected)
+
+        # The flag is also honored when the element type is inferred from the first element.
+        self.assertEqual(
+            _infer_type(
+                [naive],
+                infer_array_from_first_element=True,
+                prefer_timestamp_ntz=True,
+            ),
+            ArrayType(TimestampNTZType()),
+        )
+
+        # Without the flag, the elements keep the default TimestampType.
+        self.assertEqual(_infer_type([naive]), ArrayType(TimestampType()))
+
+    def test_infer_type_list_respects_infer_map_from_first_pair(self):
+        # SPARK-62845: infer_map_from_first_pair must reach the dicts inside a list, and
+        # prefer_timestamp_ntz must not be taken for it.
+        mixed = {"a": 1, "b": "x"}
+
+        # All pairs are merged by default, so the long and the string become a string.
+        self.assertEqual(_infer_type(mixed), MapType(StringType(), StringType()))
+        self.assertEqual(_infer_type([mixed]), ArrayType(MapType(StringType(), StringType())))
+        self.assertEqual(
+            _infer_type([mixed], prefer_timestamp_ntz=True),
+            ArrayType(MapType(StringType(), StringType())),
+        )
+
+        # The legacy behavior only looks at the first pair.
+        self.assertEqual(
+            _infer_type(mixed, infer_map_from_first_pair=True), MapType(StringType(), LongType())
+        )
+        for nested, expected in [
+            ([mixed], ArrayType(MapType(StringType(), LongType()))),
+            ([[mixed]], ArrayType(ArrayType(MapType(StringType(), LongType())))),
+        ]:
+            with self.subTest(nested=nested):
+                self.assertEqual(_infer_type(nested, infer_map_from_first_pair=True), expected)
+                self.assertEqual(
+                    _infer_type(
+                        nested,
+                        infer_map_from_first_pair=True,
+                        infer_array_from_first_element=True,
+                    ),
+                    expected,
+                )
+
 
 class DataTypeVerificationTests(unittest.TestCase, PySparkErrorTestUtils):
     def test_verify_type_exception_msg(self):
