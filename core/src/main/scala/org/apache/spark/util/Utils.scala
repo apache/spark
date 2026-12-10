@@ -2414,7 +2414,7 @@ private[spark] object Utils
 
 
   def setLogLevelIfNeeded(newLogLevel: String): Unit = {
-    if (newLogLevel != Utils.getLogLevel) {
+    if (newLogLevel != Utils.getLogLevel || Logging.sparkShellThresholdLevel != null) {
       Utils.setLogLevel(Level.toLevel(newLogLevel))
     }
   }
