@@ -166,6 +166,31 @@ def _wider_numeric(lc: str, rc: str) -> str:
     return "integer"
 
 
+def _repeat_count(text: Column, count: Column) -> Column:
+    """Return the repeat count as an int, or 0 when the result is empty or null anyway.
+
+    Python returns "" for an empty text or a count <= 0, even when the count is outside int32,
+    so the cast is skipped there. A non-empty text with a count above int32 still fails the cast.
+    """
+    return (
+        when(coalesce(length(text), lit(0)) == 0, lit(0))
+        .when(count <= 0, lit(0))
+        .otherwise(count.cast("int"))
+    )
+
+
+def _reject_repeat_literal(count: ast.expr) -> None:
+    """Raise when a literal repeat count is outside int32, so the UDF falls back to Python."""
+    try:
+        value = ast.literal_eval(count)
+    except ValueError:
+        return
+    if isinstance(value, int) and not -(2**31) <= value < 2**31:
+        raise UnsupportedOperationException(
+            f"str * {value} with a count outside int32 is not supported by the transpiler"
+        )
+
+
 class AbstractTranspiler(object):
     """Base class for transpilers. All experimental."""
 
@@ -969,9 +994,11 @@ class CatalystTranspiler(AbstractTranspiler):
                         if _is_numeric_cat(lc) and _is_numeric_cat(rc):
                             return left_col.__mul__(right_col)
                         if lc == "string" and rc in ("integer", "numeric"):
-                            return repeat(left_col, right_col.cast("int"))
+                            _reject_repeat_literal(right)
+                            return repeat(left_col, _repeat_count(left_col, right_col))
                         if lc in ("integer", "numeric") and rc == "string":
-                            return repeat(right_col, left_col.cast("int"))
+                            _reject_repeat_literal(left)
+                            return repeat(right_col, _repeat_count(right_col, left_col))
                     case ast.Mod():
                         if _is_numeric_cat(lc) and _is_numeric_cat(rc):
                             # Python's `%` takes the sign of the divisor; Spark's
