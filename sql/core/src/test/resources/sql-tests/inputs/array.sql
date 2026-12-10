@@ -114,6 +114,8 @@ select array(1, 2, 3)[-1];
 select array(1, 2, 3)[4294967296L];
 select array(1, 2, 3)[-4294967294L];
 select array(1, 2, 3)[9223372036854775807L];
+-- a BIGINT index inside the INT range behaves as the same INT index: out of bounds with ANSI
+-- mode on, NULL with ANSI mode off
 select array(1, 2, 3)[5L];
 -- non-literal index: avoids constant folding so the codegen path is exercised end-to-end
 select array(1, 2, 3)[idx] from values (4294967297L) as t(idx);
