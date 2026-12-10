@@ -2993,6 +2993,31 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     s"DATE '${formatter.format(days)}'"
   }
 
+  def dateAddDaysOverflowError(
+      days: Int,
+      numDays: Int,
+      context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" -> s"add ${toSQLValue(numDays, IntegerType)} days to ${toSQLDate(days)}"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
+  def dateSubtractDaysOverflowError(
+      days: Int,
+      numDays: Int,
+      context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" ->
+          s"subtract ${toSQLValue(numDays, IntegerType)} days from ${toSQLDate(days)}"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
   def nextDayOverflowError(days: Int, dayOfWeek: String): SparkArithmeticException = {
     new SparkArithmeticException(
       errorClass = "DATETIME_OVERFLOW",
@@ -3946,6 +3971,25 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       summary = "")
   }
 
+  def invalidParseSqlContext(parameter: String, value: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" -> toSQLValue(value, StringType)))
+  }
+
+  /** A NULL element or field of a parse_sql context argument. The value is named as is. */
+  def invalidParseSqlContextNull(parameter: String, nullPart: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" -> nullPart))
+  }
+
   def parseSqlAnalyzeRequiresSession(): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "PARSE_SQL_ANALYZE_REQUIRES_SESSION",
@@ -3965,5 +4009,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     new SparkRuntimeException(
       errorClass = s"DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.$errorSubClass",
       messageParameters = Map("table" -> toSQLFreeFormId(table)) ++ messageParameters)
+  }
+
+  /**
+   * A failure of a Python data source while a task runs, with the error class of
+   * [[QueryCompilationErrors.pythonDataSourceError]], which reports one during planning.
+   */
+  def pythonDataSourceExecutionError(action: String, tpe: String, msg: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "PYTHON_DATA_SOURCE_ERROR",
+      messageParameters = Map("action" -> action, "type" -> tpe, "msg" -> msg))
   }
 }

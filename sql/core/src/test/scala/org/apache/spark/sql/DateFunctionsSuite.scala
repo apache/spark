@@ -478,6 +478,73 @@ class DateFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  gridTest("SPARK-59859: DATETIME_OVERFLOW of date arithmetic has the query context")(
+      Seq(false, true)) { ansiEnabled =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT date_add(d, 1), date_add(d, 2147483647) " +
+            "FROM VALUES (DATE'2020-01-01') AS t(d)").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 2147483647 days to DATE '2020-01-01'"),
+        context = ExpectedContext(fragment = "date_add(d, 2147483647)", start = 23, stop = 45))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT d - 1, date_sub(d, 1) FROM VALUES (DATE'-5877641-06-23') AS t(d)")
+            .collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract 1 days from DATE '-5877641-06-23'"),
+        context = ExpectedContext(fragment = "d - 1", start = 7, stop = 11))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT d + INTERVAL '1' DAY FROM VALUES (DATE'+5881580-07-11') AS t(d)")
+            .collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 1 days to DATE '+5881580-07-11'"),
+        context = ExpectedContext(fragment = "d + INTERVAL '1' DAY", start = 7, stop = 26))
+      val df = Seq(Date.valueOf("2020-01-01")).toDF("d")
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          df.select(date_add(col("d"), lit(2147483647))).collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 2147483647 days to DATE '2020-01-01'"),
+        context = ExpectedContext(
+          fragment = "date_add", callSitePattern = getCurrentClassCallSitePattern))
+      // Constant folding evaluates these literal-only queries without generated code.
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT date_add(DATE'2020-01-01', 2147483647)").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 2147483647 days to DATE '2020-01-01'"),
+        context = ExpectedContext(
+          fragment = "date_add(DATE'2020-01-01', 2147483647)", start = 7, stop = 44))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT date_sub(DATE'1900-01-01', 2147483647)").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract 2147483647 days from DATE '1900-01-01'"),
+        context = ExpectedContext(
+          fragment = "date_sub(DATE'1900-01-01', 2147483647)", start = 7, stop = 44))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT DATE'+5881580-07-11' + 1").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 1 days to DATE '+5881580-07-11'"),
+        context = ExpectedContext(fragment = "DATE'+5881580-07-11' + 1", start = 7, stop = 30))
+      checkAnswer(
+        sql("SELECT try_add(hi, 1), try_subtract(lo, INTERVAL '1' DAY) " +
+          "FROM VALUES (DATE'+5881580-07-11', DATE'-5877641-06-23') AS t(hi, lo)"),
+        Row(null, null))
+    }
+  }
+
   test("time_add") {
     val t1 = Timestamp.valueOf("2015-07-31 23:59:59")
     val t2 = Timestamp.valueOf("2015-12-31 00:00:00")

@@ -525,4 +525,32 @@ class DataSourceWithHiveMetastoreCatalogSuite
       assert(hiveTable.storage.serdeName === None)
     }
   }
+
+  Seq(
+    "parquet" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+    "orc" -> HiveUtils.CONVERT_METASTORE_ORC.key
+  ).foreach { case (format, formatConvertConf) =>
+    test("SPARK-62790: convertMetastoreAsNullable should make partition columns nullable " +
+      s"for Hive tables using $format file format") {
+      withTable("t") {
+        withSQLConf(
+          formatConvertConf -> "true",
+          HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
+          HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "false",
+          "hive.exec.dynamic.partition.mode" -> "nonstrict") {
+          sql(s"CREATE TABLE t (a INT, p INT NOT NULL) PARTITIONED BY (p) STORED AS $format")
+          sql("INSERT INTO t PARTITION (p) VALUES (1, NULL), (2, 2)")
+          assert(!spark.table("t").schema("p").nullable)
+          withSQLConf(HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "true") {
+            checkAnswer(spark.table("t"), Seq(Row(1, null), Row(2, 2)))
+            checkAnswer(sql("SELECT count(*) FROM t WHERE p IS NULL"), Row(1))
+            withSQLConf(HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "true") {
+              sql("INSERT INTO t PARTITION (p) VALUES (3, NULL)")
+            }
+            checkAnswer(sql("SELECT count(*) FROM t WHERE p IS NULL"), Row(2))
+          }
+        }
+      }
+    }
+  }
 }

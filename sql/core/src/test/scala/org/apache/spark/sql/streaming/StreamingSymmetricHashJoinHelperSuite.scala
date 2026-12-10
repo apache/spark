@@ -18,12 +18,13 @@
 package org.apache.spark.sql.streaming
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Literal}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate}
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.CalendarInterval
 
 class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
 
@@ -145,7 +146,8 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
       val rightKey = AttributeReference("rightKey", TimestampType, metadata = watermark)()
       val predicates = StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
         Seq(key, other), Seq(rightKey), Seq(key), Seq(rightKey), None,
-        Some(20000L), Some(10000L), false)
+        Some(20000L), Some(10000L), false, inexactTermsAsExact = false,
+        seesThroughUnixTimeFunctions = false)
       val expectedPrevious =
         if (watermarkColumn == WatermarkColumn.JoinKey) Some(10000L) else None
       assert(predicates.left.exists {
@@ -153,5 +155,114 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
         case _ => false
       })
     }
+  }
+
+  private val watermarked =
+    new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 10000L).build()
+  private val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermarked)()
+  private val rightTime = AttributeReference("rightTime", TimestampType, metadata = watermarked)()
+  private val rightOther = AttributeReference("rightOther", TimestampType)()
+  private def seconds(n: Long): Literal = Literal(n * 1000000L, DayTimeIntervalType())
+
+  private def days(n: Long): Literal = seconds(n * 86400L)
+  private def inZone(zone: String)(key: TimestampAddInterval): TimestampAddInterval =
+    key.copy(timeZoneId = Some(zone))
+  private val hour = 3600000L
+
+  // The state watermarks of a join on `leftKey = rightKey` over the inputs `leftTime` and
+  // `rightTime`, `rightOther`, evicted by the watermarked key, at watermark 50 s.
+  private def stateWatermarks(
+      leftKey: Expression,
+      rightKey: Expression,
+      accountsForKeyShift: Boolean = true): (Option[Long], Option[Long]) =
+    StreamingSymmetricHashJoinHelper.getStateWatermark(
+      Seq(leftTime), Seq(rightTime, rightOther), Seq(leftKey), Seq(rightKey), None,
+      Some(50000L), allowMultipleEventTimeColumns = false, inexactTermsAsExact = false,
+      seesThroughUnixTimeFunctions = true, accountsForKeyShift = accountsForKeyShift)
+
+  Seq(
+    "rightTime + INTERVAL 1 SECOND" ->
+      (TimestampAddInterval(rightTime, seconds(1)), 49000L),
+    "rightTime + INTERVAL 2 HOURS" ->
+      (TimestampAddInterval(rightTime, seconds(7200)), 50000L - 2 * hour),
+    "timestampadd(SECOND, 1, rightTime)" ->
+      (TimestampAdd("SECOND", Literal(1L), rightTime), 49000L),
+    "timestampadd(minute, 1, rightTime)" ->
+      (TimestampAdd("minute", Literal(1L), rightTime), 50000L - 60000L),
+    "timestampadd(HOUR, 1, rightTime)" ->
+      (TimestampAdd("HOUR", Literal(1L), rightTime), 50000L - hour),
+    // Rounded up to whole milliseconds, so that the watermark stays below the held rows.
+    "timestampadd(MICROSECOND, 1500, rightTime)" ->
+      (TimestampAdd("MICROSECOND", Literal(1500L), rightTime), 49998L),
+    "timestampadd(MILLISECOND, 1500, rightTime)" ->
+      (TimestampAdd("MILLISECOND", Literal(1500L), rightTime), 48500L),
+    "rightTime + a CalendarInterval of 1 second" -> (TimestampAddInterval(rightTime,
+      Literal(new CalendarInterval(0, 0, 1000000L), CalendarIntervalType)), 49000L),
+    // Spark adds whole days in the time zone, where a day can last 23 or 25 hours, so a shift
+    // with days also counts the zone's range of UTC offsets: none in UTC, an hour in
+    // America/Los_Angeles, and 36 hours in a zone that is not known.
+    "rightTime + INTERVAL 1 DAY in UTC" ->
+      (inZone("UTC")(TimestampAddInterval(rightTime, days(1))), 50000L - 24 * hour),
+    "rightTime + INTERVAL 1 DAY in America/Los_Angeles" -> (inZone("America/Los_Angeles")(
+      TimestampAddInterval(rightTime, days(1))), 50000L - 25 * hour),
+    "rightTime + INTERVAL 36 HOURS in America/Los_Angeles" -> (inZone("America/Los_Angeles")(
+      TimestampAddInterval(rightTime, seconds(36 * 3600))), 50000L - 37 * hour),
+    "rightTime + INTERVAL 2 HOURS in America/Los_Angeles" -> (inZone("America/Los_Angeles")(
+      TimestampAddInterval(rightTime, seconds(7200))), 50000L - 2 * hour),
+    "rightTime + INTERVAL 1 DAY in a time zone that is not known" ->
+      (TimestampAddInterval(rightTime, days(1)), 50000L - 60 * hour),
+    "rightTime + a CalendarInterval of 1 day in America/Los_Angeles" ->
+      (inZone("America/Los_Angeles")(TimestampAddInterval(rightTime,
+        Literal(new CalendarInterval(0, 1, 0L), CalendarIntervalType))), 50000L - 25 * hour),
+    // Keys that the change does not count keep the watermark, as before: a shift by months or
+    // by TIMESTAMPADD in DAY or longer units, no forward shift of the event time, a shape left
+    // for later (more than one constant), or a column without a watermark.
+    "rightTime + INTERVAL 1 MONTH" ->
+      (TimestampAddYMInterval(rightTime, Literal(1, YearMonthIntervalType())), 50000L),
+    "rightTime + a CalendarInterval of 1 month" -> (TimestampAddInterval(rightTime,
+      Literal(new CalendarInterval(1, 0, 0L), CalendarIntervalType)), 50000L),
+    "timestampadd(DAY, 1, rightTime)" -> (TimestampAdd("DAY", Literal(1L), rightTime), 50000L),
+    "timestampadd(MONTH, 1, rightTime)" ->
+      (TimestampAdd("MONTH", Literal(1L), rightTime), 50000L),
+    "rightTime" -> (rightTime, 50000L),
+    "rightTime + INTERVAL 0 SECONDS" -> (TimestampAddInterval(rightTime, seconds(0)), 50000L),
+    "rightTime - INTERVAL 1 SECOND" -> (TimestampAddInterval(rightTime, seconds(-1)), 50000L),
+    "timestampadd(SECOND, -1, rightTime)" ->
+      (TimestampAdd("SECOND", Literal(-1L), rightTime), 50000L),
+    "rightTime + INTERVAL 1 SECOND + INTERVAL 1 SECOND" -> (TimestampAddInterval(
+      TimestampAddInterval(rightTime, seconds(1)), seconds(1)), 50000L),
+    "rightOther + INTERVAL 1 SECOND, without a watermark" ->
+      (TimestampAddInterval(rightOther, seconds(1)), 50000L)
+  ).foreach { case (rightKey, (key, expected)) =>
+    test(s"SPARK-62839: the right state watermark of a join on leftTime = $rightKey") {
+      assert(stateWatermarks(leftTime, key) === ((Some(50000L), Some(expected))))
+    }
+  }
+
+  // The watermark comes from the input's column, not from the key's reference to it, which a
+  // DataFrame query can take before withWatermark, or from another watermarked copy.
+  test("SPARK-62839: a key whose reference to the event time has no watermark is shifted") {
+    val reference = rightTime.withMetadata(Metadata.empty)
+    assert(stateWatermarks(leftTime, TimestampAddInterval(reference, seconds(1))) ===
+      ((Some(50000L), Some(49000L))))
+  }
+
+  test("SPARK-62839: a key whose reference carries a watermark that its column does not have " +
+      "is not shifted") {
+    val reference = rightOther.withMetadata(watermarked)
+    assert(stateWatermarks(leftTime, TimestampAddInterval(reference, seconds(1))) ===
+      ((Some(50000L), Some(50000L))))
+  }
+
+  test("SPARK-62839: the left state watermark of a join on leftTime + INTERVAL 1 SECOND = " +
+      "rightTime") {
+    assert(stateWatermarks(TimestampAddInterval(leftTime, seconds(1)), rightTime) ===
+      ((Some(49000L), Some(50000L))))
+  }
+
+  test("SPARK-62839: a checkpoint without the key shift in the state watermark reports the " +
+      "watermark") {
+    assert(stateWatermarks(leftTime, TimestampAddInterval(rightTime, seconds(1)),
+      accountsForKeyShift = false) === ((Some(50000L), Some(50000L))))
   }
 }

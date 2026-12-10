@@ -27,7 +27,8 @@ import org.apache.spark.internal.LogKeys
 /**
  * Builds log urls from a custom log url pattern and the given attributes.
  *
- * @param logUrlPattern the custom log url pattern, or None if none applies
+ * @param logUrlPattern the custom log url pattern, or None if none applies. An empty pattern is
+ *                      treated as None, so an empty config value disables the custom log url.
  * @param logUrlConfKey the config key that sets the pattern, used in log messages
  */
 private[spark] class ExecutorLogUrlHandler(
@@ -52,7 +53,7 @@ private[spark] class ExecutorLogUrlHandler(
    * cannot fill it. The first failure is logged once.
    */
   def tryApplyPattern(attributes: Map[String, String]): Option[Map[String, String]] = {
-    logUrlPattern.flatMap(doApplyPattern(attributes, _))
+    logUrlPattern.filter(_.nonEmpty).flatMap(doApplyPattern(attributes, _))
   }
 
   private def doApplyPattern(
