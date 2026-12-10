@@ -73,6 +73,16 @@ case class ProjectionOverSchema(schema: StructType, output: AttributeSet) {
           (projection, projectedLambda) =>
             transform.copy(argument = projection, function = projectedLambda)
         }
+      case exists @ ArrayExists(argument, lambda: LambdaFunction, _) =>
+        projectArrayHigherOrderFunction(argument, lambda, numElementVariables = 1) {
+          (projection, projectedLambda) =>
+            exists.copy(argument = projection, function = projectedLambda)
+        }
+      case forall @ ArrayForAll(argument, lambda: LambdaFunction) =>
+        projectArrayHigherOrderFunction(argument, lambda, numElementVariables = 1) {
+          (projection, projectedLambda) =>
+            forall.copy(argument = projection, function = projectedLambda)
+        }
       case filter @ ArrayFilter(argument, lambda: LambdaFunction) =>
         projectArrayHigherOrderFunction(argument, lambda, numElementVariables = 1) {
           (projection, projectedLambda) =>
