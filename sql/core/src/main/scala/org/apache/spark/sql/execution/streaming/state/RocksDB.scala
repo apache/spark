@@ -2471,9 +2471,9 @@ class RocksDB(
     // db. A failure to close one does not keep the db open.
     // TODO: Full-DB iterators from iterator() and reusable iterators from reusableIterator() are
     // not tracked, so they are not closed here; one still open when the db closes outlives it
-    // until its task's completion listener closes it. Scans opened on a thread without a task,
-    // such as the PySpark transformWithState state server's, are not tracked either, and nothing
-    // closes one that its reader abandons: the reader has to close it.
+    // until its task's completion listener closes it. Scans and iterators opened on a thread
+    // without a task, such as the PySpark transformWithState state server's, are not tracked
+    // either, and nothing closes one that its reader abandons: the reader has to close it.
     val scanCloseFailure = try {
       closeAllScanIterators()
       None
