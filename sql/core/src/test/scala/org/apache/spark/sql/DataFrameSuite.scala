@@ -3335,11 +3335,26 @@ class DataFrameSuite extends SharedSparkSession
         Seq(Row("-0.0", true)))
       check(doubles, d, $"d" === 0.0 && pow($"d", $"y") < 0, Seq(Row("-0.00", true)))
       // `d` is also kept in an operand that guards another one, where `replaceConstants` does not
-      // go, but not where the constant of another column that can fail makes the one after it an
+      // go, as `d` holds a signed zero, also where its constant would make the operand end the OR,
+      // but not where the constant of another column that can fail makes the one after it an
       // operand that can not fail, also once the filter is pushed below the projection.
       check(Seq(("-0.0", 100.0), ("0.0", 100.0)).toDF("s", "y"), d,
         ($"d".cast("string") === "-0.0" || lit(10) / $"y" > 1) && $"d" === 0.0,
         Seq(Row("-0.0", true)))
+      check(Seq(("-0.0", 100.0), ("0.0", 0.0)).toDF("s", "y"), d,
+        ($"d".cast("string") === "0.0" || lit(10) / $"y" > 1) && $"d" === 0.0,
+        Seq(Row("0.0", true)))
+      // Also where another rule gives `d` its constant later, here `OptimizeIn` and
+      // `FoldablePropagation`, after `y = 1.0` makes `y < 0` end the AND (SPARK-61861).
+      val endsAnd = $"d".cast("string") === "0.0" || ($"y" < 0 && lit(10) / $"w" > 1)
+      val withW = d :+ $"w"
+      Seq(
+        (withW, $"d".isin(0.0)),
+        (withW :+ lit(0.0).as("z"), $"d" === $"z")
+      ).foreach { case (columns, zero) =>
+        check(Seq(("-0.0", 1.0, 1.0), ("0.0", 1.0, 1.0)).toDF("s", "y", "w"), columns,
+          endsAnd && zero && $"y" === 1.0, Seq(Row("0.0", true)))
+      }
       Seq(false, true).foreach { pushed =>
         check(Seq(("0.0", "1", 1.0), ("x", "1", 1.0)).toDF("s", "t", "y"),
           d :+ $"t".cast("int").as("i"),
@@ -3389,16 +3404,18 @@ class DataFrameSuite extends SharedSparkSession
         Seq(false, true).foreach(pushed => check(twoLong, ints, condition, Seq.empty, pushed))
       }
       // `id = 7` folds the second conjunct, and goes first, as `i = 0` after it can fail, so that
-      // the row ("x", 0, 0) is filtered out before `i` is computed. The first one does not fold as
-      // it is rewritten, but does with all of the constants in.
+      // the row ("x", 0, 0) is filtered out before `i` is computed. In the first condition, the
+      // second conjunct folds as it is rewritten, as `7 > 0` ends the OR. In the second, `7 > 5`
+      // ends the OR inside the cast, which can not fail.
       val zeroAndX = Seq(("0", 7, 1), ("x", 0, 0)).toDF("s", "id", "x")
       Seq(
         $"x" > 0 && ($"id" > 0 || lit(10) / $"i" > 1) && $"i" === 0 && $"id" === 7,
         $"x" > 0 && ($"id" > 5 || lit(10) / $"i" > 1).cast("int") === 1 && $"i" === 0 &&
           $"id" === 7
       ).foreach(condition => check(zeroAndX, ints, condition, Seq(Row("0", true))))
-      // Also where the conjunct that fails to fold as it is rewritten becomes `x > 5`, which
-      // filters out the row ("x", 7, 0) after `id = 7`, or another one that can fail.
+      // Also where `7 > 10` ends the AND, so that the conjunct becomes `x > 5`, which filters out
+      // the row ("x", 7, 0) after `id = 7`, or where the conjunct that fails to fold as it is
+      // rewritten becomes another one that can fail.
       check(Seq(("0", 7, 6), ("x", 7, 0)).toDF("s", "id", "x"), ints,
         (($"id" > 10 && lit(10) / $"i" > 1) || $"x" > 5) && $"i" === 0 && $"id" === 7,
         Seq(Row("0", true)))
@@ -3428,6 +3445,118 @@ class DataFrameSuite extends SharedSparkSession
       checkAnswer(spark.range(10).select($"id", ($"id" + 1).as("j"), rand(1).as("r"))
         .where(!($"j" === 3L && $"id" === when(lit(false), lit(1L)) && ($"id" + 0L) <=> 2L))
         .select($"id"), (0 until 10).filter(_ != 2).map(i => Row(i.toLong)))
+    }
+  }
+
+  test("SPARK-61861: a filter condition with an operand that ConstantPropagation makes end an " +
+    "OR, AND or COALESCE does not fail, and keeps an operand over a signed zero") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTempPath { path =>
+        Seq(("1", 7L), ("x", 7L)).toDF("s", "id").coalesce(1).write.parquet(path.toString)
+        val i = $"s".cast("int")
+        Seq("true", "false").foreach { codegen =>
+          withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+            // `id = 7` makes `id > 0` and `coalesce(id, length(s)) > 0` TRUE and `id < 5` FALSE,
+            // so the cast does not run. With them kept, the subexpression elimination of the
+            // filter computes the cast, which the conjunct reads twice, ahead of them.
+            Seq(
+              ($"id" > 0 || i.between(1, 100)) && $"id" === 7,
+              (($"id" < 5 && i.between(1, 100)) || $"s" =!= "") && $"id" === 7,
+              (coalesce($"id", functions.length($"s").cast("long")) > 0 || i.between(1, 100)) &&
+                $"id" === 7,
+              (coalesce(lit(null).cast("long"), $"id", functions.length($"s").cast("long")) > 3 ||
+                i.between(1, 100)) && $"id" === 7
+            ).foreach { condition =>
+              val df = spark.read.parquet(path.toString).where(condition).select($"s", $"id")
+              checkAnswer(df, Seq(Row("1", 7L), Row("x", 7L)))
+            }
+            // Also over the column `i` of a projection that `r` keeps below the filter, which
+            // the projection computes if the filter still reads it.
+            Seq(
+              (($"id" < 5 && lit(10) / $"i" > 1) || $"s" =!= "") && $"id" === 7,
+              coalesce($"id", ($"i" * $"i").cast("long")) > 0 && $"id" === 7
+            ).foreach { condition =>
+              val df = spark.read.parquet(path.toString)
+                .select($"s", $"id", i.as("i"), rand(1).as("r"))
+                .where(condition).select($"s", $"id", $"r" >= 0)
+              checkAnswer(df, Seq(Row("1", 7L, true), Row("x", 7L, true)))
+            }
+          }
+        }
+      }
+      // The constant of `d`, a zero of a DOUBLE, does not go into `CAST(d AS STRING)`, which tells
+      // it from -0.0, also where an operand after it, or one inside such an operand, ends its
+      // operator, so the row with -0.0 does not pass, or passes where it should; one over an array
+      // that holds no zero is rewritten.
+      withTempPath { path =>
+        spark.sql("SELECT CAST('-0.0' AS DOUBLE) AS d, 7L AS id, 1.0D AS y, 'x' AS s, " +
+          "array(1.0D) AS arr, 0 AS x, '-0.0' AS t " +
+          "UNION ALL SELECT 0.0D, 7L, 1.0D, 'x', array(1.0D), 0, '0.0'")
+          .coalesce(1).write.parquet(path.toString)
+        val df = spark.read.parquet(path.toString)
+        val isZero = $"d".cast("string") === "0.0"
+        val first = when(isZero, lit(null)).otherwise(-1.0)
+        val tenByY = lit(10) / $"y"
+        Seq(
+          coalesce(first, $"id".cast("double"), tenByY) > 0,
+          coalesce(first, coalesce($"id".cast("double"), tenByY)) > 0,
+          coalesce(first, coalesce($"id", tenByY.cast("long")).cast("double")) > 0,
+          coalesce(when(isZero, lit(null)).otherwise(false) === true,
+            coalesce($"id".cast("double"), tenByY) > 0),
+          isZero || ($"id" < 3 && tenByY > 1),
+          (isZero && ($"id" > 0 || tenByY > 1)) || $"x" > 5,
+          $"x" > 5 || (isZero && ($"id" > 3 || tenByY > 1)),
+          (isZero && ($"id" < 3 && tenByY > 1).isNotNull) || $"x" > 5
+        ).foreach { condition =>
+          checkAnswer(df.where(condition && $"d" === 0.0 && $"id" === 7)
+            .select($"d".cast("string")), Row("0.0"))
+        }
+        // Also where `d` gets its constant elsewhere: from `d = 0.0` around the OR that the AND
+        // with `id = 7` is in, once `CAST(0 AS DOUBLE)` is folded, or from a negative zero.
+        val endsAfter = isZero || ($"id" < 3 && tenByY > 1)
+        Seq(
+          (($"id" === 7 && endsAfter) || $"x" > 5) && $"d" === 0.0,
+          endsAfter && $"d" === 0 && $"id" === 7,
+          endsAfter && $"d" === -0.0 && $"id" === 7
+        ).foreach { condition =>
+          checkAnswer(df.where(condition).select($"d".cast("string")), Row("0.0"))
+        }
+        // Nor does it where nothing after it can fail.
+        Seq(isZero || $"x" > 5, isZero).foreach { condition =>
+          checkAnswer(df.where(condition && $"d" === 0.0).select($"d".cast("string")), Row("0.0"))
+        }
+        // But one that fails with the other zero is folded with the constant, which does not raise
+        // the error on the row with -0.0, as without this check.
+        val tenByIf = lit(10) / when(isZero, 1).otherwise(0) > 1
+        Seq(tenByIf || $"x" > 5, tenByIf).foreach { condition =>
+          checkAnswer(df.where(condition && $"d" === 0.0).select($"d".cast("string")),
+            Seq(Row("-0.0"), Row("0.0")))
+        }
+        // An operand over `d` or `y` does not stop one that ends the OR or the AND, and one with a
+        // cast to an INT, which gives the same with either zero, ends it itself, so the cast of
+        // `s` does not run.
+        val i = $"s".cast("int").between(1, 100)
+        Seq(
+          $"id" > 0 || $"y" > 5.0 || i,
+          $"y" > 5.0 || $"id" > 0 || i,
+          $"y" > 5.0 || ($"id" > 0 || i),
+          ($"y" < 5.0 && ($"id" < 5 && i)) || $"s" =!= "",
+          $"d" > 5.0 || $"id" > 0 || i,
+          isZero || $"id" > 0 || i,
+          (isZero && $"id" < 5 && i) || $"s" =!= "",
+          $"d".cast("int") === 0 || i
+        ).foreach { condition =>
+          checkAnswer(df.where(condition && $"d" === 0.0 && $"id" === 7)
+            .select($"d".cast("string")), Seq(Row("-0.0"), Row("0.0")))
+        }
+        checkAnswer(df.where($"t".isin($"d".cast("string"),
+            coalesce($"id".cast("string"), tenByY.cast("string"))) === true &&
+            $"d" === 0.0 && $"id" === 7).select($"d".cast("string")),
+          Seq(Row("-0.0"), Row("0.0")))
+        checkAnswer(df.where((functions.size($"arr") > 0 || $"s".cast("int").between(1, 100)) &&
+            $"arr" === array(lit(1.0))).select($"id"),
+          Seq(Row(7L), Row(7L)))
+      }
     }
   }
 
