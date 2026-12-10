@@ -4798,6 +4798,20 @@ object SQLConf {
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
       .createWithDefault(2)
 
+  val STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION =
+    buildConf("spark.sql.streaming.join.legacy.acceptUnsafeWatermarkDirection")
+      .internal()
+      .doc("When false, a streaming query fails when it starts if the eviction of one of its " +
+        "stream-stream joins is known to lose matches or never output unmatched rows, see the " +
+        "error condition STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE. When true, the check " +
+        "only logs a warning. A streaming query records the value in its checkpoint when it " +
+        "first starts. A checkpoint written by an earlier version has no value and restores " +
+        "true, so such a query keeps running as before.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val STREAMING_SESSION_WINDOW_MERGE_SESSIONS_IN_LOCAL_PARTITION =
     buildConf("spark.sql.streaming.sessionWindow.merge.sessions.in.local.partition")
       .doc("When true, streaming session window sorts and merge sessions in local partition " +
@@ -5133,6 +5147,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val ENABLE_UNNEST_CODEGEN =
+    buildConf("spark.sql.codegen.unnest.enabled")
+      .internal()
+      .doc("When true, UNNEST can run in whole-stage code generation " +
+        s"(${WHOLESTAGE_CODEGEN_ENABLED.key} must also be true). When false, it always runs " +
+        "interpreted. Both build the rows lazily, one at a time.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val MAX_NESTED_VIEW_DEPTH =
     buildConf("spark.sql.view.maxNestedViewDepth")
       .internal()
@@ -5326,7 +5351,7 @@ object SQLConf {
         "input may stop advancing its watermark, but another input can still advance the " +
         "global watermark under the max policy. A state format 4 join can need a new " +
         "checkpoint when its indexed field changes.")
-      .version("4.5.0")
+      .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(true)
@@ -5452,6 +5477,18 @@ object SQLConf {
       .version("3.0.0")
       .booleanConf
       .createWithDefault(true)
+
+  val LEGACY_JSON_BINARY_MAP_KEY_TO_STRING =
+    buildConf("spark.sql.legacy.json.binaryMapKeyToString.enabled")
+      .internal()
+      .doc("When true, JSON writers name BINARY map keys with the JVM identity of the byte " +
+        "array instead of base64. This restores the previous short representation for " +
+        "workloads affected by larger JSON output and memory usage, but does not preserve " +
+        "the key contents. BINARY values are still written in base64.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
 
   val JSON_EXPRESSION_OPTIMIZATION =
     buildConf("spark.sql.optimizer.enableJsonExpressionOptimization")
@@ -6839,7 +6876,8 @@ object SQLConf {
 
   val PARSE_SQL_ENABLED =
     buildConf("spark.sql.function.parseSql.enabled")
-      .doc("When true, enables the parse_sql SQL function (PARSE and ANALYZE). " +
+      .doc("When true, enables the parse_sql SQL function (PARSE and ANALYZE). ANALYZE can " +
+        "resolve optional caller-supplied relations, variables, and parameter marker types. " +
         "This feature is under active development; the JSON contract may change across " +
         "releases while the flag remains off by default.")
       .version("4.4.0")
@@ -7560,7 +7598,7 @@ object SQLConf {
       .doc("Allow PropagateEmptyRelation to remove the empty children of a streaming Union, " +
         "such as a source without data in a micro-batch. This flag is to restore prior " +
         "behavior for streaming queries whose checkpoint was written with it.")
-      .version("4.5.0")
+      .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -7572,7 +7610,7 @@ object SQLConf {
         "join below a streaming Union, which plans one stateful join per Union child. This " +
         "flag restores the prior behavior: a streaming query restarted from a checkpoint " +
         "written before this flag existed reads it as true.")
-      .version("4.5.0")
+      .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -9033,18 +9071,30 @@ object SQLConf {
   val CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED =
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
-      .doc("When true, a V1 file source scan normalizes the CHAR and VARCHAR values it returns, " +
-        "instead of a projection above the scan. Other relations keep the projection. The " +
-        "read-side CHAR padding or checks apply as they do with the projection. The filters on " +
-        "the columns that the scan does not normalize run before the padding or checks, as " +
-        "with the projection, so a row that they discard is not checked. A filter that reads a " +
-        "normalized column, a non-deterministic filter, a filter with a subquery, and a filter " +
-        "that can fail written after one of those run after the padding or checks, so under " +
-        "standard CHAR/VARCHAR semantics an overlong value fails the query even if only such a " +
-        "filter would have discarded its row. A scan that normalizes a column returns rows " +
-        "instead of columnar batches, and is offered no storage filters, not even for a column " +
-        "it does not normalize. The metadata-only optimization does not answer from a " +
-        "normalized partition column.")
+      .doc("When true, a scan normalizes the CHAR and VARCHAR values it returns, instead of " +
+        "a projection above the scan. A scan is a V1 file source scan, or the scan of a legacy " +
+        "source (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). Other relations " +
+        "keep the projection. Before Spark filters a row returned by a normalizing legacy " +
+        "source scan, the scan copies all its output columns (all table columns for TableScan) " +
+        "and normalizes the CHAR/VARCHAR columns the query reads. Even on a row the filter " +
+        "rejects, a standard length check can raise EXCEED_LIMIT_LENGTH or padding map keys " +
+        "can raise DUPLICATED_MAP_KEY. The built-in Parquet and ORC scans can return batches " +
+        "when only top-level values need normalization. " +
+        "Batch values are normalized on access. Under standard semantics, " +
+        "an overlength value in a row rejected by a filter on another column may go unread. " +
+        "Whether it raises a length error depends on the physical plan, including whole-stage " +
+        "code generation. A batch scan can offer storage filters on columns it does not " +
+        "normalize. The scan returns rows when it normalizes nested values, or, under standard " +
+        "semantics, when it must evaluate filters before the length checks or whole-stage code " +
+        "generation is not planned for the filter above it, for example when whole-stage code " +
+        "generation is off or the filter holds an expression without code generation. In a row " +
+        "that the filter above a batch scan rejects, the scan normalizes only the values the " +
+        "filter reads: a compiled filter reads batch values on demand, and a filter that " +
+        "whole-stage code generation is not planned for reads each batch row before the row is " +
+        "copied. If a stage falls back at run time because its code fails to compile or exceeds " +
+        "spark.sql.codegen.hugeMethodLimit, the scan still returns batches. The filter reads " +
+        "each batch row before it is copied. The metadata-only optimization does not answer " +
+        "from a normalized partition column.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -9376,11 +9426,16 @@ object SQLConf {
   val OPTIONAL_REFERENCES_ENABLED =
     buildConf("spark.sql.optionalReferences.enabled")
       .internal()
-      .doc("When true, a `?` after an identifier of a column, field, or variable reference, or " +
-        "after a named parameter marker, makes that identifier optional: when no name matches " +
-        "the identifier, the reference evaluates to a NULL of type VOID instead of raising a " +
-        "not-found error. Ambiguous references and type errors are still raised. UPDATE, " +
-        "DELETE, MERGE, the REPLACE condition of INSERT, AUTO CDC flows, partition " +
+      .doc("When true, a `?` directly after an identifier of a column, field, or variable " +
+        "reference, or after a named parameter marker, makes that identifier optional: when no " +
+        "name matches the identifier, the reference evaluates to a NULL of type VOID instead of " +
+        "raising a not-found error. A `?` after whitespace or a comment is a positional " +
+        "parameter marker, and so is a `?` directly after ALL, AND, BETWEEN, DISTINCT, DIV, " +
+        "ELSE, FROM, HAVING, ILIKE, LIKE, LIMIT, OFFSET, OR, QUALIFY, RLIKE, SELECT, THEN, " +
+        "USING, VALUES, WHEN, or WHERE, which a positional parameter marker can follow; a " +
+        "column with the name of a keyword is quoted with backticks to be optional. " +
+        "Ambiguous references and type errors are still raised. " +
+        "UPDATE, DELETE, MERGE, the REPLACE condition of INSERT, AUTO CDC flows, partition " +
         "specifications, metric view definitions, and the DEFAULT, GENERATED ALWAYS AS, CHECK, " +
         "and OPTIONS clauses of table and function definitions reject optional references.")
       .version("4.5.0")
@@ -9694,6 +9749,18 @@ object SQLConf {
     .version("4.0.0")
     .booleanConf
     .createWithDefault(false)
+
+  val LEGACY_UNIFORM_INTEGRAL_TRUNCATE =
+    buildConf("spark.sql.legacy.uniformIntegralTruncate")
+      .internal()
+      .doc("When set to true, uniform(min, max) with integral bounds truncates a double drawn " +
+        "from [min, max) toward zero. This never returns a positive max or a negative min and " +
+        "returns zero twice as often as other values when the range spans zero. When false, " +
+        "each integer in the closed range [min, max] is equally likely.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
 
   val LEGACY_EVAL_CURRENT_TIME = buildConf("spark.sql.legacy.earlyEvalCurrentTime")
     .internal()

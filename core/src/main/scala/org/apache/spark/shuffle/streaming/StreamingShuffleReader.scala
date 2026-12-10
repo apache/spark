@@ -97,6 +97,7 @@ class StreamingShuffleReader[K, C](
   // Track factories so we can close them on shutdown.
   // TODO: refactor to reuse a single client factory across writers.
   private val clientFactories = new ConcurrentLinkedQueue[TransportClientFactory]()
+  private val clientContexts = new ConcurrentLinkedQueue[TransportContext]()
   private val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
 
   private val role = conf.get(EXECUTOR_ID).map { id =>
@@ -193,6 +194,9 @@ class StreamingShuffleReader[K, C](
       clientFactories.forEach(factory => factory.close())
     }
     Utils.tryLogNonFatalError {
+      clientContexts.forEach(_.close())
+    }
+    Utils.tryLogNonFatalError {
       if (currentDataMessage != null) {
         currentDataMessage.release()
         currentDataMessage = null
@@ -240,11 +244,25 @@ class StreamingShuffleReader[K, C](
           )
       }
 
+      // Number of polls that did not yet find all shuffle writers, used to log progress
+      // periodically. Kept across polls so the progress log actually fires.
+      var retryCount = 0
       while (!shouldStop()) {
         val shuffleLocationResponseOption =
           tracker.getAvailableShuffleWriterTaskLocations(streamingShuffleHandle.shuffleId)
 
-        var retryCount = 0
+        if (shuffleLocationResponseOption.isEmpty) {
+          // The tracker does not know this shuffle, e.g. it was unregistered while this task is
+          // still running. Back off before re-polling: on an executor every poll is an RPC to
+          // the driver. The task is expected to be killed, which stops this loop.
+          Thread.sleep(10)
+          retryCount += 1
+          if (retryCount % 100 == 0) {
+            logWarning(log"Shuffle reader ${MDC(LogKeys.SHUFFLE_READER_ID, reducePartitionId)}" +
+              log" is still waiting: the shuffle is not registered with the streaming shuffle" +
+              log" output tracker.")
+          }
+        }
         shuffleLocationResponseOption.foreach {
           case ShuffleLocationResponse(shuffleWriterLocations, numShuffleWriters) =>
             if (!totalNumShuffleWriters.compareAndSet(-1, numShuffleWriters)) {
@@ -288,7 +306,7 @@ class StreamingShuffleReader[K, C](
               retryCount += 1
               if (retryCount % 100 == 0) {
                 logInfo(log"Still attempting to get shuffle writer locations." +
-                  log" Got the location of ${MDC(LogKeys.NUM_CONNECTED_SHUFFLE_WRITERS,
+                  log" Got the location of ${MDC(LogKeys.NUM_LOCATED_SHUFFLE_WRITERS,
                     clientFutureMap.size)} / ${MDC(LogKeys.NUM_SHUFFLE_WRITERS,
                     numShuffleWriters)} shuffle writers")
               }
@@ -395,6 +413,7 @@ class StreamingShuffleReader[K, C](
     handler.setOnTermAckResponseHandler(onTermAckResponse)
     val clientContext =
       new TransportContext(clientConf, handler)
+    clientContexts.add(clientContext)
 
     val factory = clientContext.createClientFactory()
     clientFactories.add(factory)
