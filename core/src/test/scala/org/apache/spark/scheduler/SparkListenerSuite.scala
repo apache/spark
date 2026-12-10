@@ -696,6 +696,46 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
     bus.stop()
   }
 
+  test("SPARK-62850: stop waits for a queue that removeListener is stopping") {
+    val bus = new LiveListenerBus(new SparkConf(false))
+    val listenerStarted = new Semaphore(0)
+    val listenerWait = new Semaphore(0)
+    val listenerFinished = new AtomicBoolean(false)
+    val listener = new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        listenerStarted.release()
+        listenerWait.acquire()
+        listenerFinished.set(true)
+      }
+    }
+    bus.addToSharedQueue(listener)
+    bus.start(mockSparkContext, mockMetricsSystem)
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerStarted.acquire()
+
+    val remover = new Thread(() => bus.removeListener(listener))
+    remover.setDaemon(true)
+    remover.start()
+    eventually(timeout(10.seconds)) {
+      assert(remover.getState === Thread.State.WAITING)
+    }
+    val finishedWhenStopped = new AtomicBoolean(false)
+    val stopper = new Thread(() => {
+      bus.stop()
+      finishedWhenStopped.set(listenerFinished.get())
+    })
+    stopper.setDaemon(true)
+    stopper.start()
+    eventually(timeout(10.seconds)) {
+      assert(stopper.getState === Thread.State.WAITING || !stopper.isAlive)
+    }
+    listenerWait.release()
+    stopper.join(10000)
+    remover.join(10000)
+    assert(!stopper.isAlive && !remover.isAlive)
+    assert(finishedWhenStopped.get())
+  }
+
   test("event queue size can be configured through spark conf") {
     // configure the shared queue size to be 1, event log queue size to be 2,
     // and listener bus event queue size to be 5

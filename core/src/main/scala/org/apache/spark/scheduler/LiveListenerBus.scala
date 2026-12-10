@@ -58,6 +58,10 @@ private[spark] class LiveListenerBus(conf: SparkConf) {
 
   private val queues = new CopyOnWriteArrayList[AsyncEventQueue]()
 
+  // Queues that `removeListener` has removed from `queues` but is still stopping. `stop()` stops
+  // them too, so it still waits for their dispatch threads.
+  private val stoppingQueues = new CopyOnWriteArrayList[AsyncEventQueue]()
+
   // Visible for testing.
   @volatile private[scheduler] var queuedEvents = new mutable.ListBuffer[SparkListenerEvent]()
 
@@ -114,13 +118,19 @@ private[spark] class LiveListenerBus(conf: SparkConf) {
         queue.removeListener(listener)
         queue.listeners.isEmpty()
       }
+      val toStop = if (started.get() && !stopped.get()) emptyQueues else Nil
+      // Track the queues before removing them, so that `stop()` finds each one in either list.
+      stoppingQueues.addAll(toStop.asJava)
       emptyQueues.foreach(queues.remove(_))
-      if (started.get() && !stopped.get()) emptyQueues else Nil
+      toStop
     }
     // Stop the queues after releasing the lock, because stopping a queue waits for its dispatch
     // thread, which may itself wait for this lock to remove an interrupted listener. The queues
     // are removed first, so `addToQueue` creates a new queue rather than reuse a stopping one.
-    queuesToStop.foreach(_.stop())
+    queuesToStop.foreach { queue =>
+      queue.stop()
+      stoppingQueues.remove(queue)
+    }
   }
 
   /** Post an event to all queues. */
@@ -225,6 +235,7 @@ private[spark] class LiveListenerBus(conf: SparkConf) {
 
     queues.asScala.foreach(_.stop())
     queues.clear()
+    stoppingQueues.asScala.foreach(_.stop())
   }
 
   // For testing only.
