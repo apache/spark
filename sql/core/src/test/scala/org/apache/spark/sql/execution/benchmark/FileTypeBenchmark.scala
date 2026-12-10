@@ -49,10 +49,16 @@ private case class InlineStruct(
  *
  * The groups are:
  *   - writing the column to Parquet;
- *   - reading the whole column back, with each of the Parquet readers: the vectorized reader
- *     with and without nested column support, and the row-based reader;
- *   - projecting only the uri of the column, which reads the uri leaf alone through nested
- *     schema pruning.
+ *   - reading the whole column back with each of three reader settings: the vectorized reader
+ *     with nested column support on, the vectorized reader with nested column support off, and
+ *     the row-based reader. The vectorized reader reads a STRUCT or a FILE only with nested
+ *     column support on, so in the "vectorized, nested off" cases of this group and of the
+ *     uri-only group, the STRUCT and FILE columns fall back to the row-based reader, and only
+ *     the STRING column is read by the vectorized reader;
+ *   - projecting only the uri of the column (the STRING column itself). Nested schema pruning,
+ *     which is on by default, narrows a STRUCT to its uri leaf, but it does not prune a FILE, so
+ *     selecting `c.uri` over a FILE reads all six FILE fields, `inline` included: the FILE rows
+ *     of this group show that cost.
  *
  * The FILE type is behind the preview flag `spark.sql.fileType.enabled` (default = `isTesting`).
  * `BenchmarkBase.main` sets `IS_TESTING=true`, so the flag is on during a benchmark run; this
