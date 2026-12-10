@@ -34,7 +34,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.mapreduce.OutputCommitter
 import org.slf4j.event.Level
 
-import org.apache.spark.{ErrorMessageFormat, SparkConf, SparkContext, SparkException, TaskContext}
+import org.apache.spark.{ErrorMessageFormat, SparkConf, SparkContext, SparkException, SparkIllegalArgumentException, TaskContext}
 import org.apache.spark.config.ConfigRegistry
 import org.apache.spark.config.protobuf.Mutability
 import org.apache.spark.internal.Logging
@@ -9227,9 +9227,17 @@ object SQLConf {
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
       .doc("When true, a scan normalizes the CHAR and VARCHAR values it returns, instead of " +
-        "a projection above the scan. A scan is a V1 file source scan, or the scan of a legacy " +
-        "source (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). Other relations " +
-        "keep the projection. Before Spark filters a row returned by a normalizing legacy " +
+        "a projection above the scan. This applies to V1 file source scans and scans of legacy " +
+        "sources (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). A Hive scan can " +
+        "also normalize a direct read of table columns, including partition columns, when no " +
+        "column is selected twice. An optional filter runs before normalization. It may use " +
+        "literals and scalar columns that the read mode does not normalize, with comparisons, " +
+        "IS NULL, IS NOT NULL, AND, OR or NOT that cannot raise an error. This requires an " +
+        "empty spark.sql.optimizer.excludedRules, no optimizer, planner, columnar or adaptive " +
+        "query execution extensions, and no spark.experimental extra optimizations or " +
+        "strategies. Other Hive queries keep the projection during optimization and execution " +
+        "to preserve when checks run. Other relations keep the projection. Before Spark " +
+        "filters a row returned by a normalizing legacy " +
         "source scan, the scan copies all its output columns (all table columns for TableScan) " +
         "and normalizes the CHAR/VARCHAR columns the query reads. Even on a row the filter " +
         "rejects, a standard length check can raise EXCEED_LIMIT_LENGTH or padding map keys " +
@@ -9248,8 +9256,8 @@ object SQLConf {
         "whole-stage code generation is not planned for reads each batch row before the row is " +
         "copied. If a stage falls back at run time because its code fails to compile or exceeds " +
         "spark.sql.codegen.hugeMethodLimit, the scan still returns batches. The filter reads " +
-        "each batch row before it is copied. The metadata-only optimization does not answer " +
-        "from a normalized partition column.")
+        "each batch row before it is copied. The file-source metadata-only optimization does " +
+        "not answer from a normalized partition column.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -12282,7 +12290,15 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
       // a fallback conf, so that we can check its parent.
       getConfigEntry(key) match {
         case e: FallbackConfigEntry[_] =>
-          getConfString(e.fallback.key, defaultValue)
+          try {
+            getConfString(e.fallback.key, defaultValue)
+          } catch {
+            // The fallback checks the default value, and its errors name its own key.
+            case ex: SparkIllegalArgumentException
+                if ex.getMessageParameters.get("confName") == e.fallback.key =>
+              throw new SparkIllegalArgumentException(
+                ex.getCondition, ex.getMessageParameters.asScala.toMap.updated("confName", key))
+          }
         case e: ConfigEntry[_] if defaultValue != null && defaultValue != ConfigEntry.UNDEFINED =>
           // Only verify configs in the SQLConf object
           e.valueConverter(defaultValue)

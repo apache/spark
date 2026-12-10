@@ -172,6 +172,7 @@ object TreePattern extends Enumeration  {
   val INTERSECT: Value = Value
   val FILTER: Value = Value
   val GENERATE: Value = Value
+  val HIVE_SCAN_WITH_READ_MODE: Value = Value
   val INLINE_TABLE_EVAL: Value = Value
   val INNER_LIKE_JOIN: Value = Value
   val JOIN: Value = Value
