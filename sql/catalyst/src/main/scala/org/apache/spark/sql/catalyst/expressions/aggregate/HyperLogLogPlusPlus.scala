@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions.aggregate
 
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.trees.UnaryLike
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -83,6 +84,13 @@ case class HyperLogLogPlusPlus(
   }
 
   override def prettyName: String = "approx_count_distinct"
+
+  override def checkInputDataTypes(): TypeCheckResult =
+    if (FileTypeDeduplicatingAggregates.rejects(child.dataType)) {
+      FileTypeDeduplicatingAggregates.mismatch(prettyName, child.dataType)
+    } else {
+      super.checkInputDataTypes()
+    }
 
   override def withNewMutableAggBufferOffset(newMutableAggBufferOffset: Int): ImperativeAggregate =
     copy(mutableAggBufferOffset = newMutableAggBufferOffset)

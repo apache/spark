@@ -109,11 +109,11 @@ object ApplyDefaultCollation extends Rule[LogicalPlan] {
         tableSpec.collation
 
       case CreateTableAsSelect(
-          _: ResolvedIdentifier, _, _, tableSpec: TableSpec, _, _, _, _, _) =>
+          _: ResolvedIdentifier, _, _, tableSpec: TableSpec, _, _, _, _, _, _) =>
         tableSpec.collation
 
       case ReplaceTableAsSelect(
-          _: ResolvedIdentifier, _, _, tableSpec: TableSpec, _, _, _, _, _) =>
+          _: ResolvedIdentifier, _, _, tableSpec: TableSpec, _, _, _, _, _, _) =>
         tableSpec.collation
 
       // CreateView also handles CREATE OR REPLACE VIEW
@@ -181,13 +181,13 @@ object ApplyDefaultCollation extends Rule[LogicalPlan] {
             collation = getCollationFromSchemaMetadata(catalog, identifier.namespace())))
 
         case createTableAsSelect@CreateTableAsSelect(ResolvedIdentifier(
-        catalog: SupportsNamespaces, identifier), _, _, tableSpec: TableSpec, _, _, _, _, _)
+        catalog: SupportsNamespaces, identifier), _, _, tableSpec: TableSpec, _, _, _, _, _, _)
           if tableSpec.collation.isEmpty =>
           createTableAsSelect.copy(tableSpec = tableSpec.copy(
             collation = getCollationFromSchemaMetadata(catalog, identifier.namespace())))
 
         case replaceTableAsSelect@ReplaceTableAsSelect(ResolvedIdentifier(
-        catalog: SupportsNamespaces, identifier), _, _, tableSpec: TableSpec, _, _, _, _, _)
+        catalog: SupportsNamespaces, identifier), _, _, tableSpec: TableSpec, _, _, _, _, _, _)
           if tableSpec.collation.isEmpty =>
           replaceTableAsSelect.copy(tableSpec = tableSpec.copy(
             collation = getCollationFromSchemaMetadata(catalog, identifier.namespace())))

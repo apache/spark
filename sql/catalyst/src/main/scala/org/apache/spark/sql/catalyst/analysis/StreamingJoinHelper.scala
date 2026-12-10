@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, LogicalP
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
 
@@ -156,6 +157,131 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
           .contains(unit.toUpperCase(Locale.ROOT))
       case _ => false
     }
+  }
+
+  /**
+   * Find the ordinal of the equality key whose watermark evicts the state of both inputs.
+   *
+   * Join keys of both sides generate rows of the same fields, that is, same sequence of data
+   * types. If one side (say left side) has a column (say timestamp) that has a watermark on it,
+   * then it will never consider joining keys that are < state key watermark (i.e. event time
+   * watermark). On the other side (i.e. right side), even if there is no watermark defined,
+   * there has to be an equivalent column (i.e., timestamp). And any right side data that has the
+   * timestamp < watermark will not match with left side data, as the left side gets
+   * filtered with the explicitly defined watermark. So, the watermark in timestamp column in
+   * left side keys effectively causes the timestamp on the right side to have a watermark.
+   * We will use the ordinal of the left timestamp in the left keys to find the corresponding
+   * right timestamp in the right keys.
+   */
+  def findJoinKeyOrdinalForWatermark(
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression]): Option[Int] = {
+    leftKeys.zipWithIndex.collectFirst {
+      case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
+    } orElse {
+      rightKeys.zipWithIndex.collectFirst {
+        case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
+      }
+    }
+  }
+
+  /**
+   * Whether `key`, the other input's side of the equality that eviction uses, is a column that
+   * late-row filtering of `other` compares, or the end of such a window, shifted strictly backward
+   * by constants: by intervals and TIMESTAMPADD quantities none of whose fields is above zero, one
+   * of them below zero. A later row of `other` passes late-row filtering only with that column
+   * above the watermark, but its key can still be at or below the watermark, so it can match a
+   * state row that eviction already removed.
+   *
+   * The watermark comes from the input's output, not from the key's reference, which keeps the
+   * metadata of the plan it was taken from. Late-row filtering compares the watermarked column of
+   * the output, or, with spark.sql.streaming.statefulOperator.allowMultiple false, only the first
+   * one; with more than one otherwise, the join fails with MULTIPLE_EVENT_TIME_COLUMNS.
+   */
+  def isBackwardShiftOfLateFilteredColumn(key: Expression, other: LogicalPlan): Boolean =
+    shiftOfLateFilteredColumn(key, other).exists { signs =>
+      signs.forall(_ <= 0) && signs.exists(_ < 0)
+    }
+
+  /**
+   * Whether `condition` bounds `stateKey` from below by a column that late-row filtering of
+   * `other` compares, shifted by constants none of whose fields is below zero, as in
+   * `lt >= rt`. With `stateKey` equal to a strictly backward shift of that column, no pair of rows
+   * satisfies both, so the join matches nothing and loses nothing.
+   */
+  def isBoundedFromBelowByLateFilteredColumn(
+      stateKey: Expression,
+      condition: Option[Expression],
+      other: LogicalPlan): Boolean = {
+    def isBound(bounded: Expression, bound: Expression): Boolean =
+      bounded.semanticEquals(stateKey) &&
+        shiftOfLateFilteredColumn(bound, other).exists(_.forall(_ >= 0))
+    condition.toSeq.flatMap(splitConjunctivePredicates).exists {
+      case GreaterThanOrEqual(bounded, bound) => isBound(bounded, bound)
+      case GreaterThan(bounded, bound) => isBound(bounded, bound)
+      case LessThanOrEqual(bound, bounded) => isBound(bounded, bound)
+      case LessThan(bound, bounded) => isBound(bounded, bound)
+      case _ => false
+    }
+  }
+
+  /** Whether `key` is a column of `input`, shifted by constants or not. */
+  def isColumnShiftedByConstants(key: Expression, input: LogicalPlan): Boolean = key match {
+    case a: Attribute => input.outputSet.contains(a)
+    case TimestampAddInterval(start, interval, _) =>
+      interval.foldable && isColumnShiftedByConstants(start, input)
+    case TimestampAddYMInterval(start, interval, _) =>
+      interval.foldable && isColumnShiftedByConstants(start, input)
+    case TimestampAdd(_, quantity, start, _) =>
+      quantity.foldable && isColumnShiftedByConstants(start, input)
+    case _ => false
+  }
+
+  /**
+   * The signs of the fields of each constant by which `e` shifts a column that late-row filtering
+   * of `other` compares, or the end of such a window, if `e` is such a shift.
+   */
+  private def shiftOfLateFilteredColumn(e: Expression, other: LogicalPlan): Option[Seq[Int]] = {
+    val watermarked = other.output.filter(_.metadata.contains(delayKey))
+    val compared = (if (SQLConf.get.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)) {
+      watermarked
+    } else {
+      watermarked.take(1)
+    }).map(_.exprId).toSet
+    // A fresh copy, as ConstantFolding makes, keeps the state of a stateful expression unchanged.
+    def signs(constant: Expression): Option[Seq[Int]] = if (!constant.foldable) {
+      None
+    } else {
+      constant.freshCopyIfContainsStatefulExpression().eval() match {
+        case i: CalendarInterval =>
+          Some(Seq(Integer.signum(i.months), Integer.signum(i.days),
+            java.lang.Long.signum(i.microseconds)))
+        case n: java.lang.Number => Some(Seq(java.lang.Long.signum(n.longValue)))
+        case _ => None
+      }
+    }
+    def shift(e: Expression): Option[Seq[Int]] = e match {
+      case a: AttributeReference
+          if compared.contains(a.exprId) && !a.dataType.isInstanceOf[StructType] =>
+        Some(Nil)
+      // Late-row filtering compares a watermarked struct by its end, see
+      // WatermarkSupport.watermarkExpression.
+      case GetStructField(a: AttributeReference, ordinal, _) if compared.contains(a.exprId) &&
+          (a.dataType match {
+            case struct: StructType =>
+              EventTimeWatermark.windowEndOrdinalByName(struct).getOrElse(1) == ordinal
+            case _ => false
+          }) =>
+        Some(Nil)
+      case TimestampAddInterval(start, interval, _) =>
+        for (s <- shift(start); i <- signs(interval)) yield s ++ i
+      case TimestampAddYMInterval(start, interval, _) =>
+        for (s <- shift(start); i <- signs(interval)) yield s ++ i
+      case TimestampAdd(_, quantity, start, _) =>
+        for (s <- shift(start); q <- signs(quantity)) yield s ++ q
+      case _ => None
+    }
+    shift(e)
   }
 
   /**
