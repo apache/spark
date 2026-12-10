@@ -38,7 +38,7 @@ import org.scalatest.concurrent.Eventually._
 import org.scalatest.matchers.must.Matchers
 import org.scalatest.matchers.should.Matchers._
 
-import org.apache.spark.{JobExecutionStatus, SecurityManager, SPARK_VERSION, SparkConf, SparkContext, SparkFunSuite}
+import org.apache.spark.{JobExecutionStatus, SecurityManager, SPARK_VERSION, SparkConf, SparkContext, SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.deploy.history.EventLogTestHelper._
 import org.apache.spark.internal.config.{DRIVER_LOG_DFS_DIR, EVENT_LOG_COMPRESS}
@@ -499,6 +499,14 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     testHandlingExecutorLogUrl(conf, expected, isCompletedApp = false)
   }
 
+  test("SPARK-62643: empty custom log url is not applied") {
+    val conf = createTestConf()
+      .set(CUSTOM_EXECUTOR_LOG_URL, "")
+    val execInfo = createTestExecutorInfo("app1", "user1", 1)
+
+    testHandlingExecutorLogUrl(conf, Map(execInfo -> execInfo.logUrlMap))
+  }
+
   test("SPARK-62086: custom driver log url, no driver log urls recorded") {
     // Some cluster managers, e.g. Kubernetes, record neither log urls nor attributes for the
     // driver. APP_ID is provided from the application info.
@@ -734,6 +742,19 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
       driverAttributes = Some(driverInfo.attributes),
       expectedDriverLogs = Map("log" -> getExpectedExecutorLogUrl(driverInfo.attributes, None)),
       isCompletedApp = false)
+  }
+
+  test("SPARK-62643: empty custom driver log url falls back to custom executor log url") {
+    // The empty custom driver log url is handled as if it were not set, so the custom executor
+    // log url applies to the driver.
+    val conf = createTestConf()
+      .set(CUSTOM_EXECUTOR_LOG_URL, getCustomExecutorLogUrl(includeFileName = false))
+      .set(CUSTOM_DRIVER_LOG_URL, "")
+    val driverInfo = createTestExecutorInfo("app1", "user1", 0)
+
+    testHandlingDriverLogUrl(conf, driverLogs = Some(driverInfo.logUrlMap),
+      driverAttributes = Some(driverInfo.attributes),
+      expectedDriverLogs = Map("log" -> getExpectedExecutorLogUrl(driverInfo.attributes, None)))
   }
 
   private def getCustomExecutorLogUrl(includeFileName: Boolean): String = {
@@ -1405,6 +1426,49 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
       assert(appInfo.head.attempts.head.completed)
 
       provider.onUIDetached(appId, None, freshUI.get.ui)
+    }
+  }
+
+  test("SPARK-62718: release the app store when creating the app UI fails") {
+    withTempDir { storeDir =>
+      // An invalid value that is read only when the UI of an incomplete app is created, after its
+      // app store is loaded. The disk usage limit makes a new app store evict the unused ones.
+      val conf = createTestConf()
+        .set(LOCAL_STORE_DIR, storeDir.getAbsolutePath())
+        .set(MAX_LOCAL_DISK_USAGE, 1L)
+        .set(APPLY_CUSTOM_EXECUTOR_LOG_URL_TO_INCOMPLETE_APP.key, "yes")
+      val provider = new FsHistoryProvider(conf)
+      try {
+        writeFile(newLogFile("app1", None, inProgress = true), None,
+          SparkListenerApplicationStart("app1", Some("app1"), 1L, "test", None))
+        writeFile(newLogFile("app2", None, inProgress = false), None,
+          SparkListenerApplicationStart("app2", Some("app2"), 1L, "test", None),
+          SparkListenerApplicationEnd(5L))
+        provider.checkForLogs()
+
+        // Every load fails with the error of creating the UI, not with an error caused by the app
+        // store that the previous load left open.
+        (1 to 2).foreach { _ =>
+          checkError(
+            exception = intercept[SparkIllegalArgumentException] {
+              provider.getAppUI("app1", None)
+            },
+            condition = "INVALID_CONF_VALUE.TYPE_MISMATCH",
+            parameters = Map(
+              "confName" -> APPLY_CUSTOM_EXECUTOR_LOG_URL_TO_INCOMPLETE_APP.key,
+              "confValue" -> "yes",
+              "confType" -> "boolean"))
+        }
+
+        // The failed loads keep the app store of app1 on disk.
+        assert(new File(storeDir, "apps").list().exists(_.startsWith("app1")))
+
+        // The app store of app1 is not in use anymore, so the app store of app2 evicts it.
+        assert(provider.getAppUI("app2", None).isDefined)
+        assert(!new File(storeDir, "apps").list().exists(_.startsWith("app1")))
+      } finally {
+        provider.stop()
+      }
     }
   }
 

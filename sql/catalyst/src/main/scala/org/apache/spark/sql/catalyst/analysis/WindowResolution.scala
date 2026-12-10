@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   AggregateWindowFunction,
   CurrentRow,
   FrameLessOffsetWindowFunction,
+  InterpolateFunction,
   RangeFrame,
   RankLike,
   RowFrame,
@@ -59,11 +60,15 @@ object WindowResolution {
    * is unspecified.
    */
   def resolveFrame(windowExpression: WindowExpression): WindowExpression = windowExpression match {
+    // LEAD, LAG and the INTERPOLATE functions allow only their own frame, which they get below
+    // when the query writes none.
     case WindowExpression(
-        wf: FrameLessOffsetWindowFunction,
-        WindowSpecDefinition(_, _, f: SpecifiedWindowFrame)
-        ) if wf.frame != f =>
-      throw QueryCompilationErrors.cannotSpecifyWindowFrameError(wf.prettyName)
+        wf: WindowFunction,
+        WindowSpecDefinition(_, _, f: SpecifiedWindowFrame))
+        if (wf.isInstanceOf[FrameLessOffsetWindowFunction] ||
+          wf.isInstanceOf[InterpolateFunction]) && wf.frame != f =>
+      throw QueryCompilationErrors.cannotSpecifyWindowFrameError(
+        wf.prettyName, windowExpression.origin)
 
     case WindowExpression(wf: WindowFunction, WindowSpecDefinition(_, _, f: SpecifiedWindowFrame))
         if wf.frame != UnspecifiedFrame && wf.frame != f =>
@@ -88,7 +93,8 @@ object WindowResolution {
    * Ensures that [[WindowExpression.windowSpec.orderSpec]] is not missing.
    *
    * In case of [[RankLike]] window functions, it attaches the resolved order to the
-   * function to finalize it.
+   * function to finalize it. An [[InterpolateFunction]] gets its checked ORDER BY expression, see
+   * [[InterpolateResolution]].
    */
   def resolveOrder(windowExpression: WindowExpression): WindowExpression = windowExpression match {
     case WindowExpression(wf: WindowFunction, spec) if spec.orderSpec.isEmpty =>
@@ -97,6 +103,12 @@ object WindowResolution {
     case WindowExpression(rank: RankLike, spec) if spec.resolved =>
       val order = spec.orderSpec.map(_.child)
       WindowExpression(rank.withOrder(order), spec)
+
+    // An INTERPOLATE call gets its ORDER BY expression once, after its ORDER BY is checked.
+    case w @ WindowExpression(f: InterpolateFunction, spec)
+        if f.order.isEmpty && f.resolved &&
+          (spec.partitionSpec ++ spec.orderSpec).forall(_.resolved) =>
+      InterpolateResolution.resolve(w)
 
     case e => e
   }
@@ -116,6 +128,7 @@ object WindowResolution {
    *   - [[AggregateExpression]] (non-distinct)
    *   - [[FrameLessOffsetWindowFunction]]
    *   - [[AggregateWindowFunction]]
+   *   - [[InterpolateFunction]]
    */
   def validateResolvedWindowExpression(windowExpression: WindowExpression): Unit = {
     checkWindowFunctionAndFrameMismatch(windowExpression)
@@ -163,7 +176,8 @@ object WindowResolution {
           errorClass = "INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC",
           messageParameters = Map("aggFunc" -> toSQLExpr(agg.aggregateFunction))
         )
-      case _: AggregateExpression | _: FrameLessOffsetWindowFunction | _: AggregateWindowFunction =>
+      case _: AggregateExpression | _: FrameLessOffsetWindowFunction | _: AggregateWindowFunction |
+           _: InterpolateFunction =>
       case other =>
         other.failAnalysis(
           errorClass = "UNSUPPORTED_EXPR_FOR_WINDOW",

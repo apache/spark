@@ -24,7 +24,8 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark.updateEventTimeColumn
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EVENT_TIME_WATERMARK, TreePattern, UPDATE_EVENT_TIME_WATERMARK_COLUMN}
 import org.apache.spark.sql.catalyst.util.IntervalUtils
-import org.apache.spark.sql.types.MetadataBuilder
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{MetadataBuilder, StructType, TimestampType}
 import org.apache.spark.unsafe.types.CalendarInterval
 
 object EventTimeWatermark {
@@ -33,6 +34,22 @@ object EventTimeWatermark {
 
   def getDelayMs(delay: CalendarInterval): Long = {
     IntervalUtils.getDuration(delay, TimeUnit.MILLISECONDS)
+  }
+
+  /**
+   * The ordinal of the first field named `end` of a watermarked struct, which late-row filtering
+   * and state eviction read as its event time, if it is a timestamp and
+   * `spark.sql.streaming.watermark.readWindowEnd` is true. Otherwise None, and they read the
+   * second field.
+   */
+  def windowEndOrdinalByName(window: StructType): Option[Int] = {
+    val ordinal = window.fields.indexWhere(_.name == "end")
+    if (SQLConf.get.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END) &&
+        ordinal >= 0 && window.fields(ordinal).dataType == TimestampType) {
+      Some(ordinal)
+    } else {
+      None
+    }
   }
 
   /**

@@ -799,4 +799,18 @@ abstract class MetricViewSuite extends QueryTest {
           ExpectedContext(fragment = "measure(count_sum + 1)", start = 7, stop = 28)))
     }
   }
+
+  test("SPARK-62649: measure() of a dimension column of a metric view fails analysis") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT measure(region) FROM $testMetricViewName").collect()
+        },
+        condition = "INVALID_MEASURE_FUNCTION_USAGE",
+        parameters = Map("sqlExpr" -> "\"measure(region)\""),
+        queryContext = Array(ExpectedContext(fragment = "measure(region)", start = 7, stop = 21)))
+    }
+  }
 }
