@@ -96,15 +96,15 @@ private[spark] object CallSite {
  * Various utility methods used by Spark.
  */
 private[spark] object Utils
-  extends Logging
-  with SparkClassUtils
-  with SparkEnvUtils
-  with SparkErrorUtils
-  with SparkFileUtils
-  with SparkSerDeUtils
-  with SparkStreamUtils
-  with SparkStringUtils
-  with SparkSystemUtils {
+    extends Logging
+    with SparkClassUtils
+    with SparkEnvUtils
+    with SparkErrorUtils
+    with SparkFileUtils
+    with SparkSerDeUtils
+    with SparkStreamUtils
+    with SparkStringUtils
+    with SparkSystemUtils {
 
   private val sparkUncaughtExceptionHandler = new SparkUncaughtExceptionHandler
   @volatile private var cachedLocalDir: String = ""
@@ -130,17 +130,18 @@ private[spark] object Utils
   private val copyBuffer = ThreadLocal.withInitial[Array[Byte]](() => {
     new Array[Byte](COPY_BUFFER_LEN)
   })
+
   /** Deserialize a Long value (used for [[org.apache.spark.api.python.PythonPartitioner]]) */
-  def deserializeLongValue(bytes: Array[Byte]) : Long = {
+  def deserializeLongValue(bytes: Array[Byte]): Long = {
     // Note: we assume that we are given a Long value encoded in network (big-endian) byte order
-    var result = bytes(7) & 0xFFL
-    result = result + ((bytes(6) & 0xFFL) << 8)
-    result = result + ((bytes(5) & 0xFFL) << 16)
-    result = result + ((bytes(4) & 0xFFL) << 24)
-    result = result + ((bytes(3) & 0xFFL) << 32)
-    result = result + ((bytes(2) & 0xFFL) << 40)
-    result = result + ((bytes(1) & 0xFFL) << 48)
-    result + ((bytes(0) & 0xFFL) << 56)
+    var result = bytes(7) & 0xffL
+    result = result + ((bytes(6) & 0xffL) << 8)
+    result = result + ((bytes(5) & 0xffL) << 16)
+    result = result + ((bytes(4) & 0xffL) << 24)
+    result = result + ((bytes(3) & 0xffL) << 32)
+    result = result + ((bytes(2) & 0xffL) << 40)
+    result = result + ((bytes(1) & 0xffL) << 48)
+    result + ((bytes(0) & 0xffL) << 56)
   }
 
   /** Serialize via nested stream using specific serializer */
@@ -189,7 +190,9 @@ private[spark] object Utils
     }
   }
 
-  private def writeByteBufferImpl(bb: ByteBuffer, writer: (Array[Byte], Int, Int) => Unit): Unit = {
+  private def writeByteBufferImpl(
+      bb: ByteBuffer,
+      writer: (Array[Byte], Int, Int) => Unit): Unit = {
     if (bb.hasArray) {
       // Avoid extra copy if the bytebuffer is backed by bytes array
       writer(bb.array(), bb.arrayOffset() + bb.position(), bb.remaining())
@@ -231,14 +234,16 @@ private[spark] object Utils
   /**
    * JDK equivalent of `chmod 700 file`.
    *
-   * On POSIX filesystems this is a single `chmod` call, which is atomic: concurrent calls on
-   * the same path cannot interleave into a broken permission set, unlike the `File.set*`
-   * fallback below, each call of which is a non-atomic stat-then-chmod. The POSIX call writes
-   * exactly the nine rwx bits, so it also clears setuid, setgid, and sticky bits, which the
-   * previous `File.set*` implementation kept.
+   * On POSIX filesystems this is a single `chmod` call, which is atomic: concurrent calls on the
+   * same path cannot interleave into a broken permission set, unlike the `File.set*` fallback
+   * below, each call of which is a non-atomic stat-then-chmod. The POSIX call writes exactly the
+   * nine rwx bits, so it also clears setuid, setgid, and sticky bits, which the previous
+   * `File.set*` implementation kept.
    *
-   * @param file the file whose permissions will be modified
-   * @return true if the permissions were successfully changed, false otherwise.
+   * @param file
+   *   the file whose permissions will be modified
+   * @return
+   *   true if the permissions were successfully changed, false otherwise.
    */
   def chmod700(file: File): Boolean = {
     if (file.getPath.isEmpty) {
@@ -256,11 +261,11 @@ private[spark] object Utils
         // after a failure, and never grant group/other access.
         val succeeded =
           file.setReadable(false, false) &
-          file.setWritable(false, false) &
-          file.setExecutable(false, false) &
-          file.setReadable(true, true) &
-          file.setWritable(true, true) &
-          file.setExecutable(true, true)
+            file.setWritable(false, false) &
+            file.setExecutable(false, false) &
+            file.setReadable(true, true) &
+            file.setWritable(true, true) &
+            file.setExecutable(true, true)
         if (!succeeded) {
           // Structural on Windows: File.setReadable(false, false) always fails there (the
           // filesystem has no read permission to revoke), so do not warn on every call.
@@ -286,8 +291,8 @@ private[spark] object Utils
   }
 
   /**
-   * Create a temporary directy that will always be cleaned up when the executor stops,
-   * even in the case of a hard shutdown when the shutdown hooks don't get run.
+   * Create a temporary directy that will always be cleaned up when the executor stops, even in
+   * the case of a hard shutdown when the shutdown hooks don't get run.
    *
    * Currently this only provides special behavior on YARN, where the local dirs are not
    * guaranteed to be cleaned up on executors hard shutdown.
@@ -302,17 +307,19 @@ private[spark] object Utils
   }
 
   /**
-   * Copy the first `maxSize` bytes of data from the InputStream to an in-memory
-   * buffer, primarily to check for corruption.
+   * Copy the first `maxSize` bytes of data from the InputStream to an in-memory buffer, primarily
+   * to check for corruption.
    *
-   * This returns a new InputStream which contains the same data as the original input stream.
-   * It may be entirely on in-memory buffer, or it may be a combination of in-memory data, and then
+   * This returns a new InputStream which contains the same data as the original input stream. It
+   * may be entirely on in-memory buffer, or it may be a combination of in-memory data, and then
    * continue to read from the original stream. The only real use of this is if the original input
-   * stream will potentially detect corruption while the data is being read (e.g. from compression).
-   * This allows for an eager check of corruption in the first maxSize bytes of data.
+   * stream will potentially detect corruption while the data is being read (e.g. from
+   * compression). This allows for an eager check of corruption in the first maxSize bytes of
+   * data.
    *
-   * @return An InputStream which includes all data from the original stream (combining buffered
-   *         data and remaining data in the original stream)
+   * @return
+   *   An InputStream which includes all data from the original stream (combining buffered data
+   *   and remaining data in the original stream)
    */
   def copyStreamUpTo(in: InputStream, maxSize: Long): InputStream = {
     var count = 0L
@@ -341,13 +348,13 @@ private[spark] object Utils
     if (fullyCopied) {
       out.toChunkedByteBuffer.toInputStream(dispose = true)
     } else {
-      new SequenceInputStream( out.toChunkedByteBuffer.toInputStream(dispose = true), in)
+      new SequenceInputStream(out.toChunkedByteBuffer.toInputStream(dispose = true), in)
     }
   }
 
   /**
-   * A file name may contain some invalid URI characters, such as " ". This method will convert the
-   * file name to a raw path accepted by `java.net.URI(String)`.
+   * A file name may contain some invalid URI characters, such as " ". This method will convert
+   * the file name to a raw path accepted by `java.net.URI(String)`.
    *
    * Note: the file name must not contain "/" or "\"
    */
@@ -382,16 +389,16 @@ private[spark] object Utils
 
   /**
    * Download a file or directory to target directory. Supports fetching the file in a variety of
-   * ways, including HTTP, Hadoop-compatible filesystems, and files on a standard filesystem, based
-   * on the URL parameter. Fetching directories is only supported from Hadoop-compatible
+   * ways, including HTTP, Hadoop-compatible filesystems, and files on a standard filesystem,
+   * based on the URL parameter. Fetching directories is only supported from Hadoop-compatible
    * filesystems.
    *
-   * If `useCache` is true, first attempts to fetch the file to a local cache that's shared
-   * across executors running the same application. `useCache` is used mainly for
-   * the executors, and not in local mode.
+   * If `useCache` is true, first attempts to fetch the file to a local cache that's shared across
+   * executors running the same application. `useCache` is used mainly for the executors, and not
+   * in local mode.
    *
-   * Throws SparkException if the target file already exists and has different contents than
-   * the requested file.
+   * Throws SparkException if the target file already exists and has different contents than the
+   * requested file.
    *
    * If `shouldUntar` is true, it untars the given url if it is a tar.gz or tgz into `targetDir`.
    * This is a legacy behavior, and users should better use `spark.archives` configuration or
@@ -435,12 +442,7 @@ private[spark] object Utils
         lock.release()
         lockFileChannel.close()
       }
-      copyFile(
-        url,
-        cachedFile,
-        targetFile,
-        conf.getBoolean("spark.files.overwrite", false)
-      )
+      copyFile(url, cachedFile, targetFile, conf.getBoolean("spark.files.overwrite", false))
     } else {
       doFetchFile(url, targetDir, fileName, conf, hadoopConf)
     }
@@ -490,12 +492,13 @@ private[spark] object Utils
     } else if (lowerSrc.endsWith(".zip")) {
       // After issue HADOOP-18145, unzip could keep file permissions.
       FileUtil.unZip(source, dest)
-    } else if (
-      lowerSrc.endsWith(".tar.gz") || lowerSrc.endsWith(".tgz") || lowerSrc.endsWith(".tar")) {
+    } else if (lowerSrc.endsWith(".tar.gz") || lowerSrc.endsWith(".tgz") || lowerSrc.endsWith(
+        ".tar")) {
       FileUtil.unTar(source, dest)
     } else {
-      logWarning(log"Cannot unpack ${MDC(LogKeys.FILE_NAME, source)}, " +
-        log"just copying it to ${MDC(FILE_NAME2, dest)}.")
+      logWarning(
+        log"Cannot unpack ${MDC(LogKeys.FILE_NAME, source)}, " +
+          log"just copying it to ${MDC(FILE_NAME2, dest)}.")
       copyRecursive(source, dest)
     }
   }
@@ -516,11 +519,14 @@ private[spark] object Utils
    *   - throw an exception if `fileOverwrite` is false,
    *   - attempt to overwrite it otherwise.
    *
-   * @param url URL that `sourceFile` originated from, for logging purposes.
-   * @param in InputStream to download.
-   * @param destFile File path to move `tempFile` to.
-   * @param fileOverwrite Whether to delete/overwrite an existing `destFile` that does not match
-   *                      `sourceFile`
+   * @param url
+   *   URL that `sourceFile` originated from, for logging purposes.
+   * @param in
+   *   InputStream to download.
+   * @param destFile
+   *   File path to move `tempFile` to.
+   * @param fileOverwrite
+   *   Whether to delete/overwrite an existing `destFile` that does not match `sourceFile`
    */
   private def downloadFile(
       url: String,
@@ -529,8 +535,12 @@ private[spark] object Utils
       fileOverwrite: Boolean): Unit = {
     var tempFile: File = null
     try {
-      tempFile = Files.createTempFile(
-        new File(destFile.getParentFile.getAbsolutePath).toPath, "fetchFileTemp", null).toFile
+      tempFile = Files
+        .createTempFile(
+          new File(destFile.getParentFile.getAbsolutePath).toPath,
+          "fetchFileTemp",
+          null)
+        .toFile
       logInfo(log"Fetching ${MDC(LogKeys.URL, url)} to ${MDC(FILE_ABSOLUTE_PATH, tempFile)}")
       val out = new FileOutputStream(tempFile)
       Utils.copyStream(in, out, closeStreams = true)
@@ -556,13 +566,16 @@ private[spark] object Utils
    *   - throw an exception if `fileOverwrite` is false,
    *   - attempt to overwrite it otherwise.
    *
-   * @param url URL that `sourceFile` originated from, for logging purposes.
-   * @param sourceFile File path to copy/move from.
-   * @param destFile File path to copy/move to.
-   * @param fileOverwrite Whether to delete/overwrite an existing `destFile` that does not match
-   *                      `sourceFile`
-   * @param removeSourceFile Whether to remove `sourceFile` after / as part of moving/copying it to
-   *                         `destFile`.
+   * @param url
+   *   URL that `sourceFile` originated from, for logging purposes.
+   * @param sourceFile
+   *   File path to copy/move from.
+   * @param destFile
+   *   File path to copy/move to.
+   * @param fileOverwrite
+   *   Whether to delete/overwrite an existing `destFile` that does not match `sourceFile`
+   * @param removeSourceFile
+   *   Whether to remove `sourceFile` after / as part of moving/copying it to `destFile`.
    */
   private def copyFile(
       url: String,
@@ -576,27 +589,21 @@ private[spark] object Utils
         if (fileOverwrite) {
           logInfo(
             log"File ${MDC(DESTINATION_PATH, destFile)} exists and does not match contents of" +
-              log" ${MDC(LogKeys.URL, url)}, replacing it with ${MDC(LogKeys.URL2, url)}"
-          )
+              log" ${MDC(LogKeys.URL, url)}, replacing it with ${MDC(LogKeys.URL2, url)}")
           if (!destFile.delete()) {
             throw new SparkException(
-              "Failed to delete %s while attempting to overwrite it with %s".format(
-                destFile.getAbsolutePath,
-                sourceFile.getAbsolutePath
-              )
-            )
+              "Failed to delete %s while attempting to overwrite it with %s"
+                .format(destFile.getAbsolutePath, sourceFile.getAbsolutePath))
           }
         } else {
-          throw new SparkException(
-            s"File $destFile exists and does not match contents of $url")
+          throw new SparkException(s"File $destFile exists and does not match contents of $url")
         }
       } else {
         // Do nothing if the file contents are the same, i.e. this file has been copied
         // previously.
         logInfo(
           log"${MDC(SOURCE_PATH, sourceFile.getAbsolutePath)} has been previously" +
-            log" copied to ${MDC(DESTINATION_PATH, destFile.getAbsolutePath)}"
-        )
+            log" copied to ${MDC(DESTINATION_PATH, destFile.getAbsolutePath)}")
         return
       }
     }
@@ -605,8 +612,9 @@ private[spark] object Utils
     if (removeSourceFile) {
       Files.move(sourceFile.toPath, destFile.toPath)
     } else {
-      logInfo(log"Copying ${MDC(SOURCE_PATH, sourceFile.getAbsolutePath)}" +
-        log" to ${MDC(DESTINATION_PATH, destFile.getAbsolutePath)}")
+      logInfo(
+        log"Copying ${MDC(SOURCE_PATH, sourceFile.getAbsolutePath)}" +
+          log" to ${MDC(DESTINATION_PATH, destFile.getAbsolutePath)}")
       copyRecursive(sourceFile, destFile)
     }
   }
@@ -618,8 +626,8 @@ private[spark] object Utils
       if (subfiles1.size != subfiles2.size) {
         return false
       }
-      subfiles1.sortBy(_.getName).zip(subfiles2.sortBy(_.getName)).forall {
-        case (f1, f2) => filesEqualRecursive(f1, f2)
+      subfiles1.sortBy(_.getName).zip(subfiles2.sortBy(_.getName)).forall { case (f1, f2) =>
+        filesEqualRecursive(f1, f2)
       }
     } else if (file1.isFile && file2.isFile) {
       contentEquals(file1, file2)
@@ -642,12 +650,12 @@ private[spark] object Utils
 
   /**
    * Download a file or directory to target directory. Supports fetching the file in a variety of
-   * ways, including HTTP, Hadoop-compatible filesystems, and files on a standard filesystem, based
-   * on the URL parameter. Fetching directories is only supported from Hadoop-compatible
+   * ways, including HTTP, Hadoop-compatible filesystems, and files on a standard filesystem,
+   * based on the URL parameter. Fetching directories is only supported from Hadoop-compatible
    * filesystems.
    *
-   * Throws SparkException if the target file already exists and has different contents than
-   * the requested file.
+   * Throws SparkException if the target file already exists and has different contents than the
+   * requested file.
    */
   def doFetchFile(
       url: String,
@@ -684,8 +692,14 @@ private[spark] object Utils
       case _ =>
         val fs = getHadoopFileSystem(uri, hadoopConf)
         val path = new Path(uri)
-        fetchHcfsFile(path, targetDir, fs, conf, hadoopConf, fileOverwrite,
-                      filename = Some(filename))
+        fetchHcfsFile(
+          path,
+          targetDir,
+          fs,
+          conf,
+          hadoopConf,
+          fileOverwrite,
+          filename = Some(filename))
     }
 
     targetFile
@@ -724,7 +738,8 @@ private[spark] object Utils
 
   /**
    * Validate that a given URI is actually a valid URL as well.
-   * @param uri The URI to validate
+   * @param uri
+   *   The URI to validate
    */
   @throws[MalformedURLException]("when the URI is an invalid URL")
   def validateURL(uri: URI): Unit = {
@@ -743,17 +758,18 @@ private[spark] object Utils
   }
 
   /**
-   * Get the path of a temporary directory.  Spark's local directories can be configured through
+   * Get the path of a temporary directory. Spark's local directories can be configured through
    * multiple settings, which are used with the following precedence:
    *
    *   - If called from inside of a YARN container, this will return a directory chosen by YARN.
-   *   - If the SPARK_LOCAL_DIRS environment variable is set, this will return a directory from it.
+   *   - If the SPARK_LOCAL_DIRS environment variable is set, this will return a directory from
+   *     it.
    *   - Otherwise, if the spark.local.dir is set, this will return a directory from it.
    *   - Otherwise, this will return java.io.tmpdir.
    *
    * Some of these configuration options might be lists of multiple paths, but this method will
-   * always return a single directory. The return directory is chosen randomly from the array
-   * of directories it gets from getOrCreateLocalRootDirs.
+   * always return a single directory. The return directory is chosen randomly from the array of
+   * directories it gets from getOrCreateLocalRootDirs.
    */
   def getLocalDir(conf: ReadOnlySparkConf): String = {
     val localRootDirs = getOrCreateLocalRootDirs(conf)
@@ -777,14 +793,14 @@ private[spark] object Utils
   def isInRunningSparkTask: Boolean = TaskContext.get() != null
 
   /**
-   * Gets or creates the directories listed in spark.local.dir or SPARK_LOCAL_DIRS,
-   * and returns only the directories that exist / could be created.
+   * Gets or creates the directories listed in spark.local.dir or SPARK_LOCAL_DIRS, and returns
+   * only the directories that exist / could be created.
    *
    * If no directories could be created, this will return an empty list.
    *
-   * This method will cache the local directories for the application when it's first invoked.
-   * So calling it multiple times with a different configuration will always return the same
-   * set of directories.
+   * This method will cache the local directories for the application when it's first invoked. So
+   * calling it multiple times with a different configuration will always return the same set of
+   * directories.
    */
   private[spark] def getOrCreateLocalRootDirs(conf: ReadOnlySparkConf): Array[String] = {
     if (localRootDirs == null) {
@@ -798,9 +814,9 @@ private[spark] object Utils
   }
 
   /**
-   * Return the configured local directories where Spark can write files. This
-   * method does not create any directories on its own, it only encapsulates the
-   * logic of locating the local directories according to deployment mode.
+   * Return the configured local directories where Spark can write files. This method does not
+   * create any directories on its own, it only encapsulates the logic of locating the local
+   * directories according to deployment mode.
    */
   def getConfiguredLocalDirs(conf: ReadOnlySparkConf): Array[String] = {
     if (isRunningInYarnContainer(conf)) {
@@ -849,7 +865,8 @@ private[spark] object Utils
       } catch {
         case e: IOException =>
           logError(
-            log"Failed to create local root dir in ${MDC(PATH, root)}. Ignoring this directory.", e)
+            log"Failed to create local root dir in ${MDC(PATH, root)}. Ignoring this directory.",
+            e)
           None
       }
     }
@@ -871,17 +888,17 @@ private[spark] object Utils
   }
 
   /**
-   * Shuffle the elements of a collection into a random order, returning the
-   * result in a new collection. Unlike scala.util.Random.shuffle, this method
-   * uses a local random number generator, avoiding inter-thread contention.
+   * Shuffle the elements of a collection into a random order, returning the result in a new
+   * collection. Unlike scala.util.Random.shuffle, this method uses a local random number
+   * generator, avoiding inter-thread contention.
    */
   def randomize[T: ClassTag](seq: IterableOnce[T]): Seq[T] = {
     randomizeInPlace(seq.iterator.toArray).toImmutableArraySeq
   }
 
   /**
-   * Shuffle the elements of an array into a random order, modifying the
-   * original array. Returns the original array.
+   * Shuffle the elements of an array into a random order, modifying the original array. Returns
+   * the original array.
    */
   def randomizeInPlace[T](arr: Array[T], rand: Random = new Random): Array[T] = {
     for (i <- (arr.length - 1) to 1 by -1) {
@@ -894,8 +911,8 @@ private[spark] object Utils
   }
 
   /**
-   * Get the local host's IP address in dotted-quad format (e.g. 1.2.3.4).
-   * Note, this is typically not used from within core spark.
+   * Get the local host's IP address in dotted-quad format (e.g. 1.2.3.4). Note, this is typically
+   * not used from within core spark.
    */
   private lazy val localIpAddress: InetAddress = findLocalInetAddress()
 
@@ -916,7 +933,8 @@ private[spark] object Utils
 
         for (ni <- reOrderedNetworkIFs) {
           val addresses = ni.getInetAddresses.asScala
-            .filterNot(addr => addr.isLinkLocalAddress || addr.isLoopbackAddress).toSeq
+            .filterNot(addr => addr.isLinkLocalAddress || addr.isLoopbackAddress)
+            .toSeq
           if (addresses.nonEmpty) {
             val addr = addresses.find(_.isInstanceOf[Inet4Address]).getOrElse(addresses.head)
             // because of Inet6Address.toHostName may add interface at the end if it knows about it
@@ -930,9 +948,10 @@ private[spark] object Utils
             return strippedAddress
           }
         }
-        logWarning(log"Your hostname, ${MDC(HOST, InetAddress.getLocalHost.getHostName)}, " +
-          log"resolves to a loopback address: ${MDC(HOST_PORT, address.getHostAddress)}, " +
-          log"but we couldn't find any external IP address!")
+        logWarning(
+          log"Your hostname, ${MDC(HOST, InetAddress.getLocalHost.getHostName)}, " +
+            log"resolves to a loopback address: ${MDC(HOST_PORT, address.getHostAddress)}, " +
+            log"but we couldn't find any external IP address!")
         logWarning("Set SPARK_LOCAL_IP if you need to bind to another address")
       }
       address
@@ -958,8 +977,8 @@ private[spark] object Utils
   }
 
   /**
-   * Get the local machine's hostname.
-   * In case of IPv6, getHostAddress may return '0:0:0:0:0:0:0:1'.
+   * Get the local machine's hostname. In case of IPv6, getHostAddress may return
+   * '0:0:0:0:0:0:0:1'.
    */
   def localHostName(): String = {
     addBracketsIfNeeded(customHostname.getOrElse(localIpAddress.getHostAddress))
@@ -1006,12 +1025,13 @@ private[spark] object Utils
   }
 
   /**
-   * Checks if the host contains only valid hostname/ip without port
-   * NOTE: Incase of IPV6 ip it should be enclosed inside []
+   * Checks if the host contains only valid hostname/ip without port NOTE: Incase of IPV6 ip it
+   * should be enclosed inside []
    */
   def checkHost(host: String): Unit = {
     if (host != null && host.split(":").length > 2) {
-      assert(host.startsWith("[") && host.endsWith("]"),
+      assert(
+        host.startsWith("[") && host.endsWith("]"),
         s"Expected hostname or IPv6 IP enclosed in [] but got $host")
     } else {
       assert(host != null && host.indexOf(':') == -1, s"Expected hostname or IP but got $host")
@@ -1020,10 +1040,12 @@ private[spark] object Utils
 
   def checkHostPort(hostPort: String): Unit = {
     if (hostPort != null && hostPort.split(":").length > 2) {
-      assert(hostPort != null && hostPort.indexOf("]:") != -1,
+      assert(
+        hostPort != null && hostPort.indexOf("]:") != -1,
         s"Expected host and port but got $hostPort")
     } else {
-      assert(hostPort != null && hostPort.indexOf(':') != -1,
+      assert(
+        hostPort != null && hostPort.indexOf(':') != -1,
         s"Expected host and port but got $hostPort")
     }
   }
@@ -1075,9 +1097,8 @@ private[spark] object Utils
   }
 
   /**
-   * Delete a file or directory and its contents recursively.
-   * Don't follow directories if they are symlinks.
-   * Throws an exception if deletion is unsuccessful.
+   * Delete a file or directory and its contents recursively. Don't follow directories if they are
+   * symlinks. Throws an exception if deletion is unsuccessful.
    */
   override def deleteRecursively(file: File): Unit = {
     super.deleteRecursively(file)
@@ -1089,9 +1110,11 @@ private[spark] object Utils
   /**
    * Determines if a directory contains any files newer than cutoff seconds.
    *
-   * @param dir must be the path to a directory, or IllegalArgumentException is thrown
-   * @param cutoff measured in seconds. Returns true if there are any files or directories in the
-   *               given directory whose last modified time is later than this many seconds ago
+   * @param dir
+   *   must be the path to a directory, or IllegalArgumentException is thrown
+   * @param cutoff
+   *   measured in seconds. Returns true if there are any files or directories in the given
+   *   directory whose last modified time is later than this many seconds ago
    */
   def doesDirectoryContainAnyNewFiles(dir: File, cutoff: Long): Boolean = {
     if (!dir.isDirectory) {
@@ -1101,9 +1124,9 @@ private[spark] object Utils
     val cutoffTimeInMillis = System.currentTimeMillis - (cutoff * 1000)
 
     filesAndDirs.exists(_.lastModified() > cutoffTimeInMillis) ||
-    filesAndDirs.filter(_.isDirectory).exists(
-      subdir => doesDirectoryContainAnyNewFiles(subdir, cutoff)
-    )
+    filesAndDirs
+      .filter(_.isDirectory)
+      .exists(subdir => doesDirectoryContainAnyNewFiles(subdir, cutoff))
   }
 
   /**
@@ -1115,8 +1138,8 @@ private[spark] object Utils
   }
 
   /**
-   * Convert a time parameter such as (50s, 100ms, or 250us) to seconds for internal use. If
-   * no suffix is provided, the passed number is assumed to be in seconds.
+   * Convert a time parameter such as (50s, 100ms, or 250us) to seconds for internal use. If no
+   * suffix is provided, the passed number is assumed to be in seconds.
    */
   def timeStringAsSeconds(str: String): Long = {
     JavaUtils.timeStringAsSec(str)
@@ -1171,6 +1194,7 @@ private[spark] object Utils
     Array(1L << 60, 1L << 50, 1L << 40, 1L << 30, 1L << 20, 1L << 10, 1)
   private[this] val siByteSuffixes =
     Array("EiB", "PiB", "TiB", "GiB", "MiB", "KiB", "B")
+
   /**
    * Convert a quantity in bytes to a human-readable string such as "4.0 MiB".
    */
@@ -1258,10 +1282,11 @@ private[spark] object Utils
     def appendToOutput(s: String): Unit = output.append(s).append("\n")
     val stdoutThread = processStreamByLine(threadName, process.getInputStream, appendToOutput)
     val exitCode = process.waitFor()
-    stdoutThread.join()   // Wait for it to finish reading output
+    stdoutThread.join() // Wait for it to finish reading output
     if (exitCode != 0) {
-      logError(log"Process ${MDC(COMMAND, command)} exited with code " +
-        log"${MDC(EXIT_CODE, exitCode)}: ${MDC(COMMAND_OUTPUT, output)}")
+      logError(
+        log"Process ${MDC(COMMAND, command)} exited with code " +
+          log"${MDC(EXIT_CODE, exitCode)}: ${MDC(COMMAND_OUTPUT, output)}")
       throw new SparkException(s"Process $command exited with code $exitCode")
     }
     output.toString
@@ -1317,13 +1342,16 @@ private[spark] object Utils
       case t: Throwable =>
         val currentThreadName = Thread.currentThread().getName
         if (sc != null) {
-          logError(log"uncaught error in thread ${MDC(THREAD_NAME, currentThreadName)}, " +
-              log"stopping SparkContext", t)
+          logError(
+            log"uncaught error in thread ${MDC(THREAD_NAME, currentThreadName)}, " +
+              log"stopping SparkContext",
+            t)
           sc.stopInNewThread()
         }
         if (!NonFatal(t)) {
           logError(
-            log"throw uncaught fatal error in thread ${MDC(THREAD_NAME, currentThreadName)}", t)
+            log"throw uncaught fatal error in thread ${MDC(THREAD_NAME, currentThreadName)}",
+            t)
           throw t
         }
     }
@@ -1336,23 +1364,24 @@ private[spark] object Utils
     } catch {
       case NonFatal(t) =>
         logError(
-          log"Uncaught exception in thread ${MDC(THREAD_NAME, Thread.currentThread().getName)}", t)
+          log"Uncaught exception in thread ${MDC(THREAD_NAME, Thread.currentThread().getName)}",
+          t)
     }
   }
 
   /**
-   * Execute a block of code and call the failure callbacks in the catch block. If exceptions occur
-   * in either the catch or the finally block, they are appended to the list of suppressed
+   * Execute a block of code and call the failure callbacks in the catch block. If exceptions
+   * occur in either the catch or the finally block, they are appended to the list of suppressed
    * exceptions in original exception which is then rethrown.
    *
    * This is primarily an issue with `catch { abort() }` or `finally { out.close() }` blocks,
-   * where the abort/close needs to be called to clean up `out`, but if an exception happened
-   * in `out.write`, it's likely `out` may be corrupted and `abort` or `out.close` will
-   * fail as well. This would then suppress the original/likely more meaningful
-   * exception from the original `out.write` call.
+   * where the abort/close needs to be called to clean up `out`, but if an exception happened in
+   * `out.write`, it's likely `out` may be corrupted and `abort` or `out.close` will fail as well.
+   * This would then suppress the original/likely more meaningful exception from the original
+   * `out.write` call.
    */
-  def tryWithSafeFinallyAndFailureCallbacks[T](block: => T)
-      (catchBlock: => Unit = (), finallyBlock: => Unit = ()): T = {
+  def tryWithSafeFinallyAndFailureCallbacks[T](
+      block: => T)(catchBlock: => Unit = (), finallyBlock: => Unit = ()): T = {
     var originalThrowable: Throwable = null
     try {
       block
@@ -1396,32 +1425,38 @@ private[spark] object Utils
    * occurred.
    */
   class OriginalTryStackTraceException()
-    extends Exception(TRY_WITH_CALLER_STACKTRACE_FULL_STACKTRACE)
+      extends Exception(TRY_WITH_CALLER_STACKTRACE_FULL_STACKTRACE)
 
   /**
    * Internal wrapper used to carry the original exception along with metadata needed for
    * stacktrace stitching. This wrapper is never exposed to users.
    *
-   * @param originalException The original exception
-   * @param depth The number of stacktrace frames below doTryWithCallerStacktrace to preserve
-   * @param originalStacktraceEx Exception holding the original stacktrace (for suppressed display)
+   * @param originalException
+   *   The original exception
+   * @param depth
+   *   The number of stacktrace frames below doTryWithCallerStacktrace to preserve
+   * @param originalStacktraceEx
+   *   Exception holding the original stacktrace (for suppressed display)
    */
   class TryStackTraceWrapper(
       val originalException: Throwable,
       val depth: Int,
-      val originalStacktraceEx: OriginalTryStackTraceException) extends Exception(originalException)
+      val originalStacktraceEx: OriginalTryStackTraceException)
+      extends Exception(originalException)
 
   /**
    * Use Try with stacktrace substitution for the caller retrieving the error.
    *
    * Normally in case of failure, the exception would have the stacktrace of the caller that
-   * originally called doTryWithCallerStacktrace. However, we want to replace the part above
-   * this function with the stacktrace of the caller who calls getTryWithCallerStacktrace.
-   * So here we wrap the exception with metadata, and getTryWithCallerStacktrace will
-   * unwrap it and stitch the stacktrace with the new caller's stack trace.
+   * originally called doTryWithCallerStacktrace. However, we want to replace the part above this
+   * function with the stacktrace of the caller who calls getTryWithCallerStacktrace. So here we
+   * wrap the exception with metadata, and getTryWithCallerStacktrace will unwrap it and stitch
+   * the stacktrace with the new caller's stack trace.
    *
-   * @param f Code block to be wrapped in Try
-   * @return Try with Success or Failure of the code block. Use with getTryWithCallerStacktrace.
+   * @param f
+   *   Code block to be wrapped in Try
+   * @return
+   *   Try with Success or Failure of the code block. Use with getTryWithCallerStacktrace.
    */
   def doTryWithCallerStacktrace[T](f: => T): Try[T] = {
     val t = Try {
@@ -1437,9 +1472,12 @@ private[spark] object Utils
         // account for recursive calls with multiple doTryWithCallerStacktrace on the stack trace.
         val origStackTrace = ex.getStackTrace
         val currentStackTrace = Thread.currentThread().getStackTrace
-        val commonSuffixLen = origStackTrace.reverse.zip(currentStackTrace.reverse).takeWhile {
-          case (exElem, currentElem) => exElem == currentElem
-        }.length
+        val commonSuffixLen = origStackTrace.reverse
+          .zip(currentStackTrace.reverse)
+          .takeWhile { case (exElem, currentElem) =>
+            exElem == currentElem
+          }
+          .length
         // Compute the depth of the "below" portion to preserve during stitching
         val depth = origStackTrace.size - commonSuffixLen
         // Create exception to hold original stacktrace (for suppressed on subsequent access)
@@ -1462,9 +1500,12 @@ private[spark] object Utils
    * On subsequent accesses (not the first), the original stacktrace is added as a suppressed
    * exception to help with debugging.
    *
-   * @param t Try from doTryWithCallerStacktrace
-   * @param isFirstAccess Whether this is the first access to the Try value
-   * @return Result of the Try or rethrows the failure exception with modified stacktrace.
+   * @param t
+   *   Try from doTryWithCallerStacktrace
+   * @param isFirstAccess
+   *   Whether this is the first access to the Try value
+   * @return
+   *   Result of the Try or rethrows the failure exception with modified stacktrace.
    */
   def getTryWithCallerStacktrace[T](t: Try[T], isFirstAccess: Boolean = true): T = t match {
     case Failure(wrapper: TryStackTraceWrapper) =>
@@ -1474,12 +1515,11 @@ private[spark] object Utils
       // We are modifying and throwing the original exception. It would be better if we could
       // return a copy, but we can't easily clone it and preserve. If this is accessed from
       // multiple threads that then look at the stack trace, this could break.
-      originalEx.setStackTrace(
-        belowStacktrace ++ Thread.currentThread().getStackTrace.drop(1))
+      originalEx.setStackTrace(belowStacktrace ++ Thread.currentThread().getStackTrace.drop(1))
       // On subsequent accesses, add suppressed exception showing original stacktrace
       if (!isFirstAccess) {
-        val alreadyAdded = originalEx.getSuppressed.exists(
-          _.isInstanceOf[OriginalTryStackTraceException])
+        val alreadyAdded =
+          originalEx.getSuppressed.exists(_.isInstanceOf[OriginalTryStackTraceException])
         if (!alreadyAdded) {
           originalEx.addSuppressed(wrapper.originalStacktraceEx)
         }
@@ -1509,10 +1549,11 @@ private[spark] object Utils
 
   /**
    * When called inside a class in the spark package, returns the name of the user code class
-   * (outside the spark package) that called into Spark, as well as which Spark method they called.
-   * This is used, for example, to tell users where in their code each RDD got created.
+   * (outside the spark package) that called into Spark, as well as which Spark method they
+   * called. This is used, for example, to tell users where in their code each RDD got created.
    *
-   * @param skipClass Function that is used to exclude non-user-code classes.
+   * @param skipClass
+   *   Function that is used to exclude non-user-code classes.
    */
   def getCallSite(skipClass: String => Boolean = sparkInternalExclusionFunction): CallSite = {
     // Keep crawling up the stack trace until we find the first function not inside of the spark
@@ -1574,22 +1615,23 @@ private[spark] object Utils
   private def getCompressedLogFileLengthCache(
       sparkConf: ReadOnlySparkConf): LoadingCache[String, java.lang.Long] = this.synchronized {
     if (compressedLogFileLengthCache == null) {
-      val compressedLogFileLengthCacheSize = sparkConf.get(
-        UNCOMPRESSED_LOG_FILE_LENGTH_CACHE_SIZE_CONF)
-      compressedLogFileLengthCache = CacheBuilder.newBuilder()
+      val compressedLogFileLengthCacheSize =
+        sparkConf.get(UNCOMPRESSED_LOG_FILE_LENGTH_CACHE_SIZE_CONF)
+      compressedLogFileLengthCache = CacheBuilder
+        .newBuilder()
         .maximumSize(compressedLogFileLengthCacheSize)
         .build[String, java.lang.Long](new CacheLoader[String, java.lang.Long]() {
-        override def load(path: String): java.lang.Long = {
-          Utils.getCompressedFileLength(new File(path))
-        }
-      })
+          override def load(path: String): java.lang.Long = {
+            Utils.getCompressedFileLength(new File(path))
+          }
+        })
     }
     compressedLogFileLengthCache
   }
 
   /**
-   * Return the file length, if the file is compressed it returns the uncompressed file length.
-   * It also caches the uncompressed file size to avoid repeated decompression. The cache size is
+   * Return the file length, if the file is compressed it returns the uncompressed file length. It
+   * also caches the uncompressed file size to avoid repeated decompression. The cache size is
    * read from workerConf.
    */
   def getFileLength(file: File, workConf: ReadOnlySparkConf): Long = {
@@ -1631,7 +1673,7 @@ private[spark] object Utils
     val file = new File(path)
     val effectiveEnd = math.min(length, end)
     val effectiveStart = math.max(0, start)
-    val buff = new Array[Byte]((effectiveEnd-effectiveStart).toInt)
+    val buff = new Array[Byte]((effectiveEnd - effectiveStart).toInt)
     val stream = if (path.endsWith(".gz")) {
       new GZIPInputStream(new FileInputStream(file))
     } else {
@@ -1648,9 +1690,9 @@ private[spark] object Utils
   }
 
   /**
-   * Return a string containing data across a set of files. The `startIndex`
-   * and `endIndex` is based on the cumulative size of all the files take in
-   * the given order. See figure below for more details.
+   * Return a string containing data across a set of files. The `startIndex` and `endIndex` is
+   * based on the cumulative size of all the files take in the given order. See figure below for
+   * more details.
    */
   def offsetBytes(files: Seq[File], fileLengths: Seq[Long], start: Long, end: Long): String = {
     assert(files.length == fileLengths.length)
@@ -1665,8 +1707,9 @@ private[spark] object Utils
     files.zip(fileLengths).foreach { case (file, fileLength) =>
       val startIndexOfFile = sum
       val endIndexOfFile = sum + fileToLength(file)
-      logDebug(s"Processing file $file, " +
-        s"with start index = $startIndexOfFile, end index = $endIndex")
+      logDebug(
+        s"Processing file $file, " +
+          s"with start index = $startIndexOfFile, end index = $endIndex")
 
       /*
                                       ____________
@@ -1679,21 +1722,21 @@ private[spark] object Utils
        range 2:      |___________.____________________.______________|
        */
 
-      if (startIndex <= startIndexOfFile  && endIndex >= endIndexOfFile) {
+      if (startIndex <= startIndexOfFile && endIndex >= endIndexOfFile) {
         // Case C: read the whole file
         stringBuilder.append(offsetBytes(file.getAbsolutePath, fileLength, 0, fileToLength(file)))
       } else if (startIndex > startIndexOfFile && startIndex < endIndexOfFile) {
         // Case A and B: read from [start of required range] to [end of file / end of range]
         val effectiveStartIndex = startIndex - startIndexOfFile
         val effectiveEndIndex = math.min(endIndex - startIndexOfFile, fileToLength(file))
-        stringBuilder.append(Utils.offsetBytes(
-          file.getAbsolutePath, fileLength, effectiveStartIndex, effectiveEndIndex))
+        stringBuilder.append(Utils
+          .offsetBytes(file.getAbsolutePath, fileLength, effectiveStartIndex, effectiveEndIndex))
       } else if (endIndex > startIndexOfFile && endIndex < endIndexOfFile) {
         // Case D: read from [start of file] to [end of require range]
         val effectiveStartIndex = math.max(startIndex - startIndexOfFile, 0)
         val effectiveEndIndex = endIndex - startIndexOfFile
-        stringBuilder.append(Utils.offsetBytes(
-          file.getAbsolutePath, fileLength, effectiveStartIndex, effectiveEndIndex))
+        stringBuilder.append(Utils
+          .offsetBytes(file.getAbsolutePath, fileLength, effectiveStartIndex, effectiveEndIndex))
       }
       sum += fileToLength(file)
       logDebug(s"After processing file $file, string built is ${stringBuilder.toString}")
@@ -1771,10 +1814,10 @@ private[spark] object Utils
     buf.toSeq
   }
 
- /* Calculates 'x' modulo 'mod', takes to consideration sign of x,
-  * i.e. if 'x' is negative, than 'x' % 'mod' is negative too
-  * so function return (x % mod) + mod in that case.
-  */
+  /* Calculates 'x' modulo 'mod', takes to consideration sign of x,
+   * i.e. if 'x' is negative, than 'x' % 'mod' is negative too
+   * so function return (x % mod) + mod in that case.
+   */
   def nonNegativeMod(x: Int, mod: Int): Int = {
     val rawMod = x % mod
     rawMod + (if (rawMod < 0) mod else 0)
@@ -1802,13 +1845,16 @@ private[spark] object Utils
    * has been defined.
    */
   def getSystemProperties: Map[String, String] = {
-    System.getProperties.stringPropertyNames().asScala
-      .map(key => (key, System.getProperty(key))).toMap
+    System.getProperties
+      .stringPropertyNames()
+      .asScala
+      .map(key => (key, System.getProperty(key)))
+      .toMap
   }
 
   /**
-   * Method executed for repeating a task for side effects.
-   * Unlike a for comprehension, it permits JVM JIT optimization
+   * Method executed for repeating a task for side effects. Unlike a for comprehension, it permits
+   * JVM JIT optimization
    */
   def times(numIters: Int)(f: => Unit): Unit = {
     var i = 0
@@ -1821,11 +1867,15 @@ private[spark] object Utils
   /**
    * Timing method based on iterations that permit JVM JIT optimization.
    *
-   * @param numIters number of iterations
-   * @param f function to be executed. If prepare is not None, the running time of each call to f
-   *          must be an order of magnitude longer than one nanosecond for accurate timing.
-   * @param prepare function to be executed before each call to f. Its running time doesn't count.
-   * @return the total time across all iterations (not counting preparation time) in nanoseconds.
+   * @param numIters
+   *   number of iterations
+   * @param f
+   *   function to be executed. If prepare is not None, the running time of each call to f must be
+   *   an order of magnitude longer than one nanosecond for accurate timing.
+   * @param prepare
+   *   function to be executed before each call to f. Its running time doesn't count.
+   * @return
+   *   the total time across all iterations (not counting preparation time) in nanoseconds.
    */
   def timeIt(numIters: Int)(f: => Unit, prepare: Option[() => Unit] = None): Long = {
     if (prepare.isEmpty) {
@@ -1862,8 +1912,8 @@ private[spark] object Utils
   }
 
   /**
-   * Generate a zipWithIndex iterator, avoid index value overflowing problem
-   * in scala's zipWithIndex
+   * Generate a zipWithIndex iterator, avoid index value overflowing problem in scala's
+   * zipWithIndex
    */
   def getIteratorZipWithIndex[T](iter: Iterator[T], startIndex: Long): Iterator[(T, Long)] = {
     new Iterator[(T, Long)] {
@@ -1880,8 +1930,10 @@ private[spark] object Utils
   /**
    * Creates a symlink.
    *
-   * @param src absolute path to the source
-   * @param dst relative path for the destination
+   * @param src
+   *   absolute path to the source
+   * @param dst
+   *   relative path for the destination
    */
   def symlink(src: File, dst: File): Unit = {
     if (!src.isAbsolute()) {
@@ -1937,7 +1989,8 @@ private[spark] object Utils
   /**
    * Terminates a process waiting for at most the specified duration.
    *
-   * @return the process exit value if it was successfully terminated, else None
+   * @return
+   *   the process exit value if it was successfully terminated, else None
    */
   def terminateProcess(process: Process, timeoutMs: Long): Option[Int] = {
     // Politely destroy first
@@ -1962,8 +2015,8 @@ private[spark] object Utils
   }
 
   /**
-   * Return the stderr of a process after waiting for the process to terminate.
-   * If the process does not terminate within the specified timeout, return None.
+   * Return the stderr of a process after waiting for the process to terminate. If the process
+   * does not terminate within the specified timeout, return None.
    */
   def getStderr(process: Process, timeoutMs: Long): Option[String] = {
     val terminated = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
@@ -1975,9 +2028,9 @@ private[spark] object Utils
   }
 
   /**
-   * Execute the given block, logging and re-throwing any uncaught exception.
-   * This is particularly useful for wrapping code that runs in a thread, to ensure
-   * that exceptions are printed, and to avoid having to catch Throwable.
+   * Execute the given block, logging and re-throwing any uncaught exception. This is particularly
+   * useful for wrapping code that runs in a thread, to ensure that exceptions are printed, and to
+   * avoid having to catch Throwable.
    */
   def logUncaughtExceptions[T](f: => T): T = {
     try {
@@ -1987,7 +2040,8 @@ private[spark] object Utils
         throw ct
       case t: Throwable =>
         logError(
-          log"Uncaught exception in thread ${MDC(THREAD_NAME, Thread.currentThread().getName)}", t)
+          log"Uncaught exception in thread ${MDC(THREAD_NAME, Thread.currentThread().getName)}",
+          t)
         throw t
     }
   }
@@ -2002,7 +2056,8 @@ private[spark] object Utils
         throw ct
       case t: Throwable =>
         logError(
-          log"Uncaught exception in thread ${MDC(THREAD_NAME, Thread.currentThread().getName)}", t)
+          log"Uncaught exception in thread ${MDC(THREAD_NAME, Thread.currentThread().getName)}",
+          t)
         scala.util.Failure(t)
     }
   }
@@ -2010,11 +2065,8 @@ private[spark] object Utils
   /** Returns true if the given exception was fatal. See docs for scala.util.control.NonFatal. */
   def isFatalError(e: Throwable): Boolean = {
     e match {
-      case NonFatal(_) |
-           _: InterruptedException |
-           _: NotImplementedError |
-           _: ControlThrowable |
-           _: LinkageError =>
+      case NonFatal(_) | _: InterruptedException | _: NotImplementedError | _: ControlThrowable |
+          _: LinkageError =>
         false
       case _ =>
         true
@@ -2025,8 +2077,8 @@ private[spark] object Utils
    * Detects the distinct messages used by supported JDKs when an array cannot grow any further.
    * There are two known patterns:
    *
-   *  - `Required array length 2147483639 + 626 is too large`
-   *  - `Requested array size exceeds VM limit`
+   *   - `Required array length 2147483639 + 626 is too large`
+   *   - `Requested array size exceeds VM limit`
    *
    * Unlike a heap-space OOM, this failure can be handled because retrying the same operation can
    * never succeed.
@@ -2035,7 +2087,7 @@ private[spark] object Utils
     case oom: OutOfMemoryError =>
       Option(oom.getMessage).exists { message =>
         (message.startsWith("Required array length") && message.endsWith("is too large")) ||
-          message.contains("Requested array size exceeds VM limit")
+        message.contains("Requested array size exceeds VM limit")
       }
     case _ => false
   }
@@ -2067,20 +2119,22 @@ private[spark] object Utils
   }
 
   /**
-   * Load default Spark properties from the given file. If no file is provided,
-   * use the common defaults file. This mutates state in the given SparkConf and
-   * in this JVM's system properties if the config specified in the file is not
-   * already set. Return the path of the properties file used.
+   * Load default Spark properties from the given file. If no file is provided, use the common
+   * defaults file. This mutates state in the given SparkConf and in this JVM's system properties
+   * if the config specified in the file is not already set. Return the path of the properties
+   * file used.
    */
   def loadDefaultSparkProperties(conf: SparkConf, filePath: String = null): String = {
     val path = Option(filePath).getOrElse(getDefaultPropertiesFile())
     Option(path).foreach { confFile =>
-      getPropertiesFromFile(confFile).filter { case (k, v) =>
-        k.startsWith("spark.")
-      }.foreach { case (k, v) =>
-        conf.setIfMissing(k, v)
-        sys.props.getOrElseUpdate(k, v)
-      }
+      getPropertiesFromFile(confFile)
+        .filter { case (k, v) =>
+          k.startsWith("spark.")
+        }
+        .foreach { case (k, v) =>
+          conf.setIfMissing(k, v)
+          sys.props.getOrElseUpdate(k, v)
+        }
     }
     path
   }
@@ -2093,7 +2147,8 @@ private[spark] object Utils
    * escaped by the user, and must not be ignored
    *
    * @param str
-   * @return the trimmed value of str
+   * @return
+   *   the trimmed value of str
    */
   private[util] def trimExceptCRLF(str: String): String = {
     val nonSpaceOrNaturalLineDelimiter: Char => Boolean = { ch =>
@@ -2119,7 +2174,9 @@ private[spark] object Utils
     try {
       val properties = new Properties()
       properties.load(inReader)
-      properties.stringPropertyNames().asScala
+      properties
+        .stringPropertyNames()
+        .asScala
         .map { k => (k, trimExceptCRLF(properties.getProperty(k))) }
         .toMap
 
@@ -2133,9 +2190,10 @@ private[spark] object Utils
 
   /** Return the path of the default Spark properties file. */
   def getDefaultPropertiesFile(env: Map[String, String] = sys.env): String = {
-    env.get("SPARK_CONF_DIR")
+    env
+      .get("SPARK_CONF_DIR")
       .orElse(env.get("SPARK_HOME").map { t => s"$t${File.separator}conf" })
-      .map { t => new File(s"$t${File.separator}spark-defaults.conf")}
+      .map { t => new File(s"$t${File.separator}spark-defaults.conf") }
       .filter(_.isFile)
       .map(_.getAbsolutePath)
       .orNull
@@ -2168,36 +2226,40 @@ private[spark] object Utils
   val CONNECT_EXECUTE_THREAD_PREFIX = "SparkConnectExecuteThread"
 
   private[spark] val threadInfoOrdering = Ordering.fromLessThan {
-    (threadTrace1: ThreadInfo, threadTrace2: ThreadInfo) => {
-      def priority(ti: ThreadInfo): Int = ti.getThreadName match {
-        case name if name.startsWith(TASK_THREAD_NAME_PREFIX) => 100
-        case name if name.startsWith(CONNECT_EXECUTE_THREAD_PREFIX) => 80
-        case _ => 0
-      }
-
-      val v1 = priority(threadTrace1)
-      val v2 = priority(threadTrace2)
-      if (v1 == v2) {
-        val name1 = threadTrace1.getThreadName.toLowerCase(Locale.ROOT)
-        val name2 = threadTrace2.getThreadName.toLowerCase(Locale.ROOT)
-        val nameCmpRes = name1.compareTo(name2)
-        if (nameCmpRes == 0) {
-          threadTrace1.getThreadId < threadTrace2.getThreadId
-        } else {
-          nameCmpRes < 0
+    (threadTrace1: ThreadInfo, threadTrace2: ThreadInfo) =>
+      {
+        def priority(ti: ThreadInfo): Int = ti.getThreadName match {
+          case name if name.startsWith(TASK_THREAD_NAME_PREFIX) => 100
+          case name if name.startsWith(CONNECT_EXECUTE_THREAD_PREFIX) => 80
+          case _ => 0
         }
-      } else {
-        v1 > v2
+
+        val v1 = priority(threadTrace1)
+        val v2 = priority(threadTrace2)
+        if (v1 == v2) {
+          val name1 = threadTrace1.getThreadName.toLowerCase(Locale.ROOT)
+          val name2 = threadTrace2.getThreadName.toLowerCase(Locale.ROOT)
+          val nameCmpRes = name1.compareTo(name2)
+          if (nameCmpRes == 0) {
+            threadTrace1.getThreadId < threadTrace2.getThreadId
+          } else {
+            nameCmpRes < 0
+          }
+        } else {
+          v1 > v2
+        }
       }
-    }
   }
 
   /** Return a thread dump of all threads' stacktraces.  Used to capture dumps for the web UI */
   def getThreadDump(): Array[ThreadStackTrace] = {
     // We need to filter out null values here because dumpAllThreads() may return null array
     // elements for threads that are dead / don't exist.
-    ManagementFactory.getThreadMXBean.dumpAllThreads(true, true).filter(_ != null)
-      .sorted(threadInfoOrdering).map(threadInfoToThreadStackTrace)
+    ManagementFactory.getThreadMXBean
+      .dumpAllThreads(true, true)
+      .filter(_ != null)
+      .sorted(threadInfoOrdering)
+      .map(threadInfoToThreadStackTrace)
   }
 
   /** Return a heap dump. Used to capture dumps for the web UI */
@@ -2211,8 +2273,11 @@ private[spark] object Utils
     // through internal JVM APIs, avoiding the subprocess pipe-buffer issue entirely.
     val server = ManagementFactory.getPlatformMBeanServer
     val on = new ObjectName("com.sun.management:type=DiagnosticCommand")
-    val result = server.invoke(on, "gcClassHistogram",
-      Array[AnyRef](Array[String]()), Array[String]("[Ljava.lang.String;"))
+    val result = server.invoke(
+      on,
+      "gcClassHistogram",
+      Array[AnyRef](Array[String]()),
+      Array[String]("[Ljava.lang.String;"))
     result.asInstanceOf[String].split("\n").filter(_.nonEmpty)
   }
 
@@ -2229,7 +2294,8 @@ private[spark] object Utils
 
   private def threadInfoToThreadStackTrace(threadInfo: ThreadInfo): ThreadStackTrace = {
     val threadState = threadInfo.getThreadState
-    val monitors = threadInfo.getLockedMonitors.map(m => m.getLockedStackDepth -> m.toString).toMap
+    val monitors =
+      threadInfo.getLockedMonitors.map(m => m.getLockedStackDepth -> m.toString).toMap
     val stackTrace = StackTrace(threadInfo.getStackTrace.zipWithIndex.map { case (frame, idx) =>
       val locked = if (idx == 0 && threadInfo.getLockInfo != null) {
         threadState match {
@@ -2298,8 +2364,8 @@ private[spark] object Utils
   }
 
   /**
-   * Attempt to start a service on the given port, or fail after a number of attempts.
-   * Use a shared configuration for the maximum number of port retries.
+   * Attempt to start a service on the given port, or fail after a number of attempts. Use a
+   * shared configuration for the maximum number of port retries.
    */
   def startServiceOnPort[T](
       startPort: Int,
@@ -2310,15 +2376,20 @@ private[spark] object Utils
   }
 
   /**
-   * Attempt to start a service on the given port, or fail after a number of attempts.
-   * Each subsequent attempt uses 1 + the port used in the previous attempt (unless the port is 0).
+   * Attempt to start a service on the given port, or fail after a number of attempts. Each
+   * subsequent attempt uses 1 + the port used in the previous attempt (unless the port is 0).
    *
-   * @param startPort The initial port to start the service on.
-   * @param startService Function to start service on a given port.
-   *                     This is expected to throw java.net.BindException on port collision.
-   * @param maxRetries The maximum number of retries when binding to a port.
-   * @param serviceName Name of the service.
-   * @return (service: T, port: Int)
+   * @param startPort
+   *   The initial port to start the service on.
+   * @param startService
+   *   Function to start service on a given port. This is expected to throw java.net.BindException
+   *   on port collision.
+   * @param maxRetries
+   *   The maximum number of retries when binding to a port.
+   * @param serviceName
+   *   Name of the service.
+   * @return
+   *   (service: T, port: Int)
    */
   def startServiceOnPort[T](
       startPort: Int,
@@ -2326,7 +2397,8 @@ private[spark] object Utils
       maxRetries: Int,
       serviceName: String): (T, Int) = {
 
-    require(startPort == 0 || (1024 <= startPort && startPort < 65536),
+    require(
+      startPort == 0 || (1024 <= startPort && startPort < 65536),
       "startPort should be between 1024 and 65535 (inclusive), or 0 for a random free port.")
 
     val serviceString = if (serviceName.isEmpty) "" else s" '$serviceName'"
@@ -2339,8 +2411,9 @@ private[spark] object Utils
       }
       try {
         val (service, port) = startService(tryPort)
-        logInfo(log"Successfully started service${MDC(SERVICE_NAME, serviceString)}" +
-          log" on port ${MDC(PORT, port)}.")
+        logInfo(
+          log"Successfully started service${MDC(SERVICE_NAME, serviceString)}" +
+            log" on port ${MDC(PORT, port)}.")
         return (service, port)
       } catch {
         case e: Exception if isBindCollision(e) =>
@@ -2365,13 +2438,15 @@ private[spark] object Utils
           if (startPort == 0) {
             // As startPort 0 is for a random free port, it is most possibly binding address is
             // not correct.
-            logWarning(log"Service${MDC(SERVICE_NAME, serviceString)} " +
-              log"could not bind on a random free port. " +
-              log"You may check whether configuring an appropriate binding address.")
+            logWarning(
+              log"Service${MDC(SERVICE_NAME, serviceString)} " +
+                log"could not bind on a random free port. " +
+                log"You may check whether configuring an appropriate binding address.")
           } else {
-            logWarning(log"Service${MDC(SERVICE_NAME, serviceString)} " +
-              log"could not bind on port ${MDC(PORT, tryPort)}. " +
-              log"Attempting port ${MDC(PORT2, tryPort + 1)}.")
+            logWarning(
+              log"Service${MDC(SERVICE_NAME, serviceString)} " +
+                log"could not bind on port ${MDC(PORT, tryPort)}. " +
+                log"Attempting port ${MDC(PORT2, tryPort + 1)}.")
           }
       }
     }
@@ -2391,10 +2466,10 @@ private[spark] object Utils
         isBindCollision(e.getCause)
       case e: NativeIoException =>
         (e.getMessage != null && e.getMessage.matches("bind.*failed.*")) ||
-          isBindCollision(e.getCause)
+        isBindCollision(e.getCause)
       case e: IOException =>
         (e.getMessage != null && e.getMessage.startsWith("Failed to bind to address")) ||
-          isBindCollision(e.getCause)
+        isBindCollision(e.getCause)
       case e: Exception => isBindCollision(e.getCause)
       case _ => false
     }
@@ -2412,25 +2487,28 @@ private[spark] object Utils
     Logging.sparkShellThresholdLevel = null
   }
 
-
   def setLogLevelIfNeeded(newLogLevel: String): Unit = {
-    if (newLogLevel != Utils.getLogLevel) {
+    if (newLogLevel != Utils.getLogLevel || Logging.sparkShellThresholdLevel != null) {
       Utils.setLogLevel(Level.toLevel(newLogLevel))
     }
   }
 
   /**
-   * Set the level of the loggers named by the `spark.log.level.<logger>` configs. Applied after the
-   * root level from `spark.log.level`, so it wins for those loggers.
+   * Set the level of the loggers named by the `spark.log.level.<logger>` configs. Applied after
+   * the root level from `spark.log.level`, so it wins for those loggers.
    */
   def setLoggerLevels(conf: SparkConf): Unit = {
-    val levels = conf.getAllWithPrefix(SPARK_LOG_LEVEL_PREFIX).map { case (logger, level) =>
-      val upperCased = level.toUpperCase(Locale.ROOT)
-      require(SparkContext.VALID_LOG_LEVELS.contains(upperCased),
-        s"Invalid value for '$SPARK_LOG_LEVEL_PREFIX$logger'. Valid values are " +
-          SparkContext.VALID_LOG_LEVELS.mkString(","))
-      logger -> Level.toLevel(upperCased)
-    }.toMap
+    val levels = conf
+      .getAllWithPrefix(SPARK_LOG_LEVEL_PREFIX)
+      .map { case (logger, level) =>
+        val upperCased = level.toUpperCase(Locale.ROOT)
+        require(
+          SparkContext.VALID_LOG_LEVELS.contains(upperCased),
+          s"Invalid value for '$SPARK_LOG_LEVEL_PREFIX$logger'. Valid values are " +
+            SparkContext.VALID_LOG_LEVELS.mkString(","))
+        logger -> Level.toLevel(upperCased)
+      }
+      .toMap
     if (levels.nonEmpty) {
       Configurator.setLevel(levels.asJava)
     }
@@ -2463,9 +2541,9 @@ private[spark] object Utils
   }
 
   /**
-   * Return the prefix of a command that appends the given library paths to the
-   * system-specific library path environment variable. On Unix, for instance,
-   * this returns the string LD_LIBRARY_PATH="path1:path2:$LD_LIBRARY_PATH".
+   * Return the prefix of a command that appends the given library paths to the system-specific
+   * library path environment variable. On Unix, for instance, this returns the string
+   * LD_LIBRARY_PATH="path1:path2:$LD_LIBRARY_PATH".
    */
   def libraryPathEnvPrefix(libraryPaths: Seq[String]): String = {
     val libraryPathScriptVar = if (isWindows) {
@@ -2473,8 +2551,8 @@ private[spark] object Utils
     } else {
       "$" + libraryPathEnvName
     }
-    val libraryPath = (libraryPaths :+ libraryPathScriptVar).mkString("\"",
-      File.pathSeparator, "\"")
+    val libraryPath =
+      (libraryPaths :+ libraryPathScriptVar).mkString("\"", File.pathSeparator, "\"")
     val ampersand = if (Utils.isWindows) {
       " &"
     } else {
@@ -2484,12 +2562,11 @@ private[spark] object Utils
   }
 
   /**
-   * Return the value of a config either through the SparkConf or the Hadoop configuration.
-   * We Check whether the key is set in the SparkConf before look at any Hadoop configuration.
-   * If the key is set in SparkConf, no matter whether it is running on YARN or not,
-   * gets the value from SparkConf.
-   * Only when the key is not set in SparkConf and running on YARN,
-   * gets the value from Hadoop configuration.
+   * Return the value of a config either through the SparkConf or the Hadoop configuration. We
+   * Check whether the key is set in the SparkConf before look at any Hadoop configuration. If the
+   * key is set in SparkConf, no matter whether it is running on YARN or not, gets the value from
+   * SparkConf. Only when the key is not set in SparkConf and running on YARN, gets the value from
+   * Hadoop configuration.
    */
   def getSparkOrYarnConfig(conf: SparkConf, key: String, default: String): String = {
     if (conf.contains(key)) {
@@ -2504,10 +2581,11 @@ private[spark] object Utils
   /**
    * Return a pair of host and port extracted from the `sparkUrl`.
    *
-   * A spark url (`spark://host:port`) is a special URI that its scheme is `spark` and only contains
-   * host and port.
+   * A spark url (`spark://host:port`) is a special URI that its scheme is `spark` and only
+   * contains host and port.
    *
-   * @throws org.apache.spark.SparkException if sparkUrl is invalid.
+   * @throws org.apache.spark.SparkException
+   *   if sparkUrl is invalid.
    */
   @throws(classOf[SparkException])
   def extractHostPortFromSparkUrl(sparkUrl: String): (String, Int) = {
@@ -2554,9 +2632,10 @@ private[spark] object Utils
     val groupProviderClassName = sparkConf.get(USER_GROUPS_MAPPING)
     if (groupProviderClassName != "") {
       try {
-        val groupMappingServiceProvider = classForName(groupProviderClassName).
-          getConstructor().newInstance().
-          asInstanceOf[org.apache.spark.security.GroupMappingServiceProvider]
+        val groupMappingServiceProvider = classForName(groupProviderClassName)
+          .getConstructor()
+          .newInstance()
+          .asInstanceOf[org.apache.spark.security.GroupMappingServiceProvider]
         val currentUserGroups = groupMappingServiceProvider.getGroups(username)
         return currentUserGroups
       } catch {
@@ -2568,8 +2647,8 @@ private[spark] object Utils
   }
 
   /**
-   * Split the comma delimited string of master URLs into a list.
-   * For instance, "spark://abc,def" becomes [spark://abc, spark://def].
+   * Split the comma delimited string of master URLs into a list. For instance, "spark://abc,def"
+   * becomes [spark://abc, spark://def].
    */
   def parseStandaloneMasterUrls(masterUrls: String): Array[String] = {
     masterUrls.stripPrefix("spark://").split(",").map("spark://" + _)
@@ -2584,8 +2663,8 @@ private[spark] object Utils
   }
 
   /**
-   * To avoid calling `Utils.getCallSite` for every single RDD we create in the body,
-   * set a dummy call site that RDDs use instead. This is for performance optimization.
+   * To avoid calling `Utils.getCallSite` for every single RDD we create in the body, set a dummy
+   * call site that RDDs use instead. This is for performance optimization.
    */
   def withDummyCallSite[T](sc: SparkContext)(body: => T): T = {
     val oldShortCallSite = sc.getLocalProperty(CallSite.SHORT_FORM)
@@ -2618,10 +2697,9 @@ private[spark] object Utils
     isInDirectory(parent, child.getParentFile)
   }
 
-
   /**
-   *
-   * @return whether it is local mode
+   * @return
+   *   whether it is local mode
    */
   def isLocalMaster(conf: ReadOnlySparkConf): Boolean = {
     val master = conf.get("spark.master", "")
@@ -2635,7 +2713,8 @@ private[spark] object Utils
    *   - IO encryption disabled
    *   - serializer(such as KryoSerializer) supports relocation of serialized objects
    */
-  def isPushBasedShuffleEnabled(conf: SparkConf,
+  def isPushBasedShuffleEnabled(
+      conf: SparkConf,
       isDriver: Boolean,
       checkSerializer: Boolean = true): Boolean = {
     val pushBasedShuffleEnabled = conf.get(PUSH_BASED_SHUFFLE_ENABLED)
@@ -2643,7 +2722,7 @@ private[spark] object Utils
       val canDoPushBasedShuffle = {
         val isTesting = conf.get(IS_TESTING).getOrElse(false)
         val isShuffleServiceAndYarn = conf.get(SHUFFLE_SERVICE_ENABLED) &&
-            conf.get(SparkLauncher.SPARK_MASTER, null) == "yarn"
+          conf.get(SparkLauncher.SPARK_MASTER, null) == "yarn"
         lazy val serializerIsSupported = {
           if (checkSerializer) {
             Option(SparkEnv.get)
@@ -2661,9 +2740,10 @@ private[spark] object Utils
         (isShuffleServiceAndYarn || isTesting) && ioEncryptionDisabled && serializerIsSupported
       }
       if (!canDoPushBasedShuffle) {
-        logWarning(log"Push-based shuffle can only be enabled when the application is submitted " +
-          log"to run in YARN mode, with external shuffle service enabled, IO encryption " +
-          log"disabled, and relocation of serialized objects supported.")
+        logWarning(
+          log"Push-based shuffle can only be enabled when the application is submitted " +
+            log"to run in YARN mode, with external shuffle service enabled, IO encryption " +
+            log"disabled, and relocation of serialized objects supported.")
       }
 
       canDoPushBasedShuffle
@@ -2674,14 +2754,16 @@ private[spark] object Utils
 
   // Create an instance of Serializer or ShuffleManager with the given name,
   // possibly initializing it with our conf
-  def instantiateSerializerOrShuffleManager[T](className: String,
+  def instantiateSerializerOrShuffleManager[T](
+      className: String,
       conf: SparkConf,
       isDriver: Boolean): T = {
     val cls = Utils.classForName(className)
     // Look for a constructor taking a SparkConf and a boolean isDriver, then one taking just
     // SparkConf, then one taking no arguments
     try {
-      cls.getConstructor(classOf[SparkConf], java.lang.Boolean.TYPE)
+      cls
+        .getConstructor(classOf[SparkConf], java.lang.Boolean.TYPE)
         .newInstance(conf, java.lang.Boolean.valueOf(isDriver))
         .asInstanceOf[T]
     } catch {
@@ -2697,11 +2779,11 @@ private[spark] object Utils
 
   // Create an instance of Serializer named by the given SparkConf property
   // if the property is not set, possibly initializing it with our conf
-  def instantiateSerializerFromConf[T](propertyName: ConfigEntry[String],
+  def instantiateSerializerFromConf[T](
+      propertyName: ConfigEntry[String],
       conf: SparkConf,
       isDriver: Boolean): T = {
-    instantiateSerializerOrShuffleManager[T](
-      conf.get(propertyName), conf, isDriver)
+    instantiateSerializerOrShuffleManager[T](conf.get(propertyName), conf, isDriver)
   }
 
   /**
@@ -2710,13 +2792,13 @@ private[spark] object Utils
   def isDynamicAllocationEnabled(conf: ReadOnlySparkConf): Boolean = {
     val dynamicAllocationEnabled = conf.get(DYN_ALLOCATION_ENABLED)
     dynamicAllocationEnabled &&
-      (!isLocalMaster(conf) || conf.get(DYN_ALLOCATION_TESTING))
+    (!isLocalMaster(conf) || conf.get(DYN_ALLOCATION_TESTING))
   }
 
   def isStreamingDynamicAllocationEnabled(conf: ReadOnlySparkConf): Boolean = {
     val streamingDynamicAllocationEnabled = conf.get(STREAMING_DYN_ALLOCATION_ENABLED)
     streamingDynamicAllocationEnabled &&
-      (!isLocalMaster(conf) || conf.get(STREAMING_DYN_ALLOCATION_TESTING))
+    (!isLocalMaster(conf) || conf.get(STREAMING_DYN_ALLOCATION_TESTING))
   }
 
   /**
@@ -2740,10 +2822,11 @@ private[spark] object Utils
       conf.get(DYN_ALLOCATION_INITIAL_EXECUTORS),
       conf.get(EXECUTOR_INSTANCES).getOrElse(0)).max
 
-    logInfo(log"Using initial executors = ${MDC(NUM_EXECUTORS, initialExecutors)}, max of " +
-      log"${MDC(CONFIG, DYN_ALLOCATION_INITIAL_EXECUTORS.key)}," +
-      log"${MDC(CONFIG2, DYN_ALLOCATION_MIN_EXECUTORS.key)} and" +
-      log" ${MDC(CONFIG3, EXECUTOR_INSTANCES.key)}")
+    logInfo(
+      log"Using initial executors = ${MDC(NUM_EXECUTORS, initialExecutors)}, max of " +
+        log"${MDC(CONFIG, DYN_ALLOCATION_INITIAL_EXECUTORS.key)}," +
+        log"${MDC(CONFIG2, DYN_ALLOCATION_MIN_EXECUTORS.key)} and" +
+        log" ${MDC(CONFIG3, EXECUTOR_INSTANCES.key)}")
     initialExecutors
   }
 
@@ -2755,8 +2838,8 @@ private[spark] object Utils
   }
 
   /**
-   * Returns the name of this JVM process. This is OS dependent but typically (OSX, Linux, Windows),
-   * this is formatted as PID@hostname.
+   * Returns the name of this JVM process. This is OS dependent but typically (OSX, Linux,
+   * Windows), this is formatted as PID@hostname.
    */
   def getProcessName(): String = {
     ManagementFactory.getRuntimeMXBean().getName()
@@ -2772,9 +2855,9 @@ private[spark] object Utils
   }
 
   /**
-   * Utility function to enable or disable structured logging based on system properties.
-   * This is designed for a code path which we cannot use SparkConf yet, and should be used before
-   * the first invocation of `Logging.log()`. For example, this should be used before `initDaemon`.
+   * Utility function to enable or disable structured logging based on system properties. This is
+   * designed for a code path which we cannot use SparkConf yet, and should be used before the
+   * first invocation of `Logging.log()`. For example, this should be used before `initDaemon`.
    */
   def resetStructuredLogging(): Unit = {
     if (System.getProperty(STRUCTURED_LOGGING_ENABLED.key, "false").equals("false")) {
@@ -2785,9 +2868,8 @@ private[spark] object Utils
   }
 
   /**
-   * Utility function to enable or disable structured logging based on SparkConf.
-   * This is designed for a code path which logging system may be initilized before
-   * loading SparkConf.
+   * Utility function to enable or disable structured logging based on SparkConf. This is designed
+   * for a code path which logging system may be initilized before loading SparkConf.
    */
   def resetStructuredLogging(sparkConf: ReadOnlySparkConf): Unit = {
     if (sparkConf.get(STRUCTURED_LOGGING_ENABLED)) {
@@ -2822,7 +2904,8 @@ private[spark] object Utils
    * Redact the sensitive values in the given map. If a map key matches the redaction pattern then
    * its value is replaced with a dummy text.
    */
-  def redact(conf: ReadOnlySparkConf,
+  def redact(
+      conf: ReadOnlySparkConf,
       kvs: scala.collection.Seq[(String, String)]): scala.collection.Seq[(String, String)] = {
     val redactionPattern = conf.get(SECRET_REDACTION_PATTERN)
     redact(redactionPattern, kvs)
@@ -2832,7 +2915,8 @@ private[spark] object Utils
    * Redact the sensitive values in the given map. If a map key matches the redaction pattern then
    * its value is replaced with a dummy text.
    */
-  def redact[K, V](regex: Option[Regex],
+  def redact[K, V](
+      regex: Option[Regex],
       kvs: scala.collection.Seq[(K, V)]): scala.collection.Seq[(K, V)] = {
     regex match {
       case None => kvs
@@ -2855,7 +2939,8 @@ private[spark] object Utils
     }
   }
 
-  private def redact[K, V](redactionPattern: Regex,
+  private def redact[K, V](
+      redactionPattern: Regex,
       kvs: scala.collection.Seq[(K, V)]): scala.collection.Seq[(K, V)] = {
     // If the sensitive information regex matches with either the key or the value, redact the value
     // While the original intent was to only redact the value if the key matched with the regex,
@@ -2870,19 +2955,23 @@ private[spark] object Utils
     // arbitrary property contained the term 'password', we may redact the value from the UI and
     // logs. In order to work around it, user would have to make the spark.redaction.regex property
     // more specific.
-    kvs.map {
-      case (key: String, value: String) =>
-        redactionPattern.findFirstIn(key)
-          .orElse(redactionPattern.findFirstIn(value))
-          .map { _ => (key, REDACTION_REPLACEMENT_TEXT) }
-          .getOrElse((key, value))
-      case (key, value: String) =>
-        redactionPattern.findFirstIn(value)
-          .map { _ => (key, REDACTION_REPLACEMENT_TEXT) }
-          .getOrElse((key, value))
-      case (key, value) =>
-        (key, value)
-    }.asInstanceOf[scala.collection.Seq[(K, V)]]
+    kvs
+      .map {
+        case (key: String, value: String) =>
+          redactionPattern
+            .findFirstIn(key)
+            .orElse(redactionPattern.findFirstIn(value))
+            .map { _ => (key, REDACTION_REPLACEMENT_TEXT) }
+            .getOrElse((key, value))
+        case (key, value: String) =>
+          redactionPattern
+            .findFirstIn(value)
+            .map { _ => (key, REDACTION_REPLACEMENT_TEXT) }
+            .getOrElse((key, value))
+        case (key, value) =>
+          (key, value)
+      }
+      .asInstanceOf[scala.collection.Seq[(K, V)]]
   }
 
   /**
@@ -2892,10 +2981,8 @@ private[spark] object Utils
    * when printing.
    */
   def redact(kvs: Map[String, String]): scala.collection.Seq[(String, String)] = {
-    val redactionPattern = kvs.getOrElse(
-      SECRET_REDACTION_PATTERN.key,
-      SECRET_REDACTION_PATTERN.defaultValueString
-    ).r
+    val redactionPattern =
+      kvs.getOrElse(SECRET_REDACTION_PATTERN.key, SECRET_REDACTION_PATTERN.defaultValueString).r
     redact(redactionPattern, kvs.toArray)
   }
 
@@ -2914,20 +3001,23 @@ private[spark] object Utils
    * Create instances of extension classes.
    *
    * The classes in the given list must:
-   * - Be sub-classes of the given base class.
-   * - Provide either a no-arg constructor, or a 1-arg constructor that takes a SparkConf.
+   *   - Be sub-classes of the given base class.
+   *   - Provide either a no-arg constructor, or a 1-arg constructor that takes a SparkConf.
    *
-   * The constructors are allowed to throw "UnsupportedOperationException" if the extension does not
-   * want to be registered; this allows the implementations to check the Spark configuration (or
-   * other state) and decide they do not need to be added. A log message is printed in that case.
-   * Other exceptions are bubbled up.
+   * The constructors are allowed to throw "UnsupportedOperationException" if the extension does
+   * not want to be registered; this allows the implementations to check the Spark configuration
+   * (or other state) and decide they do not need to be added. A log message is printed in that
+   * case. Other exceptions are bubbled up.
    */
   def loadExtensions[T <: AnyRef](
-      extClass: Class[T], classes: Seq[String], conf: SparkConf): Seq[T] = {
+      extClass: Class[T],
+      classes: Seq[String],
+      conf: SparkConf): Seq[T] = {
     classes.flatMap { name =>
       try {
         val klass = classForName[T](name)
-        require(extClass.isAssignableFrom(klass),
+        require(
+          extClass.isAssignableFrom(klass),
           s"$name is not a subclass of ${extClass.getName()}.")
 
         val ext = Try(klass.getConstructor(classOf[SparkConf])) match {
@@ -2966,19 +3056,19 @@ private[spark] object Utils
 
   /**
    * Check the validity of the given Kubernetes master URL and return the resolved URL. Prefix
-   * "k8s://" is appended to the resolved URL as the prefix is used by KubernetesClusterManager
-   * in canCreate to determine if the KubernetesClusterManager should be used.
+   * "k8s://" is appended to the resolved URL as the prefix is used by KubernetesClusterManager in
+   * canCreate to determine if the KubernetesClusterManager should be used.
    */
   def checkAndGetK8sMasterUrl(rawMasterURL: String): String = {
-    require(SparkMasterRegex.isK8s(rawMasterURL),
-      "Kubernetes master URL must start with k8s://.")
+    require(SparkMasterRegex.isK8s(rawMasterURL), "Kubernetes master URL must start with k8s://.")
     val masterWithoutK8sPrefix = rawMasterURL.substring("k8s://".length)
 
     // To handle master URLs, e.g., k8s://host:port.
     if (!masterWithoutK8sPrefix.contains("://")) {
       val resolvedURL = s"https://$masterWithoutK8sPrefix"
-      logInfo(log"No scheme specified for kubernetes master URL, so defaulting to https." +
-        log" Resolved URL is ${MDC(LogKeys.URL, resolvedURL)}.")
+      logInfo(
+        log"No scheme specified for kubernetes master URL, so defaulting to https." +
+          log" Resolved URL is ${MDC(LogKeys.URL, resolvedURL)}.")
       return s"k8s://$resolvedURL"
     }
 
@@ -2991,16 +3081,17 @@ private[spark] object Utils
         logWarning(log"Kubernetes master URL uses HTTP instead of HTTPS.")
         masterWithoutK8sPrefix
       case _ =>
-        throw new IllegalArgumentException("Invalid Kubernetes master scheme: " + masterScheme
-          + " found in URL: " + masterWithoutK8sPrefix)
+        throw new IllegalArgumentException(
+          "Invalid Kubernetes master scheme: " + masterScheme
+            + " found in URL: " + masterWithoutK8sPrefix)
     }
 
     s"k8s://$resolvedURL"
   }
 
   /**
-   * Replaces all the {{EXECUTOR_ID}} occurrences with the Executor Id
-   * and {{APP_ID}} occurrences with the App Id.
+   * Replaces all the {{EXECUTOR_ID}} occurrences with the Executor Id and {{APP_ID}} occurrences
+   * with the App Id.
    */
   def substituteAppNExecIds(opt: String, appId: String, execId: String): String = {
     opt.replace("{{APP_ID}}", appId).replace("{{EXECUTOR_ID}}", execId)
@@ -3031,8 +3122,8 @@ private[spark] object Utils
   /**
    * Regular expression matching full width characters.
    *
-   * Looked at all the 0x0000-0xFFFF characters (unicode) and showed them under Xshell.
-   * Found all the full width characters, then get the regular expression.
+   * Looked at all the 0x0000-0xFFFF characters (unicode) and showed them under Xshell. Found all
+   * the full width characters, then get the regular expression.
    */
   private val fullWidthRegex = ("""[""" +
     // scalastyle:off nonascii
@@ -3048,11 +3139,11 @@ private[spark] object Utils
     """]""").r
 
   /**
-   * Return the number of half widths in a given string. Note that a full width character
-   * occupies two half widths.
+   * Return the number of half widths in a given string. Note that a full width character occupies
+   * two half widths.
    *
-   * For a string consisting of 1 million characters, the execution of this method requires
-   * about 50ms.
+   * For a string consisting of 1 million characters, the execution of this method requires about
+   * 50ms.
    */
   def stringHalfWidth(str: String): Int = {
     if (str == null) 0 else str.length + fullWidthRegex.findAllIn(str).size
@@ -3147,7 +3238,8 @@ private[spark] object Utils
    */
   def checkOffHeapEnabled(sparkConf: ReadOnlySparkConf, offHeapSize: Long): Long = {
     if (sparkConf.get(MEMORY_OFFHEAP_ENABLED)) {
-      require(offHeapSize > 0,
+      require(
+        offHeapSize > 0,
         s"${MEMORY_OFFHEAP_SIZE.key} must be at least 1MiB when " +
           s"${MEMORY_OFFHEAP_ENABLED.key} == true")
       offHeapSize
@@ -3175,8 +3267,8 @@ private[spark] object Utils
 
   /**
    * Decompress a zip input stream into a local dir. File names are read from the zip entries.
-   * Note, we skip addressing the directory here. Also, we rely on the caller side to address
-   * any exceptions.
+   * Note, we skip addressing the directory here. Also, we rely on the caller side to address any
+   * exceptions.
    */
   def unzipFilesFromInputStream(inputStream: InputStream, localDir: File): Seq[File] = {
     val files = new ArrayBuffer[File]()
@@ -3206,15 +3298,17 @@ private[spark] object Utils
   }
 
   /**
-   * Create a resource uninterruptibly if we are in a task thread (i.e., TaskContext.get() != null).
-   * Otherwise, create the resource normally. This is mainly used in the situation where we want to
-   * create a multi-layer resource in a task thread. The uninterruptible behavior ensures we don't
-   * leak the underlying resources when there is a task cancellation request,
+   * Create a resource uninterruptibly if we are in a task thread (i.e., TaskContext.get() !=
+   * null). Otherwise, create the resource normally. This is mainly used in the situation where we
+   * want to create a multi-layer resource in a task thread. The uninterruptible behavior ensures
+   * we don't leak the underlying resources when there is a task cancellation request,
    */
   def createResourceUninterruptiblyIfInTaskThread[R <: Closeable](createResource: => R): R = {
-    Option(TaskContext.get()).map(_.createResourceUninterruptibly {
-      createResource
-    }).getOrElse(createResource)
+    Option(TaskContext.get())
+      .map(_.createResourceUninterruptibly {
+        createResource
+      })
+      .getOrElse(createResource)
   }
 
   /**
@@ -3302,7 +3396,8 @@ private[spark] object Utils
   }
 
   /**
-   * Same as `median(sizes, false)`, but reorders `sizes` in place instead of sorting a copy of it.
+   * Same as `median(sizes, false)`, but reorders `sizes` in place instead of sorting a copy of
+   * it.
    */
   def medianInPlace(sizes: Array[Long]): Long = {
     val len = sizes.length
@@ -3321,11 +3416,11 @@ private[spark] object Utils
     import scala.sys.process.{Process, ProcessLogger}
 
     val attempt = if (Utils.isWindows) {
-      Try(Process(Seq(
-        "cmd.exe", "/C", s"where $command")).run(ProcessLogger(_ => ())).exitValue())
+      Try(
+        Process(Seq("cmd.exe", "/C", s"where $command")).run(ProcessLogger(_ => ())).exitValue())
     } else {
-      Try(Process(Seq(
-        "sh", "-c", s"command -v $command")).run(ProcessLogger(_ => ())).exitValue())
+      Try(
+        Process(Seq("sh", "-c", s"command -v $command")).run(ProcessLogger(_ => ())).exitValue())
     }
     attempt.isSuccess && attempt.get == 0
   }
@@ -3360,12 +3455,13 @@ private[spark] object Utils
   }
 
   /**
-   * Retrieves the value of a HotSpot VM option via the HotSpotDiagnosticMXBean.
-   * Returns Some with the option value string on success, or None if the option
-   * cannot be read (e.g. on non-HotSpot JVMs or when the option does not exist).
+   * Retrieves the value of a HotSpot VM option via the HotSpotDiagnosticMXBean. Returns Some with
+   * the option value string on success, or None if the option cannot be read (e.g. on non-HotSpot
+   * JVMs or when the option does not exist).
    */
   def getVMOptionValue(option: String): Option[String] = Try {
-    val clazz = Utils.classForName("com.sun.management.HotSpotDiagnosticMXBean")
+    val clazz = Utils
+      .classForName("com.sun.management.HotSpotDiagnosticMXBean")
       .asInstanceOf[Class[_ <: PlatformManagedObject]]
     val vmOptionClazz = Utils.classForName("com.sun.management.VMOption")
     val hotSpotDiagnosticMXBean = ManagementFactory.getPlatformMXBean(clazz)
@@ -3395,49 +3491,59 @@ private[util] object CallerContext extends Logging {
 
 /**
  * An utility class used to set up Spark caller contexts to HDFS and Yarn. The `context` will be
- * constructed by parameters passed in.
- * When Spark applications run on Yarn and HDFS, its caller contexts will be written into Yarn RM
- * audit log and hdfs-audit.log. That can help users to better diagnose and understand how
- * specific applications impacting parts of the Hadoop system and potential problems they may be
- * creating (e.g. overloading NN). As HDFS mentioned in HDFS-9184, for a given HDFS operation, it's
- * very helpful to track which upper level job issues it.
- * The context information is also set in the audit context for cloud storage
- * connectors. If supported, this gets marshalled as part of the HTTP Referrer header
- * or similar field, and so ends up in the store service logs themselves.
+ * constructed by parameters passed in. When Spark applications run on Yarn and HDFS, its caller
+ * contexts will be written into Yarn RM audit log and hdfs-audit.log. That can help users to
+ * better diagnose and understand how specific applications impacting parts of the Hadoop system
+ * and potential problems they may be creating (e.g. overloading NN). As HDFS mentioned in
+ * HDFS-9184, for a given HDFS operation, it's very helpful to track which upper level job issues
+ * it. The context information is also set in the audit context for cloud storage connectors. If
+ * supported, this gets marshalled as part of the HTTP Referrer header or similar field, and so
+ * ends up in the store service logs themselves.
  *
- * @param from who sets up the caller context (TASK, CLIENT, APPMASTER)
+ * @param from
+ *   who sets up the caller context (TASK, CLIENT, APPMASTER)
  *
  * The parameters below are optional:
- * @param upstreamCallerContext caller context the upstream application passes in
- * @param appId id of the app this task belongs to
- * @param appAttemptId attempt id of the app this task belongs to
- * @param jobId id of the job this task belongs to
- * @param stageId id of the stage this task belongs to
- * @param stageAttemptId attempt id of the stage this task belongs to
- * @param taskId task id
- * @param taskAttemptNumber task attempt id
+ * @param upstreamCallerContext
+ *   caller context the upstream application passes in
+ * @param appId
+ *   id of the app this task belongs to
+ * @param appAttemptId
+ *   attempt id of the app this task belongs to
+ * @param jobId
+ *   id of the job this task belongs to
+ * @param stageId
+ *   id of the stage this task belongs to
+ * @param stageAttemptId
+ *   attempt id of the stage this task belongs to
+ * @param taskId
+ *   task id
+ * @param taskAttemptNumber
+ *   task attempt id
  */
 private[spark] class CallerContext(
-  from: String,
-  upstreamCallerContext: Option[String] = None,
-  appId: Option[String] = None,
-  appAttemptId: Option[String] = None,
-  jobId: Option[Int] = None,
-  stageId: Option[Int] = None,
-  stageAttemptId: Option[Int] = None,
-  taskId: Option[Long] = None,
-  taskAttemptNumber: Option[Int] = None) extends Logging {
+    from: String,
+    upstreamCallerContext: Option[String] = None,
+    appId: Option[String] = None,
+    appAttemptId: Option[String] = None,
+    jobId: Option[Int] = None,
+    stageId: Option[Int] = None,
+    stageAttemptId: Option[Int] = None,
+    taskId: Option[Long] = None,
+    taskAttemptNumber: Option[Int] = None)
+    extends Logging {
 
-  private val context = prepareContext("SPARK_" +
-    from +
-    appId.map("_" + _).getOrElse("") +
-    appAttemptId.map("_" + _).getOrElse("") +
-    jobId.map("_JId_" + _).getOrElse("") +
-    stageId.map("_SId_" + _).getOrElse("") +
-    stageAttemptId.map("_" + _).getOrElse("") +
-    taskId.map("_TId_" + _).getOrElse("") +
-    taskAttemptNumber.map("_" + _).getOrElse("") +
-    upstreamCallerContext.map("_" + _).getOrElse(""))
+  private val context = prepareContext(
+    "SPARK_" +
+      from +
+      appId.map("_" + _).getOrElse("") +
+      appAttemptId.map("_" + _).getOrElse("") +
+      jobId.map("_JId_" + _).getOrElse("") +
+      stageId.map("_SId_" + _).getOrElse("") +
+      stageAttemptId.map("_" + _).getOrElse("") +
+      taskId.map("_TId_" + _).getOrElse("") +
+      taskAttemptNumber.map("_" + _).getOrElse("") +
+      upstreamCallerContext.map("_" + _).getOrElse(""))
 
   private def prepareContext(context: String): String = {
     // The default max size of Hadoop caller context is 128
@@ -3446,17 +3552,17 @@ private[spark] class CallerContext(
       context
     } else {
       val finalContext = context.substring(0, len)
-      logWarning(log"Truncated Spark caller context from ${MDC(CONTEXT, context)} " +
-        log"to ${MDC(FINAL_CONTEXT, finalContext)}")
+      logWarning(
+        log"Truncated Spark caller context from ${MDC(CONTEXT, context)} " +
+          log"to ${MDC(FINAL_CONTEXT, finalContext)}")
       finalContext
     }
   }
 
   /**
    * Set up the caller context [[context]] by invoking Hadoop CallerContext API of
-   * [[HadoopCallerContext]], which is included in IPC calls,
-   * and the Hadoop audit context, which may be included in cloud storage
-   * requests.
+   * [[HadoopCallerContext]], which is included in IPC calls, and the Hadoop audit context, which
+   * may be included in cloud storage requests.
    */
   def setCurrentContext(): Unit = if (CallerContext.callerContextEnabled) {
     val hdfsContext = new HadoopCallerContextBuilder(context).build()
@@ -3474,7 +3580,7 @@ private[spark] class RedirectThread(
     out: OutputStream,
     name: String,
     propagateEof: Boolean = false)
-  extends Thread(name) {
+    extends Thread(name) {
 
   setDaemon(true)
   override def run(): Unit = {
@@ -3498,9 +3604,8 @@ private[spark] class RedirectThread(
 }
 
 /**
- * An [[OutputStream]] that will store the last 10 kilobytes (by default) written to it
- * in a circular buffer. The current contents of the buffer can be accessed using
- * the toString method.
+ * An [[OutputStream]] that will store the last 10 kilobytes (by default) written to it in a
+ * circular buffer. The current contents of the buffer can be accessed using the toString method.
  */
 private[spark] class CircularBuffer(sizeInBytes: Int = 10240) extends java.io.OutputStream {
   private var pos: Int = 0
