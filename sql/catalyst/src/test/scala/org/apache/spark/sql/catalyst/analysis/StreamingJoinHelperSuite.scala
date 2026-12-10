@@ -18,7 +18,9 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Attribute, AttributeReference, AttributeSet, Between, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
+import org.apache.spark.sql.catalyst.expressions.{ToUnixTimestamp, UnixMicros, UnixMillis}
+import org.apache.spark.sql.catalyst.expressions.{UnixSeconds, UnixTimestamp}
 import org.apache.spark.sql.catalyst.optimizer.SimpleTestOptimizer
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LeafNode, Statistics}
@@ -46,9 +48,127 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       withClue(condition.sql) {
         assert(StreamingJoinHelper.getStateValueWatermark(
           AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
-          Some(condition), Some(10000L), inexactTermsAsExact = true) === expected)
+          Some(condition), Some(10000L), inexactTermsAsExact = true,
+          seesThroughUnixTimeFunctions = false) === expected)
       }
     }
+  }
+
+  test("SPARK-62622: no state cutoff from a comparison that repeats a column") {
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    val left = leftTime.cast(LongType)
+    val right = rightTime.cast(LongType)
+    // A watermark in late November 2026, in milliseconds.
+    val watermark = 1796000000000L
+
+    val cases = Seq(
+      // Solved by the coefficient, these would give cutoffs in 1998, 2083 and 2026.
+      (left + left > right, None),
+      (left > right + right, None),
+      (left + left > right + right + 10, None),
+      // The same bound as the last one, with each column once.
+      (left > right + 5, Some(1796000005000L)))
+    cases.foreach { case (condition, expected) =>
+      withClue(condition.sql) {
+        assert(StreamingJoinHelper.getStateValueWatermark(
+          AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
+          Some(condition), Some(watermark), inexactTermsAsExact = true,
+          seesThroughUnixTimeFunctions = false) === expected)
+      }
+    }
+  }
+
+  test("SPARK-62622: find a comparison that repeats a column") {
+    val leftKey = AttributeReference("leftKey", IntegerType)()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val rightKey = AttributeReference("rightKey", IntegerType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    val left = leftTime.cast(LongType)
+    val right = rightTime.cast(LongType)
+    def find(
+        condition: Expression,
+        other: AttributeSet = AttributeSet(Seq(rightKey, rightTime)))
+        : Option[(Expression, Attribute)] =
+      StreamingJoinHelper.findComparisonWithRepeatedColumn(
+        AttributeSet(Seq(leftKey, leftTime)), other, Some(condition),
+        seesThroughUnixTimeFunctions = true)
+
+    val repeatedLeft = left + left > right
+    val repeatedRight = left > right + right
+    assert(find(leftKey === rightKey && repeatedLeft) === Some((repeatedLeft, leftTime)))
+    assert(find(repeatedRight && leftKey === rightKey) === Some((repeatedRight, rightTime)))
+    assert(find(left > right + 5 && repeatedLeft) === Some((repeatedLeft, leftTime)))
+    // Each half of BETWEEN uses each column once.
+    assert(find(Between(left, right, right + 10)) === None)
+    assert(find(Between(left + left, right, right + 10)).map(_._2) === Some(leftTime))
+    // Each column once, only one input, or no watermark on the other input.
+    assert(find(left > right + 5) === None)
+    assert(find(left + left > 100) === None)
+    assert(find(repeatedLeft, AttributeSet(Seq(rightKey, rightTime.withMetadata(
+      new MetadataBuilder().build())))) === None)
+    // The search skips these, so the join keeps the generic error: they bound leftTime only from
+    // above (for the BETWEEN, in its repeated half), give leftTime terms of both signs, put the
+    // watermark on the greater side, where the solver's cutoff would fall as the watermark rises,
+    // compare with a column other than the watermark, or have a term that the solver cannot read
+    // or evaluate.
+    assert(find(left + left < right + 10) === None)
+    val between = Between(right, left + left - 10, 100)
+    assert(find(between) === None)
+    assert(StreamingJoinHelper.getStateValueWatermark(
+      AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
+      Some(between), Some(1000000L), inexactTermsAsExact = false,
+      seesThroughUnixTimeFunctions = true) === None)
+    assert(find(left + left - left > right) === None)
+    assert(find(left + left + right > 100) === None)
+    assert(find(left + left > rightKey + 10) === None)
+    assert(find(Abs(left - right) < left + left) === None)
+    // A literal that the solver cannot read under a cast to a number.
+    assert(find(left + left > right + Literal("10").cast(LongType)) === None)
+    assert(find(left + left > right + Literal(null).cast(LongType)) === None)
+    // Two watermarked columns of the other input.
+    val rightTime2 = AttributeReference("rightTime2", TimestampType, metadata = metadata)()
+    assert(find(left + left > right + rightTime2.cast(LongType),
+      AttributeSet(Seq(rightTime, rightTime2))) === None)
+    // The search reports a comparison exactly when its form with each column once gets a cutoff.
+    val timestamp = Literal.create(1767225600000000L, TimestampType).cast(LongType)
+    Seq(
+      (left + left > right + timestamp, left > right + timestamp),
+      (left + left > right + 10, left > right + 10),
+      (left + left < right + 10, left < right + 10)).foreach { case (repeated, once) =>
+      withClue(repeated.sql) {
+        assert(find(repeated).isDefined === StreamingJoinHelper.getStateValueWatermark(
+          AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
+          Some(once), Some(1000000L), inexactTermsAsExact = false,
+          seesThroughUnixTimeFunctions = true).isDefined)
+      }
+    }
+    // Each comparison operator, and each half of BETWEEN.
+    Seq(left + left >= right, right + 10 < left + left, right + 10 <= left + left).foreach { c =>
+      assert(find(c) === Some((c, leftTime)), c.sql)
+    }
+    assert(find(left + left <= right + 10) === None)
+    val upperHalf = Between(right, left - 100, left + left)
+    assert(find(upperHalf) === Some((upperHalf, leftTime)))
+    // The first repeated column, reading the smaller side before the greater one.
+    val bothRepeated = left + left > right + right + 10
+    assert(find(bothRepeated) === Some((bothRepeated, rightTime)))
+    // Through a unix time function, the search follows the solver's rules for them: without
+    // them, as for a checkpoint written before they existed, the terms are not read at all.
+    val throughUnixSeconds =
+      UnixSeconds(leftTime) + UnixSeconds(leftTime) > UnixSeconds(rightTime) + 10
+    Seq(true -> Some((throughUnixSeconds, leftTime)), false -> None).foreach {
+      case (seesThrough, expected) =>
+        assert(StreamingJoinHelper.findComparisonWithRepeatedColumn(
+          AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
+          Some(throughUnixSeconds), seesThrough) === expected, s"seesThrough=$seesThrough")
+    }
+    // The first comparison that writing each column once makes give a cutoff.
+    val boundedFromBelow = left + left > right + 10
+    assert(find(left + left < right + 100 && boundedFromBelow) ===
+      Some((boundedFromBelow, leftTime)))
   }
 
   test("find casts of event times to types other than TIMESTAMP") {
@@ -205,7 +325,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       }
       StreamingJoinHelper.getStateValueWatermark(
         AttributeSet(attributesToFindConstraintFor), AttributeSet(attributesWithWatermark),
-        conditionExpr, rightWatermark, inexactTermsAsExact)
+        conditionExpr, rightWatermark, inexactTermsAsExact, seesThroughUnixTimeFunctions = false)
     }
 
     // Test comparison directionality. E.g. if leftTime < rightTime and rightTime > watermark,
@@ -385,6 +505,98 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     }
   }
 
+  test("SPARK-62662: cutoffs through unix time functions") {
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    def cutoff(
+        condition: Expression,
+        seesThroughUnixTimeFunctions: Boolean,
+        inexactTermsAsExact: Boolean = false): Option[Long] =
+      StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(condition), Some(10000L), inexactTermsAsExact,
+        seesThroughUnixTimeFunctions)
+    def plusOneSecond(t: Expression): Expression =
+      TimestampAddInterval(t, Literal(1000000L, DayTimeIntervalType()), Some("UTC"))
+    def unixTimestamp(t: Expression): Expression =
+      UnixTimestamp(t, Literal("yyyy-MM-dd HH:mm:ss"), Some("UTC"))
+    def toUnixTimestamp(t: Expression): Expression =
+      ToUnixTimestamp(t, Literal("yyyy-MM-dd HH:mm:ss"), Some("UTC"))
+    // unix_millis, unix_seconds, unix_timestamp and to_unix_timestamp round to their unit, so
+    // each lowers the cutoff by one unit. A number next to them is in their unit.
+    Seq[(Expression, Option[Long])](
+      (UnixMicros(leftTime) > UnixMicros(rightTime), Some(10000L)),
+      (UnixMicros(leftTime) > UnixMicros(rightTime) + 1000000L, Some(11000L)),
+      (UnixMillis(leftTime) > UnixMillis(rightTime), Some(10000L - 2)),
+      (UnixMillis(leftTime) > UnixMillis(rightTime) + 1000L, Some(11000L - 2)),
+      (UnixMillis(leftTime) >= UnixMillis(rightTime) - 500L, Some(9500L - 2 - 1)),
+      (UnixMillis(leftTime) > UnixMillis(plusOneSecond(rightTime)), Some(11000L - 2)),
+      (UnixMillis(leftTime) > UnixMillis(rightTime) + 500.0, Some(10500L - 2)),
+      (UnixMicros(leftTime) > UnixMicros(rightTime) + 500000.0, Some(10500L)),
+      (UnixSeconds(leftTime) > UnixSeconds(rightTime) + 1L, Some(11000L - 2000)),
+      (unixTimestamp(leftTime) > unixTimestamp(rightTime) + 1L, Some(11000L - 2000)),
+      (toUnixTimestamp(leftTime) > toUnixTimestamp(rightTime) + 1L, Some(11000L - 2000)),
+      // A cast to BIGINT is in seconds too.
+      (UnixSeconds(leftTime) > rightTime.cast(LongType) + 1L, Some(11000L - 2000)),
+      (unixTimestamp(leftTime) > UnixSeconds(rightTime), Some(8000L)),
+      // A number cast to TIMESTAMP is in seconds, whatever the unit around it.
+      (UnixMicros(leftTime) >
+        UnixMicros(rightTime) + UnixMicros(Cast(Literal(2L), TimestampType)), Some(12000L)),
+      // Numbers of different units give no cutoff.
+      (UnixMillis(leftTime) > UnixSeconds(rightTime), None),
+      (UnixMillis(leftTime) > rightTime.cast(LongType), None),
+      (unixTimestamp(leftTime) > UnixMillis(rightTime), None),
+      // A bound on leftTime from above gives no cutoff.
+      (UnixMicros(leftTime) < UnixMicros(rightTime), None)
+    ).foreach { case (condition, expected) =>
+      assert(cutoff(condition, seesThroughUnixTimeFunctions = true) === expected, condition.sql)
+      // The earlier rules give no cutoff through these functions.
+      assert(cutoff(condition, seesThroughUnixTimeFunctions = false) === None, condition.sql)
+    }
+    // The functions keep their margin when the other inexact terms count as exact.
+    assert(cutoff(UnixMillis(leftTime) > UnixMillis(rightTime) + 1000L,
+      seesThroughUnixTimeFunctions = true, inexactTermsAsExact = true) === Some(11000L - 2))
+    assert(cutoff(UnixMillis(leftTime) > UnixMillis(rightTime) + 1000L,
+      seesThroughUnixTimeFunctions = true, inexactTermsAsExact = false) === Some(11000L - 2))
+
+    // The cutoff is the lowest over the comparisons, as for casts, so a looser comparison through
+    // these functions lowers the cutoff that a tighter interval gives: an hour and 2 s of
+    // margins below the watermark instead of 10 minutes.
+    val tenMinutesEarlier =
+      TimestampAddInterval(rightTime, Literal(-600000000L, DayTimeIntervalType()), Some("UTC"))
+    val tightAndLoose =
+      leftTime >= tenMinutesEarlier && UnixSeconds(leftTime) >= UnixSeconds(rightTime) - 3600L
+    assert(cutoff(tightAndLoose, seesThroughUnixTimeFunctions = false) ===
+      Some(10000L - 600000L - 1))
+    assert(cutoff(tightAndLoose, seesThroughUnixTimeFunctions = true) ===
+      Some(10000L - 3600000L - 2000L - 1))
+  }
+
+  test("SPARK-62662: no cutoff through unix time functions of both times with one sign") {
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    def cutoff(condition: Expression, seesThroughUnixTimeFunctions: Boolean): Option[Long] =
+      StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(condition), Some(1700000000000L),
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions)
+    // A later rightTime far above the watermark lowers the bound on leftTime without limit.
+    Seq(
+      UnixSeconds(leftTime) + UnixSeconds(rightTime) > 3400000000L,
+      UnixSeconds(leftTime) > Literal(3400000000L) - UnixSeconds(rightTime),
+      UnixMillis(leftTime) + UnixMillis(rightTime) > 3400000000000L,
+      UnixTimestamp(leftTime, Literal("yyyy-MM-dd HH:mm:ss"), Some("UTC")) +
+        UnixTimestamp(rightTime, Literal("yyyy-MM-dd HH:mm:ss"), Some("UTC")) > 3400000000L
+    ).foreach { condition =>
+      assert(cutoff(condition, seesThroughUnixTimeFunctions = true) === None, condition.sql)
+      assert(cutoff(condition, seesThroughUnixTimeFunctions = false) === None, condition.sql)
+    }
+    // TODO(SPARK-61985): the same form through casts, which the earlier rules solve, still gets
+    // a cutoff.
+    val castSum = leftTime.cast(LongType) + rightTime.cast(LongType) > 3400000000L
+    assert(cutoff(castSum, seesThroughUnixTimeFunctions = true) === Some(1699999998000L))
+  }
+
   test("SPARK-61381: the FLOAT cutoff never falls as the watermark rises") {
     val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
     val leftTime = AttributeReference("leftTime", TimestampType)()
@@ -394,7 +606,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       leftTime.cast(FloatType) >= rightTime.cast(FloatType) - Literal(600.0f)
     val cutoffs = (2147483448L to 2147483698L by 10L).map { seconds =>
       StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
-        AttributeSet(Seq(rightTime)), Some(condition), Some(seconds * 1000), false).get
+        AttributeSet(Seq(rightTime)), Some(condition), Some(seconds * 1000), false,
+        seesThroughUnixTimeFunctions = false).get
     }
     cutoffs.sliding(2).foreach { case Seq(earlier, later) =>
       assert(earlier <= later, cutoffs)
@@ -409,7 +622,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       TimestampAddInterval(t, interval, zone)
     def cutoff(condition: Expression, inexactTermsAsExact: Boolean = false): Option[Long] =
       StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
-        AttributeSet(Seq(rightTime)), Some(condition), Some(10000L), inexactTermsAsExact)
+        AttributeSet(Seq(rightTime)), Some(condition), Some(10000L), inexactTermsAsExact,
+        seesThroughUnixTimeFunctions = false)
     val day = 86400000L
     val hour = 3600000L
     val oneDay = Literal(MICROS_PER_DAY, DayTimeIntervalType())

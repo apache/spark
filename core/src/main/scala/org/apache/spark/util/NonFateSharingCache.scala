@@ -17,6 +17,7 @@
 
 package org.apache.spark.util
 
+import java.time.Duration
 import java.util.concurrent.{Callable, TimeUnit}
 
 import com.google.common.cache.{Cache, CacheBuilder, CacheLoader, LoadingCache}
@@ -77,8 +78,11 @@ private[spark] object NonFateSharingCache {
     if (maximumSize > 0L) {
       builder.maximumSize(maximumSize)
     }
-    if(expireAfterAccessTime > 0) {
-      builder.expireAfterAccess(expireAfterAccessTime, expireAfterAccessTimeUnit)
+    if (expireAfterAccessTime > 0) {
+      // TimeUnit.toNanos saturates at Long.MaxValue, preserving the old (duration, unit)
+      // behavior for values that Duration.of(duration, unit) would reject as overflow.
+      builder.expireAfterAccess(
+        Duration.ofNanos(expireAfterAccessTimeUnit.toNanos(expireAfterAccessTime)))
     }
     new NonFateSharingCache(builder.build[K, V]())
   }

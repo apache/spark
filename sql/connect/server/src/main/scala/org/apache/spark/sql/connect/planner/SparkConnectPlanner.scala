@@ -3457,7 +3457,11 @@ class SparkConnectPlanner(
     fun.getDataSourceCase match {
       case proto.CommonInlineUserDefinedDataSource.DataSourceCase.PYTHON_DATA_SOURCE =>
         val ds = fun.getPythonDataSource
-        val dataSource = UserDefinedPythonDataSource(transformPythonDataSource(ds))
+        // A client that does not set the lookup fields registers no lookup support.
+        val dataSource = UserDefinedPythonDataSource(
+          transformPythonDataSource(ds),
+          implementsLookupReader = ds.getImplementsLookupReader,
+          implementsReader = ds.getImplementsReader)
         session.dataSource.registerPython(fun.getName, dataSource)
       case other =>
         throw InvalidInputErrors.invalidOneOfField(other, fun.getDescriptorForType)
@@ -3770,7 +3774,10 @@ class SparkConnectPlanner(
         case StreamingForeachFunction.FunctionCase.PYTHON_FUNCTION =>
           val pythonFn = transformPythonFunction(writeOp.getForeachBatch.getPythonFunction)
           val (fn, cleaner, queryIdRef) =
-            StreamingForeachBatchHelper.pythonForeachBatchWrapper(pythonFn, sessionHolder)
+            StreamingForeachBatchHelper.pythonForeachBatchWrapper(
+              pythonFn,
+              sessionHolder,
+              executeHolder.sparkSessionTags)
           foreachBatchRunnerCleaner = Some(cleaner)
           foreachBatchQueryIdRef = Some(queryIdRef)
           fn

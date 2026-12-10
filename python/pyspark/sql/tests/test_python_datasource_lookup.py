@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import datetime
 import json
 import os
 import select
@@ -41,7 +42,7 @@ from pyspark.sql.types import (
     TimestampNTZType,
     TimestampType,
 )
-from pyspark.testing.sqlutils import ReusedSQLTestCase
+from pyspark.testing.sqlutils import SPARK_HOME, ReusedSQLTestCase
 from pyspark.testing.utils import have_pyarrow, pyarrow_requirement_message
 
 if have_pyarrow:
@@ -172,7 +173,69 @@ class ListLookupReader(DataSourceLookupReader):
         return [(0, (1, "one"))]
 
 
+class BatchLookupReader(DataSourceLookupReader):
+    """
+    Returns the results that `make_results(parameters)` builds, `pyarrow.RecordBatch`es or
+    other values, and records its calls in `events`.
+    """
+
+    def __init__(self, make_results) -> None:
+        self.make_results = make_results
+
+    def selectLookupPredicates(self, candidates):
+        return range(len(candidates))
+
+    def lookup(self, parameters):
+        events.append(f"lookup {parameters}")
+        try:
+            yield from self.make_results(parameters)
+        finally:
+            events.append("finally")
+
+
+class ListPairsLookupReader(DataSourceLookupReader):
+    """Returns the given items as the results of a lookup."""
+
+    def __init__(self, items) -> None:
+        self.items = items
+
+    def selectLookupPredicates(self, candidates):
+        return range(len(candidates))
+
+    def lookup(self, parameters):
+        yield from self.items
+
+
+class DocExampleLookupReader(DataSourceLookupReader):
+    """The RecordBatch example of `DataSourceLookupReader.lookup`, over a dictionary."""
+
+    def __init__(self, rows) -> None:
+        self.rows = rows
+
+    def selectLookupPredicates(self, candidates):
+        return range(len(candidates))
+
+    def lookup(self, parameters):
+        import pyarrow as pa
+
+        ordinals, user_ids, names = [], [], []
+        for ordinal, (user_id,) in enumerate(parameters):
+            for row in self.rows.get(user_id, []):
+                ordinals.append(ordinal)
+                user_ids.append(row[0])
+                names.append(row[1])
+        yield pa.RecordBatch.from_arrays(
+            [
+                pa.array(ordinals, pa.int32()),
+                pa.array(user_ids, pa.int64()),
+                pa.array(names, pa.string()),
+            ],
+            names=["ordinal", "user_id", "name"],
+        )
+
+
 READ_SCHEMA = StructType([StructField("id", LongType()), StructField("name", StringType())])
+USER_SCHEMA = StructType([StructField("user_id", LongType()), StructField("name", StringType())])
 
 
 class LookupWorkerClient:
@@ -524,6 +587,181 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
                 client = self.client(PairLookupReader((0, row)), read_schema=read_schema)
                 client.lookup_error((1,), error_type=error_type)
 
+    def test_first_result_of_neither_form_names_both_forms(self):
+        table = pa.table({"o": [0], "id": [1], "name": ["a"]})
+        for item in [table, Row(a=0, b=(1, "one")), (0, (1, "one"), 2), 0, None]:
+            with self.subTest(item=type(item).__name__):
+                client = self.client(PairLookupReader(item))
+                error = client.lookup_error((1,))
+                self.assertEqual(error.getCondition(), "DATA_SOURCE_INVALID_RETURN_TYPE")
+                self.assertEqual(
+                    error.getMessageParameters()["supported_types"],
+                    "(ordinal, row) tuple, `pyarrow.RecordBatch`",
+                )
+        client = self.client(ListPairsLookupReader([(0, (1, "one")), table]))
+        error = client.lookup_error((1,))
+        self.assertEqual(error.getMessageParameters()["supported_types"], "(ordinal, row) tuple")
+
+    def test_record_batch_form_of_the_docstring_example(self):
+        # The example of `DataSourceLookupReader.lookup` gives each column its type, so a
+        # request without a match returns no row instead of failing the schema check.
+        client = self.client(DocExampleLookupReader({1: [(1, "one")]}), read_schema=USER_SCHEMA)
+        batches = client.lookup((7,), (8,))
+        self.assertEqual(self.rows(batches), [])
+        batches = client.lookup((7,), (1,))
+        self.assertEqual(self.rows(batches), [{"ordinal": 1, "user_id": 1, "name": "one"}])
+
+    @staticmethod
+    def echo_batches(parameters):
+        """The results of `EchoLookupReader`, as one `pyarrow.RecordBatch` with int64 ordinals."""
+        ordinals, ids, names = [], [], []
+        for ordinal, (key, *_) in enumerate(parameters):
+            if key is None:
+                continue
+            for name in [f"first {key}", f"second {key}"] if key % 2 == 0 else [f"named {key}"]:
+                ordinals.append(ordinal)
+                ids.append(key)
+                names.append(name)
+        yield pa.RecordBatch.from_arrays(
+            [pa.array(ordinals, pa.int64()), pa.array(ids, pa.int64()), pa.array(names)],
+            names=["ordinal", "id", "name"],
+        )
+
+    def test_record_batch_form_gives_the_rows_of_the_tuple_form(self):
+        parameters = [(2,), (None,), (3,), (7,)]
+        tuple_rows = self.rows(self.client(EchoLookupReader()).lookup(*parameters))
+        # A maximum batch size below the size of the reader's batch, which the worker does not
+        # apply to the RecordBatch form.
+        client = self.client(BatchLookupReader(self.echo_batches), max_arrow_batch_size=2)
+        batches = client.lookup(*parameters)
+        self.assertIn("lookup [(2,), (None,), (3,), (7,)]", events)
+        self.assertEqual(sorted(self.rows(batches), key=str), sorted(tuple_rows, key=str))
+        # The ordinals are cast to int32, and the batch keeps its size.
+        self.assertEqual([batch.num_rows for batch in batches], [4])
+        self.assertEqual(batches[0].schema.field("ordinal").type, pa.int32())
+        self.assertEqual(client.close(), 0)
+
+    def test_record_batch_form_ordinals(self):
+        def batch(ordinals):
+            n = len(ordinals)
+            return pa.RecordBatch.from_arrays(
+                [ordinals, pa.array([1] * n, pa.int64()), pa.array(["a"] * n)],
+                names=["o", "id", "name"],
+            )
+
+        # Any integer type, clamped to the range of a Java int as in the tuple form.
+        for ordinals, expected in [
+            (pa.array([0, 1], pa.int8()), [0, 1]),
+            (pa.array([2**40], pa.uint64()), [2**31 - 1]),
+            (pa.array([2**63, 2**64 - 1], pa.uint64()), [2**31 - 1, 2**31 - 1]),
+            (pa.array([2**32 - 1], pa.uint32()), [2**31 - 1]),
+            (pa.array([-(2**40)], pa.int64()), [-(2**31)]),
+        ]:
+            with self.subTest(ordinals=ordinals):
+                client = self.client(BatchLookupReader(lambda p, o=ordinals: iter([batch(o)])))
+                batches = client.lookup((1,), (2,))
+                self.assertEqual([row["ordinal"] for row in self.rows(batches)], expected)
+
+        # The ordinals that the tuple form rejects: a null, a bool or a float.
+        for ordinals, rejected_type in [
+            (pa.array([0, None], pa.int64()), "NoneType"),
+            (pa.array([True]), "bool"),
+            (pa.array([0.0]), "double"),
+        ]:
+            with self.subTest(ordinals=ordinals):
+                events.clear()
+                client = self.client(BatchLookupReader(lambda p, o=ordinals: iter([batch(o)])))
+                error = client.lookup_error((1,))
+                self.assertEqual(error.getCondition(), "DATA_SOURCE_INVALID_RETURN_TYPE")
+                self.assertEqual(error.getMessageParameters()["type"], rejected_type)
+                self.assertEqual(events[-1], "finally")
+
+    def test_record_batch_form_checks_every_batch_as_read_does(self):
+        def ok():
+            return pa.RecordBatch.from_arrays(
+                [pa.array([0]), pa.array([1]), pa.array(["a"])], names=["o", "id", "name"]
+            )
+
+        def bad(**columns):
+            arrays = {"o": pa.array([0]), "id": pa.array([1]), "name": pa.array(["a"])}
+            arrays.update(columns)
+            return pa.RecordBatch.from_arrays(list(arrays.values()), names=list(arrays))
+
+        cases = [
+            # The errors of `DataSourceReader.read` for a batch that does not match.
+            (bad(name=pa.array([1])), "DATA_SOURCE_RETURN_SCHEMA_MISMATCH"),
+            (bad(name=pa.array(["a"], pa.large_string())), "DATA_SOURCE_RETURN_SCHEMA_MISMATCH"),
+            (bad(extra=pa.array([1])), "DATA_SOURCE_RETURN_SCHEMA_MISMATCH"),
+            (
+                pa.RecordBatch.from_arrays(
+                    [pa.array([0]), pa.array([1]), pa.array(["a"])], names=["o", "id", "label"]
+                ),
+                "DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
+            ),
+            # A value of the other form after the first batch.
+            ((0, (1, "a")), "DATA_SOURCE_INVALID_RETURN_TYPE"),
+        ]
+        for second, condition in cases:
+            with self.subTest(second=second):
+                events.clear()
+                client = self.client(BatchLookupReader(lambda p, s=second: iter([ok(), s])))
+                error = client.lookup_error((1,))
+                self.assertEqual(error.getCondition(), condition)
+                if condition == "DATA_SOURCE_RETURN_SCHEMA_MISMATCH":
+                    self.assertEqual(error.getMessageParameters()["method"], "lookup")
+                self.assertEqual(events[-1], "finally")
+
+        # A batch after a first pair is a value of the other form too.
+        client = self.client(BatchLookupReader(lambda p: iter([(0, (1, "a")), ok()])))
+        self.assertEqual(
+            client.lookup_error((1,)).getCondition(), "DATA_SOURCE_INVALID_RETURN_TYPE"
+        )
+
+    def test_record_batch_form_passes_empty_batches(self):
+        empty = pa.RecordBatch.from_arrays(
+            [pa.array([], pa.int64()), pa.array([], pa.int64()), pa.array([], pa.string())],
+            names=["o", "id", "name"],
+        )
+        client = self.client(BatchLookupReader(lambda p: iter([empty, empty])))
+        batches = client.lookup((1,))
+        self.assertEqual([batch.num_rows for batch in batches], [0, 0])
+        # No result at all is an empty response in either form.
+        client = self.client(BatchLookupReader(lambda p: iter([])))
+        batches = client.lookup((1,))
+        self.assertEqual(batches, [])
+
+    def test_record_batch_form_timestamps(self):
+        import datetime
+
+        read_schema = StructType(
+            [StructField("id", LongType()), StructField("ts", TimestampType())]
+        )
+        instant = datetime.datetime(2026, 3, 29, 1, 30, tzinfo=datetime.timezone.utc)
+
+        def tuples(parameters):
+            for ordinal, (key,) in enumerate(parameters):
+                yield ordinal, (key, instant)
+
+        def batches(parameters):
+            n = len(parameters)
+            yield pa.RecordBatch.from_arrays(
+                [
+                    pa.array(range(n), pa.int64()),
+                    pa.array([key for (key,) in parameters], pa.int64()),
+                    # The Arrow type of a TIMESTAMP column in `DataSourceReader.read`.
+                    pa.array([instant] * n, pa.timestamp("us", tz="UTC")),
+                ],
+                names=["o", "id", "ts"],
+            )
+
+        results = []
+        for make_results in (tuples, batches):
+            client = self.client(BatchLookupReader(make_results), read_schema=read_schema)
+            response = client.lookup((1,), (2,))
+            results.append(self.rows(response))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[1][0]["ts"], instant)
+
     def test_lookup_must_return_an_iterator(self):
         client = self.client(ListLookupReader())
         error = client.lookup_error((1,))
@@ -721,28 +959,80 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         subprocess.run([sys.executable, "-c", code], check=True, env=env)
 
 
+LOOKUP_JOIN_EXAMPLE = os.path.join(
+    SPARK_HOME, "examples/src/main/python/sql/streaming/structured_python_lookup_join.py"
+)
+
+# The output of the example, as its docstring shows it.
+EXAMPLE_OUTPUT = [
+    (1, "gold", 2, "gold-1"),
+    (1, "gold", 6, "gold-1"),
+    (1, "gold", 6, "gold-5"),
+    (2, None, 6, "no-segment"),
+    (3, "gold", 6, None),
+    (4, "gold", 6, None),
+    (5, "gold", 6, None),
+]
+
+
+def load_lookup_join_example():
+    """
+    Loads the lookup join example as a module. It is not in `sys.modules`, so its classes are
+    pickled by value, as the classes of a script that `spark-submit` runs.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("lookup_join_example", LOOKUP_JOIN_EXAMPLE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class BasePythonDataSourceLookupTestsMixin:
     """
     End-to-end tests of streaming lookup joins with Python data sources. The lookup source holds
     the rows `(id, "name{id}")` for `id` in [1, 9], keyed by `id`.
     """
 
-    def register_lookup_source(self, lookup_value=None):
+    def register_lookup_source(self, lookup_value=None, record_batches=False):
         """
         Registers the lookup source `lookup_test`. `lookup_value(reader, key)` computes the value
-        of the column `extra` on the executor; it returns `None` by default.
+        of the column `extra` on the executor; it returns `None` by default. The column `ts` is
+        the timestamp of the key's day in 2026. With `record_batches`, `lookup` returns the
+        same rows as `pyarrow.RecordBatch`es, with the ordinal first.
         """
+        import datetime
+
         from pyspark.sql.datasource import DataSource, EqualTo
+
+        def timestamp(key):
+            return datetime.datetime(2026, 1, key, 12, tzinfo=datetime.timezone.utc)
 
         class TupleReader(DataSourceLookupReader):
             def selectLookupPredicates(self, candidates):
                 return [i for i, c in enumerate(candidates) if isinstance(c, EqualTo)][:1]
 
             def lookup(self, parameters):
-                for ordinal, (key,) in enumerate(parameters):
-                    if 1 <= key <= 9:
-                        extra = lookup_value(self, key) if lookup_value else None
-                        yield ordinal, (key, f"name{key}", extra)
+                hits = [(o, key) for o, (key,) in enumerate(parameters) if 1 <= key <= 9]
+                extras = [lookup_value(self, key) if lookup_value else None for _, key in hits]
+                if not record_batches:
+                    for (ordinal, key), extra in zip(hits, extras):
+                        yield ordinal, (key, f"name{key}", extra, timestamp(key))
+                    return
+                import pyarrow as pa
+
+                # One batch per hit, to return several batches.
+                for (ordinal, key), extra in zip(hits, extras):
+                    yield pa.RecordBatch.from_arrays(
+                        [
+                            pa.array([ordinal], pa.int64()),
+                            pa.array([key], pa.int64()),
+                            pa.array([f"name{key}"]),
+                            pa.array([extra], pa.string()),
+                            pa.array([timestamp(key)], pa.timestamp("us", tz="UTC")),
+                        ],
+                        names=["ordinal", "id", "name", "extra", "ts"],
+                    )
 
         class LookupTestSource(DataSource):
             @classmethod
@@ -750,20 +1040,24 @@ class BasePythonDataSourceLookupTestsMixin:
                 return "lookup_test"
 
             def schema(self):
-                return "id BIGINT, name STRING, extra STRING"
+                return "id BIGINT, name STRING, extra STRING, ts TIMESTAMP"
 
             def lookupReader(self, schema):
                 return TupleReader()
 
         self.spark.dataSource.register(LookupTestSource)
 
-    def run_lookup_join(self, ids, how="inner"):
-        """Joins a stream of the ids with the lookup source, and returns the sorted rows."""
+    def run_lookup_join(self, ids, how="inner", lookup=None):
+        """
+        Joins a stream of the ids, in one partition and in this order, with the lookup source,
+        or with the DataFrame `lookup`, and returns the sorted rows.
+        """
         with tempfile.TemporaryDirectory(prefix="lookup_stream") as stream_dir:
             with open(os.path.join(stream_dir, "ids.json"), "w") as f:
                 f.writelines(json.dumps({"sid": i}) + "\n" for i in ids)
             stream = self.spark.readStream.schema("sid BIGINT").json(stream_dir)
-            lookup = self.spark.read.format("lookup_test").load()
+            if lookup is None:
+                lookup = self.spark.read.format("lookup_test").load()
             joined = stream.join(lookup, stream.sid == lookup.id, how)
             name = f"lookup_join_{abs(hash((tuple(ids), how)))}"
             query = (
@@ -790,33 +1084,170 @@ class BasePythonDataSourceLookupTestsMixin:
             rows = self.run_lookup_join([2, 12], how="left_anti")
             self.assertEqual([r.sid for r in rows], [12])
 
-    def test_lookup_sees_its_task_files_and_accumulators(self):
-        accumulator = self.spark.sparkContext.accumulator(0)
-        with tempfile.TemporaryDirectory(prefix="lookup_files") as files_dir:
-            path = os.path.join(files_dir, "lookup_names.txt")
+    def test_lookup_join_gives_the_same_rows_in_both_forms(self):
+        with self.sql_conf({"spark.sql.python.externalLookup.enabled": "true"}):
+            results = {}
+            for record_batches in (False, True):
+                self.register_lookup_source(record_batches=record_batches)
+                results[record_batches] = [
+                    self.run_lookup_join([1, 3, 12, 3, 5]),
+                    self.run_lookup_join([2, 12, 4], how="left_outer"),
+                    self.run_lookup_join([2, 12, 4], how="left_semi"),
+                ]
+            self.assertEqual(results[True], results[False])
+            inner = results[True][0]
+            self.assertEqual([r.sid for r in inner], [1, 3, 3, 5])
+            # PySpark returns a TIMESTAMP as a naive datetime in the local time zone.
+            noon = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.timezone.utc)
+            self.assertEqual(inner[0].ts, noon.astimezone().replace(tzinfo=None))
+
+    def test_lookup_reads_a_file_added_as_an_artifact(self):
+        with tempfile.TemporaryDirectory(prefix="lookup_artifacts") as files_dir:
+            path = os.path.join(files_dir, "lookup_artifact.txt")
             with open(path, "w") as f:
-                f.write("from a file")
-            self.spark.sparkContext.addFile(path)
+                f.write("from an artifact")
+            self.spark.addArtifacts(path, file=True)
 
             def lookup_value(reader, key):
-                from pyspark import SparkFiles, TaskContext
+                from pyspark import SparkFiles
 
-                accumulator.add(1)
-                with open(SparkFiles.get("lookup_names.txt")) as f:
-                    return f"{f.read()} in partition {TaskContext.get().partitionId()}"
+                with open(SparkFiles.get("lookup_artifact.txt")) as f:
+                    return f"{f.read()} for {key}"
 
             with self.sql_conf({"spark.sql.python.externalLookup.enabled": "true"}):
                 self.register_lookup_source(lookup_value)
                 rows = self.run_lookup_join([4, 5])
-        self.assertEqual([r.sid for r in rows], [4, 5])
-        for row in rows:
-            self.assertRegex(row.extra, r"^from a file in partition \d+$")
-        # The updates of the accumulator reach the driver when the readers close.
-        self.assertEqual(accumulator.value, 2)
+        self.assertEqual(
+            [r.extra for r in rows], ["from an artifact for 4", "from an artifact for 5"]
+        )
+
+    def test_hint_mode_and_the_cache_option_of_the_hint(self):
+        from pyspark.sql.datasource import DataSource, DataSourceReader, EqualTo
+
+        class HintLookupReader(DataSourceLookupReader):
+            def __init__(self, marker_dir):
+                self.marker_dir = marker_dir
+
+            def selectLookupPredicates(self, candidates):
+                return [i for i, c in enumerate(candidates) if isinstance(c, EqualTo)][:1]
+
+            def maxParameterRowsPerRequest(self):
+                return 1
+
+            def lookup(self, parameters):
+                with open(os.path.join(self.marker_dir, "requests"), "a") as f:
+                    f.write(f"{parameters[0][0]}\n")
+                for ordinal, (key,) in enumerate(parameters):
+                    yield ordinal, (key, "lookup")
+
+        class HintBatchReader(DataSourceReader):
+            def read(self, partition):
+                yield from [(1, "read"), (2, "read")]
+
+        class HintTestSource(DataSource):
+            @classmethod
+            def name(cls):
+                return "lookup_hint_test"
+
+            def schema(self):
+                return "id BIGINT, name STRING"
+
+            def reader(self, schema):
+                return HintBatchReader()
+
+            def lookupReader(self, schema):
+                return HintLookupReader(self.options["markerDir"])
+
+        self.spark.dataSource.register(HintTestSource)
+
+        def run(*hint_parameters):
+            with tempfile.TemporaryDirectory(prefix="lookup_markers") as marker_dir:
+                lookup = (
+                    self.spark.read.format("lookup_hint_test")
+                    .option("markerDir", marker_dir)
+                    .load()
+                )
+                if hint_parameters:
+                    lookup = lookup.hint(*hint_parameters)
+                rows = self.run_lookup_join([1, 2, 1], lookup=lookup)
+                requests_file = os.path.join(marker_dir, "requests")
+                requests = []
+                if os.path.exists(requests_file):
+                    with open(requests_file) as f:
+                        requests = f.read().split()
+                return [(r.sid, r.name) for r in rows], requests
+
+        # The plain hint takes the session's cache configuration, so it is pinned too.
+        with self.sql_conf(
+            {
+                "spark.sql.python.externalLookup.enabled": "true",
+                "spark.sql.join.externalLookup.cache.enabled": "true",
+            }
+        ):
+            expected = [(1, "lookup"), (1, "lookup"), (2, "lookup")]
+            # A source with a batch reader is read by lookups only with the hint.
+            self.assertEqual(run(), ([(1, "read"), (1, "read"), (2, "read")], []))
+            # The lookup cache of the task serves the second row of key 1.
+            self.assertEqual(run("EXTERNAL_LOOKUP"), (expected, ["1", "2"]))
+            # The hint option turns the cache off for this join, so key 1 is looked up again.
+            self.assertEqual(
+                run("EXTERNAL_LOOKUP", "cache_enabled=false"), (expected, ["1", "2", "1"])
+            )
+
+    @unittest.skipIf(
+        not os.path.exists(LOOKUP_JOIN_EXAMPLE), "The lookup join example is not available."
+    )
+    def test_sqlite_example(self):
+        # examples/src/main/python/sql/streaming/structured_python_lookup_join.py, run in this
+        # session with each setting of its options.
+        example = load_lookup_join_example()
+        with tempfile.TemporaryDirectory(prefix="lookup_example") as root:
+            db, events_dir = example.build_demo_files(root)
+            self.spark.addArtifacts(db, file=True)
+            with self.sql_conf(
+                {
+                    "spark.sql.python.externalLookup.enabled": "true",
+                    "spark.sql.python.filterPushdown.enabled": "true",
+                }
+            ):
+                for select_range in (True, False):
+                    for arrow in (False, True):
+                        with self.subTest(select_range=select_range, arrow=arrow):
+                            try:
+                                rows = example.enrich_events(
+                                    self.spark,
+                                    events_dir,
+                                    select_range=select_range,
+                                    arrow=arrow,
+                                    timeout=120,
+                                ).collect()
+                            finally:
+                                self.spark.catalog.dropTempView("enriched")
+                            self.assertEqual([tuple(r) for r in rows], EXAMPLE_OUTPUT)
 
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
 class PythonDataSourceLookupTests(BasePythonDataSourceLookupTestsMixin, ReusedSQLTestCase):
+    def test_lookup_sees_its_task_context_and_accumulators(self):
+        # The files of the task are covered in both modes by
+        # test_lookup_reads_a_file_added_as_an_artifact.
+        accumulator = self.spark.sparkContext.accumulator(0)
+
+        def lookup_value(reader, key):
+            from pyspark import TaskContext
+
+            accumulator.add(1)
+            return f"partition {TaskContext.get().partitionId()}"
+
+        with self.sql_conf({"spark.sql.python.externalLookup.enabled": "true"}):
+            self.register_lookup_source(lookup_value)
+            rows = self.run_lookup_join([4, 5])
+        self.assertEqual([r.sid for r in rows], [4, 5])
+        for row in rows:
+            self.assertRegex(row.extra, r"^partition \d+$")
+        # The updates of the accumulator reach the driver when the readers close.
+        self.assertEqual(accumulator.value, 2)
+
     def test_lookup_workers_are_not_profiled(self):
         # The data source profiler covers the driver-side planning of a lookup, but not the
         # executors' lookup workers, as the `lookup()` documentation says.

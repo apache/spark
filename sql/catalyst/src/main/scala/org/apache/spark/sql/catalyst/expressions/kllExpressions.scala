@@ -251,7 +251,8 @@ abstract class KllSketchGetNBase
 // scalastyle:off line.size.limit
 @ExpressionDescription(
   usage = """
-    _FUNC_(left, right) - Merges two sketch buffers together into one.
+    _FUNC_(left, right) - Merges two sketch buffers together into one. The result has the k of
+    `left`.
   """,
   arguments = """
     Arguments:
@@ -289,7 +290,8 @@ case class KllSketchMergeBigint(left: Expression, right: Expression) extends Kll
 // scalastyle:off line.size.limit
 @ExpressionDescription(
   usage = """
-    _FUNC_(left, right) - Merges two sketch buffers together into one.
+    _FUNC_(left, right) - Merges two sketch buffers together into one. The result has the k of
+    `left`.
   """,
   arguments = """
     Arguments:
@@ -327,7 +329,8 @@ case class KllSketchMergeFloat(left: Expression, right: Expression) extends KllS
 // scalastyle:off line.size.limit
 @ExpressionDescription(
   usage = """
-    _FUNC_(left, right) - Merges two sketch buffers together into one.
+    _FUNC_(left, right) - Merges two sketch buffers together into one. The result has the k of
+    `left`.
   """,
   arguments = """
     Arguments:
