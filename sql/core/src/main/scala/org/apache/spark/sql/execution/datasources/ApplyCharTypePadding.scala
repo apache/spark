@@ -98,8 +98,10 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     case _ => false
   }
 
-  // Pads the relations of `plan`. A scan-owned relation is read through its scan, see
-  // scanOwnedRead; the other relations keep the projection of readSidePadding.
+  // With scan-owned reads enabled, scanOwnedRead handles file and legacy source relations.
+  // A Hive relation with columns to normalize records the mode in place. At the start of
+  // optimization, PrepareHiveScanRead restores the projection with withReadModeAsProjection
+  // unless a direct read can normalize in HiveTableScanExec. Other reads use readSidePadding.
   private def padRelations(
       plan: LogicalPlan,
       mode: CharVarcharReadMode,
@@ -141,8 +143,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   }
 
   // The scan reads the mode from the relation and normalizes the values it returns, so the
-  // relation needs no projection. Only a relation that isScanOwned is handled here; the others
-  // keep the projection of readSidePadding.
+  // relation needs no projection. This helper handles only file and legacy source relations
+  // for which isScanOwned is true.
   private def scanOwnedRead(
       relation: LogicalRelation,
       mode: CharVarcharReadMode): (LogicalPlan, Seq[(Attribute, Attribute)]) = {

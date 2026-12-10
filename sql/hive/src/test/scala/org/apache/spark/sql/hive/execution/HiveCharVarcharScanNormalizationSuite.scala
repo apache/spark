@@ -34,8 +34,10 @@ import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils
 import org.apache.spark.sql.execution.{ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.execution.datasources.PrepareHiveScanRead
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.hive.HiveUtils
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.SQLConf
 
@@ -69,7 +71,7 @@ class HiveCharVarcharScanNormalizationSuite extends QueryTest with TestHiveSingl
 
   private def write(file: File, lines: String*): Unit = {
     file.getParentFile.mkdirs()
-    Files.write(file.toPath, (lines.mkString("\n") + "\n").getBytes(StandardCharsets.UTF_8))
+    Files.write(file.toPath, lines.map(_ + "\n").mkString.getBytes(StandardCharsets.UTF_8))
   }
 
   // Declares the table t over raw text files, which hold the values as an external writer leaves
@@ -326,6 +328,28 @@ class HiveCharVarcharScanNormalizationSuite extends QueryTest with TestHiveSingl
     }
   }
 
+  test("a Hive ORC scan reads the filter column but emits only the padded CHAR column") {
+    withSemantics(padding) {
+      withSQLConf(HiveUtils.CONVERT_METASTORE_ORC.key -> "false") {
+        withTable("t") {
+          sql("CREATE TABLE t (k STRING, c CHAR(5)) STORED AS ORC")
+          sql("INSERT INTO t VALUES ('keep', 'abc'), ('drop', 'xyz')")
+          val query = "SELECT c FROM t WHERE k = 'keep'"
+          val expected = rawAnswer(query)
+          assert(expected === Seq(Row("abc  ")))
+          withSQLConf(scanOn) {
+            val df = sql(query)
+            val scan = normalizingScan(df, CharVarcharReadMode.Padding)
+            assert(df.queryExecution.sparkPlan eq scan, df.queryExecution.sparkPlan)
+            assert(scan.output.map(_.name) === Seq("c"), scan)
+            assert(scan.rowFilters.flatMap(_.references).map(_.name).toSet === Set("k"), scan)
+            checkAnswer(df, expected)
+          }
+        }
+      }
+    }
+  }
+
   test("a row rejected by a data filter is not checked for VARCHAR length") {
     withSemantics(standard) {
       withCsvTable("drop,toolong", "keep,abc  ") {
@@ -350,20 +374,41 @@ class HiveCharVarcharScanNormalizationSuite extends QueryTest with TestHiveSingl
     }
   }
 
-  test("excluding an optimizer rule keeps the ordinary projection for a direct Hive read") {
+  test("custom planning or excluded rules keep the checking projection for a direct Hive read") {
     withSemantics(standard) {
       withCsvTable("drop,toolong", "keep,abc  ") {
-        withSQLConf(scanOn,
-            SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConvertToLocalRelation.ruleName) {
-          val df = sql("SELECT v FROM csvt WHERE k = 'keep'")
+        val query = "SELECT v FROM csvt WHERE k = 'keep'"
+        val expected = rawAnswer(query)
+        assert(expected === Seq(Row("abc")))
+        def checkProjection(): Unit = withSQLConf(scanOn) {
+          val df = sql(query)
           assertAnalyzedModes(df, Some(CharVarcharReadMode.Check))
           val scan = scanOf(df)
           assert(scan.relation.charVarcharReadMode.isEmpty && scan.normalization.isEmpty, scan)
-          assert(df.queryExecution.sparkPlan.exists {
-            case p: ProjectExec => p.projectList.exists(isNormalization)
+          val plan = df.queryExecution.sparkPlan
+          assert(plan.exists {
+            case p: ProjectExec =>
+              p.projectList.exists(isNormalization) && p.child.exists(_ eq scan)
             case _ => false
-          }, df.queryExecution.sparkPlan)
-          checkAnswer(df, Row("abc"))
+          }, plan)
+          checkAnswer(df, expected)
+        }
+        withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConvertToLocalRelation.ruleName) {
+          checkProjection()
+        }
+        val experimental = spark.experimental
+        val savedStrategies = experimental.extraStrategies
+        val savedOptimizations = experimental.extraOptimizations
+        try {
+          experimental.extraOptimizations = Nil
+          experimental.extraStrategies = Seq(_ => Nil)
+          withClue("extraStrategies: ") { checkProjection() }
+          experimental.extraStrategies = Nil
+          experimental.extraOptimizations = Seq(plan => plan)
+          withClue("extraOptimizations: ") { checkProjection() }
+        } finally {
+          experimental.extraStrategies = savedStrategies
+          experimental.extraOptimizations = savedOptimizations
         }
       }
     }
@@ -1035,16 +1080,19 @@ class HiveCharVarcharScanNormalizationSuite extends QueryTest with TestHiveSingl
   test("metadata-only DISTINCT returns padded CHAR values even for an empty partition") {
     withSemantics(padding) {
       withSQLConf(SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true") {
-        withRawPartitionedTable(partitionDirs: _*) {
-          // Unlike a scan, the metadata-only optimization observes even a partition with no rows.
-          sql("ALTER TABLE pt ADD PARTITION (p='e')")
+        // Unlike a scan, the metadata-only optimization observes the empty partition p=b.
+        withRawPartitionedTable("a" -> Seq("1,x"), "b" -> Nil, "abc" -> Seq("2,y")) {
           val query = "SELECT DISTINCT p FROM pt"
-          val expected = rawAnswer(query)
-          assert(expected.toSet === Set(Row("a  "), Row("b  "), Row("abc"), Row("e  ")))
-          withSQLConf(scanOn) {
-            val df = sql(query)
-            assertAnalyzedModes(df, Some(CharVarcharReadMode.Padding))
-            checkAnswer(df, expected)
+          for (excluded <- Seq("", classOf[PrepareHiveScanRead].getName)) {
+            withSQLConf(scanOn, SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excluded) {
+              val expected = rawAnswer(query)
+              assert(expected.toSet === Set(Row("a  "), Row("b  "), Row("abc")))
+              val df = sql(query)
+              assertAnalyzedModes(df, Some(CharVarcharReadMode.Padding))
+              val optimized = df.queryExecution.optimizedPlan
+              assert(!optimized.exists(_.isInstanceOf[HiveTableRelation]), optimized)
+              checkAnswer(df, expected)
+            }
           }
         }
       }

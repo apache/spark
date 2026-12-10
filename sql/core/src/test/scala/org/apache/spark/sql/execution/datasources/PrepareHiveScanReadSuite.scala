@@ -17,18 +17,19 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import org.apache.spark.sql.SparkSessionExtensions
+import org.apache.spark.sql.{LocalSparkSession, SparkSession, SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, HiveTableRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, EqualTo, Literal, ScalarSubquery}
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
+import org.apache.spark.sql.execution.ColumnarRule
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, StructType, VarcharType}
 
-class PrepareHiveScanReadSuite extends PlanTest {
+class PrepareHiveScanReadSuite extends PlanTest with LocalSparkSession {
   private val schema = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
     new StructType().add("v", VarcharType(3)).add("p", IntegerType))
   private val table = CatalogTable(TableIdentifier("t", Some("default")), CatalogTableType.MANAGED,
@@ -39,16 +40,39 @@ class PrepareHiveScanReadSuite extends PlanTest {
   private val direct = Project(Seq(cols.head), Filter(EqualTo(cols.last, Literal(1)), scan))
   private val prepare = new PrepareHiveScanRead(() => true)
 
-  test("keep a direct Hive read with a raw partition filter only without custom planning") {
+  private def prepareDirectRead(register: SparkSessionExtensions => Unit): LogicalPlan = {
+    spark = SparkSession.builder().master("local[1]").withExtensions(register).create()
     withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
-      val extensions = new SparkSessionExtensions
-      val rule = new PrepareHiveScanRead(() => !extensions.hasOptimizerOrPlannerExtensions)
-      assert(rule(direct) eq direct)
-      extensions.injectPreOperatorOptimizationRule(_ => prepare)
-      assert(!rule(direct).exists {
-        case r: HiveTableRelation => r.charVarcharReadMode.isDefined
-        case _ => false
-      })
+      val Seq(rule) = spark.sessionState.optimizer.batches.flatMap(_.rules).collect {
+        case r: PrepareHiveScanRead => r
+      }
+      rule(direct)
+    }
+  }
+
+  test("keep a direct Hive read with a raw partition filter without custom planning") {
+    assert(prepareDirectRead(_ => ()) eq direct)
+  }
+
+  Seq[(String, SparkSessionExtensions => Unit)](
+    ("optimizer rule", _.injectOptimizerRule(_ => plan => plan)),
+    ("pre-operator optimization rule", _.injectPreOperatorOptimizationRule(_ => plan => plan)),
+    ("pre-CBO rule", _.injectPreCBORule(_ => plan => plan)),
+    ("planner strategy", _.injectPlannerStrategy(_ => _ => Nil)),
+    ("columnar rule", _.injectColumnar(_ => new ColumnarRule)),
+    ("runtime optimizer rule", _.injectRuntimeOptimizerRule(_ => plan => plan)),
+    ("post-planner strategy rule", _.injectQueryPostPlannerStrategyRule(_ => plan => plan)),
+    ("query stage preparation rule", _.injectQueryStagePrepRule(_ => plan => plan)),
+    ("query stage optimizer rule", _.injectQueryStageOptimizerRule(_ => plan => plan))
+  ).foreach { case (name, register) =>
+    test(s"lower a direct Hive read with a registered $name") {
+      val Project(_, Filter(_, project @ Project(_, raw: HiveTableRelation))) =
+        prepareDirectRead(register)
+      assert(raw.charVarcharReadMode.isEmpty)
+      assert(project.output == scan.output)
+      val Alias(CharVarcharUtils.ReadSidePaddingOrCheck(input, 3, false), _) =
+        project.projectList.head
+      assert(input == raw.dataCols.head)
     }
   }
 
