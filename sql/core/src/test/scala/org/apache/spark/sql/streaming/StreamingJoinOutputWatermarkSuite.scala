@@ -299,21 +299,18 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
-  // The range of zero width that the key warning suggests matches the same rows as the equality,
-  // but the join evicts by the range, so its output watermark covers the shift. A right row at 19
-  // seconds is stored, the watermark reaches 20 seconds, and an on-time left row at 21 seconds
-  // matches it: the window [10, 20) gets that row, as in the batch answer. The query logs no key
-  // warning, and the watermark direction check accepts it too, as no equality key is watermarked.
-  // For a key that adds a timestampadd quantity, the warning gives the bound as an interval, the
-  // second one here, as state eviction derives no cutoff from timestampadd.
-  Seq("rightTime + INTERVAL 2 SECONDS", "rightTime + INTERVAL '02' SECOND").foreach { shifted =>
-    test(s"the range of zero width that the key warning suggests, on $shifted, runs with the " +
-        "batch answer") {
+  // A join keyed on the right time plus a constant evicts right rows by that key, so the right
+  // state holds rows down to the watermark minus the shift, and the join's output watermark
+  // accounts for it (SPARK-62839). A right row at 19 seconds is stored, the watermark reaches 20
+  // seconds, and an on-time left row at 21 seconds matches it: the window [10, 20) gets that row,
+  // as in the batch answer. The check does not reject the query and logs nothing for it.
+  Seq("rightTime + INTERVAL 2 SECONDS", "timestampadd(SECOND, 2, rightTime)").foreach { shifted =>
+    test(s"a join keyed on $shifted before a window on the right time runs with the batch " +
+        "answer") {
       withJoinConf {
         val (leftInput, left) = input("left")
         val (rightInput, right) = input("right")
-        val result = left.join(right,
-            expr(s"leftKey = rightKey AND leftTime BETWEEN $shifted AND $shifted"))
+        val result = left.join(right, expr(s"leftKey = rightKey AND leftTime = $shifted"))
           .groupBy(window($"rightTime", "10 seconds")).count()
           .select($"window.start".cast("long"), $"count")
         val logAppender = new LogAppender("join output watermark")
@@ -327,7 +324,7 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
             AddData(leftInput, (7, 61L)), CheckAnswer((10L, 1L)))
         }
         assert(!logAppender.loggingEvents.exists(
-          _.getMessage.getFormattedMessage.contains("is evicted by its join key")))
+          _.getMessage.getFormattedMessage.contains("of a stream-stream join")))
       }
     }
   }
@@ -348,54 +345,6 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
         AddData(rightInput, (2, 41L)), CheckNewAnswer((0L, 1L)),
         MultiAddData(leftInput, (3, 100L))(rightInput, (3, 100L)), CheckNewAnswer(),
         AddData(rightInput, (3, 101L)), CheckNewAnswer((40L, 4L)))
-    }
-  }
-
-  // The left watermark is on a join key, so eviction removes right rows by their key. The query
-  // runs whatever the key. It logs a warning, once, only for a key that is rightTime plus a
-  // positive constant, as the optimizer leaves the condition, with the range of zero width to
-  // write instead. It logs none for rightTime itself, a key that the right input computes, or
-  // another column, which the check does not decide.
-  Seq(
-    ("rightTime plus an interval", "rightTime + INTERVAL 1 SECOND",
-      Some("join on leftTime BETWEEN rightTime + INTERVAL '01' SECOND AND rightTime + " +
-        "INTERVAL '01' SECOND instead of leftTime = rightTime + INTERVAL '01' SECOND. This " +
-        "changes the join's keys, so start the changed query from a new checkpoint location.")),
-    ("rightTime plus a timestampadd quantity", "timestampadd(SECOND, 1, rightTime)",
-      Some("join on leftTime BETWEEN rightTime + INTERVAL '01' SECOND AND rightTime + " +
-        "INTERVAL '01' SECOND instead of leftTime = timestampadd(SECOND, 1L, rightTime). This " +
-        "changes the join's keys, so start the changed query from a new checkpoint location.")),
-    ("rightTime", "rightTime", None),
-    ("a key the right input computes", "rightTs", None),
-    ("another column", "rightOther", None)
-  ).foreach { case (name, key, rewrite) =>
-    test(s"a join with a watermark in its keys on $name before a window runs" +
-        rewrite.map(_ => " and logs a warning").getOrElse(" without a warning")) {
-      withJoinConf {
-        val (leftInput, left) = input("left")
-        val (rightInput, right) = input("right")
-        val joined = left.join(
-          right.withColumn("rightTs", $"rightTime" + expr("INTERVAL 1 SECOND"))
-            .withColumn("rightOther", timestamp_seconds($"rightKey")),
-          expr(s"leftKey = rightKey AND leftTime = $key"))
-        val result = joined.groupBy(window($"rightTime", "10 seconds")).count()
-        val logAppender = new LogAppender("join output watermark")
-        withLogAppender(logAppender, level = Some(Level.WARN)) {
-          testStream(result)(
-            MultiAddData(leftInput, (1, 5L))(rightInput, (1, 5L)), CheckNewAnswer(),
-            MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), CheckNewAnswer())
-        }
-        val warnings = logAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
-          .filter(_.contains("of a stream-stream join is evicted by its join key"))
-        rewrite match {
-          case Some(fix) =>
-            assert(warnings.size == 1 && warnings.head.contains(
-              "The state of the right input of a stream-stream join is evicted by its join key") &&
-              warnings.head.contains("That key is above the event time rightTime") &&
-              warnings.head.contains(fix), warnings)
-          case None => assert(warnings.isEmpty, warnings)
-        }
-      }
     }
   }
 
@@ -520,9 +469,50 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
+  // A checkpoint written before SPARK-62839 has no value for its conf, which then restores true,
+  // so the join keeps reporting the watermark itself as the state watermark of an input evicted by
+  // its event time shifted forward, and a window on that time can drop joined rows as late. The
+  // check then logs a warning, once per run, and none for a new checkpoint or for a key that
+  // SPARK-62839 does not shift.
+  Seq(("rightTime + INTERVAL 1 SECOND", 1), ("timestampadd(SECOND, 1, rightTime)", 1),
+    ("rightTime", 0)
+  ).foreach { case (key, expected) =>
+    test(s"a join keyed on $key from a checkpoint that ignores the key's shift logs " +
+        s"$expected warning") {
+      withJoinConf {
+        withTempDir { checkpoint =>
+          val (leftInput, left) = input("left")
+          val (rightInput, right) = input("right")
+          val result = left.join(right, expr(s"leftKey = rightKey AND leftTime = $key"))
+            .groupBy(window($"rightTime", "10 seconds")).count()
+          val start = StartStream(checkpointLocation = checkpoint.getCanonicalPath)
+          def keyShiftWarnings(actions: StreamAction*): Int = {
+            val logAppender = new LogAppender("key shift")
+            withLogAppender(logAppender, level = Some(Level.WARN)) {
+              testStream(result)(actions: _*)
+            }
+            logAppender.loggingEvents.count(_.getMessage.getFormattedMessage.contains(
+              "This query restarted from a checkpoint written before Spark accounted for such a " +
+                "shift"))
+          }
+          assert(keyShiftWarnings(start,
+            MultiAddData(leftInput, (1, 5L))(rightInput, (1, 4L)), ProcessAllAvailable(),
+            StopStream) == 0)
+          removeLegacyConf(checkpoint,
+            SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK.key)
+          assert(keyShiftWarnings(start,
+            MultiAddData(leftInput, (2, 40L))(rightInput, (2, 39L)), ProcessAllAvailable(),
+            MultiAddData(leftInput, (3, 60L))(rightInput, (3, 59L)), ProcessAllAvailable(),
+            StopStream) == expected)
+        }
+      }
+    }
+  }
+
   // Removes the conf from the latest offset log entry, as versions without it wrote it.
-  private def removeLegacyConf(checkpoint: File): Unit = {
-    val key = SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN.key
+  private def removeLegacyConf(
+      checkpoint: File,
+      key: String = SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN.key): Unit = {
     val offsetsPath = new File(checkpoint, "offsets").getCanonicalPath
     val log = new OffsetSeqLog(spark, offsetsPath)
     val (batchId, offsets) = log.getLatest().get

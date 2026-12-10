@@ -1913,25 +1913,19 @@ Some of them are as follows.
     input by the other input's watermark. The join can emit old rows of that input, which the
     operator would drop as late. An input that has its event time only inside a struct, array or map
     column counts as having no cutoff. Add a watermark in the join keys or a time range on that
-    input, with the event time as a top-level column. With a watermark in the join keys, Spark logs
-    a warning for an input evicted by a key that the join condition writes as that input's
-    event-time column plus a positive interval or `timestampadd` quantity of a fixed length, such as
-    seconds, minutes or hours (a shift of a day or more has a fixed length only in a session time
-    zone with a fixed offset, such as UTC), when the join has another equality and the operator
-    after the join reads that event time, such as the right input of `leftKey = rightKey AND
-    leftTime = rightTime + INTERVAL 1 SECOND`. Write that equality as a range of zero width instead,
-    as in `leftKey = rightKey AND leftTime BETWEEN rightTime + INTERVAL 1 SECOND AND rightTime +
-    INTERVAL 1 SECOND`, so that the join evicts by the range, and start the changed query from a new
-    checkpoint location, as this changes the join's keys. The range needs the other equality, as a
-    stream-stream join needs one. Moving the shift to the other side of the equality can lose
-    matches instead (see Semantic Guarantees of Stream-stream Inner Joins with Watermarking). Other
-    keys, including a key column that the input computes from its event time, are not checked yet
-    (see [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). Nor is an input whose
-    event time reaches the later operator only through an operator that computes it, such as a typed
-    map or mapInPandas, through a value computed from columns of both inputs of the join, such as
-    `least(leftTime, rightTime)` or a struct of both inputs' columns, or through a stateful operator
-    that does not drop late rows by it, such as transformWithState or flatMapGroupsWithState without
-    an event-time timeout (see [SPARK-62802](https://issues.apache.org/jira/browse/SPARK-62802)).
+    input, with the event time as a top-level column. With a watermark in the join keys, the query
+    is not rejected: when the input's side of the key is its event-time column plus one constant
+    that moves it forward, the join's output watermark accounts for the shift, and other keys,
+    including a key column that the input computes from its event time, are not checked yet (see
+    [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). A query restarted from a
+    checkpoint written before Spark 4.5 keeps the earlier output watermark for such a key, so Spark
+    logs a warning for it that names the input and the key; starting the query from a new checkpoint
+    location fixes it. Nor is an input whose event time reaches the later operator only through an
+    operator that computes it, such as a typed map or mapInPandas, through a value computed from
+    columns of both inputs of the join, such as `least(leftTime, rightTime)` or a struct of both
+    inputs' columns, or through a stateful operator that does not drop late rows by it, such as
+    transformWithState or flatMapGroupsWithState without an event-time timeout (see
+    [SPARK-62802](https://issues.apache.org/jira/browse/SPARK-62802)).
   - A known workaround is to split your streaming query into multiple queries having a single stateful operation per each query,
     and ensure end-to-end exactly once per query. Ensuring end-to-end exactly once for the last query is optional.
 

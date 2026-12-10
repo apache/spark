@@ -25,19 +25,17 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{ANALYSIS_ERROR, MESSAGE, QUERY_PLAN}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, CurrentDate, CurrentTimestampLike, EqualTo, Expression, GroupingSets, Literal, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, TimestampAdd, TimestampAddInterval, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, CurrentDate, CurrentTimestampLike, EqualTo, Expression, GroupingSets, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
-import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_HOUR, MICROS_PER_MILLIS, MICROS_PER_MINUTE, MICROS_PER_SECOND}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.errors.QueryCompilationErrors.{toSQLExpr, toSQLStmt}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{GroupStateTimeout, OutputMode}
-import org.apache.spark.sql.types.{ArrayType, CalendarIntervalType, DataType, DayTimeIntervalType, MapType, StructType}
-import org.apache.spark.unsafe.types.CalendarInterval
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
 
 /**
  * Analyzes the presence of unsupported operations in a logical plan.
@@ -172,9 +170,12 @@ object UnsupportedOperationChecker extends Logging {
    * MATERIALIZED ones included. It
    * only logs a warning with `STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN`, which a
    * checkpoint written before it existed restores, or, as for the check of chained stateful
-   * operators, with `STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED` false. For an input evicted by
-   * a watermarked join key, it only logs a warning, and only when that key is the input's event
-   * time plus a positive constant, which is above it; it does not decide other keys yet.
+   * operators, with `STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED` false. It does not decide an
+   * input evicted by a watermarked join key: when that key is the input's event time plus one
+   * constant that moves it forward, the join's output watermark accounts for the shift
+   * (SPARK-62839), and other keys are not checked yet (SPARK-62766). For a query restarted from a
+   * checkpoint that keeps the join reporting the watermark itself for such a key, it logs a
+   * warning, as a later stateful operator can drop joined rows of that input as late.
    */
   def checkStreamStreamJoinOutputWatermark(plan: LogicalPlan): Unit = {
     // Only a stream-stream join can be reported, and one without an equality predicate fails in
@@ -188,40 +189,32 @@ object UnsupportedOperationChecker extends Logging {
     }
     val failWhenDetected = SQLConf.get.statefulOperatorCorrectnessCheckEnabled &&
       !SQLConf.get.getConf(SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN)
-    // One warning for each input evicted by a key above its event time, whichever operators read
-    // it, and the first input without a cutoff, which the check reports after the warnings.
-    val keyEvictedWarnings = mutable.LinkedHashSet.empty[String]
+    // The first input without a cutoff, which the check reports after the walk, and one warning
+    // for each input evicted by a shifted key whose shift the restored checkpoint ignores.
     var rejection: Option[(WithoutCutoff, Join)] = None
+    val keyShiftWarnings = mutable.LinkedHashSet.empty[String]
     plan.foreach { subPlan =>
       if (dropsLateRows(subPlan) && !failsWithMultipleEventTimeColumns(subPlan)) {
         subPlan.foreach {
           case j: Join if (j ne subPlan) && !failsWithMultipleEventTimeColumns(j) =>
             lazy val sources = eventTimeSources(subPlan, j)
-            joinInputFindings(j, sources).foreach {
-              case finding: WithoutCutoff if rejection.isEmpty => rejection = Some((finding, j))
-              case _: WithoutCutoff =>
-              // TODO(SPARK-62839): once the join's output watermark accounts for the shift of
-              //  such a key, the join no longer emits rows below it, and this warning goes.
-              // Moving the shift to the other input's side of the equality instead makes that side
-              // a backward shift of the other input's event time, which loses matches;
-              // checkStreamStreamJoinWatermarkDirection rejects that form unless this input is the
-              // null-supplying side of a left or right outer join, whose state it does not check.
-              case KeyAboveEventTime(side, key, eventTime, otherKey, bound) =>
-                keyEvictedWarnings += s"The state of the $side input of a stream-stream join is " +
-                  s"evicted by its join key ${key.sql}, as the join keys have a watermark. That " +
-                  s"key is above the event time ${eventTime.sql} of that input, so the join can " +
-                  "emit its old rows below its output watermark, and a later stateful operator " +
-                  "drops them as late. To avoid it, write that equality as a range of zero " +
-                  "width, so that the join evicts by the range instead of the key: join on " +
-                  s"${otherKey.sql} BETWEEN $bound AND $bound instead of " +
-                  s"${otherKey.sql} = ${key.sql}. This changes the join's keys, so start the " +
-                  "changed query from a new checkpoint location."
+            if (rejection.isEmpty) {
+              inputWithoutCutoff(j, sources).foreach(finding => rejection = Some((finding, j)))
+            }
+            ignoredKeyShifts(j, sources).foreach { case (side, key, eventTime) =>
+              keyShiftWarnings += s"The state of the $side input of a stream-stream join is " +
+                s"evicted by its join key ${key.sql}, which is its event time ${eventTime.sql} " +
+                "shifted forward. This query restarted from a checkpoint written before Spark " +
+                "accounted for such a shift, so the join reports the watermark, rather than the " +
+                "watermark minus the shift, as the state watermark of that input, and a later " +
+                "stateful operator can drop its joined rows as late. To fix it, start the query " +
+                "from a new checkpoint location."
             }
           case _ =>
         }
       }
     }
-    keyEvictedWarnings.foreach(warning => logWarning(log"${MDC(MESSAGE, warning)}"))
+    keyShiftWarnings.foreach(warning => logWarning(log"${MDC(MESSAGE, warning)}"))
     try {
       rejection.foreach { case (WithoutCutoff(side, subClass), join) =>
         throw new ExtendedAnalysisException(
@@ -246,35 +239,26 @@ object UnsupportedOperationChecker extends Logging {
     }
   }
 
-  private sealed trait JoinInputFinding
   // An input without a cutoff on its event time, and the subclass of
   // STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF that says how to give it one.
-  private case class WithoutCutoff(side: String, subClass: String) extends JoinInputFinding
-  // An input evicted by its join key at the watermarked position, `key`, which is its event time
-  // plus a positive constant, while the other input's key there is `otherKey`, and `key` as the
-  // bound of a range that state eviction derives a cutoff from.
-  private case class KeyAboveEventTime(
-      side: String, key: Expression, eventTime: Attribute, otherKey: Expression, bound: String)
-    extends JoinInputFinding
+  private case class WithoutCutoff(side: String, subClass: String)
 
-  // The inputs of a stream-stream join with an event time that the later operator's event times,
-  // `sources`, can come from, as eviction treats them. With a watermark in the join keys, eviction
-  // removes the rows of each input by its key at the position that
-  // [[StreamingJoinHelper.findJoinKeyOrdinalForWatermark]] finds. The check only decides that key
-  // when it is the input's event time plus a positive constant, as [[aboveEventTime]] finds it,
-  // which is [[KeyAboveEventTime]] when the later operator reads that event time; other keys are
-  // not decided yet. Otherwise, a range condition that bounds the input
-  // by the watermark of the other input gives it a cutoff, and the first input without one is
-  // [[WithoutCutoff]]. Eviction only uses a top-level event-time column, so an input whose event
-  // time is only nested in a struct, array or map has no cutoff then.
-  private def joinInputFindings(
-      join: Join, sources: => AttributeSet): Seq[JoinInputFinding] = join match {
+  // The first input of a stream-stream join with an event time that the later operator's event
+  // times, `sources`, can come from, and that has no cutoff on that event time, as eviction treats
+  // it. With a watermark in the join keys, eviction removes the rows of each input by its key at
+  // the position that [[StreamingJoinHelper.findJoinKeyOrdinalForWatermark]] finds, and the check
+  // does not decide such an input: when the key is the input's event time plus one constant, the
+  // join's output watermark is lowered by the shift (SPARK-62839), and other keys are not checked
+  // yet (SPARK-62766). Otherwise, a range condition that bounds the input by the watermark of the
+  // other input gives it a cutoff. Eviction only uses a top-level event-time column, so an input
+  // whose event time is only nested in a struct, array or map has no cutoff then.
+  private def inputWithoutCutoff(
+      join: Join, sources: => AttributeSet): Option[WithoutCutoff] = join match {
     case Join(left, right, _, condition, _) if left.isStreaming && right.isStreaming =>
-      val (evictionKeys, hasOtherEquality) = join match {
+      val evictedByKey = join match {
         case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) =>
-          (StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
-            .map(i => (leftKeys(i), rightKeys(i))), leftKeys.size > 1)
-        case _ => (None, false)
+          StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys).isDefined
+        case _ => false
       }
       // The confs of the checkpoint are restored here, so this derives cutoffs as eviction does.
       val inexactTermsAsExact =
@@ -287,64 +271,39 @@ object UnsupportedOperationChecker extends Logging {
           condition, Some(1000000), inexactTermsAsExact, seesThroughUnixTimeFunctions).isDefined
       def nestsOnly(input: LogicalPlan) = !input.output.exists(hasEventTimeCol) &&
         input.output.exists(a => nestsEventTime(a.dataType))
-      val inputs = Seq(("left", left, right, evictionKeys),
-        ("right", right, left, evictionKeys.map(_.swap)))
-      inputs.flatMap {
-        // The range of zero width that the key warning suggests replaces the equality, and a
-        // stream-stream join needs another equality, so without one the warning has no action.
-        case (side, input, _, Some((key, otherKey))) if hasOtherEquality =>
-          aboveEventTime(key, input).collect {
-            case (eventTime, bound) if sources.contains(eventTime) =>
-              KeyAboveEventTime(side, key, eventTime, otherKey, bound)
-          }
-        case _ => None
-      } ++ inputs.collectFirst {
-        case (side, input, other, None) if input.output.exists(hasEventTimeCol) &&
+      Seq(("left", left, right), ("right", right, left)).collectFirst {
+        case (side, input, other) if !evictedByKey && input.output.exists(hasEventTimeCol) &&
             !hasCutoff(input, other) && counts(input) => WithoutCutoff(side, "NO_CUTOFF")
-        case (side, input, _, None) if nestsOnly(input) && counts(input) =>
+        case (side, input, _) if !evictedByKey && nestsOnly(input) && counts(input) =>
           WithoutCutoff(side, "NESTED_EVENT_TIME")
       }
-    case _ => Nil
+    case _ => None
   }
 
-  // The event-time column of `input` that `key` is, plus a positive constant of a fixed length,
-  // as the optimizer leaves the addition of an interval or a timestampadd quantity, and the same
-  // value as a range bound. State eviction derives no cutoff from timestampadd, so the bound adds
-  // its quantity as an interval in the key's time zone, which is exact while that interval has a
-  // fixed length. Any other key is not decided.
-  private def aboveEventTime(key: Expression, input: LogicalPlan): Option[(Attribute, String)] = {
-    def eventTimeOf(e: Expression): Option[Attribute] = e match {
-      case a: Attribute => input.output.find(_.exprId == a.exprId).filter(hasEventTimeCol)
-      case _ => None
-    }
-    def isPositive(interval: Literal): Boolean = (interval.value, interval.dataType) match {
-      case (micros: Long, _: DayTimeIntervalType) => micros > 0
-      // A calendar interval with months returns early below.
-      case (c: CalendarInterval, CalendarIntervalType) =>
-        c.days >= 0 && c.microseconds >= 0 && (c.days > 0 || c.microseconds > 0)
-      case _ => false
-    }
-    // The check warns only for a shift of a fixed length. It gives no warning for a key that adds
-    // months, from whose range state eviction derives no cutoff, or whole days in a time zone whose
-    // offset changes, whose length is not fixed, nor, in any time zone, for a timestampadd quantity
-    // of a day or a longer unit (SPARK-62766).
-    if (StreamingJoinHelper.hasCalendarInterval(key)) return None
-    key match {
-      case TimestampAddInterval(time, interval: Literal, _) if isPositive(interval) =>
-        eventTimeOf(time).map(_ -> key.sql)
-      case TimestampAdd(unit, Literal(quantity: Long, _), time, timeZoneId) if quantity > 0 =>
-        val unitMicros = Map("MICROSECOND" -> 1L, "MILLISECOND" -> MICROS_PER_MILLIS,
-          "SECOND" -> MICROS_PER_SECOND, "MINUTE" -> MICROS_PER_MINUTE, "HOUR" -> MICROS_PER_HOUR)
-        val micros = Math.multiplyExact(quantity, unitMicros(unit.toUpperCase(Locale.ROOT)))
-        // Spark adds an interval of a day or more as calendar days in the time zone, unlike the
-        // elapsed time that timestampadd adds, so such a bound has a fixed length only in a time
-        // zone with a fixed offset.
-        val bound = TimestampAddInterval(time,
-          Literal(micros, DayTimeIntervalType(DayTimeIntervalType.SECOND)), timeZoneId)
-        if (StreamingJoinHelper.hasCalendarInterval(bound)) None
-        else eventTimeOf(time).map(_ -> bound.sql)
-      case _ => None
-    }
+  // The inputs of a stream-stream join, with their keys and event times, whose key at the
+  // eviction position is their event time shifted forward, as
+  // [[StreamingJoinHelper.forwardShiftOfEventTimeMicros]] finds it for the join's state watermark,
+  // when the restored checkpoint keeps the join reporting the watermark itself for them and the
+  // later operator's event times, `sources`, include that event time. With
+  // `STATEFUL_OPERATOR_ALLOW_MULTIPLE` false, later operators use the global watermark instead of
+  // the join's output watermark, so a new checkpoint would not change it, and none is reported.
+  private def ignoredKeyShifts(
+      join: Join, sources: => AttributeSet): Seq[(String, Expression, Attribute)] = join match {
+    case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, left, right, _)
+        if left.isStreaming && right.isStreaming &&
+          SQLConf.get.getConf(SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK) &&
+          SQLConf.get.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE) =>
+      StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys).toSeq.flatMap { i =>
+        Seq(("left", left, leftKeys(i)), ("right", right, rightKeys(i))).flatMap {
+          case (side, input, key) =>
+            val eventTime = key.children.collectFirst {
+              case a: Attribute => input.output.find(_.semanticEquals(a))
+            }.flatten
+            StreamingJoinHelper.forwardShiftOfEventTimeMicros(key, input.output)
+              .flatMap(_ => eventTime).filter(sources.contains).map(t => (side, key, t))
+        }
+      }
+    case _ => Nil
   }
 
   private def nestsEventTime(dataType: DataType): Boolean = dataType match {
