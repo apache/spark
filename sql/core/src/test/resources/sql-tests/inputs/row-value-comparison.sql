@@ -100,6 +100,17 @@ FROM row_values ORDER BY id;
 SELECT id, (id, 0) < (100000000000000000000, 0), (0, id) > (0, -100000000000000000000)
 FROM range(1) GROUP BY ROLLUP(id) ORDER BY id;
 
+-- An integral field is never equal to a decimal literal with a fractional part, as the orderings
+-- find, although a scalar = rounds the literal here. The comparison stays exact when a leading
+-- field is nondeterministic.
+SELECT id, (id, 0) = (1E-30BD, 0), (id, 0) <> (1E-30BD, 0), (id, 0) < (1E-30BD, 0),
+  (0, id) = (0, -1E-30BD), (id, 0) = (1.000000000000000000000000000000BD, 0), id = 1E-30BD
+FROM range(2) ORDER BY id;
+SELECT (CAST(NULL AS BIGINT), 0) = (1E-30BD, 0), (CAST(NULL AS BIGINT), 1) = (1E-30BD, 0);
+SELECT (0D, id) < (0D, 1E-30BD), (rand(0) * 0, id) < (0D, 1E-30BD),
+  (rand(0) * 0, id) >= (0D, 1E-30BD), (rand(0) * 0, id, 0) <= (0D, 0, -1E-30BD)
+FROM range(1);
+
 -- Every row value comparison coerces a pair as its ordering does, here comparing strings, so
 -- exactly one of <, = and > holds for the same rows. A scalar = compares them as timestamps.
 SET spark.sql.ansi.enabled=false;

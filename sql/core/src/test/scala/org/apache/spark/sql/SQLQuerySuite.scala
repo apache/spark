@@ -5832,6 +5832,14 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           checkToRDD = false)
         // `=` would compare these as timestamps and `<` compares them as strings; a leading pair
         // is equal only when it is under the ordering, so '2024-01-02' is less.
+        // An integral field and a fractional decimal literal are never equal, as the orderings
+        // find, and a nondeterministic leading field keeps the literal visible to coercion.
+        QueryTest.checkAnswer(
+          sql("SELECT (id, 0) = (1E-30BD, 0), (id, 0) < (1E-30BD, 0), " +
+            "(CAST(NULL AS BIGINT), 0) = (1E-30BD, 0), (rand(0) * 0, id) < (0D, 1E-30BD) " +
+            "FROM range(1)"),
+          Row(false, true, null, true) :: Nil,
+          checkToRDD = false)
         withSQLConf(
             SQLConf.ANSI_ENABLED.key -> "false",
             SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {

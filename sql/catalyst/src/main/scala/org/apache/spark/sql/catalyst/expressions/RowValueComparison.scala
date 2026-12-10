@@ -109,6 +109,10 @@ object RowValueComparison {
    * TIMESTAMP_LTZ as timestamps, but `<` compares them as strings (see
    * `StringPromotionTypeCoercion`), so `('2024-01-02', 0)` would be both equal to and less than
    * `(CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)`. Here that pair is compared as strings.
+   *
+   * Likewise, an integral field and a decimal literal with a fractional part are never equal,
+   * as the orderings find: they compare the field with the literal rounded to an integer, while
+   * `=` can coerce both to a decimal whose scale rounds the literal, so `0 = 1E-30BD` is true.
    */
   def fieldEquality(l: Expression, r: Expression): Expression = {
     val conf = SQLConf.get
@@ -116,7 +120,15 @@ object RowValueComparison {
       dataType == TimestampType || dataType.isInstanceOf[TimestampLTZNanosType]
     def asString(timestamp: Expression, stringType: StringType): Expression =
       Cast(timestamp, stringType, Option(conf.sessionLocalTimeZone))
-    if (conf.ansiEnabled || !conf.castDatetimeToString) {
+    def hasFraction(e: Expression): Boolean = e match {
+      case DecimalLiteral(v) if v != null => v != v.floor
+      case _ => false
+    }
+    def integral(e: Expression): Boolean = e.dataType.isInstanceOf[IntegralType]
+    if ((integral(l) && hasFraction(r)) || (integral(r) && hasFraction(l))) {
+      val field = if (integral(l)) l else r
+      If(IsNull(field), Literal.create(null, BooleanType), Literal.FalseLiteral)
+    } else if (conf.ansiEnabled || !conf.castDatetimeToString) {
       EqualTo(l, r)
     } else {
       (l.dataType, r.dataType) match {
@@ -152,9 +164,17 @@ object RowValueComparison {
         val leadingNondeterministic = left.init.exists(!_.deterministic) ||
           right.init.exists(!_.deterministic)
         if (leadingNondeterministic) {
-          With(left ++ right: _*) { refs =>
-            val (leftRefs, rightRefs) = refs.splitAt(left.length)
-            lexicographic(symbol, leftRefs, rightRefs)
+          // A constant field is left in place: reading it again is harmless, and type coercion
+          // compares an integral field with a decimal literal exactly only when it sees the
+          // literal (see `DecimalPrecisionTypeCoercion`).
+          val fields = left ++ right
+          def isConstant(field: Expression): Boolean = field.foldable && field.deterministic
+          With(fields.filterNot(isConstant): _*) { refs =>
+            val readOnce = refs.iterator
+            val (leftFields, rightFields) = fields
+              .map(field => if (isConstant(field)) field else readOnce.next())
+              .splitAt(left.length)
+            lexicographic(symbol, leftFields, rightFields)
           }
         } else {
           lexicographic(symbol, left, right)

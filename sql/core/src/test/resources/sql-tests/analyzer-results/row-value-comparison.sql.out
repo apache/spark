@@ -485,6 +485,31 @@ Sort [id#xL ASC NULLS FIRST], true
 
 
 -- !query
+SELECT id, (id, 0) = (1E-30BD, 0), (id, 0) <> (1E-30BD, 0), (id, 0) < (1E-30BD, 0),
+  (0, id) = (0, -1E-30BD), (id, 0) = (1.000000000000000000000000000000BD, 0), id = 1E-30BD
+FROM range(2) ORDER BY id
+-- !query analysis
+Sort [id#xL ASC NULLS FIRST], true
++- Project [id#xL, (if (isnull(id#xL)) null else false AND (0 = 0)) AS ((IF((id IS NULL), NULL, false)) AND (0 = 0))#x, NOT (if (isnull(id#xL)) null else false AND (0 = 0)) AS (NOT ((IF((id IS NULL), NULL, false)) AND (0 = 0)))#x, ((id#xL, 0) < (1E-30, 0)) AS ((id, 0) < (1E-30, 0))#x, ((0 = 0) AND if (isnull(id#xL)) null else false) AS ((0 = 0) AND (IF((id IS NULL), NULL, false)))#x, ((cast(cast(id#xL as decimal(20,0)) as decimal(38,18)) = cast(1.000000000000000000000000000000 as decimal(38,18))) AND (0 = 0)) AS ((id = 1.000000000000000000000000000000) AND (0 = 0))#x, (cast(cast(id#xL as decimal(20,0)) as decimal(38,18)) = cast(1E-30 as decimal(38,18))) AS (id = 1E-30)#x]
+   +- Range (0, 2, step=1)
+
+
+-- !query
+SELECT (CAST(NULL AS BIGINT), 0) = (1E-30BD, 0), (CAST(NULL AS BIGINT), 1) = (1E-30BD, 0)
+-- !query analysis
+Project [(if (isnull(cast(null as bigint))) null else false AND (0 = 0)) AS ((IF((CAST(NULL AS BIGINT) IS NULL), NULL, false)) AND (0 = 0))#x, (if (isnull(cast(null as bigint))) null else false AND (1 = 0)) AS ((IF((CAST(NULL AS BIGINT) IS NULL), NULL, false)) AND (1 = 0))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT (0D, id) < (0D, 1E-30BD), (rand(0) * 0, id) < (0D, 1E-30BD),
+  (rand(0) * 0, id) >= (0D, 1E-30BD), (rand(0) * 0, id, 0) <= (0D, 0, -1E-30BD)
+FROM range(1)
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
 SET spark.sql.ansi.enabled=false
 -- !query analysis
 SetCommand (spark.sql.ansi.enabled,Some(false))

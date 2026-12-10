@@ -477,6 +477,35 @@ NULL	NULL	NULL
 
 
 -- !query
+SELECT id, (id, 0) = (1E-30BD, 0), (id, 0) <> (1E-30BD, 0), (id, 0) < (1E-30BD, 0),
+  (0, id) = (0, -1E-30BD), (id, 0) = (1.000000000000000000000000000000BD, 0), id = 1E-30BD
+FROM range(2) ORDER BY id
+-- !query schema
+struct<id:bigint,((IF((id IS NULL), NULL, false)) AND (0 = 0)):boolean,(NOT ((IF((id IS NULL), NULL, false)) AND (0 = 0))):boolean,((id, 0) < (1E-30, 0)):boolean,((0 = 0) AND (IF((id IS NULL), NULL, false))):boolean,((id = 1.000000000000000000000000000000) AND (0 = 0)):boolean,(id = 1E-30):boolean>
+-- !query output
+0	false	true	true	false	false	true
+1	false	true	false	false	true	false
+
+
+-- !query
+SELECT (CAST(NULL AS BIGINT), 0) = (1E-30BD, 0), (CAST(NULL AS BIGINT), 1) = (1E-30BD, 0)
+-- !query schema
+struct<((IF((CAST(NULL AS BIGINT) IS NULL), NULL, false)) AND (0 = 0)):boolean,((IF((CAST(NULL AS BIGINT) IS NULL), NULL, false)) AND (1 = 0)):boolean>
+-- !query output
+NULL	false
+
+
+-- !query
+SELECT (0D, id) < (0D, 1E-30BD), (rand(0) * 0, id) < (0D, 1E-30BD),
+  (rand(0) * 0, id) >= (0D, 1E-30BD), (rand(0) * 0, id, 0) <= (0D, 0, -1E-30BD)
+FROM range(1)
+-- !query schema
+struct<((0.0, id) < (0.0, 1E-30)):boolean,(((rand(0) * 0), id) < (0.0, 1E-30)):boolean,(((rand(0) * 0), id) >= (0.0, 1E-30)):boolean,(((rand(0) * 0), id, 0) <= (0.0, 0, -1E-30)):boolean>
+-- !query output
+true	true	false	false
+
+
+-- !query
 SET spark.sql.ansi.enabled=false
 -- !query schema
 struct<key:string,value:string>
