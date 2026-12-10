@@ -83,8 +83,9 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  * without a normalization projection above it. FileSourceScanExec (SPARK-62526) and
  * RowDataSourceScanExec (SPARK-62528) use it when spark.sql.charVarchar.readSideInScan.enabled is
  * on, for V1 file source relations and legacy sources (TableScan, PrunedScan, PrunedFilteredScan
- * and CatalystScan). With the setting off, and for DSv2, Hive table, other V1 and external lookup
- * relations, ApplyCharTypePadding normalizes in a projection above the relation. The descriptor
+ * and CatalystScan). Hive table scans can normalize direct reads; other Hive queries get the
+ * ordinary normalization projection before optimization. With the setting off, and for DSv2,
+ * other V1 and external lookup relations, ApplyCharTypePadding adds the projection. The descriptor
  * holds no attributes, so it does not depend on the attribute IDs of the scan. It is only valid
  * for the output it was derived from, which a scan passes where the layout of its rows matters.
  *
