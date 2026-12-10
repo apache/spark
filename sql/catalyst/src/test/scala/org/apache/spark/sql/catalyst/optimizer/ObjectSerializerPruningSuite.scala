@@ -85,6 +85,30 @@ class ObjectSerializerPruningSuite extends PlanTest {
     }
   }
 
+  test("SPARK-62153: OBJECT serializer subtrees stay opaque while STRUCT siblings are pruned") {
+    val objType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false), StructField("b", StringType)))
+    val z = StructType.fromDDL("q int, r string")
+    val prunedZ = StructType.fromDDL("r string")
+    Seq(
+      new StructType().add("o", objType).add("z", z) ->
+        new StructType().add("o", objType).add("z", prunedZ),
+      new StructType().add("z", z).add("o", objType) ->
+        new StructType().add("z", prunedZ).add("o", objType),
+      new StructType().add("z1", z).add("o", objType).add("z2", z) ->
+        new StructType().add("z1", prunedZ).add("o", objType).add("z2", prunedZ)
+    ).foreach { case (s, prunedS) =>
+      val serializer = ExpressionEncoder(new StructType().add("s", s)).serializer.head
+      val pruned = ObjectSerializerPruning.pruneSerializer(serializer, prunedS)
+      assert(DataTypeUtils.sameType(pruned.dataType, prunedS))
+      val objects = pruned.collect { case c: CreateObjectValue => c }
+      assert(objects.length == 1)
+      // The OBJECT keeps its full internal layout.
+      assert(objects.head.child.dataType.asInstanceOf[StructType].fieldNames.toSeq ==
+        Seq("A", "b"))
+    }
+  }
+
   test("SPARK-26619: Prune the unused serializers from SerializeFromObject") {
     val testRelation = LocalRelation($"_1".int, $"_2".int)
     val serializerObject = CatalystSerde.serialize[(Int, Int)](

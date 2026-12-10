@@ -315,6 +315,35 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     checkAnswer(df, Row(Row(1L, "x")) :: Row(null) :: Nil)
   }
 
+  test("SPARK-62153: typed map keeps OBJECT layout when sibling STRUCT fields are pruned") {
+    val objType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false),
+      StructField("b", StringType, nullable = true)))
+    // The STRUCT sibling reuses the OBJECT field names, with different values.
+    val z = new StructType().add("A", IntegerType).add("b", StringType).add("q", IntegerType)
+    Seq(
+      new StructType().add("o", objType).add("z", z),
+      new StructType().add("z", z).add("o", objType)).foreach { s =>
+      val schema = new StructType().add("s", s)
+      val sRow = if (s.fieldNames.head == "o") {
+        Row(Row(1L, "x"), Row(7, "y", 9))
+      } else {
+        Row(Row(7, "y", 9), Row(1L, "x"))
+      }
+      val df = spark.createDataFrame(java.util.Arrays.asList(Row(sRow)), schema)
+      val mapped = df.map((r: Row) => r)(df.encoder)
+      val objectRow = Row(1L, "x")
+      // Whole value: nothing is pruned.
+      checkAnswer(mapped.select(col("s").as("t"), lit(1)), Row(sRow, 1) :: Nil)
+      // The OBJECT and one STRUCT leaf: the STRUCT sibling is pruned, the OBJECT is intact.
+      val out = mapped.select(col("s.o").as("o"), col("s.z.q").as("q"))
+      assert(out.schema("o").dataType == objType)
+      checkAnswer(out, Row(objectRow, 9) :: Nil)
+      // Only the STRUCT leaf: the whole OBJECT field is removed as before.
+      checkAnswer(mapped.select(col("s.z.b").as("b")), Row("y") :: Nil)
+    }
+  }
+
   test("SPARK-62153: pretyped OBJECT round trips with creation disabled") {
     // Built under a case-sensitive resolver; carried into a case-insensitive, creation-disabled
     // session without revalidating the analyzed type instance.

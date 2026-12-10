@@ -120,6 +120,25 @@ class LogicalPlanIntegritySuite extends PlanTest {
     assert(hasUniqueExprIdsForOutput(sameExprIdPair(structSameFields, structSameFields)).isEmpty)
   }
 
+  test("SPARK-62153: the output ExprId type diagnostic renders non-OBJECT types as before") {
+    val notNull = StructType(StructField("a", LongType, nullable = false) :: Nil)
+    val other = StructType(StructField("a", IntegerType, nullable = false) :: Nil)
+    val attr = AttributeReference("v", notNull, nullable = false)()
+    val plan = OutputTestPlan(LocalRelation(attr),
+      Seq(attr, AttributeReference("v", other, nullable = false)(attr.exprId)))
+    val msg = hasUniqueExprIdsForOutput(plan).get
+    // The former `asNullable` normalization: no NOT NULL markers in the rendered types.
+    assert(msg.contains("STRUCT<a: BIGINT>"))
+    assert(msg.contains("STRUCT<a: INT>"))
+    assert(!msg.contains("NOT NULL"))
+    // A mismatch involving OBJECT is still reported, without rebuilding the OBJECT type.
+    val objType = SqlObjectType(Array(StructField("a", LongType, nullable = false)))
+    val objAttr = AttributeReference("v", objType, nullable = false)()
+    val objPlan = OutputTestPlan(LocalRelation(objAttr),
+      Seq(objAttr, AttributeReference("v", notNull, nullable = false)(objAttr.exprId)))
+    assert(hasUniqueExprIdsForOutput(objPlan).exists(_.contains("different data types")))
+  }
+
   test("Checks if reference ExprIds are not reused when assigning a new ExprId") {
     val t = LocalRelation($"a".int, $"b".int)
     val Seq(a, b) = t.output

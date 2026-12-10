@@ -192,10 +192,20 @@ object ObjectSerializerPruning extends Rule[LogicalPlan] {
     val prunedStructTypes = collectStructType(prunedDataType, ArrayBuffer.empty[StructType])
       .iterator
 
+    // SPARK-62153: `collectStructType` does not enter OBJECT types, so the serializer of an OBJECT
+    // (a `CreateObjectValue`) is kept opaque here too. Otherwise its inner `CreateNamedStruct`
+    // would be paired with the pruned type of a later STRUCT while the node keeps reporting its
+    // declared OBJECT type. This is `transformDown` that does not descend into those subtrees.
+    def transformOutsideObjects(expr: Expression): Expression = expr match {
+      case o: CreateObjectValue => o
+      case _ => transformer.applyOrElse(expr, identity[Expression]).mapChildren(
+        transformOutsideObjects)
+    }
+
     def transformer: PartialFunction[Expression, Expression] = {
       case m: ExternalMapToCatalyst =>
-        val prunedKeyConverter = m.keyConverter.transformDown(transformer)
-        val prunedValueConverter = m.valueConverter.transformDown(transformer)
+        val prunedKeyConverter = transformOutsideObjects(m.keyConverter)
+        val prunedValueConverter = transformOutsideObjects(m.valueConverter)
 
         m.copy(keyConverter = alignNullTypeInIf(prunedKeyConverter),
           valueConverter = alignNullTypeInIf(prunedValueConverter))
@@ -205,7 +215,7 @@ object ObjectSerializerPruning extends Rule[LogicalPlan] {
         pruneNamedStruct(s, prunedType)
     }
 
-    val transformedSerializer = serializer.transformDown(transformer)
+    val transformedSerializer = transformOutsideObjects(serializer)
     val prunedSerializer = alignNullTypeInIf(transformedSerializer).asInstanceOf[NamedExpression]
 
     if (DataTypeUtils.sameType(prunedSerializer.dataType, prunedDataType)) {

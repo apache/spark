@@ -405,15 +405,16 @@ object LogicalPlanIntegrity {
           // e.g., outer references in `ExistenceJoin`.
           if (a.resolved) {
             val prevTypes = exprIds.getOrElseUpdate(a.exprId, mutable.HashSet.empty[DataType])
-            // SPARK-62153: deduplicate on the original types instead of their `asNullable`
-            // normalization. `SqlObjectType.asNullable` rebuilds the OBJECT type, which re-runs
-            // its active-resolver attribute validation, so a pretyped OBJECT schema that is
-            // already analyzed under one session could not be bound under another. The
-            // structural comparison below ignores only nullability, exactly like the previous
-            // normalization, and keeps OBJECT vs STRUCT identity plus names, order, metadata and
-            // field types.
+            // SPARK-62153: compare structurally, ignoring only nullability. `asNullable` rebuilds
+            // an OBJECT type and re-runs its active-resolver validation, so types containing an
+            // OBJECT are kept as they are. Other types keep the former `asNullable` normalization
+            // so that the diagnostic below renders as before.
             if (!prevTypes.exists(sameTypeIgnoreNullability(_, a.dataType))) {
-              prevTypes += a.dataType
+              prevTypes += (if (a.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+                a.dataType
+              } else {
+                a.dataType.asNullable
+              })
             }
           }
         }
