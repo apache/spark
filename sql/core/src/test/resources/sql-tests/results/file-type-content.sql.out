@@ -53,7 +53,7 @@ org.apache.spark.SparkRuntimeException
 -- !query
 SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 1
 -- !query schema
-struct<TRY_CAST(f AS BINARY):binary>
+struct<TRY_CAST(loadfilecontent(f) AS BINARY):binary>
 -- !query output
 NULL
 
@@ -61,7 +61,7 @@ NULL
 -- !query
 SELECT TRY_CAST(f AS STRING) FROM files WHERE id = 1
 -- !query schema
-struct<TRY_CAST(f AS STRING):string>
+struct<TRY_CAST(loadfilecontent(f) AS STRING):string>
 -- !query output
 NULL
 
@@ -84,7 +84,7 @@ org.apache.spark.SparkRuntimeException
 -- !query
 SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 2
 -- !query schema
-struct<TRY_CAST(f AS BINARY):binary>
+struct<TRY_CAST(loadfilecontent(f) AS BINARY):binary>
 -- !query output
 NULL
 
@@ -107,7 +107,7 @@ org.apache.spark.SparkRuntimeException
 -- !query
 SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 6
 -- !query schema
-struct<TRY_CAST(f AS BINARY):binary>
+struct<TRY_CAST(loadfilecontent(f) AS BINARY):binary>
 -- !query output
 NULL
 
@@ -131,7 +131,7 @@ org.apache.spark.SparkRuntimeException
 -- !query
 SELECT TRY_CAST(f AS STRING) FROM files WHERE id = 3
 -- !query schema
-struct<TRY_CAST(f AS STRING):string>
+struct<TRY_CAST(loadfilecontent(f) AS STRING):string>
 -- !query output
 NULL
 
@@ -155,7 +155,7 @@ org.apache.spark.SparkRuntimeException
 -- !query
 SELECT TRY_CAST(f AS STRING) FROM files WHERE id = 7
 -- !query schema
-struct<TRY_CAST(f AS STRING):string>
+struct<TRY_CAST(loadfilecontent(f) AS STRING):string>
 -- !query output
 NULL
 
@@ -175,7 +175,7 @@ org.apache.spark.SparkRuntimeException
 -- !query
 SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 4
 -- !query schema
-struct<TRY_CAST(f AS BINARY):binary>
+struct<TRY_CAST(loadfilecontent(f) AS BINARY):binary>
 -- !query output
 NULL
 
@@ -183,7 +183,7 @@ NULL
 -- !query
 SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS STRING) FROM files WHERE id = 5
 -- !query schema
-struct<CAST(f AS BINARY):binary,CAST(f AS STRING):string,TRY_CAST(f AS STRING):string>
+struct<CAST(loadfilecontent(f) AS BINARY):binary,CAST(loadfilecontent(f) AS STRING):string,TRY_CAST(loadfilecontent(f) AS STRING):string>
 -- !query output
 NULL	NULL	NULL
 
@@ -191,7 +191,7 @@ NULL	NULL	NULL
 -- !query
 SELECT id, CAST(f AS STRING) FROM files WHERE id = 5
 -- !query schema
-struct<id:int,CAST(f AS STRING):string>
+struct<id:int,CAST(loadfilecontent(f) AS STRING):string>
 -- !query output
 5	NULL
 
@@ -214,7 +214,7 @@ struct<id:int>
 SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS BINARY), CAST(f AS STRING COLLATE UTF8_LCASE)
 FROM files WHERE id = 5
 -- !query schema
-struct<CAST(f AS BINARY):binary,CAST(f AS STRING):string,TRY_CAST(f AS BINARY):binary,CAST(f AS STRING COLLATE UTF8_LCASE):string collate UTF8_LCASE>
+struct<CAST(loadfilecontent(f) AS BINARY):binary,CAST(loadfilecontent(f) AS STRING):string,TRY_CAST(loadfilecontent(f) AS BINARY):binary,CAST(loadfilecontent(f) AS STRING COLLATE UTF8_LCASE):string collate UTF8_LCASE>
 -- !query output
 NULL	NULL	NULL	NULL
 
@@ -222,7 +222,7 @@ NULL	NULL	NULL	NULL
 -- !query
 SELECT typeof(CAST(f AS BINARY)), typeof(CAST(f AS STRING)), typeof(f) FROM files WHERE id = 5
 -- !query schema
-struct<typeof(CAST(f AS BINARY)):string,typeof(CAST(f AS STRING)):string,typeof(f):string>
+struct<typeof(CAST(loadfilecontent(f) AS BINARY)):string,typeof(CAST(loadfilecontent(f) AS STRING)):string,typeof(f):string>
 -- !query output
 binary	string	file
 
@@ -238,8 +238,8 @@ struct<plan:string>
    +- 'UnresolvedRelation [files], [], false
 
 == Analyzed Logical Plan ==
-CAST(f AS STRING): string
-Project [cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x]
+CAST(loadfilecontent(f) AS STRING): string
+Project [cast(loadfilecontent(f#x) as string) AS CAST(loadfilecontent(f) AS STRING)#x]
 +- Filter (id#x = 1)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -266,11 +266,11 @@ Project [cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x]
                   +- OneRowRelation
 
 == Optimized Logical Plan ==
-Project [cast(loadfilecontent({"uri":"file:///no/such/dir/a.bin"}) as string) AS CAST(f AS STRING)#x]
+Project [cast(loadfilecontent({"uri":"file:///no/such/dir/a.bin"}) as string) AS CAST(loadfilecontent(f) AS STRING)#x]
 +- OneRowRelation
 
 == Physical Plan ==
-*Project [cast(loadfilecontent({"uri":"file:///no/such/dir/a.bin"}) as string) AS CAST(f AS STRING)#x]
+*Project [cast(loadfilecontent({"uri":"file:///no/such/dir/a.bin"}) as string) AS CAST(loadfilecontent(f) AS STRING)#x]
 +- *Scan OneRowRelation[]
 
 
@@ -284,8 +284,8 @@ struct<plan:string>
 +- 'UnresolvedRelation [files], [], false
 
 == Analyzed Logical Plan ==
-id: int, CAST(f AS BINARY): binary
-Project [id#x, cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x]
+id: int, CAST(loadfilecontent(f) AS BINARY): binary
+Project [id#x, cast(loadfilecontent(f#x) as binary) AS CAST(loadfilecontent(f) AS BINARY)#x]
 +- SubqueryAlias files
    +- View (`files`, [id#x, f#x])
       +- Project [cast(id#x as int) AS id#x, cast(f#x as file) AS f#x]
@@ -312,36 +312,36 @@ Project [id#x, cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x]
 
 == Optimized Logical Plan ==
 Union false, false
-:- Project [1 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/a.bin"}) AS CAST(f AS BINARY)#x]
+:- Project [1 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/a.bin"}) AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- OneRowRelation
-:- Project [2 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/b.bin","offset":5}) AS CAST(f AS BINARY)#x]
+:- Project [2 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/b.bin","offset":5}) AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- OneRowRelation
-:- Project [3 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/c.bin","size":-1}) AS CAST(f AS BINARY)#x]
+:- Project [3 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/c.bin","size":-1}) AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- OneRowRelation
-:- Project [4 AS id#x, loadfilecontent({"uri":""}) AS CAST(f AS BINARY)#x]
+:- Project [4 AS id#x, loadfilecontent({"uri":""}) AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- OneRowRelation
-:- Project [5 AS id#x, null AS CAST(f AS BINARY)#x]
+:- Project [5 AS id#x, null AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- OneRowRelation
-:- Project [6 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/d.bin","offset":0}) AS CAST(f AS BINARY)#x]
+:- Project [6 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/d.bin","offset":0}) AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- OneRowRelation
-+- Project [7 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/e.bin","offset":-1,"size":2}) AS CAST(f AS BINARY)#x]
++- Project [7 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/e.bin","offset":-1,"size":2}) AS CAST(loadfilecontent(f) AS BINARY)#x]
    +- OneRowRelation
 
 == Physical Plan ==
 *Union
-:- *Project [1 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/a.bin"}) AS CAST(f AS BINARY)#x]
+:- *Project [1 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/a.bin"}) AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- *Scan OneRowRelation[]
-:- *Project [2 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/b.bin","offset":5}) AS CAST(f AS BINARY)#x]
+:- *Project [2 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/b.bin","offset":5}) AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- *Scan OneRowRelation[]
-:- *Project [3 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/c.bin","size":-1}) AS CAST(f AS BINARY)#x]
+:- *Project [3 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/c.bin","size":-1}) AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- *Scan OneRowRelation[]
-:- *Project [4 AS id#x, loadfilecontent({"uri":""}) AS CAST(f AS BINARY)#x]
+:- *Project [4 AS id#x, loadfilecontent({"uri":""}) AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- *Scan OneRowRelation[]
-:- *Project [5 AS id#x, null AS CAST(f AS BINARY)#x]
+:- *Project [5 AS id#x, null AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- *Scan OneRowRelation[]
-:- *Project [6 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/d.bin","offset":0}) AS CAST(f AS BINARY)#x]
+:- *Project [6 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/d.bin","offset":0}) AS CAST(loadfilecontent(f) AS BINARY)#x]
 :  +- *Scan OneRowRelation[]
-+- *Project [7 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/e.bin","offset":-1,"size":2}) AS CAST(f AS BINARY)#x]
++- *Project [7 AS id#x, loadfilecontent({"uri":"file:///no/such/dir/e.bin","offset":-1,"size":2}) AS CAST(loadfilecontent(f) AS BINARY)#x]
    +- *Scan OneRowRelation[]
 
 

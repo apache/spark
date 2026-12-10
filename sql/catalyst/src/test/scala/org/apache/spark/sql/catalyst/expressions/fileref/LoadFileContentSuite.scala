@@ -64,8 +64,8 @@ class LoadFileContentSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(load(true).foldable === false)
     assert(load(true).deterministic)
     assert(load(false).foldable === false)
-    // A failed read gives NULL only if the expression may not fail.
-    assert(!LoadFileContent(BoundReference(0, FileType(), nullable = false), true).nullable)
+    // Always nullable, whatever the child and the flag are.
+    assert(LoadFileContent(BoundReference(0, FileType(), nullable = false), true).nullable)
     assert(LoadFileContent(BoundReference(0, FileType(), nullable = false), false).nullable)
     assert(load(true).nullable)
     // A literal child does not make it foldable: the file must not be read while planning.
@@ -84,9 +84,9 @@ class LoadFileContentSuite extends SparkFunSuite with ExpressionEvalHelper {
       .isFailure)
   }
 
-  test("sql shows the child only and toString shows the read") {
+  test("sql and toString show the read") {
     val expr = load(true)
-    assert(expr.sql === fileRef.sql)
+    assert(expr.sql === s"loadfilecontent(${fileRef.sql})")
     assert(expr.toString === s"loadfilecontent(${fileRef.toString})")
   }
 

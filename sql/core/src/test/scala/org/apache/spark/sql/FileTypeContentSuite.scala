@@ -359,20 +359,20 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("the read shows in the plan, and not in the name of the column") {
+  test("the read shows in the plan and in the name of the column") {
     withTempDir { dir =>
       withFilesView((1, ref(writeFile(dir, "a.txt", digits)))) {
         val df = sql("SELECT CAST(f AS STRING), CAST(f AS BINARY), TRY_CAST(f AS STRING) " +
           "FROM files")
         assert(df.columns.toSeq ===
-          Seq("CAST(f AS STRING)", "CAST(f AS BINARY)", "TRY_CAST(f AS STRING)"))
-        // The name of the column hides the read, and the plan shows it.
+          Seq("CAST(loadfilecontent(f) AS STRING)", "CAST(loadfilecontent(f) AS BINARY)",
+            "TRY_CAST(loadfilecontent(f) AS STRING)"))
         assert(df.queryExecution.explainString(ExtendedMode)
           .contains("cast(loadfilecontent(f#"))
         assert(df.queryExecution.analyzed.expressions
           .exists(_.exists(_.isInstanceOf[LoadFileContent])))
         val c = spark.table("files").select(col("f").cast("string"))
-        assert(c.columns.toSeq === Seq("CAST(f AS STRING)"))
+        assert(c.columns.toSeq === Seq("CAST(loadfilecontent(f) AS STRING)"))
       }
     }
   }
@@ -913,7 +913,8 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
                   assert(rows(1).getAs[Array[Byte]](1) === utf8("234"))
                   assert(rows(1).getAs[Array[Byte]](2) === utf8("234"))
                   val named = sql("SELECT CAST(f AS STRING), CAST(f AS BINARY) FROM files")
-                  assert(named.columns.toSeq === Seq("CAST(f AS STRING)", "CAST(f AS BINARY)"))
+                  assert(named.columns.toSeq === Seq("CAST(loadfilecontent(f) AS STRING)",
+                    "CAST(loadfilecontent(f) AS BINARY)"))
                 }
               }
             }

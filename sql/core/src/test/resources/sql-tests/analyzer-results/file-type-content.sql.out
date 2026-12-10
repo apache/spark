@@ -53,7 +53,7 @@ SELECT 7 AS id, CAST(named_struct('uri', 'file:///no/such/dir/e.bin', 'offset', 
 -- !query
 SELECT CAST(f AS BINARY) FROM files WHERE id = 1
 -- !query analysis
-Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x]
+Project [cast(loadfilecontent(f#x) as binary) AS CAST(loadfilecontent(f) AS BINARY)#x]
 +- Filter (id#x = 1)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -83,7 +83,7 @@ Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x]
 -- !query
 SELECT CAST(f AS STRING) FROM files WHERE id = 1
 -- !query analysis
-Project [cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x]
+Project [cast(loadfilecontent(f#x) as string) AS CAST(loadfilecontent(f) AS STRING)#x]
 +- Filter (id#x = 1)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -113,7 +113,7 @@ Project [cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x]
 -- !query
 SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 1
 -- !query analysis
-Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(f AS BINARY)#x]
+Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(loadfilecontent(f) AS BINARY)#x]
 +- Filter (id#x = 1)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -143,7 +143,7 @@ Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(f AS BINARY)#x]
 -- !query
 SELECT TRY_CAST(f AS STRING) FROM files WHERE id = 1
 -- !query analysis
-Project [try_cast(loadfilecontent(f#x) as string) AS TRY_CAST(f AS STRING)#x]
+Project [try_cast(loadfilecontent(f#x) as string) AS TRY_CAST(loadfilecontent(f) AS STRING)#x]
 +- Filter (id#x = 1)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -173,7 +173,7 @@ Project [try_cast(loadfilecontent(f#x) as string) AS TRY_CAST(f AS STRING)#x]
 -- !query
 SELECT CAST(f AS BINARY) FROM files WHERE id = 2
 -- !query analysis
-Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x]
+Project [cast(loadfilecontent(f#x) as binary) AS CAST(loadfilecontent(f) AS BINARY)#x]
 +- Filter (id#x = 2)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -203,7 +203,7 @@ Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x]
 -- !query
 SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 2
 -- !query analysis
-Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(f AS BINARY)#x]
+Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(loadfilecontent(f) AS BINARY)#x]
 +- Filter (id#x = 2)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -233,7 +233,7 @@ Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(f AS BINARY)#x]
 -- !query
 SELECT CAST(f AS BINARY) FROM files WHERE id = 6
 -- !query analysis
-Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x]
+Project [cast(loadfilecontent(f#x) as binary) AS CAST(loadfilecontent(f) AS BINARY)#x]
 +- Filter (id#x = 6)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -263,7 +263,7 @@ Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x]
 -- !query
 SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 6
 -- !query analysis
-Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(f AS BINARY)#x]
+Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(loadfilecontent(f) AS BINARY)#x]
 +- Filter (id#x = 6)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -293,7 +293,7 @@ Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(f AS BINARY)#x]
 -- !query
 SELECT CAST(f AS STRING) FROM files WHERE id = 3
 -- !query analysis
-Project [cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x]
+Project [cast(loadfilecontent(f#x) as string) AS CAST(loadfilecontent(f) AS STRING)#x]
 +- Filter (id#x = 3)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -323,7 +323,7 @@ Project [cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x]
 -- !query
 SELECT TRY_CAST(f AS STRING) FROM files WHERE id = 3
 -- !query analysis
-Project [try_cast(loadfilecontent(f#x) as string) AS TRY_CAST(f AS STRING)#x]
+Project [try_cast(loadfilecontent(f#x) as string) AS TRY_CAST(loadfilecontent(f) AS STRING)#x]
 +- Filter (id#x = 3)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -353,7 +353,7 @@ Project [try_cast(loadfilecontent(f#x) as string) AS TRY_CAST(f AS STRING)#x]
 -- !query
 SELECT CAST(f AS STRING) FROM files WHERE id = 7
 -- !query analysis
-Project [cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x]
+Project [cast(loadfilecontent(f#x) as string) AS CAST(loadfilecontent(f) AS STRING)#x]
 +- Filter (id#x = 7)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -383,7 +383,7 @@ Project [cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x]
 -- !query
 SELECT TRY_CAST(f AS STRING) FROM files WHERE id = 7
 -- !query analysis
-Project [try_cast(loadfilecontent(f#x) as string) AS TRY_CAST(f AS STRING)#x]
+Project [try_cast(loadfilecontent(f#x) as string) AS TRY_CAST(loadfilecontent(f) AS STRING)#x]
 +- Filter (id#x = 7)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -413,7 +413,7 @@ Project [try_cast(loadfilecontent(f#x) as string) AS TRY_CAST(f AS STRING)#x]
 -- !query
 SELECT CAST(f AS BINARY) FROM files WHERE id = 4
 -- !query analysis
-Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x]
+Project [cast(loadfilecontent(f#x) as binary) AS CAST(loadfilecontent(f) AS BINARY)#x]
 +- Filter (id#x = 4)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -443,7 +443,7 @@ Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x]
 -- !query
 SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 4
 -- !query analysis
-Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(f AS BINARY)#x]
+Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(loadfilecontent(f) AS BINARY)#x]
 +- Filter (id#x = 4)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -473,7 +473,7 @@ Project [try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(f AS BINARY)#x]
 -- !query
 SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS STRING) FROM files WHERE id = 5
 -- !query analysis
-Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x, cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x, try_cast(loadfilecontent(f#x) as string) AS TRY_CAST(f AS STRING)#x]
+Project [cast(loadfilecontent(f#x) as binary) AS CAST(loadfilecontent(f) AS BINARY)#x, cast(loadfilecontent(f#x) as string) AS CAST(loadfilecontent(f) AS STRING)#x, try_cast(loadfilecontent(f#x) as string) AS TRY_CAST(loadfilecontent(f) AS STRING)#x]
 +- Filter (id#x = 5)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -503,7 +503,7 @@ Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x, cast(loadf
 -- !query
 SELECT id, CAST(f AS STRING) FROM files WHERE id = 5
 -- !query analysis
-Project [id#x, cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x]
+Project [id#x, cast(loadfilecontent(f#x) as string) AS CAST(loadfilecontent(f) AS STRING)#x]
 +- Filter (id#x = 5)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -566,7 +566,7 @@ Sort [id#x ASC NULLS FIRST], true
 SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS BINARY), CAST(f AS STRING COLLATE UTF8_LCASE)
 FROM files WHERE id = 5
 -- !query analysis
-Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x, cast(loadfilecontent(f#x) as string) AS CAST(f AS STRING)#x, try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(f AS BINARY)#x, cast(loadfilecontent(f#x) as string collate UTF8_LCASE) AS CAST(f AS STRING COLLATE UTF8_LCASE)#x]
+Project [cast(loadfilecontent(f#x) as binary) AS CAST(loadfilecontent(f) AS BINARY)#x, cast(loadfilecontent(f#x) as string) AS CAST(loadfilecontent(f) AS STRING)#x, try_cast(loadfilecontent(f#x) as binary) AS TRY_CAST(loadfilecontent(f) AS BINARY)#x, cast(loadfilecontent(f#x) as string collate UTF8_LCASE) AS CAST(loadfilecontent(f) AS STRING COLLATE UTF8_LCASE)#x]
 +- Filter (id#x = 5)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -596,7 +596,7 @@ Project [cast(loadfilecontent(f#x) as binary) AS CAST(f AS BINARY)#x, cast(loadf
 -- !query
 SELECT typeof(CAST(f AS BINARY)), typeof(CAST(f AS STRING)), typeof(f) FROM files WHERE id = 5
 -- !query analysis
-Project [typeof(cast(loadfilecontent(f#x) as binary)) AS typeof(CAST(f AS BINARY))#x, typeof(cast(loadfilecontent(f#x) as string)) AS typeof(CAST(f AS STRING))#x, typeof(f#x) AS typeof(f)#x]
+Project [typeof(cast(loadfilecontent(f#x) as binary)) AS typeof(CAST(loadfilecontent(f) AS BINARY))#x, typeof(cast(loadfilecontent(f#x) as string)) AS typeof(CAST(loadfilecontent(f) AS STRING))#x, typeof(f#x) AS typeof(f)#x]
 +- Filter (id#x = 5)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])

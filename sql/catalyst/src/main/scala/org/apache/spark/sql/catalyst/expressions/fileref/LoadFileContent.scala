@@ -76,7 +76,8 @@ case class LoadFileContent(
 
   override def dataType: DataType = BinaryType
 
-  override def nullable: Boolean = child.nullable || !failOnError
+  // Always nullable, whatever the child and `failOnError` are, as the plan does not depend on them.
+  override def nullable: Boolean = true
 
   // Not foldable, as the result depends on a file that can change, and a file must not be read
   // while the query is planned.
@@ -91,10 +92,7 @@ case class LoadFileContent(
 
   final override val nodePatterns: Seq[TreePattern] = Seq(LOAD_FILE_CONTENT)
 
-  // The expression is an implementation detail of a cast, so that it does not show in the name of
-  // a column, such as `CAST(c AS STRING)`. Plans show it, as it reads files.
-  override def sql: String = child.sql
-
+  // The name of a column shows the read, such as `CAST(loadfilecontent(c) AS STRING)`.
   override def prettyName: String = "loadfilecontent"
 
   // Without the flag and the broadcast, which are noise in a plan.
