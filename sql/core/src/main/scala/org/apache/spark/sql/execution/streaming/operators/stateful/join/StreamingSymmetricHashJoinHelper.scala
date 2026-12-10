@@ -23,7 +23,7 @@ import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ZippedPartitionsBaseRDD, ZippedPartitionsPartition}
 import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, Literal, NamedExpression, PredicateHelper, TimestampAddInterval}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, Literal, PredicateHelper, TimestampAddInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -170,7 +170,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
       allowMultipleEventTimeColumns: Boolean,
-      inexactTermsAsExact: Boolean): (Option[Long], Option[Long]) = {
+      inexactTermsAsExact: Boolean,
+      seesThroughUnixTimeFunctions: Boolean): (Option[Long], Option[Long]) = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -198,7 +199,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
           condition,
           eventTimeWatermarkForEviction,
-          inexactTermsAsExact)
+          inexactTermsAsExact,
+          seesThroughUnixTimeFunctions)
       } else {
         None
       }
@@ -220,7 +222,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       eventTimeWatermarkForEviction: Option[Long],
       eventTimeWatermarkForLateEvents: Option[Long],
       useFirstEventTimeColumn: Boolean,
-      inexactTermsAsExact: Boolean): JoinStateWatermarkPredicates = {
+      inexactTermsAsExact: Boolean,
+      seesThroughUnixTimeFunctions: Boolean): JoinStateWatermarkPredicates = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -274,7 +277,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
           condition,
           eventTimeWatermarkForEviction,
-          inexactTermsAsExact)
+          inexactTermsAsExact,
+          seesThroughUnixTimeFunctions)
         // A row can pass late-input filtering but already be eligible for eviction in this batch.
         // When the previous join-derived state cutoff is ahead of the late-input watermark, a new
         // row can fall at or below that cutoff. V4 must scan from the beginning to find such rows.
@@ -284,7 +288,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
             condition,
             eventTimeWatermarkForLateEvents,
-            inexactTermsAsExact).filter(_ <= lateWatermark)
+            inexactTermsAsExact,
+            seesThroughUnixTimeFunctions).filter(_ <= lateWatermark)
         }
         val inputAttributeWithWatermark = oneSideInputAttributes.find(_.metadata.contains(delayKey))
         val expr = watermarkExpression(inputAttributeWithWatermark, stateValueWatermark)
@@ -382,9 +387,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       }.flatMap { conjunct =>
         // These conjuncts shift a column only by literal intervals without months, add whole
         // days only in a zone with a fixed offset, where a day is 24 hours, and cast only from
-        // TIMESTAMP to TIMESTAMP, so the earlier counting is exact for them.
+        // TIMESTAMP to TIMESTAMP, so the earlier counting is exact for them. They go through
+        // no unix time function.
         StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(right)),
-          AttributeSet(Seq(left)), Some(conjunct), Some(watermark), inexactTermsAsExact = true)
+          AttributeSet(Seq(left)), Some(conjunct), Some(watermark), inexactTermsAsExact = true,
+          seesThroughUnixTimeFunctions = false)
       }.maxOption
       expr <- watermarkExpression(Some(right), Some(cutoff))
     } yield expr
@@ -394,25 +401,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
 
   private[join] def findJoinKeyOrdinalForWatermark(
       leftKeys: Seq[Expression],
-      rightKeys: Seq[Expression]): Option[Int] = {
-    // Join keys of both sides generate rows of the same fields, that is, same sequence of data
-    // types. If one side (say left side) has a column (say timestamp) that has a watermark on it,
-    // then it will never consider joining keys that are < state key watermark (i.e. event time
-    // watermark). On the other side (i.e. right side), even if there is no watermark defined,
-    // there has to be an equivalent column (i.e., timestamp). And any right side data that has the
-    // timestamp < watermark will not match will not match with left side data, as the left side get
-    // filtered with the explicitly defined watermark. So, the watermark in timestamp column in
-    // left side keys effectively causes the timestamp on the right side to have a watermark.
-    // We will use the ordinal of the left timestamp in the left keys to find the corresponding
-    // right timestamp in the right keys.
-    leftKeys.zipWithIndex.collectFirst {
-      case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
-    } orElse {
-      rightKeys.zipWithIndex.collectFirst {
-        case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
-      }
-    }
-  }
+      rightKeys: Seq[Expression]): Option[Int] =
+    StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
 
   /**
    * A custom RDD that allows partitions to be "zipped" together, while ensuring the tasks'

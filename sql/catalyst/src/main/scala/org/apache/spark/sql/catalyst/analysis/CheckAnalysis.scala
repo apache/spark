@@ -509,6 +509,22 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           errorClass = "UNSUPPORTED_FEATURE.OVERWRITE_BY_SUBQUERY",
           messageParameters = Map.empty)
 
+      case i: InsertIntoSuppliedRelation
+          if i.replaceWhere.exists(_.exists(_.isInstanceOf[SubqueryExpression])) =>
+        i.replaceWhere.get.failAnalysis(
+          errorClass = "UNSUPPORTED_FEATURE.OVERWRITE_BY_SUBQUERY",
+          messageParameters = Map.empty)
+
+      case i: InsertIntoSuppliedRelation
+          if i.replaceWhere.exists(c => c.resolved && c.dataType != BooleanType) =>
+        val condition = i.replaceWhere.get
+        condition.failAnalysis(
+          errorClass = "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN",
+          messageParameters = Map(
+            "sqlExpr" -> toSQLExpr(condition),
+            "filter" -> toSQLExpr(condition),
+            "type" -> toSQLType(condition.dataType)))
+
       case p: PlanWithUnresolvedIdentifier if !p.identifierExpr.resolved =>
         p.identifierExpr.failAnalysis(
           errorClass = "NOT_A_CONSTANT_STRING.NOT_CONSTANT",
@@ -675,6 +691,13 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           case agg @ AggregateExpression(listAgg: ListAgg, _, _, _, _)
             if agg.isDistinct && listAgg.hasDistinctOrderAmbiguity =>
               listAgg.throwDistinctOrderError()
+
+          // Like GAP FILL, INTERPOLATE rejects every streaming input, also a window per
+          // micro-batch, because the rows around a value can arrive in a later batch.
+          case w @ WindowExpression(f: InterpolateFunction, _)
+              if operator.children.exists(_.isStreaming) =>
+            throw QueryCompilationErrors.interpolateStreamingNotSupportedError(
+              f.prettyName, w.origin)
 
           case w: WindowExpression =>
             WindowResolution.validateResolvedWindowExpression(w)

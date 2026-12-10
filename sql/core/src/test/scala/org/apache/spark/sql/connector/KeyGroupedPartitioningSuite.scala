@@ -6778,6 +6778,38 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62742: a bucket transform does not reduce onto a days transform") {
+    // One position on each side, over the same join key: `bucket(4, ts)` against `days(ts)`. A
+    // bucket function implements only the bucket overload of `ReducibleFunction`, so there is no
+    // reducer: the pair cannot be planned as a storage-partitioned join, and the join shuffles.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("ts", TimestampType), Column.create("v", LongType)),
+        Array(bucket(4, "ts")))
+      sql("INSERT INTO testcat.ns.l VALUES " +
+        "(cast('2020-01-01 00:00:00' as timestamp), 10), " +
+        "(cast('2020-01-02 00:00:00' as timestamp), 20)")
+      createTable("r", Array(Column.create("ts", TimestampType), Column.create("w", LongType)),
+        Array(days("ts")))
+      sql("INSERT INTO testcat.ns.r VALUES " +
+        "(cast('2020-01-01 00:00:00' as timestamp), 100), " +
+        "(cast('2020-01-03 00:00:00' as timestamp), 300)")
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        val df = sql("SELECT l.ts, l.v, r.w FROM testcat.ns.l l JOIN testcat.ns.r r ON l.ts = r.ts")
+        checkAnswer(df, Seq(Row(Timestamp.valueOf("2020-01-01 00:00:00"), 10L, 100L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).size === 2,
+          s"no reducer pairs the bucket with the days transform, so the join shuffles:\n$plan")
+        assert(collectAllGroupPartitions(plan).isEmpty,
+          s"no pair is planned on the two layouts:\n$plan")
+      }
+    }
+  }
+
   test("SPARK-44647: test join key is the second cluster key") {
     val table1 = "tab1e1"
     val table2 = "table2"

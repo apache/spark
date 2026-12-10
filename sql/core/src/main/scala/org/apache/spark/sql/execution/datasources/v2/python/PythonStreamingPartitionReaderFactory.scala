@@ -61,7 +61,7 @@ class PythonStreamingPartitionReaderFactory(
 
     new PartitionReader[InternalRow] {
 
-      private[this] val metrics: Map[String, SQLMetric] = PythonCustomMetric.pythonMetrics
+      private[this] val metrics: Map[String, SQLMetric] = PythonCustomMetric.newPythonMetrics()
 
       private val outputIter = if (cachedBlock.isEmpty) {
         // Evaluate the python read UDF if the partition is not cached as block.
