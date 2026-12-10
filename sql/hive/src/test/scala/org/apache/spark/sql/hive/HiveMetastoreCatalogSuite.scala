@@ -350,7 +350,12 @@ class DataSourceWithHiveMetastoreCatalogSuite
       val partitionLikeDir = s"$baseDir/dt=20191113"
       spark.range(3).selectExpr("id").write.parquet(partitionLikeDir)
       withTable("non_partition_table") {
-        withSQLConf(HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true") {
+        // In the dual run of the analyzers, which is enabled in tests, the single-pass analyzer
+        // does not convert the table after the conversion fails in the fixed-point analyzer, so
+        // the dual run throws `FIXED_POINT_FAILED_SINGLE_PASS_SUCCEEDED` instead of this error.
+        withSQLConf(
+          HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           spark.sql(
             s"""
                |CREATE TABLE non_partition_table (id bigint)
