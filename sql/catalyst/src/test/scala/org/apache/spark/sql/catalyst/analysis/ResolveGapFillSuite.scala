@@ -640,9 +640,13 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
     val ints = ArrayType(IntegerType, containsNull = false)
     val intMap = MapType(StringType, IntegerType, valueContainsNull = false)
     val struct = new StructType().add("x", IntegerType, nullable = false)
+    val pair = struct.add("y", IntegerType, nullable = false)
+    val pairWithNullX =
+      new StructType().add("x", IntegerType).add("y", IntegerType, nullable = false)
     val input = LocalRelation($"ts".timestampNTZ, AttributeReference("a", ints)(),
       AttributeReference("m", intMap)(), AttributeReference("s", struct)(),
-      AttributeReference("b", ints)(), AttributeReference("t", struct)())
+      AttributeReference("b", ints)(), AttributeReference("t", struct)(),
+      AttributeReference("u", pair)())
     val values = Seq(
       Literal.create(Seq(null), ints.asNullable),
       Literal.create(Map("k" -> null), intMap.asNullable),
@@ -650,8 +654,10 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
       // A value type that allows no NULL inside keeps the column type, also when a field name has
       // another letter case.
       Literal.create(Seq(1), ints),
-      Literal.create(Row(1), new StructType().add("X", IntegerType, nullable = false)))
-    val fill = Seq("a", "m", "s", "b", "t").zip(values).map { case (column, value) =>
+      Literal.create(Row(1), new StructType().add("X", IntegerType, nullable = false)),
+      // A value that can hold a NULL in one field makes only that field of the column nullable.
+      Literal.create(Row(null, 2), pairWithNullX))
+    val fill = Seq("a", "m", "s", "b", "t", "u").zip(values).map { case (column, value) =>
       GapFillColumn(UnresolvedAttribute(column), GapFillMethod.Constant(value))
     }
     val plan = unresolved(input).copy(fillColumns = fill)
@@ -659,7 +665,8 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
     val later = plan.copy(fillColumns = fill.zip(values).map { case (column, value) =>
       column.copy(method = GapFillMethod.Constant(If(IsNull(CurrentDate()), value, value)))
     })
-    val types = Seq(ints.asNullable, intMap.asNullable, struct.asNullable, ints, struct)
+    val types =
+      Seq(ints.asNullable, intMap.asNullable, struct.asNullable, ints, struct, pairWithNullX)
     Seq("true", "false").foreach { ansi =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
         val constants = values.zip(types).map { case (value, dataType) =>

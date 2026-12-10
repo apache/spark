@@ -309,13 +309,9 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
       }
       // The implicit cast does not look at the nullability inside a type, so the value type can
       // allow a NULL inside an ARRAY, MAP or STRUCT where the column type allows none. Then the
-      // value gets the column type with NULL allowed at every level, and so does its new column.
-      val dataType =
-        if (DataType.equalsIgnoreNameAndCompatibleNullability(c.dataType, targetType)) {
-          column.dataType
-        } else {
-          column.dataType.asNullable
-        }
+      // value gets the column type with NULL allowed at each level where the column type or the
+      // value allows it, as a UNION merges its inputs, and so does its new column.
+      val dataType = allowNullsOf(column.dataType, c.dataType)
       // The cast is checked too, as CONSTANT 'today' on a DATE column reads the current date.
       if (evaluatedByOptimizer(checked)) {
         // The optimizer turns the value into a literal of the value's own type, so the value gets
@@ -329,6 +325,29 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
         value.dataType, column.name, column.dataType)
     }
   }
+
+  /**
+   * Returns `columnType` with NULL allowed at each level where `columnType` or `valueType` allows
+   * it. The two types are the same apart from the nullability inside them, the field names and a
+   * CHAR or VARCHAR in `columnType`, so every other part keeps `columnType`.
+   */
+  private def allowNullsOf(columnType: DataType, valueType: DataType): DataType =
+    (columnType, valueType) match {
+      case (ArrayType(columnElement, columnNull), ArrayType(valueElement, valueNull)) =>
+        ArrayType(allowNullsOf(columnElement, valueElement), columnNull || valueNull)
+      case (MapType(columnKey, columnValue, columnNull),
+          MapType(valueKey, valueValue, valueNull)) =>
+        MapType(allowNullsOf(columnKey, valueKey), allowNullsOf(columnValue, valueValue),
+          columnNull || valueNull)
+      case (StructType(columnFields), StructType(valueFields))
+          if columnFields.length == valueFields.length =>
+        StructType(columnFields.zip(valueFields).map { case (columnField, valueField) =>
+          columnField.copy(
+            dataType = allowNullsOf(columnField.dataType, valueField.dataType),
+            nullable = columnField.nullable || valueField.nullable)
+        })
+      case _ => columnType
+    }
 
   private def intervalValue(clause: String, expr: Expression)(
       toLiteral: Expression => Literal): Expression =
