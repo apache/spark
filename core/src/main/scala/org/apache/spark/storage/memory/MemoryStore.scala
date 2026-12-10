@@ -979,15 +979,23 @@ private[storage] class PartiallySerializedBlock[T](
 
   // If the task does not fully consume `valuesIterator` or otherwise fails to consume or dispose of
   // this PartiallySerializedBlock then we risk leaking of direct buffers, so we use a task
-  // completion listener here in order to ensure that `unrolled.dispose()` is called at least once.
-  // The dispose() method is idempotent, so it's safe to call it unconditionally.
+  // completion listener here in order to ensure that the buffers are freed at least once.
+  // Disposing is idempotent, so it is safe even after the block was consumed.
   Option(TaskContext.get()).foreach { taskContext =>
     taskContext.addTaskCompletionListener[Unit] { _ =>
       // When a task completes, its unroll memory will automatically be freed. Thus we do not call
       // releaseUnrollMemoryForThisTask() here because we want to avoid double-freeing.
-      // Once discard() has freed the buffers, evaluating unrolledBuffer would allocate again.
+      // Once discard() has freed the buffers, evaluating unrolledBuffer would allocate again. It
+      // would also allocate if the block was never consumed, and fail if an earlier
+      // toChunkedByteBuffer() failed, so free the chunks directly as discard() does.
       if (!discarded) {
-        unrolledBuffer.dispose()
+        // Detach the sink first, so that a codec thread cannot write to the freed buffers.
+        redirectableOutputStream.setOutputStream(OutputStream.nullOutputStream())
+        if (unrolledBufferCreated) {
+          unrolledBuffer.dispose()
+        } else {
+          bbos.dispose()
+        }
       }
     }
   }

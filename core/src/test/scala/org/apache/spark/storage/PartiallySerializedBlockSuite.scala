@@ -194,10 +194,33 @@ class PartiallySerializedBlockSuite
   test("buffers are deallocated in a TaskCompletionListener") {
     try {
       TaskContext.setTaskContext(TaskContext.empty())
-      val partiallySerializedBlock = partiallyUnroll((1 to 10).iterator, 2)
+      partiallyUnroll((1 to 10).iterator, 2)
       TaskContext.get().asInstanceOf[TaskContextImpl].markTaskCompleted(None)
-      Mockito.verify(partiallySerializedBlock.getUnrolledChunkedByteBuffer).dispose()
+      // A block that was never consumed frees its chunks without building the trimmed buffer,
+      // which allocates.
+      Mockito.verify(lastBbos).dispose()
+      Mockito.verify(lastBbos, Mockito.never()).toChunkedByteBuffer
       Mockito.verifyNoMoreInteractions(memoryStore)
+    } finally {
+      TaskContext.unset()
+    }
+  }
+
+  test("SPARK-62048: the TaskCompletionListener frees the chunks after " +
+    "toChunkedByteBuffer() failed") {
+    try {
+      TaskContext.setTaskContext(TaskContext.empty())
+      val partiallySerializedBlock = partiallyUnroll((1 to 10).iterator, 2)
+      // Stub the conversion to fail, like an allocation failure while copying the last chunk. The
+      // real dispose() under test still runs on the spy.
+      Mockito.doThrow(new OutOfMemoryError("direct memory")).when(lastBbos).toChunkedByteBuffer
+      intercept[OutOfMemoryError] {
+        partiallySerializedBlock.getUnrolledChunkedByteBuffer
+      }
+      // The listener must not evaluate the buffer again, which would throw again.
+      TaskContext.get().asInstanceOf[TaskContextImpl].markTaskCompleted(None)
+      Mockito.verify(lastBbos).dispose()
+      Mockito.verify(lastBbos, Mockito.times(1)).toChunkedByteBuffer
     } finally {
       TaskContext.unset()
     }
