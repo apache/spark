@@ -18,7 +18,7 @@
 package org.apache.spark.sql
 
 import org.apache.spark.SparkRuntimeException
-import org.apache.spark.sql.catalyst.expressions.{Exists, SubExprUtils}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Exists, SubExprUtils}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.test.SharedSparkSession
@@ -214,9 +214,8 @@ class DataFrameSubquerySuite extends SharedSparkSession {
 
   test("EXISTS predicate subquery over a select of an aggregation") {
     // The outer reference `dept.outer() * 10` equals the expression that the aggregation computes
-    // as k, which the select passes through, so it is pointed at k. The subquery must then also
-    // record k as an outer attribute, so that column pruning keeps k for the final select, which
-    // does not select it.
+    // as k, which the select passes through, but stays as written, because the select also passes
+    // through dept, so column pruning can drop k for the final select, which does not select it.
     val data = Seq((1, 10), (1, 20), (2, 30), (3, 40)).toDF("dept", "v")
     val s = Seq(10, 20).toDF("x")
     def query(r: Column): DataFrame =
@@ -229,6 +228,7 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     val df = query($"cnt" > 1)
     checkAnswer(df, Row(1) :: Row(2) :: Nil)
     val exists = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+    assert(exists.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("dept"))
     assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
   }
 
