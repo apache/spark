@@ -1237,6 +1237,16 @@ case class KeyedPartitioning(
       // drops that position where another expression maps. Project onto the positions either
       // form covers instead.
       val joinKeyPositions = result.keyPositions.map(_.nonEmpty).zipWithIndex.filter(_._1).map(_._2)
+      // No position covers a cluster key, so there is nothing to project onto. Projecting onto
+      // none would coalesce every partition into one, which is never the answer, and it is the
+      // same refusal `EnsureRequirements.resolveKeyedPartitioning` makes for its own caller.
+      // `keyPositions` maps an expression's single *reference* onto the clustering, so this is
+      // reachable for a clustering that names the partition expression itself, where `keysSatisfy`
+      // says yes and this finds nothing. It is reachable for an expression over several columns
+      // too, e.g. `bucket(4, b + c)`. Return the unprojected spec.
+      if (joinKeyPositions.isEmpty && expressions.nonEmpty) {
+        return result
+      }
       // What the unprojected spec is good for depends on the layout. Where every partition
       // expression covers a clustering key, so the projection would only have re-sorted, the spec
       // is usable and is what a consumer is offered: the other child is laid out on the keys in the
@@ -1248,17 +1258,8 @@ case class KeyedPartitioning(
       // either. An expression that *is* a cluster key is the identity form, which cannot serve as
       // a template but does pair as it stands through `isKeyCompatible`'s identity clause,
       // unless it is a transform `canPairAsItsKey` refuses.
-      //
-      // No position covers a cluster key, so there is nothing to project onto. Projecting onto
-      // none would coalesce every partition into one, which is never the answer, and it is the
-      // same refusal `EnsureRequirements.resolveKeyedPartitioning` makes for its own caller.
-      // `keyPositions` maps an expression's single *reference* onto the clustering, so this is
-      // reachable for a clustering that names the partition expression itself, where `keysSatisfy`
-      // says yes and this finds nothing. It is reachable for an expression over several columns
-      // too, e.g. `bucket(4, b + c)`. Return the unprojected spec, as above.
-      if (joinKeyPositions.isEmpty && expressions.nonEmpty) {
-        return result
-      }
+      // `projectedOnto` returns `None` for a layout that may hold undeclared rows, so such a
+      // layout stays unprojected here.
       result.projectedOnto(joinKeyPositions).getOrElse(result)
     } else {
       result

@@ -2184,15 +2184,17 @@ class EnsureRequirementsSuite extends SharedSparkSession {
         Seq(aL, bL, cL), Seq(aR, bR, cR), Inner, None, left, right)
       val planned = EnsureRequirements.apply(smj)
 
-      // Taking each side's first member pairs (aL, bL) with (aR, cR), which do not agree on their
-      // keys, so `checkKeyGroupCompatible` declines. `v2BucketingShuffleEnabled` is left off on
-      // purpose: a keyed spec cannot be a shuffle reference without it, so the decline costs both
-      // children a shuffle rather than a grouping node. Pairing finds (aL, bL) with (aR, bR),
-      // co-partitioned as they stand, so neither side moves.
+      // Taking each side's first member pairs (aL, bL) with (aR, cR), which meet only on `a`.
+      // With the subset permission the pair is planned, projected onto `a`, so it needs a grouping
+      // node on each side but no shuffle. `v2BucketingShuffleEnabled` is left off on purpose: a
+      // keyed spec cannot be a shuffle reference without it. Pairing finds (aL, bL) with
+      // (aR, bR), co-partitioned as they stand, so neither side moves, and only the second
+      // assertion below tells the two pairs apart.
       assert(planned.collect { case s: ShuffleExchangeExec => s }.isEmpty,
         "the paired members are co-partitioned, so neither side is shuffled")
       assert(groupPartitionsNodes(planned).isEmpty,
-        "and co-partitioned as they stand, so no grouping node is needed either")
+        "the fine pair is co-partitioned as they stand, so no grouping node is needed; the " +
+          "first-member pair would need one")
     }
   }
 
