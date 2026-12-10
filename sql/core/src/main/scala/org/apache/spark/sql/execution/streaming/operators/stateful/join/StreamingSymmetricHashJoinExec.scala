@@ -357,13 +357,20 @@ case class StreamingSymmetricHashJoinExec(
       // parameter may carry the stateFormatVersion (e.g. 4) from IncrementalExecution,
       // so we hardcode 3 here for the VCF path.
       val effectiveSchemaVersion = 3
-      if (stateFormatVersion == 4) {
-        checkStateOrderUnchanged(hadoopConf, batchId)
-      }
-      validateAndWriteStateSchema(
+      // The schema files that the operator metadata lists for the batch being planned. A re-run
+      // of a first micro-batch that never committed reads the record of its first attempt,
+      // which the operator metadata writer keeps, so it is held to that attempt's watermarks.
+      val stateSchemaFilePaths = stateSchemaFilePathsFromMetadata(hadoopConf, batchId, info)
+      val results = validateAndWriteStateSchema(
         hadoopConf, batchId, effectiveSchemaVersion, info, stateSchemaDir, session,
-        valueSchemaValidator = valueSchemaValidator
+        valueSchemaValidator = valueSchemaValidator,
+        knownStateSchemaFilePaths = Some(stateSchemaFilePaths)
       )
+      // After the schema validation, so that its more precise errors come first.
+      if (stateFormatVersion == 4) {
+        checkStateOrderUnchanged(hadoopConf, stateSchemaFilePaths)
+      }
+      results
     } else {
       var result: Map[String, (StructType, StructType)] = Map.empty
       // get state schema for state stores on left side of the join
@@ -404,24 +411,41 @@ case class StreamingSymmetricHashJoinExec(
    * spark.sql.streaming.stateStore.stateSchemaCheck.
    *
    * A change to random buckets is allowed for an input whose unmatched rows the join does not
-   * emit: the query then reads every stored row of a key, and only keeps the stored rows.
+   * emit: the query then reads every stored row of a key, and only keeps the stored rows. The
+   * other input is then not checked either. With no watermark on the first input, the join keys
+   * carry none, the other input has no cutoff, and neither input is probed by a range, so the
+   * query reads no stored row of either input by its timestamp.
+   *
+   * A later restart that restores such a removed watermark passes, as the stored schema still
+   * shows it, although the rows stored without it are in random buckets, which a range probe or
+   * an eviction by that watermark does not reach. The check cannot see such a reverted change.
    */
-  private def checkStateOrderUnchanged(hadoopConf: Configuration, batchId: Long): Unit = {
+  private def checkStateOrderUnchanged(
+      hadoopConf: Configuration,
+      stateSchemaFilePaths: List[Path]): Unit = {
     if (!new StateStoreConf(session.sessionState.conf).stateSchemaCheckEnabled) return
-    for {
-      (storedLeft, storedRight) <- storedStateOrders(hadoopConf, batchId)
-      (queryLeft, queryRight) <- queryStateOrders
-    } {
-      Seq((LeftSide, storedLeft, queryLeft), (RightSide, storedRight, queryRight)).foreach {
-        case (side, stored, query) if stored != query &&
-            !(query == JoinStateOrder.Unordered && !emitsUnmatchedRows(side)) =>
-          throw new SparkUnsupportedOperationException(
-            errorClass = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-            messageParameters = Map(
-              "side" -> side.toString,
-              "checkpointOrder" -> stored.sql,
-              "queryOrder" -> query.sql))
-        case _ =>
+    for ((queryLeft, queryRight) <- queryStateOrders) {
+      val sides = Seq((LeftSide, queryLeft), (RightSide, queryRight))
+      val keepsStoredRowsOnly = sides.exists { case (side, query) =>
+        query == JoinStateOrder.Unordered && !emitsUnmatchedRows(side)
+      }
+      if (!keepsStoredRowsOnly) {
+        // Every listed schema file, as one that the schema validation of a moved checkpoint
+        // started over from its restarted query can follow the first one.
+        storedStateOrders(hadoopConf, stateSchemaFilePaths).foreach {
+          case (storedLeft, storedRight) =>
+            Seq((LeftSide, storedLeft, queryLeft), (RightSide, storedRight, queryRight))
+              .foreach {
+                case (side, stored, query) if stored != query =>
+                  throw new SparkUnsupportedOperationException(
+                    errorClass = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
+                    messageParameters = Map(
+                      "side" -> side.toString,
+                      "checkpointOrder" -> stored.sql,
+                      "queryOrder" -> query.sql))
+                case _ =>
+              }
+        }
       }
     }
   }
@@ -473,24 +497,21 @@ case class StreamingSymmetricHashJoinExec(
   }
 
   /**
-   * The order of each input in the checkpoint, from the state schema that the operator metadata
-   * lists last, if it can be read and holds the value schema of both inputs.
+   * The order of each input in the checkpoint, from each of the listed state schema files that
+   * can be read and that holds the value schema of both inputs. Each schema file that a later
+   * run writes copies the flags of the one before, unless the schema validation of a moved
+   * checkpoint did not find them at the location that the operator metadata records and started
+   * over from the restarted query, so the files of a checkpoint that was not moved give one order.
    */
   private def storedStateOrders(
       hadoopConf: Configuration,
-      batchId: Long): Option[(JoinStateOrder, JoinStateOrder)] = {
+      stateSchemaFilePaths: List[Path]): Seq[(JoinStateOrder, JoinStateOrder)] = {
     val schemaDir = stateSchemaDirPath()
     def read(path: Path): Option[List[StateStoreColFamilySchema]] = Try {
       val fm = CheckpointFileManager.create(path.getParent, hadoopConf)
       val in = fm.open(path)
       try StateSchemaCompatibilityChecker.readSchemaFile(in) finally in.close()
     }.toOption
-    val stored = Try(stateSchemaFilePathsFromMetadata(hadoopConf, batchId, getStateInfo))
-      .toOption.flatMap(_.lastOption).flatMap { path =>
-        // The metadata keeps the location where the checkpoint was written, so look the file
-        // up in the schema directory of this checkpoint too.
-        read(path).orElse(read(new Path(schemaDir, path.getName)))
-      }
     // The value schema of an input is its columns and the matched flag.
     def columns(
         schemas: List[StateStoreColFamilySchema],
@@ -503,12 +524,16 @@ case class StreamingSymmetricHashJoinExec(
       .map(_.dropRight(1).map { field =>
         field.name -> field.metadata.contains(EventTimeWatermark.delayKey)
       })
-    for {
-      schemas <- stored
-      leftColumns <- columns(schemas, LeftSide, left.output)
-      rightColumns <- columns(schemas, RightSide, right.output)
-    } yield JoinStateOrder.fromWatermarkedColumns(leftColumns, rightColumns,
-      keyColumns(leftKeys, left.output), keyColumns(rightKeys, right.output), keyNames)
+    stateSchemaFilePaths.flatMap { path =>
+      // The metadata keeps the location where the checkpoint was written, so look the file up
+      // in the schema directory of this checkpoint too.
+      for {
+        schemas <- read(path).orElse(read(new Path(schemaDir, path.getName)))
+        leftColumns <- columns(schemas, LeftSide, left.output)
+        rightColumns <- columns(schemas, RightSide, right.output)
+      } yield JoinStateOrder.fromWatermarkedColumns(leftColumns, rightColumns,
+        keyColumns(leftKeys, left.output), keyColumns(rightKeys, right.output), keyNames)
+    }.distinct
   }
 
   private def validateJoinValueSchema(

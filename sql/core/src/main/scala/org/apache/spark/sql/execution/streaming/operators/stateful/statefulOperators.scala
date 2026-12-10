@@ -1844,6 +1844,7 @@ trait SchemaValidationUtils extends Logging {
     }
   }
 
+  // scalastyle:off argcount
   def validateAndWriteStateSchema(
       hadoopConf: Configuration,
       batchId: Long,
@@ -1854,15 +1855,19 @@ trait SchemaValidationUtils extends Logging {
       operatorStateMetadataVersion: Int = 2,
       stateStoreEncodingFormat: String = StateStoreEncoding.UnsafeRow.toString,
       isRealTimeMode: Boolean = false,
-      valueSchemaValidator: Option[StateSchemaCompatibilityChecker.ValueSchemaValidator] = None
+      valueSchemaValidator: Option[StateSchemaCompatibilityChecker.ValueSchemaValidator] = None,
+      knownStateSchemaFilePaths: Option[List[Path]] = None
   ): List[StateSchemaValidationResult] = {
+    // scalastyle:on argcount
     assert(stateSchemaVersion >= 3)
     val usingAvro = stateStoreEncodingFormat == StateStoreEncoding.Avro.toString
     val newSchemas = getColFamilySchemas(usingAvro)
     val newStateSchemaFilePath =
       new Path(stateSchemaDir, s"${batchId}_${UUID.randomUUID().toString}")
-    val oldStateSchemaFilePaths = stateSchemaFilePathsFromMetadata(
-      hadoopConf, batchId, info, operatorStateMetadataVersion, isRealTimeMode)
+    // The caller can pass the paths that it already looked up for this batch.
+    val oldStateSchemaFilePaths = knownStateSchemaFilePaths.getOrElse(
+      stateSchemaFilePathsFromMetadata(
+        hadoopConf, batchId, info, operatorStateMetadataVersion, isRealTimeMode))
     // state schema file written here, writing the new schema list we passed here
     List(StateSchemaCompatibilityChecker.
       validateAndMaybeEvolveStateSchema(info, hadoopConf,

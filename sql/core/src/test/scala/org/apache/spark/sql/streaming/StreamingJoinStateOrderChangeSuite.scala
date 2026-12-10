@@ -120,6 +120,42 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
     Seq(Seq(l(1, 1100), l(2, 1200), r(2, 1200, 1200))),
     Seq(row(1, 1100, 0, 0, 1, 100, 1100), row(2, 1200, 0, 0, 2, 1200, 1200)))
 
+  // The watermark on the left join key orders both inputs by that key. Without it, no input has
+  // a watermarked key, the left input has no watermark, so neither input is evicted or probed by
+  // a range, and each lookup reads every stored row of a key.
+  private val removedFromKey = Scenario("removed from the left join key",
+    "lk = rk AND lw = rw",
+    (Some("lw"), None), (Some("rt"), Some("rt")),
+    Seq(Seq(l(1, 100, w = 100), r(9, 50, 50))),
+    Seq(Seq(r(1, 105, 100))),
+    Seq(row(1, 100, 0, 100, 1, 105, 100)))
+
+  // Without the left watermark, the right watermark on the key at rt orders both inputs by it.
+  private val removedFromKeyToAnotherKey = Scenario(
+    "removed from the left join key, with the right one on another join key",
+    "lk = rk AND lw = rw AND lt1 = rt",
+    (Some("lw"), None), (Some("rt"), Some("rt")),
+    Seq(Seq(l(1, 100, w = 100), r(9, 50, 50))),
+    Seq(Seq(r(1, 100, 100))),
+    Seq(row(1, 100, 0, 100, 1, 100, 100)))
+
+  private val movedIntoRightKey = Scenario("moved into the right join key",
+    "lk = rk AND lw = rw",
+    (Some("lt1"), Some("lt1")), (Some("rt"), Some("rw")),
+    Seq(Seq(l(1, 100, w = 1100), r(9, 50, 50))),
+    Seq(Seq(r(1, 105, 1100))),
+    Seq(row(1, 100, 0, 1100, 1, 105, 1100)))
+
+  private val removedOuter = Scenario("removed, left outer join",
+    s"lk = rk AND ${range("lt1", "rt")}",
+    (Some("lt1"), None), (Some("rt"), Some("rt")),
+    Seq(Seq(l(1, 100), r(9, 50))), Seq(Seq(r(1, 105))), Nil, joinType = "left_outer")
+
+  private val removedRightOuter = Scenario("removed, right outer join",
+    s"lk = rk AND ${range("rt", "lt1")}",
+    (Some("lt1"), Some("lt1")), (Some("rt"), None),
+    Seq(Seq(r(1, 100), l(9, 50))), Seq(Seq(l(1, 105))), Nil, joinType = "right_outer")
+
   private def query(
       events: DataFrame,
       s: Scenario,
@@ -201,7 +237,8 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
     src => Seq(AddData(src, s.run2.head: _*), failure)
 
   private val scenarios = Seq(movedToAnotherColumn, added, addedOuter, removed, movedIntoKeys,
-    movedOutOfKeys, movedOnTheRight)
+    movedOutOfKeys, movedOnTheRight, removedFromKey, removedFromKeyToAnotherKey,
+    movedIntoRightKey)
 
   test("each scenario's expected rows are the batch answer") {
     scenarios.foreach { s =>
@@ -222,7 +259,12 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
     (addedOuter, "left", "random buckets", "the event time `lt1`"),
     (movedIntoKeys, "left", "the event time `lt1`", "the watermarked join key `lw`"),
     (movedOutOfKeys, "left", "the watermarked join key `lw`", "the event time `lt1`"),
-    (movedOnTheRight, "right", "the event time `rt`", "the event time `rw`")
+    (movedOnTheRight, "right", "the event time `rt`", "the event time `rw`"),
+    (removedFromKeyToAnotherKey, "left", "the watermarked join key `lw`",
+      "the watermarked join key `lt1`"),
+    (movedIntoRightKey, "left", "the event time `lt1`", "the watermarked join key `lw`"),
+    (removedOuter, "left", "the event time `lt1`", "random buckets"),
+    (removedRightOuter, "right", "the event time `rt`", "random buckets")
   ).foreach { case (s, side, checkpointOrder, queryOrder) =>
     test(s"state format 4: a restart with the watermark ${s.name} fails") {
       restart(s, 4, failsAtTheFirstBatch(s, expectOrderChange(side, checkpointOrder, queryOrder)))
@@ -232,6 +274,93 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
   // The query reads every stored row of a key, and the join emits no unmatched left rows.
   test("state format 4: a restart with the watermark removed keeps the batch answer") {
     restart(removed, 4, keepsTheBatchAnswer(removed))
+  }
+
+  // The left input loses its watermark, and with it the right input loses the watermarked key
+  // that ordered it. Neither input is then evicted or probed by a range, so the right input is
+  // not read by its new order either.
+  test("state format 4: a restart with the watermark removed from the left join key keeps " +
+      "the batch answer") {
+    restart(removedFromKey, 4, keepsTheBatchAnswer(removedFromKey))
+  }
+
+  test("state format 4: a restart of a left semi join with the left watermark removed keeps " +
+      "the batch answer") {
+    def leftSemi(events: DataFrame, leftWatermark: Option[String]): DataFrame = {
+      var left = events.filter($"_1" === 0)
+        .select($"_2".as("lk"), timestamp_seconds($"_3").as("lt1"))
+      leftWatermark.foreach(c => left = left.withWatermark(c, "10 seconds"))
+      val right = events.filter($"_1" === 1)
+        .select($"_2".as("rk"), timestamp_seconds($"_3").as("rt"))
+        .withWatermark("rt", "10 seconds")
+      left.join(right, expr(s"lk = rk AND ${range("lt1", "rt")}"), "left_semi")
+        .select($"lk", $"lt1".cast("long"))
+    }
+    withSQLConf(stateFormat(4): _*) {
+      withTempDir { checkpoint =>
+        val src = MemoryStream[Event]
+        testStream(leftSemi(src.toDF(), Some("lt1")))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(src, l(1, 100), r(9, 50)),
+          CheckNewAnswer(),
+          StopStream)
+        testStream(leftSemi(src.toDF(), None))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(src, r(1, 105)),
+          CheckNewAnswer(Row(1, 100L)))
+      }
+    }
+  }
+
+  // The schema validation of a moved checkpoint does not find the schema files at the location
+  // that the operator metadata records, so it writes a new one from the restarted query. The
+  // check compares every listed file, which it also finds in the checkpoint's own directory.
+  test("state format 4: a restart after a moved checkpoint changed its watermark there fails") {
+    val s = movedToAnotherColumn
+    withSQLConf(stateFormat(4): _*) {
+      withTempDir { dir =>
+        val original = new File(dir, "original")
+        val moved = new File(dir, "moved")
+        val src = MemoryStream[Event]
+        testStream(query(src.toDF(), s, Some("lt1"), Some("rt")))(
+          StartStream(checkpointLocation = original.getCanonicalPath) +:
+            addAll(src, s.run1) :+ CheckAnswer() :+ StopStream: _*)
+        Utils.copyDirectory(original, moved)
+        Utils.deleteRecursively(original)
+        // As on a version without the check: the restart with the moved watermark runs.
+        withSQLConf(SQLConf.STATE_SCHEMA_CHECK_ENABLED.key -> "false") {
+          testStream(query(src.toDF(), s, Some("lt2"), Some("rt")))(
+            StartStream(checkpointLocation = moved.getCanonicalPath),
+            AddData(src, l(5, 500, 500)),
+            ProcessAllAvailable(),
+            StopStream)
+        }
+        testStream(query(src.toDF(), s, Some("lt2"), Some("rt")))(
+          StartStream(checkpointLocation = moved.getCanonicalPath),
+          AddData(src, r(1, 1100)),
+          expectOrderChange("left", "the event time `lt1`", "the event time `lt2`"))
+      }
+    }
+  }
+
+  // The first micro-batch writes its schema and operator metadata while it is planned, and a
+  // re-run of that batch keeps them, so the re-run is held to the first attempt's watermarks
+  // although the state is empty.
+  test("state format 4: a re-run of a first micro-batch that never committed is held to its " +
+      "first attempt's watermarks") {
+    val s = movedToAnotherColumn
+    withSQLConf(stateFormat(4): _*) {
+      withTempDir { checkpoint =>
+        val src = MemoryStream[Event]
+        testStream(query(src.toDF(), s, Some("lt1"), Some("rt")))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath) +:
+            addAll(src, s.run1) :+ CheckAnswer() :+ StopStream: _*)
+        new File(checkpoint, "commits").listFiles().foreach(f => assert(f.delete()))
+        testStream(query(src.toDF(), s, Some("lt2"), Some("rt")))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          expectOrderChange("left", "the event time `lt1`", "the event time `lt2`"))
+      }
+    }
   }
 
   test("state format 4: an unchanged restart keeps the batch answer") {

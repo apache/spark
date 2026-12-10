@@ -140,17 +140,40 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 - Since Spark 4.5, a stream-stream join with state format version 4
   (`spark.sql.streaming.join.stateFormatVersion` set to 4) fails to restart with
   `STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE` when its watermark changed in a way that orders
-  the state of an input differently: the watermark moved to another column of the input, was
-  added to an input, or moved into or out of the join keys. State format version 4 stores each
-  row under the value of the watermarked join key, else of the input's event time, else a random
-  bucket, so after such a change the restarted query looked up and evicted the stored rows by the
-  wrong values: it could miss matches, and an outer join could never emit a stored row with
-  NULLs. To run the changed query, start it from a new checkpoint. A change of the watermark
-  delay, a renamed watermarked column, and removing the watermark from an input whose unmatched
-  rows the join does not emit still restart. The check reads which columns carried a watermark
-  from the checkpoint's state schema, so it does not run when
-  `spark.sql.streaming.stateStore.stateSchemaCheck` is `false`, and it cannot tell a change that
-  was later reverted.
+  the state of an input differently. State format version 4 stores each row under the value of
+  the first watermarked join key, else of the input's event time, else a random bucket, so after
+  such a change the restarted query looked up and evicted the stored rows by the wrong values: it
+  could miss matches, and an outer join could never emit a stored row with NULLs. The restart
+  fails when the watermark:
+  - moved to another column of an input;
+  - was added to an input;
+  - moved into or out of the join keys;
+  - was removed from an input whose unmatched rows the join emits, such as the left input of a
+    left outer join;
+  - was removed from a join key while the other input's watermark is on another join key, which
+    then orders both inputs.
+
+  To run the changed query, start it from a new checkpoint. These restarts still run:
+  - a change of the watermark delay;
+  - a renamed watermarked column;
+  - removing the watermark from an input whose unmatched rows the join does not emit. The query
+    then reads every stored row of a key.
+
+  The check reads which columns carried a watermark from the checkpoint's state schema, which
+  keeps the flags of the query's first run. As a result:
+  - A checkpoint whose watermark already changed in an earlier run fails every restart, also
+    after the rows stored under the earlier order are gone, as the check cannot tell whether any
+    remain.
+  - A restart before the query's first micro-batch commits is compared with the watermarks that
+    its first attempt planned, so a query whose watermark changed before its first commit should
+    start from a new checkpoint.
+  - The check does not decide, and the restart goes on as before, when:
+    - the state schema cannot be read;
+    - a join key refers to its watermarked column as it was before `withWatermark`;
+    - `spark.sql.streaming.stateStore.stateSchemaCheck` is `false`.
+  - It assumes that the join keys are written as in the checkpoint's query, so it does not see
+    a join key whose expression changed while its type stayed the same.
+  - It cannot tell a change that was later reverted.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
