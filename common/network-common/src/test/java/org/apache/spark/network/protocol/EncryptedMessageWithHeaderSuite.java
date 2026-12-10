@@ -150,9 +150,11 @@ public class EncryptedMessageWithHeaderSuite {
     // SPARK-62813: A ChunkedStream body shorter than its declared length fails the write.
     EmbeddedChannel channel = new EmbeddedChannel(new ChunkedWriteHandler());
     ChunkedStream body = new ChunkedStream(new ByteArrayInputStream(new byte[4]));
-    ChannelFuture future = channel.writeAndFlush(
-      new EncryptedMessageWithHeader(null, Unpooled.copyLong(42), body, 10));
+    ByteBuf source = Unpooled.buffer(1);
+    ChannelFuture future = channel.writeAndFlush(new EncryptedMessageWithHeader(
+      new NettyManagedBuffer(source), Unpooled.copyLong(42), body, 10));
     assertInstanceOf(EOFException.class, future.cause());
+    assertEquals(0, source.refCnt());
     channel.finishAndReleaseAll();
   }
 
