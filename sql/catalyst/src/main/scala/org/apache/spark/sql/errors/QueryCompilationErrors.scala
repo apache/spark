@@ -359,6 +359,55 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
+  def interpolateFunctionNotSupportedError(funcName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
+      messageParameters = Map("funcName" -> toSQLId(funcName)))
+  }
+
+  def windowFunctionRequiresSingleOrderByError(
+      funcName: String,
+      count: Int,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY",
+      messageParameters = Map("funcName" -> toSQLId(funcName), "count" -> count.toString),
+      origin = origin)
+  }
+
+  def interpolateOrderByTypeMismatchError(
+      funcName: String,
+      orderBy: Expression,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "INTERPOLATE_ORDER_BY_TYPE_MISMATCH",
+      messageParameters = Map(
+        "funcName" -> toSQLId(funcName),
+        "orderBy" -> toSQLExpr(orderBy),
+        "orderByType" -> toSQLType(orderBy.dataType)),
+      origin = origin)
+  }
+
+  def interpolateTimestampNanosNotSupportedError(
+      funcName: String,
+      orderBy: Expression,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.INTERPOLATE_TIMESTAMP_NANOS",
+      messageParameters = Map(
+        "funcName" -> toSQLId(funcName),
+        "orderBy" -> toSQLExpr(orderBy),
+        "orderByType" -> toSQLType(orderBy.dataType)),
+      origin = origin)
+  }
+
+  def interpolateStreamingNotSupportedError(funcName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "INTERPOLATE_STREAMING_NOT_SUPPORTED",
+      messageParameters = Map("funcName" -> toSQLId(funcName)),
+      origin = origin)
+  }
+
   def restrictedModeFeatureError(feature: String): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_FEATURE.SQL_RESTRICTED_MODE",
@@ -1036,10 +1085,11 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = aggregateExpr.origin)
   }
 
-  def cannotSpecifyWindowFrameError(prettyName: String): Throwable = {
+  def cannotSpecifyWindowFrameError(funcName: String, origin: Origin): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1035",
-      messageParameters = Map("prettyName" -> prettyName))
+      errorClass = "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+      messageParameters = Map("funcName" -> toSQLId(funcName)),
+      origin = origin)
   }
 
   def windowFrameNotMatchRequiredFrameError(
@@ -2028,6 +2078,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "operation" -> operation))
   }
 
+  def streamStreamJoinRepeatedTimeColumnError(
+      joinType: JoinType, comparison: Expression, column: Attribute): AnalysisException = {
+    new AnalysisException(
+      errorClass = "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN",
+      messageParameters = Map(
+        "joinType" -> joinType.toString,
+        "comparison" -> toSQLExpr(comparison),
+        "column" -> toSQLId(Seq(column.name))))
+  }
+
   def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable = {
     new AnalysisException(
       errorClass = "_LEGACY_ERROR_TEMP_1132",
@@ -2588,6 +2648,15 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "name" -> toSQLId(name),
         "referenceNames" ->
           ambiguousReferences.map(ar => toSQLId(ar.qualifiedName)).sorted.mkString("[", ", ", "]")))
+  }
+
+  /** A one-part variable name that names two supplied locals, as in `a.p` and `b.p` for `p`. */
+  def ambiguousSuppliedLocalError(name: Seq[String], candidates: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "AMBIGUOUS_REFERENCE",
+      messageParameters = Map(
+        "name" -> toSQLId(name),
+        "referenceNames" -> candidates.map(toSQLId(_)).sorted.mkString("[", ", ", "]")))
   }
 
   def cannotUseIntervalTypeInTableSchemaError(): Throwable = {
@@ -4338,6 +4407,14 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map(
         "condName" -> condName,
         "cond" -> toSQLExpr(cond)))
+  }
+
+  def aggregationNotAllowedInMergeValue(actionName: String, aggExpr: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+      messageParameters = Map(
+        "actionName" -> actionName,
+        "aggExpr" -> toSQLExpr(aggExpr)))
   }
 
   def defaultReferencesNotAllowedInDataSource(

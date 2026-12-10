@@ -845,6 +845,51 @@ class ExpressionParserSuite extends AnalysisTest {
         stop = 12))
   }
 
+  test("SPARK-59182: typed literals trim the characters that String.trim removes") {
+    import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils._
+
+    val localDateTime = LocalDateTime.of(2016, 3, 11, 20, 54)
+    val localDateTimeWithNanos = localDateTime.withNano(123456789)
+    withSQLConf(
+      SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      Seq(
+        ("DATE", "2016-03-11", Literal(Date.valueOf("2016-03-11"))),
+        ("TIME", "20:54:00", Literal(LocalTime.of(20, 54))),
+        ("TIME", "20:54:00.123456789",
+          Literal.create(LocalTime.of(20, 54, 0, 123456789), TimeType(9))),
+        ("TIMESTAMP", "2016-03-11 20:54:00", Literal(localDateTime.toInstant(ZoneOffset.UTC))),
+        ("TIMESTAMP_LTZ", "2016-03-11 20:54:00",
+          Literal(localDateTime.toInstant(ZoneOffset.UTC))),
+        ("TIMESTAMP_LTZ", "2016-03-11 20:54:00.123456789",
+          Literal(
+            instantToNanosVal(localDateTimeWithNanos.toInstant(ZoneOffset.UTC)),
+            TimestampLTZNanosType(9))),
+        ("TIMESTAMP_NTZ", "2016-03-11 20:54:00", Literal(localDateTime)),
+        ("TIMESTAMP_NTZ", "2016-03-11 20:54:00.123456789",
+          Literal(localDateTimeToNanosVal(localDateTimeWithNanos), TimestampNTZNanosType(9))),
+        ("INTERVAL", "1 year 2 month", Literal(Period.of(1, 2, 0))),
+        ("INTERVAL", "1 day 2 hour", Literal.create(Duration.ofHours(26), DT(DT.DAY, DT.HOUR)))
+      ).foreach { case (valueType, value, expected) =>
+        // The C0 control characters (U+0000 to U+001F) and spaces are trimmed.
+        assertEqual(valueType + " '\u0001 " + value + "\t'", expected)
+
+        // DEL (U+007F) is not trimmed, so the value is malformed.
+        Seq("\u007F" + value, value + "\u007F").foreach { input =>
+          val sqlText = valueType + " '" + input + "'"
+          checkError(
+            exception = parseException(sqlText),
+            condition = "INVALID_TYPED_LITERAL",
+            sqlState = "42604",
+            parameters = Map(
+              "valueType" -> ("\"" + valueType + "\""),
+              "value" -> ("'" + input + "'")),
+            context = ExpectedContext(fragment = sqlText, start = 0, stop = sqlText.length - 1))
+        }
+      }
+    }
+  }
+
   test("literals") {
     def testDecimal(value: String): Unit = {
       assertEqual(value, Literal(BigDecimal(value).underlying))

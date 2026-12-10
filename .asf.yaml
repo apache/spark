@@ -39,6 +39,7 @@ github:
     rebase: false
   ghp_branch: master
   ghp_path: /docs
+  autolink_jira: SPARK
 
 notifications:
   pullrequests: reviews@spark.apache.org
