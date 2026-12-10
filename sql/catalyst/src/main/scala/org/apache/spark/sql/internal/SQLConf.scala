@@ -5116,7 +5116,10 @@ object SQLConf {
         "geometry and geography values (other than those such deeply nested structs, arrays " +
         "and maps hold), the binary, double and float values that collect_set " +
         "keeps directly (it copies them or boxes their bits), the grouping keys and, in Final " +
-        "or PartialMerge mode, the values merged from partial buffers always count. The " +
+        "or PartialMerge mode, the values merged from partial buffers count whatever the input " +
+        "expression is; the exceptions above still apply to them, so a double or float whose " +
+        "bits fall in the range the JVM caches (such as 0.0), a merged boxed value in that " +
+        "range, a null, and a value after a sizing failure count 0. The " +
         "accounted size uses no clock and no sampling: it follows the rows in the order the " +
         "task reads them, the running JVM's object layout (pointer and header sizes) and, for a " +
         "Final or PartialMerge collect_set, the order its partial buffers arrive in, which " +

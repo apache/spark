@@ -69,7 +69,8 @@ private[sql] trait BufferSizeAccountedAggregate {
    * Whether `update` may keep values that other rows, groups or slots share: values it doesn't
    * copy (boxed numbers, decimals, binary values, variants, intervals and nanosecond timestamps,
    * other than the binary, double and float values collect_set keeps directly, which it copies
-   * or boxes anew) that its input can return as one object more than once, such as a literal's.
+   * or boxes as their bits; bits in the JVM's box cache, such as 0.0's, share a cached box and
+   * count 0) that its input can return as one object more than once, such as a literal's.
    * `update` then counts 0 for such values.
    */
   protected def accountedValuesMayBeShared: Boolean
