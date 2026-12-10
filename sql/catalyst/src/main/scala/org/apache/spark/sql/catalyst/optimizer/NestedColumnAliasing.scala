@@ -185,9 +185,23 @@ object NestedColumnAliasing {
       plan: LogicalPlan,
       nestedFieldToAlias: Map[Expression, Alias],
       attrToAliases: AttributeMap[Seq[Alias]]): LogicalPlan = {
-    plan.withNewChildren(plan.children.map { plan =>
-      Project(plan.output.flatMap(a => attrToAliases.getOrElse(a, Seq(a))), plan)
-    }).transformExpressions {
+    val newPlan = plan match {
+      // `unrequiredChildIndex` holds positions in the child output, which shift when an attribute
+      // is replaced by its aliases. The aliases of an unrequired attribute are unrequired too.
+      case g: Generate =>
+        val unrequired = g.unrequiredChildIndex.toSet
+        val newChildOutput = g.child.output.zipWithIndex.flatMap { case (a, i) =>
+          attrToAliases.getOrElse(a, Seq(a)).map(_ -> unrequired.contains(i))
+        }
+        g.copy(
+          unrequiredChildIndex = newChildOutput.zipWithIndex.collect { case ((_, true), i) => i },
+          child = Project(newChildOutput.map(_._1), g.child))
+      case _ =>
+        plan.withNewChildren(plan.children.map { plan =>
+          Project(plan.output.flatMap(a => attrToAliases.getOrElse(a, Seq(a))), plan)
+        })
+    }
+    newPlan.transformExpressions {
       case f: ExtractValue if nestedFieldToAlias.contains(f.canonicalized) =>
         nestedFieldToAlias(f.canonicalized).toAttribute
     }
@@ -238,6 +252,31 @@ object NestedColumnAliasing {
                               _: AttributeReference, _, _, _, _) if canAlias(e) => Seq(e)
     case es if es.children.nonEmpty => es.children.flatMap(collectRootReferenceAndExtractValue)
     case _ => Seq.empty
+  }
+
+  /**
+   * Returns the roots of the aliasable nested field reads in `e` that use anything other than
+   * struct field reads, also over arrays of structs, and `map_keys` or `map_values`, such as
+   * `a[1].x` through an array index or `m['k'].x` through a map lookup. These include every such
+   * read that can fail or is nondeterministic, and some that cannot.
+   */
+  def rootsOfUnsafeExtractValues(e: Expression): Seq[Attribute] =
+    collectRootReferenceAndExtractValue(e).flatMap {
+      case ev: ExtractValue if !readsFieldsOnly(ev) => ev.references.toSeq
+      case _ => Seq.empty
+    }
+
+  /**
+   * Returns true if `e` is an attribute, or struct field reads, also over arrays of structs, and
+   * `map_keys` or `map_values` over one.
+   */
+  def readsFieldsOnly(e: Expression): Boolean = e match {
+    case _: Attribute => true
+    case g: GetStructField => readsFieldsOnly(g.child)
+    case g: GetArrayStructFields => readsFieldsOnly(g.child)
+    case m: MapKeys => readsFieldsOnly(m.child)
+    case m: MapValues => readsFieldsOnly(m.child)
+    case _ => false
   }
 
   /**
@@ -362,8 +401,19 @@ object GeneratorNestedColumnAliasing {
         SQLConf.get.nestedSchemaPruningEnabled) && canPruneGenerator(g.generator) =>
       // On top on `Generate`, a `Project` that might have nested column accessors.
       // We try to get alias maps for both project list and generator's children expressions.
+      // TODO(SPARK-62419): A struct whose fields are all used, some only by the generator and the
+      // rest above it, is not aliased, so it is copied whole into every generated row.
+      // An aliased accessor runs below the Generate, once per input row, and later rules can push
+      // it further, e.g. below a join, along with the reads of the operators there. For UNNEST,
+      // keep the struct of one that does more than read fields, and do not prune at all when the
+      // plan below has an array index or map lookup, or has an operator that drops rows together
+      // with another expression that can fail and that a read can merge with, also through
+      // renames and field reads there, so it runs on the same rows as without aliasing.
+      // TODO: other generators still alias such accessors. Changing them would change the plans
+      // of existing streaming queries.
+      val exprs = projectList ++ g.generator.children
       val attrToExtractValues = NestedColumnAliasing.getAttributeToExtractValues(
-        projectList ++ g.generator.children, Seq.empty)
+        exprs, unnestUnsafeRoots(g, exprs))
       if (attrToExtractValues.isEmpty) {
         return None
       }
@@ -371,6 +421,9 @@ object GeneratorNestedColumnAliasing {
       var (attrToExtractValuesOnGenerator, attrToExtractValuesNotOnGenerator) =
         attrToExtractValues.partition { case (attr, _) =>
           attr.references.subsetOf(generatorOutputSet) }
+      if (unnestUnsafeBelow(g, attrToExtractValuesNotOnGenerator.values.flatten)) {
+        return None
+      }
 
       val pushedThrough = NestedColumnAliasing.rewritePlanWithAliases(
         plan, attrToExtractValuesNotOnGenerator)
@@ -482,12 +535,98 @@ object GeneratorNestedColumnAliasing {
       // only use part of nested column of it. A required child output means it is referred
       // as a whole or partially by higher projection, pruning it here will cause unresolved
       // query plan.
-      NestedColumnAliasing.rewritePlanIfSubsetFieldsUsed(
-        plan, g.generator.children, g.requiredChildOutput)
+      val attrToExtractValues = NestedColumnAliasing.getAttributeToExtractValues(
+        g.generator.children, g.requiredChildOutput ++ unnestUnsafeRoots(g, g.generator.children))
+      if (attrToExtractValues.isEmpty || unnestUnsafeBelow(g, attrToExtractValues.values.flatten)) {
+        None
+      } else {
+        Some(NestedColumnAliasing.rewritePlanWithAliases(plan, attrToExtractValues))
+      }
 
     case _ =>
       None
   }
+
+  private def unnestUnsafeRoots(g: Generate, exprs: Seq[Expression]): Seq[Attribute] =
+    g.generator match {
+      case _: Unnest => exprs.flatMap(NestedColumnAliasing.rootsOfUnsafeExtractValues)
+      case _ => Seq.empty
+    }
+
+  // Later rules can merge the alias Project with an expression below the Generate, such as
+  // `doc.a[1] AS f`, and push the merged read further, also when it reaches the struct through
+  // renames or generators there, or comes from a subquery they turn into a join. So any array
+  // index or map lookup below, also in a subquery, blocks the rewrite. Two or more field reads
+  // over another expression, as when `f.s.items` merges with `element_at(doc.a, 2) AS f`, are
+  // pushed whole too, so a failing struct expression below also blocks it when an operator there
+  // drops rows and a field read is applied there to it, or to a column defined from it by
+  // renames, field reads, generators or unions, or `reads` has two or more levels.
+  private def unnestUnsafeBelow(g: Generate, reads: Iterable[Expression]): Boolean =
+    g.generator match {
+      case _: Unnest =>
+        readsBeyondFields(g.child) || (dropsRows(g.child) &&
+          computesUnsafeStruct(g.child, reads.exists(!_.children.head.isInstanceOf[Attribute])))
+      case _ => false
+    }
+
+  private def dropsRows(plan: LogicalPlan): Boolean = plan.exists {
+    case _: Join | _: Filter | _: Sample | _: GlobalLimit | _: LocalLimit | _: Offset => true
+    case g: Generate => !g.outer
+    case p => p.expressions.exists(SubqueryExpression.hasSubquery)
+  }
+
+  // Whether `plan` applies a field read, map_keys or map_values to a struct that an expression
+  // that can fail on some rows computes, also through columns defined from one by renames, field
+  // reads, generators or unions, or, if `deepRead`, defines a column or generator input by one.
+  private def computesUnsafeStruct(plan: LogicalPlan, deepRead: Boolean): Boolean = {
+    val failing = mutable.Set[ExprId]()
+    def failingStruct(e: Expression): Boolean = if (NestedColumnAliasing.readsFieldsOnly(e)) {
+      e.references.exists(a => failing.contains(a.exprId))
+    } else {
+      e.dataType.existsRecursively(_.isInstanceOf[StructType]) &&
+        !ExprUtils.canEvaluateUnconditionally(e)
+    }
+    // Children first, so that `failing` holds the columns they define.
+    def visit(p: LogicalPlan): Boolean = p.children.exists(visit) || {
+      val found = (p match {
+        case g: Generate => deepRead && g.generator.children.exists(failingStruct)
+        case _ => false
+      }) || p.expressions.exists(_.exists {
+        case s: SubqueryExpression => visit(s.plan)
+        case a: Alias => deepRead && failingStruct(a.child)
+        case e @ (_: GetStructField | _: GetArrayStructFields | _: MapKeys | _: MapValues) =>
+          failingStruct(e.children.head)
+        case _ => false
+      })
+      if (!found) {
+        p.expressions.foreach(_.foreach {
+          case a: Alias if failingStruct(a.child) => failing += a.exprId
+          case _ =>
+        })
+        p match {
+          case g: Generate if g.generator.children.exists(failingStruct) =>
+            failing ++= g.generatorOutput.map(_.exprId)
+          case u: Union =>
+            u.output.indices.foreach { i =>
+              if (u.children.exists(c => failing.contains(c.output(i).exprId))) {
+                failing += u.output(i).exprId
+              }
+            }
+          case _ =>
+        }
+      }
+      found
+    }
+    visit(plan)
+  }
+
+  private def readsBeyondFields(plan: LogicalPlan): Boolean = plan.exists(_.expressions.exists(
+    _.exists {
+      case _: GetStructField | _: GetArrayStructFields => false
+      case _: ExtractValue => true
+      case s: SubqueryExpression => readsBeyondFields(s.plan)
+      case _ => false
+    }))
 
   /**
    * Replace the reference attribute of extractor expression with generator input.
@@ -516,6 +655,8 @@ object GeneratorNestedColumnAliasing {
     case _: Stack => true
     case _: PosExplode => true
     case _: Inline => true
+    // Unlike for ExplodeBase, fields read from the UNNEST output are not pushed into its input.
+    case _: Unnest => SQLConf.get.getConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST)
     case _ => false
   }
 }
