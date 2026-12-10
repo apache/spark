@@ -107,19 +107,20 @@ private[spark] class LiveListenerBus(conf: SparkConf) {
     }
   }
 
-  def removeListener(listener: SparkListenerInterface): Unit = synchronized {
+  def removeListener(listener: SparkListenerInterface): Unit = {
     // Remove listener from all queues it was added to, and stop queues that have become empty.
-    queues.asScala
-      .filter { queue =>
+    val queuesToStop = synchronized {
+      val emptyQueues = queues.asScala.filter { queue =>
         queue.removeListener(listener)
         queue.listeners.isEmpty()
       }
-      .foreach { toRemove =>
-        if (started.get() && !stopped.get()) {
-          toRemove.stop()
-        }
-        queues.remove(toRemove)
-      }
+      emptyQueues.foreach(queues.remove(_))
+      if (started.get() && !stopped.get()) emptyQueues else Nil
+    }
+    // Stop the queues after releasing the lock, because stopping a queue waits for its dispatch
+    // thread, which may itself wait for this lock to remove an interrupted listener. The queues
+    // are removed first, so `addToQueue` creates a new queue rather than reuse a stopping one.
+    queuesToStop.foreach(_.stop())
   }
 
   /** Post an event to all queues. */
