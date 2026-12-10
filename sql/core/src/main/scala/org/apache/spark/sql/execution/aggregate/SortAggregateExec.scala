@@ -64,6 +64,14 @@ case class SortAggregateExec(
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
     val aggTime = longMetric("aggTime")
+    // Read the fields here, so that the closure below does not capture this node, and with it
+    // the whole child subtree, into every task.
+    val groupingExpressions = this.groupingExpressions
+    val aggregateExpressions = this.aggregateExpressions
+    val aggregateAttributes = this.aggregateAttributes
+    val initialInputBufferOffset = this.initialInputBufferOffset
+    val resultExpressions = this.resultExpressions
+    val inputAttributes = this.inputAttributes
     child.execute().mapPartitionsWithIndexInternal { (partIndex, iter) =>
       // Because the constructor of an aggregation iterator will read at least the first row,
       // we need to get the value of iter.hasNext first.
