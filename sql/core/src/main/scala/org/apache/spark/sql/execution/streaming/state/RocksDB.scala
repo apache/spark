@@ -197,6 +197,13 @@ class RocksDB(
   )
 
   private val byteArrayPair = new ByteArrayPair()
+  // The open prefix and range scans of each task, which one completion listener per task closes.
+  // A scan leaves its task's set when it is closed. Every task that opens a scan on this instance,
+  // even a single one, stays a key until it completes, so its listener is registered once. Keyed
+  // by `TaskContext.get()` at scan open, which in a barrier task is the `BarrierTaskContext`, not
+  // the `TaskContextImpl` that completion listeners receive. Scans opened on a thread without a
+  // task are not tracked. Guarded by itself.
+  private val scanIterators = mutable.HashMap.empty[TaskContext, mutable.Set[ScanIterator]]
   private val commitLatencyMs = new mutable.HashMap[String, Long]()
 
   private val loadMetrics = new mutable.HashMap[String, Long]()
@@ -559,8 +566,12 @@ class RocksDB(
         logInfo(log"Loaded empty store at version ${MDC(LogKeys.VERSION_NUM, version)} " +
           log"with empty uniqueId")
       } else {
+        val lineageStart = currVersionLineage.headOption.map { item =>
+          log" starting at ${MDC(LogKeys.MIN_VERSION_NUM, item.version)}"
+        }.getOrElse(log"")
         logInfo(log"Loaded ${MDC(LogKeys.VERSION_NUM, version)} " +
-          log"with uniqueId ${MDC(LogKeys.UUID, stateStoreCkptId)}")
+          log"with uniqueId ${MDC(LogKeys.UUID, stateStoreCkptId)}, lineage of " +
+          log"${MDC(LogKeys.COUNT, currVersionLineage.length)} versions" + lineageStart)
       }
     } catch {
       case t: Throwable =>
@@ -735,7 +746,8 @@ class RocksDB(
    * @param initialLineage The lineage for the target version (may be enriched by
    *                       getAdditionalEligibleSnapshots during auto-repair)
    * @return The lineage array to assign to currVersionLineage. During auto-repair,
-   *         this may contain more entries than the initial sparse lineage.
+   *         this may contain more entries than the initial sparse lineage. With
+   *         truncateLineageOnLoad, it has no versions before the loaded snapshot.
    */
   private def loadSnapshotWithCheckpointId(
       versionToLoad: Long,
@@ -816,9 +828,16 @@ class RocksDB(
       }
     }
 
-    val (_, autoRepairCompleted) = snapshotLoader.loadSnapshot(versionToLoad)
+    val (loadedSnapshotVersion, autoRepairCompleted) = snapshotLoader.loadSnapshot(versionToLoad)
     performedSnapshotAutoRepair = autoRepairCompleted
-    workingLineage
+    if (conf.truncateLineageOnLoad) {
+      // The snapshot upload path truncates the lineage only in memory, so after a restart the
+      // lineage read from the changelog can still start before the loaded snapshot, and every
+      // new changelog would carry those versions until this instance uploads a snapshot.
+      workingLineage.filter(_.version >= loadedSnapshotVersion)
+    } else {
+      workingLineage
+    }
   }
 
   /**
@@ -1728,6 +1747,118 @@ class RocksDB(
     }
   }
 
+  /**
+   * A prefix or range scan. Once it is exhausted or closed, it releases its native resources
+   * with `releaseResources`, and it is tracked for its task until then.
+   */
+  private abstract class ScanIterator(releaseResources: () => Unit)
+    extends NextIterator[ByteArrayPair] {
+    val taskContext: TaskContext = TaskContext.get()
+
+    override protected def close(): Unit = {
+      try {
+        releaseResources()
+      } finally {
+        if (taskContext != null) {
+          scanIterators.synchronized {
+            scanIterators.get(taskContext).foreach(_ -= this)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Tracks `scan` until it is closed. The task's first scan of this instance registers the
+   * cleanup listener that closes the task's open scans when the task completes.
+   */
+  private def registerScanIterator(scan: ScanIterator): NextIterator[ByteArrayPair] = {
+    val taskContext = scan.taskContext
+    if (taskContext != null) {
+      val firstScan = scanIterators.synchronized {
+        val first = !scanIterators.contains(taskContext)
+        scanIterators.getOrElseUpdate(taskContext, mutable.Set.empty) += scan
+        first
+      }
+      if (firstScan) {
+        // Use the context the scans are keyed by, not the listener's argument: a barrier task's
+        // `BarrierTaskContext` passes its listeners to the `TaskContextImpl` it wraps, which
+        // calls them with itself.
+        taskContext.addTaskCompletionListener[Unit](_ => completeTaskScans(taskContext))
+      }
+    }
+    scan
+  }
+
+  /** Closes the open scans of `taskContext`, e.g. before a store lease of the task is released. */
+  private[state] def closeScanIterators(taskContext: TaskContext): Unit = {
+    closeScanIteratorsForTasks(Seq(taskContext))
+  }
+
+  /** Closes the open scans of `taskContext` as it completes, and stops tracking the task. */
+  private def completeTaskScans(taskContext: TaskContext): Unit = scanIterators.synchronized {
+    Utils.tryWithSafeFinally {
+      closeScanIteratorsForTasks(Seq(taskContext))
+    } {
+      scanIterators.remove(taskContext)
+    }
+  }
+
+  /**
+   * Closes the open scans of `taskContexts`. Every scan is closed even if closing another one
+   * fails; the first failure is then thrown, with the later ones suppressed.
+   */
+  private def closeScanIteratorsForTasks(
+      taskContexts: Seq[TaskContext]): Unit = scanIterators.synchronized {
+    val scans = taskContexts.flatMap { taskContext =>
+      scanIterators.get(taskContext).map { taskScans =>
+        val open = taskScans.toList
+        taskScans.clear()
+        open
+      }.getOrElse(Nil)
+    }
+    var failure: Option[Throwable] = None
+    scans.foreach { scan =>
+      try {
+        scan.closeIfNeeded()
+      } catch {
+        case error: Throwable =>
+          failure match {
+            case None => failure = Some(error)
+            case Some(first) => if (first ne error) first.addSuppressed(error)
+          }
+      }
+    }
+    failure.foreach(error => throw error)
+  }
+
+  /** Number of open scans tracked for `taskContext`, or None if the task is not tracked. */
+  private[state] def numTrackedScans(taskContext: TaskContext): Option[Int] =
+    scanIterators.synchronized {
+      scanIterators.get(taskContext).map(_.size)
+    }
+
+  /** Closes the open scans of every task, e.g. before the native db is closed. */
+  private def closeAllScanIterators(): Unit = scanIterators.synchronized {
+    closeScanIteratorsForTasks(scanIterators.keys.toSeq)
+  }
+
+  /**
+   * Releases a scan's native iterator, read options and upper bound. The native iterator goes
+   * first, as it reads the upper bound until it is closed; the others are released even if
+   * closing it fails.
+   */
+  private def closeScanResources(
+      iter: RocksIterator,
+      readOptions: ReadOptions,
+      upperBound: Option[Slice]): Unit = {
+    Utils.tryWithSafeFinally {
+      iter.close()
+    } {
+      Utils.tryWithSafeFinally(readOptions.close())(upperBound.foreach(_.close()))
+    }
+  }
+
   def prefixScan(
       prefix: Array[Byte],
       cfName: String = StateStore.DEFAULT_COL_FAMILY_NAME): NextIterator[ByteArrayPair] = {
@@ -1745,18 +1876,8 @@ class RocksDB(
     val iter = db.newIterator(prefixScanReadOptions)
     iter.seek(updatedPrefix)
 
-    def closeResources(): Unit = {
-      iter.close()
-      prefixScanReadOptions.close()
-      upperBoundSlice.foreach(_.close())
-    }
-
-    // Attempt to close this iterator if there is a task failure, or a task interruption.
-    Option(TaskContext.get()).foreach { tc =>
-      tc.addTaskCompletionListener[Unit] { _ => closeResources() }
-    }
-
-    new NextIterator[ByteArrayPair] {
+    registerScanIterator(new ScanIterator(
+        () => closeScanResources(iter, prefixScanReadOptions, upperBoundSlice)) {
       override protected def getNext(): ByteArrayPair = {
         if (iter.isValid && iter.key().take(updatedPrefix.length).sameElements(updatedPrefix)) {
           val key = if (useColumnFamilies) {
@@ -1777,13 +1898,10 @@ class RocksDB(
           byteArrayPair
         } else {
           finished = true
-          closeResources()
           null
         }
       }
-
-      override protected def close(): Unit = closeResources()
-    }
+    })
   }
 
   /**
@@ -1833,17 +1951,8 @@ class RocksDB(
       iter.seekToFirst()
     }
 
-    def closeResources(): Unit = {
-      iter.close()
-      scanReadOptions.close()
-      upperBoundSlice.foreach(_.close())
-    }
-
-    Option(TaskContext.get()).foreach { tc =>
-      tc.addTaskCompletionListener[Unit] { _ => closeResources() }
-    }
-
-    new NextIterator[ByteArrayPair] {
+    registerScanIterator(new ScanIterator(
+        () => closeScanResources(iter, scanReadOptions, upperBoundSlice)) {
       override protected def getNext(): ByteArrayPair = {
         if (iter.isValid) {
           val key = if (useColumnFamilies) {
@@ -1864,13 +1973,10 @@ class RocksDB(
           byteArrayPair
         } else {
           finished = true
-          closeResources()
           null
         }
       }
-
-      override protected def close(): Unit = closeResources()
-    }
+    })
   }
 
   def release(): Unit = {}
@@ -2373,17 +2479,37 @@ class RocksDB(
   }
 
   private def closeDB(ignoreException: Boolean = true): Unit = {
-    if (db != null) {
-      // Cancel and wait until all background work finishes
-      db.cancelAllBackgroundWork(true)
-      if (ignoreException) {
-        // Close the DB instance
-        db.close()
-      } else {
-        // Close the DB instance and throw the exception if any
-        db.closeE()
+    // Close the open prefix and range scans first: their native iterators must not outlive the
+    // db. A failure to close one does not keep the db open.
+    // TODO: Full-DB iterators from iterator() and reusable iterators from reusableIterator() are
+    // not tracked, so they are not closed here; one still open when the db closes outlives it
+    // until its task's completion listener closes it. Scans and iterators opened on a thread
+    // without a task, such as the PySpark transformWithState state server's, are not tracked
+    // either, and nothing closes one that its reader abandons: the reader has to close it.
+    val scanCloseFailure = try {
+      closeAllScanIterators()
+      None
+    } catch {
+      case NonFatal(error) => Some(error)
+    }
+    Utils.tryWithSafeFinally {
+      if (db != null) {
+        // Cancel and wait until all background work finishes
+        db.cancelAllBackgroundWork(true)
+        if (ignoreException) {
+          // Close the DB instance
+          db.close()
+        } else {
+          // Close the DB instance and throw the exception if any
+          db.closeE()
+        }
+        db = null
       }
-      db = null
+    } {
+      scanCloseFailure.foreach { error =>
+        if (ignoreException) logWarning("Failed to close the open scans of the db", error)
+        else throw error
+      }
     }
   }
 
@@ -2766,6 +2892,7 @@ case class RocksDBConf(
     compressionCodec: String,
     verifyNonEmptyFilesInZip: Boolean,
     checkStaleReusedFilesInSnapshot: Boolean,
+    truncateLineageOnLoad: Boolean,
     allowFAllocate: Boolean,
     compression: String,
     reportSnapshotUploadLag: Boolean,
@@ -2888,6 +3015,12 @@ object RocksDBConf {
   private val CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF =
     SQLConfEntry(CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF_KEY, "true")
 
+  // Kill switch for truncating the checkpoint v2 lineage to the loaded snapshot when a version
+  // is reloaded from the checkpoint location.
+  val TRUNCATE_LINEAGE_ON_LOAD_CONF_KEY = "truncateLineageOnLoad"
+  private val TRUNCATE_LINEAGE_ON_LOAD_CONF =
+    SQLConfEntry(TRUNCATE_LINEAGE_ON_LOAD_CONF_KEY, "true")
+
   // Configuration to set the merge operator version for backward compatibility.
   // Version 1 (default): Uses comma "," as delimiter for StringAppendOperator
   // Version 2: Uses empty string "" as delimiter (no delimiter, direct concatenation)
@@ -2989,6 +3122,7 @@ object RocksDBConf {
       storeConf.compressionCodec,
       getBooleanConf(VERIFY_NON_EMPTY_FILES_IN_ZIP_CONF),
       getBooleanConf(CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF),
+      getBooleanConf(TRUNCATE_LINEAGE_ON_LOAD_CONF),
       getBooleanConf(ALLOW_FALLOCATE_CONF),
       getStringConf(COMPRESSION_CONF),
       storeConf.reportSnapshotUploadLag,

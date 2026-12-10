@@ -48,6 +48,20 @@ import org.apache.spark.util.ArrayImplicits._
 
 class SparkConnectSessionHolderSuite extends SharedSparkSession {
 
+  test("SPARK-62402: inactive operations cache expiration bounds") {
+    // A static conf, read from `SparkEnv` when a session first uses the cache.
+    val sparkConf = SparkEnv.get.conf
+    val key = Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS.key
+    val previous = sparkConf.getOption(key)
+    try {
+      sparkConf.set(key, Long.MaxValue.toString)
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      assert(sessionHolder.listInactiveOperations().isEmpty)
+    } finally {
+      previous.fold(sparkConf.remove(key))(sparkConf.set(key, _))
+    }
+  }
+
   test("DataFrame cache: Successful put and get") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     import sessionHolder.session.implicits._

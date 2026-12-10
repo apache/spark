@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.FileTypeColumnUsage
 import org.apache.spark.sql.catalyst.util.TypeUtils._
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.command.DDLUtils
 import org.apache.spark.sql.execution.datasources.{CreateTable => CreateTableV1}
 import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
@@ -355,13 +355,13 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
       insert.partitionSpec, partColNames, tblName, conf.resolver)
 
     val staticPartCols = normalizedPartSpec.filter(_._2.isDefined).keySet
-    val expectedColumns = {
-      val cols = insert.table.output.filterNot(a => staticPartCols.contains(a.name))
+    val tableColumns = {
+      val cols = insert.table.output
       // When the legacy config is disabled, restore the original nullability from the
       // catalog table schema. HadoopFsRelation forces dataSchema.asNullable for safe reads,
       // which strips NOT NULL constraints (both top-level and nested) from the
       // LogicalRelation output. We restore nullability so that AssertNotNull checks are
-      // properly injected.
+      // properly injected and a NULL static partition value is rejected below.
       if (conf.getConf(SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL)) {
         catalogTable.map { ct =>
           val catalogFields = ct.schema.fields.map(f => f.name -> f).toMap
@@ -378,6 +378,7 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
         cols
       }
     }
+    val expectedColumns = tableColumns.filterNot(a => staticPartCols.contains(a.name))
 
     val partitionsTrackedByCatalog = catalogTable.isDefined &&
       catalogTable.get.partitionColumnNames.nonEmpty &&
@@ -388,6 +389,16 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
         val spec = normalizedPartSpec.map(p => p._1 + "=" + p._2).mkString("[", ", ", "]")
         throw QueryCompilationErrors.invalidPartitionSpecError(
           s"The spec ($spec) contains an empty partition column value")
+      }
+    }
+    // Reject a NULL static partition value at analysis time. A per-row check would be too
+    // late: a static INSERT OVERWRITE deletes the partition before writing, and an insert of
+    // no rows still registers the partition.
+    if (conf.storeAssignmentPolicy != SQLConf.StoreAssignmentPolicy.LEGACY) {
+      normalizedPartSpec.foreach {
+        case (name, Some(null)) if tableColumns.exists(a => a.name == name && !a.nullable) =>
+          throw QueryExecutionErrors.notNullAssertViolation(s"\n$name\n")
+        case _ =>
       }
     }
 
