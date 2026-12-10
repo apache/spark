@@ -513,10 +513,11 @@ class RewriteWithExpressionSuite extends PlanTest {
     })
     assert(Optimizer.execute(delete) == delete)
 
-    // Read once, it is inlined as anywhere else.
-    assert(Optimizer.execute(DeleteFromTable(testRelation,
-      With(definition) { case Seq(ref) => ref < 10 })) ==
-      DeleteFromTable(testRelation, definition < 10))
+    // Read once, it is inlined as anywhere else. `copy` keeps the command's output attributes,
+    // which the rule must not replace.
+    val deleteReadOnce = DeleteFromTable(testRelation,
+      With(definition) { case Seq(ref) => ref < 10 })
+    assert(Optimizer.execute(deleteReadOnce) == deleteReadOnce.copy(condition = definition < 10))
   }
 
   test("SPARK-59962: a definition in a DECLARE VARIABLE default is not inlined like a command's") {

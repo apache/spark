@@ -1109,6 +1109,77 @@ class DataSourceV2SQLSuiteV1Filter
       spark.table("source"))
   }
 
+  test("CreateTableAsSelect: if not exists on an existing table returns zero counts") {
+    // testcat_atomic is a staging catalog
+    Seq("testcat", "testcat_atomic").foreach { catalogName =>
+      val t = s"$catalogName.table_name"
+      withTable(t) {
+        checkAnswer(
+          sql(s"CREATE TABLE IF NOT EXISTS $t USING foo AS SELECT id, data FROM source"),
+          Row(3L, 3L))
+        checkAnswer(
+          sql(s"CREATE TABLE IF NOT EXISTS $t USING foo AS SELECT id, data FROM source2"),
+          Row(0L, 0L))
+        checkAnswer(spark.table(t), spark.table("source"))
+      }
+    }
+  }
+
+  test("ReplaceTableAsSelect: a non-staging catalog returns the counts") {
+    val t = "testcat.table_name"
+    withSQLConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "false") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t USING foo AS SELECT id, data FROM source2")
+        val result = sql(s"REPLACE TABLE $t USING foo AS SELECT id, data FROM source")
+        assert(result.schema === StructType(Seq(
+          StructField("num_affected_rows", LongType, nullable = false),
+          StructField("num_inserted_rows", LongType, nullable = false))))
+        checkAnswer(result, Row(3L, 3L))
+        checkAnswer(spark.table(t), spark.table("source"))
+      }
+    }
+  }
+
+  test("legacy DSv2 command output is empty") {
+    val t = "legacyrow.t"
+    val ctas = "testcat.legacy_ctas"
+    val atomic = "testcat_atomic.legacy_ctas"
+    withSQLConf(
+        SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "true",
+        "spark.sql.catalog.legacyrow" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable(t, ctas, atomic) {
+        def checkCommand(statement: String, table: String, expected: Row*): Unit = {
+          val result = sql(statement)
+          assert(result.schema.isEmpty, statement)
+          checkAnswer(result, Seq.empty[Row])
+          checkAnswer(spark.table(table), expected)
+        }
+
+        checkCommand(s"CREATE TABLE $t AS SELECT 1 AS pk, 'a' AS dep", t, Row(1, "a"))
+        checkCommand(s"INSERT INTO $t VALUES (2, 'b')", t, Row(1, "a"), Row(2, "b"))
+        checkCommand(s"INSERT OVERWRITE $t VALUES (3, 'c'), (4, 'd')",
+          t, Row(3, "c"), Row(4, "d"))
+        checkCommand(s"UPDATE $t SET dep = 'e' WHERE pk = 3", t, Row(3, "e"), Row(4, "d"))
+        checkCommand(s"DELETE FROM $t WHERE pk < 4", t, Row(4, "d"))
+        checkCommand(
+          s"""MERGE INTO $t AS target
+             |USING (SELECT * FROM VALUES (4, 'f'), (5, 'g') AS s(pk, dep)) AS source
+             |ON target.pk = source.pk
+             |WHEN MATCHED THEN UPDATE SET *
+             |WHEN NOT MATCHED THEN INSERT *""".stripMargin,
+          t, Row(4, "f"), Row(5, "g"))
+        checkCommand(s"REPLACE TABLE $t AS SELECT 6 AS pk, 'h' AS dep", t, Row(6, "h"))
+        checkCommand(s"DELETE FROM $t", t)
+
+        checkCommand(s"CREATE TABLE $ctas AS SELECT 1 AS id", ctas, Row(1))
+        checkCommand(s"CREATE TABLE IF NOT EXISTS $ctas AS SELECT 2 AS id", ctas, Row(1))
+        checkCommand(s"CREATE TABLE $atomic AS SELECT 1 AS id", atomic, Row(1))
+        checkCommand(s"CREATE TABLE IF NOT EXISTS $atomic AS SELECT 2 AS id", atomic, Row(1))
+        checkCommand(s"REPLACE TABLE $atomic AS SELECT 3 AS id", atomic, Row(3))
+      }
+    }
+  }
+
   test("CreateTableAsSelect: use default catalog for v2 sources when default catalog is set") {
     spark.conf.set(SQLConf.DEFAULT_CATALOG.key, "testcat")
 
@@ -5452,9 +5523,15 @@ class DataSourceV2SQLSuiteV1Filter
 
   test("SPARK-49211: V2 Catalog support CTAS") {
     def checkCTAS(tableName: String, path: String): Unit = {
-      sql("CREATE TABLE " + tableName + " USING PARQUET LOCATION '" + path +
-        "' AS SELECT 1, 2, 3")
-      checkAnswer(sql("SELECT * FROM " + tableName), Row(1, 2, 3))
+      withSQLConf(
+          SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "false",
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
+        val result = sql("CREATE TABLE " + tableName + " USING PARQUET LOCATION '" + path +
+          "' AS SELECT 1, 2, 3")
+        assert(result.schema.fieldNames.toSeq === Seq("num_affected_rows", "num_inserted_rows"))
+        checkAnswer(result, Row(-1L, -1L))
+        checkAnswer(sql("SELECT * FROM " + tableName), Row(1, 2, 3))
+      }
     }
 
     // Reset CatalogManager to clear the materialized `spark_catalog` instance, so that we can
