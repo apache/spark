@@ -17,25 +17,20 @@
 
 package org.apache.spark.sql.execution.streaming.operators.stateful.join
 
-import java.util.Locale
-
 import scala.reflect.ClassTag
-import scala.util.Try
 
 import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ZippedPartitionsBaseRDD, ZippedPartitionsPartition}
 import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, Literal, PredicateHelper, TimestampAdd, TimestampAddInterval}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, PredicateHelper, TimestampAdd, TimestampAddInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
-import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MILLIS, MICROS_PER_MINUTE, MICROS_PER_SECOND}
-import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_MILLIS
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.operators.stateful.WatermarkSupport.watermarkExpression
 import org.apache.spark.sql.execution.streaming.state.{StateStoreCheckpointInfo, StateStoreCoordinatorRef, StateStoreProviderId}
-import org.apache.spark.sql.types.{CalendarIntervalType, DayTimeIntervalType, TimestampType}
-import org.apache.spark.unsafe.types.CalendarInterval
+import org.apache.spark.sql.types.TimestampType
 
 
 /**
@@ -230,48 +225,36 @@ object StreamingSymmetricHashJoinHelper extends Logging {
   }
 
   /**
-   * The length in microseconds by which `key` shifts an event time of `input` forward, when
-   * `key` is exactly that event time plus one constant of a fixed, positive length: a day-time
-   * interval, or a TIMESTAMPADD quantity in a unit up to HOUR. None for every other key, such as
-   * the event time itself, or a shift by months, by TIMESTAMPADD days or by a CalendarInterval.
+   * The most, in microseconds, by which `key` can shift an event time of `input` forward, when
+   * the expression of `key` is that event time plus one constant whose shift
+   * [[StreamingJoinHelper.constantTimeShiftMicros]] bounds: a day-time interval, a calendar
+   * interval without months, or a TIMESTAMPADD in a unit up to HOUR. An interval with whole days
+   * counts the time zone's range of UTC offsets, as Spark adds days in that zone. None for every
+   * other key, which keeps the watermark: the event time itself, a zero or backward shift, a shift
+   * by months or by TIMESTAMPADD in DAY or a longer unit, more than one constant, a column
+   * without a watermark, and a key column that a projection computes before the join, whose
+   * expression is not visible here.
    */
   private[join] def forwardShiftOfEventTimeMicros(
       key: Expression,
       input: Seq[Attribute]): Option[Long] = {
-    // The watermark comes from the input's output, not from the key's reference.
+    // The watermark comes from the input's output, not from the key's reference, which keeps the
+    // metadata of the plan it was taken from.
     def isEventTime(e: Expression): Boolean = e match {
       case a: Attribute => a.dataType == TimestampType &&
         input.exists(i => i.semanticEquals(a) && i.metadata.contains(delayKey))
       case _ => false
     }
-    // A fresh copy, as ConstantFolding makes, keeps the state of a stateful expression unchanged.
-    // A constant that fails to evaluate gives no shift.
-    def constant(e: Expression): Option[Any] = if (e.foldable) {
-      Try(e.freshCopyIfContainsStatefulExpression().eval()).toOption.flatMap(Option(_))
+    val shiftsEventTime = key match {
+      case TimestampAddInterval(start, _, _) => isEventTime(start)
+      case TimestampAdd(_, _, start, _) => isEventTime(start)
+      case _ => false
+    }
+    if (shiftsEventTime) {
+      StreamingJoinHelper.constantTimeShiftMicros(key).map(_._2).filter(_ > 0)
     } else {
       None
     }
-    val micros = key match {
-      case TimestampAddInterval(start, interval, _)
-          if isEventTime(start) && interval.dataType.isInstanceOf[DayTimeIntervalType] =>
-        constant(interval).collect { case m: Long => m }
-      case TimestampAdd(unit, quantity, start, _) if isEventTime(start) =>
-        val microsPerUnit = unit.toUpperCase(Locale.ROOT) match {
-          case "MICROSECOND" => Some(1L)
-          case "MILLISECOND" => Some(MICROS_PER_MILLIS)
-          case "SECOND" => Some(MICROS_PER_SECOND)
-          case "MINUTE" => Some(MICROS_PER_MINUTE)
-          case "HOUR" => Some(MICROS_PER_HOUR)
-          case _ => None
-        }
-        for {
-          perUnit <- microsPerUnit
-          q <- constant(quantity).collect { case q: Long => q }
-          m <- Try(Math.multiplyExact(q, perUnit)).toOption
-        } yield m
-      case _ => None
-    }
-    micros.filter(_ > 0)
   }
 
   /** Get the predicates defining the state watermarks for both sides of the join */
@@ -415,20 +398,18 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       }
     }
 
-    // Whether the expression is the column shifted only by literal intervals that the solver
-    // counts exactly: no months, and whole days only where the zone that the shift adds them in
-    // has a fixed offset. Elsewhere a day can be 23 or 25 hours, but the solver counts 24.
-    def addsDaysExactly(shift: TimestampAddInterval): Boolean =
-      shift.timeZoneId.exists(zone => DateTimeUtils.getZoneId(zone).getRules.isFixedOffset)
+    // Whether the expression is the column shifted only by intervals that the solver counts
+    // exactly, those whose shift StreamingJoinHelper.constantTimeShiftMicros knows exactly: no
+    // months, and whole days only where the zone that the shift adds them in has a fixed offset.
+    // Elsewhere a day can be 23 or 25 hours, but the solver counts 24.
     def isExactShiftOf(e: Expression, column: Attribute): Boolean = e match {
       case a: Attribute => a.semanticEquals(column)
       case Cast(child, TimestampType, _, _) if child.dataType == TimestampType =>
         isExactShiftOf(child, column)
-      case s @ TimestampAddInterval(start, Literal(micros: Long, _: DayTimeIntervalType), _) =>
-        (-MICROS_PER_DAY < micros && micros < MICROS_PER_DAY || addsDaysExactly(s)) &&
-          isExactShiftOf(start, column)
-      case s @ TimestampAddInterval(start, Literal(i: CalendarInterval, CalendarIntervalType), _) =>
-        i.months == 0 && (i.days == 0 || addsDaysExactly(s)) && isExactShiftOf(start, column)
+      case s @ TimestampAddInterval(start, _, _) =>
+        StreamingJoinHelper.constantTimeShiftMicros(s).exists { case (least, most) =>
+          least == most
+        } && isExactShiftOf(start, column)
       case _ => false
     }
     def conjuncts(e: Expression): Seq[Expression] = e match {

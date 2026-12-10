@@ -4788,13 +4788,17 @@ object SQLConf {
       .internal()
       .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, a stream-stream " +
         "join whose state is evicted by a watermarked join key reports the watermark as the " +
-        "state watermark of each input. When false, for an input whose key is its own event " +
-        "time plus a positive day-time interval, or plus TIMESTAMPADD of a positive constant in " +
-        "a unit up to HOUR, it reports the watermark minus that shift, since the state of that " +
-        "input holds rows with the event time down to there. The join's output watermark is the " +
-        "lowest state watermark, so a later stateful operator does not drop those rows as late. " +
-        "The checkpoint pins the value across restarts. Checkpoints written without this " +
-        "setting restore true.")
+        "state watermark of each input. When false, for an input whose join key is written as " +
+        "its own event-time column plus one constant that moves it forward, it reports the " +
+        "watermark minus the most that the constant can move it, since the state of that input " +
+        "holds rows with the event time down to there. The constant is a day-time interval, a " +
+        "calendar interval without months, or TIMESTAMPADD in a unit up to HOUR. An interval of " +
+        "whole days also counts the session time zone's range of UTC offsets, as Spark adds " +
+        "days in that zone: nothing in a zone with a fixed offset such as UTC, and one hour in " +
+        "America/Los_Angeles. Any other key, including a key column computed before the join, " +
+        "keeps the watermark. The join's output watermark is the lowest state watermark, so a " +
+        "later stateful operator does not drop those rows as late. The checkpoint pins the " +
+        "value across restarts. Checkpoints written without this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
