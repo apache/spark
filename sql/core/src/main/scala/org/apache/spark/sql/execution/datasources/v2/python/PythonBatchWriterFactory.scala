@@ -36,7 +36,7 @@ case class PythonBatchWriterFactory(
   override def createWriter(partitionId: Int, taskId: Long): DataWriter[InternalRow] = {
     new DataWriter[InternalRow] {
 
-      private[this] val metrics: Map[String, SQLMetric] = PythonCustomMetric.pythonMetrics
+      private[this] val metrics: Map[String, SQLMetric] = PythonCustomMetric.newPythonMetrics()
 
       private var commitMessage: PythonWriterCommitMessage = _
 
