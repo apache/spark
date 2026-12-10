@@ -1122,17 +1122,19 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
           clusterCols = clusterCols)
       }
     }.resolveToDataflowGraph()
-    val contextOpt = if (fullRefresh) {
-      Option(TestPipelineUpdateContext(
+    val context = if (fullRefresh) {
+      TestPipelineUpdateContext(
         spark = spark,
         unresolvedGraph = graph,
         refreshTables = NoTables,
         fullRefreshTables = AllTables,
-        storageRoot = storageRoot))
+        storageRoot = storageRoot)
     } else {
-      None
+      TestPipelineUpdateContext(spark = spark, unresolvedGraph = graph, storageRoot = storageRoot)
     }
-    materializeGraph(graph, contextOpt = contextOpt, storageRoot = storageRoot)
+    // PipelineExecution.startPipeline runs the FILE checks before it materializes.
+    DatasetManager.validateFileTypeUsage(graph, context)
+    materializeGraph(graph, contextOpt = Option(context), storageRoot = storageRoot)
   }
 
   private def checkFileError(
@@ -1227,16 +1229,38 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   }
 
   test("a FILE partition or clustering column named in another case is rejected") {
-    val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
-    checkFileError("FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.CLUSTERING_COLUMN", "0A000",
-        Map("colName" -> "`f`", "dataType" -> "\"FILE EXTERNAL\"")) {
-      materializeFileTable("t_file_cluster_case", schema, clusterCols = Some(Seq("F")))
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
+      checkFileError("FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.CLUSTERING_COLUMN", "0A000",
+          Map("colName" -> "`f`", "dataType" -> "\"FILE EXTERNAL\"")) {
+        materializeFileTable("t_file_cluster_case", schema, clusterCols = Some(Seq("F")))
+      }
+      checkFileError("FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.PARTITION_COLUMN", "0A000",
+          Map("colName" -> "`f`", "dataType" -> "\"FILE EXTERNAL\"")) {
+        materializeFileTable("t_file_part_case", schema, partitionCols = Some(Seq("F")))
+      }
+      assert(!tableExists("t_file_cluster_case") && !tableExists("t_file_part_case"))
     }
+  }
+
+  test("a table with a FILE column can be partitioned by another column") {
+    val schema = new StructType().add("f", FileType.external).add("p", IntegerType)
+    materializeFileTable("t_file_part_ok", schema, partitionCols = Some(Seq("p")))
+    val catalog = spark.sessionState.catalogManager.currentCatalog.asInstanceOf[TableCatalog]
+    val identifier = Identifier.of(Array(TestGraphRegistrationContext.DEFAULT_DATABASE),
+      "t_file_part_ok")
+    assert(catalog.loadTable(identifier).partitioning().toSeq.flatMap(_.references.toSeq)
+      .map(_.fieldNames.toSeq) === Seq(Seq("p")))
+  }
+
+  test("a FILE field of a struct cannot be a partition column") {
+    val schema = new StructType().add("id", IntegerType)
+      .add("s", new StructType().add("f", FileType.external))
     checkFileError("FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.PARTITION_COLUMN", "0A000",
-        Map("colName" -> "`f`", "dataType" -> "\"FILE EXTERNAL\"")) {
-      materializeFileTable("t_file_part_case", schema, partitionCols = Some(Seq("F")))
+        Map("colName" -> "`s`.`f`", "dataType" -> "\"FILE EXTERNAL\"")) {
+      materializeFileTable("t_file_struct_part", schema, partitionCols = Some(Seq("s.f")))
     }
-    assert(!tableExists("t_file_cluster_case") && !tableExists("t_file_part_case"))
+    assert(!tableExists("t_file_struct_part"))
   }
 
   test("a FILE field of an array of structs cannot be a clustering column") {
@@ -1255,9 +1279,8 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       materializeFileTable("t_file_part_path", schema, partitionCols = Some(Seq("id.x")))
     }
     assert(ex.cause match {
-      case e: SparkThrowable => e.getCondition != "INVALID_FIELD_NAME" &&
-        !e.getCondition.startsWith("FILE_TYPE_")
-      case _ => true
+      case e: SparkThrowable => e.getCondition == "UNSUPPORTED_PARTITION_TRANSFORM"
+      case _ => false
     })
   }
 

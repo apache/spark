@@ -221,6 +221,25 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("a write to a table that accepts any schema checks a FILE it declares as FILE EXTERNAL") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT, f FILE EXTERNAL) " +
+        "TBLPROPERTIES ('accept-any-schema' = 'true')")
+      val query = "SELECT 1 AS id, CAST(NULL AS FILE) AS f"
+      Seq(
+        () => sql(s"INSERT INTO testcat.t $query"),
+        () => sql(query).writeTo("testcat.t").append()
+      ).foreach { write =>
+        checkError(
+          exception = intercept[AnalysisException](write()),
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          sqlState = Some("42K01"),
+          parameters = Map("colNames" -> "[`f`]"))
+      }
+      assert(spark.table("testcat.t").count() === 0)
+    }
+  }
+
   test("a write to a table that accepts any schema can carry a FILE EXTERNAL") {
     withTable("testcat.t") {
       sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
@@ -277,6 +296,19 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
         }
       }
       assert(spark.table("testcat.t").count() === 2)
+    }
+  }
+
+  test("a streaming write to a sink that does not accept any schema is not checked") {
+    withTempDir { checkpointDir =>
+      val input = MemoryStream[Int]
+      val query = input.toDF().selectExpr("value AS id", "CAST(NULL AS FILE) AS f")
+        .writeStream
+        .format("memory")
+        .queryName("file_memory_sink")
+        .option("checkpointLocation", checkpointDir.getCanonicalPath)
+        .start()
+      query.stop()
     }
   }
 
