@@ -72,10 +72,10 @@ import org.apache.spark.annotation.Unstable
  * more than the largest byte array, 2147483632 bytes, and a `TRY_CAST` gives NULL instead,
  * whatever `spark.sql.ansi.enabled` is. The cast to STRING does not check that the bytes are
  * UTF-8, as the cast of a BINARY does not. A FILE inside an array, struct or map does not cast to
- * STRING yet. The files are read with the Hadoop configuration of the session at the time of the
- * analysis, so a Dataset that was analyzed before a setting changed keeps the old one. A range
- * that starts at the beginning of the file and is longer than the file fails with `SHORT_READ`,
- * and a range that starts after the beginning and ends outside the file fails with
+ * BINARY or STRING yet. The files are read with the Hadoop configuration of the session at the
+ * time of the analysis, so a Dataset that was analyzed before a setting changed keeps the old
+ * one. A range that starts at the beginning of the file and is longer than the file fails with
+ * `SHORT_READ`, and a range that starts after the beginning and ends outside the file fails with
  * `INVALID_BYTE_RANGE`. A value near the largest size can still fail when a row that holds it is
  * written, which is not a `LOAD_FILE_ERROR`. A struct of the fields other than `inline`, in their
  * order, or a variant object casts to a FILE of unknown mode; the value must have a uri. The keys

@@ -68,7 +68,9 @@ trait FileStorageInterface extends Closeable {
    * A range that starts at the beginning of the file and is longer than the file fails with
    * `SHORT_READ`, as the stream ends before it, without a look at the length of the file. A range
    * that starts after the beginning is checked against the length of the file first and fails
-   * with `INVALID_BYTE_RANGE`.
+   * with `INVALID_BYTE_RANGE`. A file that ends before the range, because it changed since its
+   * length was looked up, fails with `SHORT_READ` too, and never returns bytes from another
+   * position.
    *
    * Fails with a `LOAD_FILE_ERROR` error condition.
    */
@@ -100,6 +102,10 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
       request: FileByteRequest): Array[Byte] = {
     val limit = math.min(maxBytes, ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
     try {
+      // TODO: whether the uri of a FILE value is an encoded URI or a Hadoop path string is left to
+      // the FILE specification (SPARK-59132). Until then the uri is passed to `Path` as it is,
+      // without decoding percent-escapes, so `file:/data/Q1%20report.pdf` names a file called
+      // `Q1%20report.pdf`.
       val hadoopPath = new Path(path)
       val fs = hadoopPath.getFileSystem(hadoopConf)
       request match {
@@ -110,7 +116,9 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
     } catch {
       case e: SparkRuntimeException => throw e
       case e: FileNotFoundException =>
-        // A local file system reports a directory that is opened as a file that is not found.
+        // Only the open of a range from the start gets here, as the other reads look up the status
+        // first, see `getFileStatus`. A local file system reports a directory that is opened as a
+        // file that is not found.
         if (isDirectory(path)) {
           throw QueryExecutionErrors.loadFileContentFailedToReadError(
             path, new IOException(s"$path is a directory"))
@@ -132,9 +140,13 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
     }
   }
 
-  // The status of the file, which is not a directory.
+  // The status of the file, which is not a directory. A missing file fails here with
+  // `FILE_NOT_EXISTS`, without a second lookup to tell it from a directory.
   private def getFileStatus(fs: FileSystem, hadoopPath: Path, path: String): FileStatus = {
-    val status = fs.getFileStatus(hadoopPath)
+    val status = try fs.getFileStatus(hadoopPath) catch {
+      case e: FileNotFoundException =>
+        throw QueryExecutionErrors.loadFileContentNotExistsError(path, e)
+    }
     if (status.isDirectory) {
       throw new IOException(s"$path is a directory")
     }
@@ -197,23 +209,31 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
       case None => fs.open(hadoopPath)
     }
     Utils.tryWithResource(stream) { in =>
-      if (start > 0) {
+      if (start > 0 && length > 0) {
         try in.seek(start) catch {
-          case _: EOFException => // Seeking past the end reads nothing, reported below.
+          // The position after a failed seek is not specified, so the stream is not read from it.
+          // The file ended before `start`, for example because it shrank since its status was
+          // read, so none of the range is there.
+          case _: EOFException =>
+            throw QueryExecutionErrors.loadFileContentShortReadError(path, start, length, 0L)
         }
       }
-      val bytes = if (status.isDefined) {
+      if (status.isDefined) {
         val array = new Array[Byte](length.toInt)
         val count = in.readNBytes(array, 0, array.length)
-        if (count < array.length) java.util.Arrays.copyOf(array, count) else array
+        if (count < array.length) {
+          throw QueryExecutionErrors.loadFileContentShortReadError(
+            path, start, length, count.toLong)
+        }
+        array
       } else {
-        in.readNBytes(length.toInt)
+        val bytes = in.readNBytes(length.toInt)
+        if (bytes.length < length) {
+          throw QueryExecutionErrors.loadFileContentShortReadError(
+            path, start, length, bytes.length.toLong)
+        }
+        bytes
       }
-      if (bytes.length < length) {
-        throw QueryExecutionErrors.loadFileContentShortReadError(
-          path, start, length, bytes.length.toLong)
-      }
-      bytes
     }
   }
 }

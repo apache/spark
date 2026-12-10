@@ -45,7 +45,7 @@ SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 4;
 -- A NULL FILE is NULL.
 SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS STRING) FROM files WHERE id = 5;
 
--- The rows that are not selected are not read.
+-- The rows that are not selected, and a column that is not used, are not read.
 SELECT id, CAST(f AS STRING) FROM files WHERE id = 5;
 SELECT id FROM (SELECT id, CAST(f AS STRING) AS s FROM files) ORDER BY id;
 

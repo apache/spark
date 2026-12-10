@@ -48,7 +48,13 @@ object FileContentSource {
  */
 object FileContentReader {
 
-  /** Decides where the bytes of the non-null FILE `row` are. */
+  /**
+   * Decides where the bytes of the non-null FILE `row` are.
+   *
+   * TODO: a read does not check the checksum of the value against the file until the FILE
+   * specification (SPARK-59132) decides what a read does with it, so a value whose checksum no
+   * longer matches its file returns the new bytes.
+   */
   def resolve(row: InternalRow): FileContentSource = {
     if (!row.isNullAt(FileType.INLINE_INDEX)) {
       FileContentSource.Inline(row.getBinary(FileType.INLINE_INDEX))

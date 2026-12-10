@@ -17,15 +17,17 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Cast, Coalesce, EvalMode, If, IsNotNull, IsNull, Literal, NumericEvalContext, RaiseError}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Cast, Coalesce, EvalMode, Expression, If, IsNotNull, IsNull, Literal, NumericEvalContext, RaiseError}
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CharType, StringType, VarcharType}
+import org.apache.spark.sql.types.{BinaryType, CharType, FileType, StringType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class OuterJoinEliminationSuite extends PlanTest {
@@ -40,6 +42,27 @@ class OuterJoinEliminationSuite extends PlanTest {
 
   val testRelation = LocalRelation($"a".int, $"b".int, $"c".int)
   val testRelation1 = LocalRelation($"d".int, $"e".int, $"f".int)
+
+  test("joins: a filter that reads a file is not evaluated, so the join is not eliminated") {
+    val x = testRelation.subquery("x")
+    val y = testRelation1.subquery("y")
+    // A file that does not exist: a read gives NULL under TRY_CAST, which would filter out the
+    // NULL rows of the join.
+    val missing = InternalRow(
+      UTF8String.fromString("file:///no/such/dir/x.txt"), null, null, null, null, null)
+    val read = Cast(LoadFileContent(Literal.create(missing, FileType()), failOnError = false),
+      StringType)
+    val noRead = Cast(Literal.create(null, BinaryType), StringType)
+
+    def joinTypes(condition: Expression): Seq[JoinType] = {
+      val query = x.join(y, LeftOuter, Option("x.a".attr === "y.d".attr)).where(condition)
+      Optimize.execute(query.analyze).collect { case j: Join => j.joinType }
+    }
+    // The same condition without a read is evaluated, and eliminates the outer join.
+    assert(joinTypes(noRead === Literal("a")) === Seq(Inner))
+    // The tasks read files, not the optimizer.
+    assert(joinTypes(read === Literal("a")) === Seq(LeftOuter))
+  }
 
   test("joins: full outer to inner") {
     val x = testRelation.subquery("x")

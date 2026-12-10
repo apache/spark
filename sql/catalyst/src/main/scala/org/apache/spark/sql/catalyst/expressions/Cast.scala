@@ -338,9 +338,9 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Marks a cast that the user wrote as a function, such as `string(expr)` or `binary(expr)`. It
-   * is not [[USER_SPECIFIED_CAST]], which would change the column name and the truncation to
-   * CHAR and VARCHAR of these functions. `FileCastCoercion` reads it, so that a function cast of
-   * a FILE reads like a `CAST`.
+   * is not [[USER_SPECIFIED_CAST]], which would change the column name of these functions and
+   * would give `string(expr)` the default collation of its view or table. `FileCastCoercion`
+   * reads it, so that a function cast of a FILE reads like a `CAST`.
    */
   val FUNCTION_CAST = new TreeNodeTag[Unit]("function_cast")
 

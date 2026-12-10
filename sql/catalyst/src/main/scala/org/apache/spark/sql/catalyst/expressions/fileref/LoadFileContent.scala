@@ -36,13 +36,16 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  * analyzer puts it under the user's `CAST(file AS BINARY|STRING)`, see
  * [[org.apache.spark.sql.catalyst.analysis.FileCastCoercion]]; it is never written in a query.
  *
- * The expression reads when it is evaluated, so that it can be pushed down or reordered as any
- * other deterministic expression. It is not foldable, so that the optimizer never folds a read
- * into a constant, and the planners that evaluate a deterministic expression on the driver while a
- * query is planned, which are partition pruning, the evaluation of the rows of VALUES and of the
- * OPTIONS of a table, leave an expression that reads a file, see [[LoadFileContent.readsFile]],
- * to the tasks. Operators that evaluate every expression on the driver while a query runs, such
- * as the projection of a top-N collect, are not changed.
+ * The expression reads when it is evaluated, in the tasks. It is marked expensive, as a UDF is,
+ * so that the optimizer does not copy it into a filter that it pushes below a projection, which
+ * would read each file twice, or into the subquery of a runtime filter. It is not foldable, so
+ * that the optimizer never folds a read into a constant.
+ *
+ * No planner reads a file while it analyzes, optimizes or explains a query: every planner path that
+ * evaluates a deterministic expression on the driver checks [[LoadFileContent.readsFile]] first,
+ * see there for the list. Operators that evaluate expressions on the driver while a query runs,
+ * such as the projection of a top-N collect and the build keys of a broadcast hash join, read
+ * there.
  *
  * A value near the largest size, 2147483632 bytes, can still fail after the read, when a row that
  * holds it is written, as the size of a row is limited as well. That failure is not a
@@ -80,6 +83,11 @@ case class LoadFileContent(
   override def foldable: Boolean = false
 
   override def nullIntolerant: Boolean = true
+
+  // Each evaluation is a status lookup, an open and a read, and under TRY_CAST two reads can
+  // disagree, so the optimizer must not evaluate it twice, see PushPredicateThroughNonJoin and
+  // InjectRuntimeFilter.
+  override def expensive: Boolean = true
 
   final override val nodePatterns: Seq[TreePattern] = Seq(LOAD_FILE_CONTENT)
 
@@ -150,9 +158,20 @@ case class LoadFileContent(
 object LoadFileContent {
 
   /**
-   * Whether evaluating `e` reads a file. The planners that evaluate a deterministic expression on
-   * the driver while a query is planned, to prune partitions or to evaluate a constant, leave such
-   * an expression to the tasks, so that no file is read while a query is optimized or explained.
+   * Whether evaluating `e` reads a file. A planner that evaluates a deterministic expression on
+   * the driver while a query is analyzed, optimized or explained checks this first, so that no
+   * file is read there. What each does with such an expression:
+   *  - Partition pruning of V1 and V2 file sources and of Hive tables, DSv2 partition
+   *    predicates, metadata-only queries, `ConvertToLocalRelation` and outer join elimination
+   *    leave the read to the tasks: the filter or projection stays where it is, and the query
+   *    loses the pruning or the optimization.
+   *  - The evaluation of the rows of VALUES leaves it to the tasks, or fails with
+   *    `INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE` when
+   *    `spark.sql.inlineTable.nonFoldableExpressions.enabled` is off.
+   *  - An OPTIONS value of a table fails with `INVALID_SQL_SYNTAX.OPTION_IS_INVALID`, and a
+   *    time-travel timestamp with `INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE`.
+   *
+   * A maintainer who adds an evaluator on the driver adds it to this list.
    */
   def readsFile(e: Expression): Boolean = e.containsPattern(LOAD_FILE_CONTENT)
 

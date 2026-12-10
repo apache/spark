@@ -27,10 +27,13 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, Literal}
 import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
-import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.logical.{Join, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
-import org.apache.spark.sql.execution.{ExtendedMode, SparkPlan}
+import org.apache.spark.sql.execution.{ExtendedMode, FileSourceScanExec, FilterExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
+import org.apache.spark.sql.execution.datasources.v2.FileScan
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.col
@@ -402,49 +405,204 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
       "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
       "'checksum', CAST(NULL AS STRING)) AS FILE)"
 
-  // Optimizing, planning and explaining a query do not read the file, only running it does.
-  private def checkNotReadWhilePlanned(query: String, missing: String): Unit = {
-    val df = sql(query)
-    val qe = df.queryExecution
+  // The driver never looks up or opens a file in the file system that records, see
+  // FileTypeDriverAccessFileSystem.
+  private def assertNoDriverAccess(): Unit = {
+    assert(FileTypeDriverAccessFileSystem.driverAccesses.isEmpty,
+      FileTypeDriverAccessFileSystem.driverAccesses.mkString(", "))
+  }
+
+  // Runs `body` with the file system that records the accesses of the driver, from a clean state.
+  private def withDriverAccessFs(body: => Unit): Unit = {
+    withSQLConf(FileTypeDriverAccessFileSystem.conf) {
+      FileTypeDriverAccessFileSystem.clear()
+      try body finally FileTypeDriverAccessFileSystem.clear()
+    }
+  }
+
+  // Optimizing, planning and explaining a query do not read the file, only running it does, and
+  // the driver does not look up or open the file in the file system that records, also not while
+  // the query runs: a read that fails there could be swallowed or moved into the tasks' listing.
+  private def checkNotReadWhilePlanned(query: String, missing: String): Unit =
+    checkNotReadWhilePlanned(sql(query), missing)
+
+  private def checkNotReadWhilePlanned(df: => DataFrame, missing: String): Unit = {
+    val query = df
+    val qe = query.queryExecution
     qe.analyzed
     qe.optimizedPlan
     qe.sparkPlan
     qe.executedPlan
     assert(qe.explainString(ExtendedMode).contains("loadfilecontent"))
     assert(qe.optimizedPlan.exists(_.expressions.exists(_.exists(_.isInstanceOf[LoadFileContent]))))
+    assertNoDriverAccess()
     checkLoadError("LOAD_FILE_ERROR.FILE_NOT_EXISTS", Map("path" -> missing)) {
-      df.collect()
+      query.collect()
     }
+    assertNoDriverAccess()
+  }
+
+  // The scans of the executed plan of `df`, which has run, hold no read in their partition
+  // filters, and a filter above them holds it.
+  private def checkReadStaysAboveScan(df: DataFrame): Unit = {
+    val plan = df.queryExecution.executedPlan
+    val scanFilters = collect(plan) {
+      case scan: FileSourceScanExec => Some(scan.partitionFilters)
+      case b: BatchScanExec => b.scan match {
+        case scan: FileScan => Some(scan.partitionFilters)
+        case _ => None
+      }
+    }.flatten
+    assert(scanFilters.nonEmpty, plan.toString)
+    assert(scanFilters.flatten.forall(!LoadFileContent.readsFile(_)), plan.toString)
+    assert(collect(plan) { case f: FilterExec => f.condition }.exists(LoadFileContent.readsFile),
+      plan.toString)
   }
 
   test("a partition filter that reads a file does not read it while the query is planned") {
     withTempDir { dir =>
-      val x = writeFile(dir, "x.txt", utf8("x"))
-      val missing = new File(dir, "missing.txt").toURI.toString
+      val xFile = new File(dir, "x.txt")
+      Files.write(xFile.toPath, utf8("x"))
+      val x = FileTypeDriverAccessFileSystem.uriOf(xFile)
+      val missing = FileTypeDriverAccessFileSystem.uriOf(new File(dir, "missing.txt"))
       withTable("pt") {
         sql("CREATE TABLE pt (id INT, p STRING) USING parquet PARTITIONED BY (p)")
         sql("INSERT INTO pt VALUES (1, 'x'), (2, 'y'), (3, 'x')")
         val filter = (uri: String) => s"p = CAST(${fileLiteral(s"'$uri'")} AS STRING)"
-        Seq("parquet", "").foreach { v1List =>
-          withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> v1List) {
-            withClue(s"v1 sources '$v1List': ") {
-              checkNotReadWhilePlanned(s"SELECT id FROM pt WHERE ${filter(missing)}", missing)
-              // The filter is evaluated by the tasks, so the answer is the same as it was.
-              checkAnswer(sql(s"SELECT id FROM pt WHERE ${filter(x)}"), Seq(Row(1), Row(3)))
+        withDriverAccessFs {
+          Seq("parquet", "").foreach { v1List =>
+            withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> v1List) {
+              withClue(s"v1 sources '$v1List': ") {
+                checkNotReadWhilePlanned(s"SELECT id FROM pt WHERE ${filter(missing)}", missing)
+                // The filter is evaluated by the tasks, so the answer is the same as it was.
+                val kept = sql(s"SELECT id FROM pt WHERE ${filter(x)}")
+                checkAnswer(kept, Seq(Row(1), Row(3)))
+                checkReadStaysAboveScan(kept)
+                checkAnswer(
+                  sql(s"SELECT id FROM pt WHERE ${filter(x)} AND id > 1"), Seq(Row(3)))
+                // A filter that reads no file still prunes.
+                val pruned = sql("SELECT id FROM pt WHERE p = 'x'").queryExecution.executedPlan
+                assert(pruned.toString.contains("PartitionFilters: [isnotnull(p"), pruned)
+                assertNoDriverAccess()
+              }
+            }
+          }
+          // A table that normalizes its VARCHAR partition column in the scan keeps the filter out
+          // of the partition filters, as the filters of the other columns are rewritten there.
+          withTable("pv") {
+            sql("CREATE TABLE pv (id INT, p VARCHAR(5)) USING parquet PARTITIONED BY (p)")
+            sql("INSERT INTO pv VALUES (1, 'x'), (2, 'y'), (3, 'x')")
+            Seq("true", "false").foreach { inScan =>
+              withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan) {
+                withClue(s"read side in scan $inScan: ") {
+                  checkNotReadWhilePlanned(
+                    s"SELECT id FROM pv WHERE ${filter(missing)}", missing)
+                  val kept = sql(s"SELECT id FROM pv WHERE ${filter(x)}")
+                  checkAnswer(kept, Seq(Row(1), Row(3)))
+                  checkReadStaysAboveScan(kept)
+                  assertNoDriverAccess()
+                }
+              }
+            }
+          }
+          // The files of a table that is read by its path are listed by the file index.
+          withTempPath { path =>
+            sql("SELECT id, p FROM pt").write.partitionBy("p").parquet(path.getCanonicalPath)
+            val query = s"SELECT id FROM parquet.`${path.getCanonicalPath}`"
+            checkNotReadWhilePlanned(s"$query WHERE ${filter(missing)}", missing)
+            checkAnswer(sql(s"$query WHERE ${filter(x)}"), Seq(Row(1), Row(3)))
+            assertNoDriverAccess()
+            // A V2 file scan, which a read through the DataFrameReader gets when parquet is not
+            // a V1 source, pushes its partition filters in FileScanBuilder.
+            withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+              def v2(uri: String): DataFrame =
+                spark.read.parquet(path.getCanonicalPath).where(filter(uri)).select("id")
+              assert(collect(v2(x).queryExecution.executedPlan) {
+                case b: BatchScanExec => b
+              }.nonEmpty)
+              checkNotReadWhilePlanned(v2(missing), missing)
+              val kept = v2(x)
+              checkAnswer(kept, Seq(Row(1), Row(3)))
+              checkReadStaysAboveScan(kept)
+              assertNoDriverAccess()
+            }
+            // An aggregate over a partition column is not answered from the metadata when its
+            // filter reads a file.
+            withSQLConf(SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true") {
+              checkNotReadWhilePlanned(
+                s"SELECT max(p) FROM parquet.`${path.getCanonicalPath}` WHERE ${filter(missing)}",
+                missing)
               checkAnswer(
-                sql(s"SELECT id FROM pt WHERE ${filter(x)} AND id > 1"), Seq(Row(3)))
-              // A filter that reads no file still prunes.
-              val pruned = sql("SELECT id FROM pt WHERE p = 'x'").queryExecution.executedPlan
-              assert(pruned.toString.contains("PartitionFilters: [isnotnull(p"), pruned)
+                sql(s"SELECT max(p) FROM parquet.`${path.getCanonicalPath}` " +
+                  s"WHERE ${filter(x)}"),
+                Row("x"))
+              assertNoDriverAccess()
             }
           }
         }
-        // The files of a table that is read by its path are listed by the file index.
-        withTempPath { path =>
-          sql("SELECT id, p FROM pt").write.partitionBy("p").parquet(path.getCanonicalPath)
-          val query = s"SELECT id FROM parquet.`${path.getCanonicalPath}`"
-          checkNotReadWhilePlanned(s"$query WHERE ${filter(missing)}", missing)
-          checkAnswer(sql(s"$query WHERE ${filter(x)}"), Seq(Row(1), Row(3)))
+      }
+    }
+  }
+
+  test("a filter or a join on a projected read does not read the file again") {
+    withTempDir { dir =>
+      val a = new File(dir, "a.txt")
+      val b = new File(dir, "b.txt")
+      Files.write(a.toPath, utf8("xa"))
+      Files.write(b.toPath, utf8("xb"))
+      withDriverAccessFs {
+        withFilesView(
+          (1, ref(FileTypeDriverAccessFileSystem.uriOf(a))),
+          (2, ref(FileTypeDriverAccessFileSystem.uriOf(b)))) {
+          withTempView("t") {
+            Seq("xa", "yy").toDF("s").createOrReplaceTempView("t")
+            val projected = "SELECT id, TRY_CAST(f AS STRING) AS s FROM files"
+            Seq(
+              (s"SELECT id, s FROM ($projected) WHERE s = 'xa'", Seq(Row(1, "xa"))),
+              (s"SELECT * FROM ($projected) d JOIN t ON d.s = t.s", Seq(Row(1, "xa", "xa"))),
+              (s"SELECT * FROM ($projected) d WHERE s IS NOT NULL AND s <> 'xb'",
+                Seq(Row(1, "xa")))).foreach { case (query, expected) =>
+              withClue(s"$query: ") {
+                val df = sql(query)
+                // The read is in the projection only, where the filter reads its result.
+                assert(loadsIn(df.queryExecution.optimizedPlan).size === 1,
+                  df.queryExecution.optimizedPlan.toString)
+                FileTypeDriverAccessFileSystem.clear()
+                assert(df.collect().toSeq === expected)
+                // Each file is opened once by the one run of the query, also when the planner
+                // pushes a filter through the projection above the scan.
+                assert(FileTypeDriverAccessFileSystem.opensOf(a) === 1,
+                  df.queryExecution.executedPlan.toString)
+                assert(FileTypeDriverAccessFileSystem.opensOf(b) === 1)
+                assertNoDriverAccess()
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a filter that reads a file and eliminates no outer join is evaluated by the tasks") {
+    withTempDir { dir =>
+      val ref = new File(dir, "ref.bin")
+      Files.write(ref.toPath, utf8("a"))
+      withDriverAccessFs {
+        withTempView("l", "r") {
+          Seq(1, 2).toDF("id").createOrReplaceTempView("l")
+          Seq((1, "a"), (3, "c")).toDF("id", "s").createOrReplaceTempView("r")
+          val read = s"CAST(${fileLiteral(s"'${FileTypeDriverAccessFileSystem.uriOf(ref)}'")} " +
+            "AS STRING)"
+          val df = sql(s"SELECT * FROM l LEFT JOIN r ON l.id = r.id WHERE $read = r.s")
+          val qe = df.queryExecution
+          qe.optimizedPlan
+          qe.explainString(ExtendedMode)
+          qe.executedPlan
+          assertNoDriverAccess()
+          // The IS NOT NULL constraint inferred for r.s still eliminates the outer join.
+          assert(qe.optimizedPlan.collect { case j: Join => j.joinType } === Seq(Inner))
+          checkAnswer(df, Row(1, 1, "a"))
+          assertNoDriverAccess()
         }
       }
     }
@@ -507,7 +665,7 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
         val load = LoadFileContent(Literal.create(row, FileType()), failOnError, Some(bound))
         intercept[SparkException](load.eval(InternalRow.empty))
       }
-      // A failed read is still NULL, and the interrupt check is unchanged.
+      // A failed read is still NULL under TRY_CAST and still an error under CAST.
       val missing = new File(dir, "missing.txt").toURI.toString
       val failed = InternalRow(UTF8String.fromString(missing), null, null, null, null, null)
       val live = spark.sparkContext.broadcast(

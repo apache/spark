@@ -16,17 +16,18 @@
  */
 package org.apache.spark.sql.catalyst.expressions.fileref
 
-import java.io.{File, FileNotFoundException, IOException}
+import java.io.{ByteArrayInputStream, EOFException, File, FileNotFoundException, IOException}
 import java.lang.management.ManagementFactory
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.{AccessDeniedException, Files}
 import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue}
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, FileSystem, FSDataInputStream, FSDataOutputStream, Path}
+import org.apache.hadoop.fs.{FileStatus, FileSystem, FSDataInputStream, FSDataOutputStream, Path, PositionedReadable, Seekable}
 import org.apache.hadoop.fs.impl.OpenFileParameters
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.util.Progressable
@@ -52,6 +53,8 @@ class FileContentReaderSuite extends SparkFunSuite {
     conf.set("fs.file.impl", classOf[DebugFilesystem].getName)
     conf.setBoolean("fs.file.impl.disable.cache", true)
     conf.set("fs.fake.impl", classOf[FileContentReaderSuite.FakeFileSystem].getName)
+    conf.set("fs.shrunk.impl", classOf[FileContentReaderSuite.ShrunkFileSystem].getName)
+    conf.setBoolean("fs.shrunk.impl.disable.cache", true)
     conf
   }
 
@@ -266,6 +269,9 @@ class FileContentReaderSuite extends SparkFunSuite {
 
   test("a forged size does not allocate memory for it") {
     withFile(digits) { uri =>
+      // Warm up with a small read that fails the same way, so that the initialization of the
+      // classes the read needs, which depends on the tests that ran before, is not counted.
+      intercept[SparkRuntimeException](read(fileRow(uri, 0L, 20L)))
       // A size at the bound, on a file of 10 bytes, fails when the stream ends, without a buffer
       // of 2GB. The array grows with the bytes that are read, so far less than 1MB is allocated.
       val allocated = allocatedBy {
@@ -389,6 +395,47 @@ class FileContentReaderSuite extends SparkFunSuite {
     }
   }
 
+  test("a file that shrank since its status was read is a short read, not wrong bytes") {
+    // The status reports 1000 bytes, the stream holds 300, and its seek past the end fails
+    // without moving, as the specification of a Hadoop stream allows.
+    val uri = "shrunk:///data"
+    val content = (0 until 300).map(_.toByte).toArray
+    // Whole file: the stream ends before the length of the status.
+    checkLoadError("LOAD_FILE_ERROR.SHORT_READ",
+      Map("path" -> uri, "offset" -> "0", "expectedBytes" -> "1000", "actualBytes" -> "300")) {
+      read(fileRow(uri))
+    }
+    // The seek fails, and the bytes at the start of the file are not the requested range.
+    checkLoadError("LOAD_FILE_ERROR.SHORT_READ",
+      Map("path" -> uri, "offset" -> "500", "expectedBytes" -> "100", "actualBytes" -> "0")) {
+      read(fileRow(uri, 500L, 100L))
+    }
+    // A range that starts inside the remaining bytes and ends after them.
+    checkLoadError("LOAD_FILE_ERROR.SHORT_READ",
+      Map("path" -> uri, "offset" -> "250", "expectedBytes" -> "100", "actualBytes" -> "50")) {
+      read(fileRow(uri, 250L, 100L))
+    }
+    // An empty range has nothing to read, wherever it is, and a range that is there still reads.
+    assert(read(fileRow(uri, 500L, 0L)).isEmpty)
+    assert(read(fileRow(uri, 100L, 50L)) === content.slice(100, 150))
+  }
+
+  test("a missing file is looked up once") {
+    def statusLookups(row: InternalRow): Int = {
+      FileContentReaderSuite.ShrunkFileSystem.statusLookups.set(0)
+      checkLoadError("LOAD_FILE_ERROR.FILE_NOT_EXISTS", Map("path" -> "shrunk:///gone")) {
+        read(row)
+      }
+      FileContentReaderSuite.ShrunkFileSystem.statusLookups.get()
+    }
+    // The whole file and a range after the start look up the status, which fails.
+    assert(statusLookups(fileRow("shrunk:///gone")) === 1)
+    assert(statusLookups(fileRow("shrunk:///gone", 2L, 4L)) === 1)
+    // A range from the start fetches no status, so that a missing file is told from a directory
+    // by one lookup after the open fails.
+    assert(statusLookups(fileRow("shrunk:///gone", 0L, 4L)) === 1)
+  }
+
   test("a file that cannot be read by the user") {
     checkLoadError("LOAD_FILE_ERROR.READ_UNAUTHORIZED", Map("path" -> "fake:///denied")) {
       read(fileRow("fake:///denied"))
@@ -463,6 +510,55 @@ object FileContentReaderSuite {
 
   object RecordingFileSystem {
     val opened = new ConcurrentLinkedQueue[String]()
+  }
+
+  /**
+   * A file system whose files hold 300 bytes, `0, 1, 2, ...`, while their status reports 1000, as
+   * after a shrink of the file. Its stream fails a seek past its end with an EOFException without
+   * moving, which the specification of a Hadoop stream allows. `/gone` does not exist. It counts
+   * the status lookups.
+   */
+  class ShrunkFileSystem extends FakeFileSystem {
+    private val shrunkUri = URI.create("shrunk:///")
+
+    override def getUri: URI = shrunkUri
+
+    override def getFileStatus(path: Path): FileStatus = {
+      ShrunkFileSystem.statusLookups.incrementAndGet()
+      if (path.getName == "gone") throw new FileNotFoundException(path.toString)
+      new FileStatus(1000L, false, 1, 128L << 20, 0L, path)
+    }
+
+    override def open(path: Path, bufferSize: Int): FSDataInputStream = {
+      if (path.getName == "gone") throw new FileNotFoundException(path.toString)
+      new FSDataInputStream(new ShrunkFileSystem.Stream((0 until 300).map(_.toByte).toArray))
+    }
+  }
+
+  object ShrunkFileSystem {
+    val statusLookups = new AtomicInteger(0)
+
+    class Stream(data: Array[Byte])
+      extends ByteArrayInputStream(data) with Seekable with PositionedReadable {
+
+      override def getPos: Long = pos.toLong
+
+      override def seek(target: Long): Unit = {
+        if (target > count) throw new EOFException(s"Cannot seek to $target")
+        pos = target.toInt
+      }
+
+      override def seekToNewSource(target: Long): Boolean = false
+
+      override def read(position: Long, buffer: Array[Byte], offset: Int, length: Int): Int =
+        throw new UnsupportedOperationException
+
+      override def readFully(position: Long, buffer: Array[Byte], offset: Int, length: Int): Unit =
+        throw new UnsupportedOperationException
+
+      override def readFully(position: Long, buffer: Array[Byte]): Unit =
+        throw new UnsupportedOperationException
+    }
   }
 
   /**

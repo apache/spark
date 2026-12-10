@@ -889,13 +889,18 @@ object SQLConf {
         "data sources store FILE columns. For a Parquet table whose data schema holds a FILE, " +
         "V2 aggregate pushdown answers an aggregation from the file footers only when every " +
         "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. A cast of " +
-        "a FILE value to BINARY or STRING reads the file in the tasks with the Hadoop " +
+        "a FILE value to BINARY or STRING reads the file where the expression is evaluated, " +
+        "in the tasks except for operators that evaluate expressions on the driver while a " +
+        "query runs, such as the projection of a top-N collect and the keys of a broadcast " +
+        "hash join's build side, which read on the driver, with the Hadoop " +
         "configuration of the session, which each analysis of a plan with such a cast " +
         "broadcasts to the executors, also an analysis that only asks for the schema or " +
         "explains the plan, and a subquery or view that is analyzed on its own broadcasts " +
         "its own. A projection or filter with such a cast over a local relation is evaluated " +
-        "by a job instead of on the driver. Enabling this flag does not guarantee full SQL " +
-        "support: casts and other operations may still fail until their respective features " +
+        "by a job instead of on the driver. A filter that reads a file is not used to prune " +
+        "partitions, so such a filter on a partition column scans every partition the other " +
+        "filters keep and is evaluated for each row. Enabling this flag does not guarantee full " +
+        "SQL support: casts and other operations may still fail until their respective features " +
         "are implemented.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
