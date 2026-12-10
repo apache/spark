@@ -3160,6 +3160,22 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                     [func(*r) for r in rows], self._vals(func, BooleanType(), schema, rows)
                 )
 
+    def test_udf_transpile_and_or_stay_plain_when_nothing_can_raise(self):
+        # SPARK-61913: the lazy CASE WHEN is only for chains that can raise.
+        def narrowed(x):
+            return x is not None and x > 0 and x < 10
+
+        def two_columns(x, y):
+            return x > 0 and y < 5
+
+        loose = {"spark.sql.experimental.optimizer.transpileNullStrictness": "loose"}
+        for func, conf in [(narrowed, {}), (two_columns, loose)]:
+            with self.subTest(func=func.__name__), self.sql_conf({**_TRANSPILE_ON, **conf}):
+                u = self._transpiled_udf(func, BooleanType())
+                df = self.spark.range(3).selectExpr("id as x", "id as y")
+                cols = df.columns[: func.__code__.co_argcount]
+                self.assertNotIn("CASE WHEN", self._optimized_plan(df.select(u(*cols))))
+
     def test_udf_transpile_null_narrowing_through_and_or(self):
         # Earlier `and` / `or` operands narrow the later ones, so no NULL guard is left...
         def and_guard(x):
