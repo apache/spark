@@ -1917,9 +1917,12 @@ Some of them are as follows.
     a warning for an input evicted by a key that the join condition writes as that input's
     event-time column plus a positive interval or `timestampadd` quantity of a fixed length, such as
     seconds, minutes or hours, when the operator after the join reads that event time, such as the
-    right input of `leftTime = rightTime + INTERVAL 1 SECOND`. Join on `leftTime - INTERVAL 1 SECOND
-    = rightTime` instead, and start the changed query from a new checkpoint location, as this
-    changes the join's keys. Other keys, including a key column that the input computes from its
+    right input of `leftTime = rightTime + INTERVAL 1 SECOND`. Write that equality as a range of
+    zero width instead, as in `leftTime BETWEEN rightTime + INTERVAL 1 SECOND AND rightTime +
+    INTERVAL 1 SECOND`, so that the join evicts by the range, and start the changed query from a new
+    checkpoint location, as this changes the join's keys. Moving the shift to the other side of the
+    equality can lose matches instead (see Semantic Guarantees of Stream-stream Inner Joins with
+    Watermarking). Other keys, including a key column that the input computes from its
     event time, are not checked yet (see
     [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). Nor is an input whose event
     time reaches the later operator only through an operator that computes it, such as a typed map

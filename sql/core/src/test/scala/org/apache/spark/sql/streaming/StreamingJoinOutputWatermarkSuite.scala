@@ -298,6 +298,39 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
+  // The range of zero width that the key warning suggests matches the same rows as the equality,
+  // but the join evicts by the range, so its output watermark covers the shift. A right row at 19
+  // seconds is stored, the watermark reaches 20 seconds, and an on-time left row at 21 seconds
+  // matches it: the window [10, 20) gets that row, as in the batch answer. The query logs no key
+  // warning, and the watermark direction check accepts it too, as no equality key is watermarked.
+  // For a key that adds a timestampadd quantity, the warning gives the bound as an interval, the
+  // second one here, as state eviction derives no cutoff from timestampadd.
+  Seq("rightTime + INTERVAL 2 SECONDS", "rightTime + INTERVAL '02' SECOND").foreach { shifted =>
+    test(s"the range of zero width that the key warning suggests, on $shifted, runs with the " +
+        "batch answer") {
+      withJoinConf {
+        val (leftInput, left) = input("left")
+        val (rightInput, right) = input("right")
+        val result = left.join(right,
+            expr(s"leftKey = rightKey AND leftTime BETWEEN $shifted AND $shifted"))
+          .groupBy(window($"rightTime", "10 seconds")).count()
+          .select($"window.start".cast("long"), $"count")
+        val logAppender = new LogAppender("join output watermark")
+        withLogAppender(logAppender, level = Some(Level.WARN)) {
+          testStream(result)(
+            MultiAddData(leftInput, (2, 19L))(rightInput, (1, 19L)), ProcessAllAvailable(),
+            MultiAddData(leftInput, (3, 30L))(rightInput, (4, 30L)), ProcessAllAvailable(),
+            MultiAddData(leftInput, (8, 25L))(rightInput, (9, 25L)), ProcessAllAvailable(),
+            AddData(leftInput, (1, 21L)), ProcessAllAvailable(),
+            MultiAddData(leftInput, (5, 60L))(rightInput, (6, 60L)), ProcessAllAvailable(),
+            AddData(leftInput, (7, 61L)), CheckAnswer((10L, 1L)))
+        }
+        assert(!logAppender.loggingEvents.exists(
+          _.getMessage.getFormattedMessage.contains("is evicted by its join key")))
+      }
+    }
+  }
+
   // inline generates leftTime only from the left time, so the window gets every joined row,
   // although the other field of the struct reads the right input, which has no cutoff.
   test("a range join bounded on one side only before inline over a struct of both inputs") {
@@ -319,18 +352,18 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
 
   // The left watermark is on a join key, so eviction removes right rows by their key. The query
   // runs whatever the key. It logs a warning, once, only for a key that is rightTime plus a
-  // positive constant, as the optimizer leaves the condition, with the condition that moves the
-  // shift to the left key. It logs none for rightTime itself, a key that the right input computes,
-  // or another column, which the check does not decide.
+  // positive constant, as the optimizer leaves the condition, with the range of zero width to
+  // write instead. It logs none for rightTime itself, a key that the right input computes, or
+  // another column, which the check does not decide.
   Seq(
     ("rightTime plus an interval", "rightTime + INTERVAL 1 SECOND",
-      Some("join on leftTime - INTERVAL '01' SECOND = rightTime instead of leftTime = " +
-        "rightTime + INTERVAL '01' SECOND. This changes the join's keys, so start the changed " +
-        "query from a new checkpoint location.")),
+      Some("join on leftTime BETWEEN rightTime + INTERVAL '01' SECOND AND rightTime + " +
+        "INTERVAL '01' SECOND instead of leftTime = rightTime + INTERVAL '01' SECOND. This " +
+        "changes the join's keys, so start the changed query from a new checkpoint location.")),
     ("rightTime plus a timestampadd quantity", "timestampadd(SECOND, 1, rightTime)",
-      Some("join on timestampadd(SECOND, -1, leftTime) = rightTime instead of leftTime = " +
-        "timestampadd(SECOND, 1L, rightTime). This changes the join's keys, so start the changed " +
-        "query from a new checkpoint location.")),
+      Some("join on leftTime BETWEEN rightTime + INTERVAL '01' SECOND AND rightTime + " +
+        "INTERVAL '01' SECOND instead of leftTime = timestampadd(SECOND, 1L, rightTime). This " +
+        "changes the join's keys, so start the changed query from a new checkpoint location.")),
     ("rightTime", "rightTime", None),
     ("a key the right input computes", "rightTs", None),
     ("another column", "rightOther", None)

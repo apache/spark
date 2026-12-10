@@ -2076,7 +2076,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     val shifted = warnings(TimestampAddInterval(_, second, utc))
     assert(shifted.exists(w => w.contains("The state of the right input of a stream-stream join " +
       "is evicted by its join key") && w.contains("That key is above the event time rt") &&
-      w.contains(s"join on lt - ${second.sql} = rt instead of lt =") &&
+      w.contains(s"join on lt BETWEEN rt + ${second.sql} AND rt + ${second.sql} instead of lt =") &&
       w.contains("start the changed query from a new checkpoint location")), shifted)
     // A shift of a fixed length has an exact rewrite.
     Seq[Attribute => Expression](
@@ -2086,10 +2086,11 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       assert(warnings(key).exists(_.contains("That key is above the event time rt")))
     }
     assert(warnings(TimestampAdd("SECOND", Literal(1L), _, utc)).exists(
-      _.contains("join on timestampadd(SECOND, -1, lt) = rt instead of")))
-    // Not decided: no warning. Spark adds months and days in the session time zone, and clamps to
-    // the end of a month, so moving such a shift to the other side matches other rows, and the
-    // check has no rewrite to give.
+      _.contains("join on lt BETWEEN rt + INTERVAL '01' SECOND AND rt + INTERVAL '01' SECOND " +
+        "instead of lt = timestampadd(SECOND, 1L, rt)")))
+    // Not decided: no warning. State eviction derives no cutoff from a range through months, or
+    // days in a time zone whose offset changes, so the range of zero width that the warning
+    // suggests would leave the input without a cutoff.
     val losAngeles = Some("America/Los_Angeles")
     Seq[Attribute => Expression](identity,
       TimestampAddInterval(_, Literal(-1000000L, DayTimeIntervalType()), utc),

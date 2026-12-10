@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_HOUR, MICROS_PER_MILLIS, MICROS_PER_MINUTE, MICROS_PER_SECOND}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.errors.QueryCompilationErrors.{toSQLExpr, toSQLStmt}
 import org.apache.spark.sql.internal.SQLConf
@@ -203,15 +204,21 @@ object UnsupportedOperationChecker extends Logging {
                   "so the join can emit its old rows below its output watermark, and a later " +
                   s"stateful operator drops them as late. $fix.", j))
               case _: WithoutCutoff =>
-              case KeyAboveEventTime(side, key, eventTime, otherKey, rewritten) =>
+              // TODO(SPARK-62839): once the join's output watermark accounts for the shift of
+              //  such a key, the join no longer emits rows below it, and this warning goes.
+              // Moving the shift to the other input's side of the equality instead makes that
+              // side a backward shift of the other input's event time, which loses matches and
+              // which checkStreamStreamJoinWatermarkDirection rejects.
+              case KeyAboveEventTime(side, key, eventTime, otherKey, bound) =>
                 keyEvictedWarnings += s"The state of the $side input of a stream-stream join is " +
                   s"evicted by its join key ${key.sql}, as the join keys have a watermark. That " +
                   s"key is above the event time ${eventTime.sql} of that input, so the join can " +
                   "emit its old rows below its output watermark, and a later stateful operator " +
-                  "drops them as late. To avoid it, move the shift to the other input's side of " +
-                  s"the condition: join on $rewritten instead of ${otherKey.sql} = ${key.sql}. " +
-                  "This changes the join's keys, so start the changed query from a new " +
-                  "checkpoint location."
+                  "drops them as late. To avoid it, write that equality as a range of zero " +
+                  "width, so that the join evicts by the range instead of the key: join on " +
+                  s"${otherKey.sql} BETWEEN $bound AND $bound instead of " +
+                  s"${otherKey.sql} = ${key.sql}. This changes the join's keys, so start the " +
+                  "changed query from a new checkpoint location."
             }
           case _ =>
         }
@@ -240,11 +247,11 @@ object UnsupportedOperationChecker extends Logging {
   // An input without a cutoff on its event time, and how to give it one.
   private case class WithoutCutoff(side: String, fix: String) extends JoinInputFinding
   // An input evicted by its join key at the watermarked position, `key`, which is its event time
-  // plus a positive constant, while the other input's key there is `otherKey`, and the condition
-  // with the shift on that other side.
+  // plus a positive constant, while the other input's key there is `otherKey`, and `key` as the
+  // bound of a range that state eviction derives a cutoff from.
   private case class KeyAboveEventTime(
-      side: String, key: Expression, eventTime: Attribute, otherKey: Expression,
-      rewritten: String) extends JoinInputFinding
+      side: String, key: Expression, eventTime: Attribute, otherKey: Expression, bound: String)
+    extends JoinInputFinding
 
   // The inputs of a stream-stream join with an event time that the later operator's event times,
   // `sources`, can come from, as eviction treats them. With a watermark in the join keys, eviction
@@ -280,9 +287,9 @@ object UnsupportedOperationChecker extends Logging {
         ("right", right, left, evictionKeys.map(_.swap)))
       inputs.flatMap {
         case (side, input, _, Some((key, otherKey))) =>
-          aboveEventTime(key, otherKey, input).collect {
-            case (eventTime, rewritten) if sources.contains(eventTime) =>
-              KeyAboveEventTime(side, key, eventTime, otherKey, rewritten)
+          aboveEventTime(key, input).collect {
+            case (eventTime, bound) if sources.contains(eventTime) =>
+              KeyAboveEventTime(side, key, eventTime, otherKey, bound)
           }
         case _ => None
       } ++ inputs.collectFirst {
@@ -299,10 +306,11 @@ object UnsupportedOperationChecker extends Logging {
   }
 
   // The event-time column of `input` that `key` is, plus a positive constant of a fixed length,
-  // as the optimizer leaves the addition of an interval or a timestampadd quantity, and the
-  // condition with the shift on the side of `otherKey`. Any other key is not decided.
-  private def aboveEventTime(
-      key: Expression, otherKey: Expression, input: LogicalPlan): Option[(Attribute, String)] = {
+  // as the optimizer leaves the addition of an interval or a timestampadd quantity, and the same
+  // value as a range bound. State eviction derives no cutoff from timestampadd, so the bound adds
+  // its quantity as an interval, which is exact for the units of a fixed length. Any other key is
+  // not decided.
+  private def aboveEventTime(key: Expression, input: LogicalPlan): Option[(Attribute, String)] = {
     def eventTimeOf(e: Expression): Option[Attribute] = e match {
       case a: Attribute => input.output.find(_.exprId == a.exprId).filter(hasEventTimeCol)
       case _ => None
@@ -314,18 +322,20 @@ object UnsupportedOperationChecker extends Logging {
         c.days >= 0 && c.microseconds >= 0 && (c.days > 0 || c.microseconds > 0)
       case _ => false
     }
-    // Spark adds months, and days in a time zone whose offset changes, in the session time zone,
-    // and clamps to the end of a month, so moving such a shift, or a timestampadd quantity of a
-    // day or a longer unit, to the other input's side can match other rows. The check gives no
-    // warning for such a key (SPARK-62766).
+    // State eviction derives no cutoff from a range through months, or days in a time zone whose
+    // offset changes, or a timestampadd quantity of a day or a longer unit, so the range of zero
+    // width that the warning suggests would leave such an input without a cutoff. The check
+    // gives no warning for such a key (SPARK-62766).
     if (StreamingJoinHelper.hasCalendarInterval(key)) return None
     key match {
       case TimestampAddInterval(time, interval: Literal, _) if isPositive(interval) =>
-        eventTimeOf(time).map(t => t -> s"${otherKey.sql} - ${interval.sql} = ${t.sql}")
+        eventTimeOf(time).map(_ -> key.sql)
       case TimestampAdd(unit, Literal(quantity: Long, _), time, _) if quantity > 0 =>
-        eventTimeOf(time).map { t =>
-          t -> s"timestampadd($unit, ${-quantity}, ${otherKey.sql}) = ${t.sql}"
-        }
+        val unitMicros = Map("MICROSECOND" -> 1L, "MILLISECOND" -> MICROS_PER_MILLIS,
+          "SECOND" -> MICROS_PER_SECOND, "MINUTE" -> MICROS_PER_MINUTE, "HOUR" -> MICROS_PER_HOUR)
+        val micros = Math.multiplyExact(quantity, unitMicros(unit.toUpperCase(Locale.ROOT)))
+        val interval = Literal(micros, DayTimeIntervalType(DayTimeIntervalType.SECOND))
+        eventTimeOf(time).map(_ -> s"${time.sql} + ${interval.sql}")
       case _ => None
     }
   }
