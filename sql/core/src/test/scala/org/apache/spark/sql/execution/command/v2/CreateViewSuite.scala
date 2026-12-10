@@ -914,6 +914,62 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
     }
   }
 
+  test("SPARK-62436: Fixed V2 view enforces VARCHAR length stored on nested named_struct field") {
+    val codes = "spark_catalog.default.src_named_struct_codes"
+    val innerV = s"$catalog.$namespace.v2_inner_named_struct_code"
+    val outerCompV = s"$catalog.$namespace.v2_outer_named_struct_comp"
+    val outerBindV = s"$catalog.$namespace.v2_outer_named_struct_bind"
+    val outerArrV = s"$catalog.$namespace.v2_outer_named_struct_arr"
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      withTable(codes) {
+        sql(s"CREATE TABLE $codes (code VARCHAR(2), wider_code VARCHAR(8), n INT) USING parquet")
+        sql(s"INSERT INTO $codes VALUES ('ok', 'abcdef', 1)")
+        sql(s"CREATE VIEW $innerV AS SELECT code FROM $codes")
+        sql(s"CREATE VIEW $outerCompV WITH SCHEMA COMPENSATION AS " +
+          s"SELECT named_struct('code', code) AS details FROM $innerV")
+        sql(s"CREATE VIEW $outerBindV WITH SCHEMA BINDING AS " +
+          s"SELECT named_struct('code', code) AS details FROM $innerV")
+        sql(s"CREATE VIEW $outerArrV WITH SCHEMA COMPENSATION AS " +
+          s"SELECT array(named_struct('code', code)) AS items FROM $innerV")
+
+        withBothViewAnalyzers {
+          assert(sql(s"SELECT length(details.code) FROM $outerCompV").collect().toSeq ===
+            Seq(Row(2)))
+          assert(sql(s"SELECT length(details.code) FROM $outerBindV").collect().toSeq ===
+            Seq(Row(2)))
+          assert(sql(s"SELECT length(items[0].code) FROM $outerArrV").collect().toSeq ===
+            Seq(Row(2)))
+        }
+
+        // Redefine only the inner view to expose the wider column; all fixed outer views must
+        // keep enforcing the original VARCHAR(2) limit saved on details.code.
+        sql(s"CREATE OR REPLACE VIEW $innerV AS SELECT wider_code AS code FROM $codes")
+        withBothViewAnalyzers {
+          Seq(
+            s"SELECT length(details.code) FROM $outerCompV",
+            s"SELECT length(details.code) FROM $outerBindV",
+            s"SELECT length(items[0].code) FROM $outerArrV"
+          ).foreach { q =>
+            withClue(q) {
+              checkError(
+                exception = intercept[SparkRuntimeException](sql(q).collect()),
+                condition = "EXCEED_LIMIT_LENGTH",
+                parameters = Map("limit" -> "2"))
+            }
+          }
+        }
+
+        // Changing the inner view column to INT must fail analysis on the BINDING outer view
+        // even for SELECT count(*).
+        sql(s"CREATE OR REPLACE VIEW $innerV AS SELECT n AS code FROM $codes")
+        withBothViewAnalyzers {
+          val e = intercept[AnalysisException](sql(s"SELECT count(*) FROM $outerBindV").collect())
+          assert(e.getCondition === "CANNOT_UP_CAST_DATATYPE")
+        }
+      }
+    }
+  }
+
   test("SPARK-62436: V2 INSERT preserves UDT beside CHAR and parses reserved keyword fields") {
     val udtDst = s"$nonPartitionCatalog.$namespace.dst_v2_udt_char"
     val kwView = s"$catalog.$namespace.v2_kw_struct_char"

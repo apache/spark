@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
   AttributeSet,
   Cast,
+  CreateNamedStruct,
   Expression,
   NamedExpression
 }
@@ -174,6 +175,18 @@ object ViewResolution {
     }
   }
 
+  private def hasNestedCharVarcharMetadata(dt: DataType): Boolean = dt match {
+    case StructType(fields) =>
+      fields.exists { f =>
+        CharVarcharUtils.getRawTypeString(f.metadata).isDefined ||
+          hasNestedCharVarcharMetadata(f.dataType)
+      }
+    case ArrayType(et, _) => hasNestedCharVarcharMetadata(et)
+    case MapType(kt, vt, _) =>
+      hasNestedCharVarcharMetadata(kt) || hasNestedCharVarcharMetadata(vt)
+    case _ => false
+  }
+
   private def withFixedColumnType(
       alias: Alias,
       cast: Cast,
@@ -181,8 +194,11 @@ object ViewResolution {
       queryChild: LogicalPlan,
       cteDefs: Map[Long, LogicalPlan],
       isBinding: Boolean): Alias = {
+    if (CharVarcharUtils.hasCharVarchar(cast.dataType)) return alias
     val stored = CharVarcharUtils.getRawTypeString(alias.metadata)
-    if (stored.isEmpty || CharVarcharUtils.hasCharVarchar(cast.dataType)) return alias
+    // A constructed struct column (e.g. `named_struct('code', code)`) records CHAR/VARCHAR
+    // metadata on nested `StructField`s of `cast.dataType` rather than on `alias.metadata`.
+    if (stored.isEmpty && !hasNestedCharVarcharMetadata(cast.dataType)) return alias
 
     // Unlike a user-written CAST(c AS STRING), this view-generated cast doesn't erase the
     // annotation: the alias puts it back. Drop an identity cast so filters can reach the scan,
@@ -190,7 +206,8 @@ object ViewResolution {
     val sameType = cast.dataType == column.dataType
     lazy val bound = CharVarcharUtils.restoreCharVarcharTypes(cast.dataType, alias.metadata)
     val sameDeclared =
-      (sameType && stored == CharVarcharUtils.getRawTypeString(column.metadata)) ||
+      (sameType && stored.isDefined &&
+        stored == CharVarcharUtils.getRawTypeString(column.metadata)) ||
         DataType.equalsIgnoreNullability(
           bound, CharVarcharUtils.restoreCharVarcharTypes(column.dataType, column.metadata))
     if (sameDeclared && columnSatisfiesBound(column, bound, queryChild, cteDefs)) {
@@ -325,6 +342,17 @@ object ViewResolution {
                 CharVarcharUtils.hasCharVarchar(innerTarget) &&
                 DataType.equalsIgnoreNullability(expected, innerTarget) =>
             true
+          case Some(Alias(cns: CreateNamedStruct, _)) =>
+            expected match {
+              case StructType(fields) if cns.valExprs.length == fields.length =>
+                cns.valExprs.zip(fields).forall { case (valExpr, field) =>
+                  !CharVarcharUtils.hasCharVarchar(field.dataType) || (valExpr match {
+                    case attr: Attribute => check(attr, field.dataType, p.child, cteDefs)
+                    case _ => false
+                  })
+                }
+              case _ => false
+            }
           case _ => false
         }
       case a: Aggregate =>
