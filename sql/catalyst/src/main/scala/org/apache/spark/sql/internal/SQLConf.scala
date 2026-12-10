@@ -33,7 +33,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.mapreduce.OutputCommitter
 import org.slf4j.event.Level
 
-import org.apache.spark.{ErrorMessageFormat, SparkConf, SparkContext, SparkException, TaskContext}
+import org.apache.spark.{ErrorMessageFormat, SparkConf, SparkContext, SparkException, SparkIllegalArgumentException, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.io.FileCommitProtocol
@@ -7938,7 +7938,15 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
       // a fallback conf, so that we can check its parent.
       getConfigEntry(key) match {
         case e: FallbackConfigEntry[_] =>
-          getConfString(e.fallback.key, defaultValue)
+          try {
+            getConfString(e.fallback.key, defaultValue)
+          } catch {
+            // The fallback checks the default value, and its errors name its own key.
+            case ex: SparkIllegalArgumentException
+                if ex.getMessageParameters.get("confName") == e.fallback.key =>
+              throw new SparkIllegalArgumentException(
+                ex.getCondition, ex.getMessageParameters.asScala.toMap.updated("confName", key))
+          }
         case e: ConfigEntry[_] if defaultValue != null && defaultValue != ConfigEntry.UNDEFINED =>
           // Only verify configs in the SQLConf object
           e.valueConverter(defaultValue)
