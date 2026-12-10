@@ -379,7 +379,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       defaultExpr: Expression,
       expectedCol: Attribute,
       conf: SQLConf): NamedExpression = {
-    val rawType = CharVarcharUtils.getRawType(expectedCol.metadata).getOrElse(expectedCol.dataType)
+    val rawType = CharVarcharUtils.getRawType(expectedCol.dataType, expectedCol.metadata)
+      .getOrElse(expectedCol.dataType)
     val checked = if (CharVarcharUtils.hasCharVarchar(rawType) &&
         CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
       val value = defaultExpr match {
@@ -465,7 +466,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         matchedCols += matched.head.name
         val matchedCol = matched.head
         val actualExpectedCol = expectedCol.withDataType {
-          CharVarcharUtils.getRawType(expectedCol.metadata).getOrElse(expectedCol.dataType)
+          CharVarcharUtils.getRawType(expectedCol.dataType, expectedCol.metadata)
+            .getOrElse(expectedCol.dataType)
         }
         val childFillDefaultValue = defaultValueFillMode == RECURSE
         (matchedCol.dataType, actualExpectedCol.dataType) match {
@@ -532,7 +534,9 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     // for top-level columns, since generated columns cannot be nested.
     val autoFilledGenCols = mutable.Set.empty[String]
     val actualExpectedCols = expectedCols.map { attr =>
-      attr.withDataType { CharVarcharUtils.getRawType(attr.metadata).getOrElse(attr.dataType) }
+      attr.withDataType {
+        CharVarcharUtils.getRawType(attr.dataType, attr.metadata).getOrElse(attr.dataType)
+      }
     }
     if (inputCols.size > actualExpectedCols.size) {
       val extraColsStr = inputCols.takeRight(inputCols.size - actualExpectedCols.size)

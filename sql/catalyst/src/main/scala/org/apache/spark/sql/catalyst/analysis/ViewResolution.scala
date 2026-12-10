@@ -18,8 +18,17 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, NamedExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, View}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Cast, NamedExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  CTERelationRef,
+  LeafNode,
+  LogicalPlan,
+  Project,
+  UnionBase,
+  View,
+  WithCTE
+}
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -103,28 +112,35 @@ object ViewResolution {
       desc.viewSchemaMode match {
         case SchemaEvolution | SchemaTypeEvolution => p
         case _ =>
+          lazy val hasUnion = p.child.exists(_.isInstanceOf[UnionBase])
           p.mapExpressions {
             case a @ Alias(cast @ Cast(column: NamedExpression, _, _, _), _) =>
-              withFixedColumnType(a, cast, column)
+              withFixedColumnType(a, cast, column, p.child, hasUnion)
             case other => other
           }
       }
     case _ => query
   }
 
-  private def withFixedColumnType(alias: Alias, cast: Cast, column: NamedExpression): Alias = {
+  private def withFixedColumnType(
+      alias: Alias,
+      cast: Cast,
+      column: NamedExpression,
+      queryChild: LogicalPlan,
+      hasUnion: => Boolean): Alias = {
     val stored = CharVarcharUtils.getRawTypeString(alias.metadata)
     if (stored.isEmpty || CharVarcharUtils.hasCharVarchar(cast.dataType)) return alias
 
     // Unlike a user-written CAST(c AS STRING), this view-generated cast doesn't erase the
-    // annotation: the alias puts it back. Drop an identity cast so filters can reach the scan.
+    // annotation: the alias puts it back. Drop an identity cast so filters can reach the scan,
+    // provided no union branch underneath produces values outside the declared bound.
     val sameType = cast.dataType == column.dataType
-    if (sameType && stored == CharVarcharUtils.getRawTypeString(column.metadata)) {
-      return alias.withNewChild(column)
-    }
-    val bound = CharVarcharUtils.restoreCharVarcharTypes(cast.dataType, alias.metadata)
-    val source = CharVarcharUtils.restoreCharVarcharTypes(column.dataType, column.metadata)
-    if (DataType.equalsIgnoreNullability(bound, source)) {
+    lazy val bound = CharVarcharUtils.restoreCharVarcharTypes(cast.dataType, alias.metadata)
+    val sameDeclared =
+      (sameType && stored == CharVarcharUtils.getRawTypeString(column.metadata)) ||
+        DataType.equalsIgnoreNullability(
+          bound, CharVarcharUtils.restoreCharVarcharTypes(column.dataType, column.metadata))
+    if (sameDeclared && (!hasUnion || columnMatchesAllBranches(column, bound, queryChild))) {
       return if (sameType) alias.withNewChild(column) else alias
     }
 
@@ -139,6 +155,84 @@ object ViewResolution {
     // The inner cast enforces the declared bound; the outer one keeps the view's STRING
     // representation, including field metadata and nullability for complex types.
     alias.withNewChild(cast.copy(child = cast.copy(dataType = target)))
+  }
+
+  // `Union.mergeChildOutputs` copies the leftmost branch's metadata onto the union's output even
+  // when another branch produces unpadded STRING or a different CHAR/VARCHAR length. Trace a
+  // column through any union producing it so a fixed v2 view drops its cast only when every branch
+  // actually satisfies `bound`.
+  private def columnMatchesAllBranches(
+      column: NamedExpression,
+      bound: DataType,
+      plan: LogicalPlan): Boolean = {
+    def restored(a: Attribute): DataType =
+      CharVarcharUtils.restoreCharVarcharTypes(a.dataType, a.metadata)
+
+    def check(
+        target: Attribute,
+        expected: DataType,
+        node: LogicalPlan,
+        cteDefs: Map[Long, LogicalPlan]): Boolean = node match {
+      case w: WithCTE =>
+        val updatedDefs = cteDefs ++ w.cteDefs.map(d => d.id -> d.child)
+        check(target, expected, w.plan, updatedDefs)
+      case ref: CTERelationRef =>
+        val idx = ref.output.indexWhere(_.exprId == target.exprId)
+        if (idx < 0) {
+          true
+        } else {
+          cteDefs.get(ref.cteId).forall { defPlan =>
+            idx < defPlan.output.length && {
+              val defAttr = defPlan.output(idx)
+              DataType.equalsIgnoreNullability(expected, restored(defAttr)) &&
+                check(defAttr, expected, defPlan, cteDefs)
+            }
+          }
+        }
+      case u: UnionBase =>
+        val idx = u.output.indexWhere(_.exprId == target.exprId)
+        if (idx < 0) {
+          true
+        } else {
+          u.children.forall { branch =>
+            idx < branch.output.length && {
+              val branchAttr = branch.output(idx)
+              DataType.equalsIgnoreNullability(expected, restored(branchAttr)) &&
+                check(branchAttr, expected, branch, cteDefs)
+            }
+          }
+        }
+      case p: Project =>
+        p.projectList.find(_.exprId == target.exprId) match {
+          case Some(Alias(inner: Attribute, _)) => check(inner, expected, p.child, cteDefs)
+          case Some(Alias(Cast(inner: Attribute, dt, _, _), _)) if inner.dataType == dt =>
+            check(inner, expected, p.child, cteDefs)
+          case Some(Alias(expr, _)) =>
+            expr.references.forall { ref =>
+              val refType = restored(ref)
+              !CharVarcharUtils.hasCharVarchar(refType) || check(ref, refType, p.child, cteDefs)
+            }
+          case Some(a: Attribute) => check(a, expected, p.child, cteDefs)
+          case _ => true
+        }
+      case a: Aggregate =>
+        a.aggregateExpressions.find(_.exprId == target.exprId) match {
+          case Some(Alias(inner: Attribute, _)) => check(inner, expected, a.child, cteDefs)
+          case Some(inner: Attribute) => check(inner, expected, a.child, cteDefs)
+          case _ => true
+        }
+      case _: LeafNode => true
+      case other =>
+        other.children.find(_.outputSet.contains(target)) match {
+          case Some(child) => check(target, expected, child, cteDefs)
+          case None => true
+        }
+    }
+
+    column match {
+      case attr: Attribute => check(attr, bound, plan, Map.empty)
+      case _ => true
+    }
   }
 
   private def resolveInViewContext(

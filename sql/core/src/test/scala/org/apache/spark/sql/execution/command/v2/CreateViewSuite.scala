@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, TableCatalog, View}
 import org.apache.spark.sql.execution.{command, FileSourceScanExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CharType, StructField, StructType, VarcharType}
+import org.apache.spark.sql.types.{CharType, StructField, StructType, TimestampType, VarcharType}
 import org.apache.spark.tags.DataSourceV2Test
 
 @DataSourceV2Test
@@ -549,6 +549,95 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
           val v = s"$catalog.$namespace.v2_nested_not_null_$i"
           sql(s"CREATE VIEW $v WITH SCHEMA $mode AS SELECT s FROM $v2Src")
           checkAnswer(sql(s"SELECT count(*) FROM $v"), Row(1))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62436: V2 view over UNION ALL of CHAR and unpadded STRING pads and enforces bound") {
+    val src = "spark_catalog.default.src_union_char"
+    val view = s"$catalog.$namespace.v2_union_char"
+    val cteView = s"$catalog.$namespace.v2_union_char_cte"
+    val overflowView = s"$catalog.$namespace.v2_union_char_overflow"
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      withTable(src) {
+        sql(s"CREATE TABLE $src (c CHAR(3)) USING parquet")
+        sql(s"CREATE VIEW $view AS SELECT c FROM $src UNION ALL SELECT 'x' AS c")
+        sql(s"CREATE VIEW $cteView AS " +
+          s"WITH u AS (SELECT c FROM $src UNION ALL SELECT 'x' AS c) SELECT c FROM u")
+        sql(s"CREATE VIEW $overflowView AS SELECT c FROM $src UNION ALL SELECT 'toolong' AS c")
+        withBothViewAnalyzers {
+          Seq(view, cteView).foreach { v =>
+            withClue(v) {
+              assert(sql(s"SELECT c FROM $v").collect().toSeq === Seq(Row("x  ")))
+              assert(sql(s"SELECT count(*) FROM $v WHERE c = 'x  '").collect().toSeq ===
+                Seq(Row(1)))
+              assert(sql(s"SELECT count(*) FROM $v WHERE c = 'x'").collect().toSeq ===
+                Seq(Row(1)))
+            }
+          }
+          checkError(
+            exception = intercept[SparkRuntimeException](sql(s"SELECT c FROM $overflowView")
+              .collect()),
+            condition = "EXCEED_LIMIT_LENGTH",
+            parameters = Map("limit" -> "3"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62436: V2 INSERT into CHAR destination enforces length regardless of column name") {
+    val src = "spark_catalog.default.src_v2_write_len"
+    val view = s"$catalog.$namespace.v2_write_len"
+    val dst = s"$nonPartitionCatalog.$namespace.dst_v2_write_len"
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      withTempPath { path =>
+        Seq("toolong").toDF("c").write.parquet(path.toString)
+        withTable(src, dst) {
+          sql(s"CREATE TABLE $src (c CHAR(5)) USING parquet LOCATION '$path'")
+          sql(s"CREATE VIEW $view AS SELECT c FROM $src")
+          sql(s"CREATE TABLE $dst (c CHAR(5)) $defaultUsing")
+          Seq(s"SELECT c FROM $view", s"SELECT c AS renamed FROM $view").foreach { query =>
+            withClue(query) {
+              checkError(
+                exception = intercept[SparkRuntimeException](sql(s"INSERT INTO $dst $query")),
+                condition = "EXCEED_LIMIT_LENGTH",
+                parameters = Map("limit" -> "5"))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62436: CTAS from V2 view keeps TIMESTAMP_LTZ beside CHAR under TIMESTAMP_NTZ") {
+    val src = "spark_catalog.default.src_struct_ts_char"
+    val view = s"$catalog.$namespace.v2_struct_ts_char"
+    val dstV1 = "spark_catalog.default.dst_v1_struct_ts_char"
+    val dstV2 = s"$nonPartitionCatalog.$namespace.dst_v2_struct_ts_char"
+    withSQLConf(
+        (defaultCharVarcharConfs ++ Seq(
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles",
+          SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_LTZ")): _*) {
+      withTable(src, dstV1, dstV2) {
+        sql(s"CREATE TABLE $src (s STRUCT<ts: TIMESTAMP, c: CHAR(5)>) USING parquet")
+        sql(s"INSERT INTO $src SELECT named_struct('ts', TIMESTAMP '2025-01-01 12:00:00', " +
+          "'c', 'ab')")
+        sql(s"CREATE VIEW $view AS SELECT s FROM $src")
+        checkAnswer(sql(s"SELECT CAST(s.ts AS STRING), s.c FROM $view"),
+          Row("2025-01-01 12:00:00", "ab   "))
+
+        withSQLConf(SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_NTZ") {
+          sql(s"CREATE TABLE $dstV1 USING parquet AS SELECT s FROM $view")
+          sql(s"CREATE TABLE $dstV2 $defaultUsing AS SELECT s FROM $view")
+          Seq(dstV1, dstV2).foreach { dst =>
+            withClue(dst) {
+              val sType = spark.table(dst).schema("s").dataType.asInstanceOf[StructType]
+              assert(sType("ts").dataType === TimestampType)
+              checkAnswer(sql(s"SELECT CAST(s.ts AS STRING), s.c FROM $dst"),
+                Row("2025-01-01 12:00:00", "ab   "))
+            }
+          }
         }
       }
     }

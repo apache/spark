@@ -209,10 +209,33 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   }
 
   // `catalogString` leaves struct field names unquoted (as Hive expects), so use the physical
-  // schema to quote field names that need escaping before parsing the annotation.
+  // schema to quote field names that need escaping before parsing the annotation, and keep
+  // non-string leaf types (such as TimestampType, which `parseDataType` would otherwise resolve
+  // via `spark.sql.timestampType`) from the physical schema.
   private[sql] def getRawType(dataType: => DataType, metadata: Metadata): Option[DataType] = {
     getRawTypeString(metadata).map { raw =>
-      CatalystSqlParser.parseDataType(quoteRawFieldNames(dataType, raw))
+      val dt = dataType
+      val parsed = CatalystSqlParser.parseDataType(quoteRawFieldNames(dt, raw))
+      mergeParsedRawType(dt, parsed)
+    }
+  }
+
+  private def mergeParsedRawType(physical: DataType, parsed: DataType): DataType = {
+    (physical, parsed) match {
+      case (TimestampType, TimestampNTZType) => TimestampType
+      case (p: TimestampLTZNanosType, r: TimestampNTZNanosType) if p.precision == r.precision => p
+      case (StructType(pFields), StructType(rFields)) if pFields.length == rFields.length =>
+        StructType(rFields.zip(pFields).map { case (rf, pf) =>
+          if (rf.name == pf.name) rf.copy(dataType = mergeParsedRawType(pf.dataType, rf.dataType))
+          else rf
+        })
+      case (ArrayType(pEt, _), a @ ArrayType(rEt, _)) =>
+        a.copy(elementType = mergeParsedRawType(pEt, rEt))
+      case (MapType(pKt, pVt, _), m @ MapType(rKt, rVt, _)) =>
+        m.copy(
+          keyType = mergeParsedRawType(pKt, rKt),
+          valueType = mergeParsedRawType(pVt, rVt))
+      case (_, r) => r
     }
   }
 
