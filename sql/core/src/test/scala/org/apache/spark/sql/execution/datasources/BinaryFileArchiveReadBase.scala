@@ -22,7 +22,7 @@ import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
-import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -302,16 +302,13 @@ class BinaryFileZipArchiveReadSuite extends BinaryFileArchiveReadBase with ZipAr
 
   override protected def corruptArchiveExtension: String = "zip"
 
-  test("SPARK-62728: wholeFile=false reads a zip entry past its understated size, " +
-    "up to maxLength") {
+  test("SPARK-62728: wholeFile=false fails a zip entry that inflates past its declared size") {
     withTempDir { dir =>
       val archive = new File(dir, "archive.zip")
-      val data = ("x" * 100).getBytes(StandardCharsets.UTF_8)
-      writeArchive(archive, Seq("big.bin" -> data))
-      // `ZipFile` takes an entry's size from the central directory but does not stop inflating
-      // at it, so understate the size there as 10: the end of central directory record (the last
-      // 22 bytes) holds the central directory's offset at 16, and the entry's header there
-      // (signature 0x02014b50) holds the uncompressed size at 24.
+      writeArchive(archive, Seq("big.bin" -> ("x" * 100).getBytes(StandardCharsets.UTF_8)))
+      // Understate the entry's size in the central directory as 10: the end of central directory
+      // record (the last 22 bytes) holds the central directory's offset at 16, and the entry's
+      // header there (signature 0x02014b50) holds the uncompressed size at 24.
       val zip = ByteBuffer.wrap(Files.readAllBytes(archive.toPath)).order(ByteOrder.LITTLE_ENDIAN)
       val centralDirectory = zip.getInt(zip.limit() - 22 + 16)
       assert(zip.getInt(centralDirectory) == 0x02014b50)
@@ -320,15 +317,12 @@ class BinaryFileZipArchiveReadSuite extends BinaryFileArchiveReadBase with ZipAr
 
       val df = spark.read.format("binaryFile").option("wholeFile", "false")
         .load(archive.getCanonicalPath)
-      checkAnswer(df.select("length", "content"), Row(100L, data))
-      withSQLConf(SQLConf.SOURCES_BINARY_FILE_MAX_LENGTH.key -> "50") {
-        val e = intercept[SparkException](df.select("content").collect())
-        checkErrorMatchPVals(
-          exception = e.getCause.asInstanceOf[SparkException],
-          condition = "_LEGACY_ERROR_TEMP_2076",
-          parameters = Map(
-            "path" -> ".*/archive\\.zip!/big\\.bin", "len" -> "51", "maxLength" -> "50"))
-      }
+      checkAnswer(df.select("length"), Row(10L))
+      val e = intercept[SparkException](df.select("content").collect())
+      checkErrorMatchPVals(
+        exception = e.getCause.asInstanceOf[SparkRuntimeException],
+        condition = "ARCHIVE_ENTRY_SIZE_MISMATCH",
+        parameters = Map("path" -> ".*/archive\\.zip!/big\\.bin", "size" -> "10"))
     }
   }
 }

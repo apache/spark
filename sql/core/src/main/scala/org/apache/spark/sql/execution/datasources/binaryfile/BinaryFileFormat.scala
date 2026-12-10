@@ -125,8 +125,6 @@ case class BinaryFileFormat() extends FileFormat
             path, broadcastedHadoopConf.value.value,
             fileSourceOptions.ignoredPathSegmentRegexPattern,
             fileSourceOptions.archivePathFilterPattern) { (entry, in) =>
-          // A sparse tar entry's `getSize` counts only the bytes stored in the archive, not its
-          // holes, while reading the entry yields `getRealSize` bytes.
           val size = entry match {
             case tarEntry: TarArchiveEntry => tarEntry.getRealSize
             case _ => entry.getSize
@@ -158,10 +156,6 @@ object BinaryFileFormat {
    * Builds one row from `status` (path/length/modificationTime) and the bytes of `getContent`,
    * skipping the row when `filterFuncs` reject `status`. Used for both a standalone file and a
    * single archive entry (whose `status` describes the entry).
-   *
-   * An archive entry's length in `status` is the size its archive declares, which the entry's
-   * bytes may not match. So for an archive entry, the content is read only up to `maxLength`, and
-   * when the content is read, `length` is the number of bytes read.
    */
   def parse(
       getContent: () => InputStream,
@@ -171,17 +165,24 @@ object BinaryFileFormat {
       filterFuncs: Seq[FileStatus => Boolean],
       isArchiveEntry: Boolean = false): Iterator[InternalRow] = {
     if (filterFuncs.forall(_.apply(status))) {
-      lazy val content = readContent(getContent, status, maxLength, isArchiveEntry)
-      val lengthFromContent = isArchiveEntry && schema.fieldNames.contains(CONTENT)
       val writer = new UnsafeRowWriter(schema.length)
       writer.resetRowWriter()
       schema.fieldNames.zipWithIndex.foreach {
         case (PATH, i) => writer.write(i, UTF8String.fromString(status.getPath.toString))
-        case (LENGTH, i) =>
-          writer.write(i, if (lengthFromContent) content.length.toLong else status.getLen)
+        case (LENGTH, i) => writer.write(i, status.getLen)
         case (MODIFICATION_TIME, i) =>
           writer.write(i, DateTimeUtils.millisToMicros(status.getModificationTime))
-        case (CONTENT, i) => writer.write(i, content)
+        case (CONTENT, i) =>
+          if (status.getLen > maxLength) {
+            throw QueryExecutionErrors.fileLengthExceedsMaxLengthError(status, maxLength)
+          }
+          val content = getContent()
+          try {
+            writer.write(i,
+              if (isArchiveEntry) readArchiveEntry(content, status) else content.readAllBytes())
+          } finally {
+            Closeables.close(content, true)
+          }
         case (other, _) =>
           throw QueryExecutionErrors.unsupportedFieldNameError(other)
       }
@@ -191,33 +192,14 @@ object BinaryFileFormat {
     }
   }
 
-  /** Reads the content described by `status`, failing if it is longer than `maxLength`. */
-  private def readContent(
-      getContent: () => InputStream,
-      status: FileStatus,
-      maxLength: Int,
-      isArchiveEntry: Boolean): Array[Byte] = {
-    if (status.getLen > maxLength) {
-      throw QueryExecutionErrors.fileLengthExceedsMaxLengthError(status, maxLength)
+  /** Reads the bytes of an archive entry, failing unless there are `status.getLen` of them. */
+  private def readArchiveEntry(in: InputStream, status: FileStatus): Array[Byte] = {
+    val bytes = in.readNBytes(math.min(status.getLen + 1, Int.MaxValue).toInt)
+    if (bytes.length != status.getLen) {
+      throw QueryExecutionErrors.archiveEntrySizeMismatchError(
+        status.getPath.toString, status.getLen)
     }
-    val content = getContent()
-    try {
-      if (isArchiveEntry) {
-        // The entry can have more bytes than its declared size (`ZipFile` inflates a zip entry
-        // past the size in the central directory), so read at most one byte past `maxLength`.
-        val bytes = content.readNBytes(math.min(maxLength + 1L, Int.MaxValue).toInt)
-        if (bytes.length > maxLength) {
-          throw QueryExecutionErrors.fileLengthExceedsMaxLengthError(
-            new FileStatus(bytes.length, false, 0, 0, status.getModificationTime, status.getPath),
-            maxLength)
-        }
-        bytes
-      } else {
-        content.readAllBytes()
-      }
-    } finally {
-      Closeables.close(content, true)
-    }
+    bytes
   }
 
   /**
