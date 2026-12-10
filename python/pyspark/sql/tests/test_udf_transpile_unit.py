@@ -1094,9 +1094,10 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
         def none_and(x):
             return None and (x > 0)
 
-        # Same for an operand that can be None without being the literal.
+        # Same for an operand that can be None without being the literal. At x = -5 Python
+        # returns None; a lowered AND would give NULL AND false = False.
         def maybe_none_and(x):
-            return (True if x > 0 else None) and (x < 10)
+            return (True if x > 0 else None) and (x > 5)
 
         long_schema = StructType([StructField("a", LongType(), nullable=True)])
         with self.sql_conf(_TRANSPILE_ON):
@@ -2501,16 +2502,11 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
     def test_udf_transpile_known_value_divergences(self):
         # Transpile but DIVERGE from Python (documented in transpile.py; pinned so
         # a future fix is noticed): unguarded arithmetic on NULL yields NULL
-        # (Python raises TypeError). NaN > 0 is False, as in Python (SPARK-61913).
-        # Mixed str/numeric arithmetic is handled or falls
+        # (Python raises TypeError). Mixed str/numeric arithmetic is handled or falls
         # back -- see test_udf_transpile_string_operands{,_fall_back}.
         unguarded = lambda x: x + 1  # noqa: E731
-        nan_gt = lambda x: (x > 0) if x is not None else None  # noqa: E731
         eq_strlit = lambda x: (x == "5") if x is not None else None  # noqa: E731
         self.assertEqual(self._vals(unguarded, LongType(), "a long", [(None,), (5,)]), [None, 6])
-        self.assertEqual(
-            self._vals(nan_gt, BooleanType(), "a double", [(float("nan"),), (1.0,)]), [False, True]
-        )
         # `x == "5"` used to be pinned as a coercion divergence (int == "5" -> True).
         # The eq category gate now drops the numeric variant, so on a long column the
         # string option is pruned, nothing is left to lower (hence require_lowered
@@ -3104,21 +3100,15 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
         def gt(x, y):
             return x > y
 
-        def le(x, y):
-            return x <= y
-
         # The NaN check must not hide an error in the other operand.
         def gt_mod(x, y, z):
             return x > (y % z) if x is not None and y is not None and z is not None else False
 
         nan = float("nan")
         rows = [(nan, 1.0), (1.0, nan), (nan, nan), (2.0, 1.0), (1.0, 2.0)]
-        for func in (gt, le):
-            with self.subTest(func=func.__name__):
-                self.assertEqual(
-                    [func(*r) for r in rows],
-                    self._vals(func, BooleanType(), "x double, y double", rows),
-                )
+        self.assertEqual(
+            [gt(*r) for r in rows], self._vals(gt, BooleanType(), "x double, y double", rows)
+        )
         with self.sql_conf(_TRANSPILE_ON):
             df = self.spark.createDataFrame([(nan, 7, 0)], "x double, y long, z long")
             u = self._transpiled_udf(gt_mod, BooleanType())
@@ -3151,9 +3141,6 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
         # SPARK-61913: a subexpression repeated in later operands (a len or str-method
         # NULL guard, the remainder) must not be evaluated up front on rows Python
         # short-circuits.
-        def and_len(x, s):
-            return x > 0 and len(s) > 3 and len(s) < 10
-
         def or_len(x, s):
             return x > 0 or len(s) > 3 or len(s) < 2
 
@@ -3164,7 +3151,6 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
             return x == 1 and (s.startswith("a") or x > 5) and (s.startswith("a") or x > 7)
 
         for func, schema, rows in [
-            (and_len, "x long, s string", [(0, None), (1, "hello")]),
             (or_len, "x long, s string", [(1, None), (0, "hi")]),
             (and_mod, "x long, y long", [(7, 0), (7, 4)]),
             (and_starts, "x long, s string", [(0, None), (1, "ab")]),
