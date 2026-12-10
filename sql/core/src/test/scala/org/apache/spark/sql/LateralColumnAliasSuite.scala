@@ -23,7 +23,7 @@ import org.scalatest.Tag
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Exists, ExpressionSet, SubExprUtils}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, Project}
 import org.apache.spark.sql.catalyst.trees.TreePattern.OUTER_REFERENCE
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.internal.SQLConf
@@ -822,22 +822,49 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
 
   test("Outer reference to a grouping expression in a HAVING subquery with lateral column " +
     "aliases") {
-    // The outer reference `employee.dept * 10` equals the grouping expression that the lateral
-    // alias d10 carries above the Aggregate, so it is pointed at d10. The subquery must then
-    // also record d10 as an outer attribute, so that column pruning keeps d10 when an enclosing
-    // query does not select it.
+    // The outer reference `employee.dept * 10` equals the grouping expression that d10 carries
+    // above the Aggregate. d10 is an ordinary alias, which the lateral column alias rewrite places
+    // in a Project above the Aggregate because r references the lateral alias cnt. The reference
+    // stays as written, because the Projects also output dept, so column pruning can drop d10
+    // when an enclosing query does not select it.
+    val exists =
+      s"EXISTS (SELECT 1 FROM VALUES (10), (20) AS s(x) WHERE s.x = $testTable.dept * 10)"
+    def outerAttrNames(df: DataFrame): Seq[String] = {
+      val subquery = df.queryExecution.analyzed.collect {
+        case f: Filter => f.condition.collect { case e: Exists => e }
+      }.flatten.head
+      assert(subquery.outerAttrs === SubExprUtils.getOuterReferences(subquery.plan))
+      subquery.outerAttrs.map(_.asInstanceOf[Attribute].name)
+    }
     def query(item: String): String =
       s"SELECT dept FROM (SELECT dept, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
-        s"FROM $testTable GROUP BY dept, dept * 10 HAVING EXISTS " +
-        s"(SELECT 1 FROM VALUES (10), (20) AS s(x) WHERE s.x = $testTable.dept * 10))"
-    // The single-pass analyzer does not point the outer reference at d10, so its plan differs.
+        s"FROM $testTable GROUP BY dept, dept * 10 HAVING $exists)"
+    // The nondeterministic item keeps the HAVING Filter above the Project that defines d10.
+    checkAnswer(sql(query("cnt * rand()")), Row(1) :: Row(2) :: Nil)
+    val df = sql(query("cnt > 1"))
+    checkAnswer(df, Row(1) :: Row(2) :: Nil)
+    assert(outerAttrNames(df) === Seq("dept"))
+    // The condition over cnt keeps the HAVING Filter above the Aggregate, so the decorrelated
+    // join computes `dept * 10` from dept instead of reading d10.
+    val dfOverCnt = sql(s"SELECT dept, cnt FROM (SELECT dept, dept * 10 AS d10, " +
+      s"count(*) AS cnt, cnt > 1 AS multi FROM $testTable GROUP BY dept, dept * 10 " +
+      s"HAVING cnt > 100 OR $exists)")
+    checkAnswer(dfOverCnt, Row(1, 2) :: Row(2, 2) :: Nil)
+    assert(outerAttrNames(dfOverCnt) === Seq("dept"))
+    val join = dfOverCnt.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+    val joinInputs = join.condition.get.references.filter(join.left.outputSet.contains)
+    assert(joinInputs.map(_.name).toSeq === Seq("dept"))
+    // When the SELECT list renames dept, the Projects do not output dept, so the reference is
+    // pointed at d10, which the subquery then records as an outer attribute.
+    // The single-pass analyzer does not resolve the renamed form yet.
     withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
-      // The nondeterministic item keeps the HAVING Filter above the Project that defines d10.
-      checkAnswer(sql(query("cnt * rand()")), Row(1) :: Row(2) :: Nil)
-      val df = sql(query("cnt > 1"))
-      checkAnswer(df, Row(1) :: Row(2) :: Nil)
-      val exists = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
-      assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
+      def renamed(item: String): String =
+        s"SELECT d FROM (SELECT dept AS d, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
+          s"FROM $testTable GROUP BY dept, dept * 10 HAVING $exists)"
+      checkAnswer(sql(renamed("cnt * rand()")), Row(1) :: Row(2) :: Nil)
+      val renamedDf = sql(renamed("cnt > 1"))
+      checkAnswer(renamedDf, Row(1) :: Row(2) :: Nil)
+      assert(outerAttrNames(renamedDf) === Seq("d10"))
     }
   }
 

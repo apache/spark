@@ -4718,9 +4718,10 @@ object ResolveExpressionsWithNamePlaceholders extends Rule[LogicalPlan] {
  *
  * [[ResolveLateralColumnAliasReference]] and `ResolveSQLFunctions` can rewrite the Aggregate under
  * a HAVING Filter into a chain of Projects over the Aggregate, and a DataFrame can filter a select
- * of an aggregation. For such a chain, this rule updates the outer references to point to the
- * outputs of the Projects that carry the outputs of the Aggregate, and records the updated outer
- * references as the outer attributes of the subquery expressions.
+ * of an aggregation. For such a chain, this rule updates the outer references that the Projects
+ * cannot evaluate, such as aggregates and renamed grouping columns, to point to the outputs of the
+ * Projects that carry the outputs of the Aggregate, and records the updated outer references as
+ * the outer attributes of the subquery expressions.
  */
 object UpdateOuterReferences extends Rule[LogicalPlan] {
   private def updateOuterReferenceInSubquery(
@@ -4806,10 +4807,10 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
       // OUTER_REFERENCE has no correlated subquery to update.
       case f @ Filter(cond, p: Project)
           if f.resolved && cond.containsPattern(OUTER_REFERENCE) && endsAtAggregate(p) =>
-        // Keep the outer references to the outputs of the Projects, which are valid already.
-        updateOuterReferences(f, aggregateOutputs(p).filter {
-          case (attr: Attribute, _) => !p.outputSet.contains(attr)
-          case _ => true
+        // Keep the outer references that the child of the Filter can evaluate, which are valid
+        // already: expressions without an aggregate over the outputs of the Projects.
+        updateOuterReferences(f, aggregateOutputs(p).filter { case (expr, _) =>
+          AggregateExpression.containsAggregate(expr) || !expr.references.subsetOf(p.outputSet)
         }, updateOuterAttrs = true)
     }
   }

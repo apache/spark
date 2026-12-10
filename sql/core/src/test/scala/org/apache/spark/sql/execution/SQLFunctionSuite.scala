@@ -24,7 +24,7 @@ import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.SQLFunctionExpression
 import org.apache.spark.sql.catalyst.catalog.SQLFunction
-import org.apache.spark.sql.catalyst.expressions.{Exists, Explode, Literal, SubExprUtils}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Exists, Explode, Literal, SubExprUtils}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.internal.SQLConf
@@ -354,21 +354,30 @@ class SQLFunctionSuite extends SharedSparkSession {
   test("Outer reference to a grouping expression in a HAVING subquery of an aggregation that " +
     "calls a SQL function") {
     // The SQL function call puts Projects between the HAVING Filter and the Aggregate, which carry
-    // the column k10 that the Aggregate computes as `k * 10`. The outer reference `data.k * 10` is
-    // pointed at k10, so the subquery must also record k10 as an outer attribute, so that column
-    // pruning keeps k10 when an enclosing query does not select it.
+    // the column k10 that the Aggregate computes as `k * 10`. The outer reference `data.k * 10`
+    // equals that expression but stays as written, because the Projects also output k, so column
+    // pruning can drop k10 when an enclosing query does not select it. When the SELECT list
+    // renames k, the Projects do not output k, so the reference is pointed at k10, which the
+    // subquery then records as an outer attribute.
     withUserDefinedFunction("plus_one" -> true) {
       sql("CREATE TEMPORARY FUNCTION plus_one(x INT) RETURNS INT RETURN x + 1")
-      def query(item: String): String =
-        s"SELECT k FROM (SELECT k, k * 10 AS k10, plus_one(k) AS pk, $item AS r " +
-          "FROM VALUES (1, 10), (1, 20), (2, 30), (3, 40) AS data(k, v) " +
-          "GROUP BY k, k * 10 HAVING EXISTS " +
-          "(SELECT 1 FROM VALUES (10), (20) AS s(x) WHERE s.x = data.k * 10))"
-      checkAnswer(sql(query("count(*) * rand()")), Row(1) :: Row(2) :: Nil)
-      val df = sql(query("count(*) > 1"))
-      checkAnswer(df, Row(1) :: Row(2) :: Nil)
-      val exists = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
-      assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
+      Seq(
+        // (the key in the SELECT list, its name, the outer attribute of the subquery)
+        ("k", "k", "k"),
+        ("k AS d", "d", "k10")
+      ).foreach { case (key, name, outerAttr) =>
+        def query(item: String): String =
+          s"SELECT $name FROM (SELECT $key, k * 10 AS k10, plus_one(k) AS pk, $item AS r " +
+            "FROM VALUES (1, 10), (1, 20), (2, 30), (3, 40) AS data(k, v) " +
+            "GROUP BY k, k * 10 HAVING EXISTS " +
+            "(SELECT 1 FROM VALUES (10), (20) AS s(x) WHERE s.x = data.k * 10))"
+        checkAnswer(sql(query("count(*) * rand()")), Row(1) :: Row(2) :: Nil)
+        val df = sql(query("count(*) > 1"))
+        checkAnswer(df, Row(1) :: Row(2) :: Nil)
+        val exists = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+        assert(exists.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq(outerAttr))
+        assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
+      }
     }
   }
 
