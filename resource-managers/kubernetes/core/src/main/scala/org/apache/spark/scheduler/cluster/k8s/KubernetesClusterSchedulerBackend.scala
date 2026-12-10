@@ -108,12 +108,15 @@ private[spark] class KubernetesClusterSchedulerBackend(
    */
   override def applicationId(): String = appId
 
+  // The driver's environment, which provides the SPARK_DRIVER_ATTRIBUTE_* attributes.
+  private[k8s] def driverEnv: Map[String, String] = sys.env
+
   // Reported only together with driver log urls, because AppStatusListener keeps the driver
   // attributes only together with them.
   override def getDriverAttributes: Option[Map[String, String]] =
-    driverLogUrls(sys.env).map(_ => driverAttributes(sys.env))
+    driverLogUrls(driverEnv).map(_ => driverAttributes(driverEnv))
 
-  override def getDriverLogUrls: Option[Map[String, String]] = driverLogUrls(sys.env)
+  override def getDriverLogUrls: Option[Map[String, String]] = driverLogUrls(driverEnv)
 
   /**
    * Returns the driver attributes for the `spark.ui.custom.driver.log.url` pattern. The built-in

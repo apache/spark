@@ -352,8 +352,9 @@ private[spark] object History {
     .doc("Specifies custom spark driver log url for supporting external log service instead of " +
       "using cluster managers' driver log urls in the history server. The pattern can use the " +
       "attributes recorded together with the driver log urls in the event log. {{APP_ID}}, " +
-      "the application ID, is provided to every driver that recorded no log urls, e.g. on " +
-      "Kubernetes if spark.ui.custom.driver.log.url is not set, and in client or local mode. " +
+      "the application ID, is provided to every driver that recorded no log urls, e.g. in " +
+      "local mode, in YARN or standalone client mode, and on Kubernetes if " +
+      "spark.ui.custom.driver.log.url is not set or cannot be filled. " +
       "So in a history server that reads the event logs of several cluster managers, a " +
       "pattern that uses only {{APP_ID}} links all of " +
       "these drivers, and in local mode, where tasks run on the driver, also their task rows. " +

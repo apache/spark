@@ -455,8 +455,9 @@ Security options for the Spark History Server are covered more detail in the
         cluster managers' driver log URLs in the history server. The pattern can use the attributes
         recorded together with the driver log URLs in the event log.
         <code>&#123;&#123;APP_ID&#125;&#125;</code>, the application ID, is provided to every
-        driver that recorded no log URLs, e.g. on Kubernetes if
-        <code>spark.ui.custom.driver.log.url</code> is not set, and in client or local mode. So in a
+        driver that recorded no log URLs, e.g. in local mode, in YARN or standalone client mode, and
+        on Kubernetes if <code>spark.ui.custom.driver.log.url</code> is not set or cannot be filled.
+        So in a
         history server that reads the event logs of several cluster managers, a pattern that uses
         only <code>&#123;&#123;APP_ID&#125;&#125;</code> links all of these drivers, and in local
         mode, where tasks run on the driver, also their task rows. If this is not set or not

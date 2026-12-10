@@ -728,7 +728,7 @@ The driver log link works the same way with `spark.ui.custom.driver.log.url`. Fo
 spark.ui.custom.driver.log.url='https://log-server/log?appId={{APP_ID}}&execId=driver'
 ```
 
-Each driver environment variable `SPARK_DRIVER_ATTRIBUTE_<NAME>` provides the attribute for the pattern `{{<NAME>}}`, for example
+Each driver environment variable `SPARK_DRIVER_ATTRIBUTE_<NAME>` provides the attribute for the pattern `{{<NAME>}}`, with `<NAME>` in upper case, for example
 
 ```
 spark.kubernetes.driverEnv.SPARK_DRIVER_ATTRIBUTE_YOUR_VAR='$(EXISTING_DRIVER_ENV_VAR)'
@@ -745,7 +745,9 @@ Notes on the driver log URL:
   environment of the driver process instead.
 - In client mode, the driver may run outside any pod. Then `{{KUBERNETES_NAMESPACE}}` is the namespace of the
   executors, and a URL template without `{{KUBERNETES_POD_NAME}}` also gives a link to such drivers. Include
-  `{{KUBERNETES_POD_NAME}}` to link only drivers that run in a pod.
+  `{{KUBERNETES_POD_NAME}}` to link only drivers that set `spark.kubernetes.driver.pod.name`: Spark sets it in cluster
+  mode, and a client-mode driver in a pod should set it (see
+  [Client Mode Executor Pod Garbage Collection](#client-mode-executor-pod-garbage-collection)).
 - Driver-pod-only mode (`spark.kubernetes.driver.master` set to a local master) does not support this configuration.
 - In the History Server, `spark.history.custom.driver.log.url`, and then `spark.history.custom.executor.log.url`, also
   apply to the driver row (see [Monitoring](monitoring.html)). They replace the recorded driver log URL if the recorded

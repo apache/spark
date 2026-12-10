@@ -167,6 +167,23 @@ class KubernetesClusterSchedulerBackendSuite extends SparkFunSuite with BeforeAn
       pollEvents)
   }
 
+  // A backend whose driver environment is `env` instead of the process environment.
+  private def createSchedulerBackendWithDriverEnv(
+      env: Map[String, String]): KubernetesClusterSchedulerBackend = {
+    new KubernetesClusterSchedulerBackend(
+      taskScheduler,
+      sc,
+      kubernetesClient,
+      schedulerExecutorService,
+      eventQueue,
+      podAllocator,
+      lifecycleManager,
+      watchEvents,
+      pollEvents) {
+      override private[k8s] def driverEnv: Map[String, String] = env
+    }
+  }
+
   private def registerExecutor(
       backend: KubernetesClusterSchedulerBackend,
       executorId: String): RpcEndpointRef = {
@@ -529,6 +546,16 @@ class KubernetesClusterSchedulerBackendSuite extends SparkFunSuite with BeforeAn
     assert(schedulerBackendUnderTest.getDriverLogUrls === None)
   }
 
+  test("SPARK-47573: no driver attributes or log urls if spark.ui.custom.driver.log.url " +
+      "is empty") {
+    // An empty pattern counts as not set (SPARK-62643).
+    withBackendConf(UI.CUSTOM_DRIVER_LOG_URL.key -> "") { backend =>
+      assert(backend.driverLogUrls(Map.empty) === None)
+      assert(backend.getDriverLogUrls === None)
+      assert(backend.getDriverAttributes === None)
+    }
+  }
+
   test("SPARK-47573: driver log urls use the built-in driver attributes") {
     val pattern = "https://my-custom.url/api/logs?applicationId={{APP_ID}}" +
       "&namespace={{KUBERNETES_NAMESPACE}}&pod_name={{KUBERNETES_POD_NAME}}"
@@ -588,13 +615,31 @@ class KubernetesClusterSchedulerBackendSuite extends SparkFunSuite with BeforeAn
     }
   }
 
-  test("SPARK-47573: SPARK_DRIVER_ATTRIBUTE_FILE_NAME is ignored") {
+  test("SPARK-47573: SPARK_DRIVER_ATTRIBUTE_FILE_NAME does not fill the FILE_NAME pattern") {
     val pattern = "https://my-custom.url/api/logs?applicationId={{APP_ID}}&file={{FILE_NAME}}"
     withBackendConf(UI.CUSTOM_DRIVER_LOG_URL.key -> pattern) { backend =>
       // {{FILE_NAME}} is filled from the LOG_FILES attribute, not from a FILE_NAME attribute.
+      // FILE_NAME is still recorded as a user-defined attribute, like any other.
       val env = Map("SPARK_DRIVER_ATTRIBUTE_FILE_NAME" -> "other")
       assert(backend.driverLogUrls(env) === Some(Map(
         "log" -> s"https://my-custom.url/api/logs?applicationId=$TEST_SPARK_APP_ID&file=log")))
+      assert(backend.driverAttributes(env).get("FILE_NAME") === Some("other"))
+    }
+  }
+
+  test("SPARK-47573: driver log urls and attributes use the driver's environment") {
+    val pattern = "https://my-custom.url/api/logs?applicationId={{APP_ID}}&your_var={{YOUR_VAR}}"
+    withBackendConf(UI.CUSTOM_DRIVER_LOG_URL.key -> pattern) { _ =>
+      // SparkContext calls getDriverLogUrls and getDriverAttributes, which read driverEnv.
+      val backend = createSchedulerBackendWithDriverEnv(
+        Map("SPARK_DRIVER_ATTRIBUTE_YOUR_VAR" -> "your-value"))
+      assert(backend.getDriverLogUrls === Some(Map("log" ->
+        s"https://my-custom.url/api/logs?applicationId=$TEST_SPARK_APP_ID&your_var=your-value")))
+      assert(backend.getDriverAttributes === Some(Map(
+        "LOG_FILES" -> "log",
+        "APP_ID" -> TEST_SPARK_APP_ID,
+        "KUBERNETES_NAMESPACE" -> "default",
+        "YOUR_VAR" -> "your-value")))
     }
   }
 

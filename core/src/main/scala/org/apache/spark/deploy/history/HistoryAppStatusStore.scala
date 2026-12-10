@@ -90,8 +90,10 @@ private[spark] class HistoryAppStatusStore(
     // Not every cluster manager records log urls for the driver, and driver attributes are only
     // recorded together with them. APP_ID from the application info is provided only if the
     // driver recorded no log urls, so that log urls the cluster manager recorded (e.g. in YARN or
-    // standalone cluster mode) are never replaced by a link that only the application ID could
-    // fill. Recorded attributes always take precedence over the provided APP_ID.
+    // standalone cluster mode) are not replaced by a link that only the application ID could
+    // fill, unless the recorded attributes include APP_ID (e.g. on Kubernetes with
+    // spark.ui.custom.driver.log.url). Recorded attributes always take precedence over the
+    // provided APP_ID.
     val attributes = if (exec.executorLogs.isEmpty) {
       Map("APP_ID" -> appInfo.id) ++ exec.attributes
     } else {
