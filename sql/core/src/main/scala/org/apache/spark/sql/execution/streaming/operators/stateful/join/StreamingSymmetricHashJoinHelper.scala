@@ -19,6 +19,9 @@ package org.apache.spark.sql.execution.streaming.operators.stateful.join
 
 import scala.reflect.ClassTag
 
+import org.json4s.{DefaultFormats, Formats, JInt, JObject, JString, JValue}
+import org.json4s.jackson.JsonMethods.{compact, render}
+
 import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ZippedPartitionsBaseRDD, ZippedPartitionsPartition}
@@ -404,28 +407,53 @@ object StreamingSymmetricHashJoinHelper extends Logging {
    * What state format version 4 orders the state of an input by. It stores each row of the input
    * under a timestamp: the value of the watermarked join key, else of the input's event time,
    * else a random bucket. It indexes the rows by that timestamp to evict them, and a probe of a
-   * time-interval join scans a range of them, so a restart must keep the order. Two orders are
-   * equal when they order the state the same way: `name` only appears in error messages.
+   * time-interval join scans a range of them, so a restart must keep the order. The operator
+   * metadata records the order of each run. Two orders are equal when they order the state the
+   * same way: `name` only appears in error messages.
    */
   sealed trait JoinStateOrder {
+    def json: JValue
     /** Describes the order in an error message. */
     def sql: String
   }
 
   object JoinStateOrder {
-    /** By the watermarked join key at `keyOrdinal`. */
+    /** By the watermarked join key at `keyOrdinal`, named by this input's key there. */
     case class ByKey(keyOrdinal: Int)(val name: String) extends JoinStateOrder {
-      override def sql: String = s"the watermarked join key ${toSQLId(Seq(name))}"
+      override def json: JValue = JObject(
+        "by" -> JString("key"), "keyOrdinal" -> JInt(keyOrdinal), "name" -> JString(name))
+      override def sql: String =
+        s"the join key ${toSQLId(Seq(name))} at position ${keyOrdinal + 1} of the join keys"
     }
 
     /** By the event time, at `ordinal` of the input. */
     case class ByEventTime(ordinal: Int)(val name: String) extends JoinStateOrder {
-      override def sql: String = s"the event time ${toSQLId(Seq(name))}"
+      override def json: JValue = JObject(
+        "by" -> JString("eventTime"), "ordinal" -> JInt(ordinal), "name" -> JString(name))
+      override def sql: String =
+        s"the event time ${toSQLId(Seq(name))} at position ${ordinal + 1} of the input's columns"
     }
 
     /** By a random bucket, for an input with neither an event time nor a watermarked key. */
     case object Unordered extends JoinStateOrder {
+      override def json: JValue = JObject("by" -> JString("none"))
       override def sql: String = "random buckets"
+    }
+
+    /** An order that this version does not know, which it never uses. */
+    case class Unrecognized(override val json: JValue) extends JoinStateOrder {
+      override def sql: String = compact(render(json))
+    }
+
+    def fromJson(json: JValue): JoinStateOrder = {
+      implicit val formats: Formats = DefaultFormats
+      def name: String = (json \ "name").extractOrElse[String]("")
+      json \ "by" match {
+        case JString("key") => ByKey((json \ "keyOrdinal").extract[Int])(name)
+        case JString("eventTime") => ByEventTime((json \ "ordinal").extract[Int])(name)
+        case JString("none") => Unordered
+        case _ => Unrecognized(json)
+      }
     }
 
     /**
@@ -440,26 +468,29 @@ object StreamingSymmetricHashJoinHelper extends Logging {
      * @param leftKeyColumns for each join key of the left input, the ordinal of the column that
      *                       it is, or None for a key that is not a column of the input
      * @param rightKeyColumns the same for the right input
-     * @param keyNames the name of each join key, for error messages
+     * @param leftKeyNames the name of each join key of the left input, for error messages
+     * @param rightKeyNames the same for the right input
      */
     def fromWatermarkedColumns(
         leftColumns: Seq[(String, Boolean)],
         rightColumns: Seq[(String, Boolean)],
         leftKeyColumns: Seq[Option[Int]],
         rightKeyColumns: Seq[Option[Int]],
-        keyNames: Seq[String]): (JoinStateOrder, JoinStateOrder) = {
+        leftKeyNames: Seq[String],
+        rightKeyNames: Seq[String]): (JoinStateOrder, JoinStateOrder) = {
       def watermarkedKey(keyColumns: Seq[Option[Int]], columns: Seq[(String, Boolean)]) =
         Some(keyColumns.indexWhere(_.exists(columns(_)._2))).filter(_ >= 0)
       val keyOrdinal = watermarkedKey(leftKeyColumns, leftColumns)
         .orElse(watermarkedKey(rightKeyColumns, rightColumns))
-      def order(columns: Seq[(String, Boolean)]): JoinStateOrder = keyOrdinal match {
-        case Some(ordinal) => ByKey(ordinal)(keyNames(ordinal))
-        case None => columns.indexWhere(_._2) match {
-          case -1 => Unordered
-          case ordinal => ByEventTime(ordinal)(columns(ordinal)._1)
+      def order(columns: Seq[(String, Boolean)], keyNames: Seq[String]): JoinStateOrder =
+        keyOrdinal match {
+          case Some(ordinal) => ByKey(ordinal)(keyNames(ordinal))
+          case None => columns.indexWhere(_._2) match {
+            case -1 => Unordered
+            case ordinal => ByEventTime(ordinal)(columns(ordinal)._1)
+          }
         }
-      }
-      (order(leftColumns), order(rightColumns))
+      (order(leftColumns, leftKeyNames), order(rightColumns, rightKeyNames))
     }
   }
 

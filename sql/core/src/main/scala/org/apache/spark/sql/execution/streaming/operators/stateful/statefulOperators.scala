@@ -1808,16 +1808,23 @@ trait SchemaValidationUtils extends Logging {
   // schema are nullable. If Avro encoding is used, we want to enforce nullability
   def getColFamilySchemas(shouldBeNullable: Boolean): Map[String, StateStoreColFamilySchema]
 
-  /**
-   * The state schema files that the operator metadata lists for `batchId`, oldest first, or none
-   * when the operator has no metadata yet.
-   */
-  def stateSchemaFilePathsFromMetadata(
+  def validateAndWriteStateSchema(
       hadoopConf: Configuration,
       batchId: Long,
+      stateSchemaVersion: Int,
       info: StatefulOperatorStateInfo,
+      stateSchemaDir: Path,
+      session: SparkSession,
       operatorStateMetadataVersion: Int = 2,
-      isRealTimeMode: Boolean = false): List[Path] = {
+      stateStoreEncodingFormat: String = StateStoreEncoding.UnsafeRow.toString,
+      isRealTimeMode: Boolean = false,
+      valueSchemaValidator: Option[StateSchemaCompatibilityChecker.ValueSchemaValidator] = None
+  ): List[StateSchemaValidationResult] = {
+    assert(stateSchemaVersion >= 3)
+    val usingAvro = stateStoreEncodingFormat == StateStoreEncoding.Avro.toString
+    val newSchemas = getColFamilySchemas(usingAvro)
+    val newStateSchemaFilePath =
+      new Path(stateSchemaDir, s"${batchId}_${UUID.randomUUID().toString}")
     val metadataPath = new Path(info.checkpointLocation, s"${info.operatorId}")
     // RTM can leave metadata for an uncommitted attempt of the current batch, so only metadata
     // from the previous committed batch is safe to use for schema validation.
@@ -1833,7 +1840,7 @@ trait SchemaValidationUtils extends Logging {
         None
     }
 
-    operatorStateMetadata match {
+    val oldStateSchemaFilePaths: List[Path] = operatorStateMetadata match {
       case Some(metadata) =>
         metadata match {
           case v2: OperatorStateMetadataV2 =>
@@ -1842,32 +1849,6 @@ trait SchemaValidationUtils extends Logging {
         }
       case None => List.empty
     }
-  }
-
-  // scalastyle:off argcount
-  def validateAndWriteStateSchema(
-      hadoopConf: Configuration,
-      batchId: Long,
-      stateSchemaVersion: Int,
-      info: StatefulOperatorStateInfo,
-      stateSchemaDir: Path,
-      session: SparkSession,
-      operatorStateMetadataVersion: Int = 2,
-      stateStoreEncodingFormat: String = StateStoreEncoding.UnsafeRow.toString,
-      isRealTimeMode: Boolean = false,
-      valueSchemaValidator: Option[StateSchemaCompatibilityChecker.ValueSchemaValidator] = None,
-      knownStateSchemaFilePaths: Option[List[Path]] = None
-  ): List[StateSchemaValidationResult] = {
-    // scalastyle:on argcount
-    assert(stateSchemaVersion >= 3)
-    val usingAvro = stateStoreEncodingFormat == StateStoreEncoding.Avro.toString
-    val newSchemas = getColFamilySchemas(usingAvro)
-    val newStateSchemaFilePath =
-      new Path(stateSchemaDir, s"${batchId}_${UUID.randomUUID().toString}")
-    // The caller can pass the paths that it already looked up for this batch.
-    val oldStateSchemaFilePaths = knownStateSchemaFilePaths.getOrElse(
-      stateSchemaFilePathsFromMetadata(
-        hadoopConf, batchId, info, operatorStateMetadataVersion, isRealTimeMode))
     // state schema file written here, writing the new schema list we passed here
     List(StateSchemaCompatibilityChecker.
       validateAndMaybeEvolveStateSchema(info, hadoopConf,
