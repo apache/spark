@@ -91,6 +91,13 @@ case class BloomFilterAggregate(
               "inputExpr" -> toSQLExpr(estimatedNumItemsExpression)
             )
           )
+        } else if (estimatedNumItemsOpt.isEmpty) {
+          DataTypeMismatch(
+            errorSubClass = "UNEXPECTED_NULL",
+            messageParameters = Map(
+              "exprName" -> "estimatedNumItems"
+            )
+          )
         } else if (estimatedNumItems <= 0L) {
           DataTypeMismatch(
             errorSubClass = "VALUE_OUT_OF_RANGE",
@@ -107,6 +114,13 @@ case class BloomFilterAggregate(
               "inputName" -> toSQLId("numBitsExpression"),
               "inputType" -> toSQLType(numBitsExpression.dataType),
               "inputExpr" -> toSQLExpr(numBitsExpression)
+            )
+          )
+        } else if (numBitsOpt.isEmpty) {
+          DataTypeMismatch(
+            errorSubClass = "UNEXPECTED_NULL",
+            messageParameters = Map(
+              "exprName" -> "numBits"
             )
           )
         } else if (numBits <= 0L) {
@@ -146,17 +160,25 @@ case class BloomFilterAggregate(
   // `capped` is not a user argument; keep it out of EXPLAIN output.
   override protected def stringArgs: Iterator[Any] = super.stringArgs.take(5)
 
-  // Mark as lazy so that `estimatedNumItems` is not evaluated during tree transformation.
-  private lazy val estimatedNumItems: Long = {
-    val n = estimatedNumItemsExpression.eval().asInstanceOf[Number].longValue
-    if (capped) Math.min(n, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS)) else n
+  // Mark as lazy so that `estimatedNumItemsOpt` is not evaluated during tree transformation.
+  private lazy val estimatedNumItemsOpt: Option[Long] = {
+    Option(estimatedNumItemsExpression.eval()).map { v =>
+      val n = v.asInstanceOf[Number].longValue
+      if (capped) Math.min(n, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS)) else n
+    }
   }
 
-  // Mark as lazy so that `numBits` is not evaluated during tree transformation.
-  private lazy val numBits: Long = {
-    val n = numBitsExpression.eval().asInstanceOf[Number].longValue
-    if (capped) Math.min(n, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS)) else n
+  private lazy val estimatedNumItems: Long = estimatedNumItemsOpt.get
+
+  // Mark as lazy so that `numBitsOpt` is not evaluated during tree transformation.
+  private lazy val numBitsOpt: Option[Long] = {
+    Option(numBitsExpression.eval()).map { v =>
+      val n = v.asInstanceOf[Number].longValue
+      if (capped) Math.min(n, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS)) else n
+    }
   }
+
+  private lazy val numBits: Long = numBitsOpt.get
 
   // Mark as lazy so that `updater` is not evaluated during tree transformation.
   private lazy val updater: BloomFilterUpdater = child.dataType match {
