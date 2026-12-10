@@ -1465,7 +1465,7 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     sc.stop()
   }
 
-  test("SPARK-39957: ExitCode HEARTBEAT_FAILURE will be counted as task failure when" +
+  test("SPARK-39957: ExitCode HEARTBEAT_FAILURE will be counted as task failure when " +
     "EXECUTOR_REMOVE_DELAY is disabled") {
     // If the executor is removed by onDisconnected, the executor loss will be considered as a task
     // failure. Spark will throw a SparkException because TASK_MAX_FAILURES is 1.
