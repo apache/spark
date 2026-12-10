@@ -1256,7 +1256,7 @@ class ColumnExpressionSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62323: a recursive CTE level that holds a With runs no extra job") {
+  test("SPARK-62323: a recursive CTE level that holds a With converts to a local relation") {
     // `ConvertToLocalRelation` refuses a level's projection that holds a `With`, and
     // `UnionLoopExec` converts it instead, so the query runs as many jobs as without NULLIF.
     def jobsAndRows(
@@ -1294,18 +1294,42 @@ class ColumnExpressionSuite extends SharedSparkSession {
       assert(rows.last == Row(5, Seq(5, 6, 7)))
       assert(jobs == plainJobs, s"$jobs jobs with NULLIF, $plainJobs without")
 
-      val anchor = "SELECT * FROM VALUES (1, array(1, 2)), (1, array(2, 3))"
+      // Three rows exceed a limit of 2, and each level of the lambda step still converts, as a
+      // plain projection does. A limit of 0 turns the conversion off.
+      val anchor = "SELECT * FROM VALUES (1, array(1, 2)), (1, array(2, 3)), (1, array(3, 4))"
       val limit = SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key
-      val (localJobs, localRows) = withSQLConf(limit -> "2") {
+      val (anchorPlainJobs, anchorPlainRows) = jobsAndRows("x + 1", anchor)
+      assert(anchorPlainRows.length == 15)
+      val (aboveJobs, aboveRows) = withSQLConf(limit -> "2") {
         jobsAndRows(step, anchor)
       }
-      val (distributedJobs, distributedRows) = withSQLConf(limit -> "1") {
+      assert(aboveRows.toSet == anchorPlainRows.toSet)
+      assert(aboveRows.length == anchorPlainRows.length)
+      assert(aboveJobs == anchorPlainJobs,
+        s"$aboveJobs jobs above the row limit, $anchorPlainJobs for a plain step")
+      val (offJobs, offRows) = withSQLConf(limit -> "0") {
         jobsAndRows(step, anchor)
       }
-      assert(distributedRows.toSet == localRows.toSet)
-      assert(distributedRows.length == localRows.length)
-      assert(distributedJobs > localJobs,
-        s"$distributedJobs jobs above the row limit, $localJobs at the limit")
+      assert(offRows.toSet == anchorPlainRows.toSet)
+      assert(offRows.length == anchorPlainRows.length)
+      assert(offJobs > anchorPlainJobs,
+        s"$offJobs jobs with the limit 0, $anchorPlainJobs for a plain step")
+
+      // A `With` in a conditional branch stays in the plan even outside any higher-order
+      // function, so a level holding one, here in a lambda, converts only within the row limit.
+      val conditionalStep = s"CASE WHEN x > 0 THEN $step END"
+      val (withinJobs, withinRows) = jobsAndRows(conditionalStep, anchor)
+      assert(withinRows.toSet == anchorPlainRows.toSet)
+      assert(withinRows.length == anchorPlainRows.length)
+      assert(withinJobs == anchorPlainJobs,
+        s"$withinJobs jobs within the row limit, $anchorPlainJobs for a plain step")
+      val (beyondJobs, beyondRows) = withSQLConf(limit -> "2") {
+        jobsAndRows(conditionalStep, anchor)
+      }
+      assert(beyondRows.toSet == anchorPlainRows.toSet)
+      assert(beyondRows.length == anchorPlainRows.length)
+      assert(beyondJobs > anchorPlainJobs,
+        s"$beyondJobs jobs above the row limit, $anchorPlainJobs for a plain step")
     }
   }
 

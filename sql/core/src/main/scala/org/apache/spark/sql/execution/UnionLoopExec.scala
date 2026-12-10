@@ -23,10 +23,11 @@ import org.apache.spark.SparkException
 import org.apache.spark.rdd.{EmptyRDD, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.StoredExpressionFunctions
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CommonExpressionDef, Expression, ExpressionWithRandomSeed, InterpretedMutableProjection, Literal, NamedExpression, Unevaluable}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CommonExpressionDef, ConditionalExpression, Expression, ExpressionWithRandomSeed, InterpretedMutableProjection, Literal, NamedExpression, Unevaluable}
 import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation.hasUnevaluableExpr
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LocalRelation, LogicalPlan, OneRowRelation, Project, Union, UnionLoopRef}
+import org.apache.spark.sql.catalyst.trees.TreePattern.WITH_EXPRESSION
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.execution.LogicalRDD.rewriteStatsAndConstraints
 import org.apache.spark.sql.execution.metric.SQLMetrics
@@ -118,6 +119,18 @@ case class UnionLoopExec(
   private def requiresTaskContext(e: Expression): Boolean =
     !e.deterministic || StoredExpressionFunctions.findUserDefinedFunctionCall(e).isDefined
 
+  private def hasWithInConditionalBranch(expr: Expression): Boolean = expr match {
+    case c: ConditionalExpression =>
+      c.children.exists { child =>
+        if (c.alwaysEvaluatedInputs.exists(_ eq child)) {
+          hasWithInConditionalBranch(child)
+        } else {
+          child.containsPattern(WITH_EXPRESSION)
+        }
+      }
+    case e => e.children.exists(hasWithInConditionalBranch)
+  }
+
   /**
    * This function executes the plan (optionally with appended limit node) and caches the result,
    * with the caching mode specified in config.
@@ -151,10 +164,14 @@ case class UnionLoopExec(
         } else {
           (df, 1.toLong)
         }
-      // Convert a small level when `With` is the only blocker and its projection can run locally.
+      // Convert a level when `With` is the only blocker and its projection can run locally. A
+      // `With` in a conditional branch stays in the plan even outside any higher-order function,
+      // so a level holding one converts only within the row limit, as `case _` would collect it.
       case Project(projectList, l: LocalRelation)
-          if l.data.length <= localRelationLimit && projectList.exists(hasUnevaluableExpr) &&
-            !projectList.exists(e => hasUnevaluableExprBesidesWith(e) || requiresTaskContext(e)) =>
+          if localRelationLimit != 0 && projectList.exists(hasUnevaluableExpr) &&
+            !projectList.exists(e => hasUnevaluableExprBesidesWith(e) || requiresTaskContext(e)) &&
+            (l.data.length <= localRelationLimit ||
+              !projectList.exists(hasWithInConditionalBranch)) =>
         val freshProjectList = projectList.map(
           _.freshCopyIfContainsStatefulExpression().asInstanceOf[NamedExpression])
         val projection = new InterpretedMutableProjection(freshProjectList, l.output)
