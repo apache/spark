@@ -52,6 +52,8 @@ abstract class PythonDataSourceSuiteBase
       |        yield (2, partition.value)
       |""".stripMargin
   protected val staticSourceName = "custom_source"
+  // A static data source that implements `lookupReader()` but not `reader()`.
+  protected val staticLookupOnlySourceName = "custom_lookup_only_source"
   protected var tempDir: File = _
 
   override def beforeAll(): Unit = {
@@ -81,6 +83,24 @@ abstract class PythonDataSourceSuiteBase
     assert(packageDir.mkdir())
     Utils.tryWithResource(
       new FileWriter(new File(packageDir, "__init__.py")))(_.write(dataSourceScript))
+    val lookupOnlyPackageDir = new File(tempDir, "pyspark_mylookuponlysource")
+    assert(lookupOnlyPackageDir.mkdir())
+    Utils.tryWithResource(new FileWriter(new File(lookupOnlyPackageDir, "__init__.py")))(
+      _.write(
+        s"""
+           |from pyspark.sql.datasource import DataSource
+           |
+           |class DefaultSource(DataSource):
+           |    def schema(self) -> str:
+           |        return "id BIGINT"
+           |
+           |    def lookupReader(self, schema):
+           |        raise NotImplementedError
+           |
+           |    @classmethod
+           |    def name(cls):
+           |        return "$staticLookupOnlySourceName"
+           |""".stripMargin))
     // So Spark Session initialization can lookup this temporary directory.
     DataSourceManager.dataSourceBuilders = None
     PythonUtils.additionalTestingPath = Some(tempDir.toString)
@@ -933,6 +953,46 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
     spark.dataSource.registerPython(dataSourceName, dataSource)
     val df = spark.read.format(dataSourceName).load()
     checkAnswer(df, Seq(Row(0, 1), Row(1, 2), Row(2, 3), Row(3, 4)))
+  }
+
+  test("SPARK-62713: Python metrics should not accumulate across tasks and queries") {
+    assume(shouldTestPandasUDFs)
+    val dataSourceScript =
+      s"""
+         |from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
+         |class SimpleDataSourceReader(DataSourceReader):
+         |    def partitions(self):
+         |        return [InputPartition(i) for i in range(3)]
+         |
+         |    def read(self, partition):
+         |        yield (partition.value, )
+         |
+         |class $dataSourceName(DataSource):
+         |    def schema(self) -> str:
+         |        return "id INT"
+         |
+         |    def reader(self, schema):
+         |        return SimpleDataSourceReader()
+         |""".stripMargin
+    val dataSource = createUserDefinedPythonDataSource(dataSourceName, dataSourceScript)
+    spark.dataSource.registerPython(dataSourceName, dataSource)
+
+    // Reads the data source and returns the sizes that the UI shows for its Python metrics.
+    def readAndGetPythonMetrics(): Seq[String] = {
+      val df = spark.read.format(dataSourceName).load()
+      val execId = runAndWaitForExecution(df.collect())
+      val scan = df.queryExecution.executedPlan.collectFirst { case p: BatchScanExec => p }.get
+      val metrics = spark.sharedState.statusStore.executionMetrics(execId)
+      Seq("pythonDataSent", "pythonDataReceived").flatMap { name =>
+        """[\d.]+ \w*B""".r.findAllIn(metrics(scan.metrics(name).id))
+      }
+    }
+
+    // Each task sends and receives the same data in both reads, so both should show the same.
+    val first = readAndGetPythonMetrics()
+    val second = readAndGetPythonMetrics()
+    assert(first.nonEmpty && !first.contains("0.0 B"))
+    assert(second === first)
   }
 
   test("SPARK-46424: Support Python metrics") {
