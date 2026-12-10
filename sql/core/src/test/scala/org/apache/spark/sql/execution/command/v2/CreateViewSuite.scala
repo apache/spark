@@ -525,15 +525,36 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
 
         val expectedWithComment =
           StructType(Seq(StructField("k", VarcharType(5)).withComment("key")))
-        val expectedWithoutComment = StructType(Seq(StructField("k", VarcharType(5))))
-        Seq(evoName, teName).foreach { n =>
+        Seq(evoName, teName, defName, bindName).foreach { n =>
           assert(viewCatalog.getStoredView(Array(namespace), n).columns().head.dataType() ===
             expectedWithComment, n)
           checkAnswer(sql(s"SELECT count(*) FROM $catalog.$namespace.$n"), Row(1))
         }
-        Seq(defName, bindName).foreach { n =>
-          assert(viewCatalog.getStoredView(Array(namespace), n).columns().head.dataType() ===
-            expectedWithoutComment, n)
+
+        // Compensation view over STRUCT<v: VARIANT NOT NULL, c: VARCHAR(5) COMMENT 'key'> keeps
+        // both NOT NULL and the sibling comment so reading the unchanged table needs no struct
+        // cast (which ANSI cast would reject for VARIANT NOT NULL).
+        val variantV1Src = "spark_catalog.default.src_variant_not_null_comment"
+        val variantV2Src = s"$nonPartitionCatalog.$namespace.src_v2_variant_not_null_comment"
+        val variantV1CompView = "spark_catalog.default.v1_variant_not_null_comp"
+        val variantV2CompView = s"$catalog.$namespace.v2_variant_not_null_comp"
+        val variantV2OnV2CompView = s"$catalog.$namespace.v2_on_v2_variant_not_null_comp"
+        withTable(variantV1Src, variantV2Src) {
+          sql(s"CREATE TABLE $variantV1Src " +
+            "(s STRUCT<v: VARIANT NOT NULL, c: VARCHAR(5) COMMENT 'key'>) USING parquet")
+          sql(s"CREATE TABLE $variantV2Src " +
+            s"(s STRUCT<v: VARIANT NOT NULL, c: VARCHAR(5) COMMENT 'key'>) $defaultUsing")
+          withView(variantV1CompView) {
+            sql(s"CREATE VIEW $variantV1CompView WITH SCHEMA COMPENSATION " +
+              s"AS SELECT s FROM $variantV1Src")
+            sql(s"CREATE VIEW $variantV2CompView WITH SCHEMA COMPENSATION " +
+              s"AS SELECT s FROM $variantV1Src")
+            sql(s"CREATE VIEW $variantV2OnV2CompView WITH SCHEMA COMPENSATION " +
+              s"AS SELECT s FROM $variantV2Src")
+            checkAnswer(sql(s"SELECT count(*) FROM $variantV1CompView"), Row(0))
+            checkAnswer(sql(s"SELECT count(*) FROM $variantV2CompView"), Row(0))
+            checkAnswer(sql(s"SELECT count(*) FROM $variantV2OnV2CompView"), Row(0))
+          }
         }
 
         sql(s"DROP TABLE $src")
@@ -763,6 +784,30 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
                 condition = "EXCEED_LIMIT_LENGTH",
                 parameters = Map("limit" -> "5"))
             }
+          }
+
+          // Under LEGACY storeAssignmentPolicy, compatible schemas still run write-side
+          // CHAR/VARCHAR length checks while incompatible writes keep rejecting LEGACY.
+          withSQLConf(
+              SQLConf.STORE_ASSIGNMENT_POLICY.key ->
+                SQLConf.StoreAssignmentPolicy.LEGACY.toString) {
+            sql(s"INSERT INTO $dst SELECT c FROM $okView")
+            checkAnswer(spark.table(dst), Seq(Row("ab   "), Row("ab   ")))
+            checkError(
+              exception = intercept[SparkRuntimeException](
+                sql(s"INSERT INTO $dst SELECT c FROM $view")),
+              condition = "EXCEED_LIMIT_LENGTH",
+              parameters = Map("limit" -> "5"))
+            val e = intercept[AnalysisException](
+              sql(s"INSERT INTO $dst SELECT c AS renamed FROM $view"))
+            assert(e.getCondition === "_LEGACY_ERROR_TEMP_1000")
+          }
+
+          // First-class CHAR/VARCHAR V2 writes with matching schemas clean metadata without
+          // looping in ResolveOutputRelation.
+          withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+            sql(s"INSERT INTO $dst SELECT c FROM $okSrc")
+            checkAnswer(spark.table(dst), Seq(Row("ab   "), Row("ab   "), Row("ab   ")))
           }
         }
       }

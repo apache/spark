@@ -117,12 +117,12 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
         kwStruct)
     }
 
-    // getRawType(dataType, metadata) keeps UserDefinedType, TimestampType and nested nullability
-    // from the physical schema, while still rejecting mismatched UDT metadata.
+    // getRawType(dataType, metadata) keeps UserDefinedType, TimestampType, nested nullability
+    // and nested field metadata from the physical schema, while rejecting mismatched UDT metadata.
     val udtStruct = StructType(Seq(
       StructField("u", new ExamplePointUDT(), nullable = false),
       StructField("ts", TimestampType, nullable = false),
-      StructField("c", CharType(5), nullable = false),
+      StructField("c", CharType(5), nullable = false).withComment("keep"),
       StructField("a", ArrayType(VarcharType(3), containsNull = false)),
       StructField("m", MapType(CharType(2), TimestampType, valueContainsNull = false))))
     val udtField = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(

@@ -211,7 +211,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   // `catalogString` leaves struct field names unquoted (as Hive expects), so use the physical
   // schema to quote field names before parsing the annotation, and restore physical details that
   // `parseDataType` drops or re-interprets: TimestampType (which would otherwise follow
-  // `spark.sql.timestampType`), UserDefinedType, and nested nullability.
+  // `spark.sql.timestampType`), UserDefinedType, nested nullability, and nested field metadata.
   private[sql] def getRawType(dataType: => DataType, metadata: Metadata): Option[DataType] = {
     getRawTypeString(metadata).map { raw =>
       val dt = dataType
@@ -231,7 +231,8 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           if (rf.name == pf.name) {
             rf.copy(
               dataType = mergeParsedRawType(pf.dataType, rf.dataType),
-              nullable = pf.nullable)
+              nullable = pf.nullable,
+              metadata = pf.metadata.withKeyRemoved(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY))
           } else {
             rf
           }

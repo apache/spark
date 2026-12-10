@@ -4259,7 +4259,9 @@ class Analyzer(
       case v2Write: V2WriteCommand
           if v2Write.table.resolved && v2Write.query.resolved && !v2Write.outputResolved &&
             v2Write.pendingSchemaChanges.isEmpty =>
-        validateStoreAssignmentPolicy()
+        if (!v2Write.isOutputSchemaCompatible) {
+          validateStoreAssignmentPolicy()
+        }
         WriteOutputResolution.resolveOutputRelation(v2Write, execute, conf)
     }
   }

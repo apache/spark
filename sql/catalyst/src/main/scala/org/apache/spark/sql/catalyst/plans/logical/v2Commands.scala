@@ -132,16 +132,19 @@ trait V2WriteCommand
       (!hasPendingCharVarcharWriteCheck && areCompatible(query.output, table.output))
   }
 
+  // True when `query.output` and `table.output` already match in names, types, and nullability,
+  // so `ResolveOutputRelation` only needs to run pending CHAR/VARCHAR write-side checks rather
+  // than store-assignment coercion.
+  private[catalyst] def isOutputSchemaCompatible: Boolean = {
+    areCompatible(query.output, table.output)
+  }
+
   // For a DataSourceV2Relation with CHAR/VARCHAR columns, WriteOutputResolution must run at least
   // once to apply write-side length checks (even when input and output column names and declared
-  // types already match) and clean the raw-type metadata from `table.output`. Under LEGACY store
-  // assignment policy, ResolveOutputRelation rejects V2 writes (SPARK-48709), so keep bypassing it
-  // when compatible.
+  // types already match) and clean the raw-type metadata from `table.output`.
   private def hasPendingCharVarcharWriteCheck: Boolean = table match {
     case r: DataSourceV2Relation =>
-      val conf = SQLConf.get
-      conf.storeAssignmentPolicy != SQLConf.StoreAssignmentPolicy.LEGACY &&
-        CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf) &&
+      CharVarcharUtils.shouldApplyWriteSideLengthCheck(SQLConf.get) &&
         r.output.exists(attr => CharVarcharUtils.getRawTypeString(attr.metadata).isDefined)
     case _ => false
   }
