@@ -36,7 +36,7 @@ import org.apache.spark.sql.connector.write.RowLevelOperation.Command.MERGE
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, IntegerType, NullType}
+import org.apache.spark.sql.types.{BooleanType, IntegerType, NullType, StringType}
 import org.apache.spark.util.Utils
 
 /**
@@ -125,9 +125,9 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
   /**
    * Builds an append query, optionally keeping expressions with failing constants in MergeRows.
    *
-   * Keep the source filter and Project when a retained condition would expose failable ON or
-   * source expressions to additional rows. Otherwise, retain failed folds in MergeRows and push
-   * eligible conjuncts below the anti join.
+   * Keep the source filter when a retained condition would expose failable ON or source
+   * expressions to additional rows. Failed values can still use MergeRows after that filter.
+   * Otherwise, retain failed folds in MergeRows and push eligible conjuncts below the anti join.
    */
   private def buildSingleInsertOnlyMergeQuery(
       relation: DataSourceV2Relation,
@@ -135,11 +135,10 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       cond: Expression,
       insertAction: InsertAction): LogicalPlan = {
     val probeEnabled = canProbeSingleInsertAction(insertAction)
-    val condition = insertAction.condition.getOrElse(TrueLiteral)
-    val checkedCondition = if (probeEnabled) {
-      tryFoldInsertOnlyMergeExpression(condition, isCondition = true)
+    val (pushedCondition, remainingCondition) = if (probeEnabled) {
+      splitInsertCondition(insertAction.condition, source)
     } else {
-      Some(condition)
+      (insertAction.condition, None)
     }
     val checkedValues = insertAction.assignments.map { assignment =>
       if (probeEnabled) {
@@ -147,11 +146,6 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       } else {
         Some(assignment.value)
       }
-    }
-
-    val (pushedCondition, remainingCondition) = checkedCondition match {
-      case Some(checked) => (insertAction.condition.map(_ => checked), None)
-      case None => splitRejectedInsertCondition(condition, source)
     }
 
     // Keep filtering before the join so rejected rows do not fail source casts.
@@ -173,14 +167,15 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       case (assignment, checked) => assignment.copy(value = checked.getOrElse(assignment.value))
     }
 
-    if (preserveSourceFilter || (remainingCondition.isEmpty && checkedValues.forall(_.isDefined))) {
+    val retainedCondition = if (preserveSourceFilter) None else remainingCondition
+    if (retainedCondition.isEmpty && checkedValues.forall(_.isDefined)) {
       val projectList = assignments.map(_.value).zip(relation.output).map { case (expr, attr) =>
         Alias(expr, attr.name)()
       }
       Project(projectList, joinPlan)
     } else {
       val action = insertAction.copy(
-        condition = remainingCondition,
+        condition = retainedCondition,
         assignments = assignments)
       buildInsertOnlyMergeRows(relation, joinPlan, Seq(action))
     }
@@ -203,18 +198,25 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
   }
 
   /**
-   * Splits a rejected INSERT condition into source predicates and predicates kept in MergeRows.
+   * Probes each INSERT conjunct once and splits source predicates from those kept in MergeRows.
    *
    * Source filters also run for matched rows, so rejected conjuncts stay above the anti join.
    * Passing conjuncts before the first rejection can filter the source. Later conjuncts can move
    * only when splitMovable proves they can be evaluated ahead of the rejected ones without
    * failing. Retain the others in written order.
    */
-  private def splitRejectedInsertCondition(
-      condition: Expression,
+  private def splitInsertCondition(
+      condition: Option[Expression],
       source: LogicalPlan): (Option[Expression], Option[Expression]) = {
-    val checked = splitConjunctivePredicates(condition).map { conjunct =>
+    val checked = condition.toSeq.flatMap(splitConjunctivePredicates).map { conjunct =>
       (conjunct, tryFoldInsertOnlyMergeExpression(conjunct, isCondition = true))
+    }
+    if (checked.forall(_._2.isDefined)) {
+      val pushed = condition.map { original =>
+        if (checked.forall { case (expr, folded) => expr.fastEquals(folded.get) }) original
+        else checked.flatMap(_._2).reduceLeft(And)
+      }
+      return (pushed, None)
     }
     val (leading, following) = checked.span(_._2.isDefined)
     val (movable, _) = splitMovable(following.flatMap(_._2), Seq(source), afterBarrier = true)
@@ -222,7 +224,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     val (pushable, remaining) = following.partition(_._2.exists(movableSet.contains))
     val pushed = leading.flatMap(_._2) ++ pushable.flatMap(_._2)
     if (pushed.isEmpty) {
-      (None, Some(condition))
+      (None, condition)
     } else {
       (pushed.reduceLeftOption(And), remaining.map(_._1).reduceLeftOption(And))
     }
@@ -263,8 +265,9 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
    * Probes optimizer folding and reuses complete, stable literal folds.
    *
    * Later optimizer rewrites, including those for NULLIF and BETWEEN, may expose failing constants
-   * that this check cannot see. Constant arguments evaluated during code generation can also fail
-   * before any row selects the clause.
+   * that this check cannot see. SpecialDatetimeValues eagerly evaluates strings cast to DATE,
+   * TIMESTAMP or TIMESTAMP_NTZ before constant folding. Constant arguments evaluated during code
+   * generation can also fail before any row selects the clause.
    */
   private def tryFoldInsertOnlyMergeExpression(
       expression: Expression,
@@ -272,15 +275,16 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     try {
       val replaced = ReplaceExpressions.replace(expression)
       val withCurrentTime = ComputeCurrentTime.applyForExpression(replaced)
-      if (hasUnsafeCurrentLikeFold(withCurrentTime)) return None
+      if (hasUnsafeCurrentLikeFold(withCurrentTime, keepStringFolds = isCondition)) return None
       val rewritten = SpecialDatetimeValues.applyForExpression(withCurrentTime)
       val failed = java.util.Collections.newSetFromMap(
         new java.util.IdentityHashMap[Expression, java.lang.Boolean]())
       val folded = ConstantFolding.constantFolding(rewritten, failed = failed)
-      if (isCondition && (!failed.isEmpty ||
+      if ((isCondition || withCurrentTime.containsPattern(CURRENT_LIKE)) && (!failed.isEmpty ||
           folded.exists(_.containsTag(ConstantFolding.FAILED_TO_EVALUATE)))) {
         None
       } else {
+        // Current-like string folds in conditions stay eager to preserve scan filtering.
         // Keep analysis-time wrappers and the optimizer's shared snapshot of query-time values.
         folded match {
           case literal: Literal if rewritten.fastEquals(replaced) => Some(literal)
@@ -296,14 +300,18 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     }
   }
 
-  private def hasUnsafeCurrentLikeFold(expression: Expression): Boolean = {
+  private def hasUnsafeCurrentLikeFold(
+      expression: Expression,
+      keepStringFolds: Boolean): Boolean = {
     var hasUnsafeFold = false
     // Probe potentially failing folds without resolving the current catalog, database, path
-    // and user functions. Total operations such as collation-only casts can keep Project.
+    // and user functions. String folds in conditions stay eager to preserve scan filtering;
+    // total operations such as collation-only casts can keep Project.
     expression.transformUpWithPruning(_.containsPattern(CURRENT_LIKE)) {
       case current if current.children.isEmpty =>
         Literal.create(null, current.dataType)
-      case e if e.foldable && !e.isTotal =>
+      case e if e.foldable && !e.isTotal &&
+          !(keepStringFolds && e.dataType.isInstanceOf[StringType]) =>
         hasUnsafeFold = true
         e
     }

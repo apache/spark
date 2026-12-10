@@ -17,6 +17,9 @@
 
 package org.apache.spark.sql.connector
 
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+
 import org.apache.spark.{SparkArithmeticException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.internal.config
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
@@ -2420,7 +2423,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
         val merge =
           s"""MERGE INTO $tableNameAsString t
              |USING source s ON t.pk = s.pk
-             |WHEN NOT MATCHED AND s.salary < 25 AND s.dep = lower(current_user())
+             |WHEN NOT MATCHED AND s.salary < 25
+             | AND IF(s.pk > 0, s.dep = lower(current_user()), 1 DIV 0 = 1)
              | AND IF(s.salary < 0, raise_error('negative salary'), TRUE) THEN INSERT *
              |""".stripMargin
 
@@ -2472,7 +2476,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
         val merge =
           s"""MERGE INTO $tableNameAsString t
              |USING source s ON t.pk = s.pk
-             |WHEN NOT MATCHED AND s.dep = lower(current_user()) AND $check THEN
+             |WHEN NOT MATCHED
+             | AND IF(s.pk > 0, s.dep = lower(current_user()), 1 DIV 0 = 1) AND $check THEN
              | INSERT *
              |""".stripMargin
 
@@ -2597,7 +2602,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
         val merge =
           s"""MERGE INTO $tableNameAsString t
              |USING source s ON t.pk = s.pk
-             |WHEN NOT MATCHED AND s.pk > 0 AND s.dep = lower(current_user())
+             |WHEN NOT MATCHED AND s.pk > 0
+             | AND IF(s.pk > 0, s.dep = lower(current_user()), 1 DIV 0 = 1)
              | AND $unsafe $extra AND s.pk < 10 THEN
              | INSERT (pk, salary, dep) VALUES (s.pk, s.salary, s.dep)
              |""".stripMargin
@@ -2672,6 +2678,201 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
                |""".stripMargin)
         }
         assert(error.getCondition == "CAST_INVALID_INPUT")
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
+      }
+    }
+  }
+
+  gridTest("single-insert MERGE preserves CSV scan guards")(for {
+    enabled <- Seq(false, true)
+    partitioned <- Seq(false, true)
+    useIn <- Seq(false, true)
+  } yield (enabled, partitioned, useIn)) { case (enabled, partitioned, useIn) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CSV_FILTER_PUSHDOWN_ENABLED.key -> "true",
+        SQLConf.CSV_PARSER_COLUMN_PRUNING.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempPath { path =>
+        withTempView("source") {
+          createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
+            """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+          val owner = sql("SELECT lower(current_user())").head().getString(0)
+          if (partitioned) {
+            Seq((owner, 2), (s"other:$owner", 3)).toDF("owner", "pk")
+              .write.partitionBy("owner").csv(path.toString)
+            val badPartition = path.listFiles().find(_.getName.startsWith("owner=other")).get
+            val badFile = badPartition.listFiles().find(_.getName.endsWith(".csv")).get
+            Files.write(badFile.toPath, "n/a\n".getBytes(StandardCharsets.UTF_8))
+          } else {
+            Seq(s"$owner,2", s"other:$owner,n/a").toDS().coalesce(1).write.text(path.toString)
+          }
+          spark.read.schema("owner STRING, pk INT").option("mode", "FAILFAST")
+            .csv(path.toString).createOrReplaceTempView("source")
+          val condition = if (useIn) "s.owner IN (lower(current_user()))" else {
+            "s.owner = lower(current_user())"
+          }
+          sql(
+            s"""MERGE INTO $tableNameAsString t USING source s ON t.pk = s.pk
+               |WHEN NOT MATCHED AND $condition THEN
+               | INSERT (pk, salary, dep) VALUES (s.pk, 0L, 'hr')
+               |""".stripMargin)
+          checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+            Seq(Row(1, 100L, "hr"), Row(2, 0L, "hr")))
+        }
+      }
+    }
+  }
+
+  gridTest("single-insert MERGE defers values with preserved source guards")(for {
+    enabled <- Seq(false, true)
+    conditional <- Seq(false, true)
+  } yield (enabled, conditional)) { case (enabled, conditional) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempView("source") {
+        createAndInitTable("pk BIGINT NOT NULL, salary BIGINT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        spark.range(1, 2).selectExpr("CAST(CAST(id AS STRING) AS BIGINT) AS pk",
+          "lower(current_user()) AS owner").createOrReplaceTempView("source")
+        val owner = "s.owner = lower(current_user())"
+        val condition = if (conditional) s"IF($owner, TRUE, 1 DIV 0 = 1)" else owner
+        val merge =
+          s"""MERGE INTO $tableNameAsString t USING source s ON t.pk = s.pk
+             |WHEN NOT MATCHED AND $condition THEN
+             | INSERT (pk, salary, dep) VALUES (s.pk, CAST('n/a' AS BIGINT), 'hr')
+             |""".stripMargin
+        if (enabled) {
+          val Seq(qe) = withQueryExecutionsCaptured(spark) { sql(merge) }
+          val rows = qe.analyzed.collect { case m: MergeRows => m }
+          assert(rows.size == 1)
+          assert(rows.head.notMatchedInstructions.head.condition == Literal.TrueLiteral)
+        } else {
+          val error = intercept[SparkNumberFormatException] { sql(merge) }
+          assert(error.getCondition == "CAST_INVALID_INPUT")
+        }
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1L, 100L, "hr"))
+      }
+    }
+  }
+
+  gridTest("single-insert MERGE defers current-function conditional values")(for {
+    enabled <- Seq(false, true)
+    function <- Seq("coalesce", "nvl", "ifnull")
+  } yield (enabled, function)) { case (enabled, function) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempView("source") {
+        createAndInitTable("pk BIGINT NOT NULL, salary BIGINT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        Seq((1L, "hr")).toDF("pk", "dep").createOrReplaceTempView("source")
+        assert(sql("SELECT try_cast(current_database() AS BIGINT)").head().isNullAt(0))
+        val merge =
+          s"""MERGE INTO $tableNameAsString t USING source s ON t.pk = s.pk
+             |WHEN NOT MATCHED THEN INSERT (pk, salary, dep)
+             | VALUES (s.pk, $function(try_cast(current_database() AS BIGINT), 1 DIV 0), s.dep)
+             |""".stripMargin
+        if (enabled) sql(merge) else {
+          val error = intercept[SparkArithmeticException] { sql(merge) }
+          assert(error.getCondition == "DIVIDE_BY_ZERO")
+        }
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1L, 100L, "hr"))
+        Seq((2L, "hr")).toDF("pk", "dep").createOrReplaceTempView("source")
+        val error = intercept[SparkArithmeticException] { sql(merge) }
+        assert(error.getCondition == "DIVIDE_BY_ZERO")
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1L, 100L, "hr"))
+      }
+    }
+  }
+
+  gridTest("MERGE retains eager datetime string evaluation")(for {
+    enabled <- Seq(false, true)
+    clause <- Seq("MATCHED AND s.pk < 0", "NOT MATCHED")
+    dataType <- Seq("DATE", "TIMESTAMP", "TIMESTAMP_NTZ")
+  } yield (enabled, clause, dataType)) { case (enabled, clause, dataType) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempView("source") {
+        createAndInitTable(s"pk BIGINT NOT NULL, salary BIGINT, dep STRING, d $dataType",
+          """{ "pk": 1, "salary": 100, "dep": "hr", "d": null }""")
+        Seq(1L).toDF("pk").createOrReplaceTempView("source")
+        val value = s"CAST(CAST(1 DIV 0 AS STRING) AS $dataType)"
+        val action = if (clause == "NOT MATCHED") {
+          s"INSERT (pk, d) VALUES (s.pk, $value)"
+        } else s"UPDATE SET d = $value"
+        val error = intercept[SparkArithmeticException] {
+          sql(s"MERGE INTO $tableNameAsString t USING source s ON t.pk = s.pk " +
+            s"WHEN $clause THEN $action")
+        }
+        assert(error.getCondition == "DIVIDE_BY_ZERO")
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1L, 100L, "hr", null))
+      }
+    }
+  }
+
+  test("MERGE preserves interpreted output projection fallback") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> "FALLBACK") {
+      withTempView("source") {
+        createAndInitTable("pk BIGINT NOT NULL, salary BIGINT, dep STRING, flag BOOLEAN",
+          """{ "pk": 1, "salary": 100, "dep": "hr", "flag": false }""")
+        Seq((1L, true)).toDF("pk", "ok").createOrReplaceTempView("source")
+        val merge =
+          s"""MERGE INTO $tableNameAsString t USING source s ON t.pk = s.pk
+             |WHEN MATCHED THEN UPDATE SET flag =
+             | IF(s.ok, TRUE, round(s.pk, CAST(1 DIV 0 AS INT)) > 0)
+             |""".stripMargin
+        sql(merge)
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1L, 100L, "hr", true))
+        Seq((1L, false)).toDF("pk", "ok").createOrReplaceTempView("source")
+        val error = intercept[SparkArithmeticException] { sql(merge) }
+        assert(error.getCondition == "DIVIDE_BY_ZERO")
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1L, 100L, "hr", true))
+      }
+    }
+  }
+
+  gridTest("MERGE preserves short-circuiting of repeated output expressions")(for {
+    enabled <- Seq(false, true)
+    clause <- Seq("MATCHED", "NOT MATCHED", "NOT MATCHED BY SOURCE", "single INSERT")
+    if clause != "single INSERT" || enabled
+    (wholeStage, maxFields, factory) <- Seq((true, 100, "FALLBACK"),
+      (false, 100, "FALLBACK"), (true, 0, "FALLBACK"), (false, 100, "NO_CODEGEN"))
+  } yield (enabled, clause, wholeStage, maxFields, factory)) {
+      case (enabled, clause, wholeStage, maxFields, factory) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString,
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage.toString,
+        SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> maxFields.toString,
+        SQLConf.CODEGEN_FACTORY_MODE.key -> factory,
+        SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+        SQLConf.SUBEXPRESSION_ELIMINATION_SKIP_FOR_SHORTCUT_EXPR.key -> "false") {
+      withTempView("source") {
+        createAndInitTable("pk BIGINT NOT NULL, salary BIGINT, dep STRING, flag BOOLEAN",
+          """{ "pk": 1, "salary": 100, "dep": "hr", "flag": false }""")
+        val pk = if (clause == "MATCHED") 1L else 2L
+        Seq((pk, true)).toDF("pk", "ok").createOrReplaceTempView("source")
+        val guard = if (clause == "NOT MATCHED BY SOURCE") "NOT t.flag" else "s.ok"
+        val value = s"$guard OR 1 DIV 0 = 1 OR 1 DIV 0 = 2"
+        val action = if (clause == "NOT MATCHED" || clause == "single INSERT") {
+          val other = if (clause == "NOT MATCHED") {
+            "WHEN NOT MATCHED THEN INSERT (pk, salary, dep, flag) " +
+              "VALUES (s.pk, 0L, 'hr', false)"
+          } else ""
+          s"WHEN NOT MATCHED AND s.pk > 0 THEN INSERT (pk, salary, dep, flag) " +
+            s"VALUES (s.pk, 0L, 'hr', $value) $other"
+        } else s"WHEN $clause THEN UPDATE SET flag = $value"
+        val merge = s"MERGE INTO $tableNameAsString t USING source s ON t.pk = s.pk $action"
+        sql(merge)
+        val expected = if (clause == "NOT MATCHED" || clause == "single INSERT") {
+          Seq(Row(1L, 100L, "hr", false), Row(2L, 0L, "hr", true))
+        } else Seq(Row(1L, 100L, "hr", true))
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
+
+        val badPk = if (clause == "MATCHED") 1L else 3L
+        Seq((badPk, false)).toDF("pk", "ok").createOrReplaceTempView("source")
+        val error = intercept[SparkArithmeticException] { sql(merge) }
+        assert(error.getCondition == "DIVIDE_BY_ZERO")
         checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
       }
     }
@@ -2841,7 +3042,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
 
   gridTest("single-insert MERGE accepts deferred null-type conditions")(for {
     enabled <- Seq(false, true)
-    condition <- Seq("assert_true(s.dep = lower(current_user()))",
+    condition <- Seq("assert_true(IF(s.pk > 0, s.dep = lower(current_user()), 1 DIV 0 = 1))",
       "IF(s.pk > 0, NULL, assert_true(1 DIV 0 = 1))")
   } yield (enabled, condition)) { case (enabled, condition) =>
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",

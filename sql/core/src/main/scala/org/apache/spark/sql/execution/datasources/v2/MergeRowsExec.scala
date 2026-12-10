@@ -27,11 +27,13 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.AttributeSet
 import org.apache.spark.sql.catalyst.expressions.BasePredicate
 import org.apache.spark.sql.catalyst.expressions.BindReferences
+import org.apache.spark.sql.catalyst.expressions.CodeGeneratorWithInterpretedFallback
 import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.InterpretedUnsafeProjection
 import org.apache.spark.sql.catalyst.expressions.Projection
 import org.apache.spark.sql.catalyst.expressions.ShortCircuitPredicate
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
-import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, FalseLiteral, JavaCode}
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, FalseLiteral, GenerateUnsafeProjection, JavaCode}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block.BlockHelper
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Context, Copy, Delete, Discard, Insert, Instruction, Keep, ROW_ID, Split, Update}
 import org.apache.spark.sql.catalyst.util.truncatedString
@@ -432,7 +434,8 @@ case class MergeRowsExec(
   }
 
   private def createProjection(exprs: Seq[Expression], partitionIndex: Int): UnsafeProjection = {
-    val projection = UnsafeProjection.create(exprs, child.output)
+    val bound = BindReferences.bindReferences(exprs, child.output)
+    val projection = MergeRowsExecActionProjection.createObject(bound)
     // Expressions like spark_partition_id(), monotonically_increasing_id(), and rand()
     // need the partition index for their IDs and random seeds.
     projection.initialize(partitionIndex)
@@ -625,5 +628,18 @@ case class MergeRowsExec(
         numTargetRowsNotMatchedBySourceUpdated += 1
       }
     }
+  }
+}
+
+// Keep repeated action values inside their AND/OR guards when generating a projection.
+private object MergeRowsExecActionProjection
+    extends CodeGeneratorWithInterpretedFallback[Seq[Expression], UnsafeProjection] {
+
+  override protected def createCodeGeneratedObject(in: Seq[Expression]): UnsafeProjection = {
+    GenerateUnsafeProjection.generate(in, subexpressionEliminationEnabled = false)
+  }
+
+  override protected def createInterpretedObject(in: Seq[Expression]): UnsafeProjection = {
+    InterpretedUnsafeProjection.createProjection(in)
   }
 }

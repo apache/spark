@@ -67,6 +67,11 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     InsertAction(Some(condition), Seq(Assignment(target.output.head, value)))
   }
 
+  private def deferredCurrentCondition: Expression = {
+    val bad = IntegralDivide(Literal(1L), Literal(0L))
+    If(key > 0L, Cast(key, StringType) === Lower(CurrentUser()), bad === 1L)
+  }
+
   namedGridTest("skip the single-insert folding probe when disabled")(
       Map("default" -> None, "explicit false" -> Some("false"))) { setting =>
     val settings = setting.toSeq.map(
@@ -185,7 +190,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       val bad = IntegralDivide(Literal(1L), Literal(0L))
       val rejected = rejectedKind match {
-        case "current user" => Cast(key, StringType) === Lower(CurrentUser())
+        case "current user" => deferredCurrentCondition
         case "conditional failure" => If(key > 0L, bad === 1L, FalseLiteral)
         case "failure" => bad === 1L
       }
@@ -206,7 +211,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     withBounds <- Seq(false, true)
   } yield (conditionKind, withBounds)) { case (conditionKind, withBounds) =>
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      val current = Cast(key, StringType) === Lower(CurrentUser())
+      val current = deferredCurrentCondition
       val error = RaiseError(Literal("negative"))
       val rejected = conditionKind match {
         case "raise error" =>
@@ -232,7 +237,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     "rejection first" -> true,
     "throwable first" -> false)) { rejectionFirst =>
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      val rejected = Cast(key, StringType) === Lower(CurrentUser())
+      val rejected = deferredCurrentCondition
       val error = If(key < 0L, Cast(RaiseError(Literal("negative")), BooleanType), TrueLiteral)
       val lowerBound = key > Cast(Literal("5"), LongType)
       val upperBound = key < 10L
@@ -260,7 +265,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     withThrowable <- Seq(false, true)
   } yield (kind, withThrowable)) { case (kind, withThrowable) =>
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      val rejected = Cast(key, StringType) === Lower(CurrentUser())
+      val rejected = deferredCurrentCondition
       val unsafe = kind match {
         case "cast" => Cast(Lower(Cast(key, StringType)), LongType) > 0L
         case "division" => IntegralDivide(Literal(1L), key) > 0L
@@ -554,14 +559,74 @@ class RewriteMergeIntoTableSuite extends PlanTest {
 
   gridTest("cast rejected null-type conditions in insert-only MergeRows")(Seq(false, true)) {
       multipleClauses =>
-    val condition = AssertTrue(Cast(key, StringType) === Lower(CurrentUser()))
-    assert(condition.dataType == NullType)
-    val actions = if (multipleClauses) Seq(insert(condition), insert(TrueLiteral)) else {
-      Seq(insert(condition))
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val condition = AssertTrue(deferredCurrentCondition)
+      assert(condition.dataType == NullType)
+      val actions = if (multipleClauses) Seq(insert(condition), insert(TrueLiteral)) else {
+        Seq(insert(condition))
+      }
+      val result = rewriteWithFallback(actions)
+      val rows = result.query.asInstanceOf[MergeRows]
+      assert(rows.notMatchedInstructions.head.condition == Cast(condition, BooleanType))
     }
-    val result = rewriteWithFallback(actions)
-    val rows = result.query.asInstanceOf[MergeRows]
-    assert(rows.notMatchedInstructions.head.condition == Cast(condition, BooleanType))
+  }
+
+  gridTest("keep current-like source filters without a detected failure")(for {
+    current <- Seq(CurrentUser(), CurrentDatabase(), CurrentCatalog(), CurrentPath())
+    kind <- Seq("comparison", "IN", "prefix")
+  } yield (current, kind)) { case (current, kind) =>
+    val value = Cast(key, StringType)
+    val condition = kind match {
+      case "comparison" => value === Lower(current)
+      case "IN" => In(value, Seq(Lower(current)))
+      case "prefix" => StartsWith(value, Lower(current))
+    }
+    val project = rewriteWithFallback(Seq(insert(condition))).query.asInstanceOf[Project]
+    assert(project.child.asInstanceOf[Join].left.asInstanceOf[Filter].condition == condition)
+  }
+
+  gridTest("probe each INSERT conjunct once even when folding fails")(Seq(false, true)) {
+      withConjunction =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val evaluations = new AtomicInteger()
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val rejected = If(key > CountingConstant(evaluations), TrueLiteral, bad === 1L)
+      val condition = if (withConjunction) key < 10L && rejected else rejected
+      rewriteWithFallback(Seq(insert(condition)))
+      assert(evaluations.get() == 1)
+    }
+  }
+
+  gridTest("defer current-function conditional values with failed alternatives")(
+      Seq("coalesce", "nvl")) { kind =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val current = Cast(CurrentDatabase(), LongType, evalMode = EvalMode.TRY)
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val value = kind match {
+        case "coalesce" => Coalesce(Seq(current, bad))
+        case "nvl" => new Nvl(current, bad)
+      }
+      val rows = rewriteWithFallback(Seq(insert(TrueLiteral, value)))
+        .query.asInstanceOf[MergeRows]
+      assert(rows.notMatchedInstructions.head.outputs.head.head == value)
+    }
+  }
+
+  gridTest("defer values while retaining a guard on failable inputs")(Seq(false, true)) {
+      inSource =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val condition = If(key > 0L, TrueLiteral, bad === 1L)
+      val input = if (inSource) Filter(IntegralDivide(key, key - 1L) > 0L, source) else source
+      val join = if (inSource) joinCondition else {
+        joinCondition && IntegralDivide(key, key - 1L) > 0L
+      }
+      val rows = rewriteWithFallback(Seq(insert(condition, bad)), join, input)
+        .query.asInstanceOf[MergeRows]
+      assert(rows.notMatchedInstructions.head.condition == TrueLiteral)
+      assert(rows.notMatchedInstructions.head.outputs.head.head == bad)
+      assert(rows.child.asInstanceOf[Join].left.asInstanceOf[Filter].condition == condition)
+    }
   }
 
   private case class CountingConstant(evaluations: AtomicInteger)
