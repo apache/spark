@@ -20,7 +20,7 @@ package org.apache.spark.sql
 import scala.beans.BeanProperty
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.{SparkConf, SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.{SparkConf, SparkRuntimeException}
 import org.apache.spark.sql.connector.catalog.InMemoryCatalog
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -98,18 +98,14 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
     assert(df.collect().map(_.getFile(0)).toSeq === Seq(f2))
   }
 
-  test("aggregates that hash a FILE value fail with an error that names FILE") {
+  test("aggregates that hash a FILE value fail at analysis, also over null values") {
     val df = Seq(FileRecord(1, f1, Nil), FileRecord(2, f2, Nil)).toDF().repartition(2)
+    val nulls = Seq(FileRecord(1, null, Nil), FileRecord(2, null, Nil)).toDF().repartition(2)
     Seq("approx_count_distinct(file)", "count(DISTINCT file)").foreach { agg =>
-      val e = intercept[Exception](df.selectExpr(agg).collect())
-      val causes = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq
-      assert(causes.exists {
-        case u: SparkUnsupportedOperationException => u.getCondition == "UNSUPPORTED_DATATYPE"
-        case _ => false
-      }, s"$agg: $e")
-      // Null FILE values hash to the seed, so these aggregates still run over them.
-      val nulls = Seq(FileRecord(1, null, Nil), FileRecord(2, null, Nil)).toDF().repartition(2)
-      checkAnswer(nulls.selectExpr(agg), Row(0L))
+      Seq(df, nulls).foreach { input =>
+        val e = intercept[AnalysisException](input.selectExpr(agg).collect())
+        assert(e.getCondition === "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE", s"$agg: $e")
+      }
     }
   }
 
@@ -159,8 +155,15 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
       }
     }
     // An explicit cast does not turn a FILE of unknown mode into a FILE EXTERNAL.
-    val e = intercept[AnalysisException](query.selectExpr("CAST(f AS FILE EXTERNAL)"))
-    assert(e.getCondition.startsWith("DATATYPE_MISMATCH.CAST_"), e)
+    checkError(
+      exception = intercept[AnalysisException](query.selectExpr("CAST(f AS FILE EXTERNAL)")),
+      condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+      sqlState = Some("42K09"),
+      parameters = Map(
+        "sqlExpr" -> "\"CAST(f AS FILE EXTERNAL)\"",
+        "srcType" -> "\"FILE\"",
+        "targetType" -> "\"FILE EXTERNAL\""),
+      queryContext = Array(ExpectedContext("CAST(f AS FILE EXTERNAL)", 0, 23)))
   }
 
   test("the fields of a FILE are accessed by name") {
@@ -203,6 +206,7 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
       checkError(
         exception = intercept[AnalysisException](sql("SELECT file.inline FROM v")),
         condition = "FIELD_NOT_FOUND",
+        sqlState = Some("42704"),
         parameters = Map(
           "fieldName" -> "`inline`",
           "fields" -> "`uri`, `offset`, `size`, `content_type`, `checksum`"),
@@ -249,18 +253,47 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
             ("\"STRUCT<uri: STRING, offset: BIGINT NOT NULL, size: BIGINT NOT NULL, " +
               "content_type: STRING NOT NULL, checksum: STRING NOT NULL>\"")))
         // A struct without exactly the public fields, in their order, does not cast.
+        val reordered = "named_struct('size', 1L, 'uri', 'a', 'offset', 1L, " +
+          "'content_type', 'c', 'checksum', 'd')"
+        val withInline = "named_struct('uri', 'a', 'offset', 1L, 'size', 1L, " +
+          "'content_type', 'c', 'checksum', 'd', 'inline', X'01')"
+        val notNullFields = "content_type: STRING NOT NULL, checksum: STRING NOT NULL"
         Seq(
-          "named_struct('uri', 'a')",
-          "named_struct('size', 1L, 'uri', 'a', 'offset', 1L, 'content_type', 'c', " +
-            "'checksum', 'd')",
-          s"named_struct('uri', 'a', 'offset', 1L, 'size', 1L, 'content_type', 'c', " +
-            "'checksum', 'd', 'inline', X'01')").foreach { source =>
-          val e = intercept[AnalysisException](sql(s"SELECT CAST($source AS FILE)"))
-          assert(e.getCondition.startsWith("DATATYPE_MISMATCH.CAST_"), e)
+          ("named_struct('uri', 'a')", "named_struct(uri, a)", "STRUCT<uri: STRING NOT NULL>"),
+          (reordered,
+            "named_struct(size, 1, uri, a, offset, 1, content_type, c, checksum, d)",
+            "STRUCT<size: BIGINT NOT NULL, uri: STRING NOT NULL, " +
+              s"offset: BIGINT NOT NULL, $notNullFields>"),
+          (withInline,
+            "named_struct(uri, a, offset, 1, size, 1, content_type, c, checksum, d, " +
+              "inline, X'01')",
+            "STRUCT<uri: STRING NOT NULL, offset: BIGINT NOT NULL, " +
+              s"size: BIGINT NOT NULL, $notNullFields, inline: BINARY NOT NULL>")
+        ).foreach { case (source, sourceSql, sourceType) =>
+          checkError(
+            exception = intercept[AnalysisException](sql(s"SELECT CAST($source AS FILE)")),
+            condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+            sqlState = Some("42K09"),
+            parameters = Map(
+              "sqlExpr" -> ("\"CAST(" + sourceSql + " AS FILE)\""),
+              "srcType" -> ("\"" + sourceType + "\""),
+              "targetType" -> "\"FILE\""),
+            queryContext = Array(ExpectedContext(s"CAST($source AS FILE)", 7,
+              s"CAST($source AS FILE)".length + 6)))
         }
         // An explicit cast does not produce a FILE EXTERNAL.
-        val e = intercept[AnalysisException](sql(s"SELECT CAST($struct AS FILE EXTERNAL)"))
-        assert(e.getCondition.startsWith("DATATYPE_MISMATCH.CAST_"), e)
+        checkError(
+          exception = intercept[AnalysisException](sql(s"SELECT CAST($struct AS FILE EXTERNAL)")),
+          condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+          sqlState = Some("42K09"),
+          parameters = Map(
+            "sqlExpr" -> ("\"CAST(named_struct(uri, s3://bucket/dir/doc.pdf, offset, 10, size, " +
+              "2048, content_type, application/pdf, checksum, MD5:abc) AS FILE EXTERNAL)\""),
+            "srcType" -> ("\"STRUCT<uri: STRING NOT NULL, offset: BIGINT NOT NULL, " +
+              "size: INT NOT NULL, content_type: STRING NOT NULL, checksum: STRING NOT NULL>\""),
+            "targetType" -> "\"FILE EXTERNAL\""),
+          queryContext = Array(ExpectedContext(s"CAST($struct AS FILE EXTERNAL)", 7,
+            s"CAST($struct AS FILE EXTERNAL)".length + 6)))
       }
     }
   }
@@ -369,11 +402,20 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
 
   test("a cast from VARIANT does not put a FILE into a slot that is not nullable") {
     Seq(
-      "CAST(parse_json('{\"g\": 1}') AS STRUCT<f: FILE NOT NULL>)",
-      "TRY_CAST(parse_json('{\"f\": {\"size\": 1}}') AS STRUCT<f: FILE NOT NULL>)"
-    ).foreach { expr =>
-      val e = intercept[AnalysisException](sql(s"SELECT $expr").collect())
-      assert(e.getCondition.startsWith("DATATYPE_MISMATCH"), e.getMessage)
+      "CAST(parse_json('{\"g\": 1}') AS STRUCT<f: FILE NOT NULL>)" ->
+        "parse_json({\"g\": 1})",
+      "TRY_CAST(parse_json('{\"f\": {\"size\": 1}}') AS STRUCT<f: FILE NOT NULL>)" ->
+        "parse_json({\"f\": {\"size\": 1}})"
+    ).foreach { case (expr, childSql) =>
+      checkError(
+        exception = intercept[AnalysisException](sql(s"SELECT $expr").collect()),
+        condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+        sqlState = Some("42K09"),
+        parameters = Map(
+          "sqlExpr" -> ("\"" + childSql + "\""),
+          "srcType" -> "\"VARIANT\"",
+          "targetType" -> "\"STRUCT<f: FILE NOT NULL>\""),
+        queryContext = Array(ExpectedContext(expr, 7, expr.length + 6)))
     }
     checkAnswer(sql("SELECT CAST(parse_json('{\"g\": 1}') AS STRUCT<f: FILE>).f"), Row(null))
   }
@@ -384,9 +426,19 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
     Seq("CAST", "TRY_CAST").foreach { castFn =>
       Seq("true", "false").foreach { ansi =>
         withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
-          val e = intercept[AnalysisException](
-            sql(s"SELECT $castFn(map($struct, 1) AS MAP<FILE, INT>)").collect())
-          assert(e.getCondition.startsWith("DATATYPE_MISMATCH"), e.getMessage)
+          val expr = s"$castFn(map($struct, 1) AS MAP<FILE, INT>)"
+          checkError(
+            exception = intercept[AnalysisException](sql(s"SELECT $expr").collect()),
+            condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+            sqlState = Some("42K09"),
+            parameters = Map(
+              "sqlExpr" -> ("\"map(named_struct(uri, a, offset, 1, size, 2, content_type, c, " +
+                "checksum, d), 1)\""),
+              "srcType" -> ("\"MAP<STRUCT<uri: STRING NOT NULL, offset: BIGINT NOT NULL, " +
+                "size: BIGINT NOT NULL, content_type: STRING NOT NULL, " +
+                "checksum: STRING NOT NULL>, INT>\""),
+              "targetType" -> "\"MAP<FILE, INT>\""),
+            queryContext = Array(ExpectedContext(expr, 7, expr.length + 6)))
         }
       }
     }
@@ -401,10 +453,31 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
       Seq("false", "true").foreach { singlePass =>
         withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
           Seq("f.uri" -> "v.f", "s.f.uri" -> "v.s.`f`").foreach { case (except, column) =>
-            val e = intercept[AnalysisException](sql(s"SELECT * EXCEPT ($except) FROM v"))
-            assert(e.getCondition == "EXCEPT_NESTED_COLUMN_INVALID_TYPE", e)
-            assert(e.getMessageParameters.asScala == Map(
-              "columnName" -> column, "dataType" -> "FileType(UNKNOWN)"), e)
+            checkError(
+              exception = intercept[AnalysisException](sql(s"SELECT * EXCEPT ($except) FROM v")),
+              condition = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
+              sqlState = Some("428H2"),
+              parameters = Map("columnName" -> column, "dataType" -> "\"FILE\""),
+              queryContext = Array(ExpectedContext(s"* EXCEPT ($except)", 7,
+                s"* EXCEPT ($except)".length + 6)))
+          }
+        }
+      }
+      withTempView("v_nested") {
+        sql("CREATE TEMPORARY VIEW v_nested AS SELECT map('k', f) AS m, array(f) AS files FROM v")
+        Seq("false", "true").foreach { singlePass =>
+          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+            Seq("m.k" -> "v_nested.m['k']", "files.uri" -> "v_nested.files['uri']")
+              .foreach { case (except, column) =>
+                checkError(
+                  exception = intercept[AnalysisException](
+                    sql(s"SELECT * EXCEPT ($except) FROM v_nested")),
+                  condition = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
+                  sqlState = Some("428H2"),
+                  parameters = Map("columnName" -> column, "dataType" -> "\"FILE\""),
+                  queryContext = Array(ExpectedContext(s"* EXCEPT ($except)", 7,
+                    s"* EXCEPT ($except)".length + 6)))
+              }
           }
         }
       }
