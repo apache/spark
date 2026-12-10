@@ -1103,22 +1103,46 @@ class CastWithAnsiOnSuite extends CastSuiteBase with QueryErrorsBase {
     }
   }
 
-  test("SPARK-54586: forceNullable for Binary->String") {
-    // With validation enabled, Binary->String is nullable in every eval mode, including ANSI
-    // (try_cast returns NULL for invalid UTF-8).
-    withSQLConf(
-      SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8.key -> "false",
-      SQLConf.ANSI_ENABLED.key -> "true") {
-      assert(Cast.forceNullable(BinaryType, StringType) === true,
-        "forceNullable should return true for Binary->String in ANSI mode with validation")
+  test("SPARK-54586: cast map with invalid UTF-8 key should throw") {
+    if (!isTryCast) {
+      val mapCast = cast(
+        Literal.create(
+          Map(invalidUtf8Bytes -> 1),
+          MapType(BinaryType, IntegerType, valueContainsNull = false)),
+        MapType(StringType, IntegerType, valueContainsNull = false))
+      // An ANSI cast fails instead of returning a NULL key, so it passes the type check.
+      assert(mapCast.checkInputDataTypes().isSuccess)
+      checkExceptionInExpression[SparkRuntimeException](mapCast, "CAST_INVALID_INPUT")
     }
+  }
 
-    // With validation disabled, should NOT be nullable
-    withSQLConf(
-      SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8.key -> "true",
-      SQLConf.ANSI_ENABLED.key -> "true") {
-      assert(Cast.forceNullable(BinaryType, StringType) === false,
-        "forceNullable should return false for Binary->String without validation")
+  test("SPARK-54586: invalid UTF-8 error reports the target type") {
+    if (!isTryCast) {
+      val binary = Literal.create(Array[Byte](0x80.toByte), BinaryType)
+      Seq(
+        StringType -> "\"STRING\"",
+        StringType("UTF8_LCASE") -> "\"STRING COLLATE UTF8_LCASE\"",
+        VarcharType(5) -> "\"VARCHAR(5)\"").foreach { case (targetType, expected) =>
+        def checkInvalidUtf8(eval: => Any): Unit = {
+          checkError(
+            exception = intercept[SparkRuntimeException](eval),
+            condition = "CAST_INVALID_INPUT",
+            parameters = Map(
+              "expression" -> "\\x80",
+              "sourceType" -> "\"BINARY\"",
+              "targetType" -> expected,
+              "ansiConfig" -> "\"spark.sql.ansi.enabled\""),
+            queryContext = Array(ExpectedContext(fragment = "", start = -1, stop = -1)))
+        }
+        def expr: Expression = cast(binary, targetType)
+        // Interpreted, and both codegen paths without falling back to interpreted.
+        checkInvalidUtf8(evaluateWithoutCodegen(expr))
+        withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString) {
+          checkInvalidUtf8(evaluateWithMutableProjection(expr))
+          checkInvalidUtf8(evaluateWithUnsafeProjection(expr))
+        }
+      }
     }
   }
 }

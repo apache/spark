@@ -3776,4 +3776,43 @@ class SubquerySuite extends SharedSparkSession
       }
     }
   }
+
+  test("SPARK-54586: correlated predicate on a cast from BINARY to STRING under an aggregate") {
+    withTempView("i", "o", "iv", "ov") {
+      sql("CREATE TEMPORARY VIEW i AS SELECT * FROM VALUES (X'80'), (X'FF') AS t(b)")
+      sql("CREATE TEMPORARY VIEW o AS SELECT * FROM VALUES (CAST(NULL AS STRING)) AS t(s)")
+      sql("CREATE TEMPORARY VIEW iv AS SELECT * FROM VALUES (X'61') AS t(b)")
+      sql("CREATE TEMPORARY VIEW ov AS SELECT * FROM VALUES ('a'), ('b') AS t(s)")
+
+      def count(table: String, outer: String, cond: String): DataFrame =
+        sql(s"SELECT s, (SELECT count(*) FROM $table WHERE $cond) FROM $outer")
+
+      withSQLConf(
+        SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8.key -> "false") {
+        // Both inner values are not valid UTF-8, so the cast returns NULL for them. This is not
+        // a one-to-one mapping of the inner rows, and `<=>` matches NULL with the outer NULL.
+        Seq("true", "false").foreach { ansi =>
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+            checkAnswer(count("i", "o", "try_cast(i.b AS STRING) <=> o.s"), Row(null, 2))
+            checkAnswer(count("i", "o", "try_cast(i.b AS STRING) = o.s"), Row(null, 0))
+          }
+        }
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          checkAnswer(count("i", "o", "CAST(i.b AS STRING) <=> o.s"), Row(null, 2))
+          checkAnswer(count("i", "o", "CAST(i.b AS STRING) = o.s"), Row(null, 0))
+        }
+
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          checkAnswer(
+            count("iv", "ov", "CAST(iv.b AS STRING) = ov.s"), Seq(Row("a", 1), Row("b", 0)))
+          checkAnswer(
+            count("iv", "ov", "CAST(iv.b AS STRING) <=> ov.s"), Seq(Row("a", 1), Row("b", 0)))
+          // An ANSI cast fails on the invalid UTF-8, instead of returning NULL.
+          val df = count("i", "ov", "CAST(i.b AS STRING) = ov.s")
+          val e = intercept[SparkRuntimeException](df.collect())
+          assert(e.getCondition === "CAST_INVALID_INPUT")
+        }
+      }
+    }
+  }
 }

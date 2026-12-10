@@ -8961,6 +8961,7 @@ object SQLConf {
         "cast validates the bytes: it fails with CAST_INVALID_INPUT when ANSI mode is " +
         "enabled, and returns NULL when ANSI mode is disabled or for try_cast.")
       .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 

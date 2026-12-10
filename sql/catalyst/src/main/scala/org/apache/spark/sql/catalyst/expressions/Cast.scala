@@ -691,8 +691,9 @@ object Cast extends QueryErrorsBase {
 
     case (_: StringType, BinaryType | _: StringType) => false
     case (_: StringType, _) => true
-    // Invalid UTF-8 makes the cast return NULL, or fail in ANSI mode. Like a cast from
-    // STRING, this does not depend on the ANSI mode, which can differ from a cast's eval mode.
+    // Invalid UTF-8 makes a LEGACY or TRY cast return NULL. `Cast.nullable` takes the eval mode
+    // of a cast into account, and the element nullability of an ANSI cast of complex types does
+    // not use this method, so an ANSI cast, which fails instead, is not nullable.
     case (BinaryType, _: StringType) =>
       !SQLConf.get.getConf(SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8)
     case (_, _: StringType) => false
@@ -1076,10 +1077,15 @@ case class Cast(
   }
 
   override def nullable: Boolean = (child.dataType, dataType) match {
-    // Use the flag captured by this Cast, so that the nullability matches its runtime behavior.
-    case (BinaryType, _: StringType) => child.nullable || validateUtf8
+    // Invalid UTF-8 makes the cast fail in ANSI mode and return NULL in LEGACY mode. Use the eval
+    // mode and the flag captured by this Cast, so that the nullability matches what it returns.
+    case (BinaryType, _: StringType) if !isTryCast =>
+      child.nullable || (validateUtf8 && !ansiEnabled)
     case _ if !isTryCast => child.nullable || Cast.forceNullable(child.dataType, dataType)
     case (_: StringType, BinaryType) => child.nullable
+    // try_cast returns NULL for invalid UTF-8, and for a value that is too long for CHAR/VARCHAR.
+    case (BinaryType, _: StringType) =>
+      validateUtf8 || child.nullable || !Cast.canUpCast(child.dataType, dataType)
     case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType)
   }
 
@@ -1117,6 +1123,9 @@ case class Cast(
   private val validateUtf8 =
     !SQLConf.get.getConf(SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8)
 
+  /** Whether a cast from BINARY to STRING validates UTF-8, and so can reject or nullify bytes. */
+  private[sql] def validatesUtf8: Boolean = validateUtf8
+
   protected val (leftBracket, rightBracket) = if (legacyCastToStr) ("[", "]") else ("{", "}")
 
   override protected def nullString: String = if (legacyCastToStr) "" else "null"
@@ -1147,11 +1156,10 @@ case class Cast(
       utf8String
     } else if (utf8String.isValid()) {
       utf8String
-    } else if (ansiEnabled) {
-      throw QueryExecutionErrors.invalidUtf8InBinaryCastError(
-        bytes, getContextOrNull())
+    } else if (ansiEnabled && !isTryCast) {
+      throw QueryExecutionErrors.invalidUtf8InBinaryCastError(bytes, dataType, getContextOrNull())
     } else {
-      // LEGACY mode with validation: return null
+      // LEGACY mode and try_cast return NULL, without building an exception to discard.
       null
     }
   })
@@ -1893,6 +1901,8 @@ case class Cast(
                     CharVarcharCodegenUtils.varcharTypeWriteSideCheck, length)
                 case NoConstraint => castBinaryToString
               }
+            // BINARY values nested in an ARRAY, STRUCT or MAP are formatted by ToStringBase
+            // without UTF-8 validation (SPARK-54586 validates only a cast from BINARY itself).
             case _ => castToString(from, s.constraint)
           }
         case BinaryType => castToBinary(from)
@@ -2035,12 +2045,14 @@ case class Cast(
             // Generate UTF-8 validation code
             val utf8ValidationCode = if (!validateUtf8) {
               code"$tmpResult = UTF8String.fromBytes($c);"
-            } else if (ansiEnabled) {
+            } else if (ansiEnabled && !isTryCast) {
               val errorContext = getContextOrNullCode(ctx)
+              val toType = ctx.addReferenceObj("toType", dataType)
               code"""
                 UTF8String $tmp = UTF8String.fromBytes($c);
                 if (!$tmp.isValid()) {
-                  throw QueryExecutionErrors.invalidUtf8InBinaryCastError($c, $errorContext);
+                  throw QueryExecutionErrors.invalidUtf8InBinaryCastError(
+                    $c, $toType, $errorContext);
                 }
                 $tmpResult = $tmp;
               """
@@ -2079,6 +2091,7 @@ case class Cast(
           }
 
         case _ =>
+          // BINARY values nested in an ARRAY, STRUCT or MAP are not validated, as above.
           (c, evPrim, _) => castToStringCode(from, ctx, s.constraint).apply(c, evPrim)
       }
     case BinaryType => castToBinaryCode(from)

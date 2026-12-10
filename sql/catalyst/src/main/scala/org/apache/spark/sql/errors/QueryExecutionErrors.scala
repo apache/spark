@@ -247,6 +247,7 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
 
   def invalidUtf8InBinaryCastError(
       bytes: Array[Byte],
+      to: DataType,
       context: QueryContext): SparkRuntimeException = {
     val hexBytes = bytes.take(20).map(byte => f"\\x$byte%02X").mkString
     val suffix = if (bytes.length > 20) "..." else ""
@@ -255,7 +256,7 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map(
         "expression" -> (hexBytes + suffix),
         "sourceType" -> toSQLType(BinaryType),
-        "targetType" -> toSQLType(StringType),
+        "targetType" -> toSQLType(to),
         "ansiConfig" -> toSQLConf("spark.sql.ansi.enabled")),
       context = getQueryContext(context),
       summary = getSummary(context))

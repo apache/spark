@@ -3543,4 +3543,64 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(cast(array, ArrayType(FileType())), Seq(fileRow(), null))
     assert(cast(array, ArrayType(FileType.external)).checkInputDataTypes().isFailure)
   }
+
+  test("SPARK-54586: nullability of a cast from BINARY to STRING") {
+    val nonNullBinary = Literal.create(Array[Byte](0x61), BinaryType)
+    val allowKey = SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8.key
+    Seq(false, true).foreach { allowInvalidUtf8 =>
+      withSQLConf(allowKey -> allowInvalidUtf8.toString) {
+        // Invalid UTF-8 makes the cast fail in ANSI mode and return NULL otherwise. Only the eval
+        // mode of the cast matters, not the ANSI mode of the session.
+        Seq("true", "false").foreach { sessionAnsi =>
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> sessionAnsi) {
+            assert(cast(nonNullBinary, StringType).nullable ===
+              (!allowInvalidUtf8 && evalMode != EvalMode.ANSI))
+          }
+        }
+        assert(Cast.forceNullable(BinaryType, StringType) === !allowInvalidUtf8)
+        assert(cast(Literal.create(null, BinaryType), StringType).nullable)
+
+        // The same holds for CHAR and VARCHAR, except that try_cast also returns NULL for a value
+        // that is too long, so it is nullable whether or not the UTF-8 is validated.
+        Seq(CharType(5), VarcharType(5)).foreach { charType =>
+          assert(cast(nonNullBinary, charType).nullable ===
+            (evalMode == EvalMode.TRY || (!allowInvalidUtf8 && evalMode != EvalMode.ANSI)))
+          assert(Cast(nonNullBinary, charType, None, EvalMode.TRY).nullable)
+        }
+      }
+    }
+  }
+
+  test("SPARK-54586: allowInvalidUtf8 keeps invalid UTF-8 bytes in interpreted and codegen") {
+    val invalidBytes = Array[Byte](0x80.toByte, 0xFF.toByte)
+    withSQLConf(SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8.key -> "true") {
+      checkEvaluation(
+        cast(Literal.create(invalidBytes, BinaryType), StringType),
+        UTF8String.fromBytes(invalidBytes))
+    }
+  }
+
+  test("SPARK-54586: type check of a nested cast from BINARY to STRING") {
+    val allowKey = SQLConf.LEGACY_CAST_BINARY_TO_STRING_ALLOW_INVALID_UTF8.key
+    // An invalid UTF-8 key or NOT NULL field would become NULL in a LEGACY or TRY cast, so the
+    // cast is rejected at analysis. An ANSI cast fails at runtime instead, and so is accepted.
+    Seq(false, true).foreach { allowInvalidUtf8 =>
+      withSQLConf(allowKey -> allowInvalidUtf8.toString) {
+        val mapCast = cast(
+          Literal.create(null, MapType(BinaryType, IntegerType, valueContainsNull = false)),
+          MapType(StringType, IntegerType, valueContainsNull = false))
+        val structCast = cast(
+          Literal.create(null, new StructType().add("a", BinaryType, nullable = false)),
+          new StructType().add("a", StringType, nullable = false))
+        val rejected = !allowInvalidUtf8 && evalMode != EvalMode.ANSI
+        Seq(mapCast, structCast).foreach { c =>
+          withClue(s"$c, allowInvalidUtf8 = $allowInvalidUtf8, evalMode = $evalMode: ") {
+            assert(c.checkInputDataTypes().isFailure === rejected)
+            assert(c.resolved === !rejected)
+          }
+        }
+      }
+    }
+  }
+
 }

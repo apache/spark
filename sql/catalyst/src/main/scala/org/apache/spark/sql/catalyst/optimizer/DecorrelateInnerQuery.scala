@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.OUTER_REFERENCE
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DecimalType, IntegralType}
+import org.apache.spark.sql.types.{BinaryType, DecimalType, IntegralType, StringType}
 import org.apache.spark.util.collection.Utils
 
 /**
@@ -111,6 +111,12 @@ object DecorrelateInnerQuery extends PredicateHelper {
     def isSupported(e: Expression): Boolean = e match {
       case _: Attribute => true
       // Allow Cast expressions that guarantee 1:1 mapping.
+      // With UTF-8 validation, a LEGACY or TRY cast from BINARY to STRING yields NULL for every
+      // value that is not valid UTF-8. The NULLs never match under `=`, so the cast is still 1:1
+      // on the rows that can match, but `<=>` matches them. ANSI fails instead.
+      case c @ Cast(a: Attribute, _: StringType, _, evalMode) if a.dataType == BinaryType =>
+        Cast.canUpCast(a.dataType, c.dataType) &&
+          (!nullSafe || evalMode == EvalMode.ANSI || !c.validatesUtf8)
       case Cast(a: Attribute, dataType, _, evalMode) =>
         Cast.canUpCast(a.dataType, dataType) || (a.dataType match {
           // A cast from a scale-0 decimal to an integral type is exact or fails (ANSI), or
