@@ -1,0 +1,351 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.streaming
+
+import java.io.File
+
+import org.apache.spark.SparkUnsupportedOperationException
+import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
+import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.util.Utils
+
+/**
+ * Restarts of a stream-stream join from a checkpoint after its watermark changed. State format
+ * version 4 stores each row under the value of the column that orders its state, so a restart
+ * that orders it by another column must fail; the other state formats read every stored row of
+ * a key and evict by value, so they keep the batch answer.
+ */
+class StreamingJoinStateOrderChangeSuite extends StreamTest {
+  import testImplicits._
+
+  // (side, key, t1, t2, w): side 0 is the left input, side 1 the right one, times in seconds.
+  private type Event = (Int, Int, Long, Long, Long)
+  private def l(k: Int, t1: Long, t2: Long = 0, w: Long = 0): Event = (0, k, t1, t2, w)
+  private def r(k: Int, t: Long, w: Long = 0): Event = (1, k, t, 0L, w)
+
+  private def range(column: String, other: String): String =
+    s"$column BETWEEN $other - INTERVAL 10 SECONDS AND $other + INTERVAL 10 SECONDS"
+
+  /**
+   * @param leftWatermark the column of the left input with the watermark in each run, if any
+   * @param rightWatermark the same for the right input
+   * @param run1 the micro-batches before the restart, which emit nothing
+   * @param run2 the micro-batches after it
+   * @param expected the batch answer of all events, which run 2 emits
+   */
+  private case class Scenario(
+      name: String,
+      condition: String,
+      leftWatermark: (Option[String], Option[String]),
+      rightWatermark: (Option[String], Option[String]),
+      run1: Seq[Seq[Event]],
+      run2: Seq[Seq[Event]],
+      expected: Seq[Row],
+      joinType: String = "inner")
+
+  private def row(lk: Int, lt1: Long, lt2: Long, lw: Long, rk: Int, rt: Long, rw: Long): Row =
+    Row(lk, lt1, lt2, lw, rk, rt, rw)
+
+  private val movedToAnotherColumn = Scenario("moved to another column",
+    s"lk = rk AND ${range("lt2", "rt")}",
+    (Some("lt1"), Some("lt2")), (Some("rt"), Some("rt")),
+    Seq(Seq(l(1, 100, 1100), r(9, 100))),
+    Seq(Seq(r(1, 1100), l(2, 1200, 1200), r(2, 1200))),
+    Seq(row(1, 100, 1100, 0, 1, 1100, 0), row(2, 1200, 1200, 0, 2, 1200, 0)))
+
+  private val added = Scenario("added",
+    s"lk = rk AND ${range("lt1", "rt")}",
+    (None, Some("lt1")), (Some("rt"), Some("rt")),
+    Seq(Seq(l(1, 100), r(9, 50))),
+    Seq(Seq(r(1, 105), l(2, 200), r(2, 205))),
+    Seq(row(1, 100, 0, 0, 1, 105, 0), row(2, 200, 0, 0, 2, 205, 0)))
+
+  private val addedOuter = Scenario("added, left outer join",
+    s"lk = rk AND ${range("lt1", "rt")}",
+    (None, Some("lt1")), (Some("rt"), Some("rt")),
+    Seq(Seq(l(1, 100), l(3, 100), r(9, 50))),
+    Seq(Seq(r(1, 105), l(2, 200), r(2, 205)), Seq(l(9, 1000), r(9, 1000)),
+      Seq(l(9, 1010), r(9, 1010))),
+    Seq(row(1, 100, 0, 0, 1, 105, 0), row(2, 200, 0, 0, 2, 205, 0),
+      Row(3, 100L, 0L, 0L, null, null, null), row(9, 1000, 0, 0, 9, 1000, 0),
+      row(9, 1000, 0, 0, 9, 1010, 0), row(9, 1010, 0, 0, 9, 1000, 0),
+      row(9, 1010, 0, 0, 9, 1010, 0)),
+    joinType = "left_outer")
+
+  private val removed = Scenario("removed",
+    s"lk = rk AND ${range("lt1", "rt")}",
+    (Some("lt1"), None), (Some("rt"), Some("rt")),
+    Seq(Seq(l(1, 100), r(9, 50))),
+    Seq(Seq(r(1, 105)), Seq(r(9, 1000)), Seq(r(9, 1010))),
+    Seq(row(1, 100, 0, 0, 1, 105, 0)))
+
+  private val movedIntoKeys = Scenario("moved into the join keys",
+    "lk = rk AND lw = rw",
+    (Some("lt1"), Some("lw")), (Some("rt"), Some("rw")),
+    Seq(Seq(l(1, 100, w = 1100), r(9, 50, 50))),
+    Seq(Seq(l(8, 600, w = 600), r(8, 600, 600)), Seq(r(7, 700, 700)), Seq(r(1, 105, 1100))),
+    Seq(row(1, 100, 0, 1100, 1, 105, 1100), row(8, 600, 0, 600, 8, 600, 600)))
+
+  private val movedOutOfKeys = Scenario("moved out of the join keys",
+    s"lk = rk AND lw = rw AND ${range("lt1", "rt")}",
+    (Some("lw"), Some("lt1")), (Some("rw"), Some("rt")),
+    Seq(Seq(l(1, 1100, w = 100), r(9, 50, 50))),
+    Seq(Seq(r(1, 1100, 100), l(2, 1200, w = 1200), r(2, 1200, 1200))),
+    Seq(row(1, 1100, 0, 100, 1, 1100, 100), row(2, 1200, 0, 1200, 2, 1200, 1200)))
+
+  private val movedOnTheRight = Scenario("moved to another column of the right input",
+    s"lk = rk AND ${range("rw", "lt1")}",
+    (Some("lt1"), Some("lt1")), (Some("rt"), Some("rw")),
+    Seq(Seq(r(1, 100, 1100), l(9, 100))),
+    Seq(Seq(l(1, 1100), l(2, 1200), r(2, 1200, 1200))),
+    Seq(row(1, 1100, 0, 0, 1, 100, 1100), row(2, 1200, 0, 0, 2, 1200, 1200)))
+
+  private def query(
+      events: DataFrame,
+      s: Scenario,
+      leftWatermark: Option[String],
+      rightWatermark: Option[String],
+      leftDelay: String = "10 seconds",
+      leftT1Name: String = "lt1"): DataFrame = {
+    var left = events.filter($"_1" === 0).select($"_2".as("lk"),
+      timestamp_seconds($"_3").as(leftT1Name), timestamp_seconds($"_4").as("lt2"),
+      timestamp_seconds($"_5").as("lw"))
+    var right = events.filter($"_1" === 1).select($"_2".as("rk"),
+      timestamp_seconds($"_3").as("rt"), timestamp_seconds($"_5").as("rw"))
+    leftWatermark.foreach(c => left = left.withWatermark(c, leftDelay))
+    rightWatermark.foreach(c => right = right.withWatermark(c, "10 seconds"))
+    val condition = if (leftT1Name == "lt1") s.condition else {
+      s.condition.replace("lt1", leftT1Name)
+    }
+    left.join(right, expr(condition), s.joinType).select($"lk",
+      col(leftT1Name).cast("long").as("lt1"), $"lt2".cast("long"), $"lw".cast("long"), $"rk",
+      $"rt".cast("long"), $"rw".cast("long"))
+  }
+
+  private def stateFormat(version: Int): Seq[(String, String)] =
+    Seq(SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION.key -> version.toString,
+      SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
+      SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false")
+
+  private def addAll(src: MemoryStream[Event], batches: Seq[Seq[Event]]): Seq[StreamAction] =
+    batches.flatMap(batch => Seq(AddData(src, batch: _*), ProcessAllAvailable()))
+
+  private def expectOrderChange(side: String, checkpointOrder: String, queryOrder: String)
+      : StreamAction =
+    ExpectFailure[SparkUnsupportedOperationException] { e =>
+      checkError(
+        e.asInstanceOf[SparkUnsupportedOperationException],
+        condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
+        parameters = Map(
+          "side" -> side, "checkpointOrder" -> checkpointOrder, "queryOrder" -> queryOrder))
+    }
+
+  private val runsWithoutError: StreamAction = AssertOnQuery { q =>
+    q.processAllAvailable()
+    q.exception.isEmpty
+  }
+
+  /**
+   * Runs `s.run1` with the first watermarks, which emits nothing, then restarts from the same
+   * checkpoint with `run2Query` and runs `afterRestart`.
+   */
+  private def restart(
+      s: Scenario,
+      version: Int,
+      afterRestart: MemoryStream[Event] => Seq[StreamAction],
+      run2Query: (DataFrame, Scenario) => DataFrame = (events, s) =>
+        query(events, s, s.leftWatermark._2, s.rightWatermark._2),
+      beforeRestart: File => Unit = _ => (),
+      run2Confs: Seq[(String, String)] = Nil): Unit = {
+    withSQLConf(stateFormat(version): _*) {
+      withTempDir { checkpoint =>
+        val src = MemoryStream[Event]
+        testStream(query(src.toDF(), s, s.leftWatermark._1, s.rightWatermark._1))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath) +:
+            addAll(src, s.run1) :+ CheckAnswer() :+ StopStream: _*)
+        beforeRestart(checkpoint)
+        withSQLConf(run2Confs: _*) {
+          testStream(run2Query(src.toDF(), s))(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath) +:
+              afterRestart(src): _*)
+        }
+      }
+    }
+  }
+
+  private def keepsTheBatchAnswer(s: Scenario): MemoryStream[Event] => Seq[StreamAction] =
+    src => addAll(src, s.run2) :+ CheckAnswer(s.expected: _*)
+
+  private def failsAtTheFirstBatch(s: Scenario, failure: StreamAction)
+      : MemoryStream[Event] => Seq[StreamAction] =
+    src => Seq(AddData(src, s.run2.head: _*), failure)
+
+  private val scenarios = Seq(movedToAnotherColumn, added, addedOuter, removed, movedIntoKeys,
+    movedOutOfKeys, movedOnTheRight)
+
+  test("each scenario's expected rows are the batch answer") {
+    scenarios.foreach { s =>
+      val batch = query((s.run1 ++ s.run2).flatten.toDF(), s, None, None).collect()
+      assert(batch.map(_.toString).sorted.toSeq === s.expected.map(_.toString).sorted, s.name)
+    }
+  }
+
+  scenarios.foreach { s =>
+    test(s"state format 2: a restart with the watermark ${s.name} keeps the batch answer") {
+      restart(s, 2, keepsTheBatchAnswer(s))
+    }
+  }
+
+  Seq(
+    (movedToAnotherColumn, "left", "the event time `lt1`", "the event time `lt2`"),
+    (added, "left", "random buckets", "the event time `lt1`"),
+    (addedOuter, "left", "random buckets", "the event time `lt1`"),
+    (movedIntoKeys, "left", "the event time `lt1`", "the watermarked join key `lw`"),
+    (movedOutOfKeys, "left", "the watermarked join key `lw`", "the event time `lt1`"),
+    (movedOnTheRight, "right", "the event time `rt`", "the event time `rw`")
+  ).foreach { case (s, side, checkpointOrder, queryOrder) =>
+    test(s"state format 4: a restart with the watermark ${s.name} fails") {
+      restart(s, 4, failsAtTheFirstBatch(s, expectOrderChange(side, checkpointOrder, queryOrder)))
+    }
+  }
+
+  // The query reads every stored row of a key, and the join emits no unmatched left rows.
+  test("state format 4: a restart with the watermark removed keeps the batch answer") {
+    restart(removed, 4, keepsTheBatchAnswer(removed))
+  }
+
+  test("state format 4: an unchanged restart keeps the batch answer") {
+    restart(movedToAnotherColumn, 4, keepsTheBatchAnswer(movedToAnotherColumn),
+      run2Query = (events, s) => query(events, s, Some("lt1"), Some("rt")))
+  }
+
+  test("state format 4: a restart with another watermark delay keeps the batch answer") {
+    restart(movedToAnotherColumn, 4, keepsTheBatchAnswer(movedToAnotherColumn),
+      run2Query = (events, s) =>
+        query(events, s, Some("lt1"), Some("rt"), leftDelay = "20 seconds"))
+  }
+
+  test("state format 4: a restart that renames the watermarked column keeps the batch answer") {
+    restart(movedToAnotherColumn, 4, keepsTheBatchAnswer(movedToAnotherColumn),
+      run2Query = (events, s) =>
+        query(events, s, Some("eventTime"), Some("rt"), leftT1Name = "eventTime"))
+  }
+
+  // Each join key refers to the column as it was before withWatermark, so the key carries no
+  // watermark and state format 4 orders each input by its event time, although that column is a
+  // key. The rule over the columns' watermarks would order them by the key, so the check cannot
+  // tell how the checkpoint's query wrote its keys, and does not decide.
+  test("state format 4: a restart of a join on key references taken before the watermark") {
+    def keyRefsBeforeWatermark(events: DataFrame): DataFrame = {
+      val left0 = events.filter($"_1" === 0)
+        .select($"_2".as("lk"), timestamp_seconds($"_5").as("lw"))
+      val right0 = events.filter($"_1" === 1)
+        .select($"_2".as("rk"), timestamp_seconds($"_5").as("rw"))
+      val left = left0.withWatermark("lw", "10 seconds")
+      val right = right0.withWatermark("rw", "10 seconds")
+      left.join(right, left0("lk") === right0("rk") && left0("lw") === right0("rw"))
+        .select($"lk", $"lw".cast("long"), $"rk", $"rw".cast("long"))
+    }
+    withSQLConf(stateFormat(4): _*) {
+      withTempDir { checkpoint =>
+        val src = MemoryStream[Event]
+        testStream(keyRefsBeforeWatermark(src.toDF()))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(src, l(1, 0, w = 100), r(9, 0, 100)),
+          CheckNewAnswer(),
+          AssertOnQuery { q =>
+            val join = q.lastExecution.executedPlan.collect {
+              case j: StreamingSymmetricHashJoinExec => j
+            }.head
+            StreamingJoinHelper.findJoinKeyOrdinalForWatermark(
+              join.leftKeys, join.rightKeys).isEmpty
+          },
+          StopStream)
+        testStream(keyRefsBeforeWatermark(src.toDF()))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(src, r(1, 0, 100)),
+          CheckNewAnswer(Row(1, 100L, 1, 100L)))
+      }
+    }
+  }
+
+  test("state format 4: a checkpoint whose state schema file is missing is not checked") {
+    restart(movedToAnotherColumn, 4, src => Seq(AddData(src, movedToAnotherColumn.run2.head: _*),
+      runsWithoutError),
+      beforeRestart = checkpoint => {
+        val schemaDir = new File(checkpoint, "state/0/_stateSchema/default")
+        schemaDir.listFiles().foreach(f => assert(f.delete()))
+      })
+  }
+
+  test("state format 4: the check does not run with the state schema check off") {
+    restart(movedToAnotherColumn, 4, src => Seq(AddData(src, movedToAnotherColumn.run2.head: _*),
+      runsWithoutError),
+      run2Confs = Seq(SQLConf.STATE_SCHEMA_CHECK_ENABLED.key -> "false"))
+  }
+
+  // The checkpoint was written by Spark 4.3.0 with state format version 4, two shuffle
+  // partitions and no-data micro-batches off, by the query of `fixtureQuery` with the watermark
+  // on lt1, from MemoryStream events. It ran one micro-batch, with the left row (1, 100 s,
+  // 1100 s) and the right row (9, 100 s), which emit nothing.
+  private def fixtureQuery(events: DataFrame, leftWatermark: String): DataFrame = {
+    val left = events.filter($"_1" === 0)
+      .select($"_2".as("lk"), timestamp_seconds($"_3").as("lt1"),
+        timestamp_seconds($"_4").as("lt2"))
+      .withWatermark(leftWatermark, "10 seconds")
+    val right = events.filter($"_1" === 1)
+      .select($"_2".as("rk"), timestamp_seconds($"_3").as("rt"))
+      .withWatermark("rt", "10 seconds")
+    left.join(right, expr(s"lk = rk AND ${range("lt2", "rt")}"))
+      .select($"lk", $"lt1".cast("long"), $"lt2".cast("long"), $"rk", $"rt".cast("long"))
+  }
+
+  private def restartFromSpark430(leftWatermark: String, actions: MemoryStream[Event] =>
+      Seq[StreamAction]): Unit = {
+    withSQLConf(SQLConf.STATE_STORE_PROVIDER_CLASS.key ->
+        classOf[RocksDBStateStoreProvider].getName) {
+      val resource = getClass.getResource(
+        "/structured-streaming/checkpoint-version-4.3.0-streaming-join-v4/").toURI
+      val checkpoint = Utils.createTempDir().getCanonicalFile
+      // Copy the checkpoint so that the test does not change the resource.
+      Utils.copyDirectory(new File(resource), checkpoint)
+      val src = MemoryStream[Event]
+      // The checkpoint committed this micro-batch, so the restart starts after it.
+      src.addData(l(1, 100, 1100), r(9, 100))
+      testStream(fixtureQuery(src.toDF(), leftWatermark))(
+        StartStream(checkpointLocation = checkpoint.getAbsolutePath) +: actions(src): _*)
+    }
+  }
+
+  test("a state format 4 checkpoint of Spark 4.3.0 restarts with the same watermark") {
+    restartFromSpark430("lt1", src => Seq(
+      AddData(src, r(1, 1100)),
+      CheckNewAnswer(Row(1, 100L, 1100L, 1, 1100L))))
+  }
+
+  test("a state format 4 checkpoint of Spark 4.3.0 fails to restart with the watermark moved") {
+    restartFromSpark430("lt2", src => Seq(
+      AddData(src, r(1, 1100)),
+      expectOrderChange("left", "the event time `lt1`", "the event time `lt2`")))
+  }
+}
