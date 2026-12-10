@@ -152,6 +152,11 @@ package object util extends Logging {
           usePrettyExpression(_, shouldTrimTempResolvedColumn).sql),
         j.dataType)
     case p: PythonFuncExpression => PrettyPythonUDF(p.name, p.dataType, p.children)
+    // The string of a columnar UDF ends with its result id, which a column name must not have,
+    // also below an expression that is named by the strings of its children.
+    case c: ColumnarUDF =>
+      val args = c.children.map(toPrettySQL(_, shouldTrimTempResolvedColumn))
+      PrettyAttribute(s"${c.name}(${args.mkString(", ")})", c.dataType)
     // Present a transpiled UDF exactly like the UDF it wraps, so auto-generated
     // column names stay `f(a)` whether or not transpilation engages (the node
     // carries the rewrite options as extra children, which must not leak into

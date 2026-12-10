@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, PartialMerge}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
+import org.apache.spark.sql.execution.columnar.udf.EvalColumnarUDFsExec
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanExecBase
 import org.apache.spark.sql.execution.joins.BaseJoinExec
 import org.apache.spark.sql.execution.window.WindowExec
@@ -57,6 +58,17 @@ object RemoveRedundantProjects extends Rule[SparkPlan] {
         } else {
           p.mapChildren(removeProject(_, false))
         }
+      // The evaluation of columnar UDFs finds the columns of its child by their attributes,
+      // and outputs only those that it passes on. So a ProjectExec below it that only selects
+      // columns of a columnar child is not needed, as the one that the file source strategy
+      // plans to drop the partition columns of a scan. It is a row-based operator, which would
+      // put the transitions to rows and back between two columnar operators.
+      case e @ EvalColumnarUDFsExec(_, _, _, p @ ProjectExec(projectList, child))
+          if projectList.forall(_.isInstanceOf[Attribute]) && child.supportsColumnar &&
+            canRemove(p, child) =>
+        val newChild = removeProject(child, false)
+        child.logicalLink.foreach(newChild.setLogicalLink)
+        e.withNewChildren(Seq(newChild))
       case op: TakeOrderedAndProjectExec =>
         // The planner turns Limit + Sort into TakeOrderedAndProjectExec which adds an additional
         // Project that does not exist in the logical plan. We shouldn't use this additional Project
