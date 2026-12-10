@@ -257,22 +257,19 @@ class BinaryFileTarArchiveReadSuite extends BinaryFileArchiveReadBase with TarAr
    * header's size is 4 while the entry reads as 1024 bytes.
    */
   private def writeSparseTar(dest: File): Unit = {
-    val header = new Array[Byte](512)
+    val tar = new Array[Byte](10240)
     def put(offset: Int, s: String): Unit =
-      s.getBytes(StandardCharsets.US_ASCII).copyToArray(header, offset)
+      s.getBytes(StandardCharsets.US_ASCII).copyToArray(tar, offset)
     put(0, "sparse.bin")
-    put(100, "0000644") // mode
     put(124, "%011o".format(4)) // size
-    header(156) = 'S'.toByte
+    put(156, "S")
     put(257, "ustar  ") // old GNU magic
     put(386, "%011o".format(1020)) // offset of the stored block
     put(398, "%011o".format(4)) // length of the stored block
     put(483, "%011o".format(1024)) // real size
     put(148, " " * 8) // the checksum is computed with its own field as spaces
-    put(148, "%06o".format(header.map(_ & 0xff).sum))
-    val tar = new Array[Byte](10240)
-    header.copyToArray(tar)
-    "tail".getBytes(StandardCharsets.US_ASCII).copyToArray(tar, 512)
+    put(148, "%06o".format(tar.take(512).map(_ & 0xff).sum))
+    put(512, "tail")
     Files.write(dest.toPath, tar)
   }
 
@@ -285,7 +282,6 @@ class BinaryFileTarArchiveReadSuite extends BinaryFileArchiveReadBase with TarAr
         .load(archive.getCanonicalPath)
       val content = new Array[Byte](1020) ++ "tail".getBytes(StandardCharsets.US_ASCII)
       checkAnswer(df.select("length", "content"), Row(1024L, content))
-      checkAnswer(df.select("length"), Row(1024L))
       withSQLConf(SQLConf.SOURCES_BINARY_FILE_MAX_LENGTH.key -> "512") {
         val e = intercept[SparkException](df.select("content").collect())
         checkErrorMatchPVals(

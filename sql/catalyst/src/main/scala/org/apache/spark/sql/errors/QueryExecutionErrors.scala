@@ -1058,10 +1058,10 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("entry" -> entry, "path" -> path))
   }
 
-  def archiveEntrySizeMismatchError(path: String, size: Long): SparkRuntimeException = {
+  def archiveEntrySizeMismatchError(status: FileStatus): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "ARCHIVE_ENTRY_SIZE_MISMATCH",
-      messageParameters = Map("path" -> path, "size" -> size.toString))
+      messageParameters = Map("path" -> status.getPath.toString, "size" -> status.getLen.toString))
   }
 
   def cannotCreateColumnarReaderError(): Throwable = {

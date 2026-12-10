@@ -196,8 +196,7 @@ object BinaryFileFormat {
   private def readArchiveEntry(in: InputStream, status: FileStatus): Array[Byte] = {
     val bytes = in.readNBytes(math.min(status.getLen + 1, Int.MaxValue).toInt)
     if (bytes.length != status.getLen) {
-      throw QueryExecutionErrors.archiveEntrySizeMismatchError(
-        status.getPath.toString, status.getLen)
+      throw QueryExecutionErrors.archiveEntrySizeMismatchError(status)
     }
     bytes
   }
