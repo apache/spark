@@ -1069,12 +1069,12 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
     }
     assert(scan.isDefined)
 
-    // Each of the 3 tasks reports a value, and the byte counts vary between runs.
     val metrics = statusStore.executionMetrics(execId)
+    val size = """[\d.]+ \w*B"""
     Seq("pythonDataSent", "pythonDataReceived").foreach { name =>
       val value = metrics(scan.get.metrics(name).id)
-      assert(value.split("\n").head == "total (min, med, max)", value)
-      assert(!value.contains("(driver)"), value)
+      assert(value.matches(s"total \\(min, med, max \\(stageId: taskId\\)\\)\n" +
+        s"$size \\($size, $size, $size \\(stage \\d+\\.\\d+: task \\d+\\)\\)"), value)
     }
   }
 

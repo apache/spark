@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.datasources.v2.python
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.python.PythonSQLMetrics
-import org.apache.spark.util.Utils
+import org.apache.spark.util.MetricUtils
 
 
 class PythonCustomMetric(
@@ -29,17 +29,7 @@ class PythonCustomMetric(
   def this() = this(null, null)
 
   override def aggregateTaskMetrics(taskMetrics: Array[Long]): String = {
-    // Every value comes from a task, but this method does not get which task reported the max.
-    // So unlike `MetricUtils.stringValue`, this shows neither "(driver)" nor a stage and task.
-    val values = taskMetrics.filter(_ >= 0).sorted
-    if (values.length <= 1) {
-      Utils.bytesToString(values.headOption.getOrElse(0L))
-    } else {
-      val Seq(sum, min, med, max) =
-        Seq(values.sum, values.head, values(values.length / 2), values.last)
-          .map(Utils.bytesToString(_))
-      s"total (min, med, max)\n$sum ($min, $med, $max)"
-    }
+    MetricUtils.stringValue("size", taskMetrics, Array.empty[Long])
   }
 }
 
