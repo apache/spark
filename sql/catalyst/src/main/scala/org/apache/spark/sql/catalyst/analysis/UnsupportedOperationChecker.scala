@@ -25,7 +25,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{ANALYSIS_ERROR, MESSAGE, QUERY_PLAN}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, CreateArray, CreateNamedStruct, CurrentDate, CurrentTimestampLike, ElementAt, EqualTo, ExplodeBase, Expression, GetArrayItem, GetArrayStructFields, GetStructField, GroupingSets, Inline, Literal, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, TaggingExpression, TimestampAdd, TimestampAddInterval, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, CurrentDate, CurrentTimestampLike, EqualTo, Expression, GroupingSets, Literal, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, TimestampAdd, TimestampAddInterval, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
@@ -339,95 +339,46 @@ object UnsupportedOperationChecker extends Logging {
     case _ => false
   }
 
-  // The part of a traced value that a later operator's event time is read from: the struct
-  // fields, by ordinal, and the array elements, as `ElementStep`, that it is read through, from
-  // the outside in, and below them the whole value, or, when `whole` is false, a part of it that
-  // the check cannot tell.
-  private case class ValuePart(steps: List[Int], whole: Boolean) {
-    def under(step: Int): ValuePart = copy(steps = step :: steps)
+  // The columns of a join's output that traced columns come from, and whether the value of a
+  // traced column also depends on a value that the trace counts no input for, as it cannot tell
+  // which input of the join that value comes from.
+  private case class TracedSources(columns: AttributeSet, undecided: Boolean) {
+    def ++(other: TracedSources): TracedSources =
+      TracedSources(columns ++ other.columns, undecided || other.undecided)
   }
-  private val ElementStep = -1
-  private val WholeValue = ValuePart(Nil, whole = true)
-  private val UnknownPart = ValuePart(Nil, whole = false)
-
-  private def isComplex(dataType: DataType): Boolean = dataType match {
-    case _: StructType | _: ArrayType | _: MapType => true
-    case _ => false
-  }
-
-  /**
-   * The columns, each with the part of its value, that `part` of the value of `e` is computed
-   * from:
-   *  - a read of a struct field or an array element goes on with the struct or the array, with
-   *    that field or element before `part`; the index of an element is not traced, as it only
-   *    picks the element;
-   *  - a struct or an array that `e` builds goes on with the value of the field, or of each
-   *    element, that `part` starts with, or with all of them for the whole value. For a part that
-   *    the check cannot tell, it goes on with none of them, as it cannot tell which reaches the
-   *    event time;
-   *  - the whole session window column goes on with its start only: Spark drops a row as late by
-   *    the end of its session window, and keeps only rows whose session ends after it starts;
-   *  - any other expression is computed from all of its inputs: a scalar input goes on whole, and
-   *    a struct, array or map input goes on with a part that the check cannot tell.
-   */
-  private def valueSources(e: Expression, part: ValuePart): Seq[(Attribute, ValuePart)] =
-    e match {
-      case a: Attribute => Seq(a -> part)
-      case a @ Alias(window, _) if part == WholeValue && isSessionWindow(a) =>
-        valueSources(window, ValuePart(List(0), whole = true))
-      case Alias(child, _) => valueSources(child, part)
-      case t: TaggingExpression => valueSources(t.child, part)
-      case GetStructField(struct, ordinal, _) => valueSources(struct, part.under(ordinal))
-      case GetArrayItem(array, _, _) => valueSources(array, part.under(ElementStep))
-      case ElementAt(array, _, _, _) if array.dataType.isInstanceOf[ArrayType] =>
-        valueSources(array, part.under(ElementStep))
-      case GetArrayStructFields(array, _, ordinal, _, _) =>
-        valueSources(array, ValuePart(ElementStep :: ordinal :: part.steps.drop(1), part.whole))
-      case struct: CreateNamedStruct => part.steps match {
-        case ordinal :: rest => valueSources(struct.valExprs(ordinal), ValuePart(rest, part.whole))
-        case Nil if part.whole => struct.valExprs.flatMap(valueSources(_, WholeValue))
-        case Nil => Nil
-      }
-      case CreateArray(elements, _) => part.steps match {
-        case ElementStep :: rest => elements.flatMap(valueSources(_, ValuePart(rest, part.whole)))
-        case Nil if part.whole => elements.flatMap(valueSources(_, WholeValue))
-        case _ => Nil
-      }
-      case other => other.children.flatMap { child =>
-        valueSources(child, if (isComplex(child.dataType)) UnknownPart else WholeValue)
-      }
-    }
-
-  private def isSessionWindow(alias: Alias): Boolean =
-    alias.metadata.contains(SessionWindow.marker) && alias.metadata.getBoolean(SessionWindow.marker)
+  private val NoColumn = TracedSources(AttributeSet.empty, undecided = false)
+  private val Undecided = TracedSources(AttributeSet.empty, undecided = true)
 
   /**
    * Traces the event-time columns by which `operator` drops late rows, its `lateRowColumns` in
-   * each of its inputs, down to the output of `join`. With each traced column goes the part of
-   * its value that the event time is read from, which [[valueSources]] follows through
-   * expressions. Each node on a path is handled by the first rule that applies:
+   * each of its inputs, down to the output of `join`. Each node on a path is handled by the first
+   * rule that applies:
    *  - the join itself: the path ends at the traced columns;
    *  - a node that the path reaches with no traced column, or that does not contain the join: the
    *    path ends at no column;
-   *  - a projection, the expansion of a sliding window, or a generator: the path goes on with the
-   *    columns that the traced values are computed from. A column that explode, posexplode or
-   *    inline generates comes from an element of the array it reads, and for inline, from the
-   *    field at the column's position in that element;
+   *  - a projection, the expansion of a sliding window, or a generator: each traced column that
+   *    the node computes goes on with the columns that it is computed from, when they all come
+   *    from one input of the join. A column computed from columns of both inputs is undecided and
+   *    counts no input, as the check cannot tell which input's value its event time carries. So
+   *    is a column computed from an undecided value, at any depth. A column that the node passes
+   *    through goes on as it is;
    *  - a union: the path goes on into each of its inputs, with the columns at the same positions;
    *  - the event-time column that transformWithState names: the path ends there for that column,
-   *    as Spark fails the query when transformWithState emits a row at or below the watermark;
+   *    undecided, as Spark fails the query when transformWithState emits a row at or below the
+   *    watermark;
    *  - another operator that drops late rows, whose own check traces every traced column (each
    *    is one of its `lateRowColumns`, or for an aggregation, computed only from them): the path
-   *    ends at no column;
+   *    ends there, undecided;
    *  - any other node that is not stateful: the path goes on into each of its inputs with the
    *    traced columns that the input outputs. A traced column that the node computes, such as the
-   *    output of a typed map or mapInPandas, counts no input of the join, as the check cannot see
-   *    which input columns it comes from;
+   *    output of a typed map or mapInPandas, is undecided, as the check cannot see which input
+   *    columns it comes from;
    *  - anything else, which is a stateful operator that does not drop late rows by the traced
    *    columns, such as flatMapGroupsWithState without an event-time timeout or transformWithState
    *    outside its event-time column: the check cannot decide which columns reach a later operator
-   *    through it, so the path counts no input of the join.
-   * Returns the columns of the join's output that the later operator's event times can come from.
+   *    through it, so the path is undecided.
+   * An undecided path counts no input of the join. Returns the columns of the join's output that
+   * the later operator's event times can come from.
    */
   private def eventTimeSources(operator: LogicalPlan, join: Join): AttributeSet = {
     // The nodes, by identity, that hold the join: the join and its ancestors below `operator`.
@@ -439,69 +390,65 @@ object UnsupportedOperationChecker extends Logging {
       holds
     }
     markHolders(operator)
-    type Traced = Seq[(Attribute, ValuePart)]
-    def traceAll(paths: Seq[(LogicalPlan, Traced)]): AttributeSet =
-      paths.foldLeft(AttributeSet.empty) { case (sources, (plan, traced)) =>
-        sources ++ trace(plan, traced.distinctBy { case (a, part) => (a.exprId, part) })
+    def traceAll(paths: Seq[(LogicalPlan, Seq[Attribute])]): TracedSources =
+      paths.foldLeft(NoColumn) { case (sources, (plan, attrs)) =>
+        sources ++ trace(plan, AttributeSet(attrs))
       }
-    def defined(output: Seq[Attribute], traced: Traced): Seq[(Int, ValuePart)] =
-      traced.flatMap { case (a, part) =>
-        Some(output.indexWhere(_.exprId == a.exprId)).filter(_ >= 0).map(_ -> part)
-      }
-    def trace(plan: LogicalPlan, traced: Traced): AttributeSet = {
-      val attrs = AttributeSet(traced.map(_._1))
-      plan match {
-        case p if p eq join => attrs
-        case p if traced.isEmpty || !holdsJoin.contains(p) => AttributeSet.empty
-        case Project(list, child) =>
-          traceAll(Seq(child -> defined(list.map(_.toAttribute), traced).flatMap {
-            case (i, part) => valueSources(list(i), part)
-          }))
-        case Expand(projections, output, child) =>
-          traceAll(Seq(child -> defined(output, traced).flatMap { case (i, part) =>
-            projections.flatMap(projection => valueSources(projection(i), part))
-          }))
-        case g: Generate =>
-          val generated = g.generatorOutput
-          val read = defined(generated, traced).flatMap { case (i, part) =>
-            g.generator match {
-              case e: ExplodeBase if e.child.dataType.isInstanceOf[ArrayType] &&
-                  !(e.position && i == 0) =>
-                valueSources(e.child, part.under(ElementStep))
-              case Inline(array) =>
-                valueSources(array, ValuePart(ElementStep :: i :: part.steps, part.whole))
-              case generator => valueSources(generator, WholeValue)
+    // The sources of each traced column that a node computes from `columns` of `child`, each
+    // traced on its own. A column is undecided when its sources are columns of both inputs of
+    // the join, or when it is computed from an undecided value.
+    def computed(child: LogicalPlan, columns: Seq[AttributeSet]): TracedSources =
+      columns.map(trace(child, _)).map { sources =>
+        if (sources.undecided || Seq(join.left, join.right).forall { input =>
+            sources.columns.exists(input.outputSet.contains)
+          }) {
+          Undecided
+        } else {
+          sources
+        }
+      }.foldLeft(NoColumn)(_ ++ _)
+    def trace(plan: LogicalPlan, attrs: AttributeSet): TracedSources = plan match {
+      case p if p eq join => TracedSources(attrs, undecided = false)
+      case p if attrs.isEmpty || !holdsJoin.contains(p) => NoColumn
+      case Project(list, child) =>
+        computed(child, list.filter(e => attrs.contains(e.toAttribute)).map(_.references))
+      case Expand(projections, output, child) =>
+        computed(child, output.indices.filter(i => attrs.contains(output(i)))
+          .map(i => AttributeSet(projections.flatMap(_(i).references))))
+      case g: Generate =>
+        val generated = g.generatorOutput
+        trace(g.child, attrs -- generated) ++ computed(g.child,
+          if (generated.exists(attrs.contains)) Seq(g.generator.references) else Nil)
+      case u: Union =>
+        // Read once: without lazy set operator output, each read merges the children's output.
+        val output = u.output
+        val positions = output.indices.filter(i => attrs.contains(output(i)))
+        traceAll(u.children.map(c => c -> positions.map(c.output)))
+      case UpdateEventTimeWatermarkColumn(eventTime, _, child)
+          if attrs.contains(eventTime) && isTransformWithStateOutput(child) =>
+        trace(child, attrs -- Seq(eventTime)) ++ Undecided
+      case p if dropsLateRows(p) && {
+          val own = AttributeSet(p.children.flatMap(lateRowColumns(p, _)))
+          attrs.forall { a =>
+            p match {
+              case agg: Aggregate => agg.aggregateExpressions.exists { e =>
+                e.toAttribute.exprId == a.exprId && e.references.nonEmpty &&
+                  e.references.subsetOf(own)
+              }
+              case _ => own.contains(a)
             }
           }
-          traceAll(Seq(g.child ->
-            (traced.filterNot(t => generated.exists(_.exprId == t._1.exprId)) ++ read)))
-        case u: Union =>
-          // Read once: without lazy set operator output, each read merges the children's output.
-          val positions = defined(u.output, traced)
-          traceAll(u.children.map { c =>
-            c -> positions.map { case (i, part) => c.output(i) -> part }
-          })
-        case UpdateEventTimeWatermarkColumn(eventTime, _, child)
-            if attrs.contains(eventTime) && isTransformWithStateOutput(child) =>
-          traceAll(Seq(child -> traced.filterNot(_._1.exprId == eventTime.exprId)))
-        case p if dropsLateRows(p) && {
-            val own = AttributeSet(p.children.flatMap(lateRowColumns(p, _)))
-            attrs.forall { a =>
-              p match {
-                case agg: Aggregate => agg.aggregateExpressions.exists { e =>
-                  e.toAttribute.exprId == a.exprId && e.references.nonEmpty &&
-                    e.references.subsetOf(own)
-                }
-                case _ => own.contains(a)
-              }
-            }
-          } => AttributeSet.empty
-        case p if !isStatefulOperation(p) =>
-          traceAll(p.children.map(c => c -> traced.filter(t => c.outputSet.contains(t._1))))
-        case _ => AttributeSet.empty
-      }
+        } => Undecided
+      case p if !isStatefulOperation(p) =>
+        val passed = traceAll(p.children.map(c => c -> c.output.filter(attrs.contains)))
+        if (attrs.forall(a => p.children.exists(_.outputSet.contains(a)))) {
+          passed
+        } else {
+          passed ++ Undecided
+        }
+      case _ => Undecided
     }
-    traceAll(operator.children.map(c => c -> lateRowColumns(operator, c).map(_ -> WholeValue)))
+    traceAll(operator.children.map(c => c -> lateRowColumns(operator, c))).columns
   }
 
   // The output of transformWithState, whose event-time column `UpdateEventTimeColumnExec` checks

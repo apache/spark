@@ -1923,9 +1923,10 @@ Some of them are as follows.
     event time, are not checked yet (see
     [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). Nor is an input whose event
     time reaches the later operator only through an operator that computes it, such as a typed map
-    or mapInPandas, through a computation over a struct or array that the query builds, such as a
-    UDF over a struct, or through a stateful operator that does not drop late rows by it, such as
-    transformWithState or flatMapGroupsWithState without an event-time timeout (see
+    or mapInPandas, through a value computed from columns of both inputs of the join, such as
+    `least(leftTime, rightTime)` or a struct of both inputs' columns, or through a stateful
+    operator that does not drop late rows by it, such as transformWithState or
+    flatMapGroupsWithState without an event-time timeout (see
     [SPARK-62802](https://issues.apache.org/jira/browse/SPARK-62802)).
   - A known workaround is to split your streaming query into multiple queries having a single stateful operation per each query,
     and ensure end-to-end exactly once per query. Ensuring end-to-end exactly once for the last query is optional.

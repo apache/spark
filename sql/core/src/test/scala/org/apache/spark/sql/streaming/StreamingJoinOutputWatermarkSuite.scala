@@ -128,11 +128,12 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     df.groupBy(window($"t", "10 seconds")).agg(sum($"k").as("sum"))
       .select($"window.start".cast("long"), $"sum")
 
-  // The later operator's time is read from a field of a struct, or an element of an array, that
-  // the query builds from both inputs, or is the start of a session window whose gap reads the
-  // other input, which can't make a row late, as the session ends after it starts. Each query
-  // runs with the batch answer on the bounded left input's time with a column of the right input
-  // next to it, and is rejected on the right time.
+  // The later operator's time is computed from columns of both inputs: a field of a struct, or
+  // an element of an array, that the query builds from both, or a session window whose gap reads
+  // the other input. The check cannot tell which input's value such a time carries, so it counts
+  // no input there, and each query runs with the batch answer on the bounded left input's time
+  // with a column of the right input next to it. Built from the right input's columns only, the
+  // same query counts the right input, and is rejected.
   Seq[(String, (DataFrame, String, String) => DataFrame, Seq[Row], Seq[Row])](
     ("a session window whose gap reads the other input", (joined, time, other) => joined
       .groupBy($"leftKey",
@@ -172,9 +173,33 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
           AddData(rightInput, (3, 101L)), CheckNewAnswer(secondAnswer: _*))
         val (otherLeftInput, otherLeft) = input("left")
         val (_, otherRight) = input("right")
-        testStream(query(otherLeft.join(otherRight, expr(oneSidedRange)), "rightTime", "leftKey"))(
+        testStream(query(otherLeft.join(otherRight, expr(oneSidedRange)), "rightTime", "rightKey"))(
           AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
       }
+    }
+  }
+
+  // A time computed from a value of both inputs counts no input, also when a generator keeps the
+  // two computations apart and the later one reads the right time directly, so the query runs: the
+  // time is never below the left time. Computed from the right input's columns only, it counts the
+  // right input, and the query is rejected. The time is watermarked again above the join, as a
+  // computed column has no watermark.
+  test("a time computed through a generator from a value of both inputs") {
+    withJoinConf {
+      def query(inner: org.apache.spark.sql.Column)
+          : (MemoryStream[(Int, Long)], MemoryStream[(Int, Long)], DataFrame) = {
+        val (leftInput, left) = input("left")
+        val (rightInput, right) = input("right")
+        (leftInput, rightInput, left.join(right, expr(oneSidedRange))
+          .select(explode(array(inner)).as("x"), $"rightTime")
+          .select(greatest($"x", $"rightTime").as("t")).withWatermark("t", "10 seconds")
+          .groupBy(window($"t", "10 seconds")).count())
+      }
+      val (leftInput, rightInput, accepted) = query(greatest($"leftTime", $"rightTime"))
+      testStream(accepted)(
+        MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), ProcessAllAvailable())
+      val (otherLeftInput, _, rejected) = query($"rightTime" + expr("INTERVAL 1 SECOND"))
+      testStream(rejected)(AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
     }
   }
 
