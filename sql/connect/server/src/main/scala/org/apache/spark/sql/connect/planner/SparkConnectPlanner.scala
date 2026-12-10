@@ -3256,6 +3256,7 @@ class SparkConnectPlanner(
     // Check if command or SQL Script has been executed.
     val isCommand = df.queryExecution.commandExecuted.isInstanceOf[CommandResult]
     val isSqlScript = df.queryExecution.isSqlScript
+    result.setIsCommand(isCommand)
     val rows = df.logicalPlan match {
       case lr: LocalRelation => lr.data
       case cr: CommandResult => cr.rows
