@@ -17,6 +17,8 @@
 
 package org.apache.spark.graph.lib
 
+import scala.collection.mutable
+
 import org.apache.spark.SparkException
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.{GraphErrors, GraphFrame, GraphUtils}
@@ -771,66 +773,94 @@ class Pregel private[graph] (private val graph: GraphFrame) {
       (if (plan.edgeFields.isEmpty) Nil
        else Seq(struct(plan.edgeFields.map(quoted): _*).as(EDGE)))
 
-    // The edges are the only data of `edges`, and the stack of `states` is the vertex state of
-    // the last one or two iterations.
-    val edges = newCheckpointer(spark, staticDataMode)
+    // What the run stores, released before it returns. A lineage cut and a checkpointer are
+    // tracked from their creation until their release returns, so that an interrupted release
+    // does not leave anything behind.
+    val checkpointers = mutable.ArrayBuffer.empty[GraphCheckpointer]
+    // The lineage cuts of the MEMORY mode: the last one, and an older one while it is released.
+    val lineageCuts = mutable.ArrayBuffer.empty[DataFrame]
+    var result: Option[DataFrame] = None
     try {
+      // The edges are the only data of `edges`, and the stack of `states` is the vertex state of
+      // the last one or two iterations.
+      val edges = newCheckpointer(spark, staticDataMode)
+      checkpointers += edges
       val states = newCheckpointer(spark, staticDataMode)
-      // The last lineage cut of the MEMORY mode. The older ones are released: no stored state
-      // reads them anymore.
-      var lineageCut: Option[DataFrame] = None
-      try {
-        GraphUtils.setJobDescription(spark, prefix, "initialization")
-        val storedEdges = edges.pushPartitioned(
-          graph.edges.select(edgeColumns: _*),
-          "edges",
-          EDGE_SRC,
-          numPartitions)
-        var state = states.pushPartitioned(plan.initialState, "state-0", ID, numPartitions)
-        var iteration = 0
-        var stopped = false
-        while (!stopped && iteration < maxIter) {
-          iteration += 1
-          GraphUtils.setJobDescription(spark, prefix, s"iteration $iteration / $maxIter")
-          if (staticDataMode == GraphConf.StaticDataMode.MEMORY &&
-            interval > 0 && iteration % interval == 0) {
-            val cut = GraphCheckpointer.checkpointResult(state, useLocal, storageLevel)
-            lineageCut.foreach(GraphCheckpointer.releaseResult)
-            lineageCut = Some(cut)
-            state = cut
-          }
-          val next = states.pushPartitioned(
-            nextState(plan, state, storedEdges),
-            s"state-$iteration",
-            ID,
-            numPartitions)
-          val (received, active) = checkStop(next)
-          if (!received) {
-            // The iteration that sends no message does not update the vertices.
-            states.removeLast(1)
-            stopped = true
-          } else {
-            states.evictAllButLastN(1)
-            state = next
-            stopped = !active
+      checkpointers += states
+
+      GraphUtils.setJobDescription(spark, prefix, "initialization")
+      val storedEdges = edges.pushPartitioned(
+        graph.edges.select(edgeColumns: _*),
+        "edges",
+        EDGE_SRC,
+        numPartitions)
+      var state = states.pushPartitioned(plan.initialState, "state-0", ID, numPartitions)
+      var iteration = 0
+      var stopped = false
+      while (!stopped && iteration < maxIter) {
+        iteration += 1
+        GraphUtils.setJobDescription(spark, prefix, s"iteration $iteration / $maxIter")
+        if (staticDataMode == GraphConf.StaticDataMode.MEMORY &&
+          interval > 0 && iteration % interval == 0) {
+          lineageCuts += GraphCheckpointer.checkpointResult(state, useLocal, storageLevel)
+          state = lineageCuts.last
+          // No stored state reads the older cuts anymore.
+          while (lineageCuts.length > 1) {
+            GraphCheckpointer.releaseResult(lineageCuts.head)
+            lineageCuts.remove(0)
           }
         }
+        val next = states.pushPartitioned(
+          nextState(plan, state, storedEdges),
+          s"state-$iteration",
+          ID,
+          numPartitions)
+        val (received, active) = checkStop(next)
+        if (!received) {
+          // The iteration that sends no message does not update the vertices.
+          states.removeLast(1)
+          stopped = true
+        } else {
+          states.evictAllButLastN(1)
+          state = next
+          stopped = !active
+        }
+      }
 
-        GraphUtils.setJobDescription(spark, prefix, "materializing final result")
+      GraphUtils.setJobDescription(spark, prefix, "materializing final result")
+      result = Some(
         GraphCheckpointer.checkpointResult(
           state.select((ID +: newColumnNames).map(quoted): _*),
           useLocal,
-          storageLevel)
-      } finally {
-        try {
-          lineageCut.foreach(GraphCheckpointer.releaseResult)
-        } finally {
-          states.close()
-        }
-      }
+          storageLevel))
+      result.get
     } finally {
-      edges.close()
+      try {
+        releaseAll(
+          lineageCuts.toList.map(cut => () => GraphCheckpointer.releaseResult(cut)) ++
+            checkpointers.reverse.toList.map(checkpointer => () => checkpointer.close()))
+      } catch {
+        // The caller cannot release a result that is not returned.
+        case e: Throwable =>
+          result.foreach(GraphCheckpointer.releaseResult)
+          throw e
+      }
     }
+  }
+
+  /**
+   * Runs the releases, each in its own `finally`: `releaseResult` and `close()` log only
+   * non-fatal errors, and an interrupt, for example when a streaming query stops, must not skip
+   * the others.
+   */
+  private def releaseAll(releases: List[() => Unit]): Unit = releases match {
+    case head :: tail =>
+      try {
+        head()
+      } finally {
+        releaseAll(tail)
+      }
+    case Nil =>
   }
 
   /**

@@ -27,15 +27,16 @@ import org.apache.logging.log4j.Level
 import org.apache.spark.{SparkContext, SparkException, SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.graph.{GraphFrame, GraphFrameTestBase}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
-import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart, SparkListenerStageCompleted}
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.execution.{LogicalRDD, QueryExecution, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.InsertIntoHadoopFsRelationCommand
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+import org.apache.spark.sql.execution.ui.{SparkListenerSQLExecutionEnd, SparkListenerSQLExecutionStart}
 import org.apache.spark.sql.functions.{coalesce, col, element_at, last, lit, make_interval, max, min, raise_error, sum, when}
-import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf}
+import org.apache.spark.sql.graph.{CacheTestUtils, GraphCheckpointer, GraphConf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.storage.StorageLevel
@@ -87,6 +88,18 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
       when(Pregel.msg > col("value"), Pregel.msg).otherwise(col("value")))
     .withVertexColumn("updates", lit(0), col("updates") + 1)
     .sendMsgToDst(when(Pregel.dst("value") =!= Pregel.src("value"), Pregel.src("value")))
+    .aggMsgs(max(Pregel.msg))
+
+  // Fails in the second iteration, after the lineage cut of the MEMORY mode with interval 1.
+  private def failingInSecondIteration: Pregel = chain(5).pregel
+    .setMaxIter(5)
+    .withVertexColumn(
+      "value",
+      lit(0),
+      when(col(ID) === 3 && Pregel.msg === 2, raise_error(lit("boom")))
+        .otherwise(coalesce(Pregel.msg, col("value"))))
+    .withVertexColumn("step", lit(0), col("step") + 1)
+    .sendMsgToDst(Pregel.src("step") + 1)
     .aggMsgs(max(Pregel.msg))
 
   /**
@@ -231,6 +244,74 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
       Seq(Row(1, 0), Row(2, 1), Row(3, 2), Row(4, 3), Row(5, 4)))
   }
 
+  test("early stopping and stop if all the vertices are not active together") {
+    // The 5th iteration sends no message: early stopping drops it, all the vertices are active.
+    checkResult(
+      propagation(chain(5))
+        .setMaxIter(100)
+        .setEarlyStopping(true)
+        .setStopIfAllNonActiveVertices(true),
+      (1 to 5).map(i => Row(i, 1, 4)))
+    // No vertex is active after the 1st iteration, which sent messages: it is applied.
+    checkResult(
+      propagation(chain(5))
+        .setMaxIter(100)
+        .setEarlyStopping(true)
+        .setStopIfAllNonActiveVertices(true)
+        .setUpdateActiveVertexExpression(lit(false)),
+      Row(1, 1, 1) +: Row(2, 1, 1) +: (3 to 5).map(i => Row(i, 0, 1)))
+  }
+
+  test("the updates see the values of the previous iteration") {
+    // Each update reads the other column, so one iteration swaps the values.
+    val swap = chain(2).pregel
+      .withVertexColumn("a", lit(1), col("b"))
+      .withVertexColumn("b", lit(10), col("a"))
+      .sendMsgToDst(lit(1))
+      .aggMsgs(sum(Pregel.msg))
+    checkResult(swap.setMaxIter(1), Seq(Row(1, 10, 1), Row(2, 10, 1)))
+    checkResult(swap.setMaxIter(2), Seq(Row(1, 1, 10), Row(2, 1, 10)))
+  }
+
+  test("vertex columns that only the updates read") {
+    // A personalized propagation: only the update reads "source".
+    val g = GraphFrame(
+      (1 to 3).map(i => (i, i == 1)).toDF(ID, "source").withColumn("unused", lit("x")),
+      Seq((1, 2), (2, 3)).toDF(SRC, DST))
+    val pregel = g.pregel
+      .setMaxIter(2)
+      .withVertexColumn(
+        "v",
+        lit(0),
+        when(col("source"), lit(100)).otherwise(coalesce(Pregel.msg, lit(0))))
+      .sendMsgToDst(Pregel.src("v"))
+      .aggMsgs(max(Pregel.msg))
+    withSQLConf(GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.DISK.toString) {
+      val writes = stateWrites(checkResult(pregel, Seq(Row(1, 100), Row(2, 100), Row(3, 0))))
+      assert(writes(0)._1 === Seq(ID, "source", "v"))
+    }
+  }
+
+  for (mode <- GraphConf.StaticDataMode.values.toSeq) {
+    test(s"column names with dots with $mode static data") {
+      val g = GraphFrame(
+        (1 to 3).toDF(ID).withColumn("a.b", col(ID) * 10),
+        Seq((1, 2), (2, 3)).toDF(SRC, DST).withColumn("w.x", lit(1)))
+      withSQLConf(GraphConf.STATIC_DATA_MODE.key -> mode.toString) {
+        withResult(
+          g.pregel
+            .setMaxIter(2)
+            .withVertexColumn("r.s", col("`a.b`"), coalesce(Pregel.msg, col("`r.s`")))
+            // Reads the source, the edge and the destination.
+            .sendMsgToDst(when(Pregel.dst("a.b") > 0, Pregel.src("r.s") + Pregel.edge("w.x")))
+            .aggMsgs(max(Pregel.msg))) { result =>
+          assert(result.columns.toSeq === Seq(ID, "r.s"))
+          checkAnswer(result, Seq(Row(1, 10), Row(2, 11), Row(3, 12)))
+        }
+      }
+    }
+  }
+
   test("new vertex column based on a nullable column") {
     val vertices = Seq(1L, 2L, 3L, 4L)
       .toDF(ID)
@@ -363,13 +444,11 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
 
   test("invalid column names fail before any Spark job") {
     val g = GraphFrame(Seq((1L, "a"), (2L, "b")).toDF(ID, "name"), Seq((1L, 2L)).toDF(SRC, DST))
-    def run(graph: GraphFrame, names: String*): Unit = {
-      names
-        .foldLeft(graph.pregel.sendMsgToDst(lit(1)).aggMsgs(sum(Pregel.msg))) { (p, name) =>
-          p.withVertexColumn(name, lit(0), lit(0))
-        }
-        .run()
-    }
+    def withColumns(graph: GraphFrame, names: String*): Pregel =
+      names.foldLeft(graph.pregel.sendMsgToDst(lit(1)).aggMsgs(sum(Pregel.msg))) { (p, name) =>
+        p.withVertexColumn(name, lit(0), lit(0))
+      }
+    def run(graph: GraphFrame, names: String*): Unit = withColumns(graph, names: _*).run()
     val reservedNames = "`_pregel_msg_`, `_pregel_is_active`, `_pregel_received`"
 
     val descriptions = jobDescriptions {
@@ -417,7 +496,7 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
     }
     assert(descriptions.isEmpty)
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
-      run(g, "NAME", "v", "V")
+      checkResult(withColumns(g, "NAME", "v", "V"), Seq(Row(1L, 0, 0, 0), Row(2L, 0, 0, 0)))
     }
   }
 
@@ -500,7 +579,7 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
   }
 
   test("job descriptions") {
-    val descriptions = jobDescriptions(propagation(chain(5)).setMaxIter(2).run())
+    val descriptions = jobDescriptions(withResult(propagation(chain(5)).setMaxIter(2))(_ => ()))
     assert(
       descriptions.toSet === Set(
         "Pregel: initialization",
@@ -508,7 +587,7 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
         "Pregel: iteration 2 / 2",
         "Pregel: materializing final result"))
     val custom = jobDescriptions {
-      propagation(chain(5)).setMaxIter(1).setJobDescriptionPrefix("my run").run()
+      withResult(propagation(chain(5)).setMaxIter(1).setJobDescriptionPrefix("my run"))(_ => ())
     }
     assert(
       custom.toSet === Set(
@@ -521,9 +600,15 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
     val sc = spark.sparkContext
     sc.setJobDescription("caller")
     try {
-      propagation(chain(3)).setMaxIter(1).run()
+      withResult(propagation(chain(3)).setMaxIter(1))(_ => ())
       assert(sc.getLocalProperty(SparkContext.SPARK_JOB_DESCRIPTION) === "caller")
+      // Fails before the iterations.
       intercept[AnalysisException](propagation(chain(3)).aggMsgs(col("unknown")).run())
+      assert(sc.getLocalProperty(SparkContext.SPARK_JOB_DESCRIPTION) === "caller")
+      // Fails in an iteration.
+      assertNoPersistedDataLeak {
+        intercept[Exception](failingInSecondIteration.run())
+      }
       assert(sc.getLocalProperty(SparkContext.SPARK_JOB_DESCRIPTION) === "caller")
     } finally {
       sc.setJobDescription(null)
@@ -579,6 +664,92 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
       assert(pregel.getCheckpointInterval === 1)
       assert(pregel.getUseLocalCheckpoints)
       assert(pregel.getIntermediateStorageLevel === StorageLevel.DISK_ONLY)
+    }
+  }
+
+  // The lineage cuts that `body` makes: the action, "checkpoint" or "localCheckpoint", and the
+  // job description when it ran. The checkpoint of the result is not a lineage cut.
+  private def lineageCuts(body: => Unit): Seq[(String, String)] = {
+    val descriptions = mutable.Map.empty[Long, String]
+    val cuts = mutable.ArrayBuffer.empty[(String, String)]
+    val listener = new SparkListener {
+      override def onOtherEvent(event: SparkListenerEvent): Unit = synchronized {
+        event match {
+          case e: SparkListenerSQLExecutionStart => descriptions(e.executionId) = e.description
+          case e: SparkListenerSQLExecutionEnd =>
+            val action = CacheTestUtils.executionName(e)
+            action.filter(Set("checkpoint", "localCheckpoint")).foreach { action =>
+              cuts += action -> descriptions(e.executionId)
+            }
+          case _ =>
+        }
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      body
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+    listener.synchronized(cuts.toSeq.filter(_._2.contains("iteration")))
+  }
+
+  test("the lineage cuts of the MEMORY mode") {
+    def cuts(
+        mode: GraphConf.StaticDataMode.Value,
+        interval: Int,
+        useLocal: Boolean): Seq[(String, String)] = {
+      withSQLConf(GraphConf.STATIC_DATA_MODE.key -> mode.toString) {
+        lineageCuts {
+          withResult(
+            propagation(chain(8))
+              .setMaxIter(6)
+              .setCheckpointInterval(interval)
+              .setUseLocalCheckpoints(useLocal)) { result =>
+            checkAnswer(result, (1 to 8).map(i => Row(i, if (i <= 7) 1 else 0, 6)))
+          }
+        }
+      }
+    }
+    val memory = GraphConf.StaticDataMode.MEMORY
+    assert(
+      cuts(memory, interval = 2, useLocal = true) ===
+        Seq(2, 4, 6).map(i => "localCheckpoint" -> s"Pregel: iteration $i / 6"))
+    assert(
+      cuts(memory, interval = 3, useLocal = false) ===
+        Seq(3, 6).map(i => "checkpoint" -> s"Pregel: iteration $i / 6"))
+    assert(cuts(memory, interval = 0, useLocal = true).isEmpty)
+    // The pushes of the DISK mode cut the lineage.
+    assert(cuts(GraphConf.StaticDataMode.DISK, interval = 1, useLocal = true).isEmpty)
+  }
+
+  test("the storage level of the setter is used") {
+    withSQLConf(
+      GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.MEMORY.toString,
+      GraphConf.STORAGE_LEVEL.key -> "MEMORY_ONLY") {
+      val levels = mutable.Set.empty[StorageLevel]
+      val listener = new SparkListener {
+        override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
+          levels.synchronized(
+            event.stageInfo.rddInfos.foreach(info => levels += info.storageLevel))
+      }
+      spark.sparkContext.addSparkListener(listener)
+      try {
+        // The persisted states and edges, the local lineage cuts and the local result.
+        withResult(
+          propagation(chain(5))
+            .setMaxIter(4)
+            .setCheckpointInterval(1)
+            .setUseLocalCheckpoints(true)
+            .setIntermediateStorageLevel(StorageLevel.DISK_ONLY))(_ => ())
+        spark.sparkContext.listenerBus.waitUntilEmpty()
+      } finally {
+        spark.sparkContext.removeSparkListener(listener)
+      }
+      assert(
+        levels.synchronized(levels.toSet.diff(Set(StorageLevel.NONE))) ===
+          Set(StorageLevel.DISK_ONLY))
     }
   }
 
@@ -749,20 +920,9 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
           GraphConf.STATIC_DATA_MODE.key -> mode.toString,
           GraphConf.CHECKPOINT_INTERVAL.key -> "1",
           GraphConf.WORK_DIR.key -> workDir.getCanonicalPath) {
-          // Fails in the second iteration, after the lineage cut of the MEMORY mode.
-          val failing = chain(5).pregel
-            .setMaxIter(5)
-            .withVertexColumn(
-              "value",
-              lit(0),
-              when(col(ID) === 3 && Pregel.msg === 2, raise_error(lit("boom")))
-                .otherwise(coalesce(Pregel.msg, col("value"))))
-            .withVertexColumn("step", lit(0), col("step") + 1)
-            .sendMsgToDst(Pregel.src("step") + 1)
-            .aggMsgs(max(Pregel.msg))
           val descriptions = jobDescriptions {
             assertNoPersistedDataLeak {
-              val e = intercept[Exception](failing.run())
+              val e = intercept[Exception](failingInSecondIteration.run())
               assert(e.getMessage.contains("boom"), e)
             }
           }
