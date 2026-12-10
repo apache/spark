@@ -1083,7 +1083,10 @@ object SQLConf {
 
   val RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS =
     buildConf("spark.sql.optimizer.runtime.bloomFilter.maxNumItems")
-      .doc("The max allowed number of expected items for the runtime bloom filter")
+      .doc("The max allowed number of expected items for the runtime bloom filter. It does not " +
+        "cap a bloom filter with spark.sql.optimizer.runtime.bloomFilter.fpp or " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.fpp when the number of bits for " +
+        "that probability is within spark.sql.optimizer.runtime.bloomFilter.maxNumBits.")
       .version("3.3.0")
       .longConf
       .checkValue(_ > 0, "The max number of expected items must be positive.")
@@ -9177,6 +9180,17 @@ object SQLConf {
       .doc("When true, Spark will keep the output schema of commands such as SHOW DATABASES " +
         "unchanged.")
       .version("3.0.2")
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT =
+    buildConf("spark.sql.legacy.emptyV2WriteCommandOutput")
+      .internal()
+      .doc("When true, Data Source V2 INSERT, INSERT OVERWRITE, CREATE TABLE AS SELECT, " +
+        "REPLACE TABLE AS SELECT, DELETE, UPDATE and MERGE return no rows, as before, instead " +
+        "of a row with the number of rows they affected.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
