@@ -22,6 +22,7 @@ import java.util.Properties
 import java.util.concurrent.{CountDownLatch, LinkedBlockingQueue, Semaphore, TimeoutException, TimeUnit}
 
 import scala.concurrent.{ExecutionContext, Future}
+import scala.jdk.CollectionConverters._
 import scala.language.reflectiveCalls
 import scala.reflect.ClassTag
 
@@ -48,6 +49,7 @@ import org.apache.spark.network.client.{RpcResponseCallback, TransportClient, Tr
 import org.apache.spark.network.protocol.{MessageEncoder, OneWayMessage}
 import org.apache.spark.network.server.TransportRequestHandler
 import org.apache.spark.network.shuffle.streaming.{DataMessage, ShuffleChecksum, StreamingShuffleMessage, StreamingShuffleMessageType, TerminationControlMessage}
+import org.apache.spark.network.ssl.SslSampleConfigs
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.MyRDD
 import org.apache.spark.serializer.JavaSerializerInstance
@@ -1436,6 +1438,30 @@ class StreamingShuffleSuite
         assert(workerGroup.isTerminated,
           "TransportClientFactory EventLoopGroup was not shut down after read completed.")
       }
+    }
+  }
+
+  test("SPARK-62761: writer and reader close their transport contexts when their tasks complete") {
+    def reloaderThreads(): Int = Thread.getAllStackTraces.keySet.asScala
+      .count(_.getName == "Truststore reloader thread")
+    val conf = sparkConf.clone
+      .set("spark.ssl.rpc.enabled", "true")
+      .set("spark.ssl.rpc.keyStore", SslSampleConfigs.keyStorePath)
+      .set("spark.ssl.rpc.keyStorePassword", "password")
+      .set("spark.ssl.rpc.keyPassword", "password")
+      .set("spark.ssl.rpc.trustStore", SslSampleConfigs.trustStorePath)
+      .set("spark.ssl.rpc.trustStorePassword", "password")
+      .set("spark.ssl.rpc.trustStoreReloadingEnabled", "true")
+    withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
+      val numThreads = reloaderThreads()
+      val g = new ShuffleGroup[Int](sc, 1, 1)
+      eventually(Timeout(30.seconds)) {
+        g.readers(0).clientMap.size should be(1)
+      }
+      reloaderThreads() should be(numThreads + 2)
+      g.readers(0).context.markTaskCompleted(None)
+      g.writers(0).context.markTaskCompleted(None)
+      reloaderThreads() should be(numThreads)
     }
   }
 
