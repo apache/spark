@@ -133,6 +133,10 @@ class ExecutorPodsAllocator(
   // if they happen to come up before the deletion takes effect.
   @volatile protected var deletedExecutorIds = Set.empty[Long]
 
+  // Newly created executors deleted before appearing in any snapshot, mapped to deletion time so
+  // unrelated snapshots do not clear their exclusion before they show up or time out.
+  private val unseenDeletedExecutors = mutable.HashMap.empty[Long, Long]
+
   def start(applicationId: String, schedulerBackend: KubernetesClusterSchedulerBackend): Unit = {
     appId = applicationId
     warnIfRecoveryModeCannotIsolateSingleTask()
@@ -191,6 +195,7 @@ class ExecutorPodsAllocator(
     val k8sKnownExecIds = aggregatedPods.keySet
     newlyCreatedExecutors --= k8sKnownExecIds
     schedulerKnownNewlyCreatedExecs --= k8sKnownExecIds
+    unseenDeletedExecutors --= k8sKnownExecIds
 
     // Although we are going to delete some executors due to timeout in this function,
     // it takes undefined time before the actual deletion. Hence, we should collect all PVCs
@@ -271,10 +276,15 @@ class ExecutorPodsAllocator(
 
     // Make a local, non-volatile copy of the reference since it's used multiple times. This
     // is the only method that modifies the list, so this is safe.
-    var _deletedExecutorIds = deletedExecutorIds
+    val expiredUnseenDeleted = unseenDeletedExecutors.collect {
+      case (execId, deleteTime) if currentTime - deleteTime > podCreationTimeout => execId
+    }.toSet
+    unseenDeletedExecutors --= expiredUnseenDeleted
+    var _deletedExecutorIds = deletedExecutorIds -- expiredUnseenDeleted
     if (snapshots.nonEmpty) {
       val existingExecs = lastSnapshot.executorPods.keySet
-      _deletedExecutorIds = _deletedExecutorIds.intersect(existingExecs)
+      _deletedExecutorIds =
+        _deletedExecutorIds.intersect(existingExecs) ++ unseenDeletedExecutors.keySet
     }
 
     val notDeletedPods = lastSnapshot.executorPods
@@ -369,6 +379,11 @@ class ExecutorPodsAllocator(
           logInfo(log"Deleting ${MDC(LogKeys.COUNT, toDelete.size)} excess pod requests " +
             log"(${MDC(LogKeys.RESOURCE_PROFILE_IDS, toDelete.mkString(","))}).")
           _deletedExecutorIds = _deletedExecutorIds ++ toDelete
+          newlyCreatedToDelete.foreach(unseenDeletedExecutors.put(_, currentTime))
+          // Mark canceled before publishing deletedExecutorIds so any rejected registration
+          // failure snapshot is never counted against spark.executor.maxNumFailures.
+          executorPodsLifecycleManager.foreach(_.markExecutorsCanceled(toDelete))
+          deletedExecutorIds = _deletedExecutorIds
 
           Utils.tryLogNonFatalError {
             kubernetesClient

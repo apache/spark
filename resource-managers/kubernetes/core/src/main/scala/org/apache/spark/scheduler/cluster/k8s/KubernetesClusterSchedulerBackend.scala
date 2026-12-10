@@ -355,7 +355,12 @@ private[spark] class KubernetesClusterSchedulerBackend(
   }
 
   override protected def isExecutorExcluded(executorId: String, hostname: String): Boolean = {
-    podAllocator.isDeleted(executorId)
+    if (podAllocator.isDeleted(executorId)) {
+      lifecycleManager.markExecutorCanceled(executorId)
+      true
+    } else {
+      false
+    }
   }
 
   private class KubernetesDriverEndpoint extends DriverEndpoint {

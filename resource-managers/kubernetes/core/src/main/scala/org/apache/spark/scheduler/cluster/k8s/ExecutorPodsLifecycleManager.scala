@@ -17,6 +17,7 @@
 package org.apache.spark.scheduler.cluster.k8s
 
 import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -73,6 +74,8 @@ private[spark] class ExecutorPodsLifecycleManager(
 
   @volatile private var failedExecutorIds = Set.empty[Long]
 
+  private val canceledExecutorIds = ConcurrentHashMap.newKeySet[java.lang.Long]()
+
   protected val failureTracker = new ExecutorFailureTracker(conf, clock)
 
   protected[spark] def getNumExecutorsFailed: Int = failureTracker.numFailedExecutors
@@ -83,6 +86,22 @@ private[spark] class ExecutorPodsLifecycleManager(
    */
   protected[spark] def registerExecutorFailure(): Unit = {
     failureTracker.registerExecutorFailure()
+  }
+
+  /**
+   * Mark executors as intentionally canceled so subsequent PodFailed snapshots do not
+   * count against spark.executor.maxNumFailures.
+   */
+  protected[k8s] def markExecutorsCanceled(execIds: Iterable[Long]): Unit = {
+    execIds.foreach(id => canceledExecutorIds.add(id))
+  }
+
+  protected[k8s] def markExecutorCanceled(execId: String): Unit = {
+    execId.toLongOption.foreach(id => canceledExecutorIds.add(id))
+  }
+
+  private def isExecutorCanceled(execId: Long): Boolean = {
+    canceledExecutorIds.contains(execId)
   }
 
   def start(schedulerBackend: KubernetesClusterSchedulerBackend): Unit = {
@@ -111,7 +130,8 @@ private[spark] class ExecutorPodsLifecycleManager(
         case _ => false
       }.keySet
 
-      val newFailedExecutorIds = currentFailedExecutorIds -- failedExecutorIds
+      val newFailedExecutorIds =
+        (currentFailedExecutorIds -- failedExecutorIds).filterNot(isExecutorCanceled)
       if (newFailedExecutorIds.nonEmpty) {
         logWarning(log"${MDC(LogKeys.COUNT, newFailedExecutorIds.size)} new failed executors.")
         newFailedExecutorIds.foreach { _ => failureTracker.registerExecutorFailure() }
@@ -270,12 +290,15 @@ private[spark] class ExecutorPodsLifecycleManager(
 
   private def findExitReason(podState: FinalPodState, execId: Long): ExecutorExited = {
     val exitCode = findExitCode(podState)
-    val (exitCausedByApp, exitMessage) = podState match {
-      case PodDeleted(_) =>
-        (false, s"The executor with id $execId was deleted by a user or the framework.")
-      case _ =>
-        val msg = exitReasonMessage(podState, execId, exitCode)
-        (true, msg)
+    val deletedOrCanceled = podState match {
+      case PodDeleted(_) => true
+      case _ => isExecutorCanceled(execId)
+    }
+    val (exitCausedByApp, exitMessage) = if (deletedOrCanceled) {
+      (false, s"The executor with id $execId was deleted by a user or the framework.")
+    } else {
+      val msg = exitReasonMessage(podState, execId, exitCode)
+      (true, msg)
     }
     ExecutorExited(exitCode, exitCausedByApp, exitMessage)
   }

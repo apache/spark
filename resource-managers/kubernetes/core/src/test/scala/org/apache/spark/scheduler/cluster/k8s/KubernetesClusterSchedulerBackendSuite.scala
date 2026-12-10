@@ -16,6 +16,7 @@
  */
 package org.apache.spark.scheduler.cluster.k8s
 
+import java.time.Instant
 import java.util.Arrays
 import java.util.concurrent.TimeUnit
 
@@ -31,17 +32,17 @@ import org.mockito.ArgumentMatchers.{any, anyBoolean, eq => mockitoEq}
 import org.mockito.Mockito.{atLeastOnce, inOrder, mock, never, spy, times, verify, when}
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.{SparkConf, SparkContext, SparkEnv, SparkException, SparkFunSuite}
+import org.apache.spark.{SecurityManager, SparkConf, SparkContext, SparkEnv, SparkException, SparkFunSuite}
 import org.apache.spark.deploy.k8s.Config._
 import org.apache.spark.deploy.k8s.Constants._
 import org.apache.spark.deploy.k8s.Fabric8Aliases._
-import org.apache.spark.internal.config.SCHEDULER_MAX_RETAINED_UNKNOWN_EXECUTORS
+import org.apache.spark.internal.config.{DYN_ALLOCATION_ENABLED, DYN_ALLOCATION_EXECUTOR_IDLE_TIMEOUT, MAX_EXECUTOR_FAILURES, SCHEDULER_MAX_RETAINED_UNKNOWN_EXECUTORS}
 import org.apache.spark.resource.{ResourceProfile, ResourceProfileManager}
 import org.apache.spark.rpc.{RpcAddress, RpcCallContext, RpcEndpoint, RpcEndpointRef, RpcEnv}
-import org.apache.spark.scheduler.{ExecutorDecommissionInfo, ExecutorKilled, ExecutorLossReason, LiveListenerBus, TaskSchedulerImpl}
+import org.apache.spark.scheduler.{ExecutorDecommissionInfo, ExecutorExited, ExecutorKilled, ExecutorLossReason, LiveListenerBus, TaskSchedulerImpl}
 import org.apache.spark.scheduler.cluster.CoarseGrainedClusterMessages.{DecommissionExecutor, RegisterExecutor, RemoveExecutor, StopDriver, StopExecutors}
 import org.apache.spark.scheduler.cluster.CoarseGrainedSchedulerBackend
-import org.apache.spark.scheduler.cluster.k8s.ExecutorLifecycleTestUtils.TEST_SPARK_APP_ID
+import org.apache.spark.scheduler.cluster.k8s.ExecutorLifecycleTestUtils._
 import org.apache.spark.storage.{BlockManager, BlockManagerMaster}
 
 class KubernetesClusterSchedulerBackendSuite extends SparkFunSuite with BeforeAndAfter {
@@ -516,5 +517,121 @@ class KubernetesClusterSchedulerBackendSuite extends SparkFunSuite with BeforeAn
     verify(podAllocator, never()).unsetRecoveryMode()
     schedulerBackendUnderTest.setExecutorsHeld(false)
     verify(podAllocator).unsetRecoveryMode()
+  }
+
+  test("SPARK-62844: canceled pending executors rejected at registration " +
+    "do not count as failures") {
+    val conf = sparkConf.clone()
+      .set(MAX_EXECUTOR_FAILURES, 1)
+      .set(DYN_ALLOCATION_ENABLED, true)
+      .set(DYN_ALLOCATION_EXECUTOR_IDLE_TIMEOUT.key, "1s")
+      .set(KUBERNETES_EXECUTOR_PODTEMPLATE_CONTAINER_NAME, TEST_SPARK_EXECUTOR_CONTAINER_NAME)
+    when(sc.conf).thenReturn(conf)
+    val snapshots = new DeterministicExecutorPodsSnapshotsStore()
+    val submittedAt = Instant.parse("2026-01-01T00:00:00Z")
+    snapshots.clock.setTime(submittedAt.toEpochMilli)
+
+    var applicationExitCode: Option[Int] = None
+    val lifecycle = new ExecutorPodsLifecycleManager(
+      conf, kubernetesClient, snapshots, snapshots.clock) {
+      override private[k8s] def stopApplication(exitCode: Int): Unit = {
+        applicationExitCode = Some(exitCode)
+      }
+    }
+    // Mock pod builder since tests use pre-built Pod snapshots without a real K8s cluster.
+    val builder = mock(classOf[KubernetesExecutorBuilder])
+    val allocator = new ExecutorPodsAllocator(
+      conf, new SecurityManager(conf), builder, kubernetesClient, snapshots, snapshots.clock)
+    allocator.setExecutorPodsLifecycleManager(lifecycle)
+    val backend = new KubernetesClusterSchedulerBackend(
+      taskScheduler, sc, kubernetesClient, schedulerExecutorService, snapshots, allocator,
+      lifecycle, watchEvents, pollEvents)
+    when(podsWithNamespace.withField("status.phase", "Pending")).thenReturn(labeledPods)
+    when(labeledPods.withLabel(SPARK_APP_ID_LABEL, TEST_SPARK_APP_ID)).thenReturn(labeledPods)
+    when(labeledPods.withLabel(SPARK_ROLE_LABEL, SPARK_POD_EXECUTOR_ROLE)).thenReturn(labeledPods)
+    when(labeledPods.withLabelIn(SPARK_EXECUTOR_ID_LABEL, "1", "2")).thenReturn(labeledPods)
+
+    val ids = Seq(1L, 2L)
+    allocator.setTotalExpectedExecutors(Map(defaultProfile -> ids.size))
+    allocator.start(TEST_SPARK_APP_ID, backend)
+    lifecycle.start(backend)
+    snapshots.replaceSnapshot(ids.map { id =>
+      new PodBuilder(pendingExecutor(id)).editMetadata()
+        .withCreationTimestamp(submittedAt.toString).endMetadata().build()
+    })
+    snapshots.notifySubscribers()
+
+    snapshots.clock.advance(2000L)
+    allocator.setTotalExpectedExecutors(Map(defaultProfile -> 0))
+    snapshots.notifySubscribers()
+    verify(labeledPods).withLabelIn(SPARK_EXECUTOR_ID_LABEL, "1", "2")
+    verify(labeledPods).delete()
+
+    val endpoint = backend.createDriverEndpoint()
+    val podResources = ids.map { id =>
+      assert(allocator.isDeleted(id.toString))
+      // Mock RPC context and endpoint ref to simulate late executor registration over RPC.
+      val registration = mock(classOf[RpcCallContext])
+      endpoint.receiveAndReply(registration).apply(RegisterExecutor(
+        id.toString, mock(classOf[RpcEndpointRef]), "host", 1,
+        Map.empty, Map.empty, Map.empty, defaultProfile.id))
+      verify(registration).sendFailure(any[Throwable]())
+
+      val failedPod = failedExecutorWithoutDeletion(id)
+      // Mock K8s PodResource to observe cleanup deletion of the Failed pod.
+      val resource = mock(classOf[PodResource])
+      when(podsWithNamespace.withName(failedPod.getMetadata.getName)).thenReturn(resource)
+      when(resource.get()).thenReturn(failedPod)
+      snapshots.updatePod(failedPod)
+      resource
+    }
+    snapshots.notifySubscribers()
+
+    assert((lifecycle.getNumExecutorsFailed, applicationExitCode) === ((0, None)))
+    podResources.foreach(resource => verify(resource).delete())
+    ids.foreach { id =>
+      val captor = ArgumentCaptor.forClass(classOf[RemoveExecutor])
+      verify(driverEndpointRef, atLeastOnce()).send(captor.capture())
+      val removed = captor.getAllValues.asScala.find(_.executorId == id.toString)
+      assert(removed.isDefined)
+      assert(!removed.get.reason.asInstanceOf[ExecutorExited].exitCausedByApp)
+    }
+
+    // Genuine failures not triggered by cancellation still count and can stop the application.
+    Seq(3L, 4L).foreach(id => snapshots.updatePod(failedExecutorWithoutDeletion(id)))
+    snapshots.notifySubscribers()
+    assert((lifecycle.getNumExecutorsFailed, applicationExitCode) === ((2, Some(11))))
+  }
+
+  test("SPARK-62844: backend fallback marks deleted executors canceled even without " +
+    "allocator lifecycle hook") {
+    val conf = sparkConf.clone().set(MAX_EXECUTOR_FAILURES, 0)
+    when(sc.conf).thenReturn(conf)
+    val snapshots = new DeterministicExecutorPodsSnapshotsStore()
+    var applicationExitCode: Option[Int] = None
+    val lifecycle = new ExecutorPodsLifecycleManager(
+      conf, kubernetesClient, snapshots, snapshots.clock) {
+      override private[k8s] def stopApplication(exitCode: Int): Unit = {
+        applicationExitCode = Some(exitCode)
+      }
+    }
+    // Mock allocator returning isDeleted("1") without wiring setExecutorPodsLifecycleManager.
+    val customAllocator = mock(classOf[AbstractPodsAllocator])
+    when(customAllocator.isDeleted("1")).thenReturn(true)
+    val backend = new KubernetesClusterSchedulerBackend(
+      taskScheduler, sc, kubernetesClient, schedulerExecutorService, snapshots, customAllocator,
+      lifecycle, watchEvents, pollEvents)
+    lifecycle.start(backend)
+
+    // Mock RPC context and endpoint ref to simulate late registration rejection.
+    val registration = mock(classOf[RpcCallContext])
+    backend.createDriverEndpoint().receiveAndReply(registration).apply(RegisterExecutor(
+      "1", mock(classOf[RpcEndpointRef]), "host", 1,
+      Map.empty, Map.empty, Map.empty, defaultProfile.id))
+    verify(registration).sendFailure(any[Throwable]())
+
+    snapshots.updatePod(failedExecutorWithoutDeletion(1))
+    snapshots.notifySubscribers()
+    assert((lifecycle.getNumExecutorsFailed, applicationExitCode) === ((0, None)))
   }
 }

@@ -1188,4 +1188,42 @@ class ExecutorPodsAllocatorSuite extends SparkFunSuite with BeforeAndAfter {
     podsAllocator.unsetRecoveryMode()
     assert(newConf.get(KUBERNETES_ALLOCATION_RECOVERY_MODE_ENABLED).contains(true))
   }
+
+  test("SPARK-62844: deleting excess pods marks them canceled and preserves unseen deletions") {
+    when(podsWithNamespace.withField("status.phase", "Pending")).thenReturn(labeledPods)
+    when(labeledPods.withLabel(SPARK_APP_ID_LABEL, TEST_SPARK_APP_ID)).thenReturn(labeledPods)
+    when(labeledPods.withLabel(SPARK_ROLE_LABEL, SPARK_POD_EXECUTOR_ROLE)).thenReturn(labeledPods)
+    when(labeledPods.withLabelIn(meq(SPARK_EXECUTOR_ID_LABEL), any(classOf[Array[String]]): _*))
+      .thenReturn(labeledPods)
+
+    val startTime = Instant.now.toEpochMilli
+    waitForExecutorPodsClock.setTime(startTime)
+
+    // Create 2 executors; only executor 1 shows up in snapshots while executor 2 stays unseen.
+    podsAllocatorUnderTest.setTotalExpectedExecutors(Map(defaultProfile -> 2))
+    snapshotsStore.updatePod(pendingExecutor(1))
+    snapshotsStore.notifySubscribers()
+
+    waitForExecutorPodsClock.advance(executorIdleTimeout * 2)
+    podsAllocatorUnderTest.setTotalExpectedExecutors(Map(defaultProfile -> 0))
+    snapshotsStore.notifySubscribers()
+
+    val canceledCaptor = ArgumentCaptor.forClass(classOf[Iterable[Long]])
+    verify(lifecycleManager).markExecutorsCanceled(canceledCaptor.capture())
+    assert(canceledCaptor.getValue.toSet === Set(1L, 2L))
+    assert(podsAllocatorUnderTest.isDeleted("1"))
+    assert(podsAllocatorUnderTest.isDeleted("2"))
+
+    // An unrelated snapshot removing executor 1 must not drop unseen executor 2 before timeout.
+    snapshotsStore.updatePod(deletedExecutor(1))
+    snapshotsStore.removeDeletedExecutors()
+    snapshotsStore.notifySubscribers()
+    assert(!podsAllocatorUnderTest.isDeleted("1"))
+    assert(podsAllocatorUnderTest.isDeleted("2"))
+
+    // Once unseen executor 2 times out without ever appearing, it is cleaned up.
+    waitForExecutorPodsClock.advance(podCreationTimeout + 1)
+    snapshotsStore.notifySubscribers()
+    assert(!podsAllocatorUnderTest.isDeleted("2"))
+  }
 }
