@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.expressions
 import org.apache.spark.sql.catalyst.analysis.ExpressionBuilder
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, DataType, NumericType}
 
 /**
  * A window function of the INTERPOLATE family. It returns the value of its argument, and fills a
@@ -71,6 +71,23 @@ case class InterpolateBFill(child: Expression, order: Seq[Expression] = Nil)
 
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): InterpolateBFill =
+    copy(child = newChildren.head, order = newChildren.tail)
+}
+
+/**
+ * INTERPOLATE_LINEAR(expr) fills a NULL value with the value on the line between the values
+ * before and after it, in window order. The value is numeric.
+ */
+case class InterpolateLinear(child: Expression, order: Seq[Expression] = Nil)
+  extends InterpolateFunction with ExpectsInputTypes {
+  override def prettyName: String = "interpolate_linear"
+
+  override def inputTypes: Seq[AbstractDataType] = NumericType +: order.map(_ => AnyDataType)
+
+  override def withOrder(order: Seq[Expression]): InterpolateLinear = copy(order = order)
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[Expression]): InterpolateLinear =
     copy(child = newChildren.head, order = newChildren.tail)
 }
 
@@ -148,4 +165,35 @@ object InterpolateFFillExpressionBuilder extends InterpolateFunctionBuilder {
 // scalastyle:on line.size.limit line.contains.tab
 object InterpolateBFillExpressionBuilder extends InterpolateFunctionBuilder {
   override protected def create(child: Expression): Expression = InterpolateBFill(child)
+}
+
+// scalastyle:off line.size.limit line.contains.tab
+@ExpressionDescription(
+  usage = """
+    _FUNC_(expr) - Returns `expr` if it is not NULL. Otherwise returns the value at the row's
+      ORDER BY value on the straight line through the last non-NULL value before the row and the
+      first non-NULL value after it in the window order, or NULL if one of them is missing.
+      For integer and DECIMAL values the result is exact, rounded half away from zero to the type
+      of `expr`. FLOAT and DOUBLE values are computed in DOUBLE. The window must have exactly one
+      ORDER BY expression, of type TIMESTAMP, TIMESTAMP_NTZ or DATE, and no frame other than
+      ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, which it gets when none is
+      written. A row with a NULL ORDER BY value keeps its value and is not used to fill other
+      rows. When several rows share an ORDER BY value, it is not defined which of them a fill uses.
+  """,
+  arguments = """
+    Arguments:
+      * expr - a numeric expression.
+  """,
+  examples = """
+    Examples:
+      > SELECT ts, _FUNC_(v) OVER (ORDER BY ts) FROM VALUES (DATE'2026-01-01', 10), (DATE'2026-01-02', NULL), (DATE'2026-01-04', 40) tab(ts, v);
+       2026-01-01	10
+       2026-01-02	20
+       2026-01-04	40
+  """,
+  since = "4.5.0",
+  group = "window_funcs")
+// scalastyle:on line.size.limit line.contains.tab
+object InterpolateLinearExpressionBuilder extends InterpolateFunctionBuilder {
+  override protected def create(child: Expression): Expression = InterpolateLinear(child)
 }
