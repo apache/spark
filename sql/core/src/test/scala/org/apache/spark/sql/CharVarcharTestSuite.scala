@@ -4789,7 +4789,7 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
         checkAnswer(sql("SELECT s.c FROM vs WHERE id = 3"), Row("abcde"))
       }
 
-      // A view with type evolution evolves to the CHAR length of its query.
+      // A view with type evolution reads the CHAR length of its query and keeps the stored one.
       withView("ve") {
         sql("CREATE VIEW ve WITH SCHEMA TYPE EVOLUTION AS " +
           "SELECT id, c FROM t3 UNION ALL SELECT id, c FROM t5")
@@ -4800,13 +4800,11 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
             field.copy(metadata = CharVarcharUtils.withRawType(field.metadata, CharType(3)))
           case field => field
         })))
-        // The first query narrows the values to the length the view stores...
-        checkAnswer(sql("SELECT id FROM ve WHERE c = 'a'"), Seq(Row(1), Row(2)))
-        // ...and the view then stores the length of its query.
-        val evolved = catalog.getTableMetadata(TableIdentifier("ve")).schema("c")
-        assert(CharVarcharUtils.getRawType(evolved.metadata).contains(CharType(5)))
         checkColType(spark.table("ve").schema(1), CharType(5))
         checkAnswer(sql("SELECT id FROM ve WHERE c = 'a'"), Seq(Row(1), Row(2)))
+        checkAnswer(sql("SELECT id FROM ve WHERE c = 'abcde'"), Row(3))
+        val stored = catalog.getTableMetadata(TableIdentifier("ve")).schema("c")
+        assert(CharVarcharUtils.getRawType(stored.metadata).contains(CharType(3)))
       }
 
       // a view that casts a field of the struct to its stored type

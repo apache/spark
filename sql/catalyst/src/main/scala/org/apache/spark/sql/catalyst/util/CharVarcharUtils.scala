@@ -708,13 +708,6 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }.filterNot(_.fastEquals(expr))
   }
 
-  /** Whether the expression narrows a value with [[narrowCharToLength]]. */
-  def isNarrowing(e: Expression): Boolean = e.exists {
-    case s: StaticInvoke =>
-      s.functionName == CHAR_TYPE_NARROWING && s.staticObject == classOf[CharVarcharCodegenUtils]
-    case _ => false
-  }
-
   // The CHAR types of toType where fromType is longer, or with `padShorter` has another length,
   // and STRING elsewhere, with the field names of toType. None if they are not both CHAR types, or
   // structs and arrays of them, of one shape. Fields of other types must be the same.
