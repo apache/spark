@@ -50,12 +50,12 @@ import org.apache.spark.util.ArrayImplicits._
  *                             the last of `output`, see `StorageFilterPlanning.checkedColumn`.
  * @param perPartitionBloomFilter A per-partition runtime bloom filter the readers get as a storage
  *                                filter, see [[PerPartitionBloomFilter]]. The readers of each split
- *                                get it with the bloom filters of the partitions of
- *                                `bloomFilterAggregate` that report the split's partition key, ORed
- *                                into one. They get it ANDed with `storageFilters`. A split with no
- *                                bloom filter is not read, unless the partition keys cannot be
- *                                matched, see `perPartitionBloomFilterRDD`. The join above implies
- *                                the check, so nothing above the scan checks it.
+ *                                get it once for each bloom filter of the partitions of
+ *                                `bloomFilterAggregate` that report the split's partition key, with
+ *                                the copies ORed. They get it ANDed with `storageFilters`. A split
+ *                                with no bloom filter is not read, unless the partition keys cannot
+ *                                be matched, see `perPartitionBloomFilterRDD`. The join above
+ *                                implies the check, so nothing above the scan checks it.
  * @param bloomFilterAggregate The aggregate of the creation side of `perPartitionBloomFilter`, with
  *                             a bloom filter for each group of its partition transform. The only
  *                             child of the scan, set only with `perPartitionBloomFilter`.
@@ -209,8 +209,8 @@ case class BatchScanExec(
             sparkContext, filteredPartitions, readerFactory, supportsColumnar, customMetrics,
             checkedOutputWidth, aggregate.execute(), bloomPartitions,
             aggregate.output.indexWhere(_.exprId == filter.bloomFilter.exprId),
-            (storageFilterCondition.toSeq :+ filter.check).reduce(And),
-            filter.bloomFilter, scanOutput, longMetric("numSkippedSplits")))
+            storageFilterCondition, filter.check, filter.bloomFilter, scanOutput,
+            longMetric("numSkippedSplits")))
         case _ if filteredPartitions.isEmpty => None
         case _ =>
           logWarning("Reading a scan without its per-partition bloom filters, since the " +
