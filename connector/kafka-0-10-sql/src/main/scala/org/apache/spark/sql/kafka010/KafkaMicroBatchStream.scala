@@ -162,22 +162,27 @@ private[kafka010] class KafkaMicroBatchStream(
       val upperLimit = limits.find(_.isInstanceOf[ReadMaxRows]).map(_.asInstanceOf[ReadMaxRows])
 
       lowerLimit.flatMap { limit =>
-        // checking if we need to skip batch based on minOffsetPerTrigger criteria
-        val skipBatch = delayBatch(
-          limit.minRows, latestPartitionOffsets, startPartitionOffsets, limit.maxTriggerDelayMs)
-        if (skipBatch) {
-          logDebug(
-            s"Delaying batch as number of records available is less than minOffsetsPerTrigger")
-          Some(startPartitionOffsets)
-        } else {
-          None
+        if (isTriggerAvailableNow) {
+            None
         }
-      }.orElse {
-        // checking if we need to adjust a range of offsets based on maxOffsetPerTrigger criteria
-        upperLimit.map { limit =>
-          rateLimit(limit.maxRows(), startPartitionOffsets, latestPartitionOffsets)
-        }
-      }.getOrElse(latestPartitionOffsets)
+        else {
+            // checking if we need to skip batch based on minOffsetPerTrigger criteria
+            val skipBatch = delayBatch(
+              limit.minRows, latestPartitionOffsets, startPartitionOffsets, limit.maxTriggerDelayMs)
+            if (skipBatch) {
+              logDebug(
+                s"Delaying batch as number of records available is less than minOffsetsPerTrigger")
+              Some(startPartitionOffsets)
+            } else {
+              None
+            }
+          }
+        }.orElse {
+          // checking if we need to adjust a range of offsets based on maxOffsetPerTrigger criteria
+          upperLimit.map { limit =>
+            rateLimit(limit.maxRows(), startPartitionOffsets, latestPartitionOffsets)
+          }
+        }.getOrElse(latestPartitionOffsets)
     }
 
     Option(KafkaSourceOffset(offsets)).filterNot(_.partitionToOffsets.isEmpty).orNull
