@@ -69,17 +69,28 @@ private[connect] class FileTypeConnectOps(val ft: FileType) extends ConnectTypeO
       .build()
   }
 
-  // FILE has no literal syntax: values travel in the Arrow payload, not as literals.
+  // FILE has no literal syntax: values travel in the Arrow payload, not as literals. A null
+  // (or None) is not a FILE value, though, so it stays a typed null literal, as it is for the
+  // types without literal support, e.g. when the server sends back an observed metric.
   override def toLiteralProto(
       value: Any,
       builder: proto.Expression.Literal.Builder): proto.Expression.Literal.Builder =
-    throw FileTypeConnectOps.unsupportedLiteral()
+    toLiteral(value, builder)
 
   override def toLiteralProtoWithType(
       value: Any,
       dt: DataType,
       builder: proto.Expression.Literal.Builder): proto.Expression.Literal.Builder =
-    throw FileTypeConnectOps.unsupportedLiteral()
+    toLiteral(value, builder)
+
+  private def toLiteral(
+      value: Any,
+      builder: proto.Expression.Literal.Builder): proto.Expression.Literal.Builder =
+    value match {
+      case null | None => builder.setNull(toConnectProtoType)
+      case Some(v) => toLiteral(v, builder)
+      case _ => throw FileTypeConnectOps.unsupportedLiteral()
+    }
 
   override def getScalaConverter: proto.Expression.Literal => Any =
     _ => throw FileTypeConnectOps.unsupportedLiteral()

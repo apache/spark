@@ -1629,7 +1629,7 @@ class ArrowConvertersSuite extends SharedSparkSession {
     val (rows, outputType) =
       ArrowConverters.fromBatchWithSchemaIterator(Iterator(batch), TaskContext.empty())
     assert(rows.isEmpty)
-    assert(outputType === schema || outputType == null)
+    assert(outputType === schema)
   }
 
   test("roundtrip empty arrow batches") {

@@ -35,7 +35,8 @@ class FileBean extends Serializable {
  */
 class FileTypeClientE2ESuite extends QueryTest with RemoteSparkSession {
 
-  private val f1 = new FileRef("s3://bucket/dir/doc.pdf", 10L, 2048L, "application/pdf", "MD5:abc")
+  private val f1 =
+    new FileRef("s3://bucket/dir/doc.pdf", 10L, 2048L, "application/pdf", "MD5:abc")
   private val f2 = new FileRef("/data/b.txt", null, null, null, null)
 
   // The server process may not see Utils.isTesting, so the flag is set explicitly.
@@ -103,11 +104,12 @@ class FileTypeClientE2ESuite extends QueryTest with RemoteSparkSession {
   test("FILE values of the server are collected with their mode and fields") {
     val struct = "named_struct('uri', 's3://bucket/dir/doc.pdf', 'offset', 10L, " +
       "'size', 2048L, 'content_type', 'application/pdf', 'checksum', 'MD5:abc')"
-    val df = sql(s"SELECT 1 AS id, CAST($struct AS FILE) AS f UNION ALL " +
-      "SELECT 2, CAST(named_struct('uri', '/data/b.txt', 'offset', CAST(NULL AS BIGINT), " +
-      "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
-      "'checksum', CAST(NULL AS STRING)) AS FILE) UNION ALL " +
-      "SELECT 3, CAST(NULL AS FILE)")
+    val df = sql(
+      s"SELECT 1 AS id, CAST($struct AS FILE) AS f UNION ALL " +
+        "SELECT 2, CAST(named_struct('uri', '/data/b.txt', 'offset', CAST(NULL AS BIGINT), " +
+        "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
+        "'checksum', CAST(NULL AS STRING)) AS FILE) UNION ALL " +
+        "SELECT 3, CAST(NULL AS FILE)")
     assert(df.schema("f").dataType === FileType())
     checkAnswer(df.orderBy("id"), Seq(Row(1, f1), Row(2, f2), Row(3, null)))
     checkAnswer(
@@ -118,9 +120,10 @@ class FileTypeClientE2ESuite extends QueryTest with RemoteSparkSession {
   test("a FILE EXTERNAL column of a table keeps its mode") {
     withTable("testcat.t") {
       sql("CREATE TABLE testcat.t (id INT, f FILE EXTERNAL)")
-      sql("INSERT INTO testcat.t SELECT 1, CAST(named_struct('uri', '/data/b.txt', " +
-        "'offset', CAST(NULL AS BIGINT), 'size', CAST(NULL AS BIGINT), " +
-        "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE)")
+      sql(
+        "INSERT INTO testcat.t SELECT 1, CAST(named_struct('uri', '/data/b.txt', " +
+          "'offset', CAST(NULL AS BIGINT), 'size', CAST(NULL AS BIGINT), " +
+          "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE)")
       val df = spark.table("testcat.t")
       assert(df.schema("f").dataType === FileType.external)
       checkAnswer(df, Row(1, f2))
@@ -189,19 +192,35 @@ class FileTypeClientE2ESuite extends QueryTest with RemoteSparkSession {
     withSQLConf("spark.sql.session.localRelationCacheThreshold" -> "0") {
       checkFlagOff(spark.createDataFrame(Seq(Row(f1)).asJava, schema).collect())
     }
-    val query = "SELECT CAST(named_struct('uri', 'a', 'offset', CAST(NULL AS BIGINT), " +
-      "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
-      "'checksum', CAST(NULL AS STRING)) AS FILE) AS f"
     // The data is accepted again with the flag.
     assert(Seq(f1).toDS().collect().toSeq === Seq(f1))
-    assert(
-      sql(query).collect().map(_.getFile(0)).toSeq ===
-        Seq(new FileRef("a", null, null, null, null)))
+
+    // A FILE result needs the flag too. The query cannot use FILE syntax, as the parser rejects
+    // it without the flag, so read a table whose FILE value was stored with the flag on.
+    withTable("testcat.file_flag") {
+      sql("CREATE TABLE testcat.file_flag (f FILE EXTERNAL)")
+      sql(
+        "INSERT INTO testcat.file_flag SELECT CAST(named_struct('uri', '/data/b.txt', " +
+          "'offset', CAST(NULL AS BIGINT), 'size', CAST(NULL AS BIGINT), " +
+          "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE)")
+      checkFlagOff(spark.table("testcat.file_flag").collect())
+      assert(spark.table("testcat.file_flag").collect().map(_.getFile(0)).toSeq === Seq(f2))
+    }
+  }
+
+  test("a null FILE can be observed as a metric") {
+    // The server sends an observed metric back as a literal: a null FILE stays a typed null.
+    val observation = Observation("file_metric")
+    val df = sql("SELECT 1 AS id, CAST(NULL AS FILE) AS f")
+      .observe(observation, functions.first("f").as("first_file"))
+    assert(df.select("id").count() === 1L)
+    val metrics = observation.get
+    assert(metrics.size === 1)
+    assert(metrics("first_file") == null)
   }
 
   test("a FILE literal is not supported") {
-    intercept[UnsupportedOperationException](
-      spark.range(1).select(functions.lit(f1)).collect())
+    intercept[UnsupportedOperationException](spark.range(1).select(functions.lit(f1)).collect())
     // The session is still usable.
     assert(spark.range(1).count() === 1L)
   }
