@@ -630,6 +630,33 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("DataFrame stat.freqItems rejects a FILE at any depth") {
+    val structOfFile = StructType(Seq(
+      StructField("a", IntegerType, nullable = false), StructField("f", FileType.external)))
+    withBothAnalyzers {
+      Seq(
+        ("f", externalFile, FileType.external),
+        ("s", s"SELECT named_struct('a', 1, 'f', f) AS s FROM ($externalFile)", structOfFile)
+      ).foreach { case (column, source, dataType) =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.sql(source).stat.freqItems(Seq(column)).queryExecution.assertAnalyzed()
+          },
+          condition = "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE",
+          sqlState = Some("42K09"),
+          parameters = Map(
+            "sqlExpr" -> s""""collect_frequent_items($column)"""",
+            "functionName" -> "`collect_frequent_items`",
+            "dataType" -> org.apache.spark.sql.errors.DataTypeErrors.toSQLType(dataType)),
+          queryContext = Array(ExpectedContext(
+            fragment = "freqItems", callSitePattern = getCurrentClassCallSitePattern)))
+      }
+      // A column that holds no FILE is accepted.
+      spark.sql(s"SELECT f.uri AS uri FROM ($externalFile)").stat.freqItems(Seq("uri"))
+        .queryExecution.assertAnalyzed()
+    }
+  }
+
   test("pandas_mode rejects a FILE") {
     withBothAnalyzers {
       checkError(

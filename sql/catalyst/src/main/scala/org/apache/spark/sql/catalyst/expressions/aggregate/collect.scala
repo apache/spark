@@ -1064,10 +1064,14 @@ case class ListAgg(
 
 /**
  * FILE defines no equality, so the aggregates that deduplicate their input by value (collect_set,
- * collect_union, mode, pandas_mode and any DISTINCT aggregate) and the ones that hash it
- * (approx_count_distinct) reject it. Otherwise they would compare or hash the whole underlying
- * row, including the storage context, so two references to the same file could count as different
- * values.
+ * collect_union, mode, pandas_mode, the aggregate behind `df.stat.freqItems` and any DISTINCT
+ * aggregate) and the ones that hash it (approx_count_distinct) reject it. Deduplicating a FILE by
+ * value would compare its whole physical row (uri, offset, size, content_type, checksum and
+ * inline), so two references to the same file could count as different values. Hashing a non-null
+ * FILE already fails at run time with UNSUPPORTED_DATATYPE, so where the plan hashes the value, as
+ * approx_count_distinct does and a DISTINCT aggregate does when it shuffles by the value, the
+ * check moves that failure to analysis and also rejects all-null input, over which these
+ * aggregates used to run (approx_count_distinct returned 0).
  */
 private[sql] object FileTypeDeduplicatingAggregates {
   def rejects(inputType: DataType): Boolean =
