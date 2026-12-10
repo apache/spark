@@ -36,8 +36,10 @@ class DetermineModulesForFilesTests(unittest.TestCase):
         cases = {
             ".github/workflows/stale.yml": {modules.lint_workflows},
             ".github/workflows/build_and_test.yml": {modules.build, modules.lint_workflows},
+            ".github/workflows/build_main.yml": {modules.build, modules.lint_workflows},
             ".github/actions/setup-build-env/action.yml": {modules.build, modules.lint_workflows},
             "dev/lint-workflows": {modules.lint_workflows},
+            ".github/labeler.yml": set(),
             ".github/workflows/images/workflow-enable-button.png": set(),
         }
         with mock.patch.dict(os.environ, {}, clear=True):

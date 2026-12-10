@@ -60,7 +60,8 @@ ignored_file_patterns = (
     ".ignore",
     # GitHub Pages.
     ".nojekyll",
-    # Images used in GitHub workflow checks.
+    # GitHub metadata and workflow assets not checked by lint-workflows.
+    "/.github/labeler.yml",
     "/.github/workflows/images/",
     # Linters, formatters, and their configs. These are typically triggered by
     # the `precondition` job regardless of modifications to these files.
@@ -1975,7 +1976,8 @@ lint_workflows = Module(
     dependencies=[],
     source_file_regexes=[
         # Broader than the lint targets so workflow docs, scripts, and tests do not fall through
-        # to the root module. README.md and images/ stay ignored above.
+        # to the root module. README.md and images/ stay ignored above. actionlint only checks
+        # composite actions through the workflows that call them.
         r"\.github/workflows/",
         r"\.github/actions/",
         r"dev/lint-workflows$",

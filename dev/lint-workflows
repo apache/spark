@@ -35,15 +35,22 @@ fi
 
 cd "$SPARK_ROOT_DIR"
 
+echo "+ actionlint -version"
+actionlint -version
+
 # Disable optional shellcheck/pyflakes integrations so results are identical
 # whether or not those tools happen to be installed locally.
 echo "+ actionlint -shellcheck= -pyflakes=${*:+ $*}"
 actionlint -shellcheck= -pyflakes= "$@"
 
-shopt -s nullglob
-js_files=(.github/workflows/*.js)
-test_files=(.github/workflows/*.test.js)
-shopt -u nullglob
+js_files=()
+test_files=()
+while IFS= read -r f; do js_files+=("$f"); done < <(
+  find .github/workflows .github/actions -type f -name '*.js' | sort
+)
+while IFS= read -r f; do test_files+=("$f"); done < <(
+  find .github/workflows .github/actions -type f -name '*.test.js' | sort
+)
 
 if [ "${#js_files[@]}" -gt 0 ]; then
   if ! command -v node > /dev/null 2>&1; then
