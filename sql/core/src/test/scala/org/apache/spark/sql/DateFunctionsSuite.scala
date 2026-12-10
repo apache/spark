@@ -514,6 +514,30 @@ class DateFunctionsSuite extends SharedSparkSession {
         parameters = Map("operation" -> "add 2147483647 days to DATE '2020-01-01'"),
         context = ExpectedContext(
           fragment = "date_add", callSitePattern = getCurrentClassCallSitePattern))
+      // Constant folding evaluates these literal-only queries without generated code.
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT date_add(DATE'2020-01-01', 2147483647)").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 2147483647 days to DATE '2020-01-01'"),
+        context = ExpectedContext(
+          fragment = "date_add(DATE'2020-01-01', 2147483647)", start = 7, stop = 44))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT date_sub(DATE'1900-01-01', 2147483647)").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract 2147483647 days from DATE '1900-01-01'"),
+        context = ExpectedContext(
+          fragment = "date_sub(DATE'1900-01-01', 2147483647)", start = 7, stop = 44))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT DATE'+5881580-07-11' + 1").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 1 days to DATE '+5881580-07-11'"),
+        context = ExpectedContext(fragment = "DATE'+5881580-07-11' + 1", start = 7, stop = 30))
       checkAnswer(
         sql("SELECT try_add(hi, 1), try_subtract(lo, INTERVAL '1' DAY) " +
           "FROM VALUES (DATE'+5881580-07-11', DATE'-5877641-06-23') AS t(hi, lo)"),
