@@ -598,6 +598,32 @@ object WholeStageCodegenExec {
     numOfNestedFields(dataType) > conf.wholeStageMaxNumFields
   }
 
+  /** Whether `CollapseCodegenStages` generates the code of `e`, see `supportCodegen` there. */
+  private[execution] def supportCodegen(e: Expression, evaluated: Boolean): Boolean = e match {
+    case e: LeafExpression => true
+    // CodegenFallback requires the input to be an InternalRow
+    case e: CodegenFallback => false
+    // A partition transform generates the code of its function call, which is not a child.
+    case t: TransformExpression =>
+      !evaluated || (t.evaluableFunction.isDefined && !t.fallsBackToEval)
+    case _ => true
+  }
+
+  /**
+   * Whether `CollapseCodegenStages` compiles an operator that supports whole-stage codegen into a
+   * stage when the operator evaluates `expressions` and its output and each of its children have
+   * the types of `schemas`, so that a planner can tell before it builds the operator. A stage can
+   * still fall back to the interpreted operators when its code fails to compile or is too big.
+   */
+  private[sql] def compiles(
+      conf: SQLConf,
+      expressions: Seq[Expression],
+      schemas: Seq[DataType]): Boolean = {
+    conf.wholeStageEnabled && conf.codegenFactoryMode != CodegenObjectFactoryMode.NO_CODEGEN &&
+      !expressions.exists(_.exists(e => !supportCodegen(e, evaluated = true))) &&
+      !schemas.exists(isTooManyFields(conf, _))
+  }
+
   // The whole-stage codegen generates Java code on the driver side and sends it to the Executors
   // for compilation and execution. The whole-stage codegen can bring significant performance
   // improvements with large dataset in distributed environments. However, in the test environment,
@@ -1198,23 +1224,13 @@ case class CollapseCodegenStages(
     codegenStageCounter: AtomicInteger = new AtomicInteger(0))
   extends Rule[SparkPlan] {
 
-  private def supportCodegen(e: Expression, evaluated: Boolean): Boolean = e match {
-    case e: LeafExpression => true
-    // CodegenFallback requires the input to be an InternalRow
-    case e: CodegenFallback => false
-    // A partition transform generates the code of its function call, which is not a child.
-    case t: TransformExpression =>
-      !evaluated || (t.evaluableFunction.isDefined && !t.fallsBackToEval)
-    case _ => true
-  }
-
   private def supportCodegen(plan: SparkPlan): Boolean = plan match {
     case plan: CodegenSupport if plan.supportCodegen =>
       // A node does not evaluate the partitioning it reports, such as the one an `RDDScanExec`
       // holds. So the check skips a partition transform there.
       val willFallback = plan.expressions.exists { e =>
         val evaluated = !e.isInstanceOf[Partitioning]
-        e.exists(child => !supportCodegen(child, evaluated))
+        e.exists(child => !WholeStageCodegenExec.supportCodegen(child, evaluated))
       }
       // the generated code will be huge if there are too many columns
       val hasTooManyOutputFields =
@@ -1248,6 +1264,10 @@ case class CollapseCodegenStages(
       case b: BinByExec =>
         // The child of BinBy should do codegen separately.
         b.withNewChildren(b.children.map(
+          child => InputAdapter(insertWholeStageCodegen(child))))
+      case g: GenerateExec if g.startsCodegenStage =>
+        // The child of an UNNEST Generate should do codegen separately.
+        g.withNewChildren(g.children.map(
           child => InputAdapter(insertWholeStageCodegen(child))))
       case p => p.withNewChildren(p.children.map(insertInputAdapter))
     }

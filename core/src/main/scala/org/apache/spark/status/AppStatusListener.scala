@@ -1118,10 +1118,14 @@ private[spark] class AppStatusListener(
     val now = System.nanoTime()
     val executorId = event.blockUpdatedInfo.blockManagerId.executorId
 
-    // Whether values are being added to or removed from the existing accounting.
+    // Whether values are being added to or removed from the existing accounting. A removed
+    // block is reported with replication 0, which makes its storage level invalid but keeps
+    // its memory and disk flags.
     val storageLevel = event.blockUpdatedInfo.storageLevel
-    val diskDelta = event.blockUpdatedInfo.diskSize * (if (storageLevel.useDisk) 1 else -1)
-    val memoryDelta = event.blockUpdatedInfo.memSize * (if (storageLevel.useMemory) 1 else -1)
+    val diskDelta = event.blockUpdatedInfo.diskSize *
+      (if (storageLevel.isValid && storageLevel.useDisk) 1 else -1)
+    val memoryDelta = event.blockUpdatedInfo.memSize *
+      (if (storageLevel.isValid && storageLevel.useMemory) 1 else -1)
 
     // We need information about the executor to update some memory accounting values in the
     // RDD info, so read that beforehand.
@@ -1136,7 +1140,12 @@ private[spark] class AppStatusListener(
 
     // Update the block entry in the RDD info, keeping track of the deltas above so that we
     // can update the executor information too.
-    liveRDDs.get(block.rddId).foreach { rdd =>
+    liveRDDs.get(block.rddId).filter { rdd =>
+      // BlockManager also reports a block as removed when storing it fails, even if the
+      // executor does not have the block.
+      storageLevel.isValid ||
+        rdd.getPartitions().get(block.name).exists(_.executors.contains(executorId))
+    }.foreach { rdd =>
       val partition = rdd.partition(block.name)
 
       val executors = if (storageLevel.isValid) {
@@ -1244,9 +1253,13 @@ private[spark] class AppStatusListener(
       val now = System.nanoTime()
       val storageLevel = event.blockUpdatedInfo.storageLevel
 
-      // Whether values are being added to or removed from the existing accounting.
-      val diskDelta = event.blockUpdatedInfo.diskSize * (if (storageLevel.useDisk) 1 else -1)
-      val memoryDelta = event.blockUpdatedInfo.memSize * (if (storageLevel.useMemory) 1 else -1)
+      // Whether values are being added to or removed from the existing accounting. A removed
+      // block is reported with replication 0, which makes its storage level invalid but keeps
+      // its memory and disk flags.
+      val diskDelta = event.blockUpdatedInfo.diskSize *
+        (if (storageLevel.isValid && storageLevel.useDisk) 1 else -1)
+      val memoryDelta = event.blockUpdatedInfo.memSize *
+        (if (storageLevel.isValid && storageLevel.useMemory) 1 else -1)
 
       updateExecutorMemoryDiskInfo(exec, storageLevel, memoryDelta, diskDelta)
       maybeUpdate(exec, now)
