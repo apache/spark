@@ -187,6 +187,8 @@ abstract class KafkaSourceTest extends StreamTest with SharedSparkSession with K
 
 abstract class KafkaMicroBatchSourceSuiteBase extends KafkaSourceSuiteBase with Matchers {
 
+  override val brokerProps = Map("auto.create.topics.enable" -> "false")
+
   import testImplicits._
 
   private def waitUntilBatchProcessed(clock: StreamManualClock) = AssertOnQuery { q =>
@@ -1064,7 +1066,7 @@ abstract class KafkaMicroBatchSourceSuiteBase extends KafkaSourceSuiteBase with 
   test("KafkaSource with watermark") {
     val now = System.currentTimeMillis()
     val topic = newTopic()
-    testUtils.createTopic(newTopic(), partitions = 1)
+    testUtils.createTopic(topic, partitions = 1)
     testUtils.sendMessages(topic, Array(1).map(_.toString))
 
     val kafka = spark
@@ -2676,7 +2678,7 @@ abstract class KafkaSourceSuiteBase extends KafkaSourceTest {
   test("Kafka column types") {
     val now = System.currentTimeMillis()
     val topic = newTopic()
-    testUtils.createTopic(newTopic(), partitions = 1)
+    testUtils.createTopic(topic, partitions = 1)
     testUtils.sendMessage(
       new RecordBuilder(topic, "1")
         .headers(Seq(("a", "b".getBytes(UTF_8)), ("c", "d".getBytes(UTF_8)))).build()
