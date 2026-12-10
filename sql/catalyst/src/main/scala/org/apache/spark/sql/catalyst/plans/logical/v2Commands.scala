@@ -2343,7 +2343,7 @@ case class TableSpec(
 case class CreateVariable(
     names: Seq[LogicalPlan],
     defaultExpr: DefaultValueExpression,
-    replace: Boolean) extends Command with SupportsSubquery {
+    replace: Boolean) extends EvaluatesOwnExpressions with SupportsSubquery {
   override def children: Seq[LogicalPlan] = names
   override def withNewChildrenInternal(newChildren: IndexedSeq[LogicalPlan]): LogicalPlan = {
     assert(newChildren.size == names.size, "Incorrect number of children")
