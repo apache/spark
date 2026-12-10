@@ -36,7 +36,7 @@ import org.scalactic.source.Position
 import org.scalatest.PrivateMethodTester
 import org.scalatest.Tag
 
-import org.apache.spark.{SparkConf, SparkException, SparkFunSuite, SparkIllegalArgumentException, TaskContext, TaskContextImpl}
+import org.apache.spark.{BarrierTaskContext, SparkConf, SparkException, SparkFunSuite, SparkIllegalArgumentException, TaskContext, TaskContextImpl}
 import org.apache.spark.internal.Logging
 import org.apache.spark.io.CompressionCodec
 import org.apache.spark.sql.QueryTest
@@ -5412,6 +5412,46 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
     }
   }
 
+  /**
+   * A `BarrierTaskContext` and the `TaskContextImpl` it wraps, which the caller completes. As in
+   * a barrier task, `TaskContext.get()` is to return the former, while completion listeners are
+   * called with the latter.
+   */
+  private def newBarrierTaskContext(): (BarrierTaskContext, TaskContextImpl) = {
+    // Constructing a BarrierTaskContext looks up the driver's barrier coordinator, which the
+    // scheduler registers when the first barrier stage runs.
+    spark.sparkContext.parallelize(Seq(1), 1).barrier().mapPartitions(it => it).collect()
+    val inner = TaskContext.empty()
+    (new BarrierTaskContext(inner), inner)
+  }
+
+  test("a barrier task closes its open scans and stops being tracked when it completes") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        db.put("ab", "value")
+        withScanTracking(db) { tracking =>
+          val (barrierContext, taskContext) = newBarrierTaskContext()
+          try {
+            TaskContext.withTaskContext(barrierContext) {
+              assert(db.prefixScan("a".getBytes).hasNext)
+              assert(db.rangeScan(Some("a".getBytes), Some("b".getBytes)).hasNext)
+            }
+            assert(db.numTrackedScans(barrierContext) === Some(2))
+            taskContext.markTaskCompleted(None)
+            assert(tracking.closeCounts.toList === List(1, 1))
+            assert(tracking.readOptions.forall(!_.isOwningHandle))
+            assert(tracking.upperBounds.toList.flatten.forall(!ownsHandle(_)))
+            assert(db.numTrackedScans(barrierContext) === None)
+            assert(db.numTrackedScans(taskContext) === None)
+          } finally {
+            taskContext.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
   test("scan cleanup is scoped to the owning task") {
     withTempDir { dir =>
       withDB(dir.getCanonicalPath) { db =>
@@ -5475,6 +5515,7 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
               assert(error.getMessage.contains("scan close failure"))
               assert(tracking.iterators.forall(!_.isOwningHandle))
               assert(tracking.readOptions.forall(!_.isOwningHandle))
+              assert(db.numTrackedScans(taskContext) === None)
               prefix.closeIfNeeded()
               range.closeIfNeeded()
               assert(tracking.closeCounts.toList == List(1, 1))
@@ -5532,12 +5573,20 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
     provider.getStore(1)
   }
 
-  test("scan cleanup precedes release of a later store lease") {
+  gridTest("scan cleanup precedes release of a later store lease")(
+      Seq("TaskContextImpl", "BarrierTaskContext")) { contextKind =>
     withTempDir { dir =>
       val provider = newLeaseTestProvider(dir)
-      val taskContext = TaskContext.empty()
+      // Listeners are added to `context` and called with `taskContext`, which is the same object
+      // unless `context` is a barrier task's context.
+      val (context, taskContext) = if (contextKind == "BarrierTaskContext") {
+        newBarrierTaskContext()
+      } else {
+        val impl = TaskContext.empty()
+        (impl, impl)
+      }
       try {
-        takeSecondLease(provider, taskContext)
+        takeSecondLease(provider, context)
         // The lease listener aborts the uncommitted second lease, which rolls the db back to no
         // loaded version: a scan closed before that still sees version 1 loaded.
         var loadedVersionAtScanClose: Option[Long] = None
@@ -5546,13 +5595,14 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
             provider.rocksDB.invokePrivate(PrivateMethod[Long](Symbol("loadedVersion"))()))
         }) { tracking =>
           try {
-            TaskContext.withTaskContext(taskContext) {
+            TaskContext.withTaskContext(context) {
               assert(provider.rocksDB.rangeScan(None, None).hasNext)
             }
             taskContext.markTaskCompleted(None)
             assert(tracking.closeCounts.toList == List(1))
             assert(tracking.readOptions.forall(!_.isOwningHandle))
             assert(loadedVersionAtScanClose === Some(1L))
+            assert(provider.rocksDB.numTrackedScans(context) === None)
           } finally {
             taskContext.markTaskCompleted(None)
           }
@@ -5677,12 +5727,16 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
                   Some(scan)
                 }
               }
-              // Exhausted scans are closed at once; partially consumed ones stay open.
+              // Exhausted scans are closed at once; partially consumed ones stay open. Only the
+              // open ones stay tracked.
               assert(tracking.iterators.count(_.isOwningHandle) === 500)
+              assert(db.numTrackedScans(taskContext) === Some(500))
               openScans.take(100).foreach(_.closeIfNeeded())
               assert(tracking.iterators.count(_.isOwningHandle) === 400)
+              assert(db.numTrackedScans(taskContext) === Some(400))
             }
             taskContext.markTaskCompleted(None)
+            assert(db.numTrackedScans(taskContext) === None)
             assert(tracking.iterators.size === 1000)
             assert(tracking.closeCounts.forall(_ == 1))
             assert(tracking.readOptions.forall(!_.isOwningHandle))

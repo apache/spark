@@ -198,8 +198,11 @@ class RocksDB(
 
   private val byteArrayPair = new ByteArrayPair()
   // The open prefix and range scans of each task, which one completion listener per task closes.
-  // A scan leaves its task's set when it is closed; a task stays a key until it completes, so its
-  // listener is registered once. Guarded by itself.
+  // A scan leaves its task's set when it is closed. Every task that opens a scan on this instance,
+  // even a single one, stays a key until it completes, so its listener is registered once. Keyed
+  // by `TaskContext.get()` at scan open, which in a barrier task is the `BarrierTaskContext`, not
+  // the `TaskContextImpl` that completion listeners receive. Scans opened on a thread without a
+  // task are not tracked. Guarded by itself.
   private val scanIterators = mutable.HashMap.empty[TaskContext, mutable.Set[ScanIterator]]
   private val commitLatencyMs = new mutable.HashMap[String, Long]()
 
@@ -1766,7 +1769,10 @@ class RocksDB(
         first
       }
       if (firstScan) {
-        taskContext.addTaskCompletionListener[Unit](completeTaskScans)
+        // Use the context the scans are keyed by, not the listener's argument: a barrier task's
+        // `BarrierTaskContext` passes its listeners to the `TaskContextImpl` it wraps, which
+        // calls them with itself.
+        taskContext.addTaskCompletionListener[Unit](_ => completeTaskScans(taskContext))
       }
     }
     scan
@@ -1813,6 +1819,12 @@ class RocksDB(
     }
     failure.foreach(error => throw error)
   }
+
+  /** Number of open scans tracked for `taskContext`, or None if the task is not tracked. */
+  private[state] def numTrackedScans(taskContext: TaskContext): Option[Int] =
+    scanIterators.synchronized {
+      scanIterators.get(taskContext).map(_.size)
+    }
 
   /** Closes the open scans of every task, e.g. before the native db is closed. */
   private def closeAllScanIterators(): Unit = scanIterators.synchronized {
@@ -2457,6 +2469,10 @@ class RocksDB(
   private def closeDB(ignoreException: Boolean = true): Unit = {
     // Close the open prefix and range scans first: their native iterators must not outlive the
     // db. A failure to close one does not keep the db open.
+    // TODO: Scans opened on a thread without a task, full-DB iterators from iterator() and
+    // reusable iterators from reusableIterator() are not tracked, so they are not closed here;
+    // one still open when the db closes outlives it until it is closed, which its task's
+    // completion listener does when it was opened in a task.
     val scanCloseFailure = try {
       closeAllScanIterators()
       None

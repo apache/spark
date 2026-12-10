@@ -173,9 +173,16 @@ private[sql] class RocksDBStateStoreProvider
     }
 
     Option(TaskContext.get()).foreach { ctxt =>
-      // The open scans of the task are closed before the lease is released.
-      ctxt.addTaskCompletionListener[Unit](ctx => Utils.tryWithSafeFinally {
-        rocksDB.closeScanIterators(ctx)
+      // Before it aborts or releases a store the task left in use, the listener closes the
+      // task's open scans: the task's scan cleanup listener may have been registered during an
+      // earlier lease and, as listeners run in reverse order of registration, would run after
+      // this release. This costs one lookup under the scan tracker's lock per lease release,
+      // also in tasks without scans. A store the task committed, released or aborted gave up its
+      // lease earlier; its scans close at task completion, or when the native db is closed.
+      // Uses `ctxt`, which the scans are keyed by: in a barrier task the listener's argument is
+      // the `TaskContextImpl` that `ctxt` wraps.
+      ctxt.addTaskCompletionListener[Unit](_ => Utils.tryWithSafeFinally {
+        rocksDB.closeScanIterators(ctxt)
       } {
         try {
           if (state == UPDATING) {
