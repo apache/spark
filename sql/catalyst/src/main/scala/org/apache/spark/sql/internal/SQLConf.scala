@@ -9197,6 +9197,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT =
+    buildConf("spark.sql.legacy.emptyV2WriteCommandOutput")
+      .internal()
+      .doc("When true, Data Source V2 INSERT, INSERT OVERWRITE, CREATE TABLE AS SELECT, " +
+        "REPLACE TABLE AS SELECT, DELETE, UPDATE and MERGE return no rows, as before, instead " +
+        "of a row with the number of rows they affected.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_INTERVAL_ENABLED = buildConf("spark.sql.legacy.interval.enabled")
     .internal()
     .doc("When set to true, Spark SQL uses the mixed legacy interval type `CalendarIntervalType` " +
