@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.catalyst.expressions.json
 
-import java.io.{ByteArrayOutputStream, CharArrayWriter, StringWriter}
+import java.io.{ByteArrayOutputStream, CharArrayWriter, StringWriter, Writer}
 
 import scala.collection.mutable
 import scala.util.parsing.combinator.RegexParsers
@@ -30,7 +30,10 @@ import org.apache.spark.sql.catalyst.expressions.{ExprUtils, GenericInternalRow,
 import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JacksonGenerator, JacksonParser, JsonInferSchema, JSONOptions}
 import org.apache.spark.sql.catalyst.util.{ArrayData, FailFastMode, FailureSafeParser, MapData, PermissiveMode}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructField, StructType, VariantType}
+import org.apache.spark.types.variant.ChunkedUtf8Writer
+import org.apache.spark.unsafe.array.ByteArrayMethods
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 import org.apache.spark.util.Utils
 
@@ -167,56 +170,229 @@ case class JsonToStructsEvaluator(
   }
 }
 
-case class StructsToJsonEvaluator(
-    options: Map[String, String],
-    inputSchema: DataType,
-    timeZoneId: Option[String]) {
+/**
+ * A `CharArrayWriter` that keeps a buffer over 32768 chars only while consecutive texts need it,
+ * going back to 32768 chars after a `reset` that drops a text that fits, and fails with
+ * `JSON_TEXT_SIZE_LIMIT_EXCEEDED` instead of an `OutOfMemoryError` (or, on some JDKs, a
+ * `NegativeArraySizeException`) when its text would not fit where it goes: past `maxChars` chars
+ * while writing (by default the largest array the JVM allocates), past `maxUtf16Chars` chars when
+ * `toCheckedString` returns text with a char above U+00FF, or past `maxUtf8Bytes` bytes of UTF-8
+ * in `toCheckedUTF8String`. Tests pass small limits.
+ */
+private[sql] class BoundedCharArrayWriter(
+    maxChars: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
+    maxUtf8Bytes: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
+    maxUtf16Chars: Int = BoundedCharArrayWriter.MaxUtf16Chars)
+  extends CharArrayWriter(BoundedCharArrayWriter.InitialChars) {
+  import BoundedCharArrayWriter.RetainedChars
 
-  @transient
-  private lazy val writer = new CharArrayWriter()
-
-  @transient
-  private lazy val gen = new JacksonGenerator(
-    inputSchema, writer, new JSONOptions(options, timeZoneId.get))
-
-  // This converts rows to the JSON output (as a Java String) according to the given schema.
-  @transient
-  private lazy val converter: Any => String = {
-    def getAndReset(): String = {
-      gen.flush()
-      val json = writer.toString
-      writer.reset()
-      json
-    }
-
-    inputSchema match {
-      case _: StructType =>
-        (row: Any) =>
-          gen.write(row.asInstanceOf[InternalRow])
-          getAndReset()
-      case _: ArrayType =>
-        (arr: Any) =>
-          gen.write(arr.asInstanceOf[ArrayData])
-          getAndReset()
-      case _: MapType =>
-        (map: Any) =>
-          gen.write(map.asInstanceOf[MapData])
-          getAndReset()
-      case _: VariantType =>
-        (v: Any) =>
-          gen.write(v.asInstanceOf[VariantVal])
-          getAndReset()
+  private def checkRoom(len: Int): Unit = {
+    if (len > maxChars - count) {
+      throw QueryExecutionErrors.jsonTextCharacterLimitExceededError(maxChars)
     }
   }
 
+  override def write(c: Int): Unit = {
+    checkRoom(1)
+    super.write(c)
+  }
+
+  override def write(cbuf: Array[Char], off: Int, len: Int): Unit = {
+    checkRoom(len)
+    super.write(cbuf, off, len)
+  }
+
+  override def write(str: String, off: Int, len: Int): Unit = {
+    checkRoom(len)
+    super.write(str, off, len)
+  }
+
+  // `CharArrayWriter.append(csq, start, end)` copies the range into a new String before writing.
+  override def append(csq: CharSequence, start: Int, end: Int): CharArrayWriter = csq match {
+    case str: String =>
+      write(str, start, end - start)
+      this
+    case _ => super.append(csq, start, end)
+  }
+
+  // A buffer over `RetainedChars` chars is replaced only after a non-empty text that fits within
+  // `RetainedChars` chars, so consecutive larger texts reuse the buffer grown for the first of
+  // them, and a reset with nothing written keeps it.
+  override def reset(): Unit = {
+    val dropped = count
+    super.reset()
+    if (buf.length > RetainedChars && dropped > 0 && dropped <= RetainedChars) {
+      buf = new Array[Char](RetainedChars)
+    }
+  }
+
+  /**
+   * The text as a `String`. A `String` that holds a char above U+00FF takes 2 bytes per char, so
+   * text of more than `maxUtf16Chars` chars is scanned once and fails with
+   * `JSON_TEXT_SIZE_LIMIT_EXCEEDED.CHARACTERS` when it holds such a char.
+   */
+  def toCheckedString(): String = {
+    if (count > maxUtf16Chars) {
+      var i = 0
+      while (i < count) {
+        if (buf(i) > 0xFF) {
+          throw QueryExecutionErrors.jsonTextCharacterLimitExceededError(maxUtf16Chars)
+        }
+        i += 1
+      }
+    }
+    toString
+  }
+
+  /**
+   * The text as UTF-8. Text of up to `maxUtf8Bytes / 3` chars fits, as a char takes at most 3
+   * bytes, and goes through a `String`. Longer text is encoded straight from its chars, not with
+   * `String.getBytes`, which can allocate 3 bytes per char, and fails with
+   * `JSON_TEXT_SIZE_LIMIT_EXCEEDED.UTF8_BYTES` past `maxUtf8Bytes` bytes.
+   */
+  def toCheckedUTF8String(): UTF8String = {
+    if (count <= maxUtf8Bytes / 3) {
+      UTF8String.fromString(toString)
+    } else {
+      val utf8 = new ChunkedUtf8Writer(maxUtf8Bytes)
+      utf8.write(buf, 0, count)
+      UTF8String.fromBytes(utf8.toByteArrayAndReset())
+    }
+  }
+
+  /** The chars of buffer this writer holds. */
+  def capacity: Int = buf.length
+}
+
+private[sql] object BoundedCharArrayWriter {
+  val InitialChars: Int = 256
+  val RetainedChars: Int = 32768
+  // The most chars of a String that holds a char above U+00FF, at 2 bytes per char.
+  val MaxUtf16Chars: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH / 2
+}
+
+/**
+ * Writes values as JSON text for `to_json`, and for JSON_ARRAY's elements when `stringResults`.
+ *
+ * With `spark.sql.variant.incrementalJsonWriter.enabled` on and a variant in `inputSchema`, it
+ * does not keep a buffer as large as the largest value for the rest of the task. Without
+ * `stringResults` it writes into a `ChunkedUtf8Writer`, which returns UTF-8 bytes and keeps at
+ * most about 132 KiB of buffer between values, so text of more than 32768 chars that lies mostly
+ * outside variants takes somewhat longer than with a buffer kept at the largest value's size.
+ * With `stringResults` it writes into a `BoundedCharArrayWriter`, because encoding text to UTF-8
+ * and decoding it back for a String would cost more than it saves; that writer keeps a buffer over
+ * 32768 chars only while consecutive values need it. Otherwise it writes into a `CharArrayWriter`
+ * it keeps, as before.
+ */
+case class StructsToJsonEvaluator(
+    options: Map[String, String],
+    inputSchema: DataType,
+    timeZoneId: Option[String],
+    stringResults: Boolean = false) {
+
+  @transient
+  private lazy val incremental: Boolean =
+    inputSchema.existsRecursively(_.isInstanceOf[VariantType]) &&
+      SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
+
+  // The most chars, and bytes of UTF-8, of the text of a value with `incremental`. Tests lower it
+  // before the first value.
+  private[sql] var maxTextSize: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
+
+  @transient
+  private lazy val writer: Writer =
+    if (!incremental) {
+      new CharArrayWriter()
+    } else if (stringResults) {
+      new BoundedCharArrayWriter(maxChars = maxTextSize, maxUtf8Bytes = maxTextSize)
+    } else {
+      new ChunkedUtf8Writer(maxTextSize)
+    }
+
+  @transient
+  private var generator: JacksonGenerator = _
+
+  // Whether a value is being written. It is still set when the next value starts if writing the
+  // previous one failed.
+  @transient
+  private var writing = false
+
+  private def gen: JacksonGenerator = {
+    if (generator == null) {
+      generator = new JacksonGenerator(
+        inputSchema, writer, new JSONOptions(options, timeZoneId.get))
+    }
+    generator
+  }
+
+  // Writes `value` into `gen` according to the given schema; `takeUtf8String` / `takeString`
+  // then return the JSON output and reset the buffer.
+  @transient
+  private lazy val writeValue: Any => Unit = inputSchema match {
+    case _: StructType => (row: Any) => gen.write(row.asInstanceOf[InternalRow])
+    case _: ArrayType => (arr: Any) => gen.write(arr.asInstanceOf[ArrayData])
+    case _: MapType => (map: Any) => gen.write(map.asInstanceOf[MapData])
+    case _: VariantType => (v: Any) => gen.write(v.asInstanceOf[VariantVal])
+  }
+
+  // A value that failed part-way, such as a malformed variant or one past the size limit, leaves
+  // part of its text in the generator and the writer, and the generator inside the array, struct
+  // or map it was writing. With the incremental writers, the next value starts on a new generator:
+  // dropping the old one without closing it, which would write the closing brackets of its open
+  // containers, discards both. Otherwise the writers are kept as before.
+  private def startValue(): Unit = {
+    if (writing && incremental) {
+      generator = null
+      writer match {
+        case utf8: ChunkedUtf8Writer => utf8.reset()
+        case chars: CharArrayWriter => chars.reset()
+      }
+    }
+    writing = true
+  }
+
+  private def takeUtf8String(): UTF8String = {
+    gen.flush()
+    val json = writer match {
+      case utf8: ChunkedUtf8Writer => UTF8String.fromBytes(utf8.toByteArrayAndReset())
+      case bounded: BoundedCharArrayWriter =>
+        try bounded.toCheckedUTF8String() finally bounded.reset()
+      case chars: CharArrayWriter =>
+        val text = chars.toString
+        chars.reset()
+        UTF8String.fromString(text)
+    }
+    writing = false
+    json
+  }
+
+  private def takeString(): String = {
+    gen.flush()
+    val json = writer match {
+      case utf8: ChunkedUtf8Writer => utf8.toStringAndReset()
+      case bounded: BoundedCharArrayWriter =>
+        try bounded.toCheckedString() finally bounded.reset()
+      case chars: CharArrayWriter =>
+        val text = chars.toString
+        chars.reset()
+        text
+    }
+    writing = false
+    json
+  }
+
   final def evaluate(value: Any): Any = {
-    UTF8String.fromString(converter(value))
+    startValue()
+    writeValue(value)
+    takeUtf8String()
   }
 
   // Serializes `value` to its JSON text as a Java String, letting callers that need a String skip
   // the `UTF8String` round trip that `evaluate` performs.
   final def evaluateString(value: Any): String = {
-    converter(value)
+    startValue()
+    writeValue(value)
+    takeString()
   }
 }
 
@@ -231,6 +407,12 @@ case class StructsToJsonEvaluator(
  * name then the value -- a raw (`FORMAT JSON`) value spliced verbatim (validated first when it is
  * arbitrary user text), a null written as JSON `null` or dropped under ABSENT ON NULL, any other
  * value rendered through the shared generator's type writer.
+ *
+ * With `spark.sql.variant.incrementalJsonWriter.enabled` on and a variant in a member's value
+ * type, it writes into a `BoundedCharArrayWriter`, which keeps a buffer over 32768 chars only while
+ * consecutive rows need it and goes back to 32768 chars after a row that fits, and a row after one
+ * that failed part-way starts on a new generator. Otherwise it writes into a `CharArrayWriter` it
+ * keeps, through one generator, as before.
  */
 case class JsonObjectEvaluator(
     valueTypes: Seq[DataType],
@@ -241,7 +423,19 @@ case class JsonObjectEvaluator(
     timeZoneId: String,
     funcName: String) {
 
-  @transient private lazy val writer = new CharArrayWriter()
+  @transient private lazy val incremental: Boolean =
+    valueTypes.exists(_.existsRecursively(_.isInstanceOf[VariantType])) &&
+      SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
+
+  // The most chars, and bytes of UTF-8, of a row's text with `incremental`. Tests lower it before
+  // the first row.
+  private[sql] var maxTextSize: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
+
+  @transient private lazy val writer: CharArrayWriter = if (incremental) {
+    new BoundedCharArrayWriter(maxChars = maxTextSize, maxUtf8Bytes = maxTextSize)
+  } else {
+    new CharArrayWriter()
+  }
 
   // Schema the generator is initialized with: alternating non-null string keys and the members'
   // value types. Only the per-type value writers and the member-write primitives are used; the
@@ -257,11 +451,36 @@ case class JsonObjectEvaluator(
     StructType(fields.result())
   }
 
-  @transient private lazy val gen =
-    new JacksonGenerator(carrierSchema, writer, new JSONOptions(Map.empty, timeZoneId))
+  @transient private var generator: JacksonGenerator = _
 
-  @transient private lazy val valueWriters: Array[(SpecializedGetters, Int) => Unit] =
-    valueTypes.map(gen.makeValueWriter).toArray
+  // Built from `generator`, whose output each of them writes to, so rebuilt with it.
+  @transient private var valueWriters: Array[(SpecializedGetters, Int) => Unit] = _
+
+  // Whether a row is being written. It is still set when the next row starts if writing the
+  // previous one failed.
+  @transient private var writing = false
+
+  private def gen: JacksonGenerator = {
+    if (generator == null) {
+      generator =
+        new JacksonGenerator(carrierSchema, writer, new JSONOptions(Map.empty, timeZoneId))
+      valueWriters = valueTypes.map(generator.makeValueWriter).toArray
+    }
+    generator
+  }
+
+  // A row that failed part-way, such as on a malformed variant or one past the size limit, leaves
+  // part of its text in the generator and the writer, and the generator inside the object it was
+  // writing. With `incremental`, the next row starts on a new generator: dropping the old one
+  // without closing it, which would write the closing brackets of its open object, discards both.
+  // Otherwise the writer and generator are kept as before.
+  private def startRow(): Unit = {
+    if (writing && incremental) {
+      generator = null
+      writer.reset()
+    }
+    writing = true
+  }
 
   @transient private lazy val numMembers: Int = valueTypes.length
 
@@ -336,28 +555,37 @@ case class JsonObjectEvaluator(
       }
       i += 1
     }
-    gen.writeStartObject()
+    startRow()
+    val g = gen
+    g.writeStartObject()
     i = 0
     while (i < numMembers) {
       val valOrd = i * 2 + 1
       val isNull = row.isNullAt(valOrd)
       if (!isNull || keepNullMembers) {
-        gen.writeFieldName(row.getUTF8String(i * 2).toString)
+        g.writeFieldName(row.getUTF8String(i * 2).toString)
         if (isNull) {
-          gen.writeNull()
+          g.writeNull()
         } else if (rawJsonArr(i)) {
-          gen.writeRawValue(rawTexts(i))
+          g.writeRawValue(rawTexts(i))
         } else {
           valueWriters(i).apply(row, valOrd)
         }
       }
       i += 1
     }
-    gen.writeEndObject()
-    gen.flush()
-    val json = writer.toString
-    writer.reset()
-    UTF8String.fromString(json)
+    g.writeEndObject()
+    g.flush()
+    val json = writer match {
+      case bounded: BoundedCharArrayWriter =>
+        try bounded.toCheckedUTF8String() finally bounded.reset()
+      case _ =>
+        val text = writer.toString
+        writer.reset()
+        UTF8String.fromString(text)
+    }
+    writing = false
+    json
   }
 }
 

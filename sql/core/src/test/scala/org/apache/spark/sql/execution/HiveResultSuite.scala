@@ -18,8 +18,10 @@
 package org.apache.spark.sql.execution
 
 import java.time.{Duration, LocalDateTime, Period, Year, ZoneOffset}
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 import org.apache.spark.sql.{Row, YearUDT}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils
@@ -27,7 +29,9 @@ import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.execution.HiveResult._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.{ExamplePoint, ExamplePointUDT, SharedSparkSession}
-import org.apache.spark.sql.types.{StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, YearMonthIntervalType, YearMonthIntervalType => YM}
+import org.apache.spark.sql.types.{StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, VariantType, YearMonthIntervalType, YearMonthIntervalType => YM}
+import org.apache.spark.types.variant.{VariantBuilder, VariantJsonWriter}
+import org.apache.spark.unsafe.types.VariantVal
 
 
 class HiveResultSuite extends SharedSparkSession {
@@ -172,6 +176,59 @@ class HiveResultSuite extends SharedSparkSession {
         assert(hiveResultString(nested) === Seq(s"[$expected]"))
       }
     }
+  }
+
+  test("SPARK-62443: variant formatting in hive result with the incremental JSON writer") {
+    // Objects, arrays, text past 32768 chars with a supplementary char, and a timestamp in the
+    // session time zone, at the top level and nested.
+    // scalastyle:off nonascii
+    val long = "\u00e9" * 33000 + new String(Character.toChars(0x1F600))
+    // scalastyle:on nonascii
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+      val df = spark.sql(
+        s"""SELECT parse_json('{"a":[1,"x",null],"b":{}}') AS o, parse_json('"$long"') AS s,
+           |cast(TIMESTAMP'2020-01-01 00:00:00Z' AS VARIANT) AS t,
+           |parse_json('[1.5,true]') AS a""".stripMargin)
+        .selectExpr("o", "s", "t", "a", "array(o, s)", "named_struct('t', t, 'a', a)")
+      def render(enabled: Boolean): Seq[String] =
+        withSQLConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED.key -> enabled.toString) {
+          hiveResultString(df.queryExecution.executedPlan)
+        }
+      val expected = render(enabled = false)
+      assert(expected.head.contains("\"2019-12-31 16:00:00-08:00\""), expected.head.take(200))
+      assert(render(enabled = true) === expected)
+    }
+  }
+
+  test("SPARK-62443: hive result formats variants with the thread's incremental JSON writer") {
+    // The test above compares text, which is the same with the flag on and off by design. Here a
+    // new thread formats a variant object, and the thread's VariantJsonWriter shows whether the
+    // format went through it: it creates its generator on its first write. Its private field is
+    // read by reflection, because the writer does not expose it.
+    val parsed = VariantBuilder.parseJson("""{"a":[1,"x"],"b":{}}""", false)
+    val v = new VariantVal(parsed.getValue, parsed.getMetadata)
+    val binaryFormatter = getBinaryFormatter
+    def formatOnNewThread(enabled: Boolean): (String, Boolean) =
+      withSQLConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED.key -> enabled.toString) {
+        // The flag is read when the formatters are built, so build them under the conf.
+        val formatters = getTimeFormatters
+        val result = new AtomicReference[Try[(String, Boolean)]]()
+        val thread = new Thread(() => result.set(Try {
+          val text = toHiveString((v, VariantType), false, formatters, binaryFormatter)
+          val field = classOf[VariantJsonWriter].getDeclaredField("gen")
+          field.setAccessible(true)
+          (text, field.get(VariantJsonWriter.forCurrentThread()) != null)
+        }))
+        thread.start()
+        thread.join()
+        result.get.get
+      }
+    val (off, offUsedWriter) = formatOnNewThread(enabled = false)
+    val (on, onUsedWriter) = formatOnNewThread(enabled = true)
+    assert(off === """{"a":[1,"x"],"b":{}}""")
+    assert(on === off)
+    assert(onUsedWriter, "with the flag on, HiveResult did not use the thread's JSON writer")
+    assert(!offUsedWriter, "with the flag off, HiveResult used the thread's JSON writer")
   }
 
   test("toHiveString correctly handles UDTs") {

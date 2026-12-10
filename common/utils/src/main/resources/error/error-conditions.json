@@ -6545,6 +6545,24 @@
     },
     "sqlState" : "2203G"
   },
+  "JSON_TEXT_SIZE_LIMIT_EXCEEDED" : {
+    "message" : [
+      "Cannot write a value as JSON text:"
+    ],
+    "subClass" : {
+      "CHARACTERS" : {
+        "message" : [
+          "its text would exceed <sizeLimit> characters."
+        ]
+      },
+      "UTF8_BYTES" : {
+        "message" : [
+          "its UTF-8 text would exceed <sizeLimit> bytes."
+        ]
+      }
+    },
+    "sqlState" : "54000"
+  },
   "JSON_VALUE_ON_ERROR" : {
     "message" : [
       "<functionName> could not extract a scalar value at path <path>."

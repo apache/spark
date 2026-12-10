@@ -20,12 +20,16 @@ package org.apache.spark.sql
 import java.io.File
 import java.sql.{Date, Timestamp}
 import java.time.LocalDateTime
+import java.util.concurrent.atomic.AtomicReference
+
+import scala.util.Try
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.variant.VariantExpressionEvalUtils
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils._
+import org.apache.spark.sql.execution.datasources.VariantMetadata
 import org.apache.spark.sql.execution.datasources.parquet.{ParquetTest, SparkShreddingUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -381,5 +385,62 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
     // decimal -> string
     checkExpr(path, "cast(v as string)",
       "1000000000000000000", "100", "10", "1", "0", "0.1", "0.01", "0.000000000000000001")
+  }
+
+  testWithTempPath("SPARK-62443: shredded objects as strings with the incremental JSON writer") {
+    path =>
+      // scalastyle:off nonascii
+      val text = "line\n\"q\" \u00e9 " + new String(Character.toChars(0x1F600)) + " " + "x" * 3000
+      // scalastyle:on nonascii
+      writeRows(path, writeSchema(StructType.fromDDL("a struct<x string>")),
+        Row(metadata(Seq("a", "x")), null, Row(Row(null, Row(Row(null, text))))))
+      val flag = SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED.key
+      Seq("cast(v as string)", "variant_get(v, '$', 'string')",
+        "variant_get(v, '$.a', 'string')", "to_json(v)").foreach { expr =>
+        val expected = withSQLConf(flag -> "false") {
+          read(path).selectExpr(expr).collect().head.getString(0)
+        }
+        assert(expected.contains("\\n\\\"q\\\""), expected)
+        withSQLConf(flag -> "true") {
+          checkExpr(path, expr, expected)
+        }
+      }
+  }
+
+  test("SPARK-62443: shredded reads write variants as strings with the thread's JSON writer") {
+    // The test above compares text, which is the same with the flag on and off by design. Here a
+    // new thread reads a shredded object (through `ScalarReader.readFromTyped`) and an unshredded
+    // one (through `VariantGet.cast`) as strings, and the thread's VariantJsonWriter shows whether
+    // the read went through it: it creates its generator on its first write. Its private field is
+    // read by reflection, because the writer does not expose it.
+    val schema = SparkShreddingUtils.buildVariantSchema(
+      SparkShreddingUtils.variantShreddingSchema(StructType.fromDDL("a struct<x string>")))
+    val input = SparkShreddingUtils.castShredded(
+      VariantBuilder.parseJson("""{"a":{"x":"text"},"b":{"y":[1,2]}}""", false), schema)
+    def readOnNewThread(path: String, enabled: Boolean): (String, Boolean) =
+      withSQLConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED.key -> enabled.toString) {
+        val target = StructType(Seq(StructField("0", StringType,
+          metadata = VariantMetadata(path, failOnError = true, "UTC").toMetadata)))
+        val fields = SparkShreddingUtils.getFieldsToExtract(target, schema)
+        val result = new AtomicReference[Try[(String, Boolean)]]()
+        val thread = new Thread(() => result.set(Try {
+          val row = SparkShreddingUtils.assembleVariantStruct(input, schema, fields)
+          val field = classOf[VariantJsonWriter].getDeclaredField("gen")
+          field.setAccessible(true)
+          (row.getUTF8String(0).toString, field.get(VariantJsonWriter.forCurrentThread()) != null)
+        }))
+        thread.start()
+        thread.join()
+        result.get.get
+      }
+    Seq("$.a" -> """{"x":"text"}""", "$.b" -> """{"y":[1,2]}""").foreach {
+      case (path, json) =>
+        val (off, offUsedWriter) = readOnNewThread(path, enabled = false)
+        val (on, onUsedWriter) = readOnNewThread(path, enabled = true)
+        assert(off == json, path)
+        assert(on == off, path)
+        assert(onUsedWriter, s"with the flag on, reading $path did not use the thread's writer")
+        assert(!offUsedWriter, s"with the flag off, reading $path used the thread's writer")
+    }
   }
 }
