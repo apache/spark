@@ -1087,7 +1087,9 @@ object SQLConf {
       .doc("The max allowed number of expected items for the runtime bloom filter. It does not " +
         "cap a bloom filter with spark.sql.optimizer.runtime.bloomFilter.fpp or " +
         "spark.sql.optimizer.runtime.bloomFilter.perPartition.fpp when the number of bits for " +
-        "that probability is within spark.sql.optimizer.runtime.bloomFilter.maxNumBits.")
+        "that probability is within spark.sql.optimizer.runtime.bloomFilter.maxNumBits. It does " +
+        "not cap a per-partition bloom filter that folds either " +
+        "(spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled).")
       .version("3.3.0")
       .longConf
       .checkValue(_ > 0, "The max number of expected items must be positive.")
