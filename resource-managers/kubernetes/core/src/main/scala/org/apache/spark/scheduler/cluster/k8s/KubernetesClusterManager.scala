@@ -37,23 +37,20 @@ private[spark] class KubernetesClusterManager extends ExternalClusterManager wit
 
   override def canCreate(masterURL: String): Boolean = SparkMasterRegex.isK8s(masterURL)
 
-  private def isLocal(conf: SparkConf): Boolean =
-    conf.get(KUBERNETES_DRIVER_MASTER_URL).startsWith("local")
-
   override def createTaskScheduler(sc: SparkContext, masterURL: String): TaskScheduler = {
     val maxTaskFailures = sc.conf.get(KUBERNETES_DRIVER_MASTER_URL) match {
       case "local" | LOCAL_N_REGEX(_) => 1
       case LOCAL_N_FAILURES_REGEX(_, maxFailures) => maxFailures.toInt
       case _ => sc.conf.get(TASK_MAX_FAILURES)
     }
-    new TaskSchedulerImpl(sc, maxTaskFailures, isLocal(sc.conf))
+    new TaskSchedulerImpl(sc, maxTaskFailures, KubernetesUtils.isDriverPodOnlyMode(sc.conf))
   }
 
   override def createSchedulerBackend(
       sc: SparkContext,
       masterURL: String,
       scheduler: TaskScheduler): SchedulerBackend = {
-    if (isLocal(sc.conf)) {
+    if (KubernetesUtils.isDriverPodOnlyMode(sc.conf)) {
       def localCpuCount: Int = Runtime.getRuntime.availableProcessors()
       val threadCount = sc.conf.get(KUBERNETES_DRIVER_MASTER_URL) match {
         case LOCAL_N_REGEX(threads) =>

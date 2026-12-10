@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.expressions;
 
 import java.util.HexFormat;
 
+import org.apache.spark.sql.catalyst.util.UnsignedMath;
 import org.apache.spark.unsafe.types.UTF8String;
 
 /**
@@ -28,7 +29,7 @@ import org.apache.spark.unsafe.types.UTF8String;
  *
  * <p>The multiplication and mixing machinery operates on 64-bit lanes; Java's signed
  * {@code long} is used as an unsigned 64-bit integer throughout ({@code >>>} for logical shift,
- * {@link Long#rotateLeft}, and {@link #unsignedMultiplyHigh} for the high half of 64x64
+ * {@link Long#rotateLeft}, and {@link UnsignedMath#multiplyHigh} for the high half of 64x64
  * products). The 128-bit hash's 1-3 byte inputs are the exception: they are first composed as
  * 32-bit {@code int}s (see {@link #len1to3128}) before being widened.
  */
@@ -115,14 +116,9 @@ public final class XXH3 {
     return h;
   }
 
-  // Unsigned high 64 bits of the 128-bit product a*b (Math.multiplyHigh is signed).
-  private static long unsignedMultiplyHigh(long a, long b) {
-    return Math.multiplyHigh(a, b) + ((a >> 63) & b) + ((b >> 63) & a);
-  }
-
   // Low 64 bits XOR high 64 bits of the 128-bit product a*b.
   private static long mul128Fold64(long a, long b) {
-    return (a * b) ^ unsignedMultiplyHigh(a, b);
+    return (a * b) ^ UnsignedMath.multiplyHigh(a, b);
   }
 
   private static long mix16B(byte[] input, int inOff, int secOff, long seed) {
@@ -343,7 +339,7 @@ public final class XXH3 {
     long keyed = input64 ^ ((readLE64(SECRET, 16) ^ readLE64(SECRET, 24)) + seed);
     long mul = PRIME64_1 + ((long) len << 2);
     long lo = keyed * mul;
-    long hi = unsignedMultiplyHigh(keyed, mul);
+    long hi = UnsignedMath.multiplyHigh(keyed, mul);
     hi += lo << 1;
     lo ^= hi >>> 3;
     lo ^= lo >>> 35;
@@ -359,13 +355,13 @@ public final class XXH3 {
     long inputHi = readLE64(input, len - 8);
     long m0 = inputLo ^ inputHi ^ bitflipl;
     long lo = m0 * PRIME64_1;
-    long hi = unsignedMultiplyHigh(m0, PRIME64_1);
+    long hi = UnsignedMath.multiplyHigh(m0, PRIME64_1);
     lo += (long) (len - 1) << 54;
     inputHi ^= bitfliph;
     hi += inputHi + mult32to64(inputHi, PRIME32_2 - 1);
     lo ^= Long.reverseBytes(hi);
     long h2lo = lo * PRIME64_2;
-    long h2hi = unsignedMultiplyHigh(lo, PRIME64_2) + hi * PRIME64_2;
+    long h2hi = UnsignedMath.multiplyHigh(lo, PRIME64_2) + hi * PRIME64_2;
     return new long[] {xxh3Avalanche(h2lo), xxh3Avalanche(h2hi)};
   }
 
@@ -432,7 +428,7 @@ public final class XXH3 {
     long keyed = input64 ^ ((readLE64(SECRET, 16) ^ readLE64(SECRET, 24)) + seed);
     long mul = PRIME64_1 + ((long) len << 2);
     long lo = keyed * mul;
-    long hi = unsignedMultiplyHigh(keyed, mul);
+    long hi = UnsignedMath.multiplyHigh(keyed, mul);
     hi += lo << 1;
     lo ^= hi >>> 3;
     lo ^= lo >>> 35;
@@ -449,13 +445,13 @@ public final class XXH3 {
     long inputHi = readLE64(input, len - 8);
     long m0 = inputLo ^ inputHi ^ bitflipl;
     long lo = m0 * PRIME64_1;
-    long hi = unsignedMultiplyHigh(m0, PRIME64_1);
+    long hi = UnsignedMath.multiplyHigh(m0, PRIME64_1);
     lo += (long) (len - 1) << 54;
     inputHi ^= bitfliph;
     hi += inputHi + mult32to64(inputHi, PRIME32_2 - 1);
     lo ^= Long.reverseBytes(hi);
     long h2lo = lo * PRIME64_2;
-    long h2hi = unsignedMultiplyHigh(lo, PRIME64_2) + hi * PRIME64_2;
+    long h2hi = UnsignedMath.multiplyHigh(lo, PRIME64_2) + hi * PRIME64_2;
     writeHex64(hex, 0, xxh3Avalanche(h2hi));
     writeHex64(hex, 16, xxh3Avalanche(h2lo));
   }

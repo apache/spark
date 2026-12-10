@@ -32,7 +32,7 @@ import org.scalatest.matchers.must.Matchers.the
 import org.scalatestplus.scalacheck.ScalaCheckDrivenPropertyChecks
 
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, Partial}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, KllSketchTestUtils, Partial}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand}
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
@@ -4406,6 +4406,25 @@ class DataFrameAggregateSuite extends SharedSparkSession
   }
 
   Seq("bigint", "float", "double").foreach { valueType =>
+    test(s"kll_sketch_merge_$valueType result has the k of left and the smallest min K") {
+      def agg(n: Int, k: Int, name: String): DataFrame = spark.range(n).selectExpr(
+        s"kll_sketch_agg_$valueType(CAST(id AS $valueType), $k) AS $name")
+      // small is compacted, so merging it into big lowers the min K.
+      val df = agg(10, 1000, "big").crossJoin(agg(100000, 100, "small"))
+      def kAndMinK(l: String, r: String): Seq[String] = {
+        val summary = df.selectExpr(
+          s"kll_sketch_to_string_$valueType(kll_sketch_merge_$valueType($l, $r))")
+          .head().getString(0)
+        Seq("K", "Dynamic min K").map { name =>
+          s"(?m)^ *$name +: ([0-9]+)".r.findFirstMatchIn(summary).get.group(1)
+        }
+      }
+      assert(kAndMinK("big", "small") == Seq("1000", "100"))
+      assert(kAndMinK("small", "big") == Seq("100", "100"))
+    }
+  }
+
+  Seq("bigint", "float", "double").foreach { valueType =>
     test(s"kll_sketch $valueType getters with NULL requests") {
       val sketchDf = spark.range(-10, 20, 10).agg(
         expr(s"kll_sketch_agg_$valueType(CAST(id AS $valueType))").as("sketch"))
@@ -4631,19 +4650,22 @@ class DataFrameAggregateSuite extends SharedSparkSession
   }
 
   test("kll_merge_agg with different k values") {
-    // Create sketches with different k values
-    val df1 = Seq(1, 2, 3).toDF("value")
-    val df2 = Seq(4, 5, 6).toDF("value")
+    withSQLConf(SQLConf.LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K.key -> "false") {
+      // Create sketches with different k values
+      val df1 = Seq(1, 2, 3).toDF("value")
+      val df2 = Seq(4, 5, 6).toDF("value")
 
-    val sketch1 = df1.agg(kll_sketch_agg_bigint($"value", 200).alias("sketch"))
-    val sketch2 = df2.agg(kll_sketch_agg_bigint($"value", 400).alias("sketch"))
+      val sketch1 = df1.agg(kll_sketch_agg_bigint($"value", 200).alias("sketch"))
+      val sketch2 = df2.agg(kll_sketch_agg_bigint($"value", 400).alias("sketch"))
 
-    // Merge sketches with different k values (should adopt from first sketch)
-    val merged = sketch1.union(sketch2)
-      .agg(kll_merge_agg_bigint($"sketch").alias("merged_sketch"))
+      // The k = 400 sketch comes first, so a first-input rule would give k = 400.
+      val merged = sketch2.union(sketch1)
+        .agg(kll_merge_agg_bigint($"sketch").alias("merged_sketch"))
 
-    val n = merged.select(kll_sketch_get_n_bigint($"merged_sketch")).collect()(0)(0)
-    assert(n == 6L)
+      val bytes = merged.select($"merged_sketch").collect()(0).getAs[Array[Byte]](0)
+      val s = KllSketchTestUtils.heapify("bigint", bytes)
+      assert((s.getK, s.getN) == ((200, 6L)))
+    }
   }
 
   test("kll_merge_agg with null values") {
