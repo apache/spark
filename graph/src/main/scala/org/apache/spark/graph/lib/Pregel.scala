@@ -815,7 +815,8 @@ class Pregel private[graph] (private val graph: GraphFrame) {
           s"state-$iteration",
           ID,
           numPartitions)
-        val (received, active) = checkStop(next)
+        // After the last iteration, the active flags cannot change the result.
+        val (received, active) = checkStop(next, checkActive = iteration < maxIter)
         if (!received) {
           // The iteration that sends no message does not update the vertices.
           states.removeLast(1)
@@ -876,11 +877,11 @@ class Pregel private[graph] (private val graph: GraphFrame) {
 
   /**
    * Whether the stored state `next` received any message and has any active vertex. Runs a Spark
-   * job only if one of them is checked.
+   * job only if one of them is checked. The active flags are checked only if `checkActive`.
    */
-  private def checkStop(next: DataFrame): (Boolean, Boolean) = {
+  private def checkStop(next: DataFrame, checkActive: Boolean): (Boolean, Boolean) = {
     val checks = (if (earlyStopping) Seq(RECEIVED) else Nil) ++
-      (if (stopIfAllNonActiveVertices) Seq(ACTIVE) else Nil)
+      (if (stopIfAllNonActiveVertices && checkActive) Seq(ACTIVE) else Nil)
     if (checks.isEmpty) {
       (true, true)
     } else {

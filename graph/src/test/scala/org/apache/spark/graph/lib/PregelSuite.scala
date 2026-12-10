@@ -596,6 +596,23 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
         "my run: materializing final result"))
   }
 
+  test("the active flags are not checked after the last iteration") {
+    // The number of jobs of each iteration.
+    def jobsPerIteration(pregel: => Pregel): Seq[Int] = {
+      val descriptions = jobDescriptions(withResult(pregel)(_ => ()))
+      (1 to 3).map(i => descriptions.count(_ == s"Pregel: iteration $i / 3"))
+    }
+    def run: Pregel = propagation(chain(5)).setMaxIter(3)
+    val plain = jobsPerIteration(run)
+    // The check runs jobs in every iteration but the last; how many depends on AQE.
+    val withActive = jobsPerIteration(run.setStopIfAllNonActiveVertices(true))
+    assert(withActive.take(2).zip(plain).forall { case (n, p) => n > p }, (withActive, plain))
+    assert(withActive(2) === plain(2), (withActive, plain))
+    // The messages are still checked after the last iteration: they decide whether it is applied.
+    val withMessages = jobsPerIteration(run.setEarlyStopping(true))
+    assert(withMessages.zip(plain).forall { case (n, p) => n > p }, (withMessages, plain))
+  }
+
   test("the job description of the caller is restored") {
     val sc = spark.sparkContext
     sc.setJobDescription("caller")
