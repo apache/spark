@@ -54,6 +54,27 @@ trait SharedSparkSession extends QueryTest with SharedSparkSessionBase {
     }
   }
 
+  // Runs func (which must trigger exactly one SQL execution), waits until the status store has
+  // computed the SQL metrics of that execution and returns its execution id.
+  def runAndWaitForExecution(func: => Unit): Long = {
+    val statusStore = spark.sharedState.statusStore
+    // The listener updates the status store asynchronously, so the latest execution in the store
+    // may still be one from before func. Drain the listener bus first so that every execution
+    // started before func is in the store. Execution ids only grow, so then wait for an execution
+    // with a larger id than any of them. Execution counts cannot be used for this, as old
+    // executions are evicted once spark.sql.ui.retainedExecutions is reached.
+    spark.sparkContext.listenerBus.waitUntilEmpty()
+    val lastExecId = statusStore.executionsList().lastOption.map(_.executionId).getOrElse(-1L)
+
+    func
+
+    eventually(timeout(10.seconds), interval(10.milliseconds)) {
+      val exec = statusStore.executionsList().lastOption
+      assert(exec.exists(e => e.executionId > lastExecId && e.metricValues != null))
+      exec.get.executionId
+    }
+  }
+
   // Runs func (which must trigger exactly one SQL execution) and returns the SQL metrics of that
   // execution as a map keyed by (planNodeId, planNodeName, metricName) -> metricValue.
   def runAndFetchMetrics(func: => Unit): Map[(Long, String, String), String] = {
