@@ -11827,6 +11827,23 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  /**
+   * Asserts that the plan's single join of `joinType` reports a keyed output partitioning whose
+   * leaves all carry the given `mayContainUnknownPartitionKeys` state.
+   */
+  private def assertJoinMayContainUnknownPartitionKeys(
+      plan: SparkPlan,
+      joinType: JoinType,
+      expected: Boolean): Unit = {
+    val joins = collect(plan) { case j: ShuffledJoin if j.joinType == joinType => j }
+    assert(joins.size === 1, s"expected one ${joinType.sql} join:\n$plan")
+    val leaves = physical.PartitioningCollection.flatten(joins.head.outputPartitioning)
+      .collect { case k: KeyedPartitioning => k }
+    assert(leaves.nonEmpty && leaves.forall(_.mayContainUnknownPartitionKeys === expected),
+      s"expected ${joinType.sql} output mayContainUnknownPartitionKeys=$expected, got " +
+        s"$leaves:\n$plan")
+  }
+
   test("SPARK-59050: SPJ: one-side shuffle with out-of-set keys loses matches in a following " +
     "SPJ join") {
     // a: keyed on id, keys {1, 2}. t: v1 parquet, keys {1, 2, 3}. u: keyed on id, keys {1, 2, 3}.
@@ -12868,12 +12885,15 @@ class KeyGroupedPartitioningSuite
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
         val semi = sql(query("LEFT SEMI"))
         checkAnswer(semi, Seq(Row(1, "u1"), Row(2, "u2")))
-        assertShuffleMayContainUnknownPartitionKeys(semi.queryExecution.executedPlan, Seq(true))
+        val semiPlan = semi.queryExecution.executedPlan
+        assertShuffleMayContainUnknownPartitionKeys(semiPlan, Seq(true))
+        assertJoinMayContainUnknownPartitionKeys(semiPlan, LeftSemi, expected = false)
 
         val anti = sql(query("LEFT ANTI"))
         checkAnswer(anti, Seq(Row(3, "u3")))
-        assertShuffleMayContainUnknownPartitionKeys(
-          anti.queryExecution.executedPlan, Seq(true, true))
+        val antiPlan = anti.queryExecution.executedPlan
+        assertShuffleMayContainUnknownPartitionKeys(antiPlan, Seq(true, true))
+        assertJoinMayContainUnknownPartitionKeys(antiPlan, LeftAnti, expected = true)
       }
     }
   }
@@ -12981,6 +13001,10 @@ class KeyGroupedPartitioningSuite
     def unrelatedExchange(e: AttributeReference): ShuffleExchangeExec =
       ShuffleExchangeExec(KeyedPartitioning(Seq(e), unrelatedKeys),
         new LocalTableScanExec(Seq(e), Nil, None, false))
+    val supersetKeys = Seq(InternalRow(1), InternalRow(2), InternalRow(3))
+    def supersetExchange(e: AttributeReference): ShuffleExchangeExec =
+      ShuffleExchangeExec(KeyedPartitioning(Seq(e), supersetKeys),
+        new LocalTableScanExec(Seq(e), Nil, None, false))
     def keylessExchange(e: AttributeReference): ShuffleExchangeExec =
       ShuffleExchangeExec(physical.HashPartitioning(Seq(e), keys.length),
         new LocalTableScanExec(Seq(e), Nil, None, false))
@@ -12995,9 +13019,9 @@ class KeyGroupedPartitioningSuite
 
     // The planner commits a paired join's two sides onto one key sequence before the node is
     // built, so a strict subset is a unit-level shape here that is never executed: only the node's
-    // `outputPartitioning` is read, and it pins the containment the arm checks. An unrelated
-    // witness cannot reach a planned node either, but the arm keeps the conservative claim if one
-    // is fabricated, which the negative below pins.
+    // `outputPartitioning` is read, and it pins the containment the arm checks. A witness declaring
+    // a key the left does not (unrelated or superset) cannot reach a planned node either, but the
+    // arm keeps the conservative claim if one is fabricated, which the negatives below pin.
     val subset = SortMergeJoinExec(attrA :: Nil, attrB :: Nil, LeftSemi, None,
       markedExchange(attrA), unmarkedSubsetExchange(attrB))
     assert(leaves(subset).nonEmpty &&
@@ -13008,6 +13032,13 @@ class KeyGroupedPartitioningSuite
     assert(leaves(unrelated).nonEmpty &&
       leaves(unrelated).forall(_.mayContainUnknownPartitionKeys),
       s"a witness declaring a key outside the left's keeps the marker: ${leaves(unrelated)}")
+    // A superset witness separates "contained in" from an intersection or superset-tolerant
+    // predicate: its declared key 3 is not the left's, and an undeclared left key 3 could match it.
+    val superset = SortMergeJoinExec(attrA :: Nil, attrB :: Nil, LeftSemi, None,
+      markedExchange(attrA), supersetExchange(attrB))
+    assert(leaves(superset).nonEmpty &&
+      leaves(superset).forall(_.mayContainUnknownPartitionKeys),
+      s"a witness declaring a superset of the left's keys keeps the marker: ${leaves(superset)}")
 
     val bothMarked = SortMergeJoinExec(attrA :: Nil, attrB :: Nil, LeftSemi, None,
       markedExchange(attrA), markedExchange(attrB))

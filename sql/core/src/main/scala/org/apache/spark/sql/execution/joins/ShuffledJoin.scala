@@ -84,8 +84,8 @@ trait ShuffledJoin extends JoinCodegenSupport {
       // unmarked right side only with its declared keys a subset of the marked left's on the same
       // key space (see `KeyedShuffleSpec.areKeysCompatible`), and commits the two sides on one key
       // sequence (see `EnsureRequirements`), so an undeclared left key matches nothing here and is
-      // filtered: the left layout's marker is spurious on the output. The right side is the
-      // witness, not part of the output.
+      // filtered: the left layout's marker is spurious on the output. The right side only proves
+      // the marker spurious; it is not part of the output.
       clearUnknownPartitionKeysAbove(left.outputPartitioning, right.outputPartitioning)
     case LeftOuter | LeftSingle => left.outputPartitioning
     case RightOuter => right.outputPartitioning
@@ -134,26 +134,34 @@ trait ShuffledJoin extends JoinCodegenSupport {
   }
 
   /**
-   * `target` with its `mayContainUnknownPartitionKeys` marker cleared, when `witness` reports an
-   * unmarked keyed layout whose declared keys are contained in the target's. Used by the
-   * `LeftSemi` arm, which outputs only the target: the join's equality filters the target's
-   * undeclared rows only with that relation, whose other half, that equal join keys give equal
-   * partition keys, is the pairing gate's (see the call site). An unmarked target, or a witness
-   * that is marked, keyless, or declares a key the target does not, returns the target untouched.
-   * The witness's own partitioning is never rewritten.
+   * `target` with its `mayContainUnknownPartitionKeys` marker cleared, when the other side of the
+   * join reports an unmarked keyed layout whose declared keys are contained in the target's and
+   * whose expressions still describe those keys. Used by the `LeftSemi` arm, which outputs only
+   * the target: the join's equality filters the target's undeclared rows only with that relation,
+   * whose other half, that equal join keys give equal partition keys, is the pairing gate's (see
+   * the call site). The target is returned untouched unless the other side is unmarked, keyed,
+   * declares no key the target does not, and still describes its keys. The other side's own
+   * partitioning is never rewritten.
    */
   private def clearUnknownPartitionKeysAbove(
       target: Partitioning,
-      witness: Partitioning): Partitioning = {
+      otherSide: => Partitioning): Partitioning = {
     PartitioningCollection.representativeOf(target) match {
       case Some(representative) if representative.mayContainUnknownPartitionKeys =>
-        PartitioningCollection.representativeOf(witness)
+        val targetKeys = representative.layout.partitionKeys
+        val targetDataTypes = representative.layout.dataTypes
+        PartitioningCollection.representativeOf(otherSide)
           .filterNot(_.mayContainUnknownPartitionKeys)
+          .filter(otherSideRep =>
+            representative.expressionsDescribeKeys && otherSideRep.expressionsDescribeKeys)
           .map(_.layout)
-          .filter(_.dataTypes == representative.layout.dataTypes)
-          .filter(_.partitionKeys.forall(representative.layout.partitionKeys.toSet.contains))
-          .map(layout => clearedPartitioning(target.asInstanceOf[Partitioning with Expression],
-            representative, Some(layout)))
+          .filter(_.dataTypes == targetDataTypes)
+          .filter(otherSideLayout =>
+            (otherSideLayout.partitionKeys eq targetKeys) ||
+              otherSideLayout.partitionKeys.forall(targetKeys.toSet.contains))
+          .map(otherSideLayout => clearedPartitioning(
+            target.asInstanceOf[Partitioning with Expression],
+            representative, Some(otherSideLayout)))
           .getOrElse(target)
       case _ => target
     }
