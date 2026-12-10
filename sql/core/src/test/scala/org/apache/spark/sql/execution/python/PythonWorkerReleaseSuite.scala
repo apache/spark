@@ -21,6 +21,7 @@ import org.apache.spark.{SparkConf, SparkEnv}
 import org.apache.spark.internal.config.Python.PYTHON_WORKER_REUSE
 import org.apache.spark.sql.{IntegratedUDFTestUtils, QueryTest}
 import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.LongType
 
@@ -38,6 +39,24 @@ class PythonWorkerReleaseSuite extends QueryTest with SharedSparkSession {
       "reuse their workers") {
     assume(shouldTestPythonUDFs)
     val session = spark.newSession()
+    val uuid = session.sessionUUID
+    val pythonUDF = TestPythonUDF(name = "pyUDF", Some(LongType))
+    assert(session.range(4).repartition(2).select(pythonUDF(col("id"))).collect().length === 4)
+    val factories = SparkEnv.get.pythonWorkerFactories(uuid)
+    assert(factories.nonEmpty)
+
+    session.artifactManager.cleanUpResourcesForTesting()
+    assert(SparkEnv.get.pythonWorkerFactories(uuid).isEmpty)
+    assert(factories.forall(_.isStopped))
+  }
+
+  test("SPARK-61998: Ending a session without artifact isolation stops the Python worker " +
+      "factories that worker logging gives it") {
+    assume(shouldTestPythonUDFs)
+    val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ENABLED.key, "false")
+    session.conf.set(SQLConf.PYTHON_WORKER_LOGGING_ENABLED.key, "true")
+    assert(session.artifactManager.state === null)
     val uuid = session.sessionUUID
     val pythonUDF = TestPythonUDF(name = "pyUDF", Some(LongType))
     assert(session.range(4).repartition(2).select(pythonUDF(col("id"))).collect().length === 4)

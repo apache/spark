@@ -290,6 +290,83 @@ class PythonWorkerFactorySuite extends SparkFunSuite with SharedSparkContext {
     }
   }
 
+  Seq[(String, (String, PythonWorker) => Unit)](
+    "released" -> releaseWorker,
+    "destroyed" -> destroyWorker,
+    "closed" -> closeWorker).foreach { case (howReturned, giveBack) =>
+    testWithPySpark(s"SPARK-61998: A factory with two workers in use stops once both are back, " +
+        s"the first $howReturned") {
+      val uuid = UUID.randomUUID().toString
+      val (first, firstHandle) = createWorkerAndHandle(uuid)
+      val (second, secondHandle) = createWorkerAndHandle(uuid)
+      val daemon = daemonOf(firstHandle)
+      val factory = factoryOf(uuid)
+      sc.env.releasePythonWorkers(uuid)
+
+      giveBack(uuid, first)
+      // The factory keeps running for the other worker, which its daemon forked.
+      assert(sc.env.pythonWorkerFactories(uuid) === Seq(factory))
+      assert(!factory.isStopped)
+      assert(daemon.isAlive())
+      assert(secondHandle.isAlive())
+      // The first worker is not kept for reuse.
+      assert(!first.channel.isOpen)
+      assert(factory.idleWorkers.isEmpty)
+
+      releaseWorker(uuid, second)
+      assert(sc.env.pythonWorkerFactories(uuid).isEmpty)
+      assert(!second.channel.isOpen)
+      assertStopped(factory, daemon)
+    }
+  }
+
+  testWithPySpark("SPARK-61998: Releasing a session stops all of its factories") {
+    val uuid = UUID.randomUUID().toString
+    // Two worker environments of the session that differ in another entry.
+    val envs = Seq(sessionEnvVars(uuid), sessionEnvVars(uuid) + ("SPARK_TEST_ENTRY" -> "1"))
+    envs.foreach { env =>
+      val (worker, _) = sc.env.createPythonWorker(
+        pythonExec, workerModule, daemonModule, env, useDaemon = true)
+      sc.env.releasePythonWorker(pythonExec, workerModule, daemonModule, env, worker)
+    }
+    val factories = sc.env.pythonWorkerFactories(uuid)
+    assert(factories.size === 2)
+
+    sc.env.releasePythonWorkers(uuid)
+    assert(sc.env.pythonWorkerFactories(uuid).isEmpty)
+    factories.foreach(assertStopped(_))
+  }
+
+  testWithPySpark("SPARK-61998: Releasing a session stops the factories that carry its UUID " +
+      "only for worker logging") {
+    assume(!Utils.isWindows, "the Python daemon is not used on Windows")
+    val uuid = UUID.randomUUID().toString
+    // As the SQL runners set it with worker logging, for a worker started without the session's
+    // artifact state.
+    val loggingEnv = sessionEnvVars("default") + ("PYSPARK_SPARK_SESSION_UUID" -> uuid)
+    try {
+      val (worker, handle) = sc.env.createPythonWorker(
+        pythonExec, workerModule, daemonModule, loggingEnv, useDaemon = true)
+      val daemon = daemonOf(handle.get)
+      sc.env.releasePythonWorker(pythonExec, workerModule, daemonModule, loggingEnv, worker)
+      releaseWorker("default", createWorker("default"))
+      val factory = factoryOf(uuid)
+      // The factory without a session UUID; the session's factory carries "default" as well.
+      val defaultFactories = sc.env.pythonWorkerFactories("default").filterNot(_ eq factory)
+      assert(defaultFactories.size === 1)
+      val defaultFactory = defaultFactories.head
+
+      sc.env.releasePythonWorkers(uuid)
+      assert(sc.env.pythonWorkerFactories(uuid).isEmpty)
+      assertStopped(factory, daemon)
+      assert(factoryOf("default") eq defaultFactory)
+      assert(!defaultFactory.isStopped)
+    } finally {
+      // Leave no factory of the session to the other tests.
+      sc.env.releasePythonWorkers(uuid)
+    }
+  }
+
   testWithPySpark("SPARK-61998: A factory without the daemon stops once its worker in use is " +
       "closed") {
     val uuid = UUID.randomUUID().toString

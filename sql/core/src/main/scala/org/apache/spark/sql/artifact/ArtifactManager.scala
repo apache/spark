@@ -789,10 +789,13 @@ object ArtifactManager extends Logging {
         sparkContext.addedJars.remove(state.uuid).foreach(_.keys.foreach(fileServer.removeJar))
         sparkContext.postEnvironmentUpdate()
       }
-      // Stop the driver's Python workers of the session (SPARK-61998).
-      Option(SparkEnv.get).foreach { env =>
-        Utils.tryLogNonFatalError(env.releasePythonWorkers(state.uuid))
-      }
+    }
+
+    // Stop the driver's Python workers of the session (SPARK-61998). With artifact isolation,
+    // the session UUID is also the UUID of its artifact state. Without it, only worker logging
+    // gives the session factories of its own.
+    Option(SparkEnv.get).foreach { env =>
+      Utils.tryLogNonFatalError(env.releasePythonWorkers(sparkSessionUUID))
     }
 
     // Forget the native data source packages read from the artifacts folder
