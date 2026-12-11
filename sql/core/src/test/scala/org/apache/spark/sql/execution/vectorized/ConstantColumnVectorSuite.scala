@@ -144,6 +144,13 @@ class ConstantColumnVectorSuite extends SparkFunSuite {
     }
   }
 
+  Seq(DecimalType(5, 2), DecimalType(15, 2), DecimalType(25, 2)).foreach { dt =>
+    testVector(s"SPARK-62787: getDecimal of null ${dt.simpleString}", 10, dt) { vector =>
+      vector.setNull()
+      assert(vector.getDecimal(0, dt.precision, dt.scale) == null)
+    }
+  }
+
   testVector("utf8string", 10, StringType) { vector =>
     vector.setUtf8String(UTF8String.fromString("hello"))
     (0 until 10).foreach { i =>
