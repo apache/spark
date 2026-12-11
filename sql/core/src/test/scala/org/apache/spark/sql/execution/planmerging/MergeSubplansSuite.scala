@@ -2700,6 +2700,38 @@ class MergeSubplansSuite extends PlanTest {
     }
   }
 
+  test("merge scans of a source that returns its filters as one conjunction") {
+    val table = new TestConjunctionReturningTable
+    def subquery(column: String): ScalarSubquery = {
+      val relation = DataSourceV2Relation.create(table, None, None)
+      val id = relation.output.find(_.name == "id").get
+      val attr = relation.output.find(_.name == column).get
+      val pushed = V2ScanRelationPushDown(
+        Project(Seq(id, attr), Filter(And(id > 0, id < 9), relation)))
+      ScalarSubquery(pushed.groupBy()(sum(attr).as(s"sum_$column")))
+    }
+    val subqueries = Seq("a", "b").map(subquery)
+    // The source evaluates neither filter, so neither is a strict filter of its scan.
+    subqueries.foreach { subquery =>
+      assert(v2Scans(subquery.plan).head.pushedFilters.isEmpty)
+    }
+
+    val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
+    val scans = v2Scans(optimized)
+    assert(scans.size == 1, s"expected the scans to merge:\n$optimized")
+    val scan = scans.head
+    assert(scan.output.map(_.name).toSet == Set("id", "a", "b"))
+    assert(scan.pushedFilters.isEmpty)
+    // The merged plan still evaluates the returned conjunction above the scan.
+    val id = scan.output.find(_.name == "id").get
+    val conditions = optimized.collectWithSubqueries {
+      case Filter(condition, _: DataSourceV2ScanRelation) => condition
+    }
+    assert(conditions.nonEmpty && conditions.forall { condition =>
+      ExpressionSet(splitConjunctivePredicates(condition)) == ExpressionSet(Seq(id > 0, id < 9))
+    }, s"expected the filters above the merged scan:\n$optimized")
+  }
+
   test("SPARK-40259: do not merge DSv2 scans when a pushdown is merge-blocking") {
     val sub1 = ScalarSubquery(v2ScanReading("a").groupBy()(sum($"a").as("sum_a")))
     val blockingScan = v2ScanReading("b").copy(mergeableScan = false)
@@ -3910,6 +3942,25 @@ private case class TestInferredFilterScan(schema: StructType, estimateInferred: 
   override def reflectsFullyPushedDownFilters(): Boolean = false
 
   override def useInferredFilterEstimation(): Boolean = estimateInferred
+}
+
+/** Evaluates no filter, and returns the filters that it is passed as one conjunction. */
+private class TestConjunctionReturningTable
+  extends TestV2Table(StructType(Seq("id", "a", "b").map(StructField(_, IntegerType)))) {
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+    new ScanBuilder with SupportsPushDownCatalystFilters with SupportsPushDownRequiredColumns {
+      private var requiredSchema = schema()
+
+      override def pruneColumns(schema: StructType): Unit = requiredSchema = schema
+
+      override def pushFilters(filters: Seq[Expression]): Seq[Expression] =
+        filters.reduceOption(And).toSeq
+
+      override def pushedFilters: Array[Predicate] = Array.empty
+
+      override def build(): Scan = TestV2Scan(requiredSchema)
+    }
 }
 
 /**
