@@ -242,7 +242,7 @@ final class ShuffleBlockFetcherIterator(
       val result = iter.next()
       result match {
         case SuccessFetchResult(blockId, mapIndex, address, _, buf, _) =>
-          if (address != blockManager.blockManagerId) {
+          if (!isFromFetchLocalBlocks(address)) {
             if (pushBasedFetchHelper.isLocalPushMergedBlockAddress(address) ||
               hostLocalBlocks.contains(blockId -> mapIndex)) {
               shuffleMetricsUpdate(blockId, buf, local = true)
@@ -431,7 +431,7 @@ final class ShuffleBlockFetcherIterator(
    */
   private[this] def partitionBlocksByFetchMode(
       blocksByAddress: Iterator[(BlockManagerId, collection.Seq[(BlockId, Long, Int)])],
-      localBlocks: mutable.LinkedHashSet[(BlockId, Int)],
+      localBlocks: mutable.LinkedHashSet[(BlockId, Int, BlockManagerId)],
       hostLocalBlocksByExecutor:
         mutable.LinkedHashMap[BlockManagerId, collection.Seq[(BlockId, Long, Int)]],
       pushMergedLocalBlocks: mutable.LinkedHashSet[BlockId]): ArrayBuffer[FetchRequest] = {
@@ -465,7 +465,12 @@ final class ShuffleBlockFetcherIterator(
         val mergedBlockInfos = mergeContinuousShuffleBlockIdsIfNeeded(
           blockInfos.map(info => FetchBlockInfo(info._1, info._2, info._3)), doBatchFetch)
         numBlocksToFetch += mergedBlockInfos.size
-        localBlocks ++= mergedBlockInfos.map(info => (info.blockId, info.mapIndex))
+        val resultAddress = if (address.executorId == fallback) {
+          FallbackStorage.FALLBACK_BLOCK_MANAGER_ID
+        } else {
+          blockManager.blockManagerId
+        }
+        localBlocks ++= mergedBlockInfos.map(info => (info.blockId, info.mapIndex, resultAddress))
         localBlockBytes += mergedBlockInfos.map(_.size).sum
       } else if (blockManager.hostLocalDirManager.isDefined &&
         address.host == blockManager.blockManagerId.host) {
@@ -618,18 +623,17 @@ final class ShuffleBlockFetcherIterator(
    * track in-memory are the ManagedBuffer references themselves.
    */
   private[this] def fetchLocalBlocks(
-      localBlocks: mutable.LinkedHashSet[(BlockId, Int)]): Unit = {
+      localBlocks: mutable.LinkedHashSet[(BlockId, Int, BlockManagerId)]): Unit = {
     logDebug(s"Start fetching local blocks: ${localBlocks.mkString(", ")}")
     val iter = localBlocks.iterator
     while (iter.hasNext) {
-      val (blockId, mapIndex) = iter.next()
+      val (blockId, mapIndex, address) = iter.next()
       try {
         val buf = blockManager.getLocalBlockData(blockId)
         shuffleMetrics.incLocalBlocksFetched(1)
         shuffleMetrics.incLocalBytesRead(buf.size)
         buf.retain()
-        results.put(SuccessFetchResult(blockId, mapIndex, blockManager.blockManagerId,
-          buf.size(), buf, false))
+        results.put(SuccessFetchResult(blockId, mapIndex, address, buf.size(), buf, false))
       } catch {
         // If we see an exception, stop immediately.
         case e: Exception =>
@@ -642,11 +646,15 @@ final class ShuffleBlockFetcherIterator(
                 log"Error occurred while fetching local blocks, ${MDC(ERROR, ce.getMessage)}")
             case ex: Exception => logError("Error occurred while fetching local blocks", ex)
           }
-          results.putFirst(
-            FailureFetchResult(blockId, mapIndex, blockManager.blockManagerId, e))
+          results.putFirst(FailureFetchResult(blockId, mapIndex, address, e))
           return
       }
     }
+  }
+
+  private[this] def isFromFetchLocalBlocks(address: BlockManagerId): Boolean = {
+    address == blockManager.blockManagerId ||
+      address == FallbackStorage.FALLBACK_BLOCK_MANAGER_ID
   }
 
   private[this] def fetchHostLocalBlock(
@@ -752,7 +760,7 @@ final class ShuffleBlockFetcherIterator(
     // Add a task completion callback (called in both success case and failure case) to cleanup.
     context.addTaskCompletionListener(onCompleteCallback)
     // Local blocks to fetch, excluding zero-sized blocks.
-    val localBlocks = mutable.LinkedHashSet[(BlockId, Int)]()
+    val localBlocks = mutable.LinkedHashSet[(BlockId, Int, BlockManagerId)]()
     val hostLocalBlocksByExecutor =
       mutable.LinkedHashMap[BlockManagerId, collection.Seq[(BlockId, Long, Int)]]()
     val pushMergedLocalBlocks = mutable.LinkedHashSet[BlockId]()
@@ -866,7 +874,7 @@ final class ShuffleBlockFetcherIterator(
 
       result match {
         case SuccessFetchResult(blockId, mapIndex, address, size, buf, isNetworkReqDone) =>
-          if (address != blockManager.blockManagerId) {
+          if (!isFromFetchLocalBlocks(address)) {
             if (hostLocalBlocks.contains(blockId -> mapIndex) ||
               pushBasedFetchHelper.isLocalPushMergedBlockAddress(address)) {
               // It is a host local block or a local shuffle chunk
@@ -982,7 +990,8 @@ final class ShuffleBlockFetcherIterator(
                   pushBasedFetchHelper.initiateFallbackFetchForPushMergedBlock(blockId, address)
                   // Set result to null to trigger another iteration of the while loop.
                   result = null
-                } else if (buf.isInstanceOf[FileSegmentManagedBuffer]) {
+                } else if (buf.isInstanceOf[FileSegmentManagedBuffer] ||
+                    address == FallbackStorage.FALLBACK_BLOCK_MANAGER_ID) {
                   throwFetchFailedException(blockId, mapIndex, address, e)
                 } else if (corruptedBlocks.contains(blockId)) {
                   // It's the second time this block is detected corrupted
@@ -1167,11 +1176,15 @@ final class ShuffleBlockFetcherIterator(
         // consume the remaining data to calculate the checksum
         var cause: Cause = null
         try {
-          while (checkedIn.read(buffer) != -1) {}
-          val checksum = checkedIn.getChecksum.getValue
-          cause = shuffleClient.diagnoseCorruption(address.host, address.port, address.executorId,
-            shuffleBlock.shuffleId, shuffleBlock.mapId, shuffleBlock.reduceId, checksum,
-            checksumAlgorithm)
+          if (address == FallbackStorage.FALLBACK_BLOCK_MANAGER_ID) {
+            cause = Cause.UNKNOWN_ISSUE
+          } else {
+            while (checkedIn.read(buffer) != -1) {}
+            val checksum = checkedIn.getChecksum.getValue
+            cause = shuffleClient.diagnoseCorruption(address.host, address.port, address.executorId,
+              shuffleBlock.shuffleId, shuffleBlock.mapId, shuffleBlock.reduceId, checksum,
+              checksumAlgorithm)
+          }
         } catch {
           case e: Exception =>
             logWarning("Unable to diagnose the corruption cause of the corrupted block", e)
@@ -1327,7 +1340,7 @@ final class ShuffleBlockFetcherIterator(
   private[storage] def fallbackFetch(
       originalBlocksByAddr:
         Iterator[(BlockManagerId, collection.Seq[(BlockId, Long, Int)])]): Unit = {
-    val originalLocalBlocks = mutable.LinkedHashSet[(BlockId, Int)]()
+    val originalLocalBlocks = mutable.LinkedHashSet[(BlockId, Int, BlockManagerId)]()
     val originalHostLocalBlocksByExecutor =
       mutable.LinkedHashMap[BlockManagerId, collection.Seq[(BlockId, Long, Int)]]()
     val originalMergedLocalBlocks = mutable.LinkedHashSet[BlockId]()
