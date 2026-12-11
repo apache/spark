@@ -60,6 +60,7 @@ import org.apache.spark.sql.execution.datasources.v2._
 import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.tags.DataSourceV2Test
 
 class LoadCountingInMemoryCatalog extends InMemoryCatalog {
   val singleArgLoads = new AtomicInteger(0)
@@ -214,6 +215,7 @@ class DispatchTrackingRelationCatalog extends InMemoryRelationCatalog {
   }
 }
 
+@DataSourceV2Test
 class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
   import testImplicits._
 
@@ -306,9 +308,9 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
 
   private def collectInMemoryWriteOptions(plan: SparkPlan): Seq[CaseInsensitiveStringMap] = {
     val direct = plan.collect {
-      case AppendDataExec(_, _, write, _, _) => inMemoryWriteOptions(write)
-      case OverwriteByExpressionExec(_, _, write, _, _) => inMemoryWriteOptions(write)
-      case OverwritePartitionsDynamicExec(_, _, write, _, _) => inMemoryWriteOptions(write)
+      case AppendDataExec(_, _, _, write, _, _) => inMemoryWriteOptions(write)
+      case OverwriteByExpressionExec(_, _, _, write, _, _) => inMemoryWriteOptions(write)
+      case OverwritePartitionsDynamicExec(_, _, _, write, _, _) => inMemoryWriteOptions(write)
     }
     val commandResults = plan.collect {
       case CommandResultExec(_, commandPhysicalPlan, _) =>
@@ -346,8 +348,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       checkAnswer(df, Seq(Row(1, "a"), Row(2, "b")))
 
       collected = df.queryExecution.executedPlan.collect {
-        case BatchScanExec(
-            _, PlannedScan(scan: InMemoryBaseTable#InMemoryBatchScan), _, _, _, _, _, _) =>
+        case BatchScanExec(_, scan: InMemoryBaseTable#InMemoryBatchScan, _, _, _, _, _, _, _, _) =>
           assert(scan.options.get("split-size") === "5")
       }
       assert (collected.size == 1)
@@ -382,8 +383,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       checkAnswer(df, Seq(Row(1, "a"), Row(2, "b")))
 
       collected = df.queryExecution.executedPlan.collect {
-        case BatchScanExec(
-            _, PlannedScan(scan: InMemoryBaseTable#InMemoryBatchScan), _, _, _, _, _, _) =>
+        case BatchScanExec(_, scan: InMemoryBaseTable#InMemoryBatchScan, _, _, _, _, _, _, _, _) =>
           assert(scan.options.get("split-size") === "5")
       }
       assert (collected.size == 1)
@@ -400,7 +400,8 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
         s"`$writeOption` = '$writeOptionValue') VALUES (1, 'a'), (2, 'b')")
 
       var collected = df.queryExecution.optimizedPlan.collect {
-        case CommandResult(_, AppendData(relation: DataSourceV2Relation, _, _, _, _, _, _), _, _) =>
+        case CommandResult(
+            _, AppendData(relation: DataSourceV2Relation, _, _, _, _, _, _, _), _, _) =>
           assert(relation.table.isInstanceOf[InMemoryBaseTable])
           assertTargetOptions(relation.options)
       }
@@ -408,7 +409,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
 
       collected = df.queryExecution.executedPlan.collect {
         case CommandResultExec(
-          _, AppendDataExec(_, _, write, _, _),
+          _, AppendDataExec(_, _, _, write, _, _),
           _) =>
           val append = write.toBatch.asInstanceOf[InMemoryBaseTable#Append]
           assertTargetOptions(append.info.options)
@@ -538,7 +539,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       assert(captured.size === 1)
       val qe = captured.head
       var collected = qe.optimizedPlan.collect {
-        case AppendData(relation: DataSourceV2Relation, _, writeOptions, _, _, _, _) =>
+        case AppendData(relation: DataSourceV2Relation, _, writeOptions, _, _, _, _, _) =>
           assert(relation.table.isInstanceOf[InMemoryBaseTable])
           assert(writeOptions(loadOption) === loadOptionValue)
           assert(writeOptions(writeOption) === writeOptionValue)
@@ -546,7 +547,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       assert (collected.size == 1)
 
       collected = qe.executedPlan.collect {
-        case AppendDataExec(_, _, write, _, _) =>
+        case AppendDataExec(_, _, _, write, _, _) =>
           val append = write.toBatch.asInstanceOf[InMemoryBaseTable#Append]
           assertTargetOptions(append.info.options)
       }
@@ -570,7 +571,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       assert(captured.size === 1)
       val qe = captured.head
       var collected = qe.optimizedPlan.collect {
-        case AppendData(relation: DataSourceV2Relation, _, writeOptions, _, _, _, _) =>
+        case AppendData(relation: DataSourceV2Relation, _, writeOptions, _, _, _, _, _) =>
           assert(relation.table.isInstanceOf[InMemoryBaseTable])
           assert(writeOptions(loadOption) === loadOptionValue)
           assert(writeOptions(writeOption) === writeOptionValue)
@@ -578,7 +579,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       assert (collected.size == 1)
 
       collected = qe.executedPlan.collect {
-        case AppendDataExec(_, _, write, _, _) =>
+        case AppendDataExec(_, _, _, write, _, _) =>
           val append = write.toBatch.asInstanceOf[InMemoryBaseTable#Append]
           assertTargetOptions(append.info.options)
       }
@@ -599,7 +600,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
         s"`$writeOption` = '$writeOptionValue') VALUES (3, 'c'), (4, 'd')")
       var collected = df.queryExecution.optimizedPlan.collect {
         case CommandResult(_,
-          OverwriteByExpression(relation: DataSourceV2Relation, _, _, _, _, _, _, _),
+          OverwriteByExpression(relation: DataSourceV2Relation, _, _, _, _, _, _, _, _),
           _, _) =>
           assert(relation.table.isInstanceOf[InMemoryBaseTable])
           assertTargetOptions(relation.options)
@@ -608,7 +609,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
 
       collected = df.queryExecution.executedPlan.collect {
         case CommandResultExec(
-          _, OverwriteByExpressionExec(_, _, write, _, _),
+          _, OverwriteByExpressionExec(_, _, _, write, _, _),
           _) =>
           val append = write.toBatch.asInstanceOf[InMemoryBaseTable#TruncateAndAppend]
           assertTargetOptions(append.info.options)
@@ -640,7 +641,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       val qe = captured.head
       var collected = qe.optimizedPlan.collect {
         case OverwritePartitionsDynamic(
-            relation: DataSourceV2Relation, _, writeOptions, _, _, _) =>
+            relation: DataSourceV2Relation, _, writeOptions, _, _, _, _) =>
           assert(relation.table.isInstanceOf[InMemoryBaseTable])
           assert(writeOptions(loadOption) === loadOptionValue)
           assert(writeOptions(writeOption) === writeOptionValue)
@@ -648,7 +649,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       assert (collected.size == 1)
 
       collected = qe.executedPlan.collect {
-        case OverwritePartitionsDynamicExec(_, _, write, _, _) =>
+        case OverwritePartitionsDynamicExec(_, _, _, write, _, _) =>
           val dynOverwrite = write.toBatch.asInstanceOf[InMemoryBaseTable#DynamicOverwrite]
           assertTargetOptions(dynOverwrite.info.options)
       }
@@ -670,7 +671,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
         s"VALUES (3, 'c'), (4, 'd')")
       var collected = df.queryExecution.optimizedPlan.collect {
         case CommandResult(_,
-          OverwriteByExpression(relation: DataSourceV2Relation, _, _, _, _, _, _, _),
+          OverwriteByExpression(relation: DataSourceV2Relation, _, _, _, _, _, _, _, _),
           _, _) =>
           assert(relation.table.isInstanceOf[InMemoryBaseTable])
           assertTargetOptions(relation.options)
@@ -679,7 +680,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
 
       collected = df.queryExecution.executedPlan.collect {
         case CommandResultExec(
-          _, OverwriteByExpressionExec(_, _, write, _, _),
+          _, OverwriteByExpressionExec(_, _, _, write, _, _),
           _) =>
           val append = write.toBatch.asInstanceOf[InMemoryBaseTable#TruncateAndAppend]
           assertTargetOptions(append.info.options)
@@ -710,7 +711,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       val qe = captured.head
       var collected = qe.optimizedPlan.collect {
         case OverwriteByExpression(
-            relation: DataSourceV2Relation, _, _, writeOptions, _, _, _, _) =>
+            relation: DataSourceV2Relation, _, _, writeOptions, _, _, _, _, _) =>
           assert(relation.table.isInstanceOf[InMemoryBaseTable])
           assert(writeOptions(loadOption) === loadOptionValue)
           assert(writeOptions(writeOption) === writeOptionValue)
@@ -718,7 +719,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       assert (collected.size == 1)
 
       collected = qe.executedPlan.collect {
-        case OverwriteByExpressionExec(_, _, write, _, _) =>
+        case OverwriteByExpressionExec(_, _, _, write, _, _) =>
           val append = write.toBatch.asInstanceOf[InMemoryBaseTable#TruncateAndAppend]
           assertTargetOptions(append.info.options)
       }
@@ -752,7 +753,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       val qe = captured.head
       val logicalWrites = qe.optimizedPlan.collect {
         case OverwritePartitionsDynamic(
-            relation: DataSourceV2Relation, _, writeOptions, _, _, _) =>
+            relation: DataSourceV2Relation, _, writeOptions, _, _, _, _) =>
           assert(relation.table.isInstanceOf[InMemoryBaseTable])
           assert(writeOptions(loadOption) === loadOptionValue)
           assert(writeOptions(writeOption) === writeOptionValue)
@@ -760,7 +761,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       assert(logicalWrites.size === 1)
 
       val physicalWrites = qe.executedPlan.collect {
-        case OverwritePartitionsDynamicExec(_, _, write, _, _) =>
+        case OverwritePartitionsDynamicExec(_, _, _, write, _, _) =>
           val dynamicOverwrite = write.toBatch.asInstanceOf[InMemoryBaseTable#DynamicOverwrite]
           assertTargetOptions(dynamicOverwrite.info.options)
       }
@@ -791,7 +792,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
 
       var collected = qe.optimizedPlan.collect {
         case OverwriteByExpression(
-            relation: DataSourceV2Relation, _, _, writeOptions, _, _, _, _) =>
+            relation: DataSourceV2Relation, _, _, writeOptions, _, _, _, _, _) =>
           assert(relation.table.isInstanceOf[InMemoryBaseTable])
           assert(writeOptions(loadOption) === loadOptionValue)
           assert(writeOptions(writeOption) === writeOptionValue)
@@ -799,7 +800,7 @@ class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
       assert (collected.size == 1)
 
       collected = qe.executedPlan.collect {
-        case OverwriteByExpressionExec(_, _, write, _, _) =>
+        case OverwriteByExpressionExec(_, _, _, write, _, _) =>
           val append = write.toBatch.asInstanceOf[InMemoryBaseTable#TruncateAndAppend]
           assertTargetOptions(append.info.options)
       }

@@ -682,20 +682,45 @@ object WatermarkSupport {
       optionalWatermarkMs: Option[Long]): Option[Expression] = {
     if (optionalWatermarkExpression.isEmpty || optionalWatermarkMs.isEmpty) return None
 
-    val watermarkAttribute = optionalWatermarkExpression.get
-    // If we are evicting based on a window, use the end of the window. Otherwise just
-    // use the attribute itself.
-    val evictionExpression =
-      if (watermarkAttribute.dataType.isInstanceOf[StructType]) {
-        LessThanOrEqual(
-          GetStructField(watermarkAttribute, 1),
-          Literal(optionalWatermarkMs.get * 1000))
-      } else {
-        LessThanOrEqual(
-          watermarkAttribute,
-          Literal(optionalWatermarkMs.get * 1000))
-      }
-    Some(evictionExpression)
+    Some(LessThanOrEqual(
+      eventTimeValue(optionalWatermarkExpression.get),
+      Literal(optionalWatermarkMs.get * 1000)))
+  }
+
+  /**
+   * The event time, in microseconds, that a watermark column carries: the column itself for a
+   * timestamp, or the end of the window for a window struct.
+   */
+  def eventTimeValue(eventTimeColumn: Expression): Expression =
+    eventTimeColumn.dataType match {
+      case window: StructType => GetStructField(eventTimeColumn, windowEndOrdinal(window))
+      case _ => eventTimeColumn
+    }
+
+  /**
+   * The ordinal of the event time in a window struct. With the fix enabled, use the first
+   * field named `end` if it is a timestamp, as required by `withWatermark`. Otherwise use the
+   * second-field ordinal 1, preserving state eviction's old choice and V4's old row read.
+   */
+  def windowEndOrdinal(window: StructType): Int = windowEndField(window).ordinal
+
+  private[sql] case class WindowEventTimeRead(
+      numFields: Int,
+      ordinal: Int,
+      readsWindowEnd: Boolean)
+
+  /**
+   * The field count and ordinal for reading a window struct from an UnsafeRow in join state V4.
+   * The old reader used two fields even for a wider struct. Its bitmap offset differs from the
+   * real layout once the struct has more than 64 fields, so the kill switch must preserve both
+   * arguments to the old read.
+   */
+  private[sql] def windowEndField(window: StructType): WindowEventTimeRead = {
+    EventTimeWatermark.windowEndOrdinalByName(window) match {
+      case Some(ordinal) => WindowEventTimeRead(window.length, ordinal, readsWindowEnd = true)
+      // transformWithState can set an event time column without the withWatermark type check.
+      case None => WindowEventTimeRead(2, 1, readsWindowEnd = false)
+    }
   }
 
   /**
@@ -1659,26 +1684,26 @@ case class StreamingDeduplicateWithinWatermarkExec(
     child: SparkPlan,
     stateInfo: Option[StatefulOperatorStateInfo] = None,
     eventTimeWatermarkForLateEvents: Option[Long] = None,
-    eventTimeWatermarkForEviction: Option[Long] = None)
+    eventTimeWatermarkForEviction: Option[Long] = None,
+    isRealTimeMode: Boolean = false)
   extends BaseStreamingDeduplicateExec {
+
+  // Mid-batch eviction can change output outside the guaranteed watermark-delay interval. Keep
+  // existing micro-batch behavior even when the shared factor is set for another operator; only
+  // real-time mode trades that behavior for spreading cleanup across its long-running batches.
+  override protected val incrementalCleanupFactor: Long =
+    if (isRealTimeMode) conf.getConf(SQLConf.STREAMING_STATE_INCREMENTAL_CLEANUP_FACTOR) else 0L
 
   protected val schemaForValueRow: StructType = StructType(
     Array(StructField("expiresAtMicros", LongType, nullable = false)))
 
   protected val extraOptionOnStateStore: Map[String, String] = Map.empty
 
-  // Incremental cleanup is deliberately NOT enabled for dropDuplicatesWithinWatermark. Its dedup
-  // key is only the user's columns; the expiry (`expiresAtMicros`) lives in the value row and is
-  // decoupled from a record's event time. So two records that share a dedup key can have different
-  // event times, and one can be non-late while the other's stored entry has already expired.
-  // Evicting that entry mid-batch (as incremental cleanup would) makes a later non-late record with
-  // the same key miss the existing entry and be emitted as new -- an output that depends on the
-  // cleanup factor and store iteration order. Evicting only at batch end (the inherited factor-0
-  // path) keeps the entry visible to every record in the batch, so the output is deterministic.
-  // (StreamingDeduplicateExec is immune because its key includes the event time: any record sharing
-  // an evictable key is itself late and is dropped by the late-events filter first.)
+  // Read when the plan is built, so that rows expire on the same scale as the watermark.
+  private val watermarkReadsWindowEnd: Boolean =
+    conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
 
-  // Below three variables are defined as lazy, as evaluating these variables does not work with
+  // Below variables are defined as lazy, as evaluating these variables does not work with
   // canonicalized plan. Specifically, attributes in child won't have an event time column in
   // the canonicalized plan. These variables are NOT referenced in canonicalized plan, hence
   // defining these variables as lazy would avoid such error.
@@ -1686,6 +1711,15 @@ case class StreamingDeduplicateWithinWatermarkExec(
     allowMultipleEventTimeColumns = false).get
   private lazy val delayThresholdMs = eventTimeCol.metadata.getLong(EventTimeWatermark.delayKey)
   private lazy val eventTimeColOrdinal: Int = child.output.indexOf(eventTimeCol)
+  // The event time of a row, in microseconds, as the watermark reads it: the end of the window
+  // for a window struct column.
+  @transient private lazy val eventTimeMicros: UnsafeRow => Long =
+    EventTimeWatermarkExec.eventTimeValue(eventTimeCol, watermarkReadsWindowEnd) match {
+      case _: Attribute => row => row.getLong(eventTimeColOrdinal)
+      case value =>
+        val projection = UnsafeProjection.create(value :: Nil, child.output)
+        row => projection(row).getLong(0)
+    }
 
   protected def initializeReusedDupInfoRow(): Option[UnsafeRow] = {
     val timeoutToUnsafeRow = UnsafeProjection.create(schemaForValueRow)
@@ -1701,9 +1735,7 @@ case class StreamingDeduplicateWithinWatermarkExec(
     assert(reusedDupInfoRow.isDefined, "This should have reused row.")
     val timeoutRow = reusedDupInfoRow.get
 
-    // We expect data type of event time column to be TimestampType or TimestampNTZType which both
-    // are internally represented as Long.
-    val timestamp = data.getLong(eventTimeColOrdinal)
+    val timestamp = eventTimeMicros(data)
     // The unit of timestamp in Spark is microseconds, convert the delay threshold to micros.
     val expiresAt = timestamp + DateTimeUtils.millisToMicros(delayThresholdMs)
 
@@ -1715,17 +1747,23 @@ case class StreamingDeduplicateWithinWatermarkExec(
     val numRemovedStateRows = longMetric("numRemovedStateRows")
     val numRowsReadDuringEviction = longMetric("numRowsReadDuringEviction")
 
-    // Incremental cleanup is not enabled for this operator (this class does not override the base
-    // incrementalCleanupFactor, which defaults to 0 -- see the class-level comment for why), so
-    // eviction always runs once at batch end against the eviction watermark.
-    val watermarkForEviction = DateTimeUtils.millisToMicros(eventTimeWatermarkForEviction.get)
+    // Incremental cleanup must use the late-events watermark: a non-late duplicate can still be
+    // below the newer eviction watermark. Removing its entry too early could admit a duplicate
+    // within the watermark-delay interval. At batch end, with incremental cleanup disabled, all
+    // input has been processed and the eviction watermark is safe.
+    val incrementalAwareEvictionWatermark = if (doIncrementalCleanup) {
+      eventTimeWatermarkForLateEvents
+    } else {
+      eventTimeWatermarkForEviction
+    }
+    val watermarkForEviction = DateTimeUtils.millisToMicros(incrementalAwareEvictionWatermark.get)
 
     // We cannot reuse `EvictionIterator` here because it reads the eviction timestamp from the
     // state store key, whereas this operator stores `expiresAtMicros` in the value row (the key is
     // only the dedup key columns). Like EvictionIterator, this returns only the rows that are
-    // actually evicted, so numRemovedStateRows counts removals rather than state rows scanned.
-    // Unlike EvictionIterator, a row is removed in hasNext (via filter); that is safe here because
-    // without incremental cleanup the caller always drains the iterator.
+    // actually evicted, so the removal metrics count removals rather than state rows scanned.
+    // A row is removed in hasNext (via filter), so callers must check their removal budget before
+    // probing hasNext.
     store.iterator().filter { rowPair =>
       numRowsReadDuringEviction += 1
       val expiresAt = rowPair.value.getLong(0)
@@ -1779,7 +1817,8 @@ trait SchemaValidationUtils extends Logging {
       session: SparkSession,
       operatorStateMetadataVersion: Int = 2,
       stateStoreEncodingFormat: String = StateStoreEncoding.UnsafeRow.toString,
-      isRealTimeMode: Boolean = false
+      isRealTimeMode: Boolean = false,
+      valueSchemaValidator: Option[StateSchemaCompatibilityChecker.ValueSchemaValidator] = None
   ): List[StateSchemaValidationResult] = {
     assert(stateSchemaVersion >= 3)
     val usingAvro = stateStoreEncodingFormat == StateStoreEncoding.Avro.toString
@@ -1817,7 +1856,8 @@ trait SchemaValidationUtils extends Logging {
         storeName = StateStoreId.DEFAULT_STORE_NAME,
         oldSchemaFilePaths = oldStateSchemaFilePaths,
         newSchemaFilePath = Some(newStateSchemaFilePath),
-        schemaEvolutionEnabled = usingAvro && schemaEvolutionEnabledForOperator))
+        schemaEvolutionEnabled = usingAvro && schemaEvolutionEnabledForOperator,
+        valueSchemaValidator = valueSchemaValidator))
   }
 }
 

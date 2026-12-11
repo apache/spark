@@ -122,9 +122,6 @@ Example usage is
 ```bash
 # To build additional PySpark docker image
 $ ./bin/docker-image-tool.sh -r <repo> -t my-tag -p ./kubernetes/dockerfiles/spark/bindings/python/Dockerfile build
-
-# To build additional SparkR docker image
-$ ./bin/docker-image-tool.sh -r <repo> -t my-tag -R ./kubernetes/dockerfiles/spark/bindings/R/Dockerfile build
 ```
 
 You can also use the [Apache Spark Docker images](https://hub.docker.com/r/apache/spark) (such as `apache/spark:<version>`) directly.
@@ -714,15 +711,74 @@ the cluster.
 When there exists a log collection system, you can expose it at Spark Driver `Executors` tab UI. For example,
 
 ```
-spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}'
+{% raw %}spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}'{% endraw %}
 ```
 
 You can add additional custom variables to this url template, populated with the values of existing executor environment variables like
 
 ```
 spark.executorEnv.SPARK_EXECUTOR_ATTRIBUTE_YOUR_VAR='$(EXISTING_EXECUTOR_ENV_VAR)'
-spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}&your_var={{YOUR_VAR}}'
+{% raw %}spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}&your_var={{YOUR_VAR}}'{% endraw %}
 ```
+
+{% raw %}
+The driver log link works the same way with `spark.ui.custom.driver.log.url`. For example,
+
+```
+spark.ui.custom.driver.log.url='https://log-server/log?appId={{APP_ID}}&execId=driver'
+```
+
+Each driver environment variable `SPARK_DRIVER_ATTRIBUTE_<NAME>` provides the attribute for the pattern `{{<NAME>}}`, with `<NAME>` in upper case, for example
+
+```
+spark.kubernetes.driverEnv.SPARK_DRIVER_ATTRIBUTE_YOUR_VAR='$(EXISTING_DRIVER_ENV_VAR)'
+spark.ui.custom.driver.log.url='https://log-server/log?appId={{APP_ID}}&execId=driver&your_var={{YOUR_VAR}}'
+```
+
+Notes on the driver log URL:
+
+- `SPARK_DRIVER_ATTRIBUTE_<NAME>` takes precedence over the built-in attribute of the same name. The `{{FILE_NAME}}`
+  pattern is the exception: it is set via `SPARK_DRIVER_ATTRIBUTE_LOG_FILES` (see the table below).
+- Kubernetes expands a `$(VAR)` reference only if `VAR` is defined earlier in the container's env list, for example
+  via a pod template. Otherwise, Kubernetes leaves the reference as is, which gives a broken link.
+- In client mode, `spark.kubernetes.driverEnv.*` has no effect; set `SPARK_DRIVER_ATTRIBUTE_<NAME>` in the
+  environment of the driver process instead.
+- In client mode, the driver may run outside any pod. Then `{{KUBERNETES_NAMESPACE}}` is the namespace of the
+  executors, and a URL template without `{{KUBERNETES_POD_NAME}}` also gives a link to such drivers. Include
+  `{{KUBERNETES_POD_NAME}}` to link only drivers that set `spark.kubernetes.driver.pod.name`: Spark sets it in cluster
+  mode, and a client-mode driver in a pod should set it (see
+  [Client Mode Executor Pod Garbage Collection](#client-mode-executor-pod-garbage-collection)).
+- Driver-pod-only mode (`spark.kubernetes.driver.master` set to a local master) does not support this configuration.
+- In the History Server, `spark.history.custom.driver.log.url`, and then `spark.history.custom.executor.log.url`, also
+  apply to the driver row (see [Monitoring](monitoring.html)). They replace the recorded driver log URL if the recorded
+  driver attributes fill all patterns of their URL template.
+- Neither the URL template nor `SPARK_DRIVER_ATTRIBUTE_*` values may contain secrets: when this configuration is
+  set, the log URLs and the driver attributes are written to the event log and can be read through the REST API.
+{% endraw %}
+
+#### Available patterns for custom driver log URL
+
+<table>
+    <thead><tr><th>Pattern</th><th>Meaning</th></tr></thead>
+    <tr>
+      <td>&#123;&#123;APP_ID&#125;&#125;</td>
+      <td>The Spark application ID.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;KUBERNETES_NAMESPACE&#125;&#125;</td>
+      <td>The value of <code>spark.kubernetes.namespace</code>, which is <code>default</code> if not set.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;KUBERNETES_POD_NAME&#125;&#125;</td>
+      <td>The value of <code>spark.kubernetes.driver.pod.name</code>, which Spark sets in cluster mode. In client mode, only available if <code>spark.kubernetes.driver.pod.name</code> is set.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;FILE_NAME&#125;&#125;</td>
+      <td>The name of the driver log, which is <code>log</code> by default. Set <code>SPARK_DRIVER_ATTRIBUTE_LOG_FILES</code> to a comma-separated list of names without spaces, for example <code>stdout,stderr</code>, to get one link per name.</td>
+    </tr>
+</table>
+
+If the URL template uses a pattern that has no attribute, no custom driver log URL is shown.
 
 ### Accessing Driver UI
 
@@ -924,7 +980,7 @@ See the [configuration page](configuration.html) for information on Spark config
     Container image to use for the Spark application.
     This is usually of the form <code>example.com/repo/spark:v1.0.0</code>.
     This configuration is required and must be provided by the user, unless explicit
-    images are provided for each different container type. Note that <code>{{SPARK_VERSION}}</code> 
+    images are provided for each different container type. Note that <code>{% raw %}{{SPARK_VERSION}}{% endraw %}</code> 
     is the built-in variable that will be substituted with current Spark's version.
   </td>
   <td>2.3.0</td>
@@ -933,7 +989,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.driver.container.image</code></td>
   <td><code>(value of spark.kubernetes.container.image)</code></td>
   <td>
-    Custom container image to use for the driver. Note that <code>{{SPARK_VERSION}}</code> 
+    Custom container image to use for the driver. Note that <code>{% raw %}{{SPARK_VERSION}}{% endraw %}</code> 
     is the built-in variable that will be substituted with current Spark's version.
   </td>
   <td>2.3.0</td>
@@ -942,7 +998,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.executor.container.image</code></td>
   <td><code>(value of spark.kubernetes.container.image)</code></td>
   <td>
-    Custom container image to use for executors. Note that <code>{{SPARK_VERSION}}</code> 
+    Custom container image to use for executors. Note that <code>{% raw %}{{SPARK_VERSION}}{% endraw %}</code> 
     is the built-in variable that will be substituted with current Spark's version.
   </td>
   <td>2.3.0</td>
@@ -1318,8 +1374,8 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     Prefix to use in front of the executor pod names. It must conform the rules defined by the Kubernetes
     <a href="https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#dns-label-names">DNS Label Names</a>.
-    The prefix will be used to generate executor pod names in the form of <code>\$podNamePrefix-exec-\$id</code>, where the `id` is
-    a positive int value, so the length of the `podNamePrefix` needs to be less than or equal to 47(= 63 - 10 - 6).
+    The prefix will be used to generate executor pod names in the form of <code>\$podNamePrefix-exec-\$id</code>, where the <code>id</code> is
+    a positive int value, so the length of the <code>podNamePrefix</code> needs to be less than or equal to 47(= 63 - 10 - 6).
   </td>
   <td>2.3.0</td>
 </tr>
@@ -1810,8 +1866,8 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.scheduler.name</code></td>
   <td>(none)</td>
   <td>
-    Specify the scheduler name for driver and executor pods. If `spark.kubernetes.driver.scheduler.name` or
-    `spark.kubernetes.executor.scheduler.name` is set, will override this.
+    Specify the scheduler name for driver and executor pods. If <code>spark.kubernetes.driver.scheduler.name</code> or
+    <code>spark.kubernetes.executor.scheduler.name</code> is set, will override this.
   </td>
   <td>3.3.0</td>
 </tr>
@@ -1937,7 +1993,7 @@ See the [configuration page](configuration.html) for information on Spark config
     If true, driver pod tries to reuse driver-owned on-demand persistent volume claims
     of the deleted executor pods if exists. This can be useful to reduce executor pod
     creation delay by skipping persistent volume creations. Note that a pod in
-    `Terminating` pod status is not a deleted pod by definition and its resources
+    <code>Terminating</code> pod status is not a deleted pod by definition and its resources
     including persistent volume claims are not reusable yet. Spark will create new
     persistent volume claims when there exists no reusable one. In other words, the total
     number of persistent volume claims can be larger than the number of running executors
@@ -1970,9 +2026,9 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>(none)</td>
   <td>
     Class names of an extra driver pod feature step implementing
-    `KubernetesFeatureConfigStep`. This is a stable developer API. Comma separated.
+    <code>KubernetesFeatureConfigStep</code>. This is a stable developer API. Comma separated.
     Runs after all of Spark internal feature steps. Since 3.3.0, your driver feature step
-    can implement `KubernetesDriverCustomFeatureConfigStep` where the driver config
+    can implement <code>KubernetesDriverCustomFeatureConfigStep</code> where the driver config
     is also available.
   </td>
   <td>3.2.0</td>
@@ -1991,9 +2047,9 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>(none)</td>
   <td>
     Class names of an extra executor pod feature step implementing
-    `KubernetesFeatureConfigStep`. This is a stable developer API. Comma separated.
+    <code>KubernetesFeatureConfigStep</code>. This is a stable developer API. Comma separated.
     Runs after all of Spark internal feature steps. Since 3.3.0, your executor feature step
-    can implement `KubernetesExecutorCustomFeatureConfigStep` where the executor config
+    can implement <code>KubernetesExecutorCustomFeatureConfigStep</code> where the executor config
     is also available.
   </td>
   <td>3.2.0</td>
@@ -2036,7 +2092,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     Allocator to use for pods. Possible values are <code>direct</code> (the default),
     <code>statefulset</code>, <code>deployment</code>, or a full class name of a class
-    implementing `AbstractPodsAllocator`. Future version may add Job or replicaset. 
+    implementing <code>AbstractPodsAllocator</code>. Future version may add Job or replicaset.
     This is a developer API and may change or be removed at anytime.  
   </td>
   <td>3.3.0</td>
@@ -2064,7 +2120,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.executor.enablePollingWithResourceVersion</code></td>
   <td><code>false</code></td>
   <td>
-    If true, `resourceVersion` is set with `0` during invoking pod listing APIs
+    If true, <code>resourceVersion</code> is set with <code>0</code> during invoking pod listing APIs
     in order to allow API Server-side caching. This should be used carefully.
   </td>
   <td>3.3.0</td>
@@ -2081,7 +2137,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.executor.rollInterval</code></td>
   <td><code>0s</code></td>
   <td>
-    Interval between executor roll operations. It's disabled by default with `0s`.
+    Interval between executor roll operations. It's disabled by default with <code>0s</code>.
   </td>
   <td>3.3.0</td>
 </tr>

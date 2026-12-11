@@ -761,6 +761,66 @@ class ArrowColumnVectorSuite extends SparkFunSuite {
     allocator.close()
   }
 
+  test("FILE") {
+    Seq(FileType(), FileType.external).foreach { ft =>
+      val allocator = ArrowUtils.rootAllocator.newChildAllocator("file", 0, Long.MaxValue)
+      val vector = ArrowUtils
+        .toArrowField("file", ft, nullable = true, null)
+        .createVector(allocator)
+        .asInstanceOf[StructVector]
+      vector.allocateNew()
+      val uri = vector.getChild("uri").asInstanceOf[VarCharVector]
+      val offset = vector.getChild("offset").asInstanceOf[BigIntVector]
+      val size = vector.getChild("size").asInstanceOf[BigIntVector]
+      val contentType = vector.getChild("content_type").asInstanceOf[VarCharVector]
+      val checksum = vector.getChild("checksum").asInstanceOf[VarCharVector]
+      val inline = vector.getChild("inline").asInstanceOf[VarBinaryVector]
+
+      vector.setIndexDefined(0)
+      uri.setSafe(0, "s3://bucket/a.pdf".getBytes("UTF-8"))
+      offset.setSafe(0, 10L)
+      size.setSafe(0, 2048L)
+      contentType.setSafe(0, "application/pdf".getBytes("UTF-8"))
+      checksum.setSafe(0, "MD5:abc".getBytes("UTF-8"))
+      inline.setSafe(0, Array[Byte](1, 2))
+      vector.setIndexDefined(1)
+      uri.setSafe(1, "/data/b.txt".getBytes("UTF-8"))
+      offset.setNull(1)
+      size.setNull(1)
+      contentType.setNull(1)
+      checksum.setNull(1)
+      inline.setNull(1)
+      vector.setNull(2)
+      uri.setNull(2)
+      offset.setNull(2)
+      size.setNull(2)
+      contentType.setNull(2)
+      checksum.setNull(2)
+      inline.setNull(2)
+      vector.setValueCount(3)
+
+      val columnVector = new ArrowColumnVector(vector)
+      assert(columnVector.dataType === ft)
+      assert(columnVector.hasNull)
+      assert(columnVector.numNulls === 1)
+
+      val row0 = columnVector.getStruct(0)
+      assert(row0.getUTF8String(0) === UTF8String.fromString("s3://bucket/a.pdf"))
+      assert(row0.getLong(1) === 10L)
+      assert(row0.getLong(2) === 2048L)
+      assert(row0.getUTF8String(3) === UTF8String.fromString("application/pdf"))
+      assert(row0.getUTF8String(4) === UTF8String.fromString("MD5:abc"))
+      assert(row0.getBinary(5) === Array[Byte](1, 2))
+      val row1 = columnVector.getStruct(1)
+      assert(row1.getUTF8String(0) === UTF8String.fromString("/data/b.txt"))
+      assert((1 to 5).forall(row1.isNullAt))
+      assert(columnVector.isNullAt(2))
+
+      columnVector.close()
+      allocator.close()
+    }
+  }
+
   test("struct") {
     val allocator = ArrowUtils.rootAllocator.newChildAllocator("struct", 0, Long.MaxValue)
     val schema = new StructType().add("int", IntegerType).add("long", LongType)
@@ -968,6 +1028,29 @@ class ArrowColumnVectorSuite extends SparkFunSuite {
 
     tzColumn.close()
     ntzColumn.close()
+    allocator.close()
+  }
+
+  test("SPARK-62768: hasNull of a range of rows") {
+    val allocator = ArrowUtils.rootAllocator.newChildAllocator("int", 0, Long.MaxValue)
+    val vector = ArrowUtils.toArrowField("int", IntegerType, nullable = true, null)
+      .createVector(allocator).asInstanceOf[IntVector]
+    vector.allocateNew()
+
+    (0 until 200).foreach { i =>
+      vector.setSafe(i, i)
+    }
+    vector.setNull(75)
+    vector.setNull(100)
+    vector.setValueCount(200)
+
+    val columnVector = new ArrowColumnVector(vector)
+    for (rowId <- 0 to 200; count <- 0 to 200 - rowId) {
+      assert(columnVector.hasNull(rowId, count) ===
+        (rowId until rowId + count).exists(columnVector.isNullAt), s"rowId=$rowId, count=$count")
+    }
+
+    columnVector.close()
     allocator.close()
   }
 
