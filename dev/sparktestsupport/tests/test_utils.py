@@ -32,12 +32,20 @@ from sparktestsupport.utils import (
 
 
 class DetermineModulesForFilesTests(unittest.TestCase):
-    def test_github_files_only_count_in_github_actions(self):
-        for environ, expected in (({}, set()), ({"GITHUB_ACTIONS": "true"}, {modules.root})):
-            with self.subTest(environ=environ), mock.patch.dict(os.environ, environ, clear=True):
-                self.assertEqual(
-                    determine_modules_for_files([".github/workflows/build_main.yml"]), expected
-                )
+    def test_lint_workflows_module_selection(self):
+        cases = {
+            ".github/workflows/stale.yml": {modules.lint_workflows},
+            ".github/workflows/build_and_test.yml": {modules.build, modules.lint_workflows},
+            ".github/workflows/build_main.yml": {modules.build, modules.lint_workflows},
+            ".github/actions/setup-build-env/action.yml": {modules.build, modules.lint_workflows},
+            "dev/lint-workflows": {modules.lint_workflows},
+            ".github/labeler.yml": set(),
+            ".github/workflows/images/workflow-enable-button.png": set(),
+        }
+        with mock.patch.dict(os.environ, {}, clear=True):
+            for filename, expected in cases.items():
+                with self.subTest(filename=filename):
+                    self.assertEqual(determine_modules_for_files([filename]), expected)
 
     def test_lint_js_module_selection(self):
         cases = {
@@ -47,6 +55,7 @@ class DetermineModulesForFilesTests(unittest.TestCase):
                 modules.lint_js,
                 modules.lint_python,
                 modules.lint_java,
+                modules.lint_workflows,
             },
             "ui-test/tests/utils.test.js": {modules.lint_js, modules.ui_test},
             "ui-test/tests/__snapshots__/utils.test.js.snap": {modules.ui_test},

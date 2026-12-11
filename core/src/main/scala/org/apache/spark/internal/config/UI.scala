@@ -297,6 +297,20 @@ private[spark] object UI {
     .stringConf
     .createOptional
 
+  val CUSTOM_DRIVER_LOG_URL = ConfigBuilder("spark.ui.custom.driver.log.url")
+    .doc("Specifies a custom Spark driver log URL to support an external log service instead " +
+      "of using cluster managers' application log URLs in the Spark UI. Spark supports some " +
+      "path variables via patterns, which vary by cluster manager. Please check the " +
+      "documentation for your cluster manager to see which patterns are supported, if any. " +
+      "The resulting log URLs are recorded in the event log, so they also take effect when the " +
+      "application is viewed in the History Server. The new log URLs must be permanent, " +
+      "otherwise the driver log links may become dead links. Currently, only the Kubernetes " +
+      "cluster manager supports this configuration; other cluster managers ignore it.")
+    .version("4.5.0")
+    .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+    .stringConf
+    .createOptional
+
   val CUSTOM_EXECUTOR_LOG_URL = ConfigBuilder("spark.ui.custom.executor.log.url")
     .doc("Specifies custom spark executor log url for supporting external log service instead of " +
       "using cluster managers' application log urls in the Spark UI. Spark will support " +

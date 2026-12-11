@@ -1402,19 +1402,32 @@ class ExecutePlanResponse(google.protobuf.message.Message):
         DESCRIPTOR: google.protobuf.descriptor.Descriptor
 
         RELATION_FIELD_NUMBER: builtins.int
+        IS_COMMAND_FIELD_NUMBER: builtins.int
         @property
         def relation(self) -> pyspark.sql.connect.proto.relations_pb2.Relation: ...
+        is_command: builtins.bool
+        """(Optional) Whether the relation is the result of an executed command."""
         def __init__(
             self,
             *,
             relation: pyspark.sql.connect.proto.relations_pb2.Relation | None = ...,
+            is_command: builtins.bool | None = ...,
         ) -> None: ...
         def HasField(
-            self, field_name: typing_extensions.Literal["relation", b"relation"]
+            self,
+            field_name: typing_extensions.Literal[
+                "_is_command", b"_is_command", "is_command", b"is_command", "relation", b"relation"
+            ],
         ) -> builtins.bool: ...
         def ClearField(
-            self, field_name: typing_extensions.Literal["relation", b"relation"]
+            self,
+            field_name: typing_extensions.Literal[
+                "_is_command", b"_is_command", "is_command", b"is_command", "relation", b"relation"
+            ],
         ) -> None: ...
+        def WhichOneof(
+            self, oneof_group: typing_extensions.Literal["_is_command", b"_is_command"]
+        ) -> typing_extensions.Literal["is_command"] | None: ...
 
     class ArrowBatch(google.protobuf.message.Message):
         """Batch results of metrics."""

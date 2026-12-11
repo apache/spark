@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.hive
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row, SaveMode}
 import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
@@ -416,6 +417,68 @@ class DataSourceWithHiveMetastoreCatalogSuite
     }
   }
 
+  Seq(
+    "parquet" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+    "orc" -> HiveUtils.CONVERT_METASTORE_ORC.key
+  ).foreach { case (format, formatConvertConf) =>
+    test("SPARK-62859: Enabling convertMetastoreAsNullable should not reuse the cached " +
+      s"relation of Hive tables using $format file format") {
+      withTable("d") {
+        withSQLConf(
+          formatConvertConf -> "true",
+          HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
+          HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "false",
+          "hive.exec.dynamic.partition.mode" -> "nonstrict") {
+          sql(s"CREATE TABLE d (a INT NOT NULL, p INT) PARTITIONED BY (p) STORED AS $format")
+          sql("INSERT INTO d PARTITION (p) VALUES (NULL, 1)")
+          assert(!spark.table("d").schema("a").nullable)
+          withSQLConf(HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "true") {
+            checkAnswer(spark.table("d"), Row(null, 1))
+          }
+        }
+      }
+    }
+
+    test("SPARK-62859: Disabling convertMetastoreAsNullable should not reuse the cached " +
+      s"relation of Hive tables using $format file format") {
+      withTable("e") {
+        withSQLConf(
+          formatConvertConf -> "true",
+          HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "true",
+          HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "true") {
+          sql(s"CREATE TABLE e (a INT NOT NULL, p INT) PARTITIONED BY (p) STORED AS $format")
+          assert(spark.table("e").schema("a").nullable)
+          withSQLConf(HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false") {
+            val e = intercept[SparkRuntimeException] {
+              sql("INSERT INTO e PARTITION (p) VALUES (NULL, 1)")
+            }
+            assert(e.getCondition === "NOT_NULL_ASSERT_VIOLATION")
+          }
+        }
+      }
+    }
+
+    test("SPARK-62859: Disabling convertMetastoreAsNullable should not reuse the cached " +
+      s"relation of non-partitioned Hive tables using $format file format") {
+      withTable("n") {
+        withSQLConf(
+          formatConvertConf -> "true",
+          SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL.key -> "true",
+          HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "true",
+          HiveUtils.CONVERT_INSERTING_UNPARTITIONED_TABLE.key -> "true") {
+          sql(s"CREATE TABLE n (a INT NOT NULL) STORED AS $format")
+          checkAnswer(spark.table("n"), Nil)
+          withSQLConf(HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false") {
+            val e = intercept[SparkRuntimeException] {
+              sql("INSERT INTO n VALUES (NULL)")
+            }
+            assert(e.getCondition === "NOT_NULL_ASSERT_VIOLATION")
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-46934: Handle special characters in struct types") {
     withTable("t") {
       val schema =
@@ -523,6 +586,34 @@ class DataSourceWithHiveMetastoreCatalogSuite
       // Hive Metastore returns "" for tables without an explicit serde name.
       // This should be mapped to None, not Some("").
       assert(hiveTable.storage.serdeName === None)
+    }
+  }
+
+  Seq(
+    "parquet" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+    "orc" -> HiveUtils.CONVERT_METASTORE_ORC.key
+  ).foreach { case (format, formatConvertConf) =>
+    test("SPARK-62790: convertMetastoreAsNullable should make partition columns nullable " +
+      s"for Hive tables using $format file format") {
+      withTable("t") {
+        withSQLConf(
+          formatConvertConf -> "true",
+          HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
+          HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "false",
+          "hive.exec.dynamic.partition.mode" -> "nonstrict") {
+          sql(s"CREATE TABLE t (a INT, p INT NOT NULL) PARTITIONED BY (p) STORED AS $format")
+          sql("INSERT INTO t PARTITION (p) VALUES (1, NULL), (2, 2)")
+          assert(!spark.table("t").schema("p").nullable)
+          withSQLConf(HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "true") {
+            checkAnswer(spark.table("t"), Seq(Row(1, null), Row(2, 2)))
+            checkAnswer(sql("SELECT count(*) FROM t WHERE p IS NULL"), Row(1))
+            withSQLConf(HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "true") {
+              sql("INSERT INTO t PARTITION (p) VALUES (3, NULL)")
+            }
+            checkAnswer(sql("SELECT count(*) FROM t WHERE p IS NULL"), Row(2))
+          }
+        }
+      }
     }
   }
 }

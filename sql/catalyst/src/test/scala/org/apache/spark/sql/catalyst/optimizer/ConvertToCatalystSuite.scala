@@ -574,8 +574,10 @@ class ConvertToCatalystSuite extends PlanTest {
       val relation = LocalRelation(attrA)
       val option = Multiply(pref(0), pref(0))
       val tpudf = makeTPUDF(makePyUDF(arg), option)
-      val converted = ConvertToCatalyst(DeleteFromTable(relation, GreaterThan(tpudf, Literal(0L))))
-      assert(converted == DeleteFromTable(relation, GreaterThan(Multiply(arg, arg), Literal(0L))),
+      val delete = DeleteFromTable(relation, GreaterThan(tpudf, Literal(0L)))
+      val converted = ConvertToCatalyst(delete)
+      // `copy` keeps the command's output attributes, which the rule must not replace.
+      assert(converted == delete.copy(condition = GreaterThan(Multiply(arg, arg), Literal(0L))),
         s"Expected the argument left at both use sites: $converted")
 
       val costly = makeTPUDF(makePyUDF(Add(attrA, Literal(1L))), option)

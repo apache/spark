@@ -204,8 +204,9 @@ of the most common options to set are:
     driver is determined by the sum of <code>spark.driver.memoryOverhead</code>
     and <code>spark.driver.memory</code>. In Kubernetes driver-pod-only mode
     (e.g. <code>spark.kubernetes.driver.master=local[*]</code>), the sum also includes
-    <code>spark.memory.offHeap.size</code> when <code>spark.memory.offHeap.enabled=true</code>,
-    so <code>spark.driver.memoryOverhead</code> does not need to include it.
+    <code>spark.memory.offHeap.size</code> when <code>spark.memory.offHeap.enabled=true</code>
+    and, for PySpark applications, <code>spark.executor.pyspark.memory</code>,
+    so <code>spark.driver.memoryOverhead</code> does not need to include them.
   </td>
   <td>2.3.0</td>
 </tr>
@@ -1938,6 +1939,23 @@ Apart from these, the following properties are also available, and may be useful
     An interval in milliseconds to update the progress bar in the console.
   </td>
   <td>2.1.0</td>
+</tr>
+<tr>
+  <td><code>spark.ui.custom.driver.log.url</code></td>
+  <td>(none)</td>
+  <td>
+    Specifies a custom Spark driver log URL to support an external log service instead of using cluster
+    managers' application log URLs in the Spark UI. Spark supports some path variables via patterns,
+    which vary by cluster manager. Please check the documentation for your cluster manager to
+    see which patterns are supported, if any. <p/>
+    The resulting log URLs are recorded in the event log, so they also take effect when the application
+    is viewed in the History Server. The new log URLs must be permanent, otherwise the driver log links
+    may become dead links.
+    <p/>
+    Currently, only the Kubernetes cluster manager supports this configuration; other cluster managers
+    ignore it.
+  </td>
+  <td>4.5.0</td>
 </tr>
 <tr>
   <td><code>spark.ui.custom.executor.log.url</code></td>
