@@ -45,7 +45,7 @@ import org.apache.spark.resource.TestResourceIDs._
 import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcEnv, RpcTimeout}
 import org.apache.spark.scheduler.cluster.{CoarseGrainedSchedulerBackend, ExecutorInfo}
 import org.apache.spark.scheduler.cluster.CoarseGrainedClusterMessages._
-import org.apache.spark.util.{RpcUtils, SerializableBuffer, Utils}
+import org.apache.spark.util.{RpcUtils, SerializableBuffer, ThreadUtils, Utils}
 
 class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkContext
     with Eventually {
@@ -764,6 +764,127 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
     assert(executor.launchedTasks.isEmpty)
   }
 
+  test("pipelined slot check: a group is admitted while another job's task runs on a " +
+    "decommissioning executor") {
+    val backend = createDecommissionBackend()
+    // Another job's only task runs on executor 1, the only executor so far.
+    val executor1 = registerDecommissionExecutor(backend, "1")
+    val otherJob = submitDecommissionTestJob(new MyRDD(sc, 1, Nil))
+    eventually(timeout(10.seconds)) {
+      assert(outstandingTasksOfDecommissionTest(backend) === 1)
+    }
+    backend.driverEndpoint.send(ReviveOffers)
+    val otherTask = executor1.nextTask()
+    val executor2 = registerDecommissionExecutor(backend, "2")
+    val executor3 = registerDecommissionExecutor(backend, "3")
+
+    // Executor 1 starts decommissioning. The two slots of executors 2 and 3 remain, and both are
+    // idle. The other job's task keeps running on executor 1 and holds neither of them.
+    assert(backend.decommissionExecutors(
+      Array("1" -> ExecutorDecommissionInfo("host drain")), false, false) === Seq("1"))
+    assert(!backend.isExecutorActive("1"))
+
+    // The group needs two slots at once, for its producer task and its consumer task.
+    val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+    eventually(timeout(10.seconds)) {
+      pipelinedJob.value.foreach { result =>
+        assert(result.isSuccess, s"the group fits the two idle slots but was rejected: $result")
+      }
+      assert(outstandingTasksOfDecommissionTest(backend) === 2)
+    }
+    backend.driverEndpoint.send(ReviveOffers)
+    val groupTasks = Seq(executor2.nextTask(), executor3.nextTask())
+    assert(executor1.launchedTasks.isEmpty)
+    groupTasks.foreach(completeDecommissionTestTask(backend, _))
+    ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+
+    completeDecommissionTestTask(backend, otherTask)
+    ThreadUtils.awaitResult(otherJob, 10.seconds)
+  }
+
+  test("pipelined slot check: a group that does not fit is still rejected while an executor " +
+    "decommissions") {
+    val backend = createDecommissionBackend()
+    // Another job has two tasks: one runs on executor 1, the other on executor 2.
+    val executor1 = registerDecommissionExecutor(backend, "1")
+    val otherJob = submitDecommissionTestJob(new MyRDD(sc, 2, Nil))
+    eventually(timeout(10.seconds)) {
+      assert(outstandingTasksOfDecommissionTest(backend) === 2)
+    }
+    backend.driverEndpoint.send(ReviveOffers)
+    val otherTasks = mutable.ArrayBuffer(executor1.nextTask())
+    val executor2 = registerDecommissionExecutor(backend, "2")
+    backend.driverEndpoint.send(ReviveOffers)
+    otherTasks += executor2.nextTask()
+    registerDecommissionExecutor(backend, "3")
+
+    // Executor 1 starts decommissioning. Of the two remaining slots, the other job's task on
+    // executor 2 holds one, so a group that needs two slots at once does not fit.
+    assert(backend.decommissionExecutors(
+      Array("1" -> ExecutorDecommissionInfo("host drain")), false, false) === Seq("1"))
+    val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+    val failure = intercept[SparkException] {
+      ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+    }
+    checkError(
+      exception = failure.getCause.asInstanceOf[SparkException],
+      condition = "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT",
+      parameters = Map("numTasks" -> "2", "numSlots" -> "1"))
+
+    otherTasks.foreach(completeDecommissionTestTask(backend, _))
+    ThreadUtils.awaitResult(otherJob, 10.seconds)
+  }
+
+  test("pipelined slot check: a running task is left out only while its executor is " +
+    "decommissioning") {
+    val backend = createDecommissionBackend()
+    val scheduler = backend.taskScheduler
+    // A job has two tasks: one runs on executor 1, the other on executor 2.
+    val executor1 = registerDecommissionExecutor(backend, "1")
+    submitDecommissionTestJob(new MyRDD(sc, 2, Nil))
+    eventually(timeout(10.seconds)) {
+      assert(outstandingTasksOfDecommissionTest(backend) === 2)
+    }
+    backend.driverEndpoint.send(ReviveOffers)
+    executor1.nextTask()
+    val executor2 = registerDecommissionExecutor(backend, "2")
+    backend.driverEndpoint.send(ReviveOffers)
+    executor2.nextTask()
+    assert(backend.isExecutorActive("1") && backend.isExecutorActive("2"))
+
+    // Executor 1 starts decommissioning: it leaves the capacity, and its task leaves the count.
+    assert(backend.decommissionExecutors(
+      Array("1" -> ExecutorDecommissionInfo("host drain")), false, false) === Seq("1"))
+    assert(!backend.isExecutorActive("1"))
+    assert(outstandingTasksOfDecommissionTest(backend) === 1)
+
+    // The driver also asks to kill executor 1. Nothing changes until its loss is reported.
+    backend.killExecutors(Seq("1"), adjustTargetNumExecutors = false, countFailures = false,
+      force = true)
+    assert(backend.executorsPendingToRemove.contains("1"))
+    assert(!backend.isExecutorActive("1"))
+    assert(outstandingTasksOfDecommissionTest(backend) === 1)
+
+    // The driver asks to kill executor 2, which is not decommissioning. It leaves the capacity
+    // too, but its task stays in the count: the task is enqueued again when the executor is gone.
+    backend.killExecutors(Seq("2"), adjustTargetNumExecutors = false, countFailures = false,
+      force = true)
+    assert(backend.executorsPendingToRemove.contains("2"))
+    assert(!backend.isExecutorActive("2"))
+    assert(outstandingTasksOfDecommissionTest(backend) === 1)
+
+    // The loss of executor 1 is reported before its reason is known. Its task will be enqueued
+    // again when the reason arrives, so it is counted again from now on.
+    scheduler.executorLost("1", LossReasonPending)
+    assert(outstandingTasksOfDecommissionTest(backend) === 2)
+
+    // Executor 1 is removed, and its task is enqueued again.
+    backend.driverEndpoint.send(RemoveExecutor("1", ExecutorProcessLost("test")))
+    flushDecommissionBackend(backend)
+    assert(!backend.isExecutorActive("1"))
+    assert(outstandingTasksOfDecommissionTest(backend) === 2)
+  }
+
   test("SPARK-41766: New registered executor should receive decommission request" +
     " sent before registration") {
     val conf = new SparkConf()
@@ -1097,6 +1218,27 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
       task.executorId, task.taskId, TaskState.FINISHED, new SerializableBuffer(serializedResult),
       task.cpus, task.resources))
     flushDecommissionBackend(backend)
+  }
+
+  /**
+   * Submits a job with one result task per partition of `rdd`. The tasks do not run: a test
+   * finishes each of them with `completeDecommissionTestTask`.
+   */
+  private def submitDecommissionTestJob(rdd: RDD[(Int, Int)]): FutureAction[Unit] = {
+    sc.submitJob(rdd, (_: Iterator[(Int, Int)]) => 0, rdd.partitions.indices,
+      (_: Int, _: Int) => (), ())
+  }
+
+  /** A job with one pipelined producer task and one consumer task, which need a slot at once. */
+  private def pipelinedDecommissionTestRdd(): RDD[(Int, Int)] = {
+    val producer = new MyRDD(sc, 1, Nil)
+    new MyRDD(sc, 1, List(new PipelinedShuffleDependency(producer, new HashPartitioner(1))))
+  }
+
+  /** The count that the pipelined slot check subtracts from the capacity. */
+  private def outstandingTasksOfDecommissionTest(backend: DecommissionTestSchedulerBackend): Int = {
+    backend.taskScheduler.outstandingTasksForOtherWorkInProfile(
+      ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID, Set.empty)
   }
 
   private def startDecommissionRequest[T](body: => T): (Thread, FutureTask[T]) = {

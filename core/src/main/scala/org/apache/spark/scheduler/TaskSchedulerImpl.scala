@@ -175,9 +175,18 @@ private[spark] class TaskSchedulerImpl(
    * attempts so a retried stage is not double-counted, and is taken under a single lock so the
    * count is one consistent snapshot (both the per-profile total and the excluded members are read
    * together).
+   *
+   * A task that is running on a decommissioning executor is not counted. That executor no longer
+   * accepts tasks, so the scheduler backend leaves its slots out of the capacity that this count
+   * is compared against, and the task holds none of the counted slots. The task is counted again
+   * if it fails or is killed there, or once this scheduler learns that the executor is lost,
+   * because it then needs a slot on another executor. This assumes that no task has a second
+   * running copy within its task set, which holds because a pipelined job is rejected while
+   * speculation is enabled.
    */
   private[scheduler] def outstandingTasksForOtherWorkInProfile(
       resourceProfileId: Int, excludeStageIds: Set[Int]): Int = synchronized {
+    val draining = drainingExecutors
     taskSetsByStageIdAndAttempt.iterator.flatMap { case (stageId, attempts) =>
       if (excludeStageIds.contains(stageId)) {
         Iterator.empty
@@ -188,9 +197,20 @@ private[spark] class TaskSchedulerImpl(
           // outstanding tasks -- counting both would double-count that stage's demand. Matches the
           // !isZombie filtering used elsewhere on this map.
           .filter(tsm => !tsm.isZombie && tsm.taskSet.resourceProfileId == resourceProfileId)
-          .map(tsm => math.max(0, tsm.numTasks - tsm.tasksSuccessful))
+          .map { tsm =>
+            math.max(0,
+              tsm.numTasks - tsm.tasksSuccessful - tsm.unfinishedTasksRunningOn(draining))
+          }
       }
     }.sum
+  }
+
+  /**
+   * The executors that this scheduler tracks and no longer treats as alive: they are being
+   * decommissioned, and no new task is launched on them.
+   */
+  private def drainingExecutors: Set[String] = {
+    executorIdToRunningTaskIds.keysIterator.filterNot(isExecutorAlive).toSet
   }
 
   /**

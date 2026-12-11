@@ -2380,9 +2380,10 @@ private[spark] class DAGScheduler(
    * profile -- a group is required to be single-profile) minus what OTHER work (other jobs) has
    * outstanding -- running plus enqueued -- in that profile. Counting enqueued, not just running,
    * tasks charges a busy neighbor's queued backlog against capacity too, so a group is not admitted
-   * against slots other work is already committed to. Fails the job via `listener` with no retry --
-   * a transient shortfall is the caller's to retry (e.g. the streaming batch loop reruns it).
-   * Returns true (job failed) if it does not fit.
+   * against slots other work is already committed to. A task that is running on a decommissioning
+   * executor is not charged, because that executor's slots are no longer part of the capacity (see
+   * `pipelinedGroupFreeSlots`). Fails the job via `listener` with no retry -- a transient shortfall
+   * is the caller's to retry. Returns true (job failed) if it does not fit.
    *
    * The likeness to barrier's slot check is only that both reject before any stage is created
    * (leaving no partial state) and compute demand from the RDD graph. Retry behavior differs
@@ -2410,11 +2411,9 @@ private[spark] class DAGScheduler(
     }
     val rp = sc.resourceProfileManager.defaultResourceProfile
     val demand = pipelinedJobConcurrentTaskDemand(finalRDD, partitions.length)
-    val totalSlots = maxConcurrentTasksForProfile(rp.id)
     // No stage of this job exists yet, so it has no outstanding tasks of its own to exclude; only
     // other concurrent jobs' outstanding demand is charged, resource-profile-scoped.
-    val outstandingForOthers = outstandingTasksForOtherWork(rp.id, Set.empty)
-    val freeSlots = math.max(0, totalSlots - outstandingForOthers)
+    val freeSlots = pipelinedGroupFreeSlots(rp.id, Set.empty)
     if (demand > freeSlots) {
       logWarning(log"Rejecting job ${MDC(JOB_ID, jobId)}: pipelined stage group needs " +
         log"${MDC(NUM_TASKS, demand)} concurrent task slots but only " +
@@ -2454,6 +2453,21 @@ private[spark] class DAGScheduler(
         impl.outstandingTasksForOtherWorkInProfile(rpId, excludeStageIds)
       case _ => 0
     }
+
+  /**
+   * The slots of the given resource profile that are free for a pipelined group: the total
+   * capacity minus the outstanding tasks of work other than the stages in `excludeStageIds`.
+   *
+   * The outstanding tasks are read BEFORE the capacity, because an executor can start
+   * decommissioning between the two reads. In this order its running tasks are then still charged
+   * while its slots are already left out of the capacity, which understates the free slots. In the
+   * other order its slots would still be counted while its tasks are already left out, which
+   * overstates the free slots and could admit a group that does not fit.
+   */
+  private def pipelinedGroupFreeSlots(rpId: Int, excludeStageIds: Set[Int]): Int = {
+    val outstandingForOthers = outstandingTasksForOtherWork(rpId, excludeStageIds)
+    math.max(0, maxConcurrentTasksForProfile(rpId) - outstandingForOthers)
+  }
 
   /**
    * Whether `stage` is a member of a pipelined group -- i.e. it is connected to another stage by a
