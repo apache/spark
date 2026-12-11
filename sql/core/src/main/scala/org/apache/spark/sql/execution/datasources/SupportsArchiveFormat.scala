@@ -29,7 +29,7 @@ import scala.util.control.NonFatal
 
 import org.apache.commons.compress.archivers.ArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
-import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.archivers.tar.{TarArchiveEntry, TarArchiveInputStream}
 import org.apache.commons.compress.archivers.zip.ZipFile
 import org.apache.commons.io.ByteOrderMark
 import org.apache.commons.io.input.{BOMInputStream, CloseShieldInputStream}
@@ -535,7 +535,10 @@ object SupportsArchiveFormat {
             done = true
             cleanup()
           } else {
-            val entry = new PrefixedArchiveEntry(next._1, namePrefix)
+            // A top-level entry keeps its own class, so a parser that matches on it (binaryFile
+            // sizes a sparse tar entry by its real size) sees the container's entry type.
+            val entry =
+              if (namePrefix.isEmpty) next._1 else new PrefixedArchiveEntry(next._1, namePrefix)
             // Parse the entry stream; any unread remainder is skipped when the archive advances.
             val stream = CloseShieldInputStream.wrap(next._2)
             currentIter = if (isArchiveFileName(next._1.getName)) {
@@ -644,7 +647,11 @@ object SupportsArchiveFormat {
  */
 private class PrefixedArchiveEntry(entry: ArchiveEntry, prefix: String) extends ArchiveEntry {
   override def getName: String = prefix + entry.getName
-  override def getSize: Long = entry.getSize
+  // The stream of a sparse tar entry yields its real size, larger than the stored size.
+  override def getSize: Long = entry match {
+    case tarEntry: TarArchiveEntry => tarEntry.getRealSize
+    case e => e.getSize
+  }
   override def isDirectory: Boolean = entry.isDirectory
   override def getLastModifiedDate: java.util.Date = entry.getLastModifiedDate
 }

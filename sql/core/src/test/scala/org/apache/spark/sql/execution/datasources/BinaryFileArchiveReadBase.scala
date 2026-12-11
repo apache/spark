@@ -292,6 +292,21 @@ class BinaryFileTarArchiveReadSuite extends BinaryFileArchiveReadBase with TarAr
       }
     }
   }
+
+  test("wholeFile=false uses the real size of a sparse tar entry inside a nested tar") {
+    withTempDir { dir =>
+      val inner = new File(dir, "inner.tar")
+      writeSparseTar(inner)
+      val archive = new File(dir, "archive.tar")
+      writeArchive(archive, Seq("inner.tar" -> Files.readAllBytes(inner.toPath)))
+      assert(inner.delete())
+      val df = spark.read.format("binaryFile").option("wholeFile", "false")
+        .load(archive.getCanonicalPath)
+      val content = new Array[Byte](1020) ++ "tail".getBytes(StandardCharsets.US_ASCII)
+      checkAnswer(df.select("length", "content"), Row(1024L, content))
+      assert(df.select("path").head().getString(0).endsWith("archive.tar!/inner.tar!/sparse.bin"))
+    }
+  }
 }
 
 class BinaryFileZipArchiveReadSuite extends BinaryFileArchiveReadBase with ZipArchiveTestUtils {
