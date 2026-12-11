@@ -18,7 +18,8 @@
 package org.apache.spark.scheduler
 
 import java.io.{EOFException, InputStream, InputStreamReader, IOException}
-import java.nio.charset.{CodingErrorAction, StandardCharsets}
+import java.nio.{ByteBuffer, CharBuffer}
+import java.nio.charset.{CharsetDecoder, CoderResult, CodingErrorAction, StandardCharsets}
 
 import scala.annotation.tailrec
 
@@ -95,7 +96,7 @@ private[spark] class ReplayListenerBus(
       startOffset: Long,
       maybeTruncated: Boolean,
       eventsFilter: ReplayEventsFilter): Boolean = {
-    val lines = boundedLines(logData, sourceName, startOffset)
+    val lines = boundedLines(logData, sourceName, startOffset, maybeTruncated)
     replayEntries(lines, sourceName, startOffset, maybeTruncated, eventsFilter)
   }
 
@@ -108,11 +109,12 @@ private[spark] class ReplayListenerBus(
   private def boundedLines(
       logData: InputStream,
       sourceName: String,
-      startOffset: Long): Iterator[(String, Int)] = {
-    // Fail on malformed input like Source.getLines() does instead of replacing it.
-    val decoder = StandardCharsets.UTF_8.newDecoder()
-      .onMalformedInput(CodingErrorAction.REPORT)
-      .onUnmappableCharacter(CodingErrorAction.REPORT)
+      startOffset: Long,
+      maybeTruncated: Boolean): Iterator[(String, Int)] = {
+    // Fail on malformed input like Source.getLines() does instead of replacing it. A log that
+    // may be truncated can end in the middle of a code point, which leaves its last line
+    // incomplete like any other truncation.
+    val decoder = if (maybeTruncated) new TruncatedTailDecoder else strictUtf8Decoder()
     // Read decoded characters in bulk and scan them for '\n', instead of calling read() per
     // character on a BufferedReader, which takes a lock on every call.
     val reader = new InputStreamReader(logData, decoder)
@@ -315,6 +317,34 @@ private[spark] object ReplayListenerBus {
 
   // utility filter that selects all event logs during replay
   val SELECT_ALL_FILTER: ReplayEventsFilter = { (eventString: String) => true }
+
+  private def strictUtf8Decoder(): CharsetDecoder = StandardCharsets.UTF_8.newDecoder()
+    .onMalformedInput(CodingErrorAction.REPORT)
+    .onUnmappableCharacter(CodingErrorAction.REPORT)
+
+  /**
+   * A strict UTF-8 decoder that drops an incomplete sequence at the end of the input and reports
+   * malformed input anywhere else.
+   */
+  private class TruncatedTailDecoder
+    extends CharsetDecoder(StandardCharsets.UTF_8, 1.0f, 1.0f) {
+
+    private val utf8 = strictUtf8Decoder()
+
+    // `decodeLoop` leaves only an incomplete trailing sequence unread, and `decode` applies this
+    // action to it only at the end of the input.
+    onMalformedInput(CodingErrorAction.IGNORE)
+
+    override protected def decodeLoop(in: ByteBuffer, out: CharBuffer): CoderResult = {
+      val result = utf8.decode(in, out, false)
+      if (result.isError) {
+        result.throwException()
+      }
+      result
+    }
+
+    override protected def implReset(): Unit = utf8.reset()
+  }
 
   /** Accumulates a bounded prefix of one decoded line, allowing a possible trailing CR. */
   private[scheduler] class BoundedLineBuffer(maxLineLength: Int) {
