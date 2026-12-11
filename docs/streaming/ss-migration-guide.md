@@ -191,15 +191,17 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   removed in Spark 5.0. Setting it logs a deprecation warning; its behavior does not change. Setting
   it to `false` lets a streaming query that the correctness check for chained stateful operators
   rejects run with only a warning, and such a query can return wrong results. A stateful operator
-  after a streaming aggregation or `distinct` in Update or Complete output mode takes each row that
-  the aggregation emits again as a new row. A stateful operator after `flatMapGroupsWithState`,
-  `mapGroupsWithState` or `applyInPandasWithState` with an event time timeout can drop rows of its
-  output as late, or take a row that the function emits again for a key as a new row. Instead of
-  setting the config, change the query: run an aggregation or `distinct` in Append output mode; use
-  `transformWithState` with an event time column instead of an event time timeout; or run the
-  downstream stateful operator in a separate query that handles updated rows. (See
-  [SPARK-62866](https://issues.apache.org/jira/browse/SPARK-62866) for more details.)
-
+  after a streaming aggregation or SQL `DISTINCT` (such as `SELECT DISTINCT`, or `UNION` without
+  `ALL`) in Update or Complete output mode takes each row that the upstream operator emits again as
+  a new row. The DataFrame and Dataset method `distinct()` is `dropDuplicates()`, which emits each
+  distinct row only once, so the check does not reject a stateful operator after it. A stateful
+  operator after `flatMapGroupsWithState`, `mapGroupsWithState` or `applyInPandasWithState` with an
+  event time timeout can drop rows of its output as late, or take a row that the function emits
+  again for a key as a new row. Instead of setting the config, change the query: run an aggregation
+  or SQL `DISTINCT` in Append output mode; use `transformWithState` with an event time column
+  instead of an event time timeout; or run the downstream stateful operator in a separate query that
+  handles updated rows. (See [SPARK-62866](https://issues.apache.org/jira/browse/SPARK-62866) for
+  more details.)
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a watermark defined on a window column, such as
