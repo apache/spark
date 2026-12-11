@@ -18,9 +18,10 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Expression, LeafExpression, SubqueryExpression, Unevaluable}
+import org.apache.spark.sql.catalyst.expressions.{Expression, LeafExpression, Literal, SubqueryExpression, Unevaluable}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SupervisingCommand, V2WriteCommand}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, PARAMETER, PARAMETERIZED_QUERY, TreePattern, UNRESOLVED_WITH}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.types.DataType
@@ -207,6 +208,13 @@ object BindParameters extends Rule[LogicalPlan] with QueryErrorsBase {
   }
 
   private def bind(p0: LogicalPlan)(f: PartialFunction[Expression, Expression]): LogicalPlan = {
+    // A cursor body has its own source text. Attribute a bound literal to this occurrence of
+    // the marker, not to the USING argument in the enclosing statement.
+    def atMarker(value: Expression): Expression = value match {
+      case lit: Literal if CurrentOrigin.get.objectType.contains("CURSOR") => lit.copy()
+      case other => other
+    }
+    val replace = f.andThen((value: Expression) => atMarker(value))
     var stop = false
     p0.resolveOperatorsDownWithPruning(_.containsPattern(PARAMETER) && !stop) {
       case p1 =>
@@ -225,7 +233,7 @@ object BindParameters extends Rule[LogicalPlan] with QueryErrorsBase {
           case other => other
         }
         withBoundTable.transformExpressionsWithPruning(_.containsPattern(PARAMETER)) (
-          f orElse {
+          replace orElse {
             case sub: SubqueryExpression => sub.withNewPlan(bind(sub.plan)(f))
           })
     }

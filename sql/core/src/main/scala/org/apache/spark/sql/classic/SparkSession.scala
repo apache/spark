@@ -693,34 +693,12 @@ class SparkSession private(
     // Even if args is empty, we need to detect and reject parameter markers in the SQL.
     val parsedPlan = if (args.nonEmpty) {
       // Resolve and validate parameter arguments
-      val paramMap = args.zipWithIndex.map { case (arg, idx) =>
-        val name = if (idx < paramNames.length && paramNames(idx).nonEmpty) {
-          paramNames(idx)
-        } else {
-          s"_pos_$idx"
-        }
-        val expr = arg match {
-          case literal: Literal =>
-            // Already a Literal expression from ResolveExecuteImmediate - use it directly
-            literal
-          case _ =>
-            // Raw value or Column - convert to expression using lit()
-            lit(arg).expr
-        }
-        name -> expr
-      }.toMap
-
-      val resolvedParams = resolveAndValidateParameters(paramMap)
-      val paramExpressions = args.indices.map { idx =>
-        val name = if (idx < paramNames.length && paramNames(idx).nonEmpty) {
-          paramNames(idx)
-        } else {
-          s"_pos_$idx"
-        }
-        resolvedParams(name)
+      val expressions = args.iterator.map {
+        case literal: Literal => literal
+        case arg => lit(arg).expr
       }.toSeq
-
-      val paramContext = HybridParameterContext(paramExpressions, paramNames.toSeq)
+      val paramContext = HybridParameterContext.prepare(
+        expressions, paramNames.toImmutableArraySeq)(resolveAndValidateParameters)
       val parsed = sessionState.sqlParser.parsePlanWithParameters(sqlText, paramContext)
 
       // In legacy mode, wrap with GeneralParameterizedQuery for analyzer binding

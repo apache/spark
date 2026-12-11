@@ -180,6 +180,15 @@ import org.apache.spark.unsafe.types.UTF8String
     marker bindings are valid and every listed statement analyzed. An invalid overlay or
     script-wide marker error is reported on the script, even when empty, and on each listed
     statement. The script's references are the nested union.
+    With `spark.sql.scripting.cursorEnabled=true`, `PARSE` lists the unresolved references
+    in a `DECLARE CURSOR` query. `ANALYZE` resolves the query at each `OPEN`, against the
+    objects then in scope. Its markers bind to the `USING` arguments, not to the enclosing
+    script. Literal arguments supply values; other arguments supply only their types.
+    `OPEN` reports the resolved query's columns and references. A `CURSOR` error location
+    refers to the declared query text. Analysis does not open a cursor, fetch rows, or
+    check whether the cursor is already open or exhausted. If every path declares a visible
+    cursor but the query text differs, `FETCH` and `CLOSE` can resolve its name; `OPEN`
+    reports `PARSE_SQL_ANALYZE_AMBIGUOUS_CURSOR` instead of choosing one query.
     Later statements are still processed after a per-statement parse or analysis failure.
     Path-based relations keep `[format, path]` as written. Analysis may still run
     time-travel subqueries, infer file schemas, and call Python UDTF `analyze`.

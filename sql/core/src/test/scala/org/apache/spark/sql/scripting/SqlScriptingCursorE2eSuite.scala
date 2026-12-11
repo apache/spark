@@ -585,6 +585,13 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
     checkAnswer(result, Seq(Row(45)))
   }
 
+  test("OPEN rejects a subquery in USING as an unsupported parameter expression") {
+    val e = intercept[AnalysisException] {
+      sql("BEGIN DECLARE c CURSOR FOR SELECT ?; OPEN c USING (SELECT 1); END")
+    }
+    assert(e.getCondition === "UNSUPPORTED_EXPR_FOR_PARAMETER")
+  }
+
   test("Test 25: USING clause - various data types (matching EXECUTE IMMED...") {
     val result = sql(
       """
