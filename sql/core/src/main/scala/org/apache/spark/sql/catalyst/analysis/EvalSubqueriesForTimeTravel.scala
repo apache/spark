@@ -30,16 +30,19 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
  * Evaluates the scalar subqueries in the timestamp of a time travel, so that the relation can be
  * resolved as of that timestamp.
  *
- * A subquery is evaluated as a query of its own. The CTEs that it reads from the query around
- * it, and the CTEs that those read in turn, are defined in the evaluated subquery, as if its
- * WITH clause defined them. The analyzer resolves the plan of a subquery expression on its own,
- * without the CTE definitions of the query around it. A time travel in such a plan that reads
- * one of these CTEs is therefore left for the analysis of the query around it, and this rule also
- * visits the plans of subquery expressions.
+ * A subquery is evaluated as a query of its own. The CTEs that it references from the query
+ * around it, and the CTEs that those reference in turn, are defined in the evaluated subquery,
+ * as if its WITH clause defined them. The analyzer resolves the plan of a subquery expression on
+ * its own, without the CTE definitions of the query around it. A time travel in such a plan that
+ * references one of these CTEs is therefore left for the analysis of the query around it, and
+ * this rule also visits the plans of subquery expressions.
  *
- * As the timestamp is evaluated once, a CTE defined in the evaluated subquery cannot reference a
- * column of an outer query. A MATERIALIZED CTE defined in it cannot also be read by the rest of
- * the query, as it would be evaluated once for the subquery and once more for the other reads.
+ * As the timestamp is evaluated once, a CTE that the evaluated subquery reads, directly or
+ * through another CTE that it reads, cannot reference a column of an outer query, and a
+ * MATERIALIZED one cannot also be read by the rest of the query, as it would be evaluated once
+ * for the subquery and once more for the other reads. A CTE that is added only because an
+ * unread CTE references it, such as an unread CTE of the subquery's own WITH clause, is not
+ * evaluated, so neither restriction applies to it.
  */
 class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
@@ -57,7 +60,7 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
         val allReadCTEDefsFound = readCTEDefs.values.forall { case (_, complete) => complete }
         if (!allReadCTEDefsFound && AnalysisContext.get.isSubqueryPlan) {
           // This is the plan of a subquery expression, and it does not define every CTE that the
-          // timestamp reads, directly or through another CTE. Leave the time travel for the
+          // timestamp references, directly or through another CTE. Leave the time travel for the
           // analysis of the query around it, which evaluates it with the CTE definitions of that
           // query, or fails as before if no plan defines the CTE.
           r
@@ -90,9 +93,10 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
   }
 
   /**
-   * Returns the definitions of the CTEs that `plan` reads but does not define, and of the CTEs
-   * that those read in turn, in the order of `cteDefs`, and whether `cteDefs` has all of them.
-   * The ones that it does not have are left out, so executing the plan fails on them as before.
+   * Returns the definitions of the CTEs that `plan` references but does not define, and of the
+   * CTEs that those reference in turn, in the order of `cteDefs`, and whether `cteDefs` has all
+   * of them. The ones that it does not have are left out, so executing the plan fails on them as
+   * before.
    *
    * TODO: In the body of a recursive CTE, a timestamp subquery that reads that CTE has a
    * `UnionLoopRef` instead of a `CTERelationRef`, which cannot be planned outside the recursion,
@@ -117,7 +121,7 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
     if (readIds.isEmpty) (Nil, true) else (cteDefs.filter(d => readIds.contains(d.id)), complete)
   }
 
-  /** Returns the ids of the CTEs that `plan` reads but does not define. */
+  /** Returns the ids of the CTEs that `plan` references but does not define. */
   private def outerCTEIds(plan: LogicalPlan): Seq[Long] = {
     val (defIds, refIds) = plan.collectWithSubqueries {
       case cteDef: CTERelationDef => Left(cteDef.id)
