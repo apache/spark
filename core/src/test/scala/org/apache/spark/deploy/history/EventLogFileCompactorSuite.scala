@@ -313,15 +313,21 @@ class EventLogFileCompactorSuite extends SparkFunSuite {
   test("SPARK-62852: Don't compact files if an event filter builder fails to process an event") {
     // The builder throws on the job start, which the bus only logs. Its filter would not know
     // that the job is live and the rewrite would drop the job start. Compaction must not proceed.
-    assertIncompleteReplay(classOf[FailingEventFilterBuilder])
+    withLiveJobCompactor(classOf[FailingEventFilterBuilder]) { (fs, files, compactor) =>
+      assertNoCompaction(fs, files, compactor.compact(files),
+        CompactionResultCode.INCOMPLETE_REPLAY)
+    }
   }
 
   test("SPARK-62852: Don't compact files if an event filter builder is removed from the bus") {
     // The thread is interrupted while the builder processes the job start, as
     // FsHistoryProvider.stop() can do, so the bus removes the builder. Its filter would not know
     // the stage and tasks of the live job and the rewrite would drop them. Compaction must not
-    // proceed.
-    assertIncompleteReplay(classOf[InterruptedEventFilterBuilder])
+    // proceed, and the caller must see the interrupt.
+    withLiveJobCompactor(classOf[InterruptedEventFilterBuilder]) { (fs, files, compactor) =>
+      intercept[InterruptedException](compactor.compact(files))
+      files.foreach { status => assert(fs.exists(status.getPath)) }
+    }
   }
 
   test("rewrite files with test filters") {
@@ -443,10 +449,11 @@ class EventLogFileCompactorSuite extends SparkFunSuite {
   }
 
   /**
-   * Compacts the events of a live job with only the given builder found through ServiceLoader,
-   * and asserts that compaction is skipped as an incomplete replay.
+   * Writes the events of a live job, and runs `fn` with a compactor which finds only the given
+   * builder through ServiceLoader.
    */
-  private def assertIncompleteReplay(builder: Class[_ <: EventFilterBuilder]): Unit = {
+  private def withLiveJobCompactor(builder: Class[_ <: EventFilterBuilder])(
+      fn: (FileSystem, Seq[FileStatus], EventLogFileCompactor) => Unit): Unit = {
     withTempDir { dir =>
       val fs = new Path(dir.getAbsolutePath).getFileSystem(hadoopConf)
       val stage = createStage(1, createRddsWithId(1 to 2), Nil)
@@ -472,10 +479,8 @@ class EventLogFileCompactorSuite extends SparkFunSuite {
         }
       }
       Utils.withContextClassLoader(loader) {
-        val compactor = new EventLogFileCompactor(sparkConf, hadoopConf, fs,
-          TEST_ROLLING_MAX_FILES_TO_RETAIN, TEST_COMPACTION_SCORE_THRESHOLD)
-        assertNoCompaction(fs, fileStatuses, compactor.compact(fileStatuses),
-          CompactionResultCode.INCOMPLETE_REPLAY)
+        fn(fs, fileStatuses, new EventLogFileCompactor(sparkConf, hadoopConf, fs,
+          TEST_ROLLING_MAX_FILES_TO_RETAIN, TEST_COMPACTION_SCORE_THRESHOLD))
       }
     }
   }
