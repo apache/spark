@@ -42,7 +42,7 @@ import org.apache.spark.sql.connector.expressions.Expression
 import org.apache.spark.sql.execution.{FormattedMode, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JDBCOptions, JDBCRDD}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanRelation, V1ScanWrapper}
-import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog
+import org.apache.spark.sql.execution.datasources.v2.jdbc.{JDBCScan, JDBCTableCatalog}
 import org.apache.spark.sql.functions.{abs, acos, asin, atan, atan2, avg, ceil, coalesce, cos, cosh, cot, count, count_distinct, degrees, exp, floor, lit, log => logarithm, log10, not, pow, radians, round, signum, sin, sinh, sqrt, sum, tan, tanh, udf, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -1058,6 +1058,73 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
               assert(hasBloomFilter == repeatable, s"$f:\n$plan")
           }
         }
+      }
+    } finally {
+      JdbcDialects.unregisterDialect(testH2Dialect)
+      JdbcDialects.registerDialect(h2Dialect)
+    }
+  }
+
+  test("SPARK-62133: neither equal calls of an aggregate function that is not deterministic nor " +
+    "a top-N on it is pushed down") {
+    JdbcDialects.unregisterDialect(h2Dialect)
+    try {
+      JdbcDialects.registerDialect(testH2Dialect)
+      Seq("my_avg" -> true, "my_nondeterministic_avg" -> false).foreach { case (f, pushed) =>
+        // Spark evaluates each of two equal calls that are not deterministic, while the data
+        // source would get only one of them.
+        val twice = sql(s"SELECT name, h2.$f(id), h2.$f(id) FROM h2.test.people GROUP BY name")
+        checkAggregateRemoved(twice, pushed)
+        checkAnswer(twice, Seq(Row("fred", 1, 1), Row("mary", 2, 2)))
+        // The same goes for a call in the select list and an equal call in HAVING.
+        val having = sql(s"SELECT name, h2.$f(id) FROM h2.test.people GROUP BY name " +
+          s"HAVING h2.$f(id) > 0")
+        checkAggregateRemoved(having, pushed)
+        checkAnswer(having, Seq(Row("fred", 1), Row("mary", 2)))
+        // And for a call in the select list and an equal call in ORDER BY.
+        val orderBy = sql(s"SELECT name, h2.$f(id) FROM h2.test.people GROUP BY name " +
+          s"ORDER BY h2.$f(id)")
+        checkAggregateRemoved(orderBy, pushed)
+        checkAnswer(orderBy, Seq(Row("fred", 1), Row("mary", 2)))
+        // Equal calls within one HAVING condition are evaluated once, so they are pushed down.
+        val havingOnce = sql(s"SELECT name FROM h2.test.people GROUP BY name " +
+          s"HAVING h2.$f(id) > 0 AND h2.$f(id) < 2")
+        checkAggregateRemoved(havingOnce)
+        checkAnswer(havingOnce, Seq(Row("fred")))
+        // So are equal calls within one ORDER BY clause.
+        val orderByOnce = sql(s"SELECT name FROM h2.test.people GROUP BY name " +
+          s"ORDER BY h2.$f(id), h2.$f(id) + 1")
+        checkAggregateRemoved(orderByOnce)
+        checkAnswer(orderByOnce, Seq(Row("fred"), Row("mary")))
+        // Different calls are pushed down.
+        val different = sql(
+          s"SELECT name, h2.$f(id), h2.$f(DISTINCT id) FROM h2.test.people GROUP BY name")
+        checkAggregateRemoved(different)
+        checkPushedInfo(different, "PushedAggregates: [iavg(ID), iavg(DISTINCT ID)]")
+        checkAnswer(different, Seq(Row("fred", 1, 1), Row("mary", 2, 2)))
+        // A single call is pushed down, but a sort key on it is not.
+        val topN = sql(
+          s"SELECT name, h2.$f(id) AS v FROM h2.test.people GROUP BY name ORDER BY v LIMIT 1")
+        checkAggregateRemoved(topN)
+        checkSortRemoved(topN, pushed)
+        checkLimitRemoved(topN, pushed)
+        // The data source does not get the top-N either.
+        val pushedLimits = topN.queryExecution.optimizedPlan.collect {
+          case r: DataSourceV2ScanRelation => r.scan match {
+            case v1: V1ScanWrapper => v1.v1Scan match {
+              case j: JDBCScan => j.pushedLimit
+            }
+          }
+        }
+        assert(pushedLimits == Seq(if (pushed) 1 else 0), f)
+        checkAnswer(topN, Seq(Row("fred", 1)))
+        // A sort key on a grouping key is pushed down.
+        val topNOnKey = sql(
+          s"SELECT name, h2.$f(id) AS v FROM h2.test.people GROUP BY name ORDER BY name LIMIT 1")
+        checkAggregateRemoved(topNOnKey)
+        checkSortRemoved(topNOnKey)
+        checkLimitRemoved(topNOnKey)
+        checkAnswer(topNOnKey, Seq(Row("fred", 1)))
       }
     } finally {
       JdbcDialects.unregisterDialect(testH2Dialect)

@@ -655,7 +655,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       val actualGroupExprs = agg.groupingExpressions.map(replaceAlias(_, aliasMap))
 
       val aggExprToOutputOrdinal = mutable.HashMap.empty[Expression, Int]
-      val aggregates = collectAggregates(actualResultExprs, aggExprToOutputOrdinal)
+      val aggregates = collectAggregates(actualResultExprs, aggExprToOutputOrdinal) match {
+        case Some(aggregates) => aggregates
+        case None => return agg
+      }
       val normalizedAggExprs =
         normalizeExpressions(aggregates, holder).asInstanceOf[Seq[AggregateExpression]]
       val normalizedGroupingExpr = normalizeExpressions(actualGroupExprs, holder)
@@ -703,7 +706,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
           // Because aggregate expressions changed, translate them again.
           aggExprToOutputOrdinal.clear()
           val newAggregates =
-            collectAggregates(newResultExpressions, aggExprToOutputOrdinal)
+            collectAggregates(newResultExpressions, aggExprToOutputOrdinal) match {
+              case Some(aggregates) => aggregates
+              case None => return agg
+            }
           val newNormalizedAggExprs =
             normalizeExpressions(newAggregates, holder).asInstanceOf[Seq[AggregateExpression]]
           val newTranslatedAggOpt = DataSourceStrategy.translateAggregation(
@@ -838,11 +844,15 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     case _ => agg
   }
 
+  // Returns the aggregate expressions to push down, or None if two of them are equal and not
+  // deterministic: Spark evaluates each of them, while only one of them would be pushed down.
   private def collectAggregates(
       resultExpressions: Seq[NamedExpression],
-      aggExprToOutputOrdinal: mutable.HashMap[Expression, Int]): Seq[AggregateExpression] = {
+      aggExprToOutputOrdinal: mutable.HashMap[Expression, Int])
+      : Option[Seq[AggregateExpression]] = {
     var ordinal = 0
-    resultExpressions.flatMap { expr =>
+    var hasNondeterministicDuplicate = false
+    val aggregates = resultExpressions.flatMap { expr =>
       expr.collect {
         // Do not push down duplicated aggregate expressions. For example,
         // `SELECT max(a) + 1, max(a) + 2 FROM ...`, we should only push down one
@@ -851,9 +861,13 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
           if !aggExprToOutputOrdinal.contains(agg.canonicalized) =>
           aggExprToOutputOrdinal(agg.canonicalized) = ordinal
           ordinal += 1
-          agg
-      }
+          Some(agg)
+        case agg: AggregateExpression if !agg.deterministic =>
+          hasNondeterministicDuplicate = true
+          None
+      }.flatten
     }
+    if (hasNondeterministicDuplicate) None else Some(aggregates)
   }
 
   private def supportPartialAggPushDown(agg: Aggregation): Boolean = {
@@ -932,16 +946,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       operators.joinedRelationPushedDownOperators.exists(hasRowSelectingOperators)
 
   // Whether every pushed group-by expression and aggregate function is deterministic.
-  // `V2Aggregator` does not take `BoundFunction.isDeterministic` into its `deterministic`, so it is
-  // checked here.
-  // TODO(SPARK-62133): check only `deterministic` once `V2Aggregator` takes `isDeterministic`.
   private def isDeterministicAggregation(holder: ScanBuilderHolder): Boolean =
-    holder.pushedAggOutputMap.values.forall { e =>
-      e.deterministic && !e.exists {
-        case v: aggregate.V2Aggregator[_, _] => !v.aggrFunc.isDeterministic
-        case _ => false
-      }
-    }
+    holder.pushedAggOutputMap.values.forall(_.deterministic)
 
   def buildScanWithPushedAggregate(plan: LogicalPlan): LogicalPlan = plan.transform {
     case holder: ScanBuilderHolder if holder.pushedAggregate.isDefined =>
@@ -1187,7 +1193,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       }
       val normalizedOrders = normalizeExpressions(newOrder, sHolder).asInstanceOf[Seq[SortOrder]]
       val orders = DataSourceStrategy.translateSortOrders(normalizedOrders)
-      if (orders.length == order.length) {
+      // A top-N is not pushed down when a sort key is on a pushed aggregate that is not
+      // deterministic, because the data source may evaluate the aggregate again rather than sort
+      // by its output column.
+      if (orders.length == order.length && newOrder.forall(_.deterministic)) {
         val (isPushed, isPartiallyPushed) =
           PushDownUtils.pushTopN(sHolder.builder, orders.toArray, limit)
         if (isPushed) {
