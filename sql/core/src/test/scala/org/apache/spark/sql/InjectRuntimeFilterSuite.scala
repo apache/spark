@@ -21,20 +21,23 @@ import java.io.File
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, BloomFilterMightContain, DynamicPruningExpression, DynamicPruningSubquery, Expression, ExternalUserDefinedFunction, Literal, ScalarSubquery, XxHash64}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, BloomFilterAggregate}
+import org.apache.spark.sql.catalyst.optimizer.InjectRuntimeFilter
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan}
 import org.apache.spark.sql.columnar.CachedBatch
-import org.apache.spark.sql.connector.StorageFilterTestSource
+import org.apache.spark.sql.connector.{CatalystFilterLimitDataSourceV2, CatalystFilterScanBuilder, RotatingLimitDataSourceV2, StorageFilterTestSource}
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.execution.{FileSourceScanExec, InSubqueryExec, ProjectedBroadcastValueSubqueryExec, ReusedSubqueryExec, SubqueryBroadcastExec, SubqueryExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.LogicalRelationWithTable
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.execution.planmerging.MergeSubplans
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StructType}
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.udf.worker.UDFWorkerSpecification
+import org.apache.spark.util.sketch.BloomFilter
 
 class InjectRuntimeFilterSuite extends SharedSparkSession
   with AdaptiveSparkPlanHelper {
@@ -348,14 +351,30 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
     assert(dynamicPruningFilters(query) == Seq(Literal.TrueLiteral))
   }
 
+  // The keys that the bloom filters of `plan` check.
+  def bloomFilterKeys(plan: LogicalPlan): Seq[Expression] =
+    plan.flatMap(_.expressions)
+      .flatMap(_.collect { case BloomFilterMightContain(_, XxHash64(Seq(key), _)) => key })
+
   // The keys that the bloom filters of `query` check.
   def bloomFilterKeys(query: String): Seq[Expression] =
-    sql(query).queryExecution.optimizedPlan.flatMap(_.expressions)
-      .flatMap(_.collect { case BloomFilterMightContain(_, XxHash64(Seq(key), _)) => key })
+    bloomFilterKeys(sql(query).queryExecution.optimizedPlan)
+
+  // The names of the columns that the bloom filters of `plan` check.
+  def bloomFilterKeyNames(plan: LogicalPlan): Seq[String] =
+    bloomFilterKeys(plan).flatMap(_.references.map(_.name))
 
   // The names of the columns that the bloom filters of `query` check.
   def bloomFilterKeyNames(query: String): Seq[String] =
-    bloomFilterKeys(query).flatMap(_.references.map(_.name))
+    bloomFilterKeyNames(sql(query).queryExecution.optimizedPlan)
+
+  // The expected numbers of items and the numbers of bits of the runtime bloom filters of `query`.
+  private def bloomFilterSizes(query: String): Seq[(Any, Any)] =
+    sql(query).queryExecution.optimizedPlan.collectWithSubqueries { case p => p.expressions }
+      .flatten.flatMap(_.collect {
+        case b: BloomFilterAggregate =>
+          (b.estimatedNumItemsExpression.eval(), b.numBitsExpression.eval())
+      })
 
   // Asserts that `query` gets `numBloomFilters` bloom filters without DPP, so that a test that sees
   // fewer with DPP shows that the rule kept them out. In the tests for a key or a creation side
@@ -1050,6 +1069,98 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
     }
   }
 
+  test("a runtime bloom filter gets the number of bits its expected items need for its expected " +
+      "false positive probability") {
+    val query = "select * from bf1 join bf2 on bf1.c1 = bf2.c2 where bf2.a2 = 62"
+    withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000",
+        SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "3000",
+        SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS.key -> "24000",
+        SQLConf.CBO_ENABLED.key -> "false") {
+      assert(bloomFilterSizes(query) == Seq((3000L, 24000L)))
+      // The per-partition confs do not change the bloom filter of a whole creation side.
+      withSQLConf(
+          SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key -> "1",
+          SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS.key -> "6000",
+          SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS.key -> "48000") {
+        assert(bloomFilterSizes(query) == Seq((3000L, 24000L)))
+      }
+      withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_FPP.key -> "0.01") {
+        // Without CBO, the filter on the creation side drops its row count, so it expects the
+        // default number of items.
+        val withFpp = Seq((3000L, BloomFilter.optimalNumOfBits(3000L, 0.01)))
+        assert(bloomFilterSizes(query) == withFpp)
+        // The max number of items does not lower the bits. Only the max number of bits caps them.
+        withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "2000") {
+          assert(bloomFilterSizes(query) == withFpp)
+        }
+        // The probability of the per-partition bloom filters does not change these bits.
+        withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.001") {
+          assert(bloomFilterSizes(query) == withFpp)
+        }
+      }
+    }
+  }
+
+  test("a runtime bloom filter of a creation side with a row count gets the number of bits that " +
+      "count needs for its expected false positive probability") {
+    val cacheName = "bloom_filter_fpp_keys"
+    withSQLConf(
+        SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "0",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD.key -> "0",
+        SQLConf.RUNTIME_BLOOM_FILTER_MATERIALIZED_CREATION_SIDE_THRESHOLD.key -> "1MB",
+        SQLConf.RUNTIME_BLOOM_FILTER_FPP.key -> "0.01") {
+      withTempView(cacheName) {
+        withCache(cacheName) {
+          spark.range(0, 8, 1, numPartitions = 2)
+            .where("id < 4")
+            .selectExpr("CAST(id AS INT) AS c2")
+            .persist(StorageLevel.MEMORY_AND_DISK)
+            .createOrReplaceTempView(cacheName)
+          assert(spark.table(cacheName).count() == 4)
+          val query = s"SELECT * FROM bf1 JOIN $cacheName ON bf1.c1 = $cacheName.c2"
+          assert(bloomFilterSizes(query) ==
+            Seq((4L, BloomFilter.optimalNumOfBits(4L, 0.01))))
+          // A probability so high that 4 items need no bits still gives the filter 1 bit.
+          withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_FPP.key -> "0.9") {
+            assert(BloomFilter.optimalNumOfBits(4L, 0.9) == 0)
+            assert(bloomFilterSizes(query) == Seq((4L, 1L)))
+            sql(query).collect()
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62757: a runtime bloom filter with an expected false positive probability gets " +
+      "the number of hash functions of all its expected items, even over the max number of " +
+      "items") {
+    val query = "select * from bf1 join bf2 on bf1.c1 = bf2.c2 where bf2.a2 = 62"
+    def bloomFilters(): Seq[BloomFilter] =
+      sql(query).queryExecution.optimizedPlan.collectWithSubqueries { case p => p.expressions }
+        .flatten.flatMap(_.collect { case b: BloomFilterAggregate => b.createAggregationBuffer() })
+    val numBits = BloomFilter.optimalNumOfBits(3000L, 0.01)
+    withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000",
+        SQLConf.CBO_ENABLED.key -> "false",
+        SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "3000",
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "2000",
+        SQLConf.RUNTIME_BLOOM_FILTER_FPP.key -> "0.01",
+        SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "3") {
+      assert(bloomFilters() == Seq(BloomFilter.create(3000L, numBits)))
+      // Over the max number of bits, the max numbers of items and bits cap the bloom filter.
+      withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> "20000") {
+        assert(bloomFilters() == Seq(BloomFilter.create(2000L, 20000L)))
+      }
+      // A version 2 bloom filter gets the number of hash functions of all its expected items too.
+      withSQLConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "2") {
+        assert(bloomFilters() ==
+          Seq(BloomFilter.create(BloomFilter.Version.V2, 3000L, numBits, 0)))
+      }
+    }
+  }
+
   test("Runtime bloom filter join: two joins") {
     withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
       SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000") {
@@ -1619,7 +1730,8 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
   test("SPARK-60702: do not add bloom filter whose creation side reads a scan with a pushed " +
     "top-n") {
     // The source picks the rows of a pushed top-N, so a second read can pick other rows. So `p.f5`
-    // gets no bloom filter. `x.k` gets one, from `bf5part`, which the inferred `f5 > 1` filters.
+    // gets no bloom filter, with or without DPP. `x.k` gets one, from `bf5part`, which the inferred
+    // `f5 > 1` filters.
     withTempView("tn") {
       spark.read.format(classOf[StorageFilterTestSource].getName).option("push", "topN").load()
         .createOrReplaceTempView("tn")
@@ -1627,9 +1739,82 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
         "limit 100) where k > 1) x on p.f5 = x.k"
       withDppTestConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
         withSQLConf(SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "false") {
-          assert(bloomFilterKeyNames(query) == Seq("f5"))
+          assert(bloomFilterKeyNames(query) == Seq("k"))
         }
         assert(bloomFilterKeyNames(query) == Seq("k"))
+      }
+    }
+  }
+
+  test("SPARK-61870: no bloom filter from a DSv2 scan whose pushed limit returns other rows " +
+    "when read again") {
+    // Each read of the scan returns other rows, as a LIMIT without ORDER BY may. A bloom filter
+    // built from another read than the join's would miss the join's key and drop its fact rows.
+    // `d.i > 0` keeps every row but is a selective `Filter` above the scan.
+    withTempDir { dir =>
+      val factPath = new File(dir, "fact").getCanonicalPath
+      spark.range(1000).selectExpr("id", "CAST(id % 11 AS INT) AS k").write.parquet(factPath)
+      withTempView("rl_fact", "rl_dim") {
+        spark.read.parquet(factPath).createOrReplaceTempView("rl_fact")
+        spark.read.format(classOf[RotatingLimitDataSourceV2].getName).load()
+          .createOrReplaceTempView("rl_dim")
+        withDppTestConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1",
+            SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "false") {
+          // Every `i` from 1 to 10 has fact rows, so the one row of `d` finds a match.
+          val df = sql("SELECT count_if(f.id IS NULL) FROM (SELECT * FROM rl_dim LIMIT 1) d " +
+            "LEFT JOIN rl_fact f ON d.i = f.k WHERE d.i > 0")
+          assert(bloomFilterKeys(df.queryExecution.optimizedPlan).isEmpty,
+            df.queryExecution.optimizedPlan)
+          checkAnswer(df, Row(0))
+        }
+      }
+    }
+  }
+
+  test("SPARK-61870: a DSv2 scan that reads the same rows again is a creation side") {
+    // A row-wise scan reads the same rows again. So does a scan with a pushed aggregate or join, or
+    // the target read of a copy-on-write UPDATE, which is not row-wise. That one counts under a
+    // selective `Filter`, but not for a key whose DPP filter is dropped, where `canEvaluateAgain`
+    // still asks for `onlyRowWisePushdowns`. The source keeps `i > 3` in a `Filter` above its
+    // scan. The V2 fact takes the inferred `part > 3` in fully, so it gives no bloom filter on
+    // `d.i`.
+    withTempDir { dir =>
+      val factPath = new File(dir, "fact").getCanonicalPath
+      spark.range(100).selectExpr("id", "CAST(id % 10 AS INT) AS part")
+        .write.partitionBy("part").parquet(factPath)
+      withTempView("rr_fact", "rr_dim") {
+        withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1",
+            SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+          spark.read.parquet(factPath).createOrReplaceTempView("rr_fact")
+          spark.read.format(classOf[CatalystFilterLimitDataSourceV2].getName)
+            .option(CatalystFilterScanBuilder.REPORTED_ROW_COUNT, "10")
+            .option(CatalystFilterScanBuilder.KEEP_RESIDUAL_FILTERS, "true").load()
+            .createOrReplaceTempView("rr_dim")
+          Seq(false, true).foreach { dpp =>
+            val plan = withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "false",
+                SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> dpp.toString) {
+              sql("SELECT f.id FROM rr_fact f JOIN rr_dim d ON f.part = d.i WHERE d.i > 3")
+                .queryExecution.optimizedPlan
+            }
+            assert(plan.exists(_.expressions.exists(
+              _.exists(_.isInstanceOf[DynamicPruningSubquery]))) === dpp, s"dpp = $dpp:\n$plan")
+            // (onlyRowWisePushdowns, repeatableRead) of the dimension's scan, first as built.
+            Seq((true, false), (false, true), (false, false)).foreach {
+              case (rowWise, repeatable) =>
+                val rewritten = plan.transform {
+                  case r: DataSourceV2ScanRelation if r.output.exists(_.name == "i") =>
+                    assert(r.onlyRowWisePushdowns && !r.repeatableRead, plan)
+                    r.copy(onlyRowWisePushdowns = rowWise, repeatableRead = repeatable)
+                }
+                val expected = if (rowWise || (repeatable && !dpp)) Seq("part") else Nil
+                assert(bloomFilterKeyNames(InjectRuntimeFilter(rewritten)) == expected,
+                  s"dpp = $dpp, onlyRowWisePushdowns = $rowWise, repeatableRead = $repeatable:\n" +
+                    rewritten)
+            }
+          }
+        }
       }
     }
   }
@@ -1936,15 +2121,10 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
     withDppTestConf(projection, SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
       assertRewroteWithBloomFilterForDroppedDpp(query("bf2"))
     }
-    withDppTestConf(projection, SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+    withDppTestConf(projection) {
       assert(bloomFilterKeys(query("bf3")).isEmpty)
       assert(dynamicPruningFilters(query("bf3")) ==
         Seq(classOf[ProjectedBroadcastValueSubqueryExec]))
-    }
-    // AQE plans the projected filter as `true`, see SPARK-60703.
-    withDppTestConf(projection, SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
-      assert(bloomFilterKeys(query("bf3")).isEmpty)
-      assert(dynamicPruningFilters(query("bf3")) == Seq(Literal.TrueLiteral))
     }
   }
 
