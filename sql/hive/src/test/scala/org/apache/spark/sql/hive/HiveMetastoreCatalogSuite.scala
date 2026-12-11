@@ -351,7 +351,12 @@ class DataSourceWithHiveMetastoreCatalogSuite
       val partitionLikeDir = s"$baseDir/dt=20191113"
       spark.range(3).selectExpr("id").write.parquet(partitionLikeDir)
       withTable("non_partition_table") {
-        withSQLConf(HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true") {
+        // The single-pass analyzer accepts this table without the conversion (SPARK-62872), so
+        // pin the fixed-point analyzer to check its error.
+        withSQLConf(
+          HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           spark.sql(
             s"""
                |CREATE TABLE non_partition_table (id bigint)
