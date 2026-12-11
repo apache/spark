@@ -2900,12 +2900,15 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set(0)) === 0)
   }
 
-  test("outstandingTasksForOtherWorkInProfile leaves out tasks running on a decommissioning " +
-      "executor until the executor is lost") {
+  test("SPARK-62875: outstandingTasksForOtherWorkInProfile leaves out tasks running on a " +
+      "decommissioning executor until the executor is lost") {
     // The slot admission check compares this count with a capacity that leaves out a
     // decommissioning executor. So a task running there must not be charged: it holds none of the
     // slots that the capacity counts.
-    val taskScheduler = setupScheduler()
+    // Keep the decommission state of a removed executor (dropped at once by default), so that a
+    // count keyed on that state, not on the executors this scheduler tracks, fails below.
+    val taskScheduler = setupScheduler(
+      config.SCHEDULER_MAX_RETAINED_REMOVED_EXECUTORS.key -> "10")
     val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
     // 4 tasks and 3 cores: two tasks run on executor0, one on executor1, and one stays enqueued.
     val workerOffers = IndexedSeq(
@@ -2932,8 +2935,8 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 4)
   }
 
-  test("outstandingTasksForOtherWorkInProfile leaves out only the tasks it would have counted " +
-      "when an executor decommissions") {
+  test("SPARK-62875: outstandingTasksForOtherWorkInProfile leaves out only the tasks it would " +
+      "have counted when an executor decommissions") {
     // executor0 runs a task of an excluded stage, of a zombie attempt and of another resource
     // profile. None of them is part of the count, so none of them may be subtracted from it when
     // executor0 starts decommissioning.
@@ -2974,8 +2977,8 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     assert(taskScheduler.outstandingTasksForOtherWorkInProfile(otherRp.id, Set.empty) === 0)
   }
 
-  test("outstandingTasksForOtherWorkInProfile counts a task again when it fails or is killed " +
-      "on a decommissioning executor") {
+  test("SPARK-62875: outstandingTasksForOtherWorkInProfile counts a task again when it fails " +
+      "or is killed on a decommissioning executor") {
     val taskScheduler = setupScheduler()
     val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
     taskScheduler.submitTasks(FakeTask.createTaskSet(2, stageId = 0, stageAttemptId = 0))
@@ -2996,8 +2999,8 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 2)
   }
 
-  test("outstandingTasksForOtherWorkInProfile does not subtract a task twice when another " +
-      "attempt completes it while its copy runs on a decommissioning executor") {
+  test("SPARK-62875: outstandingTasksForOtherWorkInProfile does not subtract a task twice when " +
+      "another attempt completes it while its copy runs on a decommissioning executor") {
     val taskScheduler = setupScheduler()
     val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
     // 4 tasks: one runs on executor0, two run on executor1, and one stays enqueued. The count

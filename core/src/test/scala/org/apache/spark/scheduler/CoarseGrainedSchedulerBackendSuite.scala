@@ -764,9 +764,10 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
     assert(executor.launchedTasks.isEmpty)
   }
 
-  test("pipelined slot check: a group is admitted while another job's task runs on a " +
-    "decommissioning executor") {
-    val backend = createDecommissionBackend()
+  test("SPARK-62875: pipelined slot check: a group is admitted while another job's task runs " +
+    "on a decommissioning executor") {
+    val conf = new SparkConf().set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+    val backend = createDecommissionBackend(conf)
     // Another job's only task runs on executor 1, the only executor so far.
     val executor1 = registerDecommissionExecutor(backend, "1")
     val otherJob = submitDecommissionTestJob(new MyRDD(sc, 1, Nil))
@@ -802,9 +803,10 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
     ThreadUtils.awaitResult(otherJob, 10.seconds)
   }
 
-  test("pipelined slot check: a group that does not fit is still rejected while an executor " +
-    "decommissions") {
-    val backend = createDecommissionBackend()
+  test("SPARK-62875: pipelined slot check: a group that does not fit is still rejected while " +
+    "an executor decommissions") {
+    val conf = new SparkConf().set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+    val backend = createDecommissionBackend(conf)
     // Another job has two tasks: one runs on executor 1, the other on executor 2.
     val executor1 = registerDecommissionExecutor(backend, "1")
     val otherJob = submitDecommissionTestJob(new MyRDD(sc, 2, Nil))
@@ -835,9 +837,12 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
     ThreadUtils.awaitResult(otherJob, 10.seconds)
   }
 
-  test("pipelined slot check: a running task is left out only while its executor is " +
-    "decommissioning") {
-    val backend = createDecommissionBackend()
+  test("SPARK-62875: pipelined slot check: a running task is left out only while its " +
+    "executor is decommissioning") {
+    // Keep the decommission state of a removed executor (dropped at once by default), so that a
+    // count keyed on that state, not on the executors the task scheduler tracks, fails below.
+    val conf = new SparkConf().set(SCHEDULER_MAX_RETAINED_REMOVED_EXECUTORS, 10)
+    val backend = createDecommissionBackend(conf)
     val scheduler = backend.taskScheduler
     // A job has two tasks: one runs on executor 1, the other on executor 2.
     val executor1 = registerDecommissionExecutor(backend, "1")
@@ -858,7 +863,9 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
     assert(!backend.isExecutorActive("1"))
     assert(outstandingTasksOfDecommissionTest(backend) === 1)
 
-    // The driver also asks to kill executor 1. Nothing changes until its loss is reported.
+    // The driver also asks to kill executor 1. The task scheduler does not learn of a kill
+    // request, so the task on this decommissioning executor stays left out until the executor's
+    // loss is reported, which is the accepted case.
     backend.killExecutors(Seq("1"), adjustTargetNumExecutors = false, countFailures = false,
       force = true)
     assert(backend.executorsPendingToRemove.contains("1"))
@@ -866,7 +873,9 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
     assert(outstandingTasksOfDecommissionTest(backend) === 1)
 
     // The driver asks to kill executor 2, which is not decommissioning. It leaves the capacity
-    // too, but its task stays in the count: the task is enqueued again when the executor is gone.
+    // too, but its task stays in the count: a task on an executor that is not decommissioning was
+    // never left out, and the task scheduler does not learn of this kill request either. The task
+    // is enqueued again when the executor is gone.
     backend.killExecutors(Seq("2"), adjustTargetNumExecutors = false, countFailures = false,
       force = true)
     assert(backend.executorsPendingToRemove.contains("2"))

@@ -177,9 +177,11 @@ private[spark] class TaskSetManager(
   }
 
   /**
-   * The number of this task set's unfinished tasks that are running on one of the given
-   * executors. A running copy of a task that another attempt has already completed is not
-   * counted: that task is no longer part of `numTasks - tasksSuccessful`.
+   * The number of this task set's running task attempts that are on one of the given executors
+   * and whose task has not yet succeeded. With speculation off, a task has at most one running
+   * attempt, so this is the number of such tasks. A running copy of a task that another attempt
+   * has already completed is not counted: that task is no longer part of
+   * `numTasks - tasksSuccessful`.
    */
   private[scheduler] def unfinishedTasksRunningOn(executors: Set[String]): Int = {
     if (executors.isEmpty) {

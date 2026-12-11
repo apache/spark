@@ -2381,9 +2381,11 @@ private[spark] class DAGScheduler(
    * outstanding -- running plus enqueued -- in that profile. Counting enqueued, not just running,
    * tasks charges a busy neighbor's queued backlog against capacity too, so a group is not admitted
    * against slots other work is already committed to. A task that is running on a decommissioning
-   * executor is not charged, because that executor's slots are no longer part of the capacity (see
-   * `pipelinedGroupFreeSlots`). Fails the job via `listener` with no retry -- a transient shortfall
-   * is the caller's to retry. Returns true (job failed) if it does not fit.
+   * executor is not charged, because that executor's slots are no longer part of the capacity. If
+   * such a task does not finish there, it is enqueued again and competes with a group admitted in
+   * between (see `TaskSchedulerImpl.outstandingTasksForOtherWorkInProfile`). Fails the job via
+   * `listener` with no retry -- a transient shortfall is the caller's to retry. Returns true (job
+   * failed) if it does not fit.
    *
    * The likeness to barrier's slot check is only that both reject before any stage is created
    * (leaving no partial state) and compute demand from the RDD graph. Retry behavior differs
@@ -2440,8 +2442,9 @@ private[spark] class DAGScheduler(
   }
 
   /**
-   * Outstanding tasks (running plus enqueued) in the given resource profile, for work OTHER than
-   * the stages in `excludeStageIds`. Counting enqueued tasks, not just running ones, means a busy
+   * Outstanding tasks (enqueued tasks, plus running tasks except those on a decommissioning
+   * executor) in the given resource profile, for work OTHER than the stages in
+   * `excludeStageIds`. Counting enqueued tasks, not just running ones, means a busy
    * neighbor's queued backlog is charged against capacity too, so a group is not admitted against
    * slots that other work is already committed to using. Resource-profile-scoped to match
    * `maxConcurrentTasksForProfile`. Extracted as a seam so tests can control occupancy without
@@ -2462,7 +2465,10 @@ private[spark] class DAGScheduler(
    * decommissioning between the two reads. In this order its running tasks are then still charged
    * while its slots are already left out of the capacity, which understates the free slots. In the
    * other order its slots would still be counted while its tasks are already left out, which
-   * overstates the free slots and could admit a group that does not fit.
+   * overstates the free slots and could admit a group that does not fit. The order relies on
+   * `CoarseGrainedSchedulerBackend.decommissionExecutors` recording a decommission in the task
+   * scheduler and in the backend while it holds both locks, so each read sees both records or
+   * neither.
    */
   private def pipelinedGroupFreeSlots(rpId: Int, excludeStageIds: Set[Int]): Int = {
     val outstandingForOthers = outstandingTasksForOtherWork(rpId, excludeStageIds)

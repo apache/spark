@@ -166,7 +166,8 @@ private[spark] class TaskSchedulerImpl(
    * The number of outstanding tasks for the given resource profile that belong to work OTHER than
    * the stages in `excludeStageIds`. "Outstanding" is the not-yet-completed demand of each task set
    * -- running plus enqueued (`numTasks - tasksSuccessful`) -- not just the tasks actively running,
-   * so a neighbor's queued backlog is charged against capacity too. Used by the pipelined-group
+   * so a neighbor's queued backlog is charged against capacity too. A task running on a
+   * decommissioning executor is the exception described below. Used by the pipelined-group
    * slot admission check (see DAGScheduler): it compares the group's demand against the slots left
    * free after accounting for everything else in the SAME resource profile, so it excludes the
    * group's own members (whose tasks would otherwise be charged against the group's own admission).
@@ -180,9 +181,10 @@ private[spark] class TaskSchedulerImpl(
    * accepts tasks, so the scheduler backend leaves its slots out of the capacity that this count
    * is compared against, and the task holds none of the counted slots. The task is counted again
    * if it fails or is killed there, or once this scheduler learns that the executor is lost,
-   * because it then needs a slot on another executor. This assumes that no task has a second
-   * running copy within its task set, which holds because a pipelined job is rejected while
-   * speculation is enabled.
+   * because it then needs a slot on another executor. A pipelined group that was admitted while
+   * the task was left out then competes with it for that slot; this is accepted. This assumes
+   * that no task has a second running copy within its task set, which holds because a pipelined
+   * job is rejected while speculation is enabled.
    */
   private[scheduler] def outstandingTasksForOtherWorkInProfile(
       resourceProfileId: Int, excludeStageIds: Set[Int]): Int = synchronized {
@@ -206,8 +208,9 @@ private[spark] class TaskSchedulerImpl(
   }
 
   /**
-   * The executors that this scheduler tracks and no longer treats as alive: they are being
-   * decommissioned, and no new task is launched on them.
+   * The executors that this scheduler tracks and no longer treats as alive: they are
+   * decommissioning, and the scheduler backend no longer offers them. Must be called while holding
+   * the lock on this scheduler.
    */
   private def drainingExecutors: Set[String] = {
     executorIdToRunningTaskIds.keysIterator.filterNot(isExecutorAlive).toSet

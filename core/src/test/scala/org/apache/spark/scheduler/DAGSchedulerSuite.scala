@@ -8469,7 +8469,8 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     }
   }
 
-  test("pipelined shuffle: admission reads the outstanding tasks before the capacity") {
+  test("SPARK-62875: pipelined shuffle: admission reads the outstanding tasks before the " +
+      "capacity") {
     // An executor can start decommissioning while admission runs. The count of outstanding tasks
     // leaves out the tasks of a decommissioning executor, and the capacity leaves out its slots.
     // Reading the capacity first could count that executor's slots while its tasks are already
@@ -8482,6 +8483,8 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
       myScheduler.maxConcurrentTasksForTest = 4
       0
     }
+    val prev = sc.conf.get(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED)
+    sc.conf.set(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
     try {
       val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
       val consumerRdd = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
@@ -8495,6 +8498,7 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     } finally {
       myScheduler.maxConcurrentTasksForTest = 1000
       myScheduler.outstandingTasksForOtherWorkForTest = (_, _) => 0
+      sc.conf.set(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED, prev)
     }
   }
 
