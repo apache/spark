@@ -304,6 +304,20 @@ Refer to the [`Pipeline` Java docs](api/java/org/apache/spark/ml/Pipeline.html) 
 
 </div>
 
+## Example: Transformer model embeddings
+
+PySpark can distribute inference for pretrained transformers with the
+[batch inference API](api/python/reference/api/pyspark.ml.functions.predict_batch_udf.html).
+The example below tokenizes text in batches, mean-pools the token embeddings, and returns one
+normalized embedding per row. The model and tokenizer are initialized once in each Python worker.
+
+To run this example, install `torch`, `transformers`, `pandas`, and `pyarrow` in each Spark
+Python environment. Make the model files available to every executor, or set `MODEL_NAME` to a
+shared model directory. The example uses CPU inference; adjust `batch_size` to fit the model and
+worker memory. Spark partitions determine parallelism.
+
+{% include_example python/ml/transformer_embedding_example.py %}
+
 ## Model selection (hyperparameter tuning)
 
 A big benefit of using ML Pipelines is hyperparameter optimization.  See the [ML Tuning Guide](ml-tuning.html) for more information on automatic model selection.
