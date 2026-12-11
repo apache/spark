@@ -457,6 +457,26 @@ class DataSourceWithHiveMetastoreCatalogSuite
         }
       }
     }
+
+    test("SPARK-62859: Disabling convertMetastoreAsNullable should not reuse the cached " +
+      s"relation of non-partitioned Hive tables using $format file format") {
+      withTable("n") {
+        withSQLConf(
+          formatConvertConf -> "true",
+          SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL.key -> "true",
+          HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "true",
+          HiveUtils.CONVERT_INSERTING_UNPARTITIONED_TABLE.key -> "true") {
+          sql(s"CREATE TABLE n (a INT NOT NULL) STORED AS $format")
+          checkAnswer(spark.table("n"), Nil)
+          withSQLConf(HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false") {
+            val e = intercept[SparkRuntimeException] {
+              sql("INSERT INTO n VALUES (NULL)")
+            }
+            assert(e.getCondition === "NOT_NULL_ASSERT_VIOLATION")
+          }
+        }
+      }
+    }
   }
 
   test("SPARK-46934: Handle special characters in struct types") {
