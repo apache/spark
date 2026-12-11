@@ -222,34 +222,38 @@ object ObjectSerializerPruning extends Rule[LogicalPlan] {
       val usedRefs = p.references
       val prunedSerializer = s.serializer.filter(usedRefs.contains)
 
-      // Name the references after the serializer output. The analyzer keeps the case that the
-      // query used, and pruneSchema and ProjectionOverSchema match names exactly.
-      val nameById = s.output.map(a => a.exprId -> a.name).toMap
-      val normalizedProjects = p.projectList.map(_.transform {
-        case a: AttributeReference if nameById.contains(a.exprId) =>
-          a.withName(nameById(a.exprId))
-      }.asInstanceOf[NamedExpression])
-      val rootFields = SchemaPruning.identifyRootFields(normalizedProjects, Seq.empty)
-
-      if (conf.serializerNestedSchemaPruningEnabled && rootFields.nonEmpty) {
-        // Prunes nested fields in serializers.
-        val prunedSchema = SchemaPruning.pruneSchema(
-          DataTypeUtils.fromAttributes(prunedSerializer.map(_.toAttribute)), rootFields)
-        val nestedPrunedSerializer = prunedSerializer.zipWithIndex.map { case (serializer, idx) =>
-          pruneSerializer(serializer, prunedSchema(idx).dataType)
-        }
-
-        // Builds new projection.
-        val projectionOverSchema = ProjectionOverSchema(prunedSchema, AttributeSet(s.output))
-        val newProjects = normalizedProjects.map(_.transformDown {
-          case projectionOverSchema(expr) => expr
-        }).map { case expr: NamedExpression => expr }
-        p.copy(
-          projectList =
-            SchemaUtils.restoreOriginalOutputNames(newProjects, p.projectList.map(_.name)),
-          child = SerializeFromObject(nestedPrunedSerializer, s.child))
-      } else {
+      if (!conf.serializerNestedSchemaPruningEnabled) {
         p.copy(child = SerializeFromObject(prunedSerializer, s.child))
+      } else {
+        // Use the serializer's spelling so pruneSchema merges items and ITEMS into one root.
+        // ProjectionOverSchema also needs the exact name (Items) to remap field ordinals.
+        val nameById = s.output.map(a => a.exprId -> a.name).toMap
+        val normalizedProjects = p.projectList.map(_.transform {
+          case a: AttributeReference if nameById.contains(a.exprId) =>
+            a.withName(nameById(a.exprId))
+        }.asInstanceOf[NamedExpression])
+        val rootFields = SchemaPruning.identifyRootFields(normalizedProjects, Seq.empty)
+        if (rootFields.nonEmpty) {
+          // Prunes nested fields in serializers.
+          val prunedSchema = SchemaPruning.pruneSchema(
+            DataTypeUtils.fromAttributes(prunedSerializer.map(_.toAttribute)), rootFields)
+          val nestedPrunedSerializer = prunedSerializer.zipWithIndex.map { case (serializer, idx) =>
+            pruneSerializer(serializer, prunedSchema(idx).dataType)
+          }
+
+          // Builds new projection.
+          val serialized = SerializeFromObject(nestedPrunedSerializer, s.child)
+          val projectionOverSchema = ProjectionOverSchema(serialized.schema, AttributeSet(s.output))
+          val newProjects = normalizedProjects.map(_.transformDown {
+            case projectionOverSchema(expr) => expr
+          }).map { case expr: NamedExpression => expr }
+          p.copy(
+            projectList =
+              SchemaUtils.restoreOriginalOutputNames(newProjects, p.projectList.map(_.name)),
+            child = serialized)
+        } else {
+          p.copy(child = SerializeFromObject(prunedSerializer, s.child))
+        }
       }
   }
 }
