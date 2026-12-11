@@ -2780,10 +2780,11 @@ case class KeyedShuffleSpec(
    * or Arrow cogroup, need not share a type, see `createPartitioning`. True for anything that is
    * not a transform, which needs no call.
    *
-   * A Scala class or object that extends `ScalarFunction` directly gets a mixin forwarder to the
-   * default `produceResult`, which the lookup finds, so this is true even when the connector
-   * implements neither `produceResult` nor `invoke`. Evaluating it then throws
-   * `SCALAR_FUNCTION_NOT_COMPATIBLE`. Reflection cannot tell the forwarder from an override.
+   * A Scala class that extends `ScalarFunction` itself gets a mixin forwarder to the default
+   * `produceResult`, which the lookup finds when the function is that class or a subclass of it,
+   * so this is true even when the connector implements neither `produceResult` nor `invoke`.
+   * Evaluating it then throws `SCALAR_FUNCTION_NOT_COMPATIBLE`. Java reflection cannot tell the
+   * forwarder from an override.
    */
   private def canEvaluate(expression: Expression): Boolean = expression match {
     case t: TransformExpression => t.evaluableFunction.isDefined

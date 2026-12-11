@@ -492,10 +492,18 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
     )
   }
 
+  // Checks `strlen` on a literal, which constant folding evaluates, and on a column, which reaches
+  // the generated code.
+  private def checkStrLen(expected: Int): Unit = {
+    checkAnswer(sql("SELECT testcat.ns.strlen('abc')"), Row(expected) :: Nil)
+    checkAnswer(sql("SELECT testcat.ns.strlen(CAST(id + 100 AS STRING)) FROM range(2)"),
+      Row(expected) :: Row(expected) :: Nil)
+  }
+
   test("SPARK-60783: scalar function inherits produceResult from a superclass") {
     catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
     addFunction(Identifier.of(Array("ns"), "strlen"), StrLen(StrLenInheritedDefault))
-    checkAnswer(sql("SELECT testcat.ns.strlen('abc')"), Row(3) :: Nil)
+    checkStrLen(3)
   }
 
   test("SPARK-60783: scalar function inherits produceResult or the magic method in Java") {
@@ -503,18 +511,53 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
     Seq[BoundFunction](
       new JavaStrLenInheritedDefault,
       new JavaStrLenInheritedMagic,
-      new JavaStrLenInheritedStaticMagic).foreach { fn =>
+      new JavaStrLenInheritedStaticMagic,
+      new JavaStrLenInheritedTwice).foreach { fn =>
       addFunction(Identifier.of(Array("ns"), "strlen"), new JavaStrLen(fn))
-      checkAnswer(sql("SELECT testcat.ns.strlen('abc')"), Row(3) :: Nil)
+      checkStrLen(3)
     }
+  }
+
+  test("SPARK-60783: a Scala object calls the static magic method of its Java superclass") {
+    catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
+    Seq[BoundFunction](
+      StrLenObjectStaticMagic,
+      StrLenObjectStaticMagicWithDefault).foreach { fn =>
+      addFunction(Identifier.of(Array("ns"), "strlen"), StrLen(fn))
+      checkStrLen(3)
+    }
+  }
+
+  test("SPARK-60783: a function's own produceResult takes precedence over an inherited " +
+      "magic method") {
+    catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
+    addFunction(Identifier.of(Array("ns"), "strlen"),
+      new JavaStrLen(new JavaStrLenOwnDefaultOverInheritedMagic))
+    checkStrLen(3)
+    // the inherited magic method would fail on a null argument, produceResult returns -1
+    checkAnswer(sql("SELECT testcat.ns.strlen(CAST(NULL AS STRING))"), Row(-1) :: Nil)
   }
 
   test("SPARK-60783: scalar function does not use a non-public magic method of a superclass") {
     catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
-    addFunction(Identifier.of(Array("ns"), "strlen"),
-      new JavaStrLen(new JavaStrLenInheritedProtectedMagic))
-    // the protected magic method returns string length + 100, so 3 means produceResult was used
-    checkAnswer(sql("SELECT testcat.ns.strlen('abc')"), Row(3) :: Nil)
+    // the inherited magic methods return string length + 100, so 3 means produceResult was used
+    Seq[BoundFunction](
+      new JavaStrLenInheritedProtectedMagic,
+      new JavaStrLenInheritedPrivateStaticMagic,
+      new JavaStrLenInheritedPackageStaticMagic).foreach { fn =>
+      addFunction(Identifier.of(Array("ns"), "strlen"), new JavaStrLen(fn))
+      checkStrLen(3)
+    }
+  }
+
+  test("SPARK-60783: scalar function whose own class is not public") {
+    catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
+    // the methods its own class declares count whatever the visibility of that class, and the
+    // generated code calls an inherited magic method on the public class that declares it
+    Seq(JavaStrLen.privateDefault(), JavaStrLen.privateInheritedMagic()).foreach { fn =>
+      addFunction(Identifier.of(Array("ns"), "strlen"), new JavaStrLen(fn))
+      checkStrLen(3)
+    }
   }
 
   test("SPARK-35390: scalar function w/ bad input types") {
@@ -924,6 +967,15 @@ abstract class StrLenDefaultBase extends ScalarFunction[Int] {
 // inherits produceResult from StrLenDefaultBase
 case object StrLenInheritedDefault extends StrLenDefaultBase {
   override def name(): String = "strlen_inherited_default"
+}
+
+// inherits a static magic method from a Java superclass; a Scala object's mirror class has no
+// forwarder for it, so Spark calls it on the superclass
+case object StrLenObjectStaticMagic extends JavaStrLenStaticMagicBase
+
+// also implements produceResult itself, which takes precedence over the inherited magic method
+case object StrLenObjectStaticMagicWithDefault extends JavaStrLenStaticMagicBase {
+  override def produceResult(input: InternalRow): Integer = input.getString(0).length
 }
 
 case object StrLenNoImpl extends ScalarFunction[Int] {

@@ -89,8 +89,19 @@ import java.util.Map;
  * Resolution on magic method is done during query analysis, where Spark looks up the magic
  * method by first converting the actual input SQL data types to their corresponding Java types
  * following the mapping defined below, and then checking if there is a matching method, using
- * method name and the Java types, among the methods declared in the UDF class and the public
- * methods it inherits from its superclasses.
+ * method name and the Java types. Spark checks the UDF class first and then each of its
+ * superclasses in turn; interfaces are not searched. A method declared in a superclass counts only
+ * if both the method and the superclass are public; in Scala, {@code protected} and
+ * {@code private[x]} members are public in bytecode. The first class that declares a matching
+ * magic method or {@link #produceResult(InternalRow)} decides which one Spark calls, the magic
+ * method first within one class. So a UDF that implements {@link #produceResult(InternalRow)}
+ * itself is not called through a magic method it inherits, unless javac adds that method to the
+ * UDF class as a bridge, which it does for a public method of a non-public superclass.
+ * <p>
+ * Note that a Scala class that extends this interface itself gets a forwarder to the default
+ * {@link #produceResult(InternalRow)}, which Spark cannot tell from an implementation. So a Scala
+ * UDF that implements neither method, but whose class or a superclass of it extends this interface
+ * itself, passes analysis and fails when it is evaluated.
  * <p>
  * <h2> Handling of nullable primitive arguments </h2>
  * The handling of null primitive arguments is different between the magic method approach and

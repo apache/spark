@@ -9613,8 +9613,9 @@ class KeyGroupedPartitioningSuite
 
   test("SPARK-59995: k-way merge over an ordering derived from a partition transform key") {
     // The scan reports no ordering, so it derives [id] from its keys, leaving out
-    // days(arrive_time). The merge must not call the transform's function. Spark cannot call this
-    // `days` at all, since `DaysFunction` implements neither `invoke` nor `produceResult`. The join
+    // days(arrive_time). The merge must not call the transform's function. Calling this `days`
+    // fails, since `DaysFunction` implements neither `invoke` nor `produceResult`: it resolves to
+    // the mixin forwarder to the default `produceResult` that `DaysFunctionBase` declares. The join
     // on id projects the keys to id. With preserveKeyOrderingOnCoalesce off, the coalesced
     // partitions keep no ordering on id unless they are merged.
     createTable(items, itemsColumns, Array(identity("id"), days("arrive_time")))
