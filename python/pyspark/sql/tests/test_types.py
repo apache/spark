@@ -80,6 +80,7 @@ from pyspark.sql.types import (
     _array_unsigned_int_typecode_ctype_mappings,
     _check_no_char_varchar,
     _create_row,
+    _infer_schema,
     _infer_type,
     _make_type_verifier,
     _merge_type,
@@ -4185,6 +4186,77 @@ class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
                     ),
                     expected,
                 )
+
+    def test_infer_type_nested_row_respects_infer_map_from_first_pair(self):
+        # SPARK-62845: a Row nested in another value is inferred by _infer_schema, which must
+        # receive infer_map_from_first_pair as well.
+        mixed = {"a": 1, "b": "x"}
+        first_pair = MapType(StringType(), LongType())
+        all_pairs = MapType(StringType(), StringType())
+
+        # A top-level Row gets all the flags from the caller, so it is the reference.
+        self.assertEqual(
+            _infer_schema(Row(m=mixed), infer_map_from_first_pair=True),
+            StructType([StructField("m", first_pair)]),
+        )
+        self.assertEqual(
+            _infer_schema(Row(m=mixed)),
+            StructType([StructField("m", all_pairs)]),
+        )
+
+        for nested, expected in [
+            (Row(m=mixed), StructType([StructField("m", first_pair)])),
+            ([Row(m=mixed)], ArrayType(StructType([StructField("m", first_pair)]))),
+            (
+                {"k": Row(m=mixed)},
+                MapType(StringType(), StructType([StructField("m", first_pair)])),
+            ),
+        ]:
+            with self.subTest(nested=nested):
+                self.assertEqual(_infer_type(nested, infer_map_from_first_pair=True), expected)
+
+        # Without the flag, all the pairs are merged.
+        self.assertEqual(
+            _infer_type([Row(m=mixed)]),
+            ArrayType(StructType([StructField("m", all_pairs)])),
+        )
+        self.assertEqual(
+            _infer_schema(Row(n=Row(m=mixed)), infer_map_from_first_pair=True),
+            StructType([StructField("n", StructType([StructField("m", first_pair)]))]),
+        )
+
+    def test_infer_type_nested_row_respects_the_other_flags(self):
+        # SPARK-62845: the other flags must reach a Row nested in another value as well.
+        naive = datetime.datetime(2020, 11, 1, 1, 30)
+
+        self.assertEqual(
+            _infer_type([Row(t=naive)], prefer_timestamp_ntz=True),
+            ArrayType(StructType([StructField("t", TimestampNTZType())])),
+        )
+        self.assertEqual(
+            _infer_type([Row(t=naive)]),
+            ArrayType(StructType([StructField("t", TimestampType())])),
+        )
+
+        # Only the first element is used with the legacy array behavior.
+        self.assertEqual(
+            _infer_type([Row(a=[1, "x"])], infer_array_from_first_element=True),
+            ArrayType(StructType([StructField("a", ArrayType(LongType()))])),
+        )
+        self.assertEqual(
+            _infer_type([Row(a=[1, "x"])]),
+            ArrayType(StructType([StructField("a", ArrayType(StringType()))])),
+        )
+
+        # A dict in a nested Row is a struct only with infer_dict_as_struct.
+        self.assertEqual(
+            _infer_type([Row(d={"x": 1})], infer_dict_as_struct=True),
+            ArrayType(StructType([StructField("d", StructType([StructField("x", LongType())]))])),
+        )
+        self.assertEqual(
+            _infer_type([Row(d={"x": 1})]),
+            ArrayType(StructType([StructField("d", MapType(StringType(), LongType()))])),
+        )
 
 
 class DataTypeVerificationTests(unittest.TestCase, PySparkErrorTestUtils):
