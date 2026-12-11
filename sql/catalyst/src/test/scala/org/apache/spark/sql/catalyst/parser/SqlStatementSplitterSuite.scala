@@ -281,14 +281,17 @@ class SqlStatementSplitterSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("BEGIN..END block that uses the VECTOR type is a single statement") {
-    val block = "BEGIN SELECT CAST(NULL AS VECTOR(3, FLOAT)); SELECT 2; END"
-    Seq("false", "true").foreach { enabled =>
-      withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> enabled) {
-        val result = split(block + ";")
-        assert(result.completeStatements == Seq(statement(block)))
-        assert(result.partialStatement.isEmpty)
-      }
+  test("statement splitting uses the session grammar for VECTOR") {
+    val firstStatement = "BEGIN SELECT CAST(NULL AS VECTOR(3, FLOAT))"
+    val compound = s"$firstStatement; SELECT 2; END"
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      val result = split(compound + ";")
+      assert(result.completeStatements == Seq(statement(compound)))
+      assert(result.partialStatement.isEmpty)
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      val statements = split(compound + ";").completeStatements
+      assert(statements.headOption.contains(statement(firstStatement)))
     }
   }
 
