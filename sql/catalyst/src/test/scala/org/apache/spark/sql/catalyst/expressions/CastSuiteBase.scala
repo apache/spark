@@ -292,6 +292,34 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(cast(123L, DecimalType(3, 0)), Decimal(123))
   }
 
+  test("SPARK-59557: cast integral and boolean to string") {
+    checkCast(0.toByte, "0")
+    checkCast(Byte.MinValue, "-128")
+    checkCast(Byte.MaxValue, "127")
+    checkCast(0.toShort, "0")
+    checkCast(Short.MinValue, "-32768")
+    checkCast(Short.MaxValue, "32767")
+    checkCast(0, "0")
+    checkCast(-123, "-123")
+    checkCast(Int.MinValue, "-2147483648")
+    checkCast(Int.MaxValue, "2147483647")
+    checkCast(0L, "0")
+    checkCast(-123L, "-123")
+    checkCast(Long.MinValue, "-9223372036854775808")
+    checkCast(Long.MaxValue, "9223372036854775807")
+
+    // Nested types format their elements the same way.
+    checkEvaluation(
+      cast(Literal.create(Seq[Byte](0, -1, 127), ArrayType(ByteType)), StringType),
+      "[0, -1, 127]")
+    checkEvaluation(
+      cast(Literal.create(Map(true -> 0, false -> -123)), StringType),
+      "{true -> 0, false -> -123}")
+    checkEvaluation(
+      cast(Literal.create((1.toShort, Long.MinValue, false)), StringType),
+      "{1, -9223372036854775808, false}")
+  }
+
   test("cast from float") {
     checkCast(0.0f, false)
     checkCast(0.5f, true)
