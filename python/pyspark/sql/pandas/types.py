@@ -124,6 +124,62 @@ def _file_ref_dict(value: FileRef) -> Dict[str, Any]:
     }
 
 
+def _first_present_position(is_present: Callable[[Any], Any], values: Any) -> Optional[int]:
+    """
+    The position of the first entry of ``values`` for which the vectorized ``is_present``
+    returns True, or None. It checks slices of growing size, so a column whose first entry is
+    present costs one lookup, and leading missing entries are skipped in C, not in Python.
+    """
+    n = len(values)
+    start, size = 0, 1
+    while start < n:
+        present = is_present(values[start : start + size])
+        if present.any():
+            return start + int(present.argmax())
+        start += size
+        size *= 4
+    return None
+
+
+def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
+    """
+    The positions of the columns of a pandas DataFrame whose first non-missing value is a
+    :class:`FileRef`. Only an object column, or a categorical column through its categories, can
+    hold one, so the other columns are skipped. Positions are used because the labels of a frame
+    need not be unique or strings.
+    """
+    import pandas as pd
+
+    positions: List[int] = []
+    if len(pdf) == 0:
+        return positions
+    for i, dtype in enumerate(pdf.dtypes):
+        col = pdf.iloc[:, i]
+        if isinstance(dtype, pd.CategoricalDtype):
+            codes = col.cat.codes.to_numpy()
+            first = _first_present_position(lambda c: c >= 0, codes)
+            if first is not None and isinstance(col.cat.categories[codes[first]], FileRef):
+                positions.append(i)
+        elif dtype.kind == "O":
+            values = col.to_numpy()
+            first = _first_present_position(lambda v: ~pd.isna(v), values)
+            if first is not None and isinstance(values[first], FileRef):
+                positions.append(i)
+    return positions
+
+
+def _without_file_refs(pdf: "PandasDataFrameLike", positions: List[int]) -> "PandasDataFrameLike":
+    """
+    A shallow copy of a pandas DataFrame in which the columns at ``positions`` are replaced by
+    all-None columns, which PyArrow can infer a type for, where it has no rule for a FileRef.
+    The caller's frame is not modified.
+    """
+    standin = pdf.copy(deep=False)
+    for i in positions:
+        standin.isetitem(i, [None] * len(pdf))
+    return standin
+
+
 def to_arrow_metadata(metadata: Optional[Dict[str, Any]] = None) -> Optional[Dict[bytes, bytes]]:
     if metadata is not None and len(metadata) > 0:
         return {metadata_key: json.dumps(metadata).encode("utf-8")}
@@ -1818,7 +1874,20 @@ def _create_converter_from_pandas(
                 if value is None:
                     return None
                 if isinstance(value, dict):
+                    # PyArrow fills only the fields whose names match a key exactly and leaves
+                    # the rest NULL, so a misspelled key would silently become a NULL field.
+                    unknown = [str(k) for k in value if k not in FileType.FIELDS]
+                    if unknown:
+                        raise PySparkValueError(
+                            errorClass="MALFORMED_FILE_REF.UNKNOWN_FIELD",
+                            messageParameters={
+                                "fields": ", ".join(unknown),
+                                "expected": ", ".join(FileType.FIELDS),
+                            },
+                        )
                     return value
+                # TODO: reject a value with neither a uri nor inline bytes with
+                # MALFORMED_FILE_REF.EMPTY_VALUE, as the pickle path does. The check is deferred.
                 if isinstance(value, FileRef):
                     return _file_ref_dict(value)
                 raise PySparkValueError(

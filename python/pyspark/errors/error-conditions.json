@@ -629,6 +629,11 @@
           "The dict is missing the required 'uri' key."
         ]
       },
+      "UNKNOWN_FIELD": {
+        "message": [
+          "The dict has unknown keys: <fields>. The FILE fields are: <expected>."
+        ]
+      },
       "URI_NOT_STRING": {
         "message": [
           "The 'uri' field must be a string, but got <actualType>."

@@ -1026,6 +1026,9 @@ class LocalDataToArrowConversion:
                         raise PySparkValueError(f"input for {dataType} must not be None")
                     return None
                 elif isinstance(value, FileRef):
+                    # TODO: reject a value with neither a uri nor inline bytes with
+                    # MALFORMED_FILE_REF.EMPTY_VALUE, as the pickle path does. The check is
+                    # deferred.
                     return _file_ref_dict(value)
                 else:
                     raise PySparkValueError(

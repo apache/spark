@@ -81,6 +81,8 @@ from pyspark.sql.pandas.conversion import create_arrow_table_from_pandas
 from pyspark.sql.pandas.types import (
     _check_arrow_table_timestamps_localize,
     _deduplicate_field_names,
+    _file_ref_column_positions,
+    _without_file_refs,
     from_arrow_schema,
     from_arrow_type,
     to_arrow_schema,
@@ -94,7 +96,6 @@ from pyspark.sql.types import (
     CharType,
     DataType,
     DayTimeIntervalType,
-    FileRef,
     FileType,
     MapType,
     Row,
@@ -609,6 +610,14 @@ class SparkSession:
             # Logic was borrowed from `_create_from_pandas_with_arrow` in
             # `pyspark.sql.pandas.conversion.py`. Should ideally deduplicate the logics.
 
+            # FileRef-typed pandas columns surface as `dtype=object`, and PyArrow has no
+            # inference rule for FileRef. Without a StructType schema, detect them by position
+            # and infer FileType() (UNKNOWN mode) for them. Pass an explicit schema for
+            # another mode.
+            file_ref_columns = (
+                set() if isinstance(schema, StructType) else set(_file_ref_column_positions(data))
+            )
+
             # If no schema supplied by user then get the names of columns only
             if schema is None:
                 _cols = [str(x) if not isinstance(x, str) else x for x in data.columns]
@@ -622,10 +631,17 @@ class SparkSession:
                 )
                 if infer_pandas_dict_as_map:
                     struct = StructType()
-                    pa_schema = pa.Schema.from_pandas(data)
+                    pa_schema = pa.Schema.from_pandas(
+                        _without_file_refs(data, sorted(file_ref_columns))
+                        if file_ref_columns
+                        else data
+                    )
                     spark_type: Union[MapType, DataType]
-                    for field in pa_schema:
+                    for i, field in enumerate(pa_schema):
                         field_type = field.type
+                        if i in file_ref_columns:
+                            struct.add(field.name, FileType(), nullable=True)
+                            continue
                         if isinstance(field_type, pa.StructType):
                             if len(field_type) == 0:
                                 raise PySparkValueError(
@@ -675,15 +691,8 @@ class SparkSession:
                     )
                     for t in data.dtypes
                 ]
-                # FileRef-typed pandas columns surface as `dtype=object`. Without an explicit
-                # schema, PyArrow inference fails on FileRef. Detect FileRef-bearing columns
-                # and infer FileType() (UNKNOWN mode) so the converter and arrow type machinery
-                # picks them up. Pass an explicit schema for another mode.
-                for i, (_, series) in enumerate(data.items()):
-                    if spark_types[i] is None and len(series) > 0:
-                        first = next((v for v in series if v is not None), None)
-                        if isinstance(first, FileRef):
-                            spark_types[i] = FileType()
+                for i in file_ref_columns:
+                    spark_types[i] = FileType()
 
             safecheck = configs["spark.sql.execution.pandas.convertToArrowArraySafely"]
 

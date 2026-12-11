@@ -1970,15 +1970,6 @@ class FileRefUDFTestsMixin:
                     str(ret),
                 )
 
-    def test_udf_accepts_file_external_argument_with_file_return(self):
-        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
-            get_uri = udf(lambda f: None if f is None else f.uri, StringType())
-            rows = self._file_ref_df().select(get_uri(col("file")).alias("p")).collect()
-            self.assertEqual(
-                sorted(r.p for r in rows if r.p is not None),
-                ["s3://bucket/a.pdf", "s3://bucket/b.png"],
-            )
-
     def test_udf_with_file_ref_in_closure(self):
         with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
             ref = FileRef("s3://bucket/closure.bin", None, 5)

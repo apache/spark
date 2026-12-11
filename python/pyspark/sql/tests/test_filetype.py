@@ -241,6 +241,39 @@ class FileRefTests(PySparkErrorTestUtils, unittest.TestCase):
         with self.assertRaises(Exception):
             _make_type_verifier(schema)((ref, ["/a.pdf"], {}))
 
+    def test_verifier_checks_field_types(self):
+        verify = _make_type_verifier(FileType())
+        verify(FileRef("s3://bucket/a.pdf"))
+        verify(FileRef("s3://bucket/a.pdf", 0, 1024, "application/pdf", "ETAG:1"))
+        verify(FileRef(None, None, 4, None, None, b"data"))
+        verify(FileRef(None, None, 4, None, None, bytearray(b"data")))
+
+        def with_field(name, value):
+            ref = FileRef("s3://bucket/a.pdf")
+            setattr(ref, name, value)
+            return ref
+
+        # A float, str or bool offset or size would become NULL in the JVM.
+        for name in ("offset", "size"):
+            for bad in (1024.0, "1024", True):
+                with self.assertRaises(PySparkTypeError, msg=f"{name}={bad!r}") as ctx:
+                    verify(with_field(name, bad))
+                self.assertIn(name, str(ctx.exception))
+        for name in ("content_type", "checksum", "uri"):
+            for bad in (1, b"x"):
+                with self.assertRaises(PySparkTypeError, msg=f"{name}={bad!r}"):
+                    verify(with_field(name, bad))
+        for bad in (1, "text"):
+            with self.assertRaises(PySparkTypeError):
+                verify(with_field("_inline", bad))
+        with self.assertRaises(PySparkValueError):
+            verify(with_field("size", 2**70))
+        # The fields of a FILE nested in a struct are checked too.
+        nested = _make_type_verifier(StructType([StructField("f", FileType())]))
+        nested((FileRef("s3://bucket/a.pdf", 0, 3),))
+        with self.assertRaises(PySparkTypeError):
+            nested((with_field("size", 3.0),))
+
     def test_file_ref_in_closure_pickles(self):
         # A FileRef captured by a UDF closure travels through cloudpickle.
         import copy
@@ -362,6 +395,16 @@ class FileTypeArrowTypeTests(PySparkErrorTestUtils, unittest.TestCase):
         is_plain_struct(pa.struct(wrong_type))
         wrong_inline = fields[:-1] + [pa.field("inline", pa.string())]
         is_plain_struct(pa.struct(wrong_inline))
+        # Each of uri, size, content_type and checksum with a wrong type.
+        for index, wrong in ((0, pa.int64()), (2, pa.int32()), (3, pa.int32()), (4, pa.int32())):
+            changed = list(fields)
+            changed[index] = pa.field(fields[index].name, wrong, metadata=fields[index].metadata)
+            is_plain_struct(pa.struct(changed))
+        # A child that is not nullable.
+        for index in range(len(fields)):
+            changed = list(fields)
+            changed[index] = fields[index].with_nullable(False)
+            is_plain_struct(pa.struct(changed))
 
     def test_from_arrow_type_mode_tag(self):
         import pyarrow as pa
@@ -754,6 +797,117 @@ class FileTypeValueTestsMixin:
         not have_pandas or not have_pyarrow,
         pandas_requirement_message or pyarrow_requirement_message,
     )
+    def test_create_dataframe_from_pandas_infers_file_columns_by_position(self):
+        import pandas as pd
+
+        ref = FileRef("s3://bucket/a.pdf", 0, 1024, "application/pdf", "ETAG:1")
+        arrow_conf = {
+            **FILE_CONF,
+            "spark.sql.execution.arrow.pyspark.enabled": "true",
+            "spark.sql.execution.arrow.pyspark.fallback.enabled": "false",
+        }
+        with self.sql_conf(arrow_conf):
+            # Integer labels, which are not names of the schema.
+            df = self.spark.createDataFrame(pd.DataFrame([[1, ref]]))
+            self.assertEqual(df.schema.fields[1].dataType, FileType())
+            self.assertEqual(df.collect()[0][1], ref)
+            # A list of names that renames the columns.
+            pdf = pd.DataFrame({"a": [1], "b": [ref]})
+            df = self.spark.createDataFrame(pdf, ["x", "y"])
+            self.assertEqual(df.columns, ["x", "y"])
+            self.assertEqual(df.schema["y"].dataType, FileType())
+            self.assertEqual(df.collect()[0].y, ref)
+            # A list of names that swaps the names of the columns.
+            df = self.spark.createDataFrame(pdf, ["b", "a"])
+            self.assertEqual(df.schema["a"].dataType, FileType())
+            self.assertEqual(df.schema["b"].dataType, LongType())
+            self.assertEqual(df.collect()[0].a, ref)
+            # The caller's frame is not modified.
+            self.assertIs(pdf["b"].iloc[0], ref)
+            self.assertEqual(pdf["a"].tolist(), [1])
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
+    def test_create_dataframe_from_pandas_infers_file_columns_as_dict_map(self):
+        import pandas as pd
+
+        ref = FileRef("s3://bucket/a.pdf", 0, 1024, "application/pdf", "ETAG:1")
+        pdf = pd.DataFrame({"id": [0, 1], "f": [None, ref], "d": [{"k": 1}, {"k": 2}]})
+        with self.sql_conf(
+            {
+                **FILE_CONF,
+                "spark.sql.execution.arrow.pyspark.enabled": "true",
+                "spark.sql.execution.arrow.pyspark.fallback.enabled": "false",
+                "spark.sql.execution.pandas.inferPandasDictAsMap": "true",
+            }
+        ):
+            df = self.spark.createDataFrame(pdf)
+            self.assertEqual(df.schema["f"].dataType, FileType())
+            self.assertIsInstance(df.schema["d"].dataType, MapType)
+            self.assertEqual([r.f for r in df.orderBy("id").collect()], [None, ref])
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
+    def test_create_dataframe_from_pandas_without_file_columns_keeps_inference(self):
+        import pandas as pd
+
+        pdf = pd.DataFrame(
+            {
+                "cat": pd.Categorical(["a", "b", "a"]),
+                "none": [None, None, None],
+                "lead": [None, None, "x"],
+                "d": [{"k": 1}, {"k": 2}, None],
+                "ts": pd.to_datetime(["2020-01-01", "2020-01-02", "2020-01-03"]),
+                "td": pd.to_timedelta([1, 2, 3], unit="s"),
+            }
+        )
+        with self.sql_conf(
+            {
+                "spark.sql.execution.arrow.pyspark.enabled": "true",
+                "spark.sql.execution.arrow.pyspark.fallback.enabled": "false",
+            }
+        ):
+            df = self.spark.createDataFrame(pdf)
+            self.assertEqual(df.schema["lead"].dataType, StringType())
+            self.assertEqual(df.schema["cat"].dataType, StringType())
+            self.assertFalse(any(isinstance(f.dataType, FileType) for f in df.schema.fields))
+            self.assertEqual(df.count(), 3)
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
+    def test_create_dataframe_from_pandas_rejects_unknown_dict_keys(self):
+        import pandas as pd
+
+        with self.sql_conf(
+            {
+                **FILE_CONF,
+                "spark.sql.execution.arrow.pyspark.enabled": "true",
+                "spark.sql.execution.arrow.pyspark.fallback.enabled": "false",
+            }
+        ):
+            for bad in ({"URI": "s3://bucket/a.pdf", "Size": 3}, {"url": "s3://bucket/a.pdf"}):
+                with self.assertRaises(Exception) as ctx:
+                    self.spark.createDataFrame(
+                        pd.DataFrame({"f": [bad]}), StructType([StructField("f", FileType())])
+                    ).collect()
+                self.assertIn("MALFORMED_FILE_REF.UNKNOWN_FIELD", str(ctx.exception))
+            # Dicts keyed by the FILE field names are accepted.
+            df = self.spark.createDataFrame(
+                pd.DataFrame({"f": [{"uri": "s3://bucket/a.pdf", "size": 3}]}),
+                StructType([StructField("f", FileType())]),
+            )
+            self.assertEqual(df.collect()[0].f, FileRef("s3://bucket/a.pdf", None, 3))
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
     def test_arrow_batches_and_large_types(self):
         refs = self._refs() * 3
         for conf in (
@@ -1000,8 +1154,19 @@ class FileTypeValueTestsMixin:
 
 
 class FileTypeTests(FileTypeValueTestsMixin, ReusedSQLTestCase):
+    def test_create_dataframe_rejects_mistyped_offset_and_size(self):
+        # The pickle path would store a float size as NULL; the verifier rejects it instead.
+        with self.sql_conf(FILE_CONF):
+            for kwargs in ({"offset": 1.0}, {"size": 1024.0}, {"size": "1024"}, {"size": True}):
+                ref = FileRef("s3://bucket/a.pdf")
+                for k, v in kwargs.items():
+                    setattr(ref, k, v)
+                with self.assertRaises(PySparkTypeError, msg=str(kwargs)):
+                    self.spark.createDataFrame([(1, ref)], self._file_schema())
+
     def test_empty_file_ref_is_rejected(self):
-        # A FILE value needs a uri or inline bytes; the value is rejected when it reaches Spark.
+        # A FILE value needs a uri or inline bytes. The pickle path (rows passed to classic
+        # createDataFrame) checks it; the Arrow paths do not yet.
         with self.sql_conf(FILE_CONF):
             with self.assertRaises(Exception) as ctx:
                 self.spark.createDataFrame([(1, FileRef(None))], self._file_schema()).collect()

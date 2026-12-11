@@ -2257,8 +2257,11 @@ class FileType(DataType):
             )
         self.mode = mode
 
-    # Physical field names, matching ``org.apache.spark.sql.types.FileType.FIELDS`` on the JVM.
-    # Single source of truth for the Python-side conversion code.
+    # Physical field names, in the order of ``org.apache.spark.sql.types.FileType.FIELDS`` on the
+    # JVM. Other code also names these fields or relies on their order: ``_file_ref_dict``,
+    # ``to_arrow_type`` and ``is_file_ref`` in pyspark.sql.pandas.types, the FILE converters in
+    # pyspark.sql.conversion and pyspark.sql.pandas.types, and ``fromInternal`` and
+    # ``toInternal`` below. A change to the layout must update them together.
     FIELDS = ("uri", "offset", "size", "content_type", "checksum", "inline")
 
     @classmethod
@@ -2287,8 +2290,8 @@ class FileType(DataType):
             return None
         if isinstance(obj, FileRef):
             return obj
-        # The pickle / StructType path sends a 6-element tuple or Row (positional).
-        # The Arrow path sends a dict keyed by field name. Accept both. Either may carry a null
+        # The pickle / StructType path sends a 6-element tuple or Row (positional). Direct
+        # callers may pass a dict keyed by field name. Accept both. Either may carry a null
         # uri: a FILE value can store its bytes inline instead of naming a file.
         if isinstance(obj, dict):
             if "uri" not in obj:
@@ -2555,16 +2558,20 @@ class FileRef:
     ----------
     uri : str or None
         The opaque URI to the file, or ``None`` when the value does not name one. A valid FILE
-        value without a ``uri`` stores its bytes inline; one with neither is invalid, and is
-        rejected when it is converted to a FILE value in Spark.
+        value without a ``uri`` stores its bytes inline. A value with neither a ``uri`` nor
+        inline bytes is rejected with ``MALFORMED_FILE_REF.EMPTY_VALUE`` where Spark converts a
+        pickled Python value: rows and RDDs passed to ``createDataFrame`` on classic PySpark
+        and the results of Python UDFs and UDTFs that do not use Arrow. The Arrow paths do not
+        check it yet.
     offset : int, optional
         The start of the referenced byte range.
     size : int, optional
-        The size of the file in bytes.
+        The length of the referenced byte range, which starts at ``offset``.
     content_type : str, optional
-        The MIME/content type of the file.
+        The MIME/content type of the referenced bytes.
     checksum : str, optional
-        An algorithm-tagged integrity token for the file, e.g. ``"ETAG:<etag>"``.
+        An algorithm-tagged integrity token for the referenced bytes, e.g. ``"MD5:<digest>"``,
+        or ``"ETAG:<etag>"`` for the whole file.
 
     Examples
     --------
@@ -4187,6 +4194,38 @@ def _make_type_verifier(
             assert isinstance(obj, Geography)
 
         verify_value = verify_geography
+
+    elif isinstance(dataType, FileType):
+        # Check the fields as a struct column's fields are checked, so that a value that the JVM
+        # reads as NULL (such as a float size) is rejected here.
+        offset_verifier = _make_type_verifier(LongType(), True, name=new_name("offset"))
+        size_verifier = _make_type_verifier(LongType(), True, name=new_name("size"))
+        inline_verifier = _make_type_verifier(BinaryType(), True, name=new_name("inline"))
+        string_fields = ("uri", "content_type", "checksum")
+
+        def verify_string_field(field_name: str, value: Any) -> None:
+            if value is not None and type(value) is not str:
+                raise PySparkTypeError(
+                    errorClass="FIELD_DATA_TYPE_UNACCEPTABLE_WITH_NAME",
+                    messageParameters={
+                        "field_name": new_name(field_name),
+                        "data_type": str(StringType()),
+                        "obj": repr(value),
+                        "obj_type": str(type(value)),
+                    },
+                )
+
+        def verify_file(obj: Any) -> None:
+            assert_acceptable_types(obj)
+            verify_acceptable_types(obj)
+            assert isinstance(obj, FileRef)
+            for f in string_fields:
+                verify_string_field(f, getattr(obj, f))
+            offset_verifier(obj.offset)
+            size_verifier(obj.size)
+            inline_verifier(obj._inline)
+
+        verify_value = verify_file
 
     else:
 
