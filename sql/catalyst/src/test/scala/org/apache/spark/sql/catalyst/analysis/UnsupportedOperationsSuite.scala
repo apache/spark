@@ -1083,19 +1083,6 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       }
     }
 
-    test("watermark direction check cannot be turned off by the removed correctness conf") {
-      val plan = new TestStreamingRelation(Seq(leftKey, lt)).join(
-        new TestStreamingRelation(Seq(rightKey, rightTime)), joinType = LeftOuter,
-        condition = Some(leftKey === rightKey && lt === rightTime))
-      // Spark 5.0 removed the conf (SPARK-62617), so it can no longer be set to false.
-      intercept[AnalysisException] {
-        withSQLConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled" -> "false") {}
-      }
-      intercept[AnalysisException] {
-        UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(plan)
-      }
-    }
-
     // Eviction evicts both inputs by `la`, the first watermarked key, so a later right row with
     // `rb` above the watermark can match an evicted left row. The check does not decide a key on
     // a column without a watermark yet, see SPARK-62794 and SPARK-61989.

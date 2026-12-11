@@ -200,8 +200,13 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   again for a key as a new row. Instead of setting the config, change the query: run an aggregation
   or SQL `DISTINCT` in Append output mode; use `transformWithState` with an event time column
   instead of an event time timeout; or run the downstream stateful operator in a separate query that
-  handles updated rows. (See [SPARK-62866](https://issues.apache.org/jira/browse/SPARK-62866) for
-  more details.)
+  handles updated rows. `transformWithState` with an event time column fails the query when its
+  function emits a row older than the watermark, but nothing stops its function from emitting a row
+  for a key again in a later trigger, which a downstream aggregation then counts again. Spark cannot
+  check what the function emits: make it emit each row once, and never with an event time older than
+  the watermark. (See [SPARK-62866](https://issues.apache.org/jira/browse/SPARK-62866) for more
+  details.)
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a watermark defined on a window column, such as
