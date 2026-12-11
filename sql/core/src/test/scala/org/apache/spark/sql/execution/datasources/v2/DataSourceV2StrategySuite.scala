@@ -2379,8 +2379,8 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     val pushedPlan = V2ScanRelationPushDown(Filter(pushed, source))
     assert(filterConditions(pushedPlan) == Seq(pushed))
 
-    // Filters as a later rule may add them above the scan: the pushed filter again, one that
-    // the pushed filter does not imply, and one that it implies without matching it.
+    // Filters that a later rule may add above the scan: the pushed filter again, one that the
+    // pushed filter does not imply, and one that it implies without matching it.
     val stricter = GreaterThan(value, Literal(5))
     val implied = GreaterThan(value, Literal(0))
     val latePlan = Filter(And(And(pushed, stricter), implied), pushedPlan)
@@ -2573,7 +2573,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     assert(scan.inferredFilters.forall { inferred =>
       filters.exists(_.exists(_.semanticEquals(inferred))) == logicalFilter
     }, s"expected inferred filter in a logical Filter = $logicalFilter:\n$plan")
-    // The scan guarantees its inferred filters, so a logical Filter for one is not planned.
+    // The scan guarantees its inferred filters, so no FilterExec is planned for one.
     val physicalFilters = plannedFilterConditions(plan)
     assert(!scan.inferredFilters.exists { inferred =>
       physicalFilters.exists(_.exists(_.semanticEquals(inferred)))
@@ -2583,7 +2583,8 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
   /** The conditions of the `FilterExec` nodes that `DataSourceV2Strategy` plans for `plan`. */
   private def plannedFilterConditions(plan: LogicalPlan): Seq[Expression] = {
     val physicalPlans = new DataSourceV2Strategy(spark).apply(plan)
-    assert(physicalPlans.size == 1, s"expected DataSourceV2Strategy to plan:\n$plan")
+    assert(physicalPlans.size == 1,
+      s"expected DataSourceV2Strategy to plan exactly one physical plan:\n$plan")
     physicalPlans.head.collect { case filter: FilterExec => filter.condition }
   }
 
