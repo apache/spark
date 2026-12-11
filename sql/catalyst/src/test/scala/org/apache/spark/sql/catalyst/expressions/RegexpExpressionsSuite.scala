@@ -669,6 +669,22 @@ class RegexpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     // scalastyle:on nonascii
   }
 
+  test("RLIKE: invalid pattern raises INVALID_PARAMETER_VALUE.PATTERN on all paths") {
+    val s = $"s".string.at(0)
+    val p = $"p".string.at(1)
+    val params = Map(
+      "parameter" -> "`regexp`", "functionName" -> "`rlike`", "value" -> "'('")
+    // column pattern
+    checkErrorInExpression[SparkRuntimeException](
+      RLike(s, p), create_row("abc", "("), "INVALID_PARAMETER_VALUE.PATTERN", params)
+    // literal pattern
+    checkErrorInExpression[SparkRuntimeException](
+      RLike(s, Literal("(")), create_row("abc"), "INVALID_PARAMETER_VALUE.PATTERN", params)
+    // A literal pattern is only compiled when a non-null input is evaluated.
+    checkEvaluation(RLike(Literal.create(null, StringType), Literal("(")), null)
+    checkEvaluation(RLike(s, Literal("(")), null, create_row(null))
+  }
+
   test("SPARK-39758: invalid regexp pattern") {
     val s = $"s".string.at(0)
     val p = $"p".string.at(1)
