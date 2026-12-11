@@ -34,7 +34,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.mapreduce.OutputCommitter
 import org.slf4j.event.Level
 
-import org.apache.spark.{ErrorMessageFormat, SparkConf, SparkContext, SparkException, TaskContext}
+import org.apache.spark.{ErrorMessageFormat, SparkConf, SparkContext, SparkException, SparkIllegalArgumentException, TaskContext}
 import org.apache.spark.config.ConfigRegistry
 import org.apache.spark.config.protobuf.Mutability
 import org.apache.spark.internal.Logging
@@ -370,6 +370,28 @@ object SQLConf {
       .doc(
         "When true, prefer the column from the underlying relation over the lateral column alias " +
         "reference with the same name (see SPARK-53734).")
+      .booleanConf
+      .createWithDefault(true)
+
+  val PREFER_GENERATOR_ALIAS_OVER_OUTER_REFERENCE_AND_VARIABLE =
+    buildConf("spark.sql.analyzer.preferGeneratorAliasOverOuterReferenceAndVariable")
+      .internal()
+      .version("4.4.0")
+      .doc(
+        "When true, a column in a SELECT list, including the list of the `|> SELECT` and " +
+        "`|> EXTEND` pipe operators, that references the output of a preceding generator in the " +
+        "same list, such as `tag` in `SELECT explode(tags) AS tag, upper(tag)`, or `col`, the " +
+        "default output name of `explode` without an alias, in " +
+        "`SELECT explode(tags), upper(col)`, is resolved to the generator output, even if an " +
+        "outer query column, a SQL function parameter, or a SQL variable has the same name. " +
+        "A SELECT list with aggregation is not affected, as it can not reference the generator " +
+        "output. A generator call that cannot be recognized before it is resolved, such as " +
+        "`builtin.explode` or a call to a temporary or persistent generator function, is " +
+        "covered only when it has a multi-alias, or a single alias while " +
+        "spark.sql.lateralColumnAlias.enableImplicitResolution is true. " +
+        "When false, it is resolved to the outer query column, the SQL function parameter, or " +
+        "the SQL variable.")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(true)
 
@@ -1030,7 +1052,8 @@ object SQLConf {
         "Each such task would read the creation side again. Partially clustered distribution " +
         "keeps the per-partition bloom filter. To check the tasks, Spark plans the query once " +
         "more. Adaptive query execution does that again on each re-planning. Each bloom filter " +
-        "is sized for an even share of the creation side over its partition keys. A " +
+        "is sized for an even share of the creation side over its partition keys, unless it " +
+        "folds (spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled). A " +
         "per-partition bloom filter is also dropped when that share is over " +
         "spark.sql.optimizer.runtime.bloomFilter.perPartition.creationSideThreshold. " +
         "The read of a DELETE, UPDATE or MERGE that rewrites whole groups of rows, such as " +
@@ -1086,7 +1109,9 @@ object SQLConf {
       .doc("The max allowed number of expected items for the runtime bloom filter. It does not " +
         "cap a bloom filter with spark.sql.optimizer.runtime.bloomFilter.fpp or " +
         "spark.sql.optimizer.runtime.bloomFilter.perPartition.fpp when the number of bits for " +
-        "that probability is within spark.sql.optimizer.runtime.bloomFilter.maxNumBits.")
+        "that probability is within spark.sql.optimizer.runtime.bloomFilter.maxNumBits. It does " +
+        "not cap a per-partition bloom filter that folds either " +
+        "(spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled).")
       .version("3.3.0")
       .longConf
       .checkValue(_ > 0, "The max number of expected items must be positive.")
@@ -1160,7 +1185,8 @@ object SQLConf {
     buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.expectedNumItems")
       .doc("The expected number of items of a creation side with no row count, for each " +
         s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key} it spans. Its " +
-        "per-partition bloom filters share them evenly.")
+        "per-partition bloom filters share them evenly, unless they fold " +
+        "(spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled).")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS)
@@ -1170,7 +1196,10 @@ object SQLConf {
       .doc("The expected false positive probability of each per-partition bloom filter. When " +
         s"not set, it takes the value of ${RUNTIME_BLOOM_FILTER_FPP.key}. With either set, each " +
         "per-partition bloom filter gets the number of bits its share of the expected items " +
-        s"needs for that probability, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}.")
+        s"needs for that probability, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}. With " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled and version 3 bloom " +
+        "filters, each instead starts with the bits of all the expected items, then folds to " +
+        "this probability once it holds the items of its partition key.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_FPP)
@@ -1184,6 +1213,27 @@ object SQLConf {
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_NUM_BITS)
+
+  val RUNTIME_BLOOM_FILTER_PER_PARTITION_FOLD_ENABLED =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled")
+      .doc("When true, a per-partition bloom filter with an expected false positive probability " +
+        s"(${RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key}) starts with the bits that all the " +
+        "expected items of the creation side need for it. They are rounded up to a power of 2 " +
+        s"of 64-bit words, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key} rounded down to one, " +
+        "and 2^33 bits at most. It gets about the number of hash functions that probability " +
+        "needs. When an even share of the expected items overfills those bits, it gets the hash " +
+        "functions of that share instead. Its expected number of items, which sets those hash " +
+        s"functions, is not capped by ${RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key}. Once it holds " +
+        "all the items of its partition key, the aggregate folds it into the smallest filter " +
+        "that keeps that probability. So a partition key with more items than its share of the " +
+        "creation side still gets that probability, as long as its items fit in those bits. " +
+        "While the aggregate builds the bloom filters, it holds that many bits for each " +
+        "partition key. It does nothing with version 2 bloom filters " +
+        s"(${LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key}).")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   val RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED =
     buildConf("spark.sql.optimizer.runtime.rowLevelOperationGroupFilter.enabled")
@@ -4661,6 +4711,27 @@ object SQLConf {
       .checkValue(v => v == 1 || v == 2, "Must be 1 or 2")
       .createWithDefault(2)
 
+  val STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS =
+    buildConf("spark.sql.streaming.stateStore.rocksdb.reuseJoinProbeIterators.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("When true, the probes of stream-stream joins with state format version 4 reuse one " +
+        "RocksDB iterator per task and column family instead of creating one per probe: each " +
+        "probe resets the iterator's upper bound, refreshes it to see the latest writes and " +
+        "seeks it. A range probe on a reused iterator also compares each key it reads with its " +
+        "upper bound and ends at the first key at or past it, one unsigned byte-array " +
+        "comparison per key, because RocksDB does not document whether it honors a bound " +
+        "rewritten in place. A probe that overlaps an unfinished one uses a separate iterator, " +
+        "so a probe that is neither fully consumed nor closed makes the later probes of its " +
+        "task on the same column family use separate iterators until it is consumed or closed. " +
+        "Between probes, and from the task's last probe until the task ends, the reused " +
+        "iterator keeps the RocksDB version it last refreshed to, so a memtable flushed by the " +
+        "commit stays in memory and SST files removed by compaction stay on disk until the " +
+        "task ends or the RocksDB instance is closed or loads another version.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val STREAMING_AGGREGATION_STATE_FORMAT_VERSION =
     buildConf("spark.sql.streaming.aggregation.stateFormatVersion")
       .internal()
@@ -4781,6 +4852,27 @@ object SQLConf {
         "unit, and derives no cutoff when the comparison adds the times of both inputs. The " +
         "checkpoint pins the value across restarts. Checkpoints written without this setting " +
         "restore true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK =
+    buildConf("spark.sql.streaming.join.legacy.ignoreKeyShiftInStateWatermark")
+      .internal()
+      .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, a stream-stream " +
+        "join whose state is evicted by a watermarked join key reports the watermark as the " +
+        "state watermark of each input. When false, for an input whose join key is written as " +
+        "its own event-time column plus one constant that moves it forward, it reports the " +
+        "watermark minus the most that the constant can move it, since the state of that input " +
+        "holds rows with the event time down to there. The constant is a day-time interval, a " +
+        "calendar interval without months, or TIMESTAMPADD in a unit up to HOUR. An interval of " +
+        "whole days also counts the session time zone's range of UTC offsets, as Spark adds " +
+        "days in that zone: nothing in a zone with a fixed offset such as UTC, and one hour in " +
+        "America/Los_Angeles. Any other key, including a key column computed before the join, " +
+        "keeps the watermark. The join's output watermark is the lowest state watermark, so a " +
+        "later stateful operator does not drop those rows as late. The checkpoint pins the " +
+        "value across restarts. Checkpoints written without this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -5386,6 +5478,66 @@ object SQLConf {
       // since the state object of some TypedImperativeAggregate function can be quite large (e.g.
       // percentile_approx).
       .createWithDefault(128)
+
+  val OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD =
+    buildConf("spark.sql.objectHashAggregate.sortBased.fallbackSizeThreshold")
+      .internal()
+      .doc("Threshold, in bytes, for the accounted size of the ObjectHashAggregateExec hash map, " +
+        "whose aggregation buffers are JVM objects that the memory manager does not track. " +
+        s"Complements the entry-count threshold ${OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key}: " +
+        "the operator falls back to the same sort-based aggregation when the entry-count " +
+        "threshold is reached or, once the map holds at least two groups, when its accounted " +
+        "size reaches this threshold. The threshold applies to the map's total accounted size, " +
+        "however it splits between groups, so a task whose map one group dominates still falls " +
+        "back on the first row of a second group, although sorting then frees little memory. " +
+        "The accounted size is a lower bound, counted as rows are " +
+        "aggregated: the grouping keys plus the values kept by collect_list and collect_set " +
+        "buffers (in any aggregation mode) and the buffers' slots. Other aggregates' buffers " +
+        "count 0, so an operator without collect_list or collect_set keeps only the entry-count " +
+        "threshold. Values of every type count, apart from these, which count 0: booleans, " +
+        "bytes and other boxed integral values (short, int, long and the types stored as them) " +
+        "in the range the JVM caches and shares (-128 to 127, which -XX:AutoBoxCacheMax can " +
+        "raise for ints), nulls, structs, arrays and maps built by expressions that are nested " +
+        "16 or more levels deep, with everything they hold (a map takes two levels, and " +
+        "collect_set's wrapper of a collated value one), and the unused capacity of the " +
+        "buffers; a struct, array or map in the unsafe row format, such as one read from an " +
+        "input column or merged from a partial buffer, counts in full at any depth. In Partial " +
+        "or Complete mode, the binary, " +
+        "numeric, decimal, date, timestamp, time, interval, variant and nanosecond timestamp " +
+        "values that collect_list or collect_set keeps also count 0 unless every part of the " +
+        "input expression that can produce them reads them from the input, which makes them new " +
+        "for each row: an input column, a field of one, a cast of one between numeric, string, " +
+        "binary, boolean, date and timestamp types, or struct(...), array(...) or map(...) of " +
+        "those. With any other part (a literal, a user-defined function, array_repeat, " +
+        "arithmetic or any other function), which can return one object for many rows or array " +
+        "slots, they count 0. A value the accounting fails to size counts 0, as does every " +
+        "later value of its aggregate in the task and, in a collect_list merge, the whole " +
+        "partial buffer that holds it; the query is unaffected. Strings, " +
+        "geometry and geography values (other than those such deeply nested structs, arrays " +
+        "and maps hold), the binary, double and float values that collect_set " +
+        "keeps directly (it copies them or boxes their bits), the grouping keys and, in Final " +
+        "or PartialMerge mode, the values merged from partial buffers count whatever the input " +
+        "expression is; the exceptions above still apply to them, so a double or float whose " +
+        "bits fall in the range the JVM caches (such as 0.0), a merged boxed value in that " +
+        "range, a null, and a value after a sizing failure count 0. The " +
+        "accounted size uses no clock and no sampling: it follows the rows in the order the " +
+        "task reads them, the running JVM's object layout (pointer and header sizes) and, for a " +
+        "Final or PartialMerge collect_set, the order its partial buffers arrive in, which " +
+        "after a shuffle can differ between attempts of a task. While accounting, collect_set " +
+        "merges a partial buffer into a group's non-empty buffer value by value, so that it " +
+        "counts only the values it adds, computing each value's hash again: this can slow " +
+        "Final or PartialMerge merges of a few large partial buffers per group, while merges of " +
+        "many small ones can get faster. The accounted size excludes transient copies, so " +
+        "leave headroom: a merged partial buffer while it is deserialized, the serialized " +
+        "copy of the largest buffer when the fallback writes the map out, and the unused part " +
+        "of the last JVM heap region of a very large array. Query results don't depend on the " +
+        "threshold, apart from what order-sensitive aggregates already leave unspecified (the " +
+        "element order of collect_list and collect_set, first and last, floating-point " +
+        "rounding). A non-positive value (the default -1) disables the size threshold.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(-1)
 
   val USE_OBJECT_HASH_AGG = buildConf("spark.sql.execution.useObjectHashAggregateExec")
     .internal()
@@ -9090,9 +9242,17 @@ object SQLConf {
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
       .doc("When true, a scan normalizes the CHAR and VARCHAR values it returns, instead of " +
-        "a projection above the scan. A scan is a V1 file source scan, or the scan of a legacy " +
-        "source (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). Other relations " +
-        "keep the projection. Before Spark filters a row returned by a normalizing legacy " +
+        "a projection above the scan. This applies to V1 file source scans and scans of legacy " +
+        "sources (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). A Hive scan can " +
+        "also normalize a direct read of table columns, including partition columns, when no " +
+        "column is selected twice. An optional filter runs before normalization. It may use " +
+        "literals and scalar columns that the read mode does not normalize, with comparisons, " +
+        "IS NULL, IS NOT NULL, AND, OR or NOT that cannot raise an error. This requires an " +
+        "empty spark.sql.optimizer.excludedRules, no optimizer, planner, columnar or adaptive " +
+        "query execution extensions, and no spark.experimental extra optimizations or " +
+        "strategies. Other Hive queries keep the projection during optimization and execution " +
+        "to preserve when checks run. Other relations keep the projection. Before Spark " +
+        "filters a row returned by a normalizing legacy " +
         "source scan, the scan copies all its output columns (all table columns for TableScan) " +
         "and normalizes the CHAR/VARCHAR columns the query reads. Even on a row the filter " +
         "rejects, a standard length check can raise EXCEED_LIMIT_LENGTH or padding map keys " +
@@ -9111,8 +9271,8 @@ object SQLConf {
         "whole-stage code generation is not planned for reads each batch row before the row is " +
         "copied. If a stage falls back at run time because its code fails to compile or exceeds " +
         "spark.sql.codegen.hugeMethodLimit, the scan still returns batches. The filter reads " +
-        "each batch row before it is copied. The metadata-only optimization does not answer " +
-        "from a normalized partition column.")
+        "each batch row before it is copied. The file-source metadata-only optimization does " +
+        "not answer from a normalized partition column.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -10779,6 +10939,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def stateStoreSkipNullsForStreamStreamJoins: Boolean =
     getConf(STATE_STORE_SKIP_NULLS_FOR_STREAM_STREAM_JOINS)
 
+  def stateStoreRocksDBReuseJoinProbeIterators: Boolean =
+    getConf(STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS)
+
   def stateStoreCoordinatorMultiplierForMinVersionDiffToLog: Long =
     getConf(STATE_STORE_COORDINATOR_MULTIPLIER_FOR_MIN_VERSION_DIFF_TO_LOG)
 
@@ -11409,6 +11572,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(ADAPTIVE_PARTIAL_AGGREGATION_MIN_COMPACTION_TO_SPILL)
 
   def objectAggSortBasedFallbackThreshold: Int = getConf(OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD)
+
+  def objectAggSortBasedFallbackSizeThreshold: Long =
+    getConf(OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD)
 
   def variableSubstituteEnabled: Boolean = getConf(VARIABLE_SUBSTITUTE_ENABLED)
 
@@ -12142,7 +12308,15 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
       // a fallback conf, so that we can check its parent.
       getConfigEntry(key) match {
         case e: FallbackConfigEntry[_] =>
-          getConfString(e.fallback.key, defaultValue)
+          try {
+            getConfString(e.fallback.key, defaultValue)
+          } catch {
+            // The fallback checks the default value, and its errors name its own key.
+            case ex: SparkIllegalArgumentException
+                if ex.getMessageParameters.get("confName") == e.fallback.key =>
+              throw new SparkIllegalArgumentException(
+                ex.getCondition, ex.getMessageParameters.asScala.toMap.updated("confName", key))
+          }
         case e: ConfigEntry[_] if defaultValue != null && defaultValue != ConfigEntry.UNDEFINED =>
           // Only verify configs in the SQLConf object
           e.valueConverter(defaultValue)

@@ -37,11 +37,35 @@ class BloomFilterImplV3 extends BloomFilterImplV2 {
     super(numHashFunctions, numBits, seed);
   }
 
+  private BloomFilterImplV3(BitArray bits, int numHashFunctions, int seed) {
+    super(bits, numHashFunctions, seed);
+  }
+
   private BloomFilterImplV3() {}
 
   @Override
   Version version() {
     return Version.V3;
+  }
+
+  /**
+   * This filter folded into half its size, by ORing each pair of adjacent bits. It is the filter
+   * that the same items give at that size, with the same number of hash functions and seed, since
+   * a position (`reduce` of a mix and the size) halved is the position at half the size. It needs
+   * an even number of words.
+   */
+  BloomFilterImplV3 folded() {
+    return new BloomFilterImplV3(bits.foldPairs(), numHashFunctions, seed);
+  }
+
+  /** Whether this filter folds, which needs an even number of words. */
+  boolean canFold() {
+    return bitSize() % (2 * Long.SIZE) == 0;
+  }
+
+  /** The expected false positive probability of `folded()`, without building it. */
+  double foldedExpectedFpp() {
+    return Math.pow((double) bits.foldedCardinality() / (bitSize() / 2), numHashFunctions);
   }
 
   // The 64-bit hash of an item, from its two 32-bit hashes.

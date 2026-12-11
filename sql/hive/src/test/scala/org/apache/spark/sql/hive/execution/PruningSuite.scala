@@ -160,9 +160,9 @@ class PruningSuite extends HiveComparisonTest with BeforeAndAfter {
       val plan = new TestHiveQueryExecution(sql).sparkPlan
       val actualOutputColumns = plan.output.map(_.name)
       val (actualScannedColumns, actualPartValues) = plan.collect {
-        case p @ HiveTableScanExec(columns, relation, _) =>
-          val columnNames = columns.map(_.name)
-          val partValues = if (relation.isPartitioned) {
+        case p: HiveTableScanExec =>
+          val columnNames = p.requestedAttributes.map(_.name)
+          val partValues = if (p.relation.isPartitioned) {
             p.prunedPartitions.map(_.getValues)
           } else {
             Seq.empty
