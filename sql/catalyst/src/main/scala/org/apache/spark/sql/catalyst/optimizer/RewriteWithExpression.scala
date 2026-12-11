@@ -411,14 +411,13 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
               c => child.references.subsetOf(c.outputSet)
             )
             if (childPlanIndex == -1) {
-              // When we cannot rewrite the common expressions, force to inline them so that the
-              // query can still run. This can happen if the join condition contains `With` and
-              // the common expression references columns from both join sides.
-              // TODO: things can go wrong if the common expression is nondeterministic. We
-              //       don't fix it for now to match the old buggy behavior when certain
-              //       `RuntimeReplaceable` did not use the `With` expression.
-              // TODO: we should calculate the ref count and also inline the common expression
-              //       if it's ref count is 1.
+              // Inline the definition at each reference if no single child can evaluate it,
+              // for example when it references both sides of a join.
+              // Analysis rejects nondeterministic join conditions. `RewriteNearestByJoin` moves
+              // nondeterministic ranking expressions into a unary `Project` before this rule.
+              if (Utils.isTesting) {
+                assert(child.deterministic)
+              }
               refToExpr(id) = child
             } else {
               val commonExprs = commonExprsPerChild(childPlanIndex)
