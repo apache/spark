@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DoubleType, LongType, MetadataBuilder, NullType, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DoubleType, LongType, MetadataBuilder, NullType, StringType, StructType, TimestampType}
 
 class RewriteMergeIntoTableSuite extends PlanTest {
   private val source = LocalRelation($"sourceId".long)
@@ -239,7 +239,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       val rejected = deferredCurrentCondition
       val error = If(key < 0L, Cast(RaiseError(Literal("negative")), BooleanType), TrueLiteral)
-      val lowerBound = key > Cast(Literal("5"), LongType)
+      val lowerBound = key > Cast(Lower(Cast(key, StringType)), LongType)
       val upperBound = key < 10L
       val condition = if (rejectionFirst) {
         rejected && lowerBound && error && upperBound
@@ -410,7 +410,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
         case "division" => joinCondition && IntegralDivide(key, key - 1L) > 0L
       }
       assert(!ExprUtils.canEvaluateUnconditionally(unsafe))
-      val condition = Cast(key, StringType) === Lower(CurrentUser())
+      val condition = deferredCurrentCondition
       val result = rewriteWithFallback(Seq(insert(condition)), unsafe)
       val project = result.query.asInstanceOf[Project]
       assert(project.child.asInstanceOf[Join].left.asInstanceOf[Filter].condition == condition)
@@ -445,7 +445,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
           }
           Project(Seq(Alias(value, key.name)(exprId = key.exprId)), source)
       }
-      val condition = Cast(key, StringType) === Lower(CurrentUser())
+      val condition = deferredCurrentCondition
       val result = rewriteWithFallback(Seq(insert(condition)), input = input)
       val project = result.query.asInstanceOf[Project]
       comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, input))
@@ -573,16 +573,71 @@ class RewriteMergeIntoTableSuite extends PlanTest {
 
   gridTest("keep current-like source filters without a detected failure")(for {
     current <- Seq(CurrentUser(), CurrentDatabase(), CurrentCatalog(), CurrentPath())
-    kind <- Seq("comparison", "IN", "prefix")
+    kind <- Seq("comparison", "IN", "prefix", "split_part", "map", "struct")
   } yield (current, kind)) { case (current, kind) =>
     val value = Cast(key, StringType)
     val condition = kind match {
       case "comparison" => value === Lower(current)
       case "IN" => In(value, Seq(Lower(current)))
       case "prefix" => StartsWith(value, Lower(current))
+      case "split_part" => value === SplitPart(current, Literal("@"), Literal(1))
+      case "map" =>
+        value === ElementAt(StringToMap(Concat(Seq(Literal("u:"), current)),
+          Literal(","), Literal(":")), Literal("u"))
+      case "struct" =>
+        val schema = new StructType().add("u", StringType)
+        value === GetStructField(JsonToStructs(schema, Map.empty, current, Some("UTC")), 0)
     }
     val project = rewriteWithFallback(Seq(insert(condition))).query.asInstanceOf[Project]
     assert(project.child.asInstanceOf[Join].left.asInstanceOf[Filter].condition == condition)
+  }
+
+  test("defer numeric current-function casts inside string folds") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val value = Cast(Cast(CurrentUser(), LongType), StringType)
+      val condition = Cast(key, StringType) === value
+      val rows = rewriteWithFallback(Seq(insert(condition))).query.asInstanceOf[MergeRows]
+      comparePlans(rows.child.asInstanceOf[Join].left, source)
+      assert(rows.notMatchedInstructions.head.condition == condition)
+    }
+  }
+
+  gridTest("push prepared current-function conjuncts across a rejection")(for {
+    kind <- Seq("user", "date", "timestamp", "timezone", "literal cast")
+    currentFirst <- Seq(false, true)
+  } yield (kind, currentFirst)) { case (kind, currentFirst) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      val extra = kind match {
+        case "user" | "timezone" => AttributeReference("context", StringType)()
+        case "date" => AttributeReference("context", DateType)()
+        case "timestamp" => AttributeReference("context", TimestampType)()
+        case "literal cast" => AttributeReference("context", LongType)()
+      }
+      val input = LocalRelation(key, extra)
+      val current = kind match {
+        case "user" => Lower(CurrentUser())
+        case "date" => CurrentDate(Some("UTC"))
+        case "timestamp" => CurrentTimestamp()
+        case "timezone" => CurrentTimeZone()
+        case "literal cast" => Cast(Literal("5"), LongType)
+      }
+      val accepted = extra === current
+      val rejected = deferredCurrentCondition
+      val condition = if (currentFirst) accepted && rejected else rejected && accepted
+      val rows = rewriteWithFallback(Seq(insert(condition)), input = input)
+        .query.asInstanceOf[MergeRows]
+      val filter = rows.child.asInstanceOf[Join].left.asInstanceOf[Filter]
+      assert(filter.condition == accepted)
+      assert(rows.notMatchedInstructions.head.condition == rejected)
+
+      val failable = Cast(Lower(Cast(key, StringType)), extra.dataType, Some("UTC"))
+      val failableInput = Project(
+        Seq(key, Alias(failable, extra.name)(exprId = extra.exprId)), source)
+      val guarded = rewriteWithFallback(Seq(insert(condition)), input = failableInput)
+        .query.asInstanceOf[Project]
+      comparePlans(guarded.child.asInstanceOf[Join].left, Filter(condition, failableInput))
+    }
   }
 
   gridTest("probe each INSERT conjunct once even when folding fails")(Seq(false, true)) {

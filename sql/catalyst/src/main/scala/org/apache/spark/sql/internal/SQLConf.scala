@@ -10560,7 +10560,7 @@ object SQLConf {
         "additional source or target partitions to be scanned. Reading rows or files that " +
         "a filter would skip can also fail on malformed data or unreadable files. It can prevent " +
         "nested-field pruning of source columns and elimination of repeated subexpressions " +
-        "in generated INSERT expressions. " +
+        "in generated action projections that retain foldable constants. " +
         "It can also require an extra shuffle and sort to " +
         "satisfy the write's distribution and ordering, increasing scan, join, write and " +
         "per-row evaluation work. " +

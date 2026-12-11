@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.BindReferences
 import org.apache.spark.sql.catalyst.expressions.CodeGeneratorWithInterpretedFallback
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.InterpretedUnsafeProjection
+import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.expressions.Projection
 import org.apache.spark.sql.catalyst.expressions.ShortCircuitPredicate
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
@@ -435,7 +436,12 @@ case class MergeRowsExec(
 
   private def createProjection(exprs: Seq[Expression], partitionIndex: Int): UnsafeProjection = {
     val bound = BindReferences.bindReferences(exprs, child.output)
-    val projection = MergeRowsExecActionProjection.createObject(bound)
+    // Repeated failed constants must stay inside their conditional evaluation guards.
+    val projection = if (bound.exists(_.exists(e => e.foldable && !e.isInstanceOf[Literal]))) {
+      MergeRowsExecActionProjection.createObject(bound)
+    } else {
+      UnsafeProjection.create(bound)
+    }
     // Expressions like spark_partition_id(), monotonically_increasing_id(), and rand()
     // need the partition index for their IDs and random seeds.
     projection.initialize(partitionIndex)

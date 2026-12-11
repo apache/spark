@@ -2572,7 +2572,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
             sql(
               s"""MERGE INTO $tableNameAsString t
                  |USING ($source) s ON t.pk = s.pk
-                 |WHEN NOT MATCHED AND s.owner = lower(current_user()) THEN
+                 |WHEN NOT MATCHED
+                 | AND IF(s.owner IS NULL, 1 DIV 0 = 1, s.owner = lower(current_user())) THEN
                  | INSERT (pk, salary, dep) VALUES (s.pk, 0L, 'hr')
                  |""".stripMargin)
           }
@@ -2686,8 +2687,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
   gridTest("single-insert MERGE preserves CSV scan guards")(for {
     enabled <- Seq(false, true)
     partitioned <- Seq(false, true)
-    useIn <- Seq(false, true)
-  } yield (enabled, partitioned, useIn)) { case (enabled, partitioned, useIn) =>
+    kind <- Seq("comparison", "IN", "split_part", "map", "leading", "trailing")
+  } yield (enabled, partitioned, kind)) { case (enabled, partitioned, kind) =>
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
         SQLConf.CSV_FILTER_PUSHDOWN_ENABLED.key -> "true",
         SQLConf.CSV_PARSER_COLUMN_PRUNING.key -> "true",
@@ -2696,7 +2697,13 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
         withTempView("source") {
           createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
             """{ "pk": 1, "salary": 100, "dep": "hr" }""")
-          val owner = sql("SELECT lower(current_user())").head().getString(0)
+          val current = kind match {
+            case "split_part" => "split_part(concat(current_user(), '@corp'), '@', 1)"
+            case "map" =>
+              "element_at(str_to_map(concat('u:', current_user()), ',', ':'), 'u')"
+            case _ => "lower(current_user())"
+          }
+          val owner = sql(s"SELECT $current").head().getString(0)
           if (partitioned) {
             Seq((owner, 2), (s"other:$owner", 3)).toDF("owner", "pk")
               .write.partitionBy("owner").csv(path.toString)
@@ -2708,8 +2715,13 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           }
           spark.read.schema("owner STRING, pk INT").option("mode", "FAILFAST")
             .csv(path.toString).createOrReplaceTempView("source")
-          val condition = if (useIn) "s.owner IN (lower(current_user()))" else {
-            "s.owner = lower(current_user())"
+          val ownerCheck = s"s.owner = $current"
+          val rejected = "IF(s.pk > 0, TRUE, 1 DIV 0 = 1)"
+          val condition = kind match {
+            case "IN" => s"s.owner IN ($current)"
+            case "leading" => s"$ownerCheck AND $rejected"
+            case "trailing" => s"$rejected AND $ownerCheck"
+            case _ => ownerCheck
           }
           sql(
             s"""MERGE INTO $tableNameAsString t USING source s ON t.pk = s.pk
@@ -2718,6 +2730,52 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
                |""".stripMargin)
           checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
             Seq(Row(1, 100L, "hr"), Row(2, 0L, "hr")))
+        }
+      }
+    }
+  }
+
+  gridTest("MERGE preserves repeated action subexpressions")(for {
+    enabled <- Seq(false, true)
+    clause <- Seq("MATCHED", "NOT MATCHED")
+  } yield (enabled, clause)) { case (enabled, clause) =>
+    withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY",
+        SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempView("source") {
+        withUserDefinedFunction("merge_reverse" -> true) {
+          val calls = spark.sparkContext.longAccumulator("merge_reverse calls")
+          spark.udf.register("merge_reverse", (value: String) => {
+            calls.add(1)
+            value.reverse
+          })
+          createAndInitTable("pk INT NOT NULL, salary STRING, dep STRING",
+            """{ "pk": 1, "salary": "old", "dep": "hr" }""")
+          val pk = if (clause == "MATCHED") 1 else 2
+          Seq((pk, "abcdef")).toDF("pk", "payload").createOrReplaceTempView("source")
+          val values = "substring(merge_reverse(s.payload), 1, 2), " +
+            "substring(merge_reverse(s.payload), 3, 2)"
+          val action = if (clause == "MATCHED") {
+            "UPDATE SET salary = substring(merge_reverse(s.payload), 1, 2), " +
+              "dep = substring(merge_reverse(s.payload), 3, 2)"
+          } else {
+            s"INSERT (pk, salary, dep) VALUES (s.pk, $values)"
+          }
+          // Two INSERT clauses exercise MergeRows with the opt-in disabled too.
+          val extra = if (clause == "NOT MATCHED") {
+            "WHEN NOT MATCHED THEN INSERT (pk, salary, dep) VALUES (s.pk, 'unused', 'hr')"
+          } else ""
+          sql(
+            s"""MERGE INTO $tableNameAsString t USING source s ON t.pk = s.pk
+               |WHEN $clause AND s.pk > 0 THEN $action
+               |$extra
+               |""".stripMargin)
+          assert(calls.value == 1L)
+          val expected = if (clause == "MATCHED") Seq(Row(1, "fe", "dc")) else {
+            Seq(Row(1, "old", "hr"), Row(2, "fe", "dc"))
+          }
+          checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
         }
       }
     }
@@ -2984,15 +3042,16 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
             spark.range(1, 3).selectExpr("IF(id = 1, 'n/a', '2') AS code",
               "lower(current_user()) AS owner").createOrReplaceTempView("source")
             ("t.pk = CAST(s.code AS INT)",
-              "CASE WHEN s.code RLIKE '^[0-9]+$' THEN " +
-                "s.owner = lower(current_user()) ELSE FALSE END", "CAST(s.code AS INT)")
+              "IF(s.owner IS NULL, 1 DIV 0 = 1, " +
+                "CASE WHEN s.code RLIKE '^[0-9]+$' THEN " +
+                "s.owner = lower(current_user()) ELSE FALSE END)", "CAST(s.code AS INT)")
           case "division" =>
             spark.range(1, 3).selectExpr("CAST(id AS INT) AS pk", "id - 1 AS divisor",
               "IF(id = 1, concat('other:', lower(current_user())), " +
                 "lower(current_user())) AS owner")
               .createOrReplaceTempView("source")
             ("t.pk = s.pk AND t.salary DIV s.divisor > 0",
-              "s.owner = lower(current_user())", "s.pk")
+              "IF(s.owner IS NULL, 1 DIV 0 = 1, s.owner = lower(current_user()))", "s.pk")
         }
         val Seq(qe) = withQueryExecutionsCaptured(spark) {
           sql(

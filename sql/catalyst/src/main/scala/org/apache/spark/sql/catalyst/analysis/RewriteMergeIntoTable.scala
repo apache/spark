@@ -36,7 +36,7 @@ import org.apache.spark.sql.connector.write.RowLevelOperation.Command.MERGE
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, IntegerType, NullType, StringType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, IntegerType, MapType, NullType, StringType, StructType}
 import org.apache.spark.util.Utils
 
 /**
@@ -142,7 +142,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     }
     val checkedValues = insertAction.assignments.map { assignment =>
       if (probeEnabled) {
-        tryFoldInsertOnlyMergeExpression(assignment.value, isCondition = false)
+        tryFoldInsertOnlyMergeExpression(assignment.value, isCondition = false).map(_.expression)
       } else {
         Some(assignment.value)
       }
@@ -152,7 +152,8 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     // With current user 'alice', this excludes Bob's code = 'n/a' before casting:
     // MERGE INTO t USING (SELECT CAST(code AS BIGINT) AS id, owner FROM raw) s
     // ON t.id = s.id
-    // WHEN NOT MATCHED AND s.owner = lower(current_user()) THEN
+    // WHEN NOT MATCHED
+    //   AND IF(s.owner IS NULL, 1 DIV 0 = 1, s.owner = lower(current_user())) THEN
     //   INSERT (id) VALUES (s.id);
     val preserveSourceFilter = remainingCondition.nonEmpty &&
       (!ExprUtils.canEvaluateUnconditionally(cond) || source.exists { plan =>
@@ -213,16 +214,23 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     }
     if (checked.forall(_._2.isDefined)) {
       val pushed = condition.map { original =>
-        if (checked.forall { case (expr, folded) => expr.fastEquals(folded.get) }) original
-        else checked.flatMap(_._2).reduceLeft(And)
+        if (checked.forall { case (expr, folded) => expr.fastEquals(folded.get.expression) }) {
+          original
+        } else {
+          checked.flatMap(_._2.map(_.expression)).reduceLeft(And)
+        }
       }
       return (pushed, None)
     }
     val (leading, following) = checked.span(_._2.isDefined)
-    val (movable, _) = splitMovable(following.flatMap(_._2), Seq(source), afterBarrier = true)
+    // Judge movement with prepared forms while keeping analyzed expressions in the plan.
+    val (movable, _) = splitMovable(
+      following.flatMap(_._2.map(_.prepared)), Seq(source), afterBarrier = true)
     val movableSet = movable.toSet
-    val (pushable, remaining) = following.partition(_._2.exists(movableSet.contains))
-    val pushed = leading.flatMap(_._2) ++ pushable.flatMap(_._2)
+    val (pushable, remaining) = following.partition { case (_, result) =>
+      result.exists(folded => movableSet.contains(folded.prepared))
+    }
+    val pushed = (leading ++ pushable).flatMap(_._2.map(_.expression))
     if (pushed.isEmpty) {
       (None, condition)
     } else {
@@ -261,6 +269,8 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     case _ => condition
   }
 
+  private case class FoldedInsertExpression(expression: Expression, prepared: Expression)
+
   /**
    * Probes optimizer folding and reuses complete, stable literal folds.
    *
@@ -271,11 +281,10 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
    */
   private def tryFoldInsertOnlyMergeExpression(
       expression: Expression,
-      isCondition: Boolean): Option[Expression] = {
+      isCondition: Boolean): Option[FoldedInsertExpression] = {
     try {
       val replaced = ReplaceExpressions.replace(expression)
       val withCurrentTime = ComputeCurrentTime.applyForExpression(replaced)
-      if (hasUnsafeCurrentLikeFold(withCurrentTime, keepStringFolds = isCondition)) return None
       val rewritten = SpecialDatetimeValues.applyForExpression(withCurrentTime)
       val failed = java.util.Collections.newSetFromMap(
         new java.util.IdentityHashMap[Expression, java.lang.Boolean]())
@@ -286,10 +295,13 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       } else {
         // Current-like string folds in conditions stay eager to preserve scan filtering.
         // Keep analysis-time wrappers and the optimizer's shared snapshot of query-time values.
-        folded match {
-          case literal: Literal if rewritten.fastEquals(replaced) => Some(literal)
-          case alias @ Alias(_: Literal, _) if rewritten.fastEquals(replaced) => Some(alias)
-          case _ => Some(expression)
+        prepareCurrentLikeFolds(folded, keepStringFolds = isCondition).map { prepared =>
+          val planned = folded match {
+            case literal: Literal if rewritten.fastEquals(replaced) => literal
+            case alias @ Alias(_: Literal, _) if rewritten.fastEquals(replaced) => alias
+            case _ => expression
+          }
+          FoldedInsertExpression(planned, prepared)
         }
       }
     } catch {
@@ -300,22 +312,30 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     }
   }
 
-  private def hasUnsafeCurrentLikeFold(
+  private def prepareCurrentLikeFolds(
       expression: Expression,
-      keepStringFolds: Boolean): Boolean = {
+      keepStringFolds: Boolean): Option[Expression] = {
     var hasUnsafeFold = false
-    // Probe potentially failing folds without resolving the current catalog, database, path
-    // and user functions. String folds in conditions stay eager to preserve scan filtering;
-    // total operations such as collation-only casts can keep Project.
-    expression.transformUpWithPruning(_.containsPattern(CURRENT_LIKE)) {
+    // Stand-ins describe what becomes a literal during optimization, only for movement checks.
+    // String-only containers can be intermediate steps of a string-valued fold in a condition.
+    val prepared = expression.transformUpWithPruning(_.containsPattern(CURRENT_LIKE)) {
       case current if current.children.isEmpty =>
         Literal.create(null, current.dataType)
-      case e if e.foldable && !e.isTotal &&
-          !(keepStringFolds && e.dataType.isInstanceOf[StringType]) =>
-        hasUnsafeFold = true
-        e
+      case e if e.foldable =>
+        if (!e.isTotal && !(keepStringFolds && isStringOnlyType(e.dataType))) {
+          hasUnsafeFold = true
+        }
+        Literal.create(null, e.dataType)
     }
-    hasUnsafeFold
+    if (hasUnsafeFold) None else Some(prepared)
+  }
+
+  private def isStringOnlyType(dataType: DataType): Boolean = dataType match {
+    case _: StringType => true
+    case ArrayType(elementType, _) => isStringOnlyType(elementType)
+    case MapType(keyType, valueType, _) => isStringOnlyType(keyType) && isStringOnlyType(valueType)
+    case struct: StructType => struct.fields.forall(field => isStringOnlyType(field.dataType))
+    case _ => false
   }
 
   // build a rewrite plan for sources that support replacing groups of data (e.g. files, partitions)
