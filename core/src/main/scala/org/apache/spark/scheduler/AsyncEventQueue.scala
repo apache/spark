@@ -81,6 +81,7 @@ private class AsyncEventQueue(
 
   private val started = new AtomicBoolean(false)
   private val stopped = new AtomicBoolean(false)
+  private val pillDropped = new AtomicBoolean(false)
 
   private val droppedEvents = metrics.metricRegistry.counter(s"queue.$name.numDroppedEvents")
   private val processingTime = metrics.metricRegistry.timer(s"queue.$name.listenerProcessingTime")
@@ -109,8 +110,8 @@ private class AsyncEventQueue(
         ctx.stop()
       }
       eventCount.decrementAndGet()
-      // The poison pill may not fit in a full queue, so do not wait for events once stopped.
-      next = if (stopped.get()) eventQueue.poll() else eventQueue.take()
+      // The poison pill may not fit in a full queue, so do not wait for events in that case.
+      next = if (pillDropped.get()) eventQueue.poll() else eventQueue.take()
     }
     eventCount.decrementAndGet()
   }
@@ -146,8 +147,13 @@ private class AsyncEventQueue(
       // Do not wait for room in a full queue: only the dispatch thread makes room, and it may be
       // this thread, dead, or stuck in a listener beyond the exit timeout below. If the poison
       // pill does not fit, the dispatch thread exits when it finds the queue empty, as it stops
-      // waiting for events once `stopped` is set. `offer` also works on an interrupted thread.
-      eventQueue.offer(POISON_PILL)
+      // waiting for events once `pillDropped` is set. `offer` also works on an interrupted thread.
+      if (!eventQueue.offer(POISON_PILL)) {
+        pillDropped.set(true)
+        // The dispatch thread may have drained the queue and blocked in `take` before it saw
+        // the flag, so offer the pill once more.
+        eventQueue.offer(POISON_PILL)
+      }
     }
     // This thread might be trying to stop itself as part of error handling -- we can't join
     // in that case.
