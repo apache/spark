@@ -2124,7 +2124,12 @@ object SQLConf {
         "codegen, a check is evaluated just before the first conjunct that references its " +
         "column, or after all conjuncts, except after a conjunct that can be NULL (see " +
         s"${LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key}), so a conjunct before that " +
-        "position can raise an error on a row that the check rejects.")
+        "position can raise an error on a row that the check rejects. Either way, an " +
+        "`isnotnull` inferred over a column that can raise an error and that the projection " +
+        "right below the filter computes with an expensive expression, e.g. a user-defined " +
+        "function, is placed just before the first conjunct at which the conjuncts so far " +
+        "imply it, which needs the constraints of prefixes only when the first conjunct that " +
+        "reads the column does not imply it alone.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

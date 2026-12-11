@@ -565,6 +565,157 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         condition).analyze)
   }
 
+  test("SPARK-62394: an inferred IsNotNull check over a column that can fail goes just before " +
+    "the first conjunct at which the conjuncts so far imply it, if the first conjunct on the " +
+    "column evaluates it on every row") {
+    // `i` can fail as the UDF does, and is expensive, and `c` can fail as the cast does.
+    def udf(e: Expression): Expression =
+      ScalaUDF((s: String) => s.length, IntegerType, e :: Nil, Nil)
+    val projected = LocalRelation($"s".string, $"k".int, $"m".int)
+      .select($"k", $"m", udf($"s").as("i"),
+        Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("c"))
+    val Seq(k, m, i, c) = projected.analyze.output
+    def conjunctsOver(
+        plan: LogicalPlan, condition: Expression, inOrder: Boolean): Seq[Expression] = {
+      withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString) {
+        val Filter(optimized, _) = InferFiltersFromConstraints(plan.where(condition).analyze)
+        splitConjunctivePredicates(optimized).map(_.canonicalized)
+      }
+    }
+    def conjuncts(condition: Expression, inOrder: Boolean): Seq[Expression] =
+      conjunctsOver(projected, condition, inOrder)
+    // For either value of `evaluateNotNullChecksInOrder`. `isnotnull(k)` goes before the first
+    // conjunct, or with the config, just before the first conjunct that implies it.
+    for (inOrder <- Seq(false, true)) {
+      withClue(s"inOrder=$inOrder: ") {
+        // After the conjuncts before the first one on `i`, which drop rows first.
+        assert(conjuncts(k > 0 && k + 1 > 0 && i === k, inOrder) ===
+          Seq(IsNotNull(k), k > 0, k + 1 > 0, IsNotNull(i), i === k).map(_.canonicalized))
+        // `i <=> k` reads `i` first, on every row, but only `i > 1` implies `isnotnull(i)`.
+        assert(conjuncts(EqualNullSafe(i, k) && k > 0 && i > 1, inOrder) === (if (inOrder) {
+          Seq(EqualNullSafe(i, k), IsNotNull(k), k > 0, IsNotNull(i), i > 1)
+        } else {
+          Seq(IsNotNull(k), EqualNullSafe(i, k), k > 0, IsNotNull(i), i > 1)
+        }).map(_.canonicalized))
+        // None if the first conjunct on `i` may not evaluate it: the addition skips `i` when
+        // `when(k > 5, k)` is NULL, and `coalesce` is not among the expressions that count.
+        val nullableLeft = CaseWhen(Seq((k > 5, k))) + i > 0
+        assert(conjuncts(nullableLeft && i > 1, inOrder) ===
+          Seq(nullableLeft, i > 1).map(_.canonicalized))
+        assert(conjuncts(Coalesce(Seq(i, 0)) > k && k > 0 && i > 1, inOrder) ===
+          Seq(IsNotNull(k), Coalesce(Seq(i, 0)) > k, k > 0, i > 1).map(_.canonicalized))
+        // With `i` on the left side, the addition evaluates it.
+        val iFirst = i + CaseWhen(Seq((k > 5, k))) > 0
+        assert(conjuncts(iFirst && i > 1, inOrder) ===
+          Seq(IsNotNull(i), iFirst, i > 1).map(_.canonicalized))
+        // `OR` skips its right side when the left one is TRUE, even if it is never NULL.
+        val or = IsNotNull(k) || i > 0
+        assert(conjuncts(or && i > 1, inOrder) === Seq(or, i > 1).map(_.canonicalized))
+        // A unary expression evaluates its child.
+        assert(conjuncts(Abs(i) > 1, inOrder) ===
+          Seq(IsNotNull(i), Abs(i) > 1).map(_.canonicalized))
+        // A comparison evaluates its right side if the left one is never NULL.
+        assert(conjuncts(Literal(1) < i && k > 0, inOrder) === (if (inOrder) {
+          Seq(IsNotNull(i), Literal(1) < i, IsNotNull(k), k > 0)
+        } else {
+          Seq(IsNotNull(k), IsNotNull(i), Literal(1) < i, k > 0)
+        }).map(_.canonicalized))
+        // Each of the other listed expressions evaluates `i` where it reads it.
+        Seq(Cast(i, LongType) > 1L, UnaryMinus(i) > 1, Not(i > 1), i - k > 1, i * k > 1,
+            BitwiseAnd(i, k) > 1, BitwiseOr(i, k) > 1, BitwiseXor(i, k) > 1,
+            IntegralDivide(Cast(k, LongType), Cast(i, LongType)) > 1L).foreach { c =>
+          assert(conjuncts(c, inOrder).contains(IsNotNull(i).canonicalized), c)
+        }
+        // And the listed string functions over a string `t` that can fail.
+        val strings = LocalRelation($"s".string)
+          .select(ScalaUDF((s: String) => s, StringType, $"s" :: Nil, Nil).as("t"))
+        val t = strings.analyze.output.head
+        Seq(Upper(t) === "A", Lower(t) === "a", Length(t) > 1, StartsWith(t, "a"),
+            EndsWith(t, "a"), Contains(t, "a"), Like(t, "a%", '\\'), RLike(t, "^a"),
+            Substring(t, 1, 1) === "a").foreach { c =>
+          assert(conjunctsOver(strings, c, inOrder).contains(IsNotNull(t).canonicalized), c)
+        }
+        // But not a pattern that is a NULL constant, which the generated code of `Like` and
+        // `RLike` does not evaluate the string for.
+        val nullPattern = Literal.create(null, StringType)
+        Seq(Like(t, nullPattern, '\\'), RLike(t, nullPattern),
+            Like(t, Cast(Literal(null), StringType), '\\')).foreach { c =>
+          assert(!conjunctsOver(strings, c, inOrder).contains(IsNotNull(t).canonicalized), c)
+        }
+        // `substring` skips its position when its string is NULL.
+        val position = Substring(Cast(k, StringType), i, 1) === "1"
+        assert(conjuncts(position && i > 1, inOrder) ===
+          Seq(IsNotNull(k), position, i > 1).map(_.canonicalized))
+        // So do the null checks, which imply nothing themselves.
+        Seq(IsNull(i) === (k > 0), IsNotNull(i) === (k > 0)).foreach { c =>
+          assert(conjuncts(c && i > 1, inOrder).contains(IsNotNull(i).canonicalized), c)
+        }
+        // And a struct field: `isnotnull(st.x)` over a struct `st` that can fail.
+        val structs = LocalRelation($"s".string)
+          .select(CreateNamedStruct(Seq(Literal("x"), udf($"s"))).as("st"))
+        val st = structs.analyze.output.head
+        withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString) {
+          val Filter(optimized, _) =
+            InferFiltersFromConstraints(structs.where(GetStructField(st, 0) > 1).analyze)
+          assert(splitConjunctivePredicates(optimized).exists {
+            case IsNotNull(GetStructField(a: Attribute, 0, _)) => a.semanticEquals(st)
+            case _ => false
+          }, optimized)
+        }
+        // Modulo evaluates its right side first and skips the left one when the right one is
+        // NULL, so only `i` on the right side counts.
+        val iLeftMod = Remainder(i, k) > 0
+        assert(conjuncts(iLeftMod && i > 1, inOrder) ===
+          Seq(IsNotNull(k), iLeftMod, i > 1).map(_.canonicalized))
+        val iRightMod = Pmod(k, i) > 0
+        assert(conjuncts(iRightMod && i > 1, inOrder) ===
+          Seq(IsNotNull(k), IsNotNull(i), iRightMod, i > 1).map(_.canonicalized))
+        // Nor does any other expression count, e.g. `array_repeat`, which skips `i` when `k` is
+        // NULL.
+        val repeat = ArrayRepeat(i, k) === ArrayRepeat(m, k)
+        assert(conjuncts(repeat && i > 1, inOrder) === Seq(repeat, i > 1).map(_.canonicalized))
+        // No other constraint over `i`, e.g. `i > 0` from `i = k AND k > 0`. Before the same
+        // conjunct, the checks over columns that cannot fail come first.
+        assert(conjuncts(i === k && k > 0, inOrder) ===
+          Seq(IsNotNull(k), IsNotNull(i), i === k, k > 0).map(_.canonicalized))
+        // Nor one over `i` and a column that cannot fail, e.g. `i = m` from `i = k AND k = m`.
+        val transitive = conjuncts(k > 0 && i === k && k === m, inOrder)
+        assert(transitive.contains(IsNotNull(i).canonicalized))
+        assert(!transitive.contains((i === m).canonicalized), transitive)
+        // `isnotnull(i)` is the only predicate to infer.
+        assert(conjuncts(i > 1, inOrder) === Seq(IsNotNull(i), i > 1).map(_.canonicalized))
+        // None over `c`, which is cheap, so a later rule could push the check below the
+        // projection without the conjunct that reads `c`.
+        assert(conjuncts(c > 1, inOrder) === Seq(c > 1).map(_.canonicalized))
+        // Nor over `i` if the filter is not right above the projection that computes it, or with
+        // `avoidDoubleFilterEval` off, which in-lines the filter anyway.
+        Seq(projected.sample(0.0, 0.5, withReplacement = false, 1L), projected.orderBy(k.asc),
+            projected.limit(5), projected.where(k > 0)).foreach { plan =>
+          assert(!conjunctsOver(plan, i > 1, inOrder).contains(IsNotNull(i).canonicalized), plan)
+        }
+        withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> "false") {
+          assert(conjuncts(i > 1, inOrder) === Seq(i > 1).map(_.canonicalized))
+        }
+      }
+    }
+    // The first conjunct that reads `i` implies `isnotnull(i)` alone, so the check goes just
+    // before it without the constraints of a prefix.
+    val analyzedProject = projected.analyze
+    assert(InferFiltersFromConstraints.placedAtReaders(
+      Seq(IsNotNull(i)), Seq(k > 0, i > 1), analyzedProject) === Seq((IsNotNull(i), 1)))
+    assert(InferFiltersFromConstraints.placedAtReaders(
+      Seq(IsNotNull(i)), Seq(EqualNullSafe(i, k), k > 0, i > 1), analyzedProject).isEmpty)
+    // That does not hold for every inferred predicate: `b > 5` follows from `b = e` below and
+    // `e > 5`, before `b = d`, which implies it alone with `d > 5` below.
+    val Seq(b, d, e) = Seq("b", "d", "e").map(n => AttributeReference(n, IntegerType)())
+    val below = LocalRelation(b, d, e).where(b === e && d > 5)
+    withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> "true") {
+      val Filter(optimized, _) = InferFiltersFromConstraints(below.where(e > 5 && b === d).analyze)
+      val placed = splitConjunctivePredicates(optimized).map(_.canonicalized)
+      assert(placed.indexOf((b > 5).canonicalized) < placed.indexOf((e > 5).canonicalized), placed)
+    }
+  }
+
   test("SPARK-36978: IsNotNull constraints on structs should apply at the member field " +
     "instead of the root level nested type") {
     val structTestRelation = LocalRelation($"a".struct(StructType(
