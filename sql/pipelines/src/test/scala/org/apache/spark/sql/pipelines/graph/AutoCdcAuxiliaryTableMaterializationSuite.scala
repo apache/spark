@@ -19,6 +19,7 @@ package org.apache.spark.sql.pipelines.graph
 
 import scala.collection.mutable
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.connector.catalog.{
@@ -26,10 +27,12 @@ import org.apache.spark.sql.connector.catalog.{
   Identifier,
   InMemoryRowLevelOperationTableCatalog,
   Table => V2Table,
+  TableCatalog,
   TableChange
 }
 import org.apache.spark.sql.functions
 import org.apache.spark.sql.pipelines.autocdc.{ChangeArgs, ScdType, UnqualifiedColumnName}
+import org.apache.spark.sql.pipelines.graph.DatasetManager.TableMaterializationException
 import org.apache.spark.sql.pipelines.utils.{BaseCoreExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -101,11 +104,15 @@ class AutoCdcAuxiliaryTableMaterializationSuite
    */
   private def scd2Graph(
       sourceSchema: StructType,
-      declaredSchema: Option[StructType]): DataflowGraph = {
+      declaredSchema: Option[StructType],
+      format: Option[String] = None,
+      properties: Map[String, String] = Map.empty): DataflowGraph = {
     val ctx = new TestGraphRegistrationContext(spark)
     ctx.registerTable(
       "target",
       specifiedSchema = declaredSchema,
+      format = format,
+      properties = properties,
       catalog = Some(catalogName),
       database = Some(namespace))
     ctx.registerFlow(AutoCdcFlow(
@@ -190,6 +197,35 @@ class AutoCdcAuxiliaryTableMaterializationSuite
         s"expected no alter, got: ${recordingCatalog.recordedAlters}")
       assert(auxiliaryTable.columns() sameElements auxiliaryColumns)
       assert(auxiliarySchema("name").getComment() === Some("n1"))
+    }
+  }
+
+  test("SPARK-62028: an auxiliary table whose format conflicts with the declared format fails " +
+    "the update before the target is altered") {
+    withRecordingCatalog {
+      val sourceSchema = new StructType().add("id", IntegerType).add("version", LongType)
+      materialize(scd2Graph(sourceSchema, declaredSchema = None, format = Some("parquet")))
+      recordingCatalog.alterTable(
+        auxiliaryIdentifier, TableChange.setProperty(TableCatalog.PROP_PROVIDER, "json"))
+      recordingCatalog.recordedAlters.clear()
+
+      // The target's format still matches, and this run would add a property to it.
+      val ex = intercept[TableMaterializationException] {
+        materialize(scd2Graph(
+          sourceSchema, declaredSchema = None, format = Some("parquet"), Map("p.a" -> "1")))
+      }
+      checkError(
+        exception = ex.cause.asInstanceOf[AnalysisException],
+        condition = "CANNOT_UPDATE_TABLE_FORMAT",
+        parameters = Map(
+          "tableName" -> AutoCdcAuxiliaryTable.identifier(targetIdentifier).quotedString,
+          "existingFormat" -> "json",
+          "requestedFormat" -> "parquet"))
+      assert(recordingCatalog.recordedAlters.isEmpty,
+        s"expected no alter, got: ${recordingCatalog.recordedAlters}")
+      val target = recordingCatalog.loadTable(
+        Identifier.of(Array(namespace), targetIdentifier.table))
+      assert(!target.properties().containsKey("p.a"))
     }
   }
 }
