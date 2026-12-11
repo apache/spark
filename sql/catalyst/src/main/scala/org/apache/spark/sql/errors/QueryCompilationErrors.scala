@@ -5468,9 +5468,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "errors" -> errors.mkString("- ", "\n- ", "")))
   }
 
-  def unsupportedFileTypeError(): Throwable = unsupportedFileTypeError(Origin())
-
-  def unsupportedFileTypeError(origin: Origin): Throwable = {
+  def unsupportedFileTypeError(origin: Origin = Origin()): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_FILE_TYPE",
       messageParameters = Map.empty,
@@ -5510,9 +5508,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("routineName" -> routineName))
   }
 
-  def unsupportedTimeTypeError(): Throwable = unsupportedTimeTypeError(Origin())
-
-  def unsupportedTimeTypeError(origin: Origin): Throwable = {
+  def unsupportedTimeTypeError(origin: Origin = Origin()): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_TIME_TYPE",
       messageParameters = Map.empty,
