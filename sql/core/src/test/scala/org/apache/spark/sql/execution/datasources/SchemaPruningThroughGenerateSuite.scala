@@ -322,13 +322,13 @@ abstract class SchemaPruningThroughGenerateSuite
       s"struct<id:int,items:$fullItemsType>")
   }
 
-  testPruning("SPARK-47230: aggregate lambda is not narrowed") {
-    // Not narrowed today, independently of generators: nested pruning does not look inside a
-    // higher-order `aggregate`, so `items` is read whole although only `parts` sizes are needed
+  testPruning("SPARK-47230: aggregate lambda is narrowed") {
+    // No generator here: SPARK-62321 narrows the input of a higher-order `aggregate` to the
+    // fields its lambdas read
     checkPrunedQuery(
       "select id, aggregate(items, 0L, (acc, i) -> acc + size(i.parts)) as total_parts " +
         "from orders",
-      s"struct<id:int,items:$fullItemsType>")
+      s"struct<id:int,items:array<struct<parts:$fullPartsType>>>")
   }
 
   testPruning("SPARK-47230: union of two explode chains prunes both scans") {
