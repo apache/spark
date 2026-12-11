@@ -453,6 +453,8 @@ message ExecutePlanResponse {
   // call.
   message SqlCommandResult {
     Relation relation = 1;
+    // (Optional) Whether the relation is the result of an executed command.
+    optional bool is_command = 2;
   }
 
   // Batch results of metrics.

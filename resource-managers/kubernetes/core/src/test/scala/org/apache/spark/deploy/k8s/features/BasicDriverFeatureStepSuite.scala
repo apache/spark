@@ -28,6 +28,7 @@ import org.apache.spark.deploy.k8s.Constants._
 import org.apache.spark.deploy.k8s.features.KubernetesFeaturesTestUtils.TestResourceInformation
 import org.apache.spark.deploy.k8s.submit._
 import org.apache.spark.internal.config._
+import org.apache.spark.internal.config.Python.PYSPARK_EXECUTOR_MEMORY
 import org.apache.spark.internal.config.UI._
 import org.apache.spark.resource.ResourceID
 import org.apache.spark.resource.ResourceUtils._
@@ -538,6 +539,25 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
     assert(driverPodMemory(Some("local[2]"), offHeapEnabled = true) === "3472Mi")
     assert(driverPodMemory(Some("local[2]"), offHeapEnabled = false) === "1424Mi")
     assert(driverPodMemory(None, offHeapEnabled = true) === "1424Mi")
+  }
+
+  test("SPARK-62811: Driver pod memory includes PySpark memory in driver-pod-only mode") {
+    def driverPodMemory(driverMaster: Option[String], resource: MainAppResource): String = {
+      val sparkConf = new SparkConf()
+        .set(CONTAINER_IMAGE, "spark-driver:latest")
+        .set(DRIVER_MEMORY.key, "1g")
+        .set(DRIVER_MEMORY_OVERHEAD, 400L)
+        .set(PYSPARK_EXECUTOR_MEMORY.key, "2g")
+      driverMaster.foreach(sparkConf.set(KUBERNETES_DRIVER_MASTER_URL, _))
+      val conf = KubernetesTestConf.createDriverConf(sparkConf, mainAppResource = resource)
+      val pod = new BasicDriverFeatureStep(conf).configurePod(SparkPod.initialPod())
+      val resources = pod.container.getResources
+      assert(resources.getRequests.get("memory") === resources.getLimits.get("memory"))
+      amountAndFormat(resources.getRequests.get("memory"))
+    }
+    assert(driverPodMemory(Some("local[2]"), PythonMainAppResource(null)) === "3472Mi")
+    assert(driverPodMemory(Some("local[2]"), JavaMainAppResource(None)) === "1424Mi")
+    assert(driverPodMemory(None, PythonMainAppResource(null)) === "1424Mi")
   }
 
 

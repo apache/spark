@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.expressions.variant
 
 import java.time.ZoneId
 import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.util.matching.Regex
 import scala.util.parsing.combinator.RegexParsers
@@ -677,7 +678,23 @@ case class VariantGet(
 case class VariantCastArgs(
     failOnError: Boolean,
     zoneStr: Option[String],
-    zoneId: ZoneId)
+    zoneId: ZoneId) {
+  // Building a `Cast` is costly, so each scalar cast is built once and reused for every value.
+  @transient private lazy val scalarCasts =
+    new ConcurrentHashMap[(DataType, DataType), Option[Cast]]()
+
+  /**
+   * Returns a TRY cast from `from` to `to` that reads its input from ordinal 0, or None if the
+   * types cannot be cast.
+   */
+  def scalarCast(from: DataType, to: DataType): Option[Cast] =
+    scalarCasts.computeIfAbsent((from, to), _ =>
+      if (Cast.canAnsiCast(from, to)) {
+        Some(Cast(BoundReference(0, from, nullable = false), to, zoneStr, EvalMode.TRY))
+      } else {
+        None
+      })
+}
 
 case object VariantGet {
   /**
@@ -796,26 +813,25 @@ case object VariantGet {
     }
     dataType match {
       case _: AtomicType =>
-        val input = variantType match {
+        val (value, valueType): (Any, DataType) = variantType match {
           case Type.OBJECT | Type.ARRAY =>
             return if (dataType.isInstanceOf[StringType]) {
               UTF8String.fromString(v.toJson(castArgs.zoneId))
             } else {
               invalidCast()
             }
-          case Type.BOOLEAN => Literal(v.getBoolean, BooleanType)
-          case Type.LONG => Literal(v.getLong, LongType)
-          case Type.STRING => Literal(UTF8String.fromString(v.getString),
-            StringType)
-          case Type.DOUBLE => Literal(v.getDouble, DoubleType)
+          case Type.BOOLEAN => (v.getBoolean, BooleanType)
+          case Type.LONG => (v.getLong, LongType)
+          case Type.STRING => (UTF8String.fromString(v.getString), StringType)
+          case Type.DOUBLE => (v.getDouble, DoubleType)
           case Type.DECIMAL =>
             val d = Decimal(v.getDecimal)
-            Literal(d, DecimalType(d.precision, d.scale))
-          case Type.DATE => Literal(v.getLong.toInt, DateType)
-          case Type.TIMESTAMP => Literal(v.getLong, TimestampType)
-          case Type.TIMESTAMP_NTZ => Literal(v.getLong, TimestampNTZType)
-          case Type.FLOAT => Literal(v.getFloat, FloatType)
-          case Type.BINARY => Literal(v.getBinary, BinaryType)
+            (d, DecimalType(d.precision, d.scale))
+          case Type.DATE => (v.getLong.toInt, DateType)
+          case Type.TIMESTAMP => (v.getLong, TimestampType)
+          case Type.TIMESTAMP_NTZ => (v.getLong, TimestampNTZType)
+          case Type.FLOAT => (v.getFloat, FloatType)
+          case Type.BINARY => (v.getBinary, BinaryType)
           // We have handled other cases and should never reach here. This case is only intended
           // to by pass the compiler exhaustiveness check.
           case _ => throw new SparkRuntimeException(
@@ -823,23 +839,25 @@ case object VariantGet {
             messageParameters = Map("id" -> v.getTypeInfo.toString)
           )
         }
-        input.dataType match {
+        valueType match {
           case LongType if dataType == TimestampType =>
-            try castLongToTimestamp(input.value.asInstanceOf[Long])
+            try castLongToTimestamp(value.asInstanceOf[Long])
             catch {
               case _: ArithmeticException => invalidCast()
             }
           case _: DecimalType if dataType == TimestampType =>
-            try castDecimalToTimestamp(input.value.asInstanceOf[Decimal])
+            try castDecimalToTimestamp(value.asInstanceOf[Decimal])
             catch {
               case _: ArithmeticException => invalidCast()
             }
+          // `Cast` returns the value as is when the types match.
+          case _ if valueType == dataType => value
           case _ =>
-            if (Cast.canAnsiCast(input.dataType, dataType)) {
-              val result = Cast(input, dataType, castArgs.zoneStr, EvalMode.TRY).eval()
-              if (result == null) invalidCast() else result
-            } else {
-              invalidCast()
+            castArgs.scalarCast(valueType, dataType) match {
+              case Some(cast) =>
+                val result = cast.eval(new GenericInternalRow(Array[Any](value)))
+                if (result == null) invalidCast() else result
+              case None => invalidCast()
             }
         }
       case ArrayType(elementType, _) =>

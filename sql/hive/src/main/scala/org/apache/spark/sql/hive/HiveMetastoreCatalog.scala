@@ -222,7 +222,12 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
       }
 
     val result = if (relation.isPartitioned) {
-      val partitionSchema = relation.tableMeta.partitionSchema
+      val partitionSchema =
+        if (sparkSession.sessionState.conf.getConf(CONVERT_METASTORE_AS_NULLABLE)) {
+          relation.tableMeta.partitionSchema.asNullable
+        } else {
+          relation.tableMeta.partitionSchema
+        }
       val rootPaths: Seq[Path] = if (lazyPruningEnabled) {
         Seq(tablePath)
       } else {
