@@ -3077,6 +3077,125 @@ abstract class JsonSuite
     }
   }
 
+  test("skip leading BOM when reading JSON with explicit encoding") {
+    val bom = 0xFEFF.toChar.toString
+    val schema = new StructType().add("a", LongType).add("b", StringType)
+    val encodings = Seq("UTF-8", "UTF-16BE", "UTF-16LE", "UTF-32BE", "UTF-32LE")
+    withSQLConf(SQLConf.LEGACY_JAVA_CHARSETS.key -> "true") {
+      for {
+        encoding <- encodings
+        multiLine <- Seq(false, true)
+      } {
+        withClue(s"encoding=$encoding, multiLine=$multiLine") {
+          withTempDir { dir =>
+            val file = new File(dir, "test.json")
+            val content = if (multiLine) {
+              """[{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]"""
+            } else {
+              "{\"a\": 1, \"b\": \"x\"}\n{\"a\": 2, \"b\": \"y\"}\n"
+            }
+            Files.write(file.toPath, (bom + content).getBytes(encoding))
+
+            val baseOpts = Map(
+              "encoding" -> encoding,
+              "multiLine" -> multiLine.toString,
+              "lineSep" -> "\n")
+
+            // Schema inference + read.
+            val inferred = spark.read.options(baseOpts).json(file.getCanonicalPath)
+            assert(inferred.schema.fieldNames.toSeq === Seq("a", "b"))
+            checkAnswer(inferred, Seq(Row(1L, "x"), Row(2L, "y")))
+
+            // Explicit schema in FAILFAST mode.
+            val explicit = spark.read
+              .schema(schema)
+              .options(baseOpts + ("mode" -> "FAILFAST"))
+              .json(file.getCanonicalPath)
+            checkAnswer(explicit, Seq(Row(1L, "x"), Row(2L, "y")))
+          }
+        }
+      }
+    }
+  }
+
+  test("round-trip JSON written with UTF-16 and read back as UTF-16BE in line mode") {
+    withTempPath { path =>
+      val df = Seq((1L, "a"), (2L, "b"), (3L, "c")).toDF("id", "val").coalesce(1)
+      df.write
+        .option("encoding", "UTF-16")
+        .option("lineSep", "\n")
+        .json(path.getCanonicalPath)
+
+      val readBack = spark.read
+        .option("encoding", "UTF-16BE")
+        .option("lineSep", "\n")
+        .json(path.getCanonicalPath)
+      assert(readBack.schema.fieldNames.toSeq === Seq("id", "val"))
+      checkAnswer(readBack, df)
+    }
+  }
+
+  test("explicit encoding BOM handling edge cases") {
+    val bom = 0xFEFF.toChar.toString
+    val schema = new StructType().add("a", LongType)
+
+    withTempDir { dir =>
+      // Endian-neutral UTF-16 with a UTF-16LE BOM must keep the BOM for Java's decoder.
+      val utf16LeFile = new File(dir, "utf16le.json")
+      Files.write(utf16LeFile.toPath, (bom + """{"a": 1}""").getBytes("UTF-16LE"))
+      checkAnswer(
+        spark.read
+          .schema(schema)
+          .option("encoding", "UTF-16")
+          .option("multiLine", "true")
+          .json(utf16LeFile.getCanonicalPath),
+        Seq(Row(1L)))
+
+      // A mismatched BOM (UTF-16LE bytes read as UTF-16BE) must still fail in FAILFAST mode.
+      for (multiLine <- Seq(false, true)) {
+        intercept[SparkException] {
+          spark.read
+            .schema(schema)
+            .option("encoding", "UTF-16BE")
+            .option("multiLine", multiLine.toString)
+            .option("lineSep", "\n")
+            .option("mode", "FAILFAST")
+            .json(utf16LeFile.getCanonicalPath)
+            .collect()
+        }
+      }
+
+      // BOM-only file yields no rows cleanly in both line mode and multiLine mode.
+      for {
+        encoding <- Seq("UTF-8", "UTF-16BE", "UTF-16LE")
+        multiLine <- Seq(false, true)
+      } {
+        val bomOnlyFile = new File(dir, s"bom_only_${encoding}_$multiLine.json")
+        Files.write(bomOnlyFile.toPath, bom.getBytes(encoding))
+        checkAnswer(
+          spark.read
+            .schema(schema)
+            .option("encoding", encoding)
+            .option("multiLine", multiLine.toString)
+            .option("lineSep", "\n")
+            .option("mode", "FAILFAST")
+            .json(bomOnlyFile.getCanonicalPath),
+          Seq.empty)
+      }
+
+      // MultiLine UTF-8 input shorter than the 3-byte UTF-8 BOM.
+      val shortFile = new File(dir, "short.json")
+      Files.write(shortFile.toPath, "{}".getBytes(StandardCharsets.UTF_8))
+      checkAnswer(
+        spark.read
+          .schema(schema)
+          .option("encoding", "UTF-8")
+          .option("multiLine", "true")
+          .json(shortFile.getCanonicalPath),
+        Seq(Row(null)))
+    }
+  }
+
   def checkReadJson(lineSep: String, encoding: String, inferSchema: Boolean, id: Int): Unit = {
     test(s"SPARK-23724: checks reading json in ${encoding} #${id}") {
       val schema = new StructType().add("f1", StringType).add("f2", IntegerType)
