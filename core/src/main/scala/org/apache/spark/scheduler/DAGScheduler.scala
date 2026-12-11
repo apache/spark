@@ -1548,8 +1548,11 @@ private[spark] class DAGScheduler(
           if (rdd.checkpointData.exists(_.isInstanceOf[ReliableRDDCheckpointData[_]])) {
             "this RDD has a pending reliable checkpoint; rebuild it without checkpoint() and " +
               "persistence before submitting the job"
+          } else if (rdd.isLocallyCheckpointed) {
+            "this RDD has a pending local checkpoint, which unpersist() does not clear; " +
+              "rebuild it without localCheckpoint() and persistence before submitting the job"
           } else {
-            "unpersist this RDD or rebuild it without localCheckpoint before submitting the job"
+            "unpersist this RDD before submitting the job"
           }
         throw pipelinedUnsupportedError(
           s"cache/persist/localCheckpoint on RDD $rdd in a pipelined consumer's " +

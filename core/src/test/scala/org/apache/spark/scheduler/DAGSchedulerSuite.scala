@@ -7725,7 +7725,7 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     prefixEdgeReads.set(0)
     submit(consumerRdd, Array(0, 1))
 
-    // The two classification walks and admission visit the prefix; cache collection must not.
+    // The two classification walks and admission visit the prefix; the cache preflight must not.
     assert(prefixEdgeReadsAtAdmission === 3)
     assert(prefixInput.getStorageLevel === StorageLevel.MEMORY_ONLY)
 
@@ -10369,10 +10369,11 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
       override def equals(other: Any): Boolean = super.equals(other)
       override def hashCode(): Int = 1
     }.cache()
+    val result = new MyRDD(sc, 2, List(new OneToOneDependency(descendant)))
 
-    assertPersistedPipelinedConsumerRejected(descendant, descendant, Seq(dependency.shuffleId))
+    assertPersistedPipelinedConsumerRejected(result, descendant, Seq(dependency.shuffleId))
     descendant.unpersist(blocking = true)
-    assertPersistedPipelinedConsumerRejected(descendant, consumer, Seq(dependency.shuffleId))
+    assertPersistedPipelinedConsumerRejected(result, consumer, Seq(dependency.shuffleId))
   }
 
   test("pipelined cache preflight: reject a persisted stage that consumes and produces shuffles") {
@@ -10388,6 +10389,7 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
   test("pipelined cache preflight: reject a pending local checkpoint in a consumer") {
     val dependency = new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2))
     val consumer = new MyRDD(sc, 2, List(dependency)).localCheckpoint()
+    assert(consumer.isLocallyCheckpointed)
     assert(!consumer.isCheckpointed)
     assert(consumer.getStorageLevel != StorageLevel.NONE)
 
@@ -11222,8 +11224,14 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
   }
 
   private def pipelinedCacheRejectionReason(rdd: RDD[_]): String = {
+    val recovery = if (rdd.isLocallyCheckpointed) {
+      "this RDD has a pending local checkpoint, which unpersist() does not clear; " +
+        "rebuild it without localCheckpoint() and persistence before submitting the job"
+    } else {
+      "unpersist this RDD before submitting the job"
+    }
     s"cache/persist/localCheckpoint on RDD $rdd in a pipelined consumer's within-stage chain " +
-      "(unpersist this RDD or rebuild it without localCheckpoint before submitting the job; " +
+      s"($recovery; " +
       "persist only RDDs that do not read a pipelined shuffle within their stage)"
   }
 

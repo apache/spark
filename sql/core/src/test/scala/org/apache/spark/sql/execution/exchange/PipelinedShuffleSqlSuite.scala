@@ -17,17 +17,20 @@
 
 package org.apache.spark.sql.execution.exchange
 
-import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.{Callable, CopyOnWriteArrayList, CountDownLatch, Executors, TimeUnit}
 
-import org.apache.spark.{PipelinedShuffleDependency, SparkEnv, SparkFunSuite}
+import org.apache.spark.{PipelinedShuffleDependency, SparkEnv, SparkFunSuite, SparkNumberFormatException}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.shuffle.local.pipelined.ChannelShuffleRendezvous
-import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+import org.apache.spark.sql.{Column, DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
+import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 import org.apache.spark.sql.execution.python.AttachDistributedSequenceExec
 import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.storage.{RDDBlockId, StorageLevel}
 
 /**
@@ -217,6 +220,12 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
     }
   }
 
+  private def assertPipelinedPlan(df: Dataset[_]): Unit = {
+    val plan = df.queryExecution.executedPlan
+    val exchanges = collect(plan) { case s: ShuffleExchangeExec => s }
+    assert(exchanges.nonEmpty && exchanges.forall(_.pipelined), s"plan:\n$plan")
+  }
+
   private def distributedSequence(input: DataFrame, cache: Boolean): DataFrame =
     input.select(Column.internalFn("distributed_sequence_id", lit(cache)).as("index"), col("*"))
 
@@ -343,6 +352,123 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
         assert(regular ne qe)
         assert(regular.sparkSession ne qe.sparkSession)
         assert(qe.withRegularShuffle eq regular)
+
+        val capacityFallback = spark.range(0, 100, 1, 2).repartition(200).queryExecution
+        val exchanges = collect(capacityFallback.executedPlan) { case s: ShuffleExchangeExec => s }
+        assert(exchanges.nonEmpty && exchanges.forall(!_.pipelined))
+        assert(capacityFallback.withRegularShuffle ne capacityFallback)
+
+        spark.conf.set(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key, "false")
+        val preparedDisabled = spark.range(0, 100, 1, 2).repartition(4).queryExecution
+        assert(collect(preparedDisabled.executedPlan) {
+          case s: ShuffleExchangeExec => s
+        }.forall(!_.pipelined))
+        assert(preparedDisabled.withRegularShuffle eq preparedDisabled)
+
+        val initiallyDisabled = spark.range(0, 100, 1, 2).repartition(4)
+        val disabled = initiallyDisabled.queryExecution
+        assert(disabled.withRegularShuffle eq disabled)
+        spark.conf.set(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key, "true")
+        val enabledFallback = disabled.withRegularShuffle
+        assert(enabledFallback ne disabled)
+        assert(!enabledFallback.sparkSession.sessionState.conf.localPipelinedShuffleEnabled)
+        assert(disabled.withRegularShuffle eq enabledFallback)
+        assertRegularRDD(enabledFallback.toRdd)
+        assertPipelinedPlan(initiallyDisabled)
+      }
+    }
+
+    test(s"disabled pipelining preserves iterator planning-failure callbacks with AQE=$aqe") {
+      withPipelinedSession("pipelined-disabled-planning-callback", aqe) { spark =>
+        spark.conf.set(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key, "false")
+        spark.conf.set(SQLConf.ANSI_ENABLED.key, "true")
+        val df = spark.range(1).selectExpr("cast('invalid' as int)")
+        val qe = df.queryExecution
+        val failures = new CopyOnWriteArrayList[(String, QueryExecution, Exception)]
+        val successes = new CopyOnWriteArrayList[String]
+        val listener = new QueryExecutionListener {
+          override def onSuccess(name: String, query: QueryExecution, duration: Long): Unit = {
+            successes.add(name)
+          }
+
+          override def onFailure(name: String, query: QueryExecution, error: Exception): Unit = {
+            failures.add((name, query, error))
+          }
+        }
+        spark.sparkContext.listenerBus.waitUntilEmpty()
+        spark.listenerManager.register(listener)
+        try {
+          val error = intercept[SparkNumberFormatException](df.toLocalIterator())
+          spark.sparkContext.listenerBus.waitUntilEmpty()
+          assert(successes.isEmpty)
+          assert(failures.size() === 1)
+          val (name, failedQuery, failure) = failures.get(0)
+          assert(name === "toLocalIterator")
+          assert(failedQuery eq qe)
+          assert(failure eq error)
+        } finally {
+          spark.listenerManager.unregister(listener)
+        }
+      }
+    }
+
+    test(s"local checkpoints stay regular after disabling pipelining with AQE=$aqe") {
+      withPipelinedSession("pipelined-checkpoint-config-change", aqe) { spark =>
+        val expected = (0L until 4000L).toArray
+        for (eager <- Seq(false, true)) {
+          spark.conf.set(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key, "true")
+          val df = spark.range(0, 4000, 1, 2).repartition(4)
+          assert(df.collect().sorted === expected)
+          assertPipelinedPlan(df)
+          spark.conf.set(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key, "false")
+
+          val checkpointed = df.localCheckpoint(eager)
+          assertRegularRDD(checkpointed.rdd)
+          assert(checkpointed.collect().sorted === expected)
+          assertPipelinedPlan(df)
+        }
+      }
+    }
+
+    test(s"Python RDD exports stay regular after disabling pipelining with AQE=$aqe") {
+      withPipelinedSession("pipelined-python-export-config-change", aqe) { spark =>
+        val df = spark.range(0, 4000, 1, 2).repartition(4)
+        assert(df.collect().sorted === (0L until 4000L).toArray)
+        assertPipelinedPlan(df)
+        spark.conf.set(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key, "false")
+
+        val pythonRDD = df.asInstanceOf[org.apache.spark.sql.classic.Dataset[Long]]
+          .javaToPython.rdd
+        assertRegularRDD(pythonRDD)
+        pythonRDD.cache()
+        try {
+          assert(pythonRDD.count() > 0)
+        } finally {
+          pythonRDD.unpersist(blocking = true)
+        }
+      }
+    }
+
+    test(s"regular fallback retains its disabled session after parent changes with AQE=$aqe") {
+      withPipelinedSession("pipelined-fallback-session-lifetime", aqe) { spark =>
+        val expected = (0L until 4000L).toArray
+        val df = spark.range(0, 4000, 1, 2).repartition(4)
+        assert(df.collect().sorted === expected)
+        assertPipelinedPlan(df)
+        spark.conf.set(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key, "false")
+
+        val qe = df.queryExecution
+        val regular = qe.withRegularShuffle
+        assert(regular ne qe)
+        assert(regular.sparkSession ne qe.sparkSession)
+        spark.conf.set(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key, "true")
+        assert(!regular.sparkSession.sessionState.conf.localPipelinedShuffleEnabled)
+        assert(qe.withRegularShuffle eq regular)
+        val rdd = regular.toRdd
+        assertRegularRDD(rdd)
+        assert(rdd.map(_.getLong(0)).collect().sorted === expected)
+        assert(spark.conf.get(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key) === "true")
+        assertPipelinedPlan(df)
       }
     }
 

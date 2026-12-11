@@ -71,8 +71,9 @@ import org.apache.spark.sql.execution.SparkPlan
  *         `prepareShuffleDependency`, invisible to this plan walk. A flipped exchange below one of
  *         them would sit under that unmaterialized regular boundary and the job would hard-fail at
  *         submission (`classifyJobShuffleShape`'s pipelined-below-regular rejection). Their
- *         `executeCollect` implementations bypass their own `doExecute`; a non-root position can
- *         invoke it.
+ *         `executeCollect` implementations bypass their own `doExecute`, but `execute()` can
+ *         invoke it in root or non-root positions. For example, Spark Connect's Arrow collect
+ *         uses this path for a root top-K and for root limits inside `AdaptiveSparkPlanExec`.
  *         A non-root top-K can also build a hidden shuffle without a visible input exchange;
  *         this plan walk does not detect that shape.
  *       - `AttachDistributedSequenceExec(cache = true)`: distributed-sequence index construction

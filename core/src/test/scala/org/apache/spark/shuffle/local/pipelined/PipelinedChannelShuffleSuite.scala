@@ -713,9 +713,8 @@ class PipelinedChannelShuffleSuite extends SparkFunSuite {
           sqlState = Some("0A000"),
           parameters = Map("reason" ->
             (s"cache/persist/localCheckpoint on RDD $consumer in a pipelined consumer's " +
-              "within-stage chain (unpersist this RDD or rebuild it without localCheckpoint " +
-              "before submitting the job; persist only RDDs that do not read a pipelined " +
-              "shuffle within their stage)")))
+              "within-stage chain (unpersist this RDD before submitting the job; " +
+              "persist only RDDs that do not read a pipelined shuffle within their stage)")))
         sc.listenerBus.waitUntilEmpty()
         assert(events.taskStarts.isEmpty)
         assert(events.stageEnds.isEmpty)
