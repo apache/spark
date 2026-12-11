@@ -23,6 +23,7 @@ import org.antlr.v4.runtime.tree.TerminalNodeImpl
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
+import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.TimestampTypes
 import org.apache.spark.sql.types._
@@ -680,6 +681,129 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
       if (!thrown.isInstanceOf[StackOverflowError]) {
         fail(s"attempt $attempt: expected the StackOverflowError itself, got $thrown", thrown)
       }
+    }
+  }
+
+  test("enabled VECTOR DDL accepts aliases and nesting and round-trips through SQL") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      Seq(
+        "VECTOR(768, FLOAT)" -> VectorDataType(FloatType, 768),
+        "VECTOR(1, FLOAT)" -> VectorDataType(FloatType, 1),
+        "VECTOR(16384, DOUBLE)" -> VectorDataType(DoubleType, 16384),
+        "vector(4, real)" -> VectorDataType(FloatType, 4),
+        "Vector(3, Double)" -> VectorDataType(DoubleType, 3),
+        "VECTOR(4, DOUBLE)" -> VectorDataType(DoubleType, 4),
+        "STRUCT<v: VECTOR(3, FLOAT)>" -> new StructType().add("v", VectorDataType(FloatType, 3)),
+        "ARRAY<VECTOR(3, FLOAT)>" -> ArrayType(VectorDataType(FloatType, 3)),
+        "MAP<STRING, VECTOR(3, FLOAT)>" -> MapType(StringType, VectorDataType(FloatType, 3))
+      ).foreach { case (ddl, expected) =>
+        assert(CatalystSqlParser.parseDataType(ddl) === expected, ddl)
+      }
+      VectorDataType.SUPPORTED_ELEMENT_TYPES.foreach { elementType =>
+        val vector = VectorDataType(elementType, 5)
+        assert(DataType.fromDDL(vector.sql) === vector)
+      }
+    }
+  }
+
+  test("VECTOR DDL with a zero or an out-of-range dimension fails with DIMENSION") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      Seq("0", "16385", "99999999999").foreach { dimension =>
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            CatalystSqlParser.parseDataType(s"VECTOR($dimension, FLOAT)")
+          },
+          condition = "INVALID_VECTOR_TYPE.DIMENSION",
+          sqlState = "22023",
+          parameters = Map("dimension" -> dimension, "maxDimension" -> "16384"))
+      }
+    }
+  }
+
+  test("VECTOR DDL with an unsupported coordinate type fails with COORDINATE_TYPE") {
+    val supportedTypes =
+      VectorDataType.SUPPORTED_ELEMENT_TYPES.map(t => DataTypeErrors.toSQLType(t)).mkString(", ")
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      Seq(
+        "INT" -> IntegerType,
+        "INTEGER" -> IntegerType,
+        "BIGINT" -> LongType,
+        "LONG" -> LongType,
+        "STRING" -> StringType,
+        "VECTOR(2, FLOAT)" -> VectorDataType(FloatType, 2)).foreach {
+        case (ddl, elementType) =>
+          checkError(
+            exception = intercept[SparkIllegalArgumentException] {
+              CatalystSqlParser.parseDataType(s"VECTOR(3, $ddl)")
+            },
+            condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+            sqlState = "22023",
+            parameters = Map(
+              "coordinateType" -> DataTypeErrors.toSQLType(elementType),
+              "supportedTypes" -> supportedTypes))
+      }
+    }
+  }
+
+  test("VECTOR DDL with misplaced or missing parameters is a syntax error") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      // The grammar requires a non-negative integer dimension first, then the coordinate type.
+      Seq("VECTOR(-1, FLOAT)", "VECTOR(FLOAT, 3)", "VECTOR()").foreach { ddl =>
+        checkVectorSyntaxError(ddl, "'('")
+      }
+    }
+  }
+
+  test("VECTOR without both parameters is an unsupported type name") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      // Without both parameters, VECTOR is not the vector type, so it is an unknown type name.
+      Seq("VECTOR(3)", "VECTOR").foreach { ddl =>
+        checkError(
+          exception = intercept(ddl),
+          condition = "UNSUPPORTED_DATATYPE",
+          sqlState = "0A000",
+          parameters = Map("typeName" -> DataTypeErrors.toSQLType(ddl)))
+      }
+    }
+  }
+
+  test("VECTOR DDL reports the feature flag when disabled") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      Seq("VECTOR(3, FLOAT)", "ARRAY<VECTOR(3, FLOAT)>", "STRUCT<v: VECTOR(3, FLOAT)>").foreach {
+        ddl =>
+          checkError(
+            exception = intercept[SparkException](DataType.fromDDL(ddl)),
+            condition = "FEATURE_NOT_ENABLED",
+            sqlState = "56038",
+            parameters = Map(
+              "featureName" -> "VECTOR data type",
+              "configKey" -> SQLConf.VECTOR_TYPE_ENABLED.key,
+              "configValue" -> "true"))
+      }
+    }
+  }
+
+  private def checkVectorSyntaxError(ddl: String, error: String): Unit = {
+    checkError(
+      exception = intercept(ddl),
+      condition = "PARSE_SYNTAX_ERROR",
+      sqlState = "42601",
+      parameters = Map("error" -> error, "hint" -> ""))
+  }
+
+  test("vector is still a valid identifier") {
+    Seq("true", "false").foreach { enabled =>
+      withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> enabled) {
+        assert(CatalystSqlParser.parseTableSchema("vector INT, v2 ARRAY<FLOAT>") ===
+          StructType(Seq(
+            StructField("vector", IntegerType),
+            StructField("v2", ArrayType(FloatType)))))
+        CatalystSqlParser.parsePlan("SELECT vector FROM vector")
+      }
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      assert(CatalystSqlParser.parseTableSchema("vector VECTOR(3, FLOAT)") ===
+        StructType(Seq(StructField("vector", VectorDataType(FloatType, 3)))))
     }
   }
 

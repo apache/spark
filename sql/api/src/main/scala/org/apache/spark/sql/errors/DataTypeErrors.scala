@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.catalyst.util.QuotingUtils
 import org.apache.spark.sql.catalyst.util.QuotingUtils.toSQLSchema
 import org.apache.spark.sql.internal.SqlApiConf
-import org.apache.spark.sql.types.{DataType, Decimal, StringType}
+import org.apache.spark.sql.types.{DataType, Decimal, StringType, VectorDataType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -323,6 +323,39 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
       errorClass = "DATATYPE_PARAMETER_VALUE_OUT_OF_RANGE",
       messageParameters = Map("parameter" -> parameter, "value" -> value, "type" -> typeName),
       cause = null)
+  }
+
+  def vectorTypeNotEnabledError(): SparkException = {
+    new SparkException(
+      errorClass = "FEATURE_NOT_ENABLED",
+      messageParameters = Map(
+        "featureName" -> "VECTOR data type",
+        "configKey" -> "spark.sql.vectorType.enabled",
+        "configValue" -> "true"),
+      cause = null)
+  }
+
+  def invalidVectorDimensionError(dimension: String): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "INVALID_VECTOR_TYPE.DIMENSION",
+      messageParameters =
+        Map("dimension" -> dimension, "maxDimension" -> VectorDataType.MAX_DIMENSION.toString))
+  }
+
+  def missingVectorCoordinateTypeError(): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "INVALID_VECTOR_TYPE.COORDINATE_TYPE_MISSING",
+      messageParameters = Map.empty[String, String])
+  }
+
+  def unsupportedVectorCoordinateTypeError(
+      coordinateType: DataType): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+      messageParameters = Map(
+        "coordinateType" -> toSQLType(coordinateType),
+        "supportedTypes" ->
+          VectorDataType.SUPPORTED_ELEMENT_TYPES.map(t => toSQLType(t)).mkString(", ")))
   }
 
   // Raised when a GEOMETRY/GEOGRAPHY SRID literal is a well-formed digit sequence outside the range

@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.util.SparkParserUtils.{string, withOrigin}
 import org.apache.spark.sql.connector.catalog.IdentityColumnSpec
 import org.apache.spark.sql.errors.{DataTypeErrors, DataTypeErrorsBase, QueryParsingErrors}
 import org.apache.spark.sql.internal.SqlApiConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, CalendarIntervalType, CharType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FileType, FloatType, GeographyType, GeometryType, IntegerType, LongType, MapType, MetadataBuilder, NullType, ShortType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VarcharType, VariantType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, CalendarIntervalType, CharType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FileType, FloatType, GeographyType, GeometryType, IntegerType, LongType, MapType, MetadataBuilder, NullType, ShortType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VarcharType, VariantType, VectorDataType, YearMonthIntervalType}
 
 /**
  * AST builder for parsing data type definitions and table schemas.
@@ -571,10 +571,10 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
   }
 
   /**
-   * Create a complex DataType. Arrays, Maps and Structures are supported.
+   * Create an array, map, struct or vector type.
    */
   override def visitComplexDataType(ctx: ComplexDataTypeContext): DataType = withOrigin(ctx) {
-    if (ctx.LT() == null && ctx.NEQ() == null) {
+    if (ctx.getChildCount == 1) {
       throw QueryParsingErrors.nestedTypeMissingElementTypeError(ctx.getText, ctx)
     }
     ctx.complex.getType match {
@@ -584,6 +584,18 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
         MapType(typedVisit(ctx.dataType(0)), typedVisit(ctx.dataType(1)))
       case SqlBaseParser.STRUCT =>
         StructType(Option(ctx.complexColTypeList).toArray.flatMap(visitComplexColTypeList))
+      case SqlBaseParser.VECTOR =>
+        val dimension =
+          try getIntegerValue(ctx.dimension)
+          catch {
+            case _: NumberFormatException =>
+              throw DataTypeErrors.invalidVectorDimensionError(ctx.dimension.getText)
+          }
+        val vector = VectorDataType(typedVisit[DataType](ctx.dataType(0)), dimension)
+        if (!SqlApiConf.get.isVectorTypeEnabled) {
+          throw DataTypeErrors.vectorTypeNotEnabledError()
+        }
+        vector
     }
   }
 

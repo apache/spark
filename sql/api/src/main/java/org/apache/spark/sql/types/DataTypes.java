@@ -163,6 +163,16 @@ public class DataTypes {
   }
 
   /**
+   * Creates a fixed-dimension vector of {@code FloatType} or {@code DoubleType} coordinates.
+   * The dimension must be between 1 and 16,384, inclusive.
+   *
+   * @since 4.5.0
+   */
+  public static VectorDataType createVectorType(DataType elementType, int dimension) {
+    return new VectorDataType(elementType, dimension);
+  }
+
+  /**
    * Creates a DecimalType by specifying the precision and scale.
    */
   public static DecimalType createDecimalType(int precision, int scale) {

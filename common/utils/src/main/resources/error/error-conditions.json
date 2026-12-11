@@ -6392,6 +6392,29 @@
     ],
     "sqlState" : "22023"
   },
+  "INVALID_VECTOR_TYPE" : {
+    "message" : [
+      "The VECTOR data type is invalid."
+    ],
+    "subClass" : {
+      "COORDINATE_TYPE" : {
+        "message" : [
+          "The coordinate type <coordinateType> is not supported. Supported coordinate types are: <supportedTypes>."
+        ]
+      },
+      "COORDINATE_TYPE_MISSING" : {
+        "message" : [
+          "The coordinate type is missing."
+        ]
+      },
+      "DIMENSION" : {
+        "message" : [
+          "The dimension <dimension> must be an integer between 1 and <maxDimension>, inclusive."
+        ]
+      }
+    },
+    "sqlState" : "22023"
+  },
   "INVALID_WHERE_CONDITION" : {
     "message" : [
       "The WHERE condition <condition> contains invalid expressions: <expressionList>.",
