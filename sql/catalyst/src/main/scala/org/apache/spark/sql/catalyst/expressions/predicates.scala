@@ -1387,6 +1387,9 @@ case class ExactDecimalComparison(original: Expression, replacement: Expression)
 
   override def parameters: Seq[Expression] = original.children
 
+  // A comparison of constants stays a constant, as analysis checks such as LIMIT require one.
+  override def foldable: Boolean = replacement.foldable
+
   override def makeSQLString(childrenSQL: Seq[String]): String = original match {
     // As `InSubquery.sql`, which cannot take the query's SQL in place of the query.
     case _: InSubquery => s"(${childrenSQL.head} IN (${childrenSQL.last}))"

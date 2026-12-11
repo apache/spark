@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import java.math.RoundingMode
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, And, ArrayContains, AtLeastNNonNulls, BinaryComparison, BinaryOperator, Cast, DecimalLiteral, EqualNullSafe, EqualTo, ExactDecimalComparison, Expression, GreaterThan, GreaterThanOrEqual, If, In, InSubquery, IsNull, LessThan, LessThanOrEqual, ListQuery, Literal, MapContainsKey, MapKeys, Or, PredicateHelper, RoundCeil, RoundFloor, SubqueryExpression, With}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, And, ArrayContains, AtLeastNNonNulls, BinaryComparison, BinaryOperator, Cast, DecimalLiteral, EqualNullSafe, EqualTo, ExactDecimalComparison, Expression, GreaterThan, GreaterThanOrEqual, If, In, InSubquery, IsNull, KnownNotNull, LessThan, LessThanOrEqual, ListQuery, Literal, MapContainsKey, MapKeys, Or, PredicateHelper, RoundCeil, RoundFloor, SubqueryExpression, With}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -171,9 +171,9 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
     val scale = Literal(commonType.scale)
     def compareRounded(round: (Expression, Expression) => Expression): Expression = {
       val children = if (leftIsRounded) {
-        Seq(round(b.left, scale), b.right)
+        Seq(exactRound(round, b.left, scale), b.right)
       } else {
-        Seq(b.left, round(b.right, scale))
+        Seq(b.left, exactRound(round, b.right, scale))
       }
       b.withNewChildren(children.map(castIfNeeded(_, commonType)))
     }
@@ -194,7 +194,8 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
    * would round an operand, keeping the NULL semantics of IN:
    *  - If it rounds only `v`: `IF(floor(v, s) <=> ceil(v, s), floor(v, s) IN (e1, e2, ...), x)`,
    *    where `x` is NULL if an item is NULL and false otherwise, as `v` then has more than `s`
-   *    fraction digits and equals no item.
+   *    fraction digits and equals no item. `floor(v, s)` is bound once with `With`, unless `v` is
+   *    a constant or `spark.sql.alwaysInlineCommonExpr` is set.
    *  - If it rounds only literal items: `v IN (...)` of the other items and of the literals with
    *    at most `s` fraction digits, which are the only ones that `v` can equal.
    *  - Otherwise: `v = e1 OR v = e2 OR ...`, with each equality compared exactly.
@@ -202,7 +203,7 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
    */
   object ExactIn {
     def unapply(expression: Expression): Option[Expression] = expression match {
-      case in: In =>
+      case in: In if mixesDecimalTypes(in.children) =>
         exactCommonType(in.children).map { commonType =>
           val value = asDecimal(in.value, commonType)
           val list = in.list.map(asDecimal(_, commonType))
@@ -211,13 +212,23 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
           }
           val exact = if (roundedItems.isEmpty) {
             val scale = Literal(commonType.scale)
-            val Seq(floor, ceil) =
-              Seq(RoundFloor(value, scale), RoundCeil(value, scale)).map(Cast(_, commonType))
+            val floor = Cast(exactRound(RoundFloor, value, scale), commonType)
+            val ceil = Cast(exactRound(RoundCeil, value, scale), commonType)
             val items = list.map(castIfNeeded(_, commonType))
-            val noMatch = If(AtLeastNNonNulls(items.length, items), FalseLiteral,
-              Literal(null, BooleanType))
-            With(floor) { case Seq(floorRef) =>
-              If(EqualNullSafe(floorRef, ceil), In(floorRef, items), noMatch)
+            // Only a NULL item makes an IN that matches no item NULL.
+            val nullableItems = items.filter(_.nullable)
+            val noMatch = if (nullableItems.isEmpty) {
+              FalseLiteral
+            } else {
+              If(AtLeastNNonNulls(nullableItems.length, nullableItems), FalseLiteral,
+                Literal(null, BooleanType))
+            }
+            def lookup(floor: Expression): Expression =
+              If(EqualNullSafe(floor, ceil), In(floor, items), noMatch)
+            if (value.foldable || conf.getConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR)) {
+              lookup(floor)
+            } else {
+              With(floor) { case Seq(floorRef) => lookup(floorRef) }
             }
           } else if (!roundsOperand(Seq(value.dataType), commonType) &&
               roundedItems.forall(_.isInstanceOf[Literal])) {
@@ -235,7 +246,11 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
             val items = otherItems.map(castIfNeeded(_, commonType)) ++ exactItems
             val castValue = castIfNeeded(value, commonType)
             if (items.isEmpty) {
-              If(IsNull(castValue), Literal(null, BooleanType), FalseLiteral)
+              if (castValue.nullable) {
+                If(IsNull(castValue), Literal(null, BooleanType), FalseLiteral)
+              } else {
+                FalseLiteral
+              }
             } else {
               In(castValue, items)
             }
@@ -274,7 +289,7 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
           def bounds(e: Expression): Seq[Expression] = {
             val decimal = asDecimal(e, commonType)
             val rounded = if (roundsOperand(Seq(decimal.dataType), commonType)) {
-              Seq(RoundFloor(decimal, scale), RoundCeil(decimal, scale))
+              Seq(exactRound(RoundFloor, decimal, scale), exactRound(RoundCeil, decimal, scale))
             } else {
               Seq(decimal, decimal)
             }
@@ -302,13 +317,14 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
     def unapply(expression: Expression): Option[Expression] = expression match {
       // TODO: A nondeterministic map or key, or one that holds a subquery, still compares
       // rounded values, as the lookup reads them more than once.
-      case m @ MapContainsKey(map, key)
-          if canCompareExactly(Seq(map, key), readsOperandsTwice = true) =>
+      case m @ MapContainsKey(map, key) =>
         map.dataType match {
           case MapType(keyType, _, _) =>
-            roundingCommonType(Seq(keyType, key.dataType)).map { commonType =>
-              exactDecimalComparison(m, exactMapContainsKey(map, key, keyType, commonType))
-            }
+            roundingCommonType(Seq(keyType, key.dataType))
+              .filter(_ => canCompareExactly(Seq(map, key), readsOperandsTwice = true))
+              .map { commonType =>
+                exactDecimalComparison(m, exactMapContainsKey(map, key, keyType, commonType))
+              }
           case _ => None
         }
       case _ => None
@@ -365,6 +381,26 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
       FalseLiteral
     }
     If(Or(IsNull(value), fits), lookup, noMatch)
+  }
+
+  /**
+   * Rounds `operand` to `scale` fraction digits with FLOOR or CEILING. The operand has more
+   * fraction digits than the non-negative `scale`, so the rounded type keeps all its integral
+   * digits and one more: the rounding cannot overflow, and is NULL only for a NULL operand.
+   */
+  private def exactRound(
+      round: (Expression, Expression) => Expression,
+      operand: Expression,
+      scale: Literal): Expression = {
+    val rounded = round(operand, scale)
+    if (operand.nullable) rounded else KnownNotNull(rounded)
+  }
+
+  /** Whether these expressions hold a decimal and do not all have the same type. */
+  private def mixesDecimalTypes(expressions: Seq[Expression]): Boolean = {
+    val firstType = expressions.head.dataType
+    expressions.exists(_.dataType != firstType) &&
+      expressions.exists(_.dataType.isInstanceOf[DecimalType])
   }
 
   private def exactDecimalComparison(original: Expression, exact: Expression): Expression =

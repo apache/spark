@@ -33,7 +33,7 @@ import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticExcept
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, Expression, GenericRow, Hex, IsNotNull, RoundCeil, RoundFloor}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, Expression, GenericRow, Hex, IsNotNull, RoundCeil, RoundFloor, With}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
@@ -3434,14 +3434,18 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           sql("SELECT map_contains_key(map(a, 0), CAST(NULL AS DECIMAL(38, 3))) FROM t " +
             "WHERE id = 0"),
           Row(null))
-        // The key type DECIMAL(1, -37) cannot hold the cutoff 10^36 for the integral digits of
-        // DECIMAL(38, 2), so the cutoff for the keys that can match must not round to zero.
+        // Map keys of DECIMAL(1, -37) looked up with a DECIMAL(38, 2) value, and the reverse: a
+        // DECIMAL(1, -37) value looked up in DECIMAL(38, 2) map keys, which can equal it only
+        // when it is 0, as the map keys cannot hold a multiple of 10^37.
         withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
           checkAnswer(
             sql("SELECT map_contains_key(map(0E37BD, 1), CAST(0 AS DECIMAL(38, 2))), " +
               "map_contains_key(map(0E37BD, 1), CAST(0.01 AS DECIMAL(38, 2))), " +
-              "map_contains_key(map(1E37BD, 1), CAST(0 AS DECIMAL(38, 2)))"),
-            Row(true, false, false))
+              "map_contains_key(map(1E37BD, 1), CAST(0 AS DECIMAL(38, 2))), " +
+              "map_contains_key(map(CAST(0 AS DECIMAL(38, 2)), 1), 0E37BD), " +
+              "map_contains_key(map(CAST(0.01 AS DECIMAL(38, 2)), 1), 0E37BD), " +
+              "map_contains_key(map(CAST(0 AS DECIMAL(38, 2)), 1), 1E37BD)"),
+            Row(true, false, false, true, false, false))
         }
 
         val as = rows.map(_._1) :+ "1.0"
@@ -3542,10 +3546,18 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           DecimalType(38, 3))
         assert(sql("SELECT coalesce(a, b), CASE WHEN a > 0 THEN a ELSE b END FROM t").schema
           .map(_.dataType) == Seq(DecimalType(38, 3), DecimalType(38, 3)))
-        // The exact comparison of NOT NULL operands is nullable.
-        val nonNull = sql("SELECT CAST(id AS DECIMAL(38, 6)) = CAST(id AS DECIMAL(38, 3)) " +
-          "FROM range(1)")
-        assert(nonNull.schema.head.nullable)
+        // The exact comparisons of NOT NULL operands are NOT NULL, as the comparisons they
+        // replace, and those of nullable operands are nullable.
+        val nonNull = sql("SELECT CAST(id AS DECIMAL(38, 6)) = CAST(id AS DECIMAL(38, 3)), " +
+          "CAST(id AS DECIMAL(38, 6)) < CAST(id AS DECIMAL(38, 3)), " +
+          "CAST(id AS DECIMAL(38, 6)) IN (CAST(id AS DECIMAL(38, 3)), 1.5), " +
+          "CAST(id AS DECIMAL(38, 3)) IN (1.0005), " +
+          "CAST(id AS DECIMAL(38, 6)) IN (SELECT CAST(id AS DECIMAL(38, 3)) FROM range(1)) " +
+          "FROM range(2)")
+        assert(nonNull.schema.forall(!_.nullable), nonNull.schema)
+        checkAnswer(nonNull, Seq(Row(true, false, true, false, true),
+          Row(true, false, true, false, false)))
+        assert(sql("SELECT a = b, a IN (b, 1.5) FROM t").schema.forall(_.nullable))
       }
     }
   }
@@ -3627,12 +3639,46 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           case IsNotNull(attribute: Attribute) => attribute.name == "a"
           case _ => false
         })))
+        // A comparison of constants stays a constant during analysis.
+        checkAnswer(sql("SELECT sort_array(array(2, 1), " +
+          "CAST(1.0005 AS DECIMAL(38, 6)) < CAST(1.001 AS DECIMAL(38, 3)))"), Row(Seq(1, 2)))
+        checkAnswer(sql("SELECT * FROM range(5) " +
+          "LIMIT IF(CAST(2 AS DECIMAL(38, 6)) < CAST(1.001 AS DECIMAL(38, 3)), 1, 2)"),
+          Seq(Row(0L), Row(1L)))
+        checkAnswer(sql("SELECT * FROM range(5) LIMIT IF(CAST(1.0005 AS DECIMAL(38, 6)) " +
+          "IN (CAST(1.001 AS DECIMAL(38, 3)), 2), 1, 2)"), Seq(Row(0L), Row(1L)))
+        // Typed NULL items, which only the Dataset API produces, keep the NULL semantics of IN.
+        val typedNull = typedLit[java.math.BigDecimal](null)
+        checkAnswer(spark.table("t").select(col("b").isin(typedNull),
+          !col("b").isin(lit(BigDecimal("1.0005")), typedNull)), Seq.fill(4)(Row(null, null)))
+
         // An IN that rounds only the value computes the floor of the value once in a projection.
         val in = sql("SELECT id, a IN (b, 1.5) FROM t")
         checkAnswer(in, Seq(Row(0, false), Row(1, true), Row(2, null), Row(3, null)))
         assert(in.queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(_.collect {
           case f: RoundFloor => f
         })).length == 1, in.queryExecution.optimizedPlan.toString)
+        // spark.sql.alwaysInlineCommonExpr inlines the floor instead of binding it with With.
+        withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "true") {
+          val inlined = sql("SELECT id, a IN (b, 1.5) FROM t")
+          assert(!inlined.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
+            case _: With => true
+            case _ => false
+          })))
+          checkAnswer(inlined, Seq(Row(0, false), Row(1, true), Row(2, null), Row(3, null)))
+        }
+        // The scalar subquery checks of the single-pass resolver see the exact equality in a
+        // CTE body as a correlated equality.
+        withSQLConf(SQLConf.SCALAR_SUBQUERY_USE_SINGLE_JOIN.key -> "false") {
+          val cteSubquery = withSQLConf(
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+            val df = sql("SELECT id, (WITH cte AS (SELECT r.b, count(*) AS cnt FROM t r " +
+              "WHERE r.b = l.a GROUP BY r.b) SELECT cnt FROM cte) FROM t l")
+            df.queryExecution.assertAnalyzed()
+            df
+          }
+          checkAnswer(cteSubquery, Seq(Row(0, null), Row(1, 2L), Row(2, null), Row(3, 1L)))
+        }
       }
     }
   }

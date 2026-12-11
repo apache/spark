@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, DecorrelateInnerQuery}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.trees.TreePattern.CTE
+import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, RUNTIME_REPLACEABLE}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
@@ -50,7 +50,7 @@ object ValidateSubqueryExpression
       skipOuterReferenceValidationInFilter: Boolean = false,
       lookThroughCteReferences: Boolean = false): Unit = {
     lazy val inlinedCtes = if (lookThroughCteReferences) {
-      inlinedCteReferences(expr.plan)
+      inlinedCteReferences(replaceExactDecimalComparisons(expr.plan))
     } else {
       Map.empty[CTERelationRef, InlinedCteReference]
     }
@@ -677,7 +677,7 @@ object ValidateSubqueryExpression
    */
   private def replaceExactDecimalComparisons(plan: LogicalPlan): LogicalPlan =
     AnalysisHelper.allowInvokingTransformsInAnalyzer {
-      plan.transformAllExpressions {
+      plan.transformAllExpressionsWithPruning(_.containsPattern(RUNTIME_REPLACEABLE)) {
         case e: ExactDecimalComparison => e.replacement
       }
     }

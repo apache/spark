@@ -164,13 +164,18 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
         Literal(Decimal(BigDecimal("2.000"), 38, 3), DecimalType(38, 3)))))
     checkExact(In(c, Seq(decimal("1.0005"))),
       If(IsNull(c), Literal(null, BooleanType), FalseLiteral))
+    // A typed NULL literal item is kept, as a NULL of the common type.
+    checkExact(In(c, Seq(Literal(null, DecimalType(38, 18)))),
+      In(c, Seq(Literal(null, DecimalType(38, 3)))))
     // Otherwise it becomes an OR of exact equalities.
     checkExact(In(c, Seq(a)), And(EqualTo(c, floorA), EqualTo(c, ceilA)))
-    val roundedLiteral = Cast(RoundFloor(decimal("1.0000005"), Literal(6)), DecimalType(38, 6))
+    // The rounding of a NOT NULL operand, here a literal, is NOT NULL.
+    val roundedLiteral =
+      Cast(KnownNotNull(RoundFloor(decimal("1.0000005"), Literal(6))), DecimalType(38, 6))
     checkExact(In(a, Seq(c, decimal("1.0000005"))),
       Or(And(EqualTo(floorA, c), EqualTo(ceilA, c)),
-        And(EqualTo(a, roundedLiteral),
-          EqualTo(a, Cast(RoundCeil(decimal("1.0000005"), Literal(6)), DecimalType(38, 6))))))
+        And(EqualTo(a, roundedLiteral), EqualTo(a,
+          Cast(KnownNotNull(RoundCeil(decimal("1.0000005"), Literal(6))), DecimalType(38, 6))))))
     // BIGINT is DECIMAL(20, 0), and its common type with DECIMAL(38, 20) is DECIMAL(38, 18).
     val decimalQ = Cast(Cast(q, DecimalType(20, 0)), DecimalType(38, 18))
     checkExact(LessThan(q, e),
