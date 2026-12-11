@@ -386,6 +386,15 @@ object KubernetesUtils extends Logging {
   }
 
   /**
+   * Orders user-defined env vars by name, putting the ones with `$(` in their values after the
+   * others. Kubernetes expands `$(VAR)` only with the env vars defined earlier in the container,
+   * so a user-defined env var can reference any other one without `$(` in its value.
+   */
+  private[spark] def orderEnvVarsForExpansion(env: Map[String, String]): Seq[(String, String)] = {
+    env.toSeq.sortBy { case (name, value) => (value.contains("$("), name) }
+  }
+
+  /**
    * This function builds the EnvVar objects for each key-value env with non-null value.
    * If value is an empty string, define a key-only environment variable.
    */

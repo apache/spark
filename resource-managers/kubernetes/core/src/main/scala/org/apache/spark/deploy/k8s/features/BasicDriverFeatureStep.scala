@@ -96,7 +96,8 @@ private[spark] class BasicDriverFeatureStep(conf: KubernetesDriverConf)
 
   override def configurePod(pod: SparkPod): SparkPod = {
     val driverCustomEnvs = KubernetesUtils.buildEnvVars(
-      Seq(ENV_APPLICATION_ID -> conf.appId) ++ conf.environment)
+      Seq(ENV_APPLICATION_ID -> conf.appId) ++
+        KubernetesUtils.orderEnvVarsForExpansion(conf.environment))
     val driverCpuQuantity = new Quantity(driverCoresRequest)
     val driverMemoryQuantity = new Quantity(s"${driverTotalMemoryMiB}Mi")
     val maybeCpuLimitQuantity = driverLimitCores.map { limitCores =>

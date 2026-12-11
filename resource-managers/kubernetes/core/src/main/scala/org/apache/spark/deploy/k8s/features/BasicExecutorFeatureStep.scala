@@ -165,7 +165,7 @@ private[spark] class BasicExecutorFeatureStep(
           ENV_EXECUTOR_ID -> kubernetesConf.executorId,
           ENV_RESOURCE_PROFILE_ID -> resourceProfile.id.toString)
           ++ attributes
-          ++ kubernetesConf.environment
+          ++ KubernetesUtils.orderEnvVarsForExpansion(kubernetesConf.environment)
           ++ sparkAuthSecret
           ++ Seq(ENV_CLASSPATH -> kubernetesConf.get(EXECUTOR_CLASS_PATH).orNull)
           ++ Seq(ENV_EXECUTOR_LIBRARY_PATH -> kubernetesConf.get(EXECUTOR_LIBRARY_PATH).orNull)
