@@ -322,7 +322,7 @@ object AnalysisContext {
       collation = viewDesc.collation)
     context.setSinglePassResolverBridgeState(originContext.getSinglePassResolverBridgeState)
     set(context)
-    try f finally { set(originContext) }
+    try withoutSuppliedObjects(f) finally { set(originContext) }
   }
 
   def withAnalysisContext[A](function: SQLFunction)(f: => A): A = {
@@ -353,7 +353,22 @@ object AnalysisContext {
       // A temporary SQL function has no database, see `SessionCatalog.registerUserDefinedFunction`.
       isPersistentSQLFunctionBody = function.name.database.nonEmpty)
     set(context)
-    try f finally { set(originContext) }
+    try withoutSuppliedObjects(f) finally { set(originContext) }
+  }
+
+  /**
+   * A stored view or SQL function body reads the objects it was defined over, so the relations
+   * and variables a caller supplies for its statement do not apply inside it.
+   */
+  private def withoutSuppliedObjects[A](f: => A): A = {
+    // With nothing supplied, the empty handles would install the state that is already in place.
+    if (SuppliedRelationRegistry.get().isEmpty && SuppliedVariableRegistry.get().isEmpty) {
+      f
+    } else {
+      SuppliedRelationRegistry.create(Nil).runWith {
+        SuppliedVariableRegistry.create(Nil).runWith(f)
+      }
+    }
   }
 
   def withNewAnalysisContext[A](f: => A): A = {
@@ -902,6 +917,7 @@ class Analyzer(
       ResolveUnresolvedInsert ::
       new ResolveCatalogs(catalogManager) ::
       ResolveInsertInto ::
+      ResolveInsertIntoSuppliedRelation ::
       ResolveRelations ::
       ResolveChangelogTable ::
       ResolvePartitionSpec ::
@@ -1516,8 +1532,13 @@ class Analyzer(
       }
     }
 
-    def apply(plan: LogicalPlan)
-        : LogicalPlan = plan.resolveOperatorsUpWithPruning(AlwaysProcess.fn, ruleId) {
+    def apply(plan: LogicalPlan): LogicalPlan = {
+      SuppliedRelationRegistry.markCatalogTargets(plan)
+      applyRule(plan)
+    }
+
+    private def applyRule(plan: LogicalPlan): LogicalPlan =
+      plan.resolveOperatorsUpWithPruning(AlwaysProcess.fn, ruleId) {
       case i @ InsertIntoStatement(table, _, _, _, _, _, _, _, _) =>
         val relation = table match {
           case u: UnresolvedRelation if !u.isStreaming =>
@@ -1638,6 +1659,71 @@ class Analyzer(
       _.containsPattern(UNRESOLVED_INSERT), ruleId) {
       case insert @ UnresolvedInsert(target: UnresolvedInsertTarget, _, _, _, _, _, _, _, _) =>
         insert.toInsertIntoStatement(target.toUnresolvedRelation)
+    }
+  }
+
+  /**
+   * Resolve an INSERT whose target is a caller-supplied relation into
+   * [[InsertIntoSuppliedRelation]]. No other rule resolves [[InsertIntoStatement]] for such a
+   * target, so without this rule the statement would stay unresolved.
+   *
+   * The rule is in the Resolution batch, so every query dispatches it in each iteration. With
+   * nothing supplied it returns after one registry read.
+   */
+  object ResolveInsertIntoSuppliedRelation extends ResolveInsertionBase {
+    override def apply(plan: LogicalPlan): LogicalPlan = {
+      if (SuppliedRelationRegistry.get().isEmpty) {
+        plan
+      } else {
+        plan.resolveOperatorsUp {
+          case i: InsertIntoStatement
+              if i.query.resolved && SuppliedRelationRegistry.isSupplied(i.table) =>
+            EliminateSubqueryAliases(i.table) match {
+              case local: LocalRelation => resolveInsert(i, local)
+              case _ => i
+            }
+        }
+      }
+    }
+
+    private def resolveInsert(
+        i: InsertIntoStatement,
+        local: LocalRelation): LogicalPlan = {
+      val name = local.getTagValue(SuppliedRelationRegistry.IDENTITY_TAG).getOrElse(Nil).quoted
+      // The condition stays on the command. ResolveReferences resolves it against the supplied
+      // relation, and CheckAnalysis checks it once it is resolved, as for a DSv2 table.
+      val replaceWhere = i.replaceCriteriaOpt match {
+        case Some(criteria) if criteria.isReplaceOnOrUsing =>
+          throw QueryCompilationErrors.unsupportedInsertReplaceOnOrUsing(name)
+        case Some(InsertReplaceWhere(cond)) => Some(cond)
+        case _ => None
+      }
+      val byName = i.byName || i.userSpecifiedCols.nonEmpty
+      val query =
+        if (i.userSpecifiedCols.nonEmpty) createProjectForByNameQuery(name, i) else i.query
+      val staticPartitions = i.partitionSpec.collect { case (col, Some(value)) =>
+        val attr = local.resolve(Seq(col), this.resolver).getOrElse(
+          throw QueryCompilationErrors.unresolvedAttributeError(
+            "UNRESOLVED_COLUMN", col, local.output.map(_.name), i.origin))
+        attr.name -> Alias(Cast(Literal(value), attr.dataType), attr.name)()
+      }
+      val withPartitions = if (staticPartitions.isEmpty) {
+        query
+      } else if (byName) {
+        Project(query.output ++ staticPartitions.values, query)
+      } else {
+        val dynamic = query.output.iterator
+        val columns = local.output.flatMap { attr =>
+          staticPartitions.collectFirst {
+            case (col, value) if this.resolver(col, attr.name) => value
+          }.orElse(if (dynamic.hasNext) Some(dynamic.next()) else None)
+        }
+        Project(columns ++ dynamic, query)
+      }
+      val newQuery = TableOutputResolver.resolveOutputColumns(
+        name, local.output, withPartitions, byName, conf,
+        TableOutputResolver.DefaultValueFillMode.FILL)
+      InsertIntoSuppliedRelation(local, newQuery, replaceWhere)
     }
   }
 
@@ -1866,7 +1952,7 @@ class Analyzer(
         val resolvedBasic = p.projectList.map(resolveExpressionByPlanChildren(_, p))
         // Lateral column alias has higher priority than outer reference.
         val resolvedWithLCA = resolveLateralColumnAlias(resolvedBasic)
-        val resolvedFinal = resolvedWithLCA.map(resolveColsLastResort)
+        val resolvedFinal = resolveSelectListColsLastResort(resolvedWithLCA)
         p.copy(projectList =
           resolvedFinal.map(e => aliasIfOuterReference(e.asInstanceOf[NamedExpression])))
 
@@ -1876,9 +1962,15 @@ class Analyzer(
         o.copy(deleteExpr = resolveExpressionByPlanOutput(
           o.deleteExpr, o.table, includeLastResort = true))
 
+      // The REPLACE WHERE condition of an INSERT into a supplied relation is resolved against
+      // the relation's columns, as the delete condition above is against the table's.
+      case i: InsertIntoSuppliedRelation if i.replaceWhere.exists(!_.resolved) =>
+        i.copy(replaceWhere = i.replaceWhere.map(resolveExpressionByPlanOutput(
+          _, i.table, includeLastResort = true)))
+
       case u: UpdateTable => resolveReferencesInUpdate(u)
 
-      case m @ MergeIntoTable(targetTable, sourceTable, _, _, _, _, _)
+      case m @ MergeIntoTable(targetTable, sourceTable, _, _, _, _, _, _)
         if !m.resolved && targetTable.resolved && sourceTable.resolved =>
 
         // Do not throw exception for schema evolution case.

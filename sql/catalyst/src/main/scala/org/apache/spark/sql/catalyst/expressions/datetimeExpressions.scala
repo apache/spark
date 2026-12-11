@@ -521,7 +521,11 @@ trait DateArithmeticQueryContext extends SupportQueryContext {
  * Adds a number of days to startdate.
  */
 @ExpressionDescription(
-  usage = "_FUNC_(start_date, num_days) - Returns the date that is `num_days` after `start_date`.",
+  usage = """_FUNC_(start_date, num_days) - Returns the date that is `num_days` after `start_date`.
+      If the result is earlier than the minimum DATE `-5877641-06-23` or later than the maximum
+      DATE `+5881580-07-11`, the function fails with `DATETIME_OVERFLOW` regardless of
+      `spark.sql.ansi.enabled`.
+      """,
   arguments = """
     Arguments:
       * start_date - The starting date.
@@ -537,7 +541,7 @@ trait DateArithmeticQueryContext extends SupportQueryContext {
   group = "datetime_funcs",
   since = "1.5.0")
 case class DateAdd(startDate: Expression, days: Expression)
-  extends BinaryExpression with ExpectsInputTypes {
+  extends BinaryExpression with ExpectsInputTypes with DateArithmeticQueryContext {
   override def nullIntolerant: Boolean = true
   override def left: Expression = startDate
   override def right: Expression = days
@@ -549,13 +553,14 @@ case class DateAdd(startDate: Expression, days: Expression)
   override def dataType: DataType = DateType
 
   override def nullSafeEval(start: Any, d: Any): Any = {
-    start.asInstanceOf[Int] + d.asInstanceOf[Number].intValue()
+    DateTimeUtils.dateAddDays(
+      start.asInstanceOf[Int], d.asInstanceOf[Number].intValue(), getContextOrNull())
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    nullSafeCodeGen(ctx, ev, (sd, d) => {
-      s"""${ev.value} = $sd + $d;"""
-    })
+    val dtu = DateTimeUtils.getClass.getName.stripSuffix("$")
+    val errorContext = getContextOrNullCode(ctx)
+    defineCodeGen(ctx, ev, (sd, d) => s"$dtu.dateAddDays($sd, $d, $errorContext)")
   }
 
   override def prettyName: String = "date_add"
@@ -568,7 +573,11 @@ case class DateAdd(startDate: Expression, days: Expression)
  * Subtracts a number of days to startdate.
  */
 @ExpressionDescription(
-  usage = "_FUNC_(start_date, num_days) - Returns the date that is `num_days` before `start_date`.",
+  usage = """_FUNC_(start_date, num_days) - Returns the date that is `num_days` before `start_date`.
+      If the result is earlier than the minimum DATE `-5877641-06-23` or later than the maximum
+      DATE `+5881580-07-11`, the function fails with `DATETIME_OVERFLOW` regardless of
+      `spark.sql.ansi.enabled`.
+      """,
   arguments = """
     Arguments:
       * start_date - The starting date.
@@ -584,7 +593,7 @@ case class DateAdd(startDate: Expression, days: Expression)
   group = "datetime_funcs",
   since = "1.5.0")
 case class DateSub(startDate: Expression, days: Expression)
-  extends BinaryExpression with ExpectsInputTypes {
+  extends BinaryExpression with ExpectsInputTypes with DateArithmeticQueryContext {
   override def nullIntolerant: Boolean = true
   override def left: Expression = startDate
   override def right: Expression = days
@@ -596,13 +605,14 @@ case class DateSub(startDate: Expression, days: Expression)
   override def dataType: DataType = DateType
 
   override def nullSafeEval(start: Any, d: Any): Any = {
-    start.asInstanceOf[Int] - d.asInstanceOf[Number].intValue()
+    DateTimeUtils.dateSubtractDays(
+      start.asInstanceOf[Int], d.asInstanceOf[Number].intValue(), getContextOrNull())
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    nullSafeCodeGen(ctx, ev, (sd, d) => {
-      s"""${ev.value} = $sd - $d;"""
-    })
+    val dtu = DateTimeUtils.getClass.getName.stripSuffix("$")
+    val errorContext = getContextOrNullCode(ctx)
+    defineCodeGen(ctx, ev, (sd, d) => s"$dtu.dateSubtractDays($sd, $d, $errorContext)")
   }
 
   override def prettyName: String = "date_sub"
