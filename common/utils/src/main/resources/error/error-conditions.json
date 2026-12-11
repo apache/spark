@@ -3526,6 +3526,12 @@
     ],
     "sqlState" : "42711"
   },
+  "GRAPH_RESERVED_NEW_COLUMN_NAME" : {
+    "message" : [
+      "<operation> cannot add the column <columnName>, because it uses this name for an internal column. Rename the column. Reserved names: <reservedNames>."
+    ],
+    "sqlState" : "42711"
+  },
   "GRAPH_UNSUPPORTED_ID_TYPE" : {
     "message" : [
       "The column <columnName> of the <dataFrameKind> DataFrame has the unsupported type <columnType>. Vertex IDs must have one of the types: <supportedTypes>."
