@@ -69,7 +69,9 @@ error_behavior
 * **path**
 
     A SQL/JSON path literal that locates the value, for example `'$.a.b'` or `'$.items[0]'`. The
-    path must be wildcard-free; a path containing `[*]` is rejected at analysis time.
+    path must be wildcard-free; a path containing `[*]` is rejected at analysis time. A member
+    name that holds a space, a dot or other special characters is written in double quotes, for
+    example `'$."first name"'`.
 
 * **RETURNING data_type**
 

@@ -465,7 +465,7 @@ case class JsonTable(
       // Validate the row path and every column path. A path is valid here iff it parses and is
       // free of wildcards -- except the row path may end in a single `[*]`, which is stripped into
       // `containerInstructions`, so the row path is checked on that already-stripped list.
-      val rowPathValid = JsonPathParser.parse(rowPath).isDefined &&
+      val rowPathValid = JsonPathParser.parseSqlJsonPath(rowPath).isDefined &&
         !containerInstructions.contains(PathInstruction.Wildcard)
       val invalid: Option[(String, String)] = if (!rowPathValid) {
         Some(("row path", rowPath))
@@ -517,7 +517,7 @@ case class JsonTable(
   // `checkInputDataTypes` guarantees the path parses and is wildcard-free at this point.
   @transient private lazy val (containerInstructions, explodeRoot)
       : (Seq[PathInstruction], Boolean) = {
-    val parsed = JsonPathParser.parse(rowPath).getOrElse(Nil)
+    val parsed = JsonPathParser.parseSqlJsonPath(rowPath).getOrElse(Nil)
     parsed match {
       case init :+ PathInstruction.Subscript :+ PathInstruction.Wildcard =>
         (init, true)
@@ -531,7 +531,7 @@ case class JsonTable(
 
   // Parsed instruction list per column (empty for ordinality columns, which have no path).
   @transient private lazy val columnPaths: Array[Seq[PathInstruction]] =
-    columns.map(c => c.path.flatMap(JsonPathParser.parse).getOrElse(Nil)).toArray
+    columns.map(c => c.path.flatMap(JsonPathParser.parseSqlJsonPath).getOrElse(Nil)).toArray
 
   // Column kinds snapshotted into an array, like `columnPaths` and `columnCasts`: `columns` is a
   // `List` (the parser builds it with `.map(...).toSeq`), so `columns(i)` is O(i) and indexing it
@@ -786,7 +786,7 @@ case class JsonValue(
   // Path parsed once (the grammar makes it a string literal). `checkInputDataTypes` guarantees it
   // parses and is wildcard-free, so the evaluator is only built for a valid path.
   @transient private lazy val evaluator: JsonTableEvaluator =
-    JsonTableEvaluator(JsonPathParser.parse(path).getOrElse(Nil), explodeRoot = false)
+    JsonTableEvaluator(JsonPathParser.parseSqlJsonPath(path).getOrElse(Nil), explodeRoot = false)
 
   // Cast from the extracted scalar's STRING form to the RETURNING type, built once over a reused
   // input slot to avoid per-row allocation. Always an ANSI (throwing) cast, independent of the
@@ -963,7 +963,8 @@ case class JsonExists(
 
   // The path is a constant (the grammar makes it a string literal), so it is parsed once and shared
   // by `checkInputDataTypes` and `evaluator` rather than reparsed. `None` means it did not parse.
-  @transient private lazy val parsedPath: Option[Seq[PathInstruction]] = JsonPathParser.parse(path)
+  @transient private lazy val parsedPath: Option[Seq[PathInstruction]] =
+    JsonPathParser.parseSqlJsonPath(path)
 
   override def checkInputDataTypes(): TypeCheckResult = {
     val inputCheck = super.checkInputDataTypes()
@@ -1154,7 +1155,7 @@ case class JsonQuery(
   // Path parsed once (the grammar makes it a string literal). `checkInputDataTypes` guarantees it
   // parses and is wildcard-free, so the evaluator is only built for a valid path.
   @transient private lazy val evaluator: JsonTableEvaluator =
-    JsonTableEvaluator(JsonPathParser.parse(path).getOrElse(Nil), explodeRoot = false)
+    JsonTableEvaluator(JsonPathParser.parseSqlJsonPath(path).getOrElse(Nil), explodeRoot = false)
 
   // Handle the ON EMPTY / ON ERROR case per the configured behavior.
   private def onEmptyResult(): Any = behaviorResult(onEmpty, isEmpty = true)

@@ -59,6 +59,14 @@ class JsonFunctionsSuite extends SharedSparkSession {
       Row("fang", "5"))
   }
 
+  test("SPARK-62749: get_json_object keeps the double quotes of `.\"name\"` in the name") {
+    // Unlike the SQL/JSON path functions, `get_json_object` does not take quoted member names.
+    val df = Seq("""{"a b":1,"\"a b\"":2}""").toDF("j")
+    checkAnswer(
+      df.selectExpr("get_json_object(j, '$.\"a b\"')", "get_json_object(j, '$[\\'a b\\']')"),
+      Row("2", "1"))
+  }
+
   val tuples: Seq[(String, String)] =
     ("1", """{"f1": "value1", "f2": "value2", "f3": 3, "f5": 5.23}""") ::
     ("2", """{"f1": "value12", "f3": "value3", "f2": 2, "f4": 4.01}""") ::

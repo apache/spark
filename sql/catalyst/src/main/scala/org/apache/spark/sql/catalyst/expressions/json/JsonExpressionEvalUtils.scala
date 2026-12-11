@@ -79,6 +79,41 @@ object JsonPathParser extends RegexParsers {
   def wildcard: Parser[List[PathInstruction]] =
     (".*" | "['*']") ^^^ List(Wildcard)
 
+  // parse `."name"`, `.name` or `['name']` child expressions of a SQL/JSON path. The quoted name is
+  // a JSON string literal, so it may hold any character (a `.` or a `[` included) and escapes. A
+  // `.name` cannot start with a double quote, so a quoted name that is not a valid JSON string
+  // literal, such as `."a`, fails to parse rather than naming the member `"a`.
+  def sqlJsonNamed: Parser[List[PathInstruction]] =
+    for {
+      name <- '.' ~> (quotedName | "[^\\.\\[\"][^\\.\\[]*".r) | "['" ~> "[^\\']+".r <~ "']"
+    } yield {
+      Key :: Named(name) :: Nil
+    }
+
+  // parse a JSON string literal such as `"first name"` into the string it denotes
+  private def quotedName: Parser[String] =
+    "\"(?:[^\"\\\\]|\\\\.)*\"".r >> { literal =>
+      parseJsonString(literal).map(success(_)).getOrElse(failure("invalid quoted member name"))
+    }
+
+  // Strict JSON, unlike `SharedFactory`, which allows unescaped control characters.
+  private lazy val quotedNameFactory = new JsonFactory()
+
+  private def parseJsonString(literal: String): Option[String] = {
+    try {
+      Utils.tryWithResource(quotedNameFactory.createParser(literal)) { parser =>
+        if (parser.nextToken() == JsonToken.VALUE_STRING) {
+          val name = parser.getText
+          if (parser.nextToken() == null) Some(name) else None
+        } else {
+          None
+        }
+      }
+    } catch {
+      case _: JsonProcessingException => None
+    }
+  }
+
   def node: Parser[List[PathInstruction]] =
     wildcard |
       named |
@@ -98,12 +133,32 @@ object JsonPathParser extends RegexParsers {
     }
   }
 
+  val sqlJsonExpression: Parser[List[PathInstruction]] = {
+    phrase(root ~> rep(wildcard | sqlJsonNamed | subscript) ^^ (x => x.flatten))
+  }
+
   /**
-   * Returns `Some(true)` if the path parses and contains a wildcard, `Some(false)` if it parses
-   * without a wildcard, and `None` if it does not parse. Used by `JSON_TABLE` to validate that
-   * column and (container) row paths are simple, wildcard-free paths.
+   * Parses the path of a SQL/JSON function (`JSON_TABLE`, `JSON_VALUE`, `JSON_QUERY` and
+   * `JSON_EXISTS`). It takes the syntax of [[parse]] plus the quoted member name `."name"`, which
+   * [[parse]] (the syntax of `get_json_object`) reads as a member whose name holds the quotes.
    */
-  def hasWildcard(str: String): Option[Boolean] = parse(str).map(_.contains(Wildcard))
+  def parseSqlJsonPath(str: String): Option[List[PathInstruction]] = {
+    this.parseAll(sqlJsonExpression, str) match {
+      case Success(result, _) =>
+        Some(result)
+
+      case _ =>
+        None
+    }
+  }
+
+  /**
+   * Returns `Some(true)` if the SQL/JSON path parses and contains a wildcard, `Some(false)` if it
+   * parses without a wildcard, and `None` if it does not parse. Used by `JSON_TABLE` to validate
+   * that column and (container) row paths are simple, wildcard-free paths.
+   */
+  def hasWildcard(str: String): Option[Boolean] =
+    parseSqlJsonPath(str).map(_.contains(Wildcard))
 }
 
 private[this] object SharedFactory {
