@@ -44,6 +44,8 @@ trait CSVArchiveReadBase extends ArchiveReadSuiteBase {
   override protected def readSchema: String = "id INT, name STRING"
 
   override protected def supportsDecompressionCodec: Boolean = true
+  override protected def multiLineInferenceOptions: Option[Map[String, String]] =
+    Some(Map("multiLine" -> "true"))
 
   override protected def inferenceOptions: Map[String, String] = Map("inferSchema" -> "true")
 

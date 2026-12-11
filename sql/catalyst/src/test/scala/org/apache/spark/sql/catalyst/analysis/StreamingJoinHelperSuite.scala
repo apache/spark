@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Attribute, AttributeReference, AttributeSet, Between, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
 import org.apache.spark.sql.catalyst.expressions.{ToUnixTimestamp, UnixMicros, UnixMillis}
 import org.apache.spark.sql.catalyst.expressions.{UnixSeconds, UnixTimestamp}
 import org.apache.spark.sql.catalyst.optimizer.SimpleTestOptimizer
@@ -52,6 +52,123 @@ class StreamingJoinHelperSuite extends AnalysisTest {
           seesThroughUnixTimeFunctions = false) === expected)
       }
     }
+  }
+
+  test("SPARK-62622: no state cutoff from a comparison that repeats a column") {
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    val left = leftTime.cast(LongType)
+    val right = rightTime.cast(LongType)
+    // A watermark in late November 2026, in milliseconds.
+    val watermark = 1796000000000L
+
+    val cases = Seq(
+      // Solved by the coefficient, these would give cutoffs in 1998, 2083 and 2026.
+      (left + left > right, None),
+      (left > right + right, None),
+      (left + left > right + right + 10, None),
+      // The same bound as the last one, with each column once.
+      (left > right + 5, Some(1796000005000L)))
+    cases.foreach { case (condition, expected) =>
+      withClue(condition.sql) {
+        assert(StreamingJoinHelper.getStateValueWatermark(
+          AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
+          Some(condition), Some(watermark), inexactTermsAsExact = true,
+          seesThroughUnixTimeFunctions = false) === expected)
+      }
+    }
+  }
+
+  test("SPARK-62622: find a comparison that repeats a column") {
+    val leftKey = AttributeReference("leftKey", IntegerType)()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val rightKey = AttributeReference("rightKey", IntegerType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    val left = leftTime.cast(LongType)
+    val right = rightTime.cast(LongType)
+    def find(
+        condition: Expression,
+        other: AttributeSet = AttributeSet(Seq(rightKey, rightTime)))
+        : Option[(Expression, Attribute)] =
+      StreamingJoinHelper.findComparisonWithRepeatedColumn(
+        AttributeSet(Seq(leftKey, leftTime)), other, Some(condition),
+        seesThroughUnixTimeFunctions = true)
+
+    val repeatedLeft = left + left > right
+    val repeatedRight = left > right + right
+    assert(find(leftKey === rightKey && repeatedLeft) === Some((repeatedLeft, leftTime)))
+    assert(find(repeatedRight && leftKey === rightKey) === Some((repeatedRight, rightTime)))
+    assert(find(left > right + 5 && repeatedLeft) === Some((repeatedLeft, leftTime)))
+    // Each half of BETWEEN uses each column once.
+    assert(find(Between(left, right, right + 10)) === None)
+    assert(find(Between(left + left, right, right + 10)).map(_._2) === Some(leftTime))
+    // Each column once, only one input, or no watermark on the other input.
+    assert(find(left > right + 5) === None)
+    assert(find(left + left > 100) === None)
+    assert(find(repeatedLeft, AttributeSet(Seq(rightKey, rightTime.withMetadata(
+      new MetadataBuilder().build())))) === None)
+    // The search skips these, so the join keeps the generic error: they bound leftTime only from
+    // above (for the BETWEEN, in its repeated half), give leftTime terms of both signs, put the
+    // watermark on the greater side, where the solver's cutoff would fall as the watermark rises,
+    // compare with a column other than the watermark, or have a term that the solver cannot read
+    // or evaluate.
+    assert(find(left + left < right + 10) === None)
+    val between = Between(right, left + left - 10, 100)
+    assert(find(between) === None)
+    assert(StreamingJoinHelper.getStateValueWatermark(
+      AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
+      Some(between), Some(1000000L), inexactTermsAsExact = false,
+      seesThroughUnixTimeFunctions = true) === None)
+    assert(find(left + left - left > right) === None)
+    assert(find(left + left + right > 100) === None)
+    assert(find(left + left > rightKey + 10) === None)
+    assert(find(Abs(left - right) < left + left) === None)
+    // A literal that the solver cannot read under a cast to a number.
+    assert(find(left + left > right + Literal("10").cast(LongType)) === None)
+    assert(find(left + left > right + Literal(null).cast(LongType)) === None)
+    // Two watermarked columns of the other input.
+    val rightTime2 = AttributeReference("rightTime2", TimestampType, metadata = metadata)()
+    assert(find(left + left > right + rightTime2.cast(LongType),
+      AttributeSet(Seq(rightTime, rightTime2))) === None)
+    // The search reports a comparison exactly when its form with each column once gets a cutoff.
+    val timestamp = Literal.create(1767225600000000L, TimestampType).cast(LongType)
+    Seq(
+      (left + left > right + timestamp, left > right + timestamp),
+      (left + left > right + 10, left > right + 10),
+      (left + left < right + 10, left < right + 10)).foreach { case (repeated, once) =>
+      withClue(repeated.sql) {
+        assert(find(repeated).isDefined === StreamingJoinHelper.getStateValueWatermark(
+          AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
+          Some(once), Some(1000000L), inexactTermsAsExact = false,
+          seesThroughUnixTimeFunctions = true).isDefined)
+      }
+    }
+    // Each comparison operator, and each half of BETWEEN.
+    Seq(left + left >= right, right + 10 < left + left, right + 10 <= left + left).foreach { c =>
+      assert(find(c) === Some((c, leftTime)), c.sql)
+    }
+    assert(find(left + left <= right + 10) === None)
+    val upperHalf = Between(right, left - 100, left + left)
+    assert(find(upperHalf) === Some((upperHalf, leftTime)))
+    // The first repeated column, reading the smaller side before the greater one.
+    val bothRepeated = left + left > right + right + 10
+    assert(find(bothRepeated) === Some((bothRepeated, rightTime)))
+    // Through a unix time function, the search follows the solver's rules for them: without
+    // them, as for a checkpoint written before they existed, the terms are not read at all.
+    val throughUnixSeconds =
+      UnixSeconds(leftTime) + UnixSeconds(leftTime) > UnixSeconds(rightTime) + 10
+    Seq(true -> Some((throughUnixSeconds, leftTime)), false -> None).foreach {
+      case (seesThrough, expected) =>
+        assert(StreamingJoinHelper.findComparisonWithRepeatedColumn(
+          AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
+          Some(throughUnixSeconds), seesThrough) === expected, s"seesThrough=$seesThrough")
+    }
+    // The first comparison that writing each column once makes give a cutoff.
+    val boundedFromBelow = left + left > right + 10
+    assert(find(left + left < right + 100 && boundedFromBelow) ===
+      Some((boundedFromBelow, leftTime)))
   }
 
   test("find casts of event times to types other than TIMESTAMP") {
@@ -108,6 +225,50 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(!hasCalendarInterval(bound(calendar(0, 0, MICROS_PER_DAY))))
     assert(!hasCalendarInterval(rightTime <= TimestampAdd("HOUR", Literal(25), leftTime)))
     assert(!hasCalendarInterval(rightTime >= leftTime))
+  }
+
+  test("SPARK-62839: the least and the most by which adding one constant moves a time") {
+    val time = AttributeReference("time", TimestampType)()
+    val quantity = AttributeReference("quantity", LongType)()
+    val hour = 3600L * 1000000L
+    def dayTime(micros: Long, zone: Option[String] = Some("America/Los_Angeles")): Expression =
+      TimestampAddInterval(time, Literal(micros, DayTimeIntervalType()), zone)
+    def calendar(months: Int, days: Int, micros: Long, zone: String): Expression =
+      TimestampAddInterval(time,
+        Literal(new CalendarInterval(months, days, micros), CalendarIntervalType), Some(zone))
+    import StreamingJoinHelper.constantTimeShiftMicros
+
+    // Exact lengths.
+    assert(constantTimeShiftMicros(dayTime(1000000L)) === Some((1000000L, 1000000L)))
+    assert(constantTimeShiftMicros(dayTime(-2 * hour)) === Some((-2 * hour, -2 * hour)))
+    assert(constantTimeShiftMicros(dayTime(MICROS_PER_DAY, Some("UTC"))) ===
+      Some((MICROS_PER_DAY, MICROS_PER_DAY)))
+    assert(constantTimeShiftMicros(calendar(0, 0, 1000000L, "America/Los_Angeles")) ===
+      Some((1000000L, 1000000L)))
+    assert(constantTimeShiftMicros(TimestampAdd("minute", Literal(2L), time)) ===
+      Some((120000000L, 120000000L)))
+    // Whole days in a zone whose offset changes, give or take its range of UTC offsets.
+    assert(constantTimeShiftMicros(dayTime(MICROS_PER_DAY)) ===
+      Some((MICROS_PER_DAY - hour, MICROS_PER_DAY + hour)))
+    assert(constantTimeShiftMicros(dayTime(36 * hour)) === Some((35 * hour, 37 * hour)))
+    assert(constantTimeShiftMicros(calendar(0, 1, hour, "America/Los_Angeles")) ===
+      Some((MICROS_PER_DAY, MICROS_PER_DAY + 2 * hour)))
+    // A zone that cannot be resolved counts as having every offset from -18 to +18 hours.
+    assert(constantTimeShiftMicros(dayTime(MICROS_PER_DAY, None)) ===
+      Some((MICROS_PER_DAY - 36 * hour, MICROS_PER_DAY + 36 * hour)))
+    // Not known: months, TIMESTAMPADD in DAY or a longer unit, a constant whose value is not
+    // known, and a shift beyond the range of microseconds.
+    assert(constantTimeShiftMicros(calendar(1, 0, 0L, "UTC")).isEmpty)
+    assert(constantTimeShiftMicros(
+      TimestampAddYMInterval(time, Literal(1, YearMonthIntervalType()))).isEmpty)
+    assert(constantTimeShiftMicros(TimestampAdd("DAY", Literal(1L), time)).isEmpty)
+    assert(constantTimeShiftMicros(TimestampAdd("HOUR", quantity, time)).isEmpty)
+    assert(constantTimeShiftMicros(TimestampAdd("HOUR", Literal(Long.MaxValue), time)).isEmpty)
+    assert(constantTimeShiftMicros(dayTime(Long.MaxValue)).isEmpty)
+    assert(constantTimeShiftMicros(time).isEmpty)
+    // A TIMESTAMPADD in a unit up to HOUR adds an exact length whatever its quantity, so it is
+    // not a calendar interval even when its quantity is not known.
+    assert(!StreamingJoinHelper.hasCalendarInterval(TimestampAdd("HOUR", quantity, time)))
   }
 
   test("V4 range scan offsets come only from comparisons that give exact offsets") {

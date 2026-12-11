@@ -18,9 +18,11 @@
 package org.apache.spark.sql.execution.datasources
 
 import java.io.File
+import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 
-import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -248,11 +250,77 @@ trait BinaryFileArchiveReadBase extends QueryTest with SharedSparkSession {
 class BinaryFileTarArchiveReadSuite extends BinaryFileArchiveReadBase with TarArchiveTestUtils {
 
   override protected def corruptArchiveExtension: String = "tar.gz"
+
+  /**
+   * Writes a `.tar` whose only entry, `sparse.bin`, is an old GNU sparse file (type 'S'): a
+   * 1020-byte hole followed by the 4 bytes `tail`, the only bytes stored in the archive. So the
+   * header's size is 4 while the entry reads as 1024 bytes.
+   */
+  private def writeSparseTar(dest: File): Unit = {
+    val tar = new Array[Byte](10240)
+    def put(offset: Int, s: String): Unit =
+      s.getBytes(StandardCharsets.US_ASCII).copyToArray(tar, offset)
+    put(0, "sparse.bin")
+    put(124, "%011o".format(4)) // size
+    put(156, "S")
+    put(257, "ustar  ") // old GNU magic
+    put(386, "%011o".format(1020)) // offset of the stored block
+    put(398, "%011o".format(4)) // length of the stored block
+    put(483, "%011o".format(1024)) // real size
+    put(148, " " * 8) // the checksum is computed with its own field as spaces
+    put(148, "%06o".format(tar.take(512).map(_ & 0xff).sum))
+    put(512, "tail")
+    Files.write(dest.toPath, tar)
+  }
+
+  test("SPARK-62728: wholeFile=false uses a sparse tar entry's real size " +
+    "for length and maxLength") {
+    withTempDir { dir =>
+      val archive = new File(dir, "archive.tar")
+      writeSparseTar(archive)
+      val df = spark.read.format("binaryFile").option("wholeFile", "false")
+        .load(archive.getCanonicalPath)
+      val content = new Array[Byte](1020) ++ "tail".getBytes(StandardCharsets.US_ASCII)
+      checkAnswer(df.select("length", "content"), Row(1024L, content))
+      withSQLConf(SQLConf.SOURCES_BINARY_FILE_MAX_LENGTH.key -> "512") {
+        val e = intercept[SparkException](df.select("content").collect())
+        checkErrorMatchPVals(
+          exception = e.getCause.asInstanceOf[SparkException],
+          condition = "_LEGACY_ERROR_TEMP_2076",
+          parameters = Map(
+            "path" -> ".*/archive\\.tar!/sparse\\.bin", "len" -> "1024", "maxLength" -> "512"))
+      }
+    }
+  }
 }
 
 class BinaryFileZipArchiveReadSuite extends BinaryFileArchiveReadBase with ZipArchiveTestUtils {
 
   override protected def corruptArchiveExtension: String = "zip"
+
+  test("SPARK-62728: wholeFile=false fails a zip entry that inflates past its declared size") {
+    withTempDir { dir =>
+      val archive = new File(dir, "archive.zip")
+      writeArchive(archive, Seq("big.bin" -> ("x" * 100).getBytes(StandardCharsets.UTF_8)))
+      // Understate the entry's size in the central directory as 10: the end of central directory
+      // record (the last 22 bytes) holds the central directory's offset at 16, and the entry's
+      // header there (signature 0x02014b50) holds the uncompressed size at 24.
+      val zip = ByteBuffer.wrap(Files.readAllBytes(archive.toPath)).order(ByteOrder.LITTLE_ENDIAN)
+      val centralDirectory = zip.getInt(zip.limit() - 22 + 16)
+      assert(zip.getInt(centralDirectory) == 0x02014b50)
+      zip.putInt(centralDirectory + 24, 10)
+      Files.write(archive.toPath, zip.array())
+
+      val df = spark.read.format("binaryFile").option("wholeFile", "false")
+        .load(archive.getCanonicalPath)
+      checkAnswer(df.select("length"), Row(10L))
+      val e = intercept[SparkException](df.select("content").collect())
+      checkErrorMatchPVals(
+        exception = e.getCause.asInstanceOf[SparkRuntimeException],
+        condition = "ARCHIVE_ENTRY_SIZE_MISMATCH",
+        parameters = Map("path" -> ".*/archive\\.zip!/big\\.bin", "size" -> "10"))
+    }
+  }
 }
 
 class BinaryFileSevenZArchiveReadSuite

@@ -70,7 +70,7 @@ class FileSourceOptions(
    * Whether the data source may read archive files (tar, zip, 7z) as the entries they contain.
    * Gated by [[SQLConf.ARCHIVE_FORMAT_READER_ENABLED]] and resolved at construction (on the driver,
    * where SQLConf is instantiated) so the value is stable once the options are serialized to
-   * executors.
+   * executors. Only V1 file sources honor this; DSv2 file scans cannot read archives.
    */
   val archiveFormatEnabled: Boolean = SQLConf.get.getConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED)
 

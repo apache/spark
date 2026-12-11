@@ -50,12 +50,12 @@ import org.apache.spark.util.ArrayImplicits._
  *                             the last of `output`, see `StorageFilterPlanning.checkedColumn`.
  * @param perPartitionBloomFilter A per-partition runtime bloom filter the readers get as a storage
  *                                filter, see [[PerPartitionBloomFilter]]. The readers of each split
- *                                get it with the bloom filters of the partitions of
- *                                `bloomFilterAggregate` that report the split's partition key, ORed
- *                                into one. They get it ANDed with `storageFilters`. A split with no
- *                                bloom filter is not read, unless the partition keys cannot be
- *                                matched, see `perPartitionBloomFilterRDD`. The join above implies
- *                                the check, so nothing above the scan checks it.
+ *                                get it once for each bloom filter of the partitions of
+ *                                `bloomFilterAggregate` that report the split's partition key, with
+ *                                the copies ORed. They get it ANDed with `storageFilters`. A split
+ *                                with no bloom filter is not read, unless the partition keys cannot
+ *                                be matched, see `perPartitionBloomFilterRDD`. The join above
+ *                                implies the check, so nothing above the scan checks it.
  * @param bloomFilterAggregate The aggregate of the creation side of `perPartitionBloomFilter`, with
  *                             a bloom filter for each group of its partition transform. The only
  *                             child of the scan, set only with `perPartitionBloomFilter`.
@@ -97,9 +97,9 @@ case class BatchScanExec(
   // The width of what the readers return when they append the checked column.
   private def checkedOutputWidth: Option[Int] = Option.when(appendsCheckedColumn)(output.length)
 
-  // What this node plans from `scan`, see [[PlannedScan]]. `makeCopy`, `clone`, `withNewChildren`
-  // and `withoutPerPartitionBloomFilter` hand it over to a copy over the same `Scan`. Any other
-  // new node plans its own, including one the case-class `copy` makes.
+  // What this node plans from `scan`, see [[PlannedScan]]. `makeCopy`, `clone`, `withNewChildren`,
+  // `withoutPerPartitionBloomFilter` and `doCanonicalize` hand it over to a copy over the same
+  // `Scan`. Any other new node plans its own, including one the case-class `copy` makes.
   @transient private var plannedScan: PlannedScan =
     if (scan == null) null else new PlannedScan(scan)
 
@@ -209,8 +209,8 @@ case class BatchScanExec(
             sparkContext, filteredPartitions, readerFactory, supportsColumnar, customMetrics,
             checkedOutputWidth, aggregate.execute(), bloomPartitions,
             aggregate.output.indexWhere(_.exprId == filter.bloomFilter.exprId),
-            (storageFilterCondition.toSeq :+ filter.check).reduce(And),
-            filter.bloomFilter, scanOutput, longMetric("numSkippedSplits")))
+            storageFilterCondition, filter.check, filter.bloomFilter, scanOutput,
+            longMetric("numSkippedSplits")))
         case _ if filteredPartitions.isEmpty => None
         case _ =>
           logWarning("Reading a scan without its per-partition bloom filters, since the " +
@@ -224,12 +224,11 @@ case class BatchScanExec(
   /** This scan without its per-partition bloom filter, over the partitions this one planned. */
   private[execution] def withoutPerPartitionBloomFilter: BatchScanExec =
     sharePlanning(copy(perPartitionBloomFilter = None, bloomFilterAggregate = None))
-      .asInstanceOf[BatchScanExec]
 
   // `TreeNode.clone` does not go through `makeCopy`.
   override def clone(): SparkPlan = sharePlanning(super.clone())
 
-  private def sharePlanning(node: SparkPlan): SparkPlan = {
+  private def sharePlanning[T <: SparkPlan](node: T): T = {
     node match {
       case c: BatchScanExec if c.scan eq scan => c.plannedScan = plannedScan
       case _ =>
@@ -238,7 +237,7 @@ case class BatchScanExec(
   }
 
   override def doCanonicalize(): BatchScanExec = {
-    this.copy(
+    sharePlanning(this.copy(
       output = output.map(QueryPlan.normalizeExpressions(_, output)),
       runtimeFilters = QueryPlan.normalizePredicates(
         runtimeFilters.filterNot(_ == DynamicPruningExpression(Literal.TrueLiteral)),
@@ -252,7 +251,7 @@ case class BatchScanExec(
         case (filter, aggregate) => filter.copy(
           check = QueryPlan.normalizeExpressions(filter.check, aggregate.output ++ output))
       },
-      bloomFilterAggregate = bloomFilterAggregate.map(_.canonicalized))
+      bloomFilterAggregate = bloomFilterAggregate.map(_.canonicalized)))
   }
 
   override def simpleString(maxFields: Int): String = {
@@ -306,12 +305,12 @@ case class PerPartitionBloomFilter(check: Expression, sizing: PerPartitionSizing
 /**
  * A `Scan`, with the `Batch` and the input partitions a [[BatchScanExec]] plans from it once, when
  * a node first asks for them. The node hands it over to the copies that `makeCopy`, `clone`,
- * `withNewChildren` and `withoutPerPartitionBloomFilter` make of it, so they read the partitions
- * the first node planned, with a reader factory from the `Batch` that planned them. The partitions
- * have to be the planned ones, because the `Scan` can be shared with another node whose runtime
- * filter prunes it first, e.g. the build side of a DPP subquery (SPARK-60752). A runtime filter
- * replans them, through `planInputPartitionsWithRuntimeFilters` or from a new `Batch` after a
- * pushed `filter`, but keeps the planned `Batch`'s reader factory.
+ * `withNewChildren`, `withoutPerPartitionBloomFilter` and `doCanonicalize` make of it, so they
+ * read the partitions and `Batch` the first node planned, with a reader factory from that `Batch`.
+ * The partitions have to be the planned ones, because the `Scan` can be shared with another node
+ * whose runtime filter prunes it first, e.g. the build side of a DPP subquery (SPARK-60752). A
+ * runtime filter replans them, through `planInputPartitionsWithRuntimeFilters` or from a new
+ * `Batch` after a pushed `filter`, but keeps the planned `Batch`'s reader factory.
  *
  * A rule that rebuilds a node over the same `Scan` keeps the planned partitions through
  * `makeCopy`, e.g. with `transformExpressions`. A case-class `copy` made elsewhere plans them
