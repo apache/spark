@@ -132,6 +132,12 @@
     ],
     "sqlState" : "42846"
   },
+  "ARCHIVE_ENTRY_SIZE_MISMATCH" : {
+    "message" : [
+      "The archive entry <path> does not have the <size> bytes that its archive declares for it. The archive may be corrupted."
+    ],
+    "sqlState" : "KD003"
+  },
   "ARITHMETIC_OVERFLOW" : {
     "message" : [
       "<message>.<alternative> If necessary set <config> to \"false\" to bypass this error."
@@ -3518,6 +3524,12 @@
   "GRAPH_RESERVED_COLUMN_NAME" : {
     "message" : [
       "The <dataFrameKind> DataFrame has the column <columnName>, but <operation> uses this name for an internal column. Rename the column. Reserved names: <reservedNames>."
+    ],
+    "sqlState" : "42711"
+  },
+  "GRAPH_RESERVED_NEW_COLUMN_NAME" : {
+    "message" : [
+      "<operation> cannot add the column <columnName>, because it uses this name for an internal column. Rename the column. Reserved names: <reservedNames>."
     ],
     "sqlState" : "42711"
   },
