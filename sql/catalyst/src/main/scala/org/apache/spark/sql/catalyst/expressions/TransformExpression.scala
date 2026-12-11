@@ -268,7 +268,7 @@ case class TransformExpression(
    * direction: both are instances of [[ReducibleFunction]], their arguments line up, both sides
    * have an identity, no literal parameter is null or of a complex type, and a reducer in one
    * direction comes with an answer from the other. So it is false for a pair the connector could
-   * reduce but Spark does not trust. An exception from the connector other than
+   * reduce but Spark does not trust. An exception from a reducer overload other than
    * `UnsupportedOperationException` fails the query.
    *
    * @param other the transform expression to compare to
@@ -307,8 +307,11 @@ case class TransformExpression(
    * `inputTypes()` is not called for it, as master never called it on this path.
    */
   lazy val literalParamsMatchInputTypes: Boolean = literalChildren.isEmpty || {
-    val declaredTypes = function.inputTypes()
-    children.zipWithIndex.forall {
+    // Connector code, which master never called here: if it throws or returns null, the
+    // literals cannot be checked, so the generalized reducer is not asked, as when a literal's
+    // type differs.
+    val declaredTypes = TransformExpression.orElse(function.inputTypes(), null)
+    declaredTypes != null && children.zipWithIndex.forall {
       case (l: Literal, i) => i >= declaredTypes.length || l.dataType == declaredTypes(i)
       case _ => true
     }
@@ -365,7 +368,8 @@ case class TransformExpression(
    * asking the connector, so `isCompatible`, `reducersBothWays` and [[reducers]] agree on it.
    *
    * The planner asks for a pair more than once, so a connector must answer it the same way each
-   * time. An exception other than `UnsupportedOperationException` fails the query.
+   * time. An exception from a reducer overload other than `UnsupportedOperationException` fails
+   * the query; one from `inputTypes()` counts as a literal type that differs.
    */
   def pairReducers(other: TransformExpression)
       : (Option[Reducer[_, _]], Option[Reducer[_, _]]) = {
@@ -639,7 +643,8 @@ object TransformExpression extends Logging {
   /**
    * `value`, or `fallback` when it throws. `name()`, `inputTypes()` and a failure's message are
    * connector code, which can throw as the call did, e.g. a `NoClassDefFoundError` for a missing
-   * dependency. A log line or an error message must not fail planning.
+   * dependency. A log line or an error message must not fail planning, nor must reading the
+   * declared types to decide which reducer overload to ask.
    */
   private[sql] def orElse[T](value: => T, fallback: => T): T =
     try value catch { case NonFatal(_) | _: LinkageError => fallback }
@@ -751,7 +756,8 @@ object TransformExpression extends Logging {
    */
   private def logLiteralTypesDiffer(function: BoundFunction): Unit = {
     def line: MessageWithContext = log"The " + transformLabel(function) + log" declares other " +
-      log"input types than the transform's literal parameters have, so Spark does not offer them " +
+      log"input types than the transform's literal parameters have, or its input types cannot " +
+      log"be read, so Spark does not offer them " +
       log"to reducer(Literal[], ReducibleFunction, Literal[]); treating as not reducible."
     logOnce(s"literalTypes:${function.getClass.getName}", log.isWarnEnabled)(logWarning(line))
     logDebug(line)

@@ -81,7 +81,8 @@ public interface ReducibleFunction<I, O> {
    * alone or nested: Spark's literal equality does not tell {@code 0.0} from {@code -0.0}, so it
    * cannot tell such transforms apart, and a scan partitioned by one reports no partitioning. Nor
    * does it call it when a literal's type differs from the one the function declares at its
-   * position in {@code inputTypes()}; it then treats this method as not implemented, see the
+   * position in {@code inputTypes()}, or, for a transform with a literal parameter, when
+   * {@code inputTypes()} cannot be read; it then treats this method as not implemented, see the
    * dispatch order below. A literal past the declared arity has no declared type, so it is passed
    * as it is.
    * <p>
@@ -135,7 +136,7 @@ public interface ReducibleFunction<I, O> {
    * This method is for the bucket function. Spark offers it only a pair of transforms both resolved
    * from a {@code bucket(n, col)} transform, a sorted bucket with no sort columns included, and
    * only when the generalized overload is not implemented, or was not asked because a count's type
-   * differs from the one the function declares.
+   * differs from the one the function declares or {@code inputTypes()} cannot be read.
    *
    * If this bucket function is 'reducible' on another bucket function,
    * return the {@link Reducer} function.

@@ -3045,6 +3045,8 @@ class KeyGroupedPartitioningSuite
         }
         withSQLConf(
             SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
             SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
               ("org.apache.spark.sql.catalyst.optimizer.PushPredicateThroughJoin," +
                 "org.apache.spark.sql.catalyst.optimizer.PushDownPredicates")) {
@@ -3055,6 +3057,10 @@ class KeyGroupedPartitioningSuite
                |    MATCH_CONDITION (i.arrive_time >= p.time) ON i.id = 1) x
                |JOIN testcat.ns.b4 b ON x.id = b.id""".stripMargin)
           checkAnswer(reduced, Seq(Row(1, "aa", 42.0, "x"), Row(1, "ab", 19.5, "x")))
+          // The as-of side is laid out on the literal, as on master, so one shuffle remains.
+          assert(collect(stripAQEPlan(reduced.queryExecution.executedPlan)) {
+            case s: ShuffleExchangeLike => s
+          }.size == 1, reduced.queryExecution.executedPlan)
         }
       }
     }
@@ -10453,6 +10459,28 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-50593: a reducing join does not need the connector's input types") {
+    // Master never read `inputTypes()` for a bucket pair. A function whose `inputTypes()` cannot
+    // be read is not asked the generalized overload, and its deprecated one still reduces.
+    withFunction(UnboundThrowingInputTypesBucketFunction) {
+      val ids = (0 until 12).map(i => s"($i, 'v$i', CAST('2022-01-01' AS timestamp))")
+      createTable("it4", columns, Array(bucket(4, "id")))
+      sql(s"INSERT INTO testcat.ns.it4 VALUES ${ids.mkString(", ")}")
+      createTable("it2", columns, Array(bucket(2, "id")))
+      sql(s"INSERT INTO testcat.ns.it2 VALUES ${ids.mkString(", ")}")
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          withReducingJoinConfs {
+            val df = sql(s"${selectWithMergeJoinHint("it4", "it2")} it4.id " +
+              "FROM testcat.ns.it4 JOIN testcat.ns.it2 ON it4.id = it2.id")
+            checkAnswer(df, (0 until 12).map(i => Row(i)))
+            assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty, s"AQE $aqe")
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-50593: a direction that implements no reducer leaves the pair unreduced") {
     // UnimplementedDirectionBucketFunction reduces bucket(12) onto bucket(8) by gcd 4 from the
     // finer side, and the coarser side does not implement a reducer. A gcd reducer is two-sided,
@@ -10637,9 +10665,9 @@ class KeyGroupedPartitioningSuite
 
   test("SPARK-50593: a transform with no literal parameter does not ask the connector for its " +
       "input types") {
-    // The literal-type check has nothing to compare for `days`-like transforms, so it must not call
-    // inputTypes(): a connector whose inputTypes() fails would otherwise fail a query that master
-    // reduced, as it never called inputTypes() here.
+    // The literal-type check has nothing to compare for `days`-like transforms, so it does not call
+    // inputTypes(), which master never called here: a connector whose inputTypes() fails would
+    // otherwise be read as declaring other types, and lose the reduce master gave it.
     val noInputTypes = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
       override def inputTypes(): Array[DataType] = throw new IllegalStateException("inputTypes")
       override def resultType(): DataType = IntegerType

@@ -302,6 +302,37 @@ object UnboundThrowingNameBucketFunction extends UnboundFunction {
   override def name(): String = "bucket"
 }
 
+/**
+ * A bucket function whose `inputTypes()` fails. It reduces by gcd through the deprecated overload,
+ * and fails if Spark asks the generalized one, which it must not without readable input types.
+ */
+object ThrowingInputTypesBucketFunction extends ScalarFunction[Int]
+    with ReducibleFunction[Int, Int] {
+  override def inputTypes(): Array[DataType] = throw new IllegalStateException("inputTypes")
+  override def resultType(): DataType = IntegerType
+  override def name(): String = "bucket"
+  override def canonicalName(): String = name()
+  override def toString: String = name()
+  override def produceResult(input: InternalRow): Int =
+    Math.floorMod(input.getLong(1), input.getInt(0))
+  override def reducer(
+      thisNumBuckets: Int,
+      otherFunc: ReducibleFunction[_, _],
+      otherNumBuckets: Int): Reducer[Int, Int] =
+    if (otherFunc eq this) BucketFunction.gcdReducer(thisNumBuckets, otherNumBuckets) else null
+  override def reducer(
+      thisParams: Array[Literal[_]],
+      otherFunc: ReducibleFunction[_, _],
+      otherParams: Array[Literal[_]]): Reducer[Int, Int] =
+    throw new IllegalStateException("the generalized overload was asked")
+}
+
+object UnboundThrowingInputTypesBucketFunction extends UnboundFunction {
+  override def bind(inputType: StructType): BoundFunction = ThrowingInputTypesBucketFunction
+  override def description(): String = name()
+  override def name(): String = "bucket"
+}
+
 // the result should be consistent with BucketTransform defined at InMemoryBaseTable.scala
 object BucketFunction extends ScalarFunction[Int] with ReducibleFunction[Int, Int] {
   override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
