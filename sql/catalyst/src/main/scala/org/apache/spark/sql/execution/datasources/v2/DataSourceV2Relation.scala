@@ -242,12 +242,12 @@ object ExternalLookupRelations {
  *                               rows in the scan across different partitions
  * @param ordering if set, the ordering provided by the scan
  * @param pushedFilters Catalyst expressions for filters that were fully pushed to the data source
- *                      and do not appear as post-scan filters. These reference the relation's
- *                      (pre-pruning) output, so they may reference columns pruned out of `output`
- *                      (e.g. an unselected partition column the source enforces internally). This
- *                      complete set is what lets `PlanMerger` soundly compare and re-enforce a
- *                      scan's filters when fusing two scans via a Spark-side scan merge
- *                      (`TableCapability.SCAN_MERGING`).
+ *                      and are neither post-scan filters nor conjuncts of one. These reference
+ *                      the relation's (pre-pruning) output, so they may reference columns pruned
+ *                      out of `output` (e.g. an unselected partition column the source enforces
+ *                      internally). This complete set is what lets `PlanMerger` soundly compare
+ *                      and re-enforce a scan's filters when fusing two scans via a Spark-side scan
+ *                      merge (`TableCapability.SCAN_MERGING`).
  * @param inferredFilters Source-guaranteed Catalyst expressions inferred from pushed query
  *                        filters. Spark may add matching logical Filters for statistics adjustment,
  *                        which `DataSourceV2Strategy` does not evaluate after the scan.

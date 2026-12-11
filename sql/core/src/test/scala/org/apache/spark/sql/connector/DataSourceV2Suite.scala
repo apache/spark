@@ -1552,11 +1552,13 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("filters that the scan returns as one conjunction are not fully pushed") {
+  gridTest("filters that the scan returns as one conjunction are not fully pushed")(
+      Seq("Catalyst", "V1", "V2")) { filterApi =>
     withSQLConf(SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> "true") {
       // The scan evaluates no filter, and returns the filters of the query as one conjunction.
       val query = spark.read
         .format(classOf[ConjunctionReturningDataSourceV2].getName)
+        .option(ConjunctionReturningDataSourceV2.FILTER_API, filterApi)
         .load()
         .filter($"i" > 3 && $"i" < 9)
 
@@ -3112,30 +3114,59 @@ class OverlappingFilterDataSourceV2WithSparkPostPushdownAdjustments extends Test
 
 /**
  * A source that evaluates no filter and returns the filters that it is passed as one conjunction,
- * with a scan that leaves it to Spark to adjust statistics.
+ * with a scan that leaves it to Spark to adjust statistics. The option `filterApi` selects the
+ * interface that the filters are pushed with.
  */
 class ConjunctionReturningDataSourceV2 extends TestingV2Source {
 
   override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
     override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
-      new SimpleScanBuilder with SupportsPushDownCatalystFilters with SupportsReportStatistics {
-        override def pushFilters(filters: Seq[CatalystExpression]): Seq[CatalystExpression] =
-          filters.reduceOption(CatalystAnd).toSeq
+      options.get(ConjunctionReturningDataSourceV2.FILTER_API) match {
+        case "V1" =>
+          new ConjunctionReturningScanBuilder with SupportsPushDownFilters {
+            override def pushFilters(filters: Array[Filter]): Array[Filter] =
+              filters.reduceOption(org.apache.spark.sql.sources.And(_, _)).toArray
 
-        override def pushedFilters: Array[Predicate] = Array.empty
+            override def pushedFilters(): Array[Filter] = Array.empty
+          }
+        case "V2" =>
+          new ConjunctionReturningScanBuilder with SupportsPushDownV2Filters {
+            override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] =
+              predicates.reduceOption[Predicate] { (left, right) =>
+                new org.apache.spark.sql.connector.expressions.filter.And(left, right)
+              }.toArray
 
-        override def reflectsFullyPushedDownFilters(): Boolean = false
+            override def pushedPredicates(): Array[Predicate] = Array.empty
+          }
+        case _ =>
+          new ConjunctionReturningScanBuilder with SupportsPushDownCatalystFilters {
+            override def pushFilters(filters: Seq[CatalystExpression]): Seq[CatalystExpression] =
+              filters.reduceOption(CatalystAnd).toSeq
 
-        override def estimateStatistics(): Statistics = new Statistics {
-          override def sizeInBytes(): OptionalLong = OptionalLong.empty()
-          override def numRows(): OptionalLong = OptionalLong.of(10L)
-        }
-
-        override def planInputPartitions(): Array[InputPartition] =
-          Array(RangeInputPartition(0, 5), RangeInputPartition(5, 10))
+            override def pushedFilters: Array[Predicate] = Array.empty
+          }
       }
     }
   }
+}
+
+object ConjunctionReturningDataSourceV2 {
+  val FILTER_API: String = "filterApi"
+}
+
+/** A scan that reads every row and leaves it to Spark to adjust its statistics. */
+abstract class ConjunctionReturningScanBuilder
+  extends SimpleScanBuilder with SupportsReportStatistics {
+
+  override def reflectsFullyPushedDownFilters(): Boolean = false
+
+  override def estimateStatistics(): Statistics = new Statistics {
+    override def sizeInBytes(): OptionalLong = OptionalLong.empty()
+    override def numRows(): OptionalLong = OptionalLong.of(10L)
+  }
+
+  override def planInputPartitions(): Array[InputPartition] =
+    Array(RangeInputPartition(0, 5), RangeInputPartition(5, 10))
 }
 
 // Data source with a nested (struct) column to test ProjectionOverSchema remapping.
