@@ -22,6 +22,7 @@ import java.lang.Thread.UncaughtExceptionHandler
 import java.lang.management.ManagementFactory
 import java.net.{URI, URL, URLClassLoader}
 import java.nio.ByteBuffer
+import java.time.{Duration => JDuration}
 import java.util.{Locale, Properties}
 import java.util.concurrent._
 import java.util.concurrent.atomic.AtomicBoolean
@@ -151,7 +152,7 @@ private[spark] class IsolatedSessionState(
     val currentFiles: HashMap[String, Long],
     val currentJars: HashMap[String, Long],
     val currentArchives: HashMap[String, Long],
-    val replClassDirUri: Option[String]) extends Logging {
+    var replClassDirUri: Option[String]) extends Logging {
 
   // Reference count for the number of running tasks using this session.
   // Access is synchronized via `lock`.
@@ -391,7 +392,7 @@ private[spark] class Executor(
 
   val isolatedSessionCache: Cache[String, IsolatedSessionState] = CacheBuilder.newBuilder()
     .maximumSize(conf.get(EXECUTOR_ISOLATED_SESSION_CACHE_SIZE))
-    .expireAfterAccess(30, TimeUnit.MINUTES)
+    .expireAfterAccess(JDuration.ofMinutes(30))
     .removalListener(new RemovalListener[String, IsolatedSessionState]() {
       override def onRemoval(
           notification: RemovalNotification[String, IsolatedSessionState]): Unit = {
@@ -860,7 +861,8 @@ private[spark] class Executor(
           taskDescription.artifacts.files,
           taskDescription.artifacts.jars,
           taskDescription.artifacts.archives,
-          isolatedSession)
+          isolatedSession,
+          replClassDirUri = taskDescription.artifacts.state.flatMap(_.replClassDirUri))
         // Always reset the thread class loader to ensure if any updates, all threads (not only
         // the thread that updated the dependencies) can update to the new class loader.
         Thread.currentThread.setContextClassLoader(isolatedSession.replClassLoader)
@@ -1456,7 +1458,8 @@ private[spark] class Executor(
       newArchives: immutable.Map[String, Long],
       state: IsolatedSessionState,
       testStartLatch: Option[CountDownLatch] = None,
-      testEndLatch: Option[CountDownLatch] = None): Unit = {
+      testEndLatch: Option[CountDownLatch] = None,
+      replClassDirUri: Option[String] = None): Unit = {
     var renewClassLoader = false;
     lazy val hadoopConf = SparkHadoopUtil.get.newConfiguration(conf)
     updateDependenciesLock.lockInterruptibly()
@@ -1530,6 +1533,13 @@ private[spark] class Executor(
         // Recreate the class loader to ensure all classes are updated.
         state.urlClassLoader = createClassLoader(state.urlClassLoader.getURLs,
           useStub = true, isDefaultState(state.sessionUUID))
+        state.replClassLoader =
+          addReplClassLoaderIfNeeded(state.urlClassLoader, state.replClassDirUri, state.sessionUUID)
+      }
+      val globalReplUri = conf.getOption("spark.repl.class.uri")
+      if (replClassDirUri.isDefined && replClassDirUri != state.replClassDirUri &&
+          replClassDirUri != globalReplUri) {
+        state.replClassDirUri = replClassDirUri
         state.replClassLoader =
           addReplClassLoaderIfNeeded(state.urlClassLoader, state.replClassDirUri, state.sessionUUID)
       }

@@ -24,7 +24,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.analysis.ResolveWithCTE.checkIfSelfReferenceIsPlacedCorrectly
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, ListAgg, Measure}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, FileTypeDeduplicatingAggregates, ListAgg, Measure}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreeNode
@@ -509,6 +509,22 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           errorClass = "UNSUPPORTED_FEATURE.OVERWRITE_BY_SUBQUERY",
           messageParameters = Map.empty)
 
+      case i: InsertIntoSuppliedRelation
+          if i.replaceWhere.exists(_.exists(_.isInstanceOf[SubqueryExpression])) =>
+        i.replaceWhere.get.failAnalysis(
+          errorClass = "UNSUPPORTED_FEATURE.OVERWRITE_BY_SUBQUERY",
+          messageParameters = Map.empty)
+
+      case i: InsertIntoSuppliedRelation
+          if i.replaceWhere.exists(c => c.resolved && c.dataType != BooleanType) =>
+        val condition = i.replaceWhere.get
+        condition.failAnalysis(
+          errorClass = "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN",
+          messageParameters = Map(
+            "sqlExpr" -> toSQLExpr(condition),
+            "filter" -> toSQLExpr(condition),
+            "type" -> toSQLType(condition.dataType)))
+
       case p: PlanWithUnresolvedIdentifier if !p.identifierExpr.resolved =>
         p.identifierExpr.failAnalysis(
           errorClass = "NOT_A_CONSTANT_STRING.NOT_CONSTANT",
@@ -675,6 +691,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           case agg @ AggregateExpression(listAgg: ListAgg, _, _, _, _)
             if agg.isDistinct && listAgg.hasDistinctOrderAmbiguity =>
               listAgg.throwDistinctOrderError()
+
+          case expr @ FileTypeDeduplicatingAggregates.RejectedDistinct(mismatch) =>
+            expr.dataTypeMismatch(expr, mismatch)
 
           // Like GAP FILL, INTERPOLATE rejects every streaming input, also a window per
           // micro-batch, because the rows around a value can arrive in a later batch.

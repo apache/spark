@@ -53,11 +53,18 @@ class SparkConnectConnection(val url: String, val info: Properties) extends Conn
       throw new SQLException("JDBC Connection is closed.")
     }
     if (!client.isSessionValid) {
-      throw new SQLException(s"Spark Connect Session ${client.sessionId} is invalid.")
+      throw new SQLNonTransientConnectionException(
+        s"Spark Connect Session ${client.sessionId} is invalid.",
+        "08003")
     }
   }
 
-  override def isValid(timeout: Int): Boolean = !closed && client.isSessionValid
+  override def isValid(timeout: Int): Boolean = {
+    if (timeout < 0) {
+      throw new SQLException("Validation timeout must not be negative.")
+    }
+    !closed && client.validateSession(timeout)
+  }
 
   override def setCatalog(catalog: String): Unit = {
     checkOpen()

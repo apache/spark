@@ -4344,8 +4344,8 @@ class DataSourceV2DataFrameSuite
       // the command. If it did, it would fail with TableAlreadyExistsException.
       df.cache()
 
-      // The cached result should be empty (CTAS returns no rows)
-      checkAnswer(df, Seq.empty)
+      // The cached result should preserve the CTAS output without re-executing the command.
+      checkAnswer(df, Row(1L, 1L))
     }
   }
 
