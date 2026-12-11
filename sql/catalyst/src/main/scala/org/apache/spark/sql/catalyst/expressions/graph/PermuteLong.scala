@@ -15,11 +15,12 @@
  * limitations under the License.
  */
 
-package org.apache.spark.sql.graph.expressions
+package org.apache.spark.sql.catalyst.expressions.graph
 
 import scala.util.Random
 
-import org.apache.spark.sql.catalyst.expressions.{ExpectsInputTypes, Expression, Literal, TernaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{ExpectsInputTypes, Expression, Literal,
+  TernaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.types.{AbstractDataType, DataType, LongType}
 
@@ -57,8 +58,7 @@ import org.apache.spark.sql.types.{AbstractDataType, DataType, LongType}
  * The result is NULL if any argument is NULL. It is deterministic.
  */
 case class PermuteLong(child: Expression, keyA: Expression, keyB: Expression)
-    extends TernaryExpression
-    with ExpectsInputTypes {
+  extends TernaryExpression with ExpectsInputTypes {
 
   override def first: Expression = child
 
