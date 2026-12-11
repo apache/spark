@@ -1552,6 +1552,27 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("filters that the scan returns as one conjunction are not fully pushed") {
+    withSQLConf(SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> "true") {
+      // The scan evaluates no filter, and returns the filters of the query as one conjunction.
+      val query = spark.read
+        .format(classOf[ConjunctionReturningDataSourceV2].getName)
+        .load()
+        .filter($"i" > 3 && $"i" < 9)
+
+      checkAnswer(query, (4 until 9).map(i => Row(i, -i)))
+      val scan = getScanRelation(query)
+      assert(scan.pushedFilters.isEmpty,
+        s"a conjunct of a returned filter is not fully pushed: ${scan.pushedFilters}")
+      val execFilters = query.queryExecution.executedPlan.collect {
+        case filter: FilterExec => filter.condition
+      }
+      assert(execFilters.exists(containsFilter(_, "i > 3")) &&
+        execFilters.exists(containsFilter(_, "i < 9")),
+        s"both filters should be evaluated after the scan:\n${query.queryExecution.executedPlan}")
+    }
+  }
+
   test("pushedFilters are set for fully pushed filters") {
     val df = spark.read.format(classOf[AdvancedDataSourceV2].getName).load()
     // AdvancedDataSourceV2 only supports pushing GreaterThan on column "i".
@@ -3084,6 +3105,34 @@ class OverlappingFilterDataSourceV2WithSparkPostPushdownAdjustments extends Test
           override def sizeInBytes(): OptionalLong = OptionalLong.empty()
           override def numRows(): OptionalLong = OptionalLong.of(10L)
         }
+      }
+    }
+  }
+}
+
+/**
+ * A source that evaluates no filter and returns the filters that it is passed as one conjunction,
+ * with a scan that leaves it to Spark to adjust statistics.
+ */
+class ConjunctionReturningDataSourceV2 extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      new SimpleScanBuilder with SupportsPushDownCatalystFilters with SupportsReportStatistics {
+        override def pushFilters(filters: Seq[CatalystExpression]): Seq[CatalystExpression] =
+          filters.reduceOption(CatalystAnd).toSeq
+
+        override def pushedFilters: Array[Predicate] = Array.empty
+
+        override def reflectsFullyPushedDownFilters(): Boolean = false
+
+        override def estimateStatistics(): Statistics = new Statistics {
+          override def sizeInBytes(): OptionalLong = OptionalLong.empty()
+          override def numRows(): OptionalLong = OptionalLong.of(10L)
+        }
+
+        override def planInputPartitions(): Array[InputPartition] =
+          Array(RangeInputPartition(0, 5), RangeInputPartition(5, 10))
       }
     }
   }
