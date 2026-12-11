@@ -88,6 +88,29 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   of 10 minutes. Queries restarted from checkpoints written by earlier Spark versions keep their
   previous behavior.
 
+- Since Spark 4.5, a new streaming query fails when its first micro-batch is planned if an
+  aggregation, deduplication or other operator that drops late rows follows a stream-stream join,
+  and the operator's event time can come from an input of that join that has a watermark but no
+  state cutoff: no watermark in the join keys and no time range that bounds it by the other input's
+  watermark. Such a query could drop joined rows as late. This applies in append and update modes.
+  An input that has its event time only inside a struct, array or map column counts as having no
+  cutoff. Add a watermark in the join keys or a time range on that input, with the event time as a
+  top-level column. With a watermark in the join keys, the check does not reject the query: when the
+  input's side of the key is its event-time column plus one constant that moves it forward, the
+  join's output watermark accounts for the shift (see the entry below on such keys), and other keys,
+  including a key column that the input computes from its event time, are not checked yet (see
+  [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). A query restarted from a
+  checkpoint written before Spark 4.5 keeps the earlier output watermark for such a key, so Spark
+  logs a warning for it that names the input and the key; starting the query from a new checkpoint
+  location fixes it. Nor is an input whose event time reaches the later operator only through an
+  operator that computes it, such as a typed map or mapInPandas, through a value computed from
+  columns of both inputs of the join, such as `least(leftTime, rightTime)` or a struct of both
+  inputs' columns, or through a stateful operator that does not drop late rows by it, such as
+  transformWithState or flatMapGroupsWithState without an event-time timeout (see
+  [SPARK-62802](https://issues.apache.org/jira/browse/SPARK-62802)). Queries restarted from
+  checkpoints written before Spark 4.5 only log a warning; to fix such a query, change it and start
+  it from a new checkpoint location.
+
 - Since Spark 4.5, a stream-stream join that evicts its state by an equality on a watermarked
   column reports a lower output watermark when one input's side of that equality is written as
   its own event-time column plus one constant that moves it forward: a day-time interval, a

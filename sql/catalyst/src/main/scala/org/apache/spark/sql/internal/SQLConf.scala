@@ -4968,6 +4968,29 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN =
+    buildConf("spark.sql.streaming.join.legacy.allowLateRowDropAfterJoin")
+      .internal()
+      .doc("When true, a streaming query in which an operator that drops late rows follows a " +
+        "stream-stream join, and the operator's event time can come from an input of the join " +
+        "that has a watermark but no state cutoff on that event time, only logs a warning " +
+        "instead of failing. Such an input is never evicted: the join keys have no watermark, " +
+        "and either no range condition bounds it by the other input's watermark or its event " +
+        "time is only inside a struct, array or map column. Such a query can drop joined rows " +
+        "as late. Whatever this conf's value, an input evicted by a watermarked join key is " +
+        "not checked: when that key is the input's event-time column plus one constant that " +
+        "moves it forward, the join's output watermark accounts for the shift, and other keys " +
+        "are not checked yet. For a checkpoint that keeps the join reporting the watermark " +
+        "itself for such a key, the check logs a warning that says to start the query from a " +
+        "new checkpoint location. The checkpoint " +
+        "records the session value, false by default, and pins it across restarts. A checkpoint " +
+        "written before this conf existed restores true, so that a query restarted from it " +
+        "keeps running.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val STATEFUL_OPERATOR_ALLOW_MULTIPLE =
     buildConf("spark.sql.streaming.statefulOperator.allowMultiple")
       .internal()
