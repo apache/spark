@@ -16,13 +16,25 @@
 #
 
 import os
+import re
+import subprocess
 import unittest
-from pathlib import Path
+from functools import cache
+from pathlib import Path, PurePath
 from unittest import mock
 
 from sparktestsupport import SPARK_HOME, modules
 from sparktestsupport.shellutils import is_exe
 from sparktestsupport.utils import determine_modules_for_files, determine_modules_to_test
+
+
+@cache
+def _tracked_files() -> tuple[str, ...]:
+    output = subprocess.check_output(
+        ["git", "-C", SPARK_HOME, "ls-files", "-z"],
+        text=True,
+    )
+    return tuple(path for path in output.split("\0") if path)
 
 
 class IsIgnoredFileTests(unittest.TestCase):
@@ -46,6 +58,15 @@ class IsIgnoredFileTests(unittest.TestCase):
         ]:
             self.assertTrue(modules.is_ignored_file(path), path)
         self.assertFalse(modules.is_ignored_file("x.agents/y.md"))
+
+    def test_every_ignore_pattern_matches_a_tracked_file(self):
+        paths = [PurePath("/") / filename for filename in _tracked_files()]
+        unmatched = [
+            pattern
+            for pattern in modules.ignored_file_patterns
+            if not any(modules._matches_ignore_pattern(path, pattern) for path in paths)
+        ]
+        self.assertEqual(unmatched, [])
 
 
 class ShellScriptTestGoalTests(unittest.TestCase):
@@ -170,6 +191,16 @@ class ModuleDefinitionsTests(unittest.TestCase):
             for goal in module.shell_script_test_goals:
                 with self.subTest(module=module.name, goal=str(goal.path)):
                     self.assertTrue(is_exe(os.path.join(SPARK_HOME, goal.path)))
+
+    def test_every_module_pattern_matches_a_tracked_file(self):
+        tracked_files = _tracked_files()
+        unmatched = []
+        for module in modules.all_modules:
+            for regex in module.source_file_prefixes:
+                compiled = re.compile(regex)
+                if not any(compiled.match(filename) for filename in tracked_files):
+                    unmatched.append((module.name, regex))
+        self.assertEqual(unmatched, [])
 
     def test_streaming_kafka_does_not_match_sql_kafka(self):
         self.assertTrue(
