@@ -4584,11 +4584,13 @@ class DataSourceV2SQLSuiteV1Filter
         val file = s"CAST(named_struct('uri', '$missing', 'offset', CAST(NULL AS BIGINT), " +
           "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
           "'checksum', CAST(NULL AS STRING)) AS FILE)"
-        Seq("", "EXPLAIN ").foreach { prefix =>
-          val e = analysisException(
-            s"${prefix}SELECT * FROM t TIMESTAMP AS OF CAST($file AS STRING)")
-          assert(e.getCondition === "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE")
-        }
+        val query = s"SELECT * FROM t TIMESTAMP AS OF CAST($file AS STRING)"
+        val e = analysisException(query)
+        assert(e.getCondition === "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE")
+        // EXPLAIN reports a planning error in its output instead of throwing it.
+        val explain = sql(s"EXPLAIN $query").collect().map(_.getString(0)).mkString("\n")
+        assert(explain.contains("Error occurred during query planning"))
+        assert(explain.contains("INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE"))
         assert(FileTypeDriverAccessFileSystem.driverAccesses.isEmpty)
         FileTypeDriverAccessFileSystem.clear()
       }
