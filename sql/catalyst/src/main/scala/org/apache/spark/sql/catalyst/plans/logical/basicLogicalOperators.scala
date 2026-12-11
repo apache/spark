@@ -19,6 +19,8 @@ package org.apache.spark.sql.catalyst.plans.logical
 
 import java.util.Locale
 
+import scala.collection.mutable
+
 import org.apache.spark.sql.catalyst.{AliasIdentifier, InternalRow, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{Analyzer, AnsiStringPromotionTypeCoercion, AnsiTypeCoercion, MultiInstanceRelation, Resolver, TypeCoercion, TypeCoercionBase, UnresolvedException, UnresolvedUnaryNode, WidenStatefulOpNullability}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable}
@@ -509,11 +511,9 @@ object Union {
 
   // updating nullability to make all the children consistent
   def mergeChildOutputs(childOutputs: Seq[Seq[Attribute]]): Seq[Attribute] = {
-    // VARCHAR is a STRING whose declared type is in its metadata only in the default mode. With
-    // first-class CHAR/VARCHAR types the declared types are data types, which this leaves alone.
-    val conf = SQLConf.get
-    val mergeVarchar = !conf.getConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH) &&
-      !conf.charVarcharFirstClassTypes
+    val mergeVarchar = mergesVarcharTypes(SQLConf.get)
+    // A declared type parses the same way for every column of one call, so parse it only once.
+    val parsedTypes = mutable.HashMap.empty[String, Option[DataType]]
     childOutputs.transpose.map { attrs =>
       val firstAttr = attrs.head
       val nullable = attrs.exists(_.nullable)
@@ -524,7 +524,44 @@ object Union {
         AttributeReference(firstAttr.name, newDt, nullable, firstAttr.metadata)(
           firstAttr.exprId, firstAttr.qualifier)
       }
-      if (mergeVarchar) mergeVarcharTypes(attrs, merged) else merged
+      if (mergeVarchar) mergeVarcharTypes(attrs, merged, parsedTypes) else merged
+    }
+  }
+
+  /**
+   * Whether a union merges the declared VARCHAR types of its children. VARCHAR is a STRING whose
+   * declared type is in its metadata only in the default mode. With first-class CHAR/VARCHAR
+   * types the declared types are data types, which the merge leaves alone.
+   */
+  def mergesVarcharTypes(conf: SQLConf): Boolean =
+    !conf.getConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH) &&
+      !conf.charVarcharFirstClassTypes
+
+  /**
+   * The metadata to keep on the cast that union type coercion adds to a child's column, or None.
+   * A cast that changes only nullability keeps the column's values, so it keeps the declared type
+   * and the union keys that the merge reads. Without them a column that needs no other change
+   * would lose its declared type only because another column of the union needs a cast, and the
+   * optimizer, which later removes such a cast, would give the union a different declared type.
+   */
+  def coercionCastMetadata(attr: Attribute, targetType: DataType): Option[Metadata] = {
+    import CharVarcharUtils._
+    val keys = Seq(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, UNION_FIRST_SELECT_TYPE_METADATA_KEY,
+      UNION_VARCHAR_NOT_WIDENED_METADATA_KEY)
+    if (mergesVarcharTypes(SQLConf.get) &&
+        attr.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) &&
+        DataType.equalsIgnoreNullability(attr.dataType, targetType)) {
+      val builder = new MetadataBuilder()
+      keys.filter(attr.metadata.contains).foreach { key =>
+        if (key == UNION_VARCHAR_NOT_WIDENED_METADATA_KEY) {
+          builder.putBoolean(key, attr.metadata.getBoolean(key))
+        } else {
+          builder.putString(key, attr.metadata.getString(key))
+        }
+      }
+      Some(builder.build())
+    } else {
+      None
     }
   }
 
@@ -543,15 +580,25 @@ object Union {
    * first SELECT's declared type too.
    *
    * TODO: Tables and views created from a union store only its declared type, so a
-   * union over them widens it even when it came from a union that could not widen.
+   * union over them widens it even when it came from a union that could not widen. A Data
+   * Source V2 write of a widened union always checks the lengths, so such a union cannot store
+   * longer values, see V2WriteCommand.areCompatible.
    */
-  private def mergeVarcharTypes(attrs: Seq[Attribute], merged: Attribute): Attribute = {
+  private def mergeVarcharTypes(
+      attrs: Seq[Attribute],
+      merged: Attribute,
+      parsedTypes: mutable.Map[String, Option[DataType]]): Attribute = {
     import CharVarcharUtils._
+    // The union keys are set only together with a declared type, so a column without any
+    // declared type, the common case, has nothing to merge.
+    if (!attrs.exists(_.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY))) {
+      return merged
+    }
     val declared = attrs.map(a => getRawTypeString(a.metadata))
+    val distinct = declared.distinct
     val notWidened = attrs.exists(_.metadata.contains(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY))
-    if (declared.forall(_.isEmpty) ||
-        (!notWidened && declared.head.isDefined && declared.distinct.size == 1)) {
-      // No declared types, or the same one in every child: the first child's metadata is right.
+    if (!notWidened && distinct.size == 1) {
+      // The same declared type in every child: the first child's metadata is right.
       return merged
     }
     val first = attrs.head.metadata
@@ -561,10 +608,10 @@ object Union {
       declared.head
     }
     def hasVarchar(t: String): Boolean = t.toLowerCase(Locale.ROOT).contains("varchar")
-    val widest = if (notWidened || !declared.forall(_.exists(hasVarchar))) {
+    val widest = if (notWidened || !distinct.forall(_.exists(hasVarchar))) {
       None
     } else {
-      widestVarcharType(declared.flatten.distinct, merged.dataType)
+      widestVarcharType(distinct.flatten, merged.dataType, parsedTypes)
     }
     val builder = new MetadataBuilder().withMetadata(first)
       .remove(UNION_FIRST_SELECT_TYPE_METADATA_KEY)
@@ -591,25 +638,37 @@ object Union {
   /**
    * The widest of the given distinct declared types, in the order of the children, or None if
    * they cannot be widened to one type. Plain top-level VARCHAR types, the common case, need no
-   * parsing, because the union's output is computed again each time analysis reads it; other
-   * types are parsed once each. The widest type must be the union output's data type once
-   * CHAR/VARCHAR are replaced with STRING, which also rejects a type that the parser reads
-   * differently in this session, such as a TIMESTAMP field under
+   * parsing, because the union's output is computed again for each union node that analysis and
+   * optimization create, and on every read when spark.sql.lazySetOperatorOutput.enabled is false;
+   * other types are parsed once per merge call. The widest type must be the union output's data
+   * type once CHAR/VARCHAR are replaced with STRING, which also rejects a type that the parser
+   * reads differently in this session, such as a TIMESTAMP field under
    * spark.sql.timestampType=TIMESTAMP_NTZ.
+   *
+   * TODO: Declared types other than plain VARCHAR are parsed again for each union node that
+   * analysis and optimization create, which slows the analysis of long union chains over nested
+   * or collated VARCHAR types. Merging declared strings that differ only in their VARCHAR lengths
+   * without the parser, or caching parsed types by the string and the settings the type parser
+   * reads, such as spark.sql.timestampType, would avoid it.
    */
-  private def widestVarcharType(declared: Seq[String], outputType: DataType): Option[DataType] = {
+  private def widestVarcharType(
+      declared: Seq[String],
+      outputType: DataType,
+      parsedTypes: mutable.Map[String, Option[DataType]]): Option[DataType] = {
     val plainLengths = declared.collect { case PLAIN_VARCHAR(n) => n.toInt }
     val widest = if (plainLengths.length == declared.length) {
       Some(VarcharType(plainLengths.max))
     } else {
-      val parsed = try {
-        declared.map(CatalystSqlParser.parseDataType)
-      } catch {
-        // catalogString leaves struct field names unquoted, so names with special characters
-        // (for example `a.b`) cannot be parsed back.
-        case _: ParseException => return None
+      val parsed = declared.map { t =>
+        parsedTypes.getOrElseUpdate(t, try {
+          Some(CatalystSqlParser.parseDataType(t))
+        } catch {
+          // catalogString leaves struct field names unquoted, so names with special characters
+          // (for example `a.b`) cannot be parsed back.
+          case _: ParseException => None
+        })
       }
-      parsed.map(Option(_)).reduce { (a, b) =>
+      parsed.reduce { (a, b) =>
         for (x <- a; y <- b; wider <- widerVarcharType(x, y)) yield wider
       }
     }

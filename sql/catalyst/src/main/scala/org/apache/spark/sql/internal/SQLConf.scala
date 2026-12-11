@@ -9148,7 +9148,8 @@ object SQLConf {
     buildConf("spark.sql.legacy.union.varcharFirstChildLength")
       .internal()
       .doc("When true, a UNION of VARCHAR columns of different lengths keeps the VARCHAR length " +
-        "of its first SELECT, as Spark did before 4.5, instead of the widest length.")
+        "of its first SELECT, as Spark did before 4.5, instead of the widest length, and the " +
+        "casts that union type coercion adds keep no declared CHAR/VARCHAR type.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

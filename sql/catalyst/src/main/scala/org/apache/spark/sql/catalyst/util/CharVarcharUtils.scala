@@ -57,13 +57,34 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }
   }
 
-  /** Removes the internal keys of `Union.mergeChildOutputs` from the fields of a schema. */
-  def removeUnionMergeMetadata(schema: StructType): StructType = {
-    if (schema.exists(f => removeUnionMergeMetadata(f.metadata) ne f.metadata)) {
-      StructType(schema.map(f => f.copy(metadata = removeUnionMergeMetadata(f.metadata))))
-    } else {
-      schema
-    }
+  /**
+   * Removes the internal keys of `Union.mergeChildOutputs` from the fields of a schema, including
+   * nested struct fields: a struct built from a union's column, as by `named_struct`, copies the
+   * column's metadata into its field.
+   */
+  def removeUnionMergeMetadata(schema: StructType): StructType =
+    removeUnionMergeMetadataInType(schema).asInstanceOf[StructType]
+
+  private def removeUnionMergeMetadataInType(dt: DataType): DataType = dt match {
+    case s: StructType =>
+      val fields = s.fields.map { f =>
+        f.copy(dataType = removeUnionMergeMetadataInType(f.dataType),
+          metadata = removeUnionMergeMetadata(f.metadata))
+      }
+      if (fields.zip(s.fields).forall { case (n, o) =>
+          (n.dataType eq o.dataType) && (n.metadata eq o.metadata) }) {
+        s
+      } else {
+        StructType(fields)
+      }
+    case a: ArrayType =>
+      val e = removeUnionMergeMetadataInType(a.elementType)
+      if (e eq a.elementType) a else a.copy(elementType = e)
+    case m: MapType =>
+      val k = removeUnionMergeMetadataInType(m.keyType)
+      val v = removeUnionMergeMetadataInType(m.valueType)
+      if ((k eq m.keyType) && (v eq m.valueType)) m else m.copy(keyType = k, valueType = v)
+    case other => other
   }
 
   /** JVM method name used by [[addPaddingForScan]] when read-side CHAR padding is on. */

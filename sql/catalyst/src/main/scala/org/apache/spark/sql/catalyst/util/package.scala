@@ -283,7 +283,8 @@ package object util extends Logging {
   )
 
   def removeInternalMetadata(schema: StructType, keepFieldIds: Boolean = false): StructType = {
-    StructType(schema.map { field =>
+    // The union keys can also be on nested struct fields, so drop them at every level.
+    StructType(CharVarcharUtils.removeUnionMergeMetadata(schema).map { field =>
       var builder = new MetadataBuilder().withMetadata(field.metadata)
       INTERNAL_METADATA_KEYS.foreach { key =>
         // Column IDs are listed as internal so most paths drop them, but some paths (e.g. the v2
