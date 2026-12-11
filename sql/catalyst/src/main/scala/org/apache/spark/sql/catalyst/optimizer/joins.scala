@@ -42,7 +42,7 @@ import org.apache.spark.util.Utils
  *
  * If star schema detection is enabled, reorder the star join plans based on heuristics.
  */
-object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
+object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper with ConstraintHelper {
   /**
    * Join a list of plans together and push down the conditions into them.
    *
@@ -50,11 +50,19 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
    *
    * @param input a list of LogicalPlans to inner join and the type of inner join.
    * @param conditions a list of condition for join.
+   * @param preferEffectiveJoinConditions whether to prefer effective conditions over
+   *                                      filter-like ones; disabled for star joins already
+   *                                      ordered by cardinality.
+   * @param knownConstraints constraints collected from the input plans and join conditions of
+   *                         the joined prefix, used for literal bindings without re-evaluating
+   *                         the prefix plan's own constraints.
    */
   @tailrec
   final def createOrderedJoin(
       input: Seq[(LogicalPlan, InnerLike)],
-      conditions: Seq[Expression]): LogicalPlan = {
+      conditions: Seq[Expression],
+      preferEffectiveJoinConditions: Boolean = true,
+      knownConstraints: Option[ExpressionSet] = None): LogicalPlan = {
     assert(input.size >= 2)
     if (input.size == 2) {
       val (joinConditions, others) = conditions.partition(canEvaluateWithinJoin)
@@ -72,14 +80,37 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
       }
     } else {
       val (left, _) :: rest = input.toList
-      // find out the first join that have at least one join condition
-      val conditionalJoin = rest.find { planJoinPair =>
+      // Evaluate constraints only when a literal binding can affect the choice.
+      val needConstraints = preferEffectiveJoinConditions && conf.constraintPropagationEnabled &&
+        (knownConstraints.exists(_.nonEmpty) || hasLiteralBinding(conditions) ||
+          input.exists { case (plan, _) => hasLiteralBinding(plan) })
+      lazy val leftConstraints = knownConstraints.getOrElse(left.constraints)
+      // A link that only lets constraint inference derive a new candidate-to-literal binding
+      // does not restrict the rows of the joined prefix: it acts as a candidate-side filter
+      // rather than a relation between the two inputs. Prefer a candidate with a link
+      // that is not such a filter-like condition. The link itself is never removed or rewritten;
+      // it stays in `conditions` until the join or the filter that covers its references, so
+      // this changes the join order at most.
+      val linked = rest.view.map { planJoinPair =>
         val plan = planJoinPair._1
         val refs = left.outputSet ++ plan.outputSet
-        conditions
+        val links = conditions
           .filterNot(l => l.references.nonEmpty && canEvaluate(l, left))
           .filterNot(r => r.references.nonEmpty && canEvaluate(r, plan))
-          .exists(_.references.subsetOf(refs))
+          .filter(_.references.subsetOf(refs))
+        (planJoinPair, links)
+      }
+      // Find the first join that has an effective condition, falling back to the first one
+      // that has a condition at all. A star join already ordered by cardinality keeps that order.
+      val conditionalJoin = if (needConstraints) {
+        linked
+          .find { case ((plan, _), links) =>
+            hasEffectiveJoinCondition(left, leftConstraints, plan, links, conditions)
+          }
+          .orElse(linked.find(_._2.nonEmpty))
+          .map(_._1)
+      } else {
+        linked.find(_._2.nonEmpty).map(_._1)
       }
       // pick the next one if no condition left
       val (right, innerJoinType) = conditionalJoin.getOrElse(rest.head)
@@ -91,9 +122,81 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
         joinConditions.reduceLeftOption(And), JoinHint.NONE)
 
       // should not have reference to same logical plan
-      createOrderedJoin(Seq((joined, Inner)) ++ rest.filterNot(_._1 eq right), others)
+      val nextConstraints = if (needConstraints) {
+        Some(leftConstraints ++ right.constraints ++ ExpressionSet(joinConditions))
+      } else {
+        None
+      }
+      createOrderedJoin(Seq((joined, Inner)) ++ rest.filterNot(_._1 eq right), others,
+        preferEffectiveJoinConditions, nextConstraints)
     }
   }
+
+  /**
+   * Whether any condition linking `left` and `candidate` does more than bind a candidate
+   * attribute to a literal already bound to an attribute of `left`. For example, `u.pt = v.pt`
+   * with `v.pt = 1` a constraint of `left` only gives `u.pt = 1`: it restricts the candidate,
+   * not the rows of the joined prefix. A candidate already bound to a literal, or a predicate
+   * inferred for `left` instead, keeps the condition effective.
+   *
+   * The plan constraints already include Catalyst's constraint inference. Local conditions still
+   * in `conditions` count as constraints too, since movable filters may have been extracted from
+   * either input. Conditions are never rewritten. The caller disables this preference when
+   * constraint propagation is disabled.
+   */
+  private def hasEffectiveJoinCondition(
+      left: LogicalPlan,
+      leftConstraints: ExpressionSet,
+      candidate: LogicalPlan,
+      links: Seq[Expression],
+      conditions: Seq[Expression]): Boolean = {
+    if (links.isEmpty) {
+      false
+    } else {
+      val localConditions = conditions.filter { c =>
+        c.references.nonEmpty && (canEvaluate(c, left) || canEvaluate(c, candidate))
+      }
+      val constraints = leftConstraints ++ candidate.constraints ++ ExpressionSet(localConditions)
+      val equalityConstraints = constraints.filter {
+        case EqualTo(_: Attribute, _: Attribute) => true
+        case EqualTo(_: Attribute, _: Literal) => true
+        case EqualTo(_: Literal, _: Attribute) => true
+        case _ => false
+      }
+      val bindings = AttributeMap((equalityConstraints ++
+        inferAdditionalConstraints(equalityConstraints)).collect {
+        case EqualTo(a: Attribute, l: Literal) if UnsafeRowUtils.isBinaryStable(a.dataType) =>
+          a -> l
+        case EqualTo(l: Literal, a: Attribute) if UnsafeRowUtils.isBinaryStable(a.dataType) =>
+          a -> l
+      }.toMap)
+      def bindsCandidate(candidateAttr: Attribute, otherAttr: Attribute): Boolean =
+        candidate.outputSet.contains(candidateAttr) && bindings.contains(otherAttr) &&
+          !bindings.contains(candidateAttr)
+
+      links.exists {
+        case EqualTo(a: Attribute, b: Attribute) =>
+          !bindsCandidate(a, b) && !bindsCandidate(b, a)
+        case _ => true
+      }
+    }
+  }
+
+  /**
+   * Whether an expression or a plan syntactically contains `attr = literal`. This cheap check
+   * avoids evaluating the potentially expensive constraints of a plan with no such binding.
+   */
+  private def hasLiteralBinding(expression: Expression): Boolean = expression.exists {
+    case EqualTo(_: Attribute, _: Literal) => true
+    case EqualTo(_: Literal, _: Attribute) => true
+    case _ => false
+  }
+
+  private def hasLiteralBinding(expressions: Seq[Expression]): Boolean =
+    expressions.exists(hasLiteralBinding)
+
+  private def hasLiteralBinding(plan: LogicalPlan): Boolean =
+    plan.exists(_.expressions.exists(hasLiteralBinding))
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(INNER_LIKE_JOIN), ruleId) {
@@ -115,7 +218,8 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
         val starJoinPlan = StarSchemaDetection.reorderStarJoins(input, conditions)
         if (starJoinPlan.nonEmpty) {
           val rest = input.filterNot(starJoinPlan.contains(_))
-          createOrderedJoin(starJoinPlan ++ rest, movable)
+          createOrderedJoin(starJoinPlan ++ rest, movable,
+            preferEffectiveJoinConditions = false)
         } else {
           createOrderedJoin(input, movable)
         }
