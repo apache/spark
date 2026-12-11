@@ -2758,19 +2758,25 @@ class MergeSubplansSuite extends PlanTest {
       val propagated = optimized.collectWithSubqueries {
         case project: Project => project.projectList.collect {
           case alias: Alias if alias.name.startsWith("propagatedFilter_") =>
-            ExpressionSet(splitConjunctivePredicates(alias.child))
+            alias.exprId -> ExpressionSet(splitConjunctivePredicates(alias.child))
         }
-      }.flatten
-      val expected = Seq(ExpressionSet(Seq(id > 0, id < 9)), ExpressionSet(Seq(id > 2, id < 5)))
-      assert(propagated.size == 2 && expected.forall(propagated.contains),
-        s"expected both conjunctions above the merged scan:\n$optimized")
+      }.flatten.toMap
       val aggregates = optimized.collectWithSubqueries {
         case aggregate: Aggregate => aggregate.aggregateExpressions.flatMap(_.collect {
           case expression: AggregateExpression => expression
         })
       }.flatten
-      assert(aggregates.size == 2 && aggregates.forall(_.filter.nonEmpty),
-        s"expected each aggregate to keep its filter:\n$optimized")
+      // The conjunction that filters the aggregate over each column.
+      val filters = aggregates.map { aggregate =>
+        val conjunction = aggregate.filter.collect {
+          case filter: Attribute => propagated.get(filter.exprId)
+        }.flatten
+        aggregate.aggregateFunction.references.head.name -> conjunction
+      }.toMap
+      assert(filters == Map(
+        "a" -> Some(ExpressionSet(Seq(id > 0, id < 9))),
+        "b" -> Some(ExpressionSet(Seq(id > 2, id < 5)))),
+        s"expected each aggregate to keep the conjunction of its subquery:\n$optimized")
     }
   }
 
