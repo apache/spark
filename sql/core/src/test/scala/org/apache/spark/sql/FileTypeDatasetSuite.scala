@@ -21,6 +21,8 @@ import scala.beans.BeanProperty
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.{SparkConf, SparkRuntimeException}
+import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.plans.logical.Generate
 import org.apache.spark.sql.connector.catalog.InMemoryCatalog
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -509,6 +511,43 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
         assert(baseline == Seq(row), query)
         withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
           checkAnswer(sql(query), Seq(row))
+        }
+      }
+    }
+  }
+
+  test("a FILE read through an array lookup of an exploded struct returns the FILE field") {
+    withTable("testcat.docs") {
+      sql("CREATE TABLE testcat.docs (docs ARRAY<STRUCT<files: ARRAY<FILE EXTERNAL>, " +
+        "payload: BINARY>>)")
+      def file(uri: String, size: Long): String =
+        s"CAST(named_struct('uri', '$uri', 'offset', CAST(NULL AS BIGINT), 'size', ${size}L, " +
+          "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE)"
+      sql("INSERT INTO testcat.docs SELECT array(named_struct('files', array(" +
+        file("s3://bucket/a.txt", 5) + ", " + file("s3://bucket/b.txt", 6) + "), " +
+        "'payload', X'01'))")
+      val cases = Seq(
+        "SELECT d.files[0].uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          Row("s3://bucket/a.txt"),
+        "SELECT d.files[1].size FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          Row(6L),
+        "SELECT element_at(d.files, 2).uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          Row("s3://bucket/b.txt"),
+        "SELECT p, d.files[0].uri FROM testcat.docs LATERAL VIEW posexplode(docs) e AS p, d" ->
+          Row(0, "s3://bucket/a.txt"))
+      cases.foreach { case (query, row) =>
+        val baseline = withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false",
+            SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        assert(baseline == Seq(row), query)
+        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+          val df = sql(query)
+          checkAnswer(df, Seq(row))
+          // The generator takes the array of structs whole, with no field pushed into it.
+          val generators = df.queryExecution.optimizedPlan.collect { case g: Generate => g }
+          assert(generators.size == 1, query)
+          assert(generators.head.generator.children.head.isInstanceOf[Attribute], query)
         }
       }
     }

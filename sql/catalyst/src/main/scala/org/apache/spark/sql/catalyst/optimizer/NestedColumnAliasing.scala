@@ -376,15 +376,16 @@ object GeneratorNestedColumnAliasing {
         plan, attrToExtractValuesNotOnGenerator)
 
       // A FILE is not pruned, so a field extractor cannot be pushed into a FILE that the
-      // generator produces, such as an element of an `ARRAY<FILE>`. Only a generator whose
+      // generator produces, such as an element of an `ARRAY<FILE>`, or a FILE that a lookup
+      // reads out of a field of the element, such as `d.files[0].uri`. Only a generator whose
       // output holds a FILE can produce one, so the project list is walked only then. A FILE
-      // inside a struct element is different: the collected chain ends at the FILE (see
-      // `collectNestedGetStructFields`), so `d.f.uri` pushes `d.f` into the generator.
+      // reached through struct fields alone is different: the collected chain ends at the FILE
+      // (see `collectNestedGetStructFields`), so `d.f.uri` pushes `d.f` into the generator.
       val accessesGeneratorFileField =
         g.qualifiedGeneratorOutput.exists(_.dataType.existsRecursively(_.isInstanceOf[FileType])) &&
           projectList.exists(_.exists {
-            case GetStructField(a: Attribute, _, _) =>
-              a.dataType.isInstanceOf[FileType] && generatorOutputSet.contains(a)
+            case GetStructField(c, _, _) if c.dataType.isInstanceOf[FileType] =>
+              !c.isInstanceOf[GetStructField] && c.references.intersect(generatorOutputSet).nonEmpty
             case _ => false
           })
       if (accessesGeneratorFileField) {
@@ -484,6 +485,13 @@ object GeneratorNestedColumnAliasing {
             val hasStaleRead = updatedProject.expressions.exists(_.exists {
               case a: Attribute =>
                 updatedOutputTypes.get(a.exprId).exists(_ != a.dataType)
+              // An extractor that reads a child of a type it does not accept is not rewritten
+              // to the new element type either.
+              case e: GetArrayItem => !e.child.dataType.isInstanceOf[ArrayType]
+              case e: GetMapValue => !e.child.dataType.isInstanceOf[MapType]
+              case e: GetStructField =>
+                !(e.child.dataType.isInstanceOf[StructType] ||
+                  e.child.dataType.isInstanceOf[FileType])
               case _ => false
             })
             if (hasStaleRead) Some(pushedThrough) else Some(updatedProject)

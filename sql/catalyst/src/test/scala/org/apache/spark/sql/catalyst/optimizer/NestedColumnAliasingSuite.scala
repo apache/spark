@@ -311,6 +311,43 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
     }
   }
 
+  test("A FILE read through an array lookup of an exploded struct keeps the generator input") {
+    val element = StructType(Seq(
+      StructField("files", ArrayType(FileType.external)),
+      StructField("payload", BinaryType)))
+    val docs = AttributeReference("docs", ArrayType(element))()
+    val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+    val cases = Seq[(String, Expression => Expression)](
+      ("d.files[0].uri", d => get(UnresolvedExtractValue(get(d, "files"), Literal(0)), "uri")),
+      ("element_at(d.files, 1).uri",
+        d => get(ElementAt(get(d, "files"), Literal(1)), "uri")))
+    cases.foreach { case (label, read) =>
+      Seq((Explode(docs), Seq("d")), (PosExplode(docs), Seq("pos", "d"))).foreach {
+        case (generator, names) =>
+          val reads = read($"d")
+          val projections = if (names.contains("pos")) Seq($"pos", reads) else Seq(reads)
+          val query = relation.generate(generator, outputNames = names)
+            .select(projections: _*).analyze
+          val optimized = Optimize.execute(query)
+          withClue(s"$label, ${generator.prettyName}: ") {
+            assert(optimized.resolved)
+            val generators = optimized.collect { case g: Generate => g }
+            assert(generators.size == 1)
+            assert(generators.head.generator.children.head.semanticEquals(docs))
+            assertReferencesMatchChildren(optimized)
+            // Every extractor reads a child of the type it accepts.
+            optimized.expressions.foreach(_.foreach {
+              case e: GetArrayItem => assert(e.child.dataType.isInstanceOf[ArrayType])
+              case e: ElementAt => assert(e.left.dataType.isInstanceOf[ArrayType])
+              case e: GetStructField => assert(e.child.dataType.isInstanceOf[StructType] ||
+                e.child.dataType.isInstanceOf[FileType])
+              case _ =>
+            })
+          }
+      }
+    }
+  }
+
   test("Pushing multiple nested field projection") {
     val first = GetStructField($"name", 0, Some("first"))
     val last = GetStructField($"name", 2, Some("last"))
