@@ -12980,8 +12980,8 @@ class KeyGroupedPartitioningSuite
     // A `LeftSemi` join emits only the left rows that match on the join keys, which determine the
     // partition keys. With an unmarked right side every right row's key is declared, so an
     // undeclared left key matches nothing and is filtered: the marker is spurious on the output.
-    // `LeftAnti` keeps it, since the rows that matched nothing are exactly the undeclared ones,
-    // and a keyless right side proves nothing either way.
+    // `LeftAnti` keeps it, since it emits every left row that matched nothing, undeclared ones
+    // included, and a keyless right side proves nothing either way.
     val attrA = AttributeReference("a", IntegerType)()
     val attrB = AttributeReference("b", IntegerType)()
     val keys = Seq(InternalRow(1), InternalRow(2))
@@ -13016,6 +13016,11 @@ class KeyGroupedPartitioningSuite
       markedExchange(attrA), unmarkedExchange(attrB))
     assert(leaves(semi).nonEmpty && leaves(semi).forall(!_.mayContainUnknownPartitionKeys),
       s"an unmarked right side clears the marked left: ${leaves(semi)}")
+    // The cleared partitioning is fixed for the node: a re-read returns the same instance instead
+    // of re-walking the keys. The two sides' key lists are equal but distinct objects, since each
+    // `KeyedPartitioning.apply` maps its keys afresh, so this takes the containment path.
+    assert(semi.outputPartitioning eq semi.outputPartitioning,
+      "the left semi output partitioning is computed once per node")
 
     // The planner commits a paired join's two sides onto one key sequence before the node is
     // built, so a strict subset is a unit-level shape here that is never executed: only the node's
@@ -13056,7 +13061,7 @@ class KeyGroupedPartitioningSuite
       markedExchange(attrA), unmarkedExchange(attrB))
     assert(leaves(anti).nonEmpty &&
       leaves(anti).forall(_.mayContainUnknownPartitionKeys),
-      s"the unmatched rows are the undeclared ones: ${leaves(anti)}")
+      s"the unmatched rows include the undeclared ones: ${leaves(anti)}")
   }
 
   test("SPARK-59050: SPJ: inner join marker clearing reaches nested collections") {

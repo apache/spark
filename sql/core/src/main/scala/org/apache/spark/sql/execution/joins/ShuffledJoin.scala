@@ -86,7 +86,7 @@ trait ShuffledJoin extends JoinCodegenSupport {
       // sequence (see `EnsureRequirements`), so an undeclared left key matches nothing here and is
       // filtered: the left layout's marker is spurious on the output. The right side only proves
       // the marker spurious; it is not part of the output.
-      clearUnknownPartitionKeysAbove(left.outputPartitioning, right.outputPartitioning)
+      leftSemiOutputPartitioning
     case LeftOuter | LeftSingle => left.outputPartitioning
     case RightOuter => right.outputPartitioning
     case FullOuter => fullOuterOutputPartitioning
@@ -184,6 +184,15 @@ trait ShuffledJoin extends JoinCodegenSupport {
       case k: KeyedPartitioning => k.copy(layout = cleared)
     }.asInstanceOf[Partitioning]
   }
+
+  /**
+   * The output partitioning of a LEFT SEMI join: the left's, with the marker cleared when the
+   * right side witnesses that it is spurious (see the `LeftSemi` arm). `outputPartitioning` is a
+   * `def` read repeatedly during planning and re-planning, and clearing walks the partition keys,
+   * so the result is fixed once per node.
+   */
+  private lazy val leftSemiOutputPartitioning: Partitioning =
+    clearUnknownPartitionKeysAbove(left.outputPartitioning, right.outputPartitioning)
 
   /**
    * The output partitioning of a FULL OUTER join, rebuilt on the coalesced join keys per
