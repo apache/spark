@@ -281,8 +281,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       case v: View =>
         isSameName(name, v.desc.identifier.nameParts, resolver)
 
-      case HiveTableRelation(catalogTable, _, _, _, _) =>
-        isSameName(name, catalogTable.identifier.nameParts, resolver)
+      case r: HiveTableRelation =>
+        isSameName(name, r.tableMeta.identifier.nameParts, resolver)
 
       case _ => false
     }
@@ -433,8 +433,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
 
   /**
    * Returns whether `entryMatches` holds for the plan of a cache entry and `target`, the plan that
-   * invalidation by plan looks for. A file relation that records a CHAR/VARCHAR read mode reads
-   * the same files as the padding projection that analysis builds without the read mode, see
+   * invalidation by plan looks for. A relation that records a CHAR/VARCHAR read mode reads the
+   * same data as the padding projection that analysis builds without the read mode, see
    * spark.sql.charVarchar.readSideInScan.enabled. So when either plan has such a relation, the
    * plans are compared again with each such relation replaced by that projection, which reaches
    * an entry built under either value of the setting. Cache lookup compares the plans as they are,
@@ -467,12 +467,18 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   private def withoutReadModes(plan: LogicalPlan): Option[LogicalPlan] = {
     val hasReadMode = existsWithSubqueries(plan) {
       case r: LogicalRelation => r.charVarcharReadMode.isDefined
+      case r: HiveTableRelation => r.charVarcharReadMode.isDefined
+      case r: DataSourceV2Relation => r.charVarcharReadMode.isDefined
       case _ => false
     }
     Option.when(hasReadMode) {
       plan.transformUpWithSubqueries {
         case r: LogicalRelation if r.charVarcharReadMode.isDefined =>
           ApplyCharTypePadding.withReadModeAsProjection(r)
+        case r: HiveTableRelation if r.charVarcharReadMode.isDefined =>
+          ApplyCharTypePadding.withReadModeAsProjection(r)
+        case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
+          r.withReadModeAsProjection
       }
     }
   }
@@ -534,12 +540,27 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private def tryRefreshPlan(spark: SparkSession, plan: LogicalPlan): Option[LogicalPlan] = {
     try {
-      stripRootSubqueryAliases(plan) match {
+      val root = stripRootSubqueryAliases(plan)
+      val unwrapped = ApplyCharTypePadding.stripV2TablePadding(root)
+      // Only a scan-mode read or refresh needs the captured policy. With the switch off for
+      // both, keep the original distinction between a cached table and a cached projection.
+      val useReadPolicy = unwrapped match {
+        case r: DataSourceV2Relation =>
+          r.readPolicy.inScan || spark.sessionState.conf.getConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
+        case _ => false
+      }
+      val candidate = if (useReadPolicy) unwrapped else root
+      candidate match {
         case r @ ExtractV2CatalogAndIdentifier(catalog, ident)
             if r.timeTravelSpec.isEmpty && !r.table.isInstanceOf[ChangelogTable] =>
           val table = CatalogV2Util.getTable(catalog, ident, options = r.options)
           if (r.table.id == table.id) {
-            Some(DataSourceV2Relation.create(table, Some(catalog), Some(ident), r.options))
+            Some(if (useReadPolicy) {
+              ApplyCharTypePadding.refreshedTableRead(r, table)
+            } else {
+              DataSourceV2Relation.create(table, Some(catalog), Some(ident), r.options)
+            })
           } else {
             None
           }
