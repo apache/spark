@@ -117,6 +117,7 @@ jobs:
           pyspark_connect_old_client="$pyspark"
           lint_agent_docs=`./dev/is-changed.py -m lint-agent-docs`
           lint_python=true
+          lint_workflows=`./dev/is-changed.py -m lint-workflows`
           if [[ "${{ github.repository }}" != 'apache/spark' ]]; then
             yarn=`./dev/is-changed.py -m yarn`
             kubernetes=`./dev/is-changed.py -m kubernetes`
@@ -200,6 +201,7 @@ jobs:
               \"lint\" : \"true\",
               \"lint-agent-docs\" : \"$lint_agent_docs\",
               \"lint-python\" : \"$lint_python\",
+              \"lint-workflows\" : \"$lint_workflows\",
               \"java25\" : \"$java25\",
               \"docs\" : \"$docs\",
               \"yarn\" : \"$yarn\",
@@ -887,6 +889,12 @@ jobs:
         SKIP_SCALA_BUILD: true
         SKIP_MIMA: true
       run: ./dev/run-tests --modules lint-js
+    - name: Workflow linter
+      if: fromJson(needs.precondition.outputs.required).lint-workflows != 'false'
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules lint-workflows
 
   java25:
     needs: [precondition]

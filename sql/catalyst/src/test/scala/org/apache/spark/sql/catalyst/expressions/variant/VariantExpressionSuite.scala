@@ -22,7 +22,8 @@ import java.time.{LocalDateTime, Period, ZoneId, ZoneOffset}
 import scala.collection.mutable
 import scala.reflect.runtime.universe.TypeTag
 
-import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.{SparkConf, SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.ResolveTimeZone
@@ -746,6 +747,36 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       DataType.fromDDL("array<map<string, int>>"),
       Array(Map("a" -> 1), Map("b" -> 2), null, Map())
     )
+  }
+
+  test("variant_get casts values of different types to one target type") {
+    // One expression casts all elements and reuses its casts, so each must match the value type.
+    testVariantGet("""[1, "2", 3.5, true, null, 4E0, 5, "6"]""", "$", ArrayType(IntegerType),
+      Array(1, 2, 3, 1, null, 4, 5, 6))
+    testVariantGet("""[1.5, 12.25, 100.125, 7, 8.75]""", "$", ArrayType(DecimalType(10, 2)),
+      Array(Decimal("1.50"), Decimal("12.25"), Decimal("100.13"), Decimal("7.00"),
+        Decimal("8.75")))
+    testVariantGet("""[1, "a", 2.50, true, 1E0, 3]""", "$", ArrayType(StringType),
+      Array("1", "a", "2.5", "true", "1.0", "3"))
+    // A failed cast does not affect the next value.
+    checkEvaluation(tryVariantGet("""["x", 1, "2", "y", 3]""", "$", ArrayType(IntegerType)),
+      Array(null, 1, 2, null, 3))
+  }
+
+  test("VariantCastArgs builds each scalar cast once") {
+    val args = VariantCastArgs(failOnError = false, Some("UTC"), ZoneOffset.UTC)
+    val cast = args.scalarCast(LongType, IntegerType)
+    assert(cast.isDefined)
+    assert(args.scalarCast(LongType, IntegerType) eq cast)
+    assert(args.scalarCast(LongType, BinaryType).isEmpty)
+
+    // The cache is not serialized, and a deserialized copy builds its own casts.
+    val serializer = new JavaSerializer(new SparkConf()).newInstance()
+    assert(serializer.serialize(args) ==
+      serializer.serialize(VariantCastArgs(failOnError = false, Some("UTC"), ZoneOffset.UTC)))
+    val copy = serializer.deserialize[VariantCastArgs](serializer.serialize(args))
+    assert(copy == args)
+    assert(copy.scalarCast(LongType, IntegerType).get.eval(InternalRow(1L)) == 1)
   }
 
   test("variant_get path") {

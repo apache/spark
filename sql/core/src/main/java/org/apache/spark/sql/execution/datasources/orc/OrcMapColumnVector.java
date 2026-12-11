@@ -49,6 +49,7 @@ public class OrcMapColumnVector extends OrcColumnVector {
 
   @Override
   public ColumnarMap getMap(int ordinal) {
+    if (isNullAt(ordinal)) return null;
     int offsets = (int) ((MapColumnVector) baseData).offsets[ordinal];
     int lengths = (int) ((MapColumnVector) baseData).lengths[ordinal];
     return new ColumnarMap(keys, values, offsets, lengths);

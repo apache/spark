@@ -19,7 +19,8 @@ package org.apache.spark.graph
 
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.GraphErrors.{EDGE_PROPERTIES, EDGES, VERTEX_PROPERTIES, VERTICES}
-import org.apache.spark.graph.lib.{AggregateMessages, AggregateNeighbors, BFS}
+import org.apache.spark.graph.lib.{AggregateMessages, AggregateNeighbors, BFS, Pregel}
+import org.apache.spark.graph.lib.connectivity.{AllPaths, ConnectedComponents}
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
@@ -536,6 +537,41 @@ class GraphFrame private (
    * @since 4.5.0
    */
   def aggregateNeighbors: AggregateNeighbors = new AggregateNeighbors(this)
+
+  /**
+   * A Pregel-like bulk-synchronous message-passing API for implementing iterative graph
+   * algorithms. See `Pregel` for detailed documentation.
+   *
+   * @return
+   *   a new `Pregel` builder for this graph
+   *
+   * @group stdlib
+   * @since 4.5.0
+   */
+  def pregel: Pregel = new Pregel(this)
+
+  /**
+   * All simple paths between the selected vertices. See `AllPaths` for detailed documentation.
+   *
+   * @return
+   *   a new `AllPaths` builder for this graph
+   *
+   * @group stdlib
+   * @since 4.5.0
+   */
+  def allPaths: AllPaths = new AllPaths(this)
+
+  /**
+   * Connected components: the component of every vertex, ignoring the edge directions. See
+   * `ConnectedComponents` for detailed documentation.
+   *
+   * @return
+   *   a new `ConnectedComponents` builder for this graph
+   *
+   * @group stdlib
+   * @since 4.5.0
+   */
+  def connectedComponents: ConnectedComponents = new ConnectedComponents(this)
 
   /**
    * A string representation of the graph schema, with "id" first among the vertex columns and

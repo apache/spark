@@ -20,7 +20,6 @@ package org.apache.spark.sql.catalyst.parser
 import java.util.Locale
 
 import scala.collection.mutable
-import scala.util.Try
 
 import org.json4s._
 import org.json4s.jackson.JsonMethods.{compact, parse => parseJson, render}
@@ -28,27 +27,30 @@ import org.json4s.jackson.JsonMethods.{compact, parse => parseJson, render}
 import org.apache.spark.{
   ErrorMessageFormat, SparkRuntimeException, SparkThrowable, SparkThrowableHelper
 }
-import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.{FunctionIdentifier, SqlScriptingContextManager, TableIdentifier}
+import org.apache.spark.sql.{AnalysisException, SaveMode}
+import org.apache.spark.sql.catalyst.{SqlScriptingContextManager, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog.{HiveTableRelation, SessionCatalog}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext}
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.classic.{SparkSession => ClassicSparkSession}
 import org.apache.spark.sql.connector.catalog.{
-  AnalysisCatalogManager, CatalogManager, CatalogV2Util, FunctionCatalog, Identifier,
-  PathElement, SupportsNamespaces
+  AnalysisCatalogManager, CatalogManager, CatalogV2Util, Identifier, PathElement,
+  SupportsNamespaces, TableCatalog, ViewCatalog
 }
-import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.errors.{
+  QueryCompilationErrors, QueryExecutionErrors, SqlScriptingErrors
+}
 import org.apache.spark.sql.exceptions.SqlScriptingException
 import org.apache.spark.sql.execution.{CommandExecutionMode, QueryExecution, SparkSqlParser}
 import org.apache.spark.sql.execution.command.{
   AlterViewAsCommand,
-  CreateDataSourceTableAsSelectCommand,
   CreateDataSourceTableCommand,
   CreateTableCommand,
+  CreateTableLikeCommand,
   CreateViewCommand,
   DataWritingCommand,
   DescribeQueryCommand,
@@ -56,7 +58,8 @@ import org.apache.spark.sql.execution.command.{
   DropTableCommand,
   DropTempViewCommand,
   ExplainCommand,
-  LeafRunnableCommand
+  LeafRunnableCommand,
+  V1CreateTableAsSelectCommand
 }
 import org.apache.spark.sql.execution.datasources.{
   CreateTempViewUsing, DataSource, InsertIntoDataSourceCommand,
@@ -65,7 +68,7 @@ import org.apache.spark.sql.execution.datasources.{
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.metricview.logical.ResolvedMetricView
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, StructType}
 
 /**
  * Mode for [[ParseSqlResult.fromSql]]. `PARSE` is unresolved. `ANALYZE` types
@@ -128,9 +131,9 @@ object ParseSqlAnalyzeContext {
  * `function_references`, `select_list`, `parameter_markers`) when empty. On
  * parse failure the statement object contains `parse_success: false` with
  * source location and a nested STANDARD-format error object, and parsing
- * continues with later statements. Nested `queryContext` is the STANDARD
- * renderer output for that error. View and EXECUTE IMMEDIATE bodies keep
- * their own text; `start` is relative to the original batch. An empty or
+ * continues with later statements. Nested `queryContext` uses the STANDARD
+ * renderer, with script origins relative to the nested statement. View and EXECUTE IMMEDIATE
+ * bodies keep their own text; `start` is relative to the original batch. An empty or
  * closed-comment-only batch produces an empty array. PARSE converts
  * [[ParseException]] / [[SqlScriptingException]] to JSON.
  * ANALYZE also reports non-internal analysis errors as JSON;
@@ -156,6 +159,14 @@ object ParseSqlResult {
       JArray(statements.zip(spans).map { case (segment, span) =>
         parsePlanOrError(segment, span) match {
           case ParseFailed(errorObj) => errorObj
+          case Parsed(script: CompoundBody) =>
+            val nested = mutable.ListBuffer.empty[JObject]
+            walkScript(script, None, { (plan, origin, _, _) =>
+              nested += successJson(plan, None, None, None, nestedSpan(span, origin))
+              None
+            })
+            scriptJson(successJson(script, None, None, None, span), nested.toSeq,
+              analyzeMode = false)
           case Parsed(plan) =>
             successJson(plan, analyzed = None, analyzeError = None, None, span)
         }
@@ -170,9 +181,8 @@ object ParseSqlResult {
 
   /**
    * Parse every statement, then analyze each against the invoker session, or against the call's
-   * own catalog, schema and path when the context gives one. Statements are not executed, so one
-   * does not see the effect of an earlier one. Analysis failures stay JSON (`analyze_success`
-   * false) per statement.
+   * own catalog, schema and path when the context gives one. A call-local registry carries known
+   * variable types and relation schemas across statements without executing them.
    */
   private def analyzeBatch(
       statements: Seq[PositionedSqlStatement],
@@ -192,15 +202,16 @@ object ParseSqlResult {
       }
     // Overlay names are canonicalized, and reported names qualified, by the catalog manager
     // the batch analyzes with.
-    val analysisMgr = analyzerOpt.map(_.catalogManager)
-      .getOrElse(session.sessionState.catalogManager)
+    val analyzer = analyzerOpt.getOrElse(session.sessionState.analyzer)
+    val analysisMgr = analyzer.catalogManager
     // A bad overlay spec is reported on every statement, like an analysis error.
     val overlays = try {
-      val variables = context.variables.map(parseKnownVariable)
+      val variables = context.variables.map(parseKnownVariable).map { case (name, dataType) =>
+        SuppliedVariableRegistry.canonicalize(name) -> dataType
+      }
       checkDistinctIdentities("variables",
-        variables.map(v => SuppliedVariableRegistry.canonicalize(v._1))
-          .zip(context.variables.map(_._1)),
-        SQLConf.get.resolver)
+        variables.map(_._1).zip(context.variables.map(_._1)),
+        SuppliedVariableRegistry.sameIdentity(_, _, SQLConf.get.resolver))
       val relations = context.relations.map { spec =>
         val (name, schema) = parseKnownRelation(spec)
         val identity = try {
@@ -210,52 +221,55 @@ object ParseSqlResult {
           case _: AnalysisException =>
             throw QueryExecutionErrors.invalidParseSqlContext("relations", spec._1)
         }
-        identity -> schema
+        identity -> SuppliedRelation(Some(schema), SuppliedRelation.Unspecified)
       }
       checkDistinctIdentities("relations",
-        relations.map(_._1).zip(context.relations.map(_._1)), SQLConf.get.resolver)
+        relations.map(_._1).zip(context.relations.map(_._1)),
+        SuppliedNames.sameName(_, _, SQLConf.get.resolver))
       val markers = context.parameterMarkers.map(parseKnownParameterMarker)
       // A repeated named marker is ambiguous, but each `?` binds the next positional marker.
       checkDistinctIdentities("parameter_markers",
         markers.zip(context.parameterMarkers.map(_._1)).collect {
           case ((name, _), text) if name != "?" => Seq(name) -> text
         },
-        (a, b) => a == b)
-      scala.Right((variables, relations, markers))
+        _ == _)
+      scala.Right(new AnalyzeState(
+        session, analysisMgr, analyzerOpt, markers, variables, relations))
     } catch {
       case e: SparkRuntimeException => scala.Left(e)
     }
-    // The supplied relations are named in the scope, which qualifies the names of a statement
-    // that fails, after the registry scope has closed.
-    val scope = AnalysisScope(session, analysisMgr, overlays match {
-      case scala.Right((_, relations, _)) => relations.map(_._1)
-      case scala.Left(_) => Nil
-    })
+    val emptyScope = AnalysisScope(session, analyzer, Nil)
+    def statement(
+        state: Either[SparkThrowable with Throwable, AnalyzeState],
+        plan: LogicalPlan,
+        span: StatementSpan,
+        scopes: List[LocalScope],
+        isCondition: Boolean = false): (JObject, Option[LogicalPlan]) = state match {
+      case scala.Left(e) => (successJson(plan, None, Some(e), Some(emptyScope), span), None)
+      case scala.Right(s) => s.statement(plan, span, scopes, isCondition)
+    }
     // The batch is analyzed on its own: a SQL script that calls parse_sql does
     // not lend it its locals, and CALL is not run.
     SqlScriptingContextManager.create(null).runWith {
       InvokeProcedures.withoutInvocation {
-        JArray(parsed.zip(spans).map {
-          case (ParseFailed(errorObj), _) => errorObj
-          case (Parsed(plan), span) =>
-            overlays match {
-              case scala.Left(e) =>
-                inCallConf(callConf) { successJson(plan, None, Some(e), Some(scope), span) }
-              case scala.Right((variables, relations, markers)) =>
-                // Caller-supplied overlays eclipse the real objects for this statement only.
-                val (analyzed, error) = CallAnalyzerRegistry.create(analyzerOpt).runWith {
-                  SuppliedVariableRegistry.create(variables).runWith {
-                    SuppliedRelationRegistry.create(relations).runWith {
-                      inCallConf(callConf) {
-                        analyze(session, analyzerOpt, plan, markers)
-                      }
-                    }
-                  }
-                }
-                // Names are qualified under the conf the statement was analyzed with.
-                inCallConf(callConf) { successJson(plan, analyzed, error, Some(scope), span) }
-            }
-        }.toList)
+        inCallConf(callConf) {
+          JArray(parsed.zip(spans).map {
+            case (ParseFailed(errorObj), _) => errorObj
+            case (Parsed(script: CompoundBody), span) =>
+              val base = successJson(script, None, None, None, span)
+              val state = overlays.flatMap(_.forScript(base \ "parameter_markers"))
+              val nested = mutable.ListBuffer.empty[JObject]
+              walkScript(script, state.toOption, { (plan, origin, scopes, isCondition) =>
+                val (json, analyzed) =
+                  statement(state, plan, nestedSpan(span, origin), scopes, isCondition)
+                nested += json
+                analyzed
+              })
+              scriptJson(base, nested.toSeq, analyzeMode = true,
+                error = state.swap.toOption.map(errorObject(_, span)))
+            case (Parsed(plan), span) => statement(overlays, plan, span, Nil)._1
+          }.toList)
+        }
       }
     }
   }
@@ -404,12 +418,14 @@ object ParseSqlResult {
   private def checkDistinctIdentities(
       parameter: String,
       entries: Seq[(Seq[String], String)],
-      sameAs: (String, String) => Boolean): Unit = {
+      sameAs: (Seq[String], Seq[String]) => Boolean): Unit = {
     entries.zipWithIndex.foreach { case ((identity, text), i) =>
       val repeated = entries.take(i).exists { case (other, _) =>
-        SuppliedNames.sameName(other, identity, sameAs)
+        sameAs(other, identity)
       }
-      if (repeated) throw QueryExecutionErrors.invalidParseSqlContext(parameter, text)
+      if (repeated) {
+        throw QueryExecutionErrors.invalidParseSqlContextDuplicate(parameter, text)
+      }
     }
   }
 
@@ -435,8 +451,27 @@ object ParseSqlResult {
   private def isInternalError(e: SparkThrowable): Boolean =
     e.isInternalError || Option(e.getSqlState).exists(_.startsWith("XX"))
 
-  /** Character span of a statement object in the original batch. */
-  private case class StatementSpan(start: Int, length: Int)
+  /** One source per parser invocation, shared by every nested span in a script. */
+  private class StatementSource(val sql: String) {
+    val length: Int = sql.codePointCount(0, sql.length)
+
+    // Only error rendering needs a slice. Index a supplementary-character script at most once.
+    private lazy val codePoints = sql.codePoints().toArray
+
+    def slice(offset: Int, size: Int): String = {
+      if (length == sql.length) sql.substring(offset, offset + size)
+      else new String(codePoints, offset, size)
+    }
+  }
+
+  /** `start` is 1-based in the batch; `offset` is 0-based in the parser's source. */
+  private case class StatementSpan(
+      start: Int,
+      length: Int,
+      source: StatementSource,
+      offset: Int = 0) {
+    def text: String = source.slice(offset, length)
+  }
 
   /**
    * Code-point `start` for each statement in one forward pass over `batch`.
@@ -448,16 +483,633 @@ object ParseSqlResult {
     var lastUtf16 = 0
     var lastCp = 0
     statements.map { segment =>
-      val utf16 = math.max(0, math.min(segment.start, batch.length))
-      if (utf16 >= lastUtf16) {
-        lastCp += batch.codePointCount(lastUtf16, utf16)
-        lastUtf16 = utf16
-      } else {
-        lastCp = batch.codePointCount(0, utf16)
-        lastUtf16 = utf16
-      }
-      StatementSpan(lastCp + 1, charLength(segment))
+      lastCp += batch.codePointCount(lastUtf16, segment.start)
+      lastUtf16 = segment.start
+      val source = new StatementSource(segment.statement)
+      StatementSpan(lastCp + 1, source.length, source)
     }
+  }
+
+  /**
+   * Span of a statement nested in a SQL script. Parser origins are ANTLR code-point offsets into
+   * the enclosing top-level statement.
+   */
+  private def nestedSpan(parent: StatementSpan, origin: Origin): StatementSpan =
+    (origin.startIndex, origin.stopIndex) match {
+      case (Some(from), Some(to))
+          if from >= parent.offset && from <= to && to - parent.offset < parent.length =>
+        StatementSpan(parent.start + (from - parent.offset), to - from + 1, parent.source, from)
+      case _ => parent
+    }
+
+  /** A lexical SQL script scope whose locals are known so far. */
+  private final class LocalScope(val label: String) {
+    private val declared = mutable.LinkedHashMap.empty[String, DataType]
+    def declare(name: String, dataType: DataType): Unit =
+      declared.update(SuppliedVariableRegistry.variableNameKey(name), dataType)
+    def contains(name: String): Boolean = declared.contains(name)
+    def snapshot: SuppliedLocalScope = SuppliedLocalScope(label, declared.toList)
+
+    def fork(): LocalScope = {
+      val result = new LocalScope(label)
+      result.declared ++= declared
+      result
+    }
+  }
+
+  private type ScriptStatementVisitor =
+    (LogicalPlan, Origin, List[LocalScope], Boolean) => Option[LogicalPlan]
+
+  private case class KnownBindings(
+      variables: Seq[(Seq[String], DataType)],
+      relations: Seq[(Seq[String], SuppliedRelation)]) {
+    def intersect(other: KnownBindings, unchangedOnly: Boolean = false): KnownBindings = {
+      def common[T](
+          left: Seq[(Seq[String], T)],
+          right: Seq[(Seq[String], T)])(
+          same: (Seq[String], Seq[String]) => Boolean): Seq[(Seq[String], T)] = {
+        if (left eq right) {
+          left
+        } else {
+          left.filter { entry =>
+            // Recording a definition makes a fresh pair, retaining untouched pairs. A definition
+            // of the same type on the first iteration might infer a new type on the next one.
+            right.exists { candidate =>
+              (entry eq candidate) || (!unchangedOnly &&
+                same(entry._1, candidate._1) && entry._2 == candidate._2)
+            }
+          }
+        }
+      }
+      lazy val resolver = SQLConf.get.resolver
+      KnownBindings(
+        common(variables, other.variables)(SuppliedVariableRegistry.sameIdentity(_, _, resolver)),
+        common(relations, other.relations)(SuppliedNames.sameName(_, _, resolver)))
+    }
+  }
+
+  /**
+   * Walk a SQL script without executing it. Visit the SQL statements and control-flow conditions,
+   * whether or not the interpreter would reach them, but not control-only nodes. A BEGIN ... END
+   * block opens a local scope (named by its label); a FOR loop opens a scope named by its loop
+   * variable that declares one local per query column, as the interpreter does. Exception handler
+   * bodies are visited after the statements of their block. A simple CASE is visited as one
+   * `operand = value` condition per WHEN, as the interpreter evaluates it.
+   *
+   * Bindings propagate in order through ordinary blocks. After IF or CASE only identical
+   * bindings on every arm survive, including a no-op arm for a missing ELSE. Loops are visited
+   * once for coverage; after a loop we keep only bindings unchanged throughout the visit.
+   * Handlers start with bindings unchanged along the normal path of their block. EXIT handler
+   * outcomes join the normal exit; a CONTINUE handler can resume in the middle of the block, so
+   * only untouched bindings survive that block. We do not execute conditions, replay iterations
+   * or simulate exception dispatch at each leaf. Forgetting a stand-in allows catalog lookup.
+   */
+  private def walkScript(
+      script: CompoundBody,
+      state: Option[AnalyzeState],
+      visit: ScriptStatementVisitor): Unit = {
+    val empty = KnownBindings(Nil, Nil)
+    def snapshot: KnownBindings = state.fold(empty)(_.snapshot)
+    def restore(saved: KnownBindings): Unit = state.foreach(_.restore(saved))
+
+    // Collect only the intersection, not every intermediate state. Nested loops/handlers also
+    // contribute their intermediate states to the enclosing region.
+    var invariant: Option[KnownBindings] = None
+    def stableDuring(f: => Unit): KnownBindings = {
+      val outer = invariant
+      invariant = state.map(_.snapshot)
+      f
+      val stable = invariant.getOrElse(empty)
+      invariant = outer.map(_.intersect(stable, unchangedOnly = true))
+      stable
+    }
+
+    def alternatives[A](arms: Seq[A], entry: KnownBindings, fallback: Option[KnownBindings])(
+        walkArm: A => Unit): Unit = {
+      var common = fallback
+      arms.foreach { arm =>
+        restore(entry)
+        walkArm(arm)
+        val exit = snapshot
+        common = Some(common.fold(exit)(_.intersect(exit)))
+      }
+      common.foreach(restore)
+    }
+
+    // Visit even the suffix after a jump, but do not assume it ran at the target's exit.
+    val jumps = mutable.Map.empty[String, KnownBindings]
+    def jump(label: String): Unit = state.foreach { _ =>
+      val exit = snapshot
+      jumps.update(label, jumps.get(label).fold(exit)(_.intersect(exit)))
+    }
+    def joinJumps(label: Option[String]): Unit =
+      label.flatMap(jumps.remove).foreach(exit => restore(snapshot.intersect(exit)))
+
+    def walk(node: CompoundPlanStatement, scopes: List[LocalScope]): Unit = {
+      def statement(
+          plan: LogicalPlan,
+          origin: Origin,
+          isCondition: Boolean): Option[LogicalPlan] = {
+        val analyzed = visit(plan, origin, scopes, isCondition)
+        invariant = invariant.map(_.intersect(snapshot, unchangedOnly = true))
+        analyzed
+      }
+      def walkCondition(s: SingleStatement): Unit =
+        statement(s.parsedPlan, s.origin, isCondition = true)
+      def branches(bodies: Seq[CompoundBody], otherwise: Option[CompoundBody]): Unit = {
+        val entry = snapshot
+        alternatives(bodies ++ otherwise, entry, Option.when(otherwise.isEmpty)(entry))(
+          walk(_, scopes))
+      }
+      node match {
+        case s: SingleStatement =>
+          statement(s.parsedPlan, s.origin, isCondition = false)
+        case body: CompoundBody =>
+          val inner = if (body.isScope) {
+            new LocalScope(body.label.getOrElse("")) :: scopes
+          } else {
+            scopes
+          }
+          if (body.handlers.isEmpty) {
+            body.collection.foreach(walk(_, inner))
+          } else {
+            def walkHandledBlock(): Unit = {
+              val handlerEntry = stableDuring { body.collection.foreach(walk(_, inner)) }
+              alternatives(body.handlers, handlerEntry, Some(snapshot)) { handler =>
+                // A single-statement handler can itself be a DECLARE without a BEGIN scope.
+                walk(handler, inner.map(_.fork()))
+              }
+            }
+            if (body.handlers.exists(_.handlerType == ExceptionHandlerType.CONTINUE)) {
+              restore(stableDuring { walkHandledBlock() })
+            } else {
+              walkHandledBlock()
+            }
+          }
+          joinJumps(body.label)
+        case handler: ExceptionHandler if handler.body.isScope =>
+          walk(handler.body, scopes)
+        case handler: ExceptionHandler =>
+          // A single-statement handler body carries the origin of the whole DECLARE ... HANDLER;
+          // its parsed plan has the statement's own span.
+          handler.body.collection.foreach {
+            case s: SingleStatement =>
+              val origin = s.parsedPlan.origin
+              val span = if (origin.startIndex.isDefined && origin.stopIndex.isDefined) {
+                origin
+              } else {
+                s.origin
+              }
+              statement(s.parsedPlan, span, isCondition = false)
+            case other => walk(other, scopes)
+          }
+        case i: IfElseStatement =>
+          i.conditions.foreach(walkCondition)
+          branches(i.conditionalBodies, i.elseBody)
+        case c: SearchedCaseStatement =>
+          c.conditions.foreach(walkCondition)
+          branches(c.conditionalBodies, c.elseBody)
+        case c: SimpleCaseStatement =>
+          c.conditionExpressions.foreach { e =>
+            val equal = EqualTo(c.caseVariableExpression, e)
+            val plan = Project(Seq(Alias(equal, "condition")()), OneRowRelation())
+            statement(plan, e.origin, isCondition = true)
+          }
+          branches(c.conditionalBodies, c.elseBody)
+        case w: WhileStatement =>
+          walkCondition(w.condition)
+          restore(stableDuring { walk(w.body, scopes) })
+          joinJumps(w.label)
+        case r: RepeatStatement =>
+          restore(stableDuring {
+            walk(r.body, scopes)
+            walkCondition(r.condition)
+          })
+          joinJumps(r.label)
+        case l: LoopStatement =>
+          restore(stableDuring { walk(l.body, scopes) })
+          joinJumps(l.label)
+        case f: ForStatement =>
+          val analyzed = statement(f.query.parsedPlan, f.query.origin, isCondition = false)
+          val loopScope = new LocalScope(f.variableName.getOrElse(""))
+          analyzed.foreach(_.output.foreach(a => loopScope.declare(a.name, a.dataType)))
+          restore(stableDuring { walk(f.body, loopScope :: scopes) })
+          joinJumps(f.label)
+        case l: LeaveStatement => jump(l.label)
+        case i: IterateStatement => jump(i.label)
+        case _: ErrorCondition =>
+      }
+    }
+    walk(script, Nil)
+  }
+
+  /** The types known at this point in one batch, shared by its top-level and nested statements. */
+  private final class AnalyzeState(
+      session: ClassicSparkSession,
+      mgr: CatalogManager,
+      analyzerOpt: Option[Analyzer],
+      markers: Seq[(String, DataType)],
+      private var variables: Seq[(Seq[String], DataType)],
+      private var relations: Seq[(Seq[String], SuppliedRelation)]) {
+
+    def snapshot: KnownBindings = KnownBindings(variables, relations)
+
+    def restore(saved: KnownBindings): Unit = {
+      variables = saved.variables
+      relations = saved.relations
+    }
+
+    // SparkSession.sql checks marker forms across the whole script before it rejects positional
+    // arguments. Checking only at a leaf could accept a mixture or bind the first value twice.
+    def forScript(used: JValue): Either[SparkThrowable with Throwable, AnalyzeState] = {
+      try {
+        if ((used \ "named") != JNothing && (used \ "unnamed_count") != JNothing) {
+          throw QueryCompilationErrors.invalidQueryMixedQueryParameters()
+        }
+        if (markers.exists(_._1 == "?")) {
+          throw SqlScriptingErrors.positionalParametersAreNotSupportedWithSqlScripting()
+        }
+        scala.Right(this)
+      } catch {
+        case e: SparkThrowable with Throwable if !isInternalError(e) => scala.Left(e)
+      }
+    }
+
+    def statement(
+        plan: LogicalPlan,
+        span: StatementSpan,
+        scopes: List[LocalScope],
+        isCondition: Boolean = false): (JObject, Option[LogicalPlan]) = {
+      val scope = AnalysisScope(session, analyzerOpt.getOrElse(session.sessionState.analyzer),
+        relations.map(_._1))
+      val (analyzed, error) = CallAnalyzerRegistry.create(analyzerOpt).runWith {
+        SuppliedVariableRegistry.create(variables).runWith {
+          SuppliedRelationRegistry.create(relations).runWith {
+            SuppliedLocalScopeRegistry.create(scopes.reverse.map(_.snapshot)).runWith {
+              if (isCondition) {
+                analyzeCondition(session, analyzerOpt, plan, markers, span)
+              } else {
+                analyze(session, analyzerOpt, resolveTempDrop(plan), markers)
+              }
+            }
+          }
+        }
+      }
+      // Only a successfully analyzed declaration contributes a type. In particular a DECLARE
+      // with an explicit type and an invalid DEFAULT must not make its name visible.
+      val (result, failure) = try {
+        analyzed.foreach(record(_, scopes))
+        (analyzed, error)
+      } catch {
+        case e: SparkThrowable with Throwable if !isInternalError(e) => (None, Some(e))
+      }
+      (successJson(plan, result, failure, Some(scope), span), result)
+    }
+
+    private def sameName(left: Seq[String], right: Seq[String]): Boolean =
+      SuppliedNames.sameName(left, right, SQLConf.get.resolver)
+
+    private def tempIdentity(parts: Seq[String]): Option[Seq[String]] = {
+      if (parts.length == 1 || CatalogManager.isSessionQualifiedViewName(parts)) {
+        Some(sessionIdent(parts.last))
+      } else if (parts.length == 2 && mgr.v1SessionCatalog.isGlobalTempViewDB(parts.head)) {
+        Some(Seq(mgr.v1SessionCatalog.globalTempDatabase, parts.last))
+      } else {
+        None
+      }
+    }
+
+    // DROP of a bare name prefers a temp view, even when it exists only in this call. Bind just
+    // this command's identifier, so its reported target agrees with the overlay being removed.
+    private def resolveTempDrop(plan: LogicalPlan): LogicalPlan = plan match {
+      case d @ (_: DropTable | _: DropView) if relations.nonEmpty =>
+        def bind(child: LogicalPlan): LogicalPlan = child match {
+          case u @ UnresolvedIdentifier(parts, _) =>
+            if (tempIdentity(parts).exists(id => relations.exists(r => sameName(r._1, id)))) {
+              val ident = Identifier.of(parts.init.toArray, parts.last)
+              ResolvedIdentifier(FakeSystemCatalog, ident)
+            } else {
+              u
+            }
+          case p: PlanWithUnresolvedIdentifier =>
+            p.copy(planBuilder = (parts, children) => bind(p.planBuilder(parts, children)))
+          case other => other
+        }
+        d.withNewChildren(d.children.map(bind))
+      case _ => plan
+    }
+
+    private def relationExists(id: Seq[String]): Boolean = relations.exists(r =>
+      sameName(r._1, id)) || {
+      if (CatalogManager.isSessionQualifiedViewName(id)) {
+        mgr.v1SessionCatalog.getRawTempView(id.last).isDefined
+      } else if (id.length == 2 && mgr.v1SessionCatalog.isGlobalTempViewDB(id.head)) {
+        mgr.v1SessionCatalog.getRawGlobalTempView(id.last).isDefined
+      } else {
+        val catalog = mgr.catalog(id.head)
+        val ident = Identifier.of(id.tail.init.toArray, id.last)
+        (catalog match {
+          case t: TableCatalog => t.tableExists(ident)
+          case _ => false
+        }) || (catalog match {
+          case v: ViewCatalog => v.viewExists(ident)
+          case _ => false
+        })
+      }
+    }
+
+    private def createMode(ifNotExists: Boolean, replace: Boolean = false): SaveMode = {
+      if (ifNotExists) SaveMode.Ignore
+      else if (replace) SaveMode.Overwrite
+      else SaveMode.ErrorIfExists
+    }
+
+    private def carriedKind(id: Seq[String]): Option[SuppliedRelation.Kind] =
+      SuppliedNames.find(relations, id, SQLConf.get.resolver).map(_.kind)
+
+    private def create(
+        id: Seq[String],
+        schema: => Option[StructType],
+        mode: SaveMode,
+        kind: SuppliedRelation.Kind = SuppliedRelation.Table): Unit = mode match {
+      case SaveMode.Ignore | SaveMode.Append if relationExists(id) =>
+        // Neither IF NOT EXISTS nor appending data changes the schema of an existing relation.
+      case SaveMode.ErrorIfExists if relationExists(id) =>
+        if (CatalogManager.isSessionQualifiedViewName(id) ||
+            id.length == 2 && mgr.v1SessionCatalog.isGlobalTempViewDB(id.head)) {
+          throw new TempTableAlreadyExistsException(toSQLId(Seq(id.last)))
+        }
+        throw new TableAlreadyExistsException(id)
+      case _ =>
+        if (mode == SaveMode.Overwrite) {
+          (kind, carriedKind(id)) match {
+            case (SuppliedRelation.View, Some(SuppliedRelation.Table)) =>
+              throw QueryCompilationErrors.unsupportedCreateOrReplaceViewOnTableError(id, true)
+            case (SuppliedRelation.Table, Some(SuppliedRelation.View)) =>
+              throw new TableAlreadyExistsException(id)
+            case _ =>
+          }
+        }
+        putRelation(id, schema, kind)
+    }
+
+    private def putRelation(
+        id: Seq[String],
+        schema: Option[StructType],
+        kind: SuppliedRelation.Kind): Unit = {
+      relations = (id -> SuppliedRelation(schema, kind)) +:
+        relations.filterNot(r => sameName(r._1, id))
+    }
+
+    private def createV2Table(c: V2CreateTablePlan): Unit = c.name match {
+      case ResolvedIdentifier(catalog: TableCatalog, ident) =>
+        val id = catalogIdentParts(catalog.name(), ident)
+        def schema: Option[StructType] = c match {
+          case t: V2CreateTableAsSelectPlan =>
+            Some(ctasSchema(t.query.schema, catalog.useNullableQuerySchema()))
+          case _ => Option.when(c.columns.nonEmpty)(c.tableSchema)
+        }
+        def replace(orCreate: Boolean): Unit = {
+          if (!orCreate && (carriedKind(id).contains(SuppliedRelation.View) ||
+              !relationExists(id))) {
+            throw QueryCompilationErrors.cannotReplaceMissingTableError(catalog.name(), ident)
+          }
+          create(id, schema, SaveMode.Overwrite)
+        }
+        c match {
+          case t: CreateTable => create(id, schema, createMode(t.ignoreIfExists))
+          case t: CreateTableAsSelect => create(id, schema, createMode(t.ignoreIfExists))
+          case t: ReplaceTable => replace(t.orCreate)
+          case t: ReplaceTableAsSelect => replace(t.orCreate)
+          case _ =>
+        }
+      case _ =>
+    }
+
+    private def viewSchema(
+        id: Seq[String],
+        query: LogicalPlan,
+        columns: Seq[(String, Option[String])]): StructType = {
+      val names = columns.map(_._1)
+      if (names.isEmpty) {
+        query.schema
+      } else {
+        if (names.length > query.output.length) {
+          throw QueryCompilationErrors.cannotCreateViewNotEnoughColumnsError(id, names, query)
+        } else if (names.length < query.output.length) {
+          throw QueryCompilationErrors.cannotCreateViewTooManyColumnsError(id, names, query)
+        }
+        DataWritingCommand.logicalPlanOutputWithNames(query, names).toStructType
+      }
+    }
+
+    private def createV2View(v: CreateView, catalog: ViewCatalog, ident: Identifier): Unit = {
+      val id = catalogIdentParts(catalog.name(), ident)
+      val carried = carriedKind(id)
+      // A caller-supplied schema establishes existence but not kind. Where kind matters, the
+      // catalog can still tell us whether this identity names a real view or table.
+      def hasKind(kind: SuppliedRelation.Kind)(inCatalog: => Boolean): Boolean = carried match {
+        case None | Some(SuppliedRelation.Unspecified) => inCatalog
+        case Some(found) => found == kind
+      }
+      def viewExists: Boolean = hasKind(SuppliedRelation.View)(catalog.viewExists(ident))
+      def tableExists: Boolean = hasKind(SuppliedRelation.Table) {
+        catalog match {
+          case tables: TableCatalog => tables.tableExists(ident)
+          case _ => false
+        }
+      }
+
+      // CreateV2ViewExec skips schema validation only for an existing view. A table collision
+      // is handled after validation, including for IF NOT EXISTS and OR REPLACE.
+      if (v.allowExisting && viewExists) return
+      val schema = viewSchema(id, v.query, v.userSpecifiedColumns)
+      if (v.allowExisting) {
+        if (carried.isDefined || tableExists) return
+      } else if (v.replace) {
+        if (tableExists) {
+          throw QueryCompilationErrors.unsupportedCreateOrReplaceViewOnTableError(id, true)
+        }
+      } else if (carried.isDefined || tableExists || viewExists) {
+        throw QueryCompilationErrors.viewAlreadyExistsError(id)
+      }
+      putRelation(id, Some(schema), SuppliedRelation.View)
+    }
+
+    private def ctasSchema(schema: StructType, nullable: Boolean): StructType = {
+      val raw = CharVarcharUtils.getRawSchema(removeInternalMetadata(schema), SQLConf.get)
+      if (nullable) raw.asNullable else raw
+    }
+
+    private def drop(id: Seq[String], isView: Boolean): Unit = {
+      carriedKind(id) match {
+        case Some(SuppliedRelation.Table) if isView =>
+          throw QueryCompilationErrors.wrongCommandForObjectTypeError(
+            "DROP VIEW", "VIEW", toSQLId(id), "TABLE", "DROP TABLE")
+        case Some(SuppliedRelation.View) if !isView =>
+          throw QueryCompilationErrors.wrongCommandForObjectTypeError(
+            "DROP TABLE", "TABLE", toSQLId(id), "VIEW", "DROP VIEW")
+        case _ =>
+      }
+      relations = relations.filterNot(r => sameName(r._1, id))
+    }
+
+    private def recordDeclaration(c: CreateVariable, scope: Option[LocalScope]): Unit = {
+      // Use the analyzed names, including those computed by IDENTIFIER. As in CreateVariableExec,
+      // validate the whole list before adding any names: a failed DECLARE may not shadow a
+      // previously visible variable or leave its earlier declarators in scope.
+      val names = c.names.map { r =>
+        val ident = r.asInstanceOf[ResolvedIdentifier].identifier
+        SuppliedVariableRegistry.variableNameKey(ident.name())
+      }
+      val seen = mutable.HashSet.empty[String]
+      def reject(condition: String, name: String): Nothing = {
+        val parts = scope.map(s => Seq(s.label, name)).getOrElse(sessionIdent(name))
+        throw new AnalysisException(condition, Map("variableName" -> toSQLId(parts)), c.origin)
+      }
+      def exists(name: String): Boolean = scope match {
+        case Some(local) => local.contains(name)
+        case None =>
+          variables.exists(_._1 == sessionIdent(name)) ||
+            mgr.tempVariableManager.get(Seq(name)).isDefined
+      }
+      names.foreach { name =>
+        if (!seen.add(name)) reject("DUPLICATE_VARIABLE_NAME_INSIDE_DECLARE", name)
+        if (!c.replace && exists(name)) reject("VARIABLE_ALREADY_EXISTS", name)
+      }
+      val dataType = c.defaultExpr.child.dataType
+      scope match {
+        case Some(local) => names.foreach(local.declare(_, dataType))
+        case None =>
+          val additions = names.map(name => sessionIdent(name) -> dataType)
+          variables = additions ++ variables.filterNot(v => additions.exists(_._1 == v._1))
+      }
+    }
+
+    /**
+     * Record only the direct command's type or schema. Other effects (including ALTER, USE, SET
+     * and commands inside EXPLAIN or EXECUTE IMMEDIATE) are not simulated. Catalog-only DDL
+     * still analyzes against real objects; CREATE LIKE gets its schema from its catalog source.
+     * DROP removes a stand-in and never hides or removes the underlying catalog object.
+     */
+    private def record(analyzed: LogicalPlan, scopes: List[LocalScope]): Unit = analyzed match {
+      case c: CreateVariable => recordDeclaration(c, scopes.headOption)
+      case DropVariable(ResolvedIdentifier(_, ident), _) if scopes.isEmpty =>
+        val id = SuppliedVariableRegistry.sessionIdentity(ident.name())
+        variables = variables.filterNot(_._1 == id)
+      case c: CreateDataSourceTableCommand =>
+        create(persistedTableParts(c.table.identifier),
+          Option.when(c.table.schema.nonEmpty)(c.table.schema),
+          createMode(c.ignoreIfExists))
+      case c: CreateTableCommand =>
+        create(persistedTableParts(c.table.identifier),
+          Option.when(c.table.schema.nonEmpty)(c.table.schema),
+          createMode(c.ignoreIfExists))
+      case c: V1CreateTableAsSelectCommand =>
+        val output = DataWritingCommand.logicalPlanOutputWithNames(c.query, c.outputColumnNames)
+        create(persistedTableParts(c.tableIdentifier),
+          Some(ctasSchema(output.toStructType, c.useNullableQuerySchema)), c.mode)
+      case c: V2CreateTablePlan => createV2Table(c)
+      case c: CreateTableLikeCommand =>
+        create(persistedTableParts(c.targetTable),
+          Some(mgr.v1SessionCatalog.getTempViewOrPermanentTableMetadata(c.sourceTable).schema),
+          createMode(c.ifNotExists))
+      case c @ CreateTableLike(ResolvedIdentifier(catalog, ident), source, _, _, _, _, _) =>
+        create(catalogIdentParts(catalog.name(), ident), Some(source match {
+          case v: ResolvedTempView => v.metadata.schema
+          case _ => source.schema
+        }), createMode(c.ifNotExists))
+      case v: CreateViewCommand =>
+        val id = v.viewType match {
+          case LocalTempView => sessionIdent(v.name.table)
+          case GlobalTempView => Seq(mgr.v1SessionCatalog.globalTempDatabase, v.name.table)
+          case PersistedView => persistedTableParts(v.name)
+        }
+        // CreateViewCommand validates the column list even when IF NOT EXISTS is a no-op.
+        val schema = viewSchema(id, v.plan, v.userSpecifiedColumns)
+        create(id, Some(schema), createMode(v.allowExisting, v.replace), SuppliedRelation.View)
+      case v: CreateView => v.child match {
+        case ResolvedIdentifier(catalog: ViewCatalog, ident) => createV2View(v, catalog, ident)
+        case _ =>
+      }
+      case v: CreateTempViewUsing =>
+        val id = if (v.global) {
+          Seq(mgr.v1SessionCatalog.globalTempDatabase, v.tableIdent.table)
+        } else {
+          sessionIdent(v.tableIdent.table)
+        }
+        create(id, v.userSpecifiedSchema,
+          createMode(ifNotExists = false, replace = v.replace), SuppliedRelation.View)
+      case d: DropTempViewCommand =>
+        val parts = d.ident.namespace().toSeq :+ d.ident.name()
+        // DROP TABLE may also drop a local or global temporary view.
+        tempIdentity(parts).foreach(drop(_, isView = true))
+      case d: DropTableCommand => drop(persistedTableParts(d.tableName), d.isView)
+      case DropTable(ResolvedIdentifier(catalog, ident), _, _) =>
+        drop(catalogIdentParts(catalog.name(), ident), isView = false)
+      case DropView(ResolvedIdentifier(catalog, ident), _) =>
+        drop(catalogIdentParts(catalog.name(), ident), isView = true)
+      case _ =>
+    }
+  }
+
+  private def analyzeCondition(
+      session: ClassicSparkSession,
+      analyzerOpt: Option[Analyzer],
+      plan: LogicalPlan,
+      markers: Seq[(String, DataType)],
+      span: StatementSpan): (Option[LogicalPlan], Option[SparkThrowable with Throwable]) = {
+    val (analyzed, error) = analyze(session, analyzerOpt, plan, markers)
+    analyzed match {
+      case Some(a) if a.output.map(_.dataType) != Seq(BooleanType) =>
+        val text = span.text
+        val origin = Origin(
+          startIndex = Some(0),
+          stopIndex = Some(span.length - 1),
+          sqlText = Some(text))
+        val e = SqlScriptingErrors.invalidBooleanStatement(origin, text)
+          .asInstanceOf[SparkThrowable with Throwable]
+        (None, Some(e))
+      case _ => (analyzed, error)
+    }
+  }
+
+  /**
+   * JSON for a SQL script: the script's own statement object plus a `statements` array with one
+   * object per SQL statement and control-flow condition, ordered by `start`. In ANALYZE mode
+   * the script succeeds only with valid bindings and successful nested statements, and its
+   * table / routine references are the union of the qualified nested ones.
+   */
+  private def scriptJson(
+      base: JObject,
+      nested: Seq[JObject],
+      analyzeMode: Boolean,
+      error: Option[JObject] = None): JObject = {
+    val ordered = nested.zipWithIndex.sortBy { case (obj, index) =>
+      val start = obj \ "start" match {
+        case JInt(n) => n.toInt
+        case _ => 0
+      }
+      (start, index)
+    }.map(_._1)
+    val refKeys = Seq("target_table_references", "source_table_references", "function_references")
+    val fields = if (!analyzeMode) {
+      base.obj
+    } else {
+      val analyzeSuccess = "analyze_success" -> JBool(
+        error.isEmpty && ordered.forall(o => (o \ "analyze_success") == JBool(true)))
+      val nestedRefs = refKeys.flatMap { key =>
+        val refs = ordered.flatMap(o => o \ key match {
+          case JArray(values) => values
+          case _ => Nil
+        }).distinct
+        if (refs.isEmpty) None else Some(key -> JArray(refs.toList))
+      }
+      val kept = base.obj.filterNot(f => refKeys.contains(f._1))
+      val (head, tail) = kept.splitAt(kept.indexWhere(_._1 == "statement_code") + 1)
+      head ++ (analyzeSuccess +: nestedRefs) ++ tail ++ error.map("error" -> _)
+    }
+    JObject(fields :+ ("statements" -> JArray(ordered.toList)))
   }
 
   /** Parsed plan, or parse-failure JSON for this statement. */
@@ -536,8 +1188,7 @@ object ParseSqlResult {
         throw QueryExecutionErrors.invalidParseSqlContext("relations", schemaDdl)
     }
     dataType match {
-      case schema: StructType if schema.nonEmpty =>
-        (parts, CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema))
+      case schema: StructType if schema.nonEmpty => (parts, schema)
       case _ =>
         throw QueryExecutionErrors.invalidParseSqlContext("relations", schemaDdl)
     }
@@ -624,23 +1275,24 @@ object ParseSqlResult {
   }
 
   /**
-   * The session, the catalog manager one ANALYZE call resolves names with, and the canonical
+   * The session, the analyzer one ANALYZE call resolves names with, and the canonical
    * identities of the relations the call supplies.
    */
   private case class AnalysisScope(
       session: ClassicSparkSession,
-      catalogManager: CatalogManager,
+      analyzer: Analyzer,
       suppliedIdentities: Seq[Seq[String]]) {
+    def catalogManager: CatalogManager = analyzer.catalogManager
     def catalog: SessionCatalog = catalogManager.v1SessionCatalog
 
-    /**
-     * Whether the bare name `name` is a supplied session relation, which a statement reads
-     * before any temp view of that name, as analysis does.
-     */
-    def isSuppliedSessionRelation(name: String): Boolean = {
-      val resolver = SQLConf.get.resolver
-      val identity = SuppliedNames.sessionIdentity(name)
-      suppliedIdentities.exists(SuppliedNames.sameName(_, identity, resolver))
+    def isSupplied(identity: Seq[String]): Boolean =
+      suppliedIdentities.exists(SuppliedNames.sameName(_, identity, SQLConf.get.resolver))
+
+    /** Whether `parts` names a supplied global temp relation (`<global_temp>.<name>`). */
+    def isSuppliedGlobalTempRelation(parts: Seq[String]): Boolean = {
+      val globalTemp = SQLConf.get.getConf(StaticSQLConf.GLOBAL_TEMP_DATABASE)
+      parts.length == 2 && parts.head.equalsIgnoreCase(globalTemp) &&
+        isSupplied(Seq(globalTemp, parts(1)))
     }
   }
 
@@ -671,24 +1323,26 @@ object ParseSqlResult {
         val analyzedTargets = analyzedRefs.map(_.targetTables).getOrElse(Nil)
         val analyzedSources = analyzedRefs.map(_.sourceTables).getOrElse(Nil)
         val analysisSucceeded = analyzed.isDefined
+        def existing(parts: Seq[String]): Seq[String] =
+          qualifySource(parts, s, parseRefs.pathNames)
         (
           uniqueIdentities(
             qualifyParseIdentities(
               parseRefs.targetTables, analyzedTargets, analysisSucceeded, s,
-              qualifyTarget(_, plan, s)),
+              qualifyTarget(_, plan, s, existing)),
             s),
           uniqueIdentities(
             qualifyParseIdentities(
               parseRefs.sourceTables, analyzedSources, analysisSucceeded, s,
-              qualifySource(_, s)),
+              existing),
             s),
-          uniqueIdentities(parseRefs.functions.map(qualifyRoutine(_, s)), s)
+          uniqueIdentities(qualifyRoutines(parseRefs.routines, s), s)
         )
       }.getOrElse(
-        (parseRefs.targetTables, parseRefs.sourceTables, parseRefs.functions))
+        (parseRefs.targetTables, parseRefs.sourceTables, parseRefs.functionNames))
     } catch {
       case e: SparkThrowable with Throwable if !isInternalError(e) =>
-        (parseRefs.targetTables, parseRefs.sourceTables, parseRefs.functions)
+        (parseRefs.targetTables, parseRefs.sourceTables, parseRefs.functionNames)
     }
     if (targetTables.nonEmpty) {
       fields += "target_table_references" ->
@@ -708,25 +1362,41 @@ object ParseSqlResult {
     }
     parseRefs.parameterMarkers.foreach(markers => fields += "parameter_markers" -> markers)
     analyzeError.foreach { e =>
-      fields += "error" -> errorObject(e)
+      fields += "error" -> errorObject(e, span)
     }
     JObject(fields.toList)
   }
 
-  /** Unicode code-point length of the trimmed statement text. */
-  private def charLength(segment: PositionedSqlStatement): Int = {
-    val text = segment.statement
-    if (text.isEmpty) 0 else text.codePointCount(0, text.length)
-  }
-
-  /** STANDARD JSON of `e`. Nested `queryContext` is left to the renderer. */
-  private def errorObject(e: SparkThrowable with Throwable): JObject = {
-    parseJson(
+  /** STANDARD JSON, with script-owned contexts expressed in the nested statement's coordinates. */
+  private def errorObject(e: SparkThrowable with Throwable, span: StatementSpan): JObject = {
+    val error = parseJson(
       SparkThrowableHelper.getMessage(e, ErrorMessageFormat.STANDARD)).asInstanceOf[JObject]
+    if (span.offset == 0) return error
+
+    // STANDARD renders the contexts in order but omits their source SQL. Inspect the actual
+    // contexts: a view, an EXECUTE IMMEDIATE body, or a separately parsed expression can have
+    // indexes that happen to fall within this span.
+    JObject(error.obj.map {
+      case ("queryContext", JArray(contexts)) =>
+        "queryContext" -> JArray(contexts.zip(e.getQueryContext.iterator).map {
+          case (obj: JObject, c: SQLQueryContext)
+              if c.originObjectType.isEmpty && c.sqlText.exists(_ eq span.source.sql) =>
+            val inSpan = c.startIndex >= span.offset && c.stopIndex >= c.startIndex &&
+              c.stopIndex - span.offset < span.length
+            JObject(obj.obj.flatMap {
+              // A shared CASE operand has no position in the WHEN value. Keep its fragment.
+              case (key @ ("startIndex" | "stopIndex"), JInt(n)) =>
+                Option.when(inSpan)(key -> JInt(n - span.offset))
+              case other => Some(other)
+            })
+          case (obj, _) => obj
+        })
+      case other => other
+    })
   }
 
   private def errorJson(e: SparkThrowable with Throwable, span: StatementSpan): JObject = {
-    val errorObj = errorObject(e)
+    val errorObj = errorObject(e, span)
     val origin = e match {
       case p: ParseException => Some(p.start)
       case s: SqlScriptingException => Some(s.origin)
@@ -813,6 +1483,14 @@ object ParseSqlResult {
   }
 
   /**
+   * The CTE aliases that can shadow a statement target, such as the target of DELETE, UPDATE or
+   * MERGE, given the aliases in `scope`. The analyzer never resolves such a target against a CTE,
+   * unless `spark.sql.legacy.cteSubstituteDmlTarget` restores the substitution.
+   */
+  private def targetScope(scope: CteScope): CteScope =
+    if (SQLConf.get.getConf(SQLConf.LEGACY_CTE_SUBSTITUTE_DML_TARGET)) scope else Set.empty
+
+  /**
    * Deep plan walk that hands each node the CTE aliases in scope there and the
    * table-reference role for relation nodes at that position, and covers tree
    * slots that standard `collect` / `collectWithSubqueries` miss.
@@ -842,7 +1520,7 @@ object ParseSqlResult {
     val nextScope = childScope(parent, scope)
     parent match {
       case m: MergeIntoTable =>
-        visitPlan(m.targetTable, scope, TableRefRole.Target)(f)
+        visitPlan(m.targetTable, targetScope(scope), TableRefRole.Target)(f)
         visitPlan(m.sourceTable, scope, TableRefRole.Source)(f)
       case i: UnresolvedInsert =>
         visitPlan(i.table, scope, TableRefRole.Target)(f)
@@ -859,6 +1537,9 @@ object ParseSqlResult {
       case r: ReplaceTableAsSelect =>
         visitPlan(r.name, scope, TableRefRole.Target)(f)
         visitPlan(r.query, nextScope, TableRefRole.Source)(f)
+      case c: CreateTableLike =>
+        visitPlan(c.name, scope, TableRefRole.Target)(f)
+        visitPlan(c.source, scope, TableRefRole.Source)(f)
       case cv: CreateView =>
         visitPlan(cv.child, scope, TableRefRole.Target)(f)
         visitPlan(cv.query, nextScope, TableRefRole.Source)(f)
@@ -888,9 +1569,11 @@ object ParseSqlResult {
       case _ =>
         statementSubqueries(parent).foreach(sq => visitPlan(sq, nextScope, TableRefRole.Source)(f))
         parent.children.foreach { child =>
-          val childRole =
-            if (isTargetTableChild(parent)) TableRefRole.Target else role
-          visitPlan(child, nextScope, childRole)(f)
+          if (isTargetTableChild(parent)) {
+            visitPlan(child, targetScope(nextScope), TableRefRole.Target)(f)
+          } else {
+            visitPlan(child, nextScope, role)(f)
+          }
         }
     }
   }
@@ -935,7 +1618,7 @@ object ParseSqlResult {
       case c: CacheTable if c.multipartIdentifier.isEmpty || c.isAnalyzed =>
         visitPlan(c.table, scope, TableRefRole.Target)(f)
       // The query of a v1 CTAS, CREATE VIEW, ALTER VIEW or INSERT is not a child after analysis.
-      case c: CreateDataSourceTableAsSelectCommand =>
+      case c: V1CreateTableAsSelectCommand =>
         visitPlan(c.query, scope, TableRefRole.Source)(f)
       case c: CreateViewCommand =>
         visitPlan(c.plan, scope, TableRefRole.Source)(f)
@@ -969,11 +1652,16 @@ object ParseSqlResult {
     }
   }
 
+  private case class RoutineReference(parts: Seq[String], tableFunction: Boolean)
+
   private final case class PlanReferences(
       targetTables: Seq[Seq[String]],
       sourceTables: Seq[Seq[String]],
-      functions: Seq[Seq[String]],
-      parameterMarkers: Option[JObject])
+      pathNames: Set[String],
+      routines: Seq[RoutineReference],
+      parameterMarkers: Option[JObject]) {
+    def functionNames: Seq[Seq[String]] = routines.map(_.parts).distinct
+  }
 
   /**
    * Collect multipart table/view identifiers, function names, and parameter
@@ -987,7 +1675,8 @@ object ParseSqlResult {
   private def collectPlanReferences(plan: LogicalPlan): PlanReferences = {
     val targetTables = mutable.LinkedHashSet.empty[Seq[String]]
     val sourceTables = mutable.LinkedHashSet.empty[Seq[String]]
-    val functions = mutable.LinkedHashSet.empty[Seq[String]]
+    val pathNames = mutable.HashSet.empty[String]
+    val routines = mutable.LinkedHashSet.empty[RoutineReference]
     // Targets of row-level rewrites. The rewritten query reads the target again in a
     // RewriteRead position, so that read is not a table the statement names. A subquery in the
     // same statement that reads the target is still a source.
@@ -1009,8 +1698,8 @@ object ParseSqlResult {
       }
     }
 
-    def addFunction(parts: Seq[String]): Unit = {
-      if (parts.nonEmpty) functions += parts
+    def addFunction(parts: Seq[String], tableFunction: Boolean = false): Unit = {
+      if (parts.nonEmpty) routines += RoutineReference(parts, tableFunction)
     }
 
     def visitExpr(e: Expression): Unit = e.foreach {
@@ -1031,7 +1720,11 @@ object ParseSqlResult {
       foreachExpressionDeep(p)(visitExpr)
       def add(parts: Seq[String]): Unit = addTable(parts, scope, role)
       p match {
-        case u: UnresolvedRelation => add(u.multipartIdentifier)
+        case u: UnresolvedRelation =>
+          val parts = u.multipartIdentifier
+          add(parts)
+          // Reads and DML search PATH; catalog commands (e.g. the source of LIKE) do not.
+          if (parts.length == 1 && !isCteName(parts, scope)) pathNames += parts.head
         case u: UnresolvedTable => add(u.multipartIdentifier)
         case u: UnresolvedView => add(u.multipartIdentifier)
         case u: UnresolvedTableOrView => add(u.multipartIdentifier)
@@ -1040,10 +1733,18 @@ object ParseSqlResult {
         case c: CreateTempViewUsing => addTarget(Seq(c.tableIdent.table))
         case c: CreateDataSourceTableCommand =>
           addTarget(persistedTableParts(c.table.identifier))
-        case c: CreateDataSourceTableAsSelectCommand =>
-          addTarget(persistedTableParts(c.table.identifier))
+        case c: V1CreateTableAsSelectCommand =>
+          addTarget(persistedTableParts(c.tableIdentifier))
         case c: CreateTableCommand =>
           addTarget(persistedTableParts(c.table.identifier))
+        case c: CreateTableLikeCommand =>
+          addTarget(persistedTableParts(c.targetTable))
+          val source = tableIdentifierParts(c.sourceTable)
+          if (source.length == 1 || CatalogManager.isSessionQualifiedViewName(source)) {
+            sourceTables += sessionIdent(source.last)
+          } else {
+            sourceTables += persistedTableParts(c.sourceTable)
+          }
         case c: DropTableCommand =>
           addTarget(tableIdentifierParts(c.tableName))
         case c: DropTempViewCommand =>
@@ -1054,7 +1755,7 @@ object ParseSqlResult {
           i.catalogTable.foreach(t => addTarget(persistedTableParts(t.identifier)))
         case i: InsertIntoDataSourceCommand =>
           i.logicalRelation.catalogTable.foreach(t => addTarget(persistedTableParts(t.identifier)))
-        case u: UnresolvedTableValuedFunction => addFunction(u.name)
+        case u: UnresolvedTableValuedFunction => addFunction(u.name, tableFunction = true)
         case w: ReplaceData => rewriteTargets ++= rewriteTargetParts(w.table)
         case w: WriteDelta => rewriteTargets ++= rewriteTargetParts(w.table)
         case w: InsertOnlyMerge => rewriteTargets ++= rewriteTargetParts(w.table)
@@ -1099,7 +1800,8 @@ object ParseSqlResult {
         if (unnamedCount > 0) markerFields += "unnamed_count" -> JInt(unnamedCount)
         Some(JObject(markerFields.toList))
       }
-    PlanReferences(targetTables.toSeq, sourceTables.toSeq, functions.toSeq, markers)
+    PlanReferences(
+      targetTables.toSeq, sourceTables.toSeq, pathNames.toSet, routines.toSeq, markers)
   }
 
   /**
@@ -1119,13 +1821,17 @@ object ParseSqlResult {
   /**
    * Select-list items with SQL types from the analyzed query output, so `*`
    * is expanded and names match analysis. INSERT reports the write projection
-   * (target columns), not the user's SELECT aliases.
+   * (target columns), not the user's SELECT aliases. DELETE, UPDATE and MERGE
+   * have no select list, so their affected-row counts are not reported.
    */
   private def collectTypedSelectList(
       analyzed: LogicalPlan,
       parsed: LogicalPlan): Seq[JObject] = {
     val query = primaryQueryPlan(analyzed)
-    if (query.resolved && query.output.nonEmpty) {
+    // A query such as SELECT * EXCEPT (id) can have a known, empty output. Do not fall back
+    // to the parsed star just because analysis expanded it to zero columns.
+    if (query.resolved && !isRowLevelDmlCommand(query) &&
+        (query.output.nonEmpty || !query.isInstanceOf[Command])) {
       query.output.map { attr =>
         JObject(
           "name" -> partsToJArray(Seq(attr.name)),
@@ -1135,6 +1841,14 @@ object ParseSqlResult {
     } else {
       collectSelectList(parsed)
     }
+  }
+
+  /** Whether `plan` is a DELETE, UPDATE or MERGE command, whose output is row counts. */
+  private def isRowLevelDmlCommand(plan: LogicalPlan): Boolean = plan match {
+    case _: RowLevelWrite | _: InsertOnlyMerge | _: DeleteFromTable | _: UpdateTable |
+         _: MergeIntoTable =>
+      true
+    case _ => false
   }
 
   private def uniqueIdentities(
@@ -1294,9 +2008,10 @@ object ParseSqlResult {
   private def qualifyTarget(
       parts: Seq[String],
       plan: LogicalPlan,
-      scope: AnalysisScope): Seq[String] = plan match {
+      scope: AnalysisScope,
+      existing: Seq[String] => Seq[String]): Seq[String] = plan match {
     case ExplainCommand(inner, _) =>
-      qualifyTarget(parts, inner, scope)
+      qualifyTarget(parts, inner, scope, existing)
     case c: CreateViewCommand if c.viewType == LocalTempView =>
       sessionIdent(parts.last)
     case c: CreateViewCommand if c.viewType == GlobalTempView =>
@@ -1305,22 +2020,56 @@ object ParseSqlResult {
       globalTempIdent(parts.last)
     case _: CreateTempViewUsing =>
       sessionIdent(parts.last)
-    case _: CreateTableAsSelect | _: ReplaceTableAsSelect | _: CreateTable |
+    case _: CreateTableAsSelect | _: ReplaceTableAsSelect | _: CreateTable | _: CreateTableLike |
          _: ReplaceTable | _: CreateView =>
       // Persistent DDL never names a temp view, even if one shares the name.
       qualifyWithCurrentNamespace(parts, scope)
     case _ =>
-      qualifySource(parts, scope)
+      existing(parts)
+  }
+
+  /** Best-effort identity when a read or DML target has no match in the analyzed plan. */
+  private def qualifyOnPath(name: String, scope: AnalysisScope): Seq[String] = {
+    val fallback = qualifyWithCurrentNamespace(Seq(name), scope)
+    val entries = scope.catalogManager.resolutionPathEntriesForAnalysis(None, Nil)
+      .filterNot(CatalogManager.isSystemBuiltinPathEntry)
+    // Probing the current namespace as the final entry cannot change the fallback.
+    val search = if (entries.lastOption.contains(fallback.init)) entries.dropRight(1) else entries
+    try {
+      search.iterator.flatMap { entry =>
+        if (CatalogManager.isSystemSessionPathEntry(entry)) {
+          val id = sessionIdent(name)
+          Option.when(scope.isSupplied(id) || scope.catalog.getRawTempView(name).isDefined)(id)
+        } else {
+          val id = SuppliedRelationRegistry.canonicalize(scope.catalogManager, entry :+ name)
+          if (scope.isSupplied(id)) {
+            Some(id)
+          } else {
+            scope.analyzer.getRelationResolution.lookupTableOrView(id).flatMap {
+              case ResolvedV1TableIdentifier(t) => Some(persistedTableParts(t))
+              case r => collectPlanReferences(r).sourceTables.headOption
+            }
+          }
+        }
+      }.nextOption().getOrElse(fallback)
+    } catch {
+      case e: SparkThrowable with Throwable if !isInternalError(e) => Seq(name)
+    }
   }
 
   private def qualifySource(
       parts: Seq[String],
-      scope: AnalysisScope): Seq[String] = {
-    if (CatalogManager.isSessionQualifiedViewName(parts)) {
+      scope: AnalysisScope,
+      pathNames: Set[String]): Seq[String] = {
+    if (parts.length == 1 && pathNames.contains(parts.head)) {
+      qualifyOnPath(parts.head, scope)
+    } else if (CatalogManager.isSessionQualifiedViewName(parts)) {
       // `session.v` and `system.session.v` name a temp view even when it does not exist.
       sessionIdent(parts.last)
-    } else if (parts.length == 1 && scope.isSuppliedSessionRelation(parts.head)) {
+    } else if (parts.length == 1 && scope.isSupplied(sessionIdent(parts.head))) {
       sessionIdent(parts.head)
+    } else if (scope.isSuppliedGlobalTempRelation(parts)) {
+      globalTempIdent(parts(1))
     } else if (scope.catalog.isTempView(parts)) {
       val globalTemp = SQLConf.get.getConf(StaticSQLConf.GLOBAL_TEMP_DATABASE)
       val last = parts.last
@@ -1334,80 +2083,28 @@ object ParseSqlResult {
     }
   }
 
-  private def qualifyRoutine(
-      parts: Seq[String],
-      scope: AnalysisScope): Seq[String] = {
-    val catalog = scope.catalog
-    def isTemp(name: String): Boolean =
-      catalog.isTemporaryFunction(FunctionIdentifier(name))
-    // The identity of routine `name` in path entry `entry`, spelled as the catalog spells it.
-    def persistentIn(entry: Seq[String], name: String): Option[Seq[String]] = entry match {
-      case Seq(cat, db) if cat.equalsIgnoreCase(CatalogManager.SESSION_CATALOG_NAME) =>
-        val ident = FunctionIdentifier(name, Some(db))
-        if (Try(catalog.isPersistentFunction(ident)).getOrElse(false)) {
-          catalog.qualifyIdentifier(ident).database
-            .map(Seq(CatalogManager.SESSION_CATALOG_NAME, _, name))
-        } else {
-          None
+  private def qualifyRoutines(
+      routines: Seq[RoutineReference],
+      scope: AnalysisScope): Seq[Seq[String]] = {
+    if (routines.isEmpty) return Nil
+    // Like the nested statement's analysis, use a fresh context. The caller's memoized PATH
+    // and view restrictions do not apply to a statement in the batch.
+    AnalysisContext.withNewAnalysisContext {
+      routines.map { ref =>
+        try {
+          scope.analyzer.lookupFunctionIdentity(ref.parts, ref.tableFunction).getOrElse {
+            if (ref.parts.length == 3 &&
+                ref.parts.head.equalsIgnoreCase(CatalogManager.SYSTEM_CATALOG_NAME)) {
+              ref.parts
+            } else {
+              qualifyWithCurrentNamespace(ref.parts, scope)
+            }
+          }
+        } catch {
+          // A catalog error stopped the search; do not claim a later candidate owns the name.
+          case e: SparkThrowable with Throwable if !isInternalError(e) => ref.parts
         }
-      case cat +: ns if ns.nonEmpty =>
-        Try(scope.catalogManager.catalog(cat)).toOption.collect {
-          case fc: FunctionCatalog
-              if Try(fc.functionExists(Identifier.of(ns.toArray, name))).getOrElse(false) =>
-            (fc.name() +: ns) :+ name
-        }
-      case _ => None
-    }
-    def isBuiltin(name: String): Boolean = {
-      val id = FunctionIdentifier(name)
-      FunctionRegistry.builtin.functionExists(id) ||
-        TableFunctionRegistry.builtin.functionExists(id)
-    }
-    def isSessionBuiltin(name: String): Boolean = {
-      val id = FunctionRegistry.builtinFunctionIdentifier(name)
-      !isTemp(name) && !isBuiltin(name) &&
-        (scope.session.sessionState.functionRegistry.functionExists(id) ||
-          scope.session.sessionState.tableFunctionRegistry.functionExists(id))
-    }
-    def builtinIdent(name: String): Seq[String] =
-      FunctionRegistry.builtinFunctionIdentifier(name).nameParts
-    def isSystemEntry(entry: Seq[String], ns: String): Boolean = entry match {
-      case Seq(cat, n) => cat.equalsIgnoreCase(CatalogManager.SYSTEM_CATALOG_NAME) &&
-        n.equalsIgnoreCase(ns)
-      case _ => false
-    }
-    // An unqualified name takes the first entry of the statement's path that has it, as in
-    // FunctionResolution. Without SET PATH the path is `spark.sql.defaultPath` when the path
-    // feature is on and that conf is set, and otherwise follows the session function order.
-    def onPath(name: String): Option[Seq[String]] = {
-      val entries = scope.catalogManager.resolutionPathEntriesForAnalysis(None, Nil)
-      // The current catalog and schema, which the fallback below qualifies with. A last entry
-      // equal to it would only repeat that fallback, so its metastore probe is skipped.
-      val fallback = scope.catalogManager.currentCatalog.name() +:
-        scope.catalogManager.currentNamespace.toSeq
-      entries.iterator.zipWithIndex.map { case (e, i) =>
-        if (isSystemEntry(e, CatalogManager.BUILTIN_NAMESPACE)) {
-          Option.when(isBuiltin(name) || isSessionBuiltin(name))(builtinIdent(name))
-        } else if (isSystemEntry(e, CatalogManager.SESSION_NAMESPACE)) {
-          Option.when(isTemp(name))(sessionIdent(name))
-        } else if (i == entries.size - 1 && e == fallback) {
-          None
-        } else {
-          persistentIn(e, name)
-        }
-      }.collectFirst { case Some(ident) => ident }
-    }
-    parts match {
-      case Seq(name) =>
-        onPath(name).getOrElse(qualifyWithCurrentNamespace(parts, scope))
-      case Seq(ns, name) if isSystemNamespace(ns) =>
-        Seq(CatalogManager.SYSTEM_CATALOG_NAME, ns.toLowerCase(Locale.ROOT), name)
-      case Seq(cat, ns, name)
-          if cat.equalsIgnoreCase(CatalogManager.SYSTEM_CATALOG_NAME) &&
-            isSystemNamespace(ns) =>
-        Seq(CatalogManager.SYSTEM_CATALOG_NAME, ns.toLowerCase(Locale.ROOT), name)
-      case other =>
-        qualifyWithCurrentNamespace(other, scope)
+      }
     }
   }
 
@@ -1439,10 +2136,6 @@ object ParseSqlResult {
       scope.session.sessionState.conf.contains("spark.sql.catalog." + name)
   }
 
-  private def isSystemNamespace(ns: String): Boolean =
-    ns.equalsIgnoreCase(CatalogManager.BUILTIN_NAMESPACE) ||
-      ns.equalsIgnoreCase(CatalogManager.SESSION_NAMESPACE)
-
   private def primaryQueryPlan(plan: LogicalPlan): LogicalPlan = plan match {
     case UnresolvedWith(child, _, _) => primaryQueryPlan(child)
     case WithCTE(child, _) => primaryQueryPlan(child)
@@ -1451,8 +2144,9 @@ object ParseSqlResult {
     case i: InsertIntoStatement => primaryQueryPlan(i.query)
     case i: InsertIntoSuppliedRelation => primaryQueryPlan(i.query)
     case d: DataWritingCommand => primaryQueryPlan(d.query)
-    // Row-level rewrites add internal columns; leave them out of select_list.
-    case _: ReplaceData | _: WriteDelta => plan
+    // DELETE, UPDATE and MERGE have no select list: stop before a row-level rewrite's write
+    // query or a DML command's target relation.
+    case p if isRowLevelDmlCommand(p) => p
     case w: V2WriteCommand => primaryQueryPlan(w.query)
     case c: CreateTableAsSelect => primaryQueryPlan(c.query)
     case r: ReplaceTableAsSelect => primaryQueryPlan(r.query)
