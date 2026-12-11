@@ -154,10 +154,11 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // scan relation for potential future use in constraint propagation, and are read by a
       // Spark-side scan merge (see TableCapability.SCAN_MERGING) to compare and re-enforce a
       // scan's filters. A source can return several filters as one conjunction, and none of
-      // them is fully pushed: DataSourceV2Strategy can leave a fully pushed filter out after
-      // the scan, and would then leave out the conjuncts of that post-scan filter. This does
-      // not depend on the config that lets the strategy leave filters out, since the config
-      // can change between this rule and the planning of the scan.
+      // them is fully pushed. If they were taken as fully pushed, DataSourceV2Strategy, which
+      // can leave a fully pushed filter out after the scan, would leave out the conjuncts of
+      // the returned conjunction. This does not depend on the config that lets the strategy
+      // leave filters out, since the config can change between this rule and the planning of
+      // the scan.
       val postScanFilterSet =
         ExpressionSet(postScanFiltersWithoutSubquery.flatMap(splitConjunctivePredicates))
       sHolder.pushedFilterExpressions = normalizedFiltersWithoutSubquery
