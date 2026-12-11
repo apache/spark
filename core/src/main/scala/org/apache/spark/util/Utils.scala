@@ -2406,8 +2406,10 @@ private[spark] object Utils
   def setLogLevel(l: Level): Unit = {
     val ctx = LogManager.getContext(false).asInstanceOf[LoggerContext]
     val loggerConfig = ctx.getConfiguration().getLoggerConfig(LogManager.ROOT_LOGGER_NAME)
-    loggerConfig.setLevel(l)
-    ctx.updateLoggers()
+    if (l != loggerConfig.getLevel) {
+      loggerConfig.setLevel(l)
+      ctx.updateLoggers()
+    }
 
     // Setting threshold to null as rootLevel will define log level for spark-shell
     Logging.sparkShellThresholdLevel = null
