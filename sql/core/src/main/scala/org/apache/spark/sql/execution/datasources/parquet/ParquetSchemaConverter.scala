@@ -62,7 +62,8 @@ class ParquetToSparkSchemaConverter(
     inferTimestampNTZ: Boolean = SQLConf.PARQUET_INFER_TIMESTAMP_NTZ_ENABLED.defaultValue.get,
     nanosAsLong: Boolean = SQLConf.LEGACY_PARQUET_NANOS_AS_LONG.defaultValue.get,
     timestampNanosTypesEnabled: Boolean = false,
-    useFieldId: Boolean = SQLConf.PARQUET_FIELD_ID_READ_ENABLED.defaultValue.get,
+    private[parquet] val useFieldId: Boolean =
+      SQLConf.PARQUET_FIELD_ID_READ_ENABLED.defaultValue.get,
     val ignoreVariantAnnotation: Boolean =
       SQLConf.PARQUET_IGNORE_VARIANT_ANNOTATION.defaultValue.get,
     val respectUnknownTypeAnnotation: Boolean =
@@ -151,7 +152,11 @@ class ParquetToSparkSchemaConverter(
     val converted = (0 until groupColumn.getChildrenCount).map { i =>
       val field = groupColumn.getChild(i)
       val fieldFromReadSchema = schemaMapOpt.flatMap { schemaMap =>
-        schemaMap.get(normalizeFieldName(field.getName))
+        // As in clipParquetGroupFields, match requested fields with IDs only by ID.
+        // A same-named field may have been added just to read the parent struct's levels.
+        schemaMap.get(normalizeFieldName(field.getName)).filterNot { f =>
+          useFieldId && ParquetUtils.hasFieldId(f)
+        }
       }.orElse {
         val parquetFieldId = Option(field.getType.getId).map(_.intValue())
         (parquetFieldId, schemaIdMapOpt) match {
