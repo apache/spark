@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import org.apache.hadoop.fs.Path
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.SparkThrowable
@@ -1088,7 +1089,8 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
     TriggeredFailureInfo(ts, numFailures = 2, lastException = cause, lastExceptionAction = action)
   }
 
-  test("a run fails instead of overwriting a materialized view created by another pipeline") {
+  test("SPARK-62026: a run fails instead of overwriting a materialized view created by another " +
+    "pipeline") {
     def pipeline(numRows: Int): DataflowGraph = new TestGraphRegistrationContext(spark) {
       registerMaterializedView("mv", query = dfFlowFunc(spark.range(numRows).toDF()))
     }.toDataflowGraph
@@ -1098,13 +1100,20 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
       updateContext.pipelineExecution.awaitCompletion()
       updateContext
     }
+    val mv = fullyQualifiedIdentifier("mv")
+    def recordedStorageRoot: String = spark.sessionState.catalogManager.currentCatalog
+      .asInstanceOf[TableCatalog]
+      .loadTable(Identifier.of(Array(mv.database.get), mv.identifier))
+      .properties()
+      .get(PipelinesTableProperties.storageRootProperty)
 
     // The first pipeline creates `mv` with ten rows.
     run(pipeline(10), storageRoot)
-    assert(getTable(fullyQualifiedIdentifier("mv")).count() == 10)
+    assert(getTable(mv).count() == 10)
+    assert(recordedStorageRoot == new Path(storageRoot).toString)
 
     // A second pipeline, with its own storage root, defines a materialized view of the same name.
-    // Its run fails before anything is written, and the first pipeline's rows survive.
+    // Its run fails before anything is written; the first pipeline's rows and ownership survive.
     val otherStorageRoot = s"file://${Utils.createTempDir().getCanonicalPath}"
     val second = run(pipeline(3), otherStorageRoot)
     assertRunProgressEvent(
@@ -1116,11 +1125,12 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
           cause.getCondition == "PIPELINE_TABLE_OWNED_BY_ANOTHER_PIPELINE"
         case _ => false
       })
-    assert(getTable(fullyQualifiedIdentifier("mv")).count() == 10)
+    assert(getTable(mv).count() == 10)
+    assert(recordedStorageRoot == new Path(storageRoot).toString)
 
     // The first pipeline still runs as before.
     run(pipeline(10), storageRoot)
-    assert(getTable(fullyQualifiedIdentifier("mv")).count() == 10)
+    assert(getTable(mv).count() == 10)
   }
 
   test("chooseRunTerminationReason surfaces the earliest non-retryable failure deterministically") {

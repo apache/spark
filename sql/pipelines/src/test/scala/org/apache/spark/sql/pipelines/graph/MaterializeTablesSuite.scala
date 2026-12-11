@@ -1710,17 +1710,23 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   }
 
   // =============== Table ownership across pipelines ===============
+  // A materialized view refresh is rejected end to end in TriggeredGraphExecutionSuite. Persisted
+  // views are not checked for ownership yet.
 
   private val testDb = TestGraphRegistrationContext.DEFAULT_DATABASE
 
   /** The storage root of a second, unrelated pipeline. */
   private def anotherStorageRoot(): String = s"file://${Utils.createTempDir().getCanonicalPath}"
 
+  /** `root` in the normalized form that is recorded on tables and shown in errors. */
+  private def normalized(root: String): String = new Path(root).toString
+
   /** The pipeline storage root recorded on the materialized table `name`, if any. */
   private def recordedStorageRoot(name: String): Option[String] = {
     val catalog = spark.sessionState.catalogManager.currentCatalog.asInstanceOf[TableCatalog]
     val table = catalog.loadTable(Identifier.of(Array(testDb), name))
-    Option(table.properties().get("pipelines.storageRoot"))
+    // The literal pins the persisted property name.
+    Option(table.properties().get("pipelines.internal.storageRoot"))
   }
 
   private def materializedViewGraph(names: String*): DataflowGraph = {
@@ -1740,6 +1746,14 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
     }.resolveToDataflowGraph()
   }
 
+  private def fullRefresh(graph: DataflowGraph, root: String): DataflowGraph = {
+    materializeGraph(
+      graph,
+      contextOpt =
+        Some(TestPipelineUpdateContext(spark, graph, root, fullRefreshTables = AllTables)),
+      storageRoot = root)
+  }
+
   private def assertOwnedByAnotherPipeline(
       ex: TableMaterializationException,
       name: String,
@@ -1750,37 +1764,33 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       condition = "PIPELINE_TABLE_OWNED_BY_ANOTHER_PIPELINE",
       parameters = Map(
         "tableName" -> fullyQualifiedIdentifier(name).quotedString,
-        "recordedStorageRoot" -> new Path(recordedStorageRoot).toString,
-        "storageRoot" -> new Path(storageRoot).toString))
+        "recordedStorageRoot" -> normalized(recordedStorageRoot),
+        "storageRoot" -> normalized(storageRoot)))
   }
 
-  test("a materialized view is not recreated by a pipeline with a different storage root") {
+  test("SPARK-62026: the pipeline that created a materialized view recomputes it on a later run") {
     materializeGraph(materializedViewGraph("mv"), storageRoot = storageRoot)
     sql(s"INSERT INTO $testDb.mv VALUES (1), (2)")
-    assert(recordedStorageRoot("mv").contains(new Path(storageRoot).toString))
-
-    val otherStorageRoot = anotherStorageRoot()
-    val ex = intercept[TableMaterializationException] {
-      materializeGraph(materializedViewGraph("mv"), storageRoot = otherStorageRoot)
-    }
-    assertOwnedByAnotherPipeline(
-      ex, "mv", recordedStorageRoot = storageRoot, storageRoot = otherStorageRoot)
-    // The other pipeline's table is left as it was: same rows, same owner.
-    checkAnswer(spark.table(s"$testDb.mv"), Seq(Row(1), Row(2)))
-    assert(recordedStorageRoot("mv").contains(new Path(storageRoot).toString))
-  }
-
-  test("the pipeline that created a materialized view recomputes it on a later run") {
-    materializeGraph(materializedViewGraph("mv"), storageRoot = storageRoot)
-    sql(s"INSERT INTO $testDb.mv VALUES (1), (2)")
+    assert(recordedStorageRoot("mv").contains(normalized(storageRoot)))
 
     // Same storage root, so the materialized view is recomputed from scratch as before.
     materializeGraph(materializedViewGraph("mv"), storageRoot = storageRoot)
     assert(spark.table(s"$testDb.mv").isEmpty)
-    assert(recordedStorageRoot("mv").contains(new Path(storageRoot).toString))
+    assert(recordedStorageRoot("mv").contains(normalized(storageRoot)))
   }
 
-  test("a streaming table is only full refreshed by the pipeline that owns it") {
+  test("SPARK-62026: spellings of the same storage root are the same pipeline") {
+    // `storageRoot` is `file:///<dir>`; these spell the same directory differently.
+    val dir = new Path(storageRoot).toUri.getPath
+    materializeGraph(materializedViewGraph("mv"), storageRoot = s"file://$dir/")
+    sql(s"INSERT INTO $testDb.mv VALUES (1), (2)")
+
+    materializeGraph(materializedViewGraph("mv"), storageRoot = s"file:$dir")
+    assert(spark.table(s"$testDb.mv").isEmpty)
+    assert(recordedStorageRoot("mv").contains(s"file:$dir"))
+  }
+
+  test("SPARK-62026: a streaming table is only full refreshed by the pipeline that owns it") {
     val graph = streamingTableGraph("st")
     materializeGraph(graph, storageRoot = storageRoot)
     sql(s"INSERT INTO $testDb.st VALUES (1), (2)")
@@ -1789,37 +1799,30 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
     val otherStorageRoot = anotherStorageRoot()
     materializeGraph(graph, storageRoot = otherStorageRoot)
     checkAnswer(spark.table(s"$testDb.st"), Seq(Row(1), Row(2)))
-    assert(recordedStorageRoot("st").contains(new Path(storageRoot).toString))
+    assert(recordedStorageRoot("st").contains(normalized(storageRoot)))
 
     // A full refresh from another pipeline would wipe the owner's data, so it is rejected.
     val ex = intercept[TableMaterializationException] {
-      materializeGraph(
-        graph,
-        contextOpt = Some(TestPipelineUpdateContext(
-          spark, graph, otherStorageRoot, fullRefreshTables = AllTables)),
-        storageRoot = otherStorageRoot)
+      fullRefresh(graph, otherStorageRoot)
     }
     assertOwnedByAnotherPipeline(
       ex, "st", recordedStorageRoot = storageRoot, storageRoot = otherStorageRoot)
     checkAnswer(spark.table(s"$testDb.st"), Seq(Row(1), Row(2)))
 
     // The owning pipeline can still full refresh it.
-    materializeGraph(
-      graph,
-      contextOpt = Some(TestPipelineUpdateContext(
-        spark, graph, storageRoot, fullRefreshTables = AllTables)),
-      storageRoot = storageRoot)
+    fullRefresh(graph, storageRoot)
     assert(spark.table(s"$testDb.st").isEmpty)
   }
 
-  test("a table without a recorded storage root is adopted by the pipeline that recomputes it") {
+  test("SPARK-62026: a table without a recorded storage root is adopted by the pipeline that " +
+    "recomputes it") {
     sql(s"CREATE TABLE $testDb.mv (x INT)")
     sql(s"INSERT INTO $testDb.mv VALUES (1), (2)")
     assert(recordedStorageRoot("mv").isEmpty)
 
     materializeGraph(materializedViewGraph("mv"), storageRoot = storageRoot)
     assert(spark.table(s"$testDb.mv").isEmpty)
-    assert(recordedStorageRoot("mv").contains(new Path(storageRoot).toString))
+    assert(recordedStorageRoot("mv").contains(normalized(storageRoot)))
 
     // From now on the table is reserved for the pipeline that adopted it.
     val otherStorageRoot = anotherStorageRoot()
@@ -1830,7 +1833,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       ex, "mv", recordedStorageRoot = storageRoot, storageRoot = otherStorageRoot)
   }
 
-  test("no table is touched when any table of the run belongs to another pipeline") {
+  test("SPARK-62026: no table is touched when any table of the run belongs to another pipeline") {
     val otherStorageRoot = anotherStorageRoot()
     // `a` belongs to the pipeline about to run, `b` to a different one.
     materializeGraph(materializedViewGraph("a"), storageRoot = otherStorageRoot)
@@ -1848,6 +1851,39 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
     checkAnswer(spark.table(s"$testDb.a"), Seq(Row(3)))
     checkAnswer(spark.table(s"$testDb.b"), Seq(Row(1), Row(2)))
   }
+
+  test("SPARK-62026: a failure to load an existing table names the table") {
+    val catalogName = "failing_load_cat"
+    spark.conf.set(s"spark.sql.catalog.$catalogName", classOf[FailingLoadTableCatalog].getName)
+    try {
+      val ex = intercept[TableMaterializationException] {
+        materializeGraph(
+          new TestGraphRegistrationContext(spark) {
+            registerMaterializedView(
+              "mv",
+              query = dfFlowFunc(Seq(1).toDF("x")),
+              catalog = Option(catalogName),
+              database = Option("ns"))
+          }.resolveToDataflowGraph(),
+          storageRoot = storageRoot)
+      }
+      assert(ex.tableName == s"$catalogName.ns.mv")
+      assert(ex.cause.getMessage == FailingLoadTableCatalog.message)
+    } finally {
+      spark.sessionState.catalogManager.reset()
+      spark.sessionState.conf.unsetConf(s"spark.sql.catalog.$catalogName")
+    }
+  }
+}
+
+/** An [[InMemoryTableCatalog]] whose `loadTable` always fails with an unexpected error. */
+class FailingLoadTableCatalog extends InMemoryTableCatalog {
+  override def loadTable(ident: Identifier): V2Table =
+    throw new IllegalStateException(FailingLoadTableCatalog.message)
+}
+
+object FailingLoadTableCatalog {
+  val message = "the catalog is unavailable"
 }
 
 /**

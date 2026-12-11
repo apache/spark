@@ -33,18 +33,21 @@ object PipelinesTableProperties {
   /** Map of keys to property entries. */
   private val entries: mutable.HashMap[String, PipelineTableProperty[_]] = mutable.HashMap.empty
 
+  // ---- Properties users may set on a dataset ----
+
   /** Whether the table should be reset when a Reset is triggered. */
   val resetAllowed: PipelineTableProperty[Boolean] =
     buildProp("pipelines.reset.allowed", default = true)
 
+  // ---- Properties written by the pipeline itself ----
+  // These are not registered as user-settable properties, so a dataset definition cannot set them.
+
   /**
-   * Key of the table property recording the storage root of the pipeline a table belongs to. The
-   * pipeline that creates a table, or recomputes an existing one from scratch, records its own
-   * storage root here, and a run that would recompute a table recording another pipeline's storage
-   * root is rejected instead of silently replacing that pipeline's data. The property is written by
-   * the pipeline itself; it is deliberately not registered as a user-settable property.
+   * Storage root of the pipeline the table belongs to; see
+   * `DatasetManager.validateTableOwnership`. Editing it by hand changes which pipeline may
+   * recompute the table.
    */
-  val storageRootProperty: String = s"${pipelinesPrefix}storageRoot"
+  val storageRootProperty: String = s"${pipelinesPrefix}internal.storageRoot"
 
   /**
    * Validates that all known pipeline properties are valid and can be parsed.
