@@ -21,7 +21,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.{CurrentUserContext, InternalRow}
-import org.apache.spark.sql.catalyst.analysis.{ResolvedIdentifier, SchemaEvolution, ViewAlreadyExistsException, ViewSchemaMode}
+import org.apache.spark.sql.catalyst.analysis.{ResolvedIdentifier, SchemaEvolution, SchemaTypeEvolution, ViewAlreadyExistsException, ViewSchemaMode}
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -93,10 +93,20 @@ private[v2] trait V2ViewPreparation extends LeafV2CommandExec {
 
     SchemaUtils.checkIndeterminateCollationInSchema(query.schema)
 
-    val aliasedSchema = CharVarcharUtils.getRawSchema(
-      aliasPlan(session, query, userSpecifiedColumns, retainMetadata = retainColumnMetadata)
-        .schema,
-      session.sessionState.conf)
+    val aliasedPlanSchema = aliasPlan(
+      session, query, userSpecifiedColumns, retainMetadata = retainColumnMetadata).schema
+    val aliasedSchema =
+      if (viewSchemaMode == SchemaEvolution || viewSchemaMode == SchemaTypeEvolution) {
+        // Evolution views return their query's columns without casting, and schema sync compares
+        // nested field comments and nullability against the stored schema. Also restore per-field
+        // annotations (such as `named_struct`) without applying `spark.sql.charAsVarchar`.
+        // TODO: evolution views stored before this change keep types parsed from the annotation
+        // alone (without nested comments or NOT NULL), so schema sync still fails for such a
+        // column until the view is recreated.
+        CharVarcharUtils.restoreRawSchema(aliasedPlanSchema)
+      } else {
+        CharVarcharUtils.getRawSchema(aliasedPlanSchema, session.sessionState.conf)
+      }
     SchemaUtils.checkColumnNameDuplication(
       aliasedSchema.fieldNames.toImmutableArraySeq, session.sessionState.conf.resolver)
 

@@ -134,6 +134,11 @@ object FakeV2SessionCatalog extends TableCatalog with FunctionCatalog with Suppo
  * @param tableCache A mapping from (catalog, identifier, time travel spec, table-state options) to
  *                   concrete tables. This pins one table state while allowing references to keep
  *                   different read-specific options.
+ * @param v2ViewCache A mapping from the relation cache key of a v2 view with CHAR/VARCHAR columns,
+ *                    loaded for a batch read, to its `CachedV2View` entry holding the raw stored
+ *                    [[CatalogTable]] and the unexpanded view plan built for each typing mode, so
+ *                    that a later reference under other CHAR/VARCHAR settings is re-typed without
+ *                    loading the view from its catalog again.
  * @param changelogCache A mapping from (catalog, identifier, changelog context, state options) to
  *                       changelog metadata. References retain their own scan options.
  * @param referredTempViewNames All the temp view names referred by the current view we are
@@ -157,6 +162,7 @@ case class AnalysisContext(
     maxNestedViewDepth: Int = -1,
     relationCache: mutable.Map[RelationCacheKey, LogicalPlan] = mutable.Map.empty,
     tableCache: mutable.Map[TableCacheKey, Table] = mutable.Map.empty,
+    v2ViewCache: mutable.Map[RelationCacheKey, CachedV2View] = mutable.Map.empty,
     changelogCache: mutable.Map[ChangelogCacheKey, ChangelogTable] = mutable.Map.empty,
     referredTempViewNames: Seq[Seq[String]] = Seq.empty,
     // 1. If we are resolving a view, this field will be restored from the view metadata,
@@ -311,6 +317,7 @@ object AnalysisContext {
       maxNestedViewDepth = maxNestedViewDepth,
       relationCache = originContext.relationCache,
       tableCache = originContext.tableCache,
+      v2ViewCache = originContext.v2ViewCache,
       changelogCache = originContext.changelogCache,
       referredTempViewNames = viewDesc.viewReferredTempViewNames,
       referredTempFunctionNames = mutable.Set(viewDesc.viewReferredTempFunctionNames: _*),
@@ -4252,7 +4259,9 @@ class Analyzer(
       case v2Write: V2WriteCommand
           if v2Write.table.resolved && v2Write.query.resolved && !v2Write.outputResolved &&
             v2Write.pendingSchemaChanges.isEmpty =>
-        validateStoreAssignmentPolicy()
+        if (!v2Write.isOutputSchemaCompatible) {
+          validateStoreAssignmentPolicy()
+        }
         WriteOutputResolution.resolveOutputRelation(v2Write, execute, conf)
     }
   }

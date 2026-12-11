@@ -22,6 +22,7 @@ import java.util.HashMap
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.catalog.UnresolvedCatalogRelation
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * The [[AnalyzerBridgeState]] is a state passed from legacy [[Analyzer]] to the single-pass
@@ -48,8 +49,14 @@ case class AnalyzerBridgeState(
       new AnalyzerBridgeState.HiveRelationsWithResolvedMetadata
 ) {
   def addUnresolvedRelation(unresolvedRelation: UnresolvedRelation, relation: LogicalPlan): Unit = {
+    val conf = SQLConf.get
     relationsWithResolvedMetadata.put(
-      BridgedRelationId(unresolvedRelation, AnalysisContext.get.catalogAndNamespace),
+      BridgedRelationId(
+        unresolvedRelation,
+        AnalysisContext.get.catalogAndNamespace,
+        charVarcharFirstClassTypes = conf.charVarcharFirstClassTypes,
+        keepCharVarcharTypesInV2Views =
+          conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)),
       relation
     )
   }

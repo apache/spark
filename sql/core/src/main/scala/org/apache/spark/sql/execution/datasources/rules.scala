@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{Expression, InputFileBlockLeng
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.FileTypeColumnUsage
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, FileTypeColumnUsage}
 import org.apache.spark.sql.catalyst.util.TypeUtils._
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -643,7 +643,7 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
 
         val redo = redoSignature || viewFields.zipWithIndex.exists { case (field, index) =>
           val planField = viewQueryFields(index)
-          (field.dataType != planField.dataType ||
+          (!sameType(field, planField) ||
             field.nullable != planField.nullable ||
             (viewSchemaMode == SchemaEvolution && (
               field.getComment() != planField.getComment() ||
@@ -694,5 +694,17 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
         }
       case _ => // OK
     }
+  }
+
+  // A CHAR/VARCHAR type and a STRING that records it are the same type here: which of the two a
+  // column has depends on the configs its relation was typed under, which can differ between a
+  // view's stored schema and its body, for example through a view's captured configs or a
+  // relation that the per-query cache shares. Keep the existing comparison for equal types: a
+  // change to only a column's top-level CHAR/VARCHAR annotation (when its physical DataType is
+  // unchanged) has never counted as a type change.
+  private def sameType(stored: StructField, body: StructField): Boolean = {
+    stored.dataType == body.dataType ||
+      CharVarcharUtils.restoreCharVarcharTypes(stored.dataType, stored.metadata) ==
+        CharVarcharUtils.restoreCharVarcharTypes(body.dataType, body.metadata)
   }
 }
