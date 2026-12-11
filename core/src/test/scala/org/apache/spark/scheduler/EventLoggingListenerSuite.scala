@@ -17,20 +17,24 @@
 
 package org.apache.spark.scheduler
 
-import java.io.{File, InputStream}
+import java.io.{File, InputStream, IOException}
+import java.net.URI
 import java.util.{Arrays, Properties}
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.mutable
 import scala.collection.mutable.Set
 import scala.io.{Codec, Source}
 
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FSDataOutputStream, Path, RawLocalFileSystem}
+import org.apache.hadoop.fs.permission.FsPermission
+import org.apache.hadoop.util.Progressable
 import org.mockito.Mockito
 import org.scalatest.BeforeAndAfter
 
 import org.apache.spark._
 import org.apache.spark.deploy.SparkHadoopUtil
-import org.apache.spark.deploy.history.{EventLogFileReader, SingleEventLogFileWriter}
+import org.apache.spark.deploy.history.{EventLogFileReader, EventLogFileWriter, RollingEventLogFilesWriter, SingleEventLogFileWriter}
 import org.apache.spark.deploy.history.EventLogTestHelper._
 import org.apache.spark.executor.{ExecutorMetrics, TaskMetrics}
 import org.apache.spark.internal.config.{EVENT_LOG_COMPRESS, EVENT_LOG_DIR, EVENT_LOG_ENABLE_ROLLING, EVENT_LOG_ENABLED}
@@ -167,6 +171,30 @@ class EventLoggingListenerSuite extends SparkFunSuite with LocalSparkContext wit
 
   test("Executor metrics update") {
     testStageExecutorMetricsEventLogging()
+  }
+
+  test("SPARK-62291: release the event log stream when the first flush fails") {
+    Seq(false, true).foreach { rolling =>
+      FlushFailingFileSystem.openStreams.clear()
+      val conf = FlushFailingFileSystem.conf().set(EVENT_LOG_ENABLE_ROLLING, rolling)
+      val logDir = FlushFailingFileSystem.eventLogDir(new File(testDir, s"rolling-$rolling"))
+      assert(new File(logDir.getPath).mkdirs())
+      val listener = new EventLoggingListener("test-app", None, logDir, conf)
+      val e = intercept[IOException](listener.start())
+      assert(e.getMessage === "Injected hflush failure")
+      assert(FlushFailingFileSystem.openStreams.isEmpty, s"rolling=$rolling")
+
+      // The incomplete log must stay in progress rather than look like a finished one.
+      val logPath = new Path(listener.logWriter.logPath)
+      val (inProgress, finalized) = if (rolling) {
+        (RollingEventLogFilesWriter.getAppStatusFilePath(logPath, "test-app", None, true),
+          RollingEventLogFilesWriter.getAppStatusFilePath(logPath, "test-app", None, false))
+      } else {
+        (logPath.suffix(EventLogFileWriter.IN_PROGRESS), logPath)
+      }
+      assert(new File(inProgress.toUri.getPath).isFile, s"rolling=$rolling")
+      assert(!new File(finalized.toUri.getPath).exists(), s"rolling=$rolling")
+    }
   }
 
   test("SPARK-31764: isBarrier should be logged in event log") {
@@ -701,4 +729,55 @@ class EventLoggingListenerSuite extends SparkFunSuite with LocalSparkContext wit
     }
   }
 
+}
+
+/**
+ * A local filesystem under the "failflush" scheme whose output streams fail on `hflush`, like
+ * an HDFS write rejected after the file has been created. Tracks output streams not yet closed.
+ */
+private[spark] class FlushFailingFileSystem extends RawLocalFileSystem {
+  override def getUri: URI = URI.create("failflush:///")
+
+  override def create(
+      f: Path,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    track(super.create(f, overwrite, bufferSize, replication, blockSize, progress))
+  }
+
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    track(super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress))
+  }
+
+  private def track(out: FSDataOutputStream): FSDataOutputStream = {
+    val stream = new FSDataOutputStream(out, null) {
+      override def hflush(): Unit = throw new IOException("Injected hflush failure")
+
+      override def close(): Unit = {
+        try super.close() finally FlushFailingFileSystem.openStreams.remove(this)
+      }
+    }
+    FlushFailingFileSystem.openStreams.add(stream)
+    stream
+  }
+}
+
+private[spark] object FlushFailingFileSystem {
+  val openStreams: java.util.Set[FSDataOutputStream] = ConcurrentHashMap.newKeySet()
+
+  def eventLogDir(dir: File): URI = new URI("failflush", null, dir.getAbsolutePath, null)
+
+  def conf(): SparkConf = new SparkConf()
+    .set("spark.hadoop.fs.failflush.impl", classOf[FlushFailingFileSystem].getName)
+    .set("spark.hadoop.fs.failflush.impl.disable.cache", "true")
 }
