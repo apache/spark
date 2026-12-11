@@ -2348,10 +2348,21 @@ abstract class KafkaSourceSuiteBase extends KafkaSourceTest {
   }
 
   private def assertQueryFailOnStartOffsetStrategyAsError(df: Dataset[_]): Unit = {
-    // In continuous mode, the origin exception is not caught here unfortunately, so we have to
-    // stick with checking general exception instead of verifying IllegalArgumentException.
-    intercept[Exception] {
-      testStream(df)(makeSureGetOffsetCalled)
+    // Start the query directly rather than through `testStream`: in continuous mode the query
+    // fails before its first execution is created, and `testStream` would only notice that
+    // after waiting for `streamingTimeout` several times.
+    val query = df.writeStream
+      .format("memory")
+      .queryName("assertQueryFailOnStartOffsetStrategyAsError")
+      .trigger(defaultTrigger)
+      .start()
+    try {
+      val e = intercept[StreamingQueryException] {
+        query.awaitTermination(streamingTimeout.toMillis)
+      }
+      assert(e.getMessage.contains("No offset matched"))
+    } finally {
+      query.stop()
     }
   }
 
