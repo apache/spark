@@ -875,6 +875,12 @@ object UnsupportedOperationChecker extends Logging {
               throwError(s"Join type $joinType is not supported with streaming DataFrame/Dataset")
           }
 
+        case d: Deduplicate if outputMode == InternalOutputModes.Complete &&
+            collectStreamingAggregates(d.child).nonEmpty =>
+          // Deduplication remembers keys across batches and would drop unchanged aggregate rows.
+          throw QueryCompilationErrors.unsupportedOutputModeForStreamingOperationError(
+            outputMode, "dropDuplicates after a streaming aggregation")
+
         case d: DeduplicateWithinWatermark if d.isStreaming =>
           // Find any attributes that are associated with an eventTime watermark.
           val watermarkAttributes = d.child.output.collect {
