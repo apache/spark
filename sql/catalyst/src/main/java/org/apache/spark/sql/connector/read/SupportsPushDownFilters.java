@@ -37,7 +37,7 @@ public interface SupportsPushDownFilters extends ScanBuilder {
    * <p>
    * Spark takes a filter that is neither one of the returned filters nor a conjunct of one of
    * them as fully evaluated by the data source, and may leave it out of the filters that it
-   * evaluates after a batch scan. So the data source and the returned filters together must
+   * evaluates in a batch query. So the data source and the returned filters together must
    * enforce every filter that was passed in, also when a filter is returned in a form other
    * than the one it was passed in.
    * <p>
