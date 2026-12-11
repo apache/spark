@@ -32,7 +32,8 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ResolveDeduplicate, V2Reference}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
+import org.apache.spark.sql.catalyst.plans.LeftSemi
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, CTERelationRef, Deduplicate, DeduplicateWithinWatermark, Distinct, EventTimeWatermark, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark, Union, WithCTE}
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.catalyst.util.truncatedString
@@ -540,6 +541,52 @@ class MicroBatchExecution(
 
     def isRocksDBProvider(providerClassName: String): Boolean =
       classOf[RocksDBStateStoreProvider].isAssignableFrom(Utils.classForName(providerClassName))
+
+    // A stream-stream left semi join over a streaming union whose later input has its watermark
+    // on a column that the first input has none on. One join over the union evicts the union's
+    // state by the first input's watermarked column, with a cutoff solved for the column that the
+    // condition bounds, which can lose matches of the later input. One join per input, as earlier
+    // versions plan it, evicts each input by its own watermarked column. So a new query keeps the
+    // pushdown, which the offset log then pins. Only with the defaults under which that pushdown
+    // is stable, and when the query does not set the conf itself.
+    // TODO(SPARK-61988): remove this once the join evicts a side by the column that the
+    //  condition bounds; checkpoints written with it keep the pushdown through the offset log.
+    def unionWatermarksDiffer(union: Union): Boolean = {
+      def watermarked(plan: LogicalPlan): Seq[Boolean] =
+        plan.output.map(_.metadata.contains(EventTimeWatermark.delayKey))
+      val first = watermarked(union.children.head)
+      union.children.tail.exists { child =>
+        watermarked(child).zip(first).exists { case (w, firstW) => w && !firstW }
+      }
+    }
+    // The analyzed plan keeps a WITH clause as WithCTE, and refers to its definitions through
+    // CTERelationRef leaves, which the optimizer inlines later.
+    lazy val cteDefinitions: Map[Long, LogicalPlan] = analyzedPlan.collect {
+      case w: WithCTE => w.cteDefs.map(d => d.id -> d.child)
+    }.flatten.toMap
+    def readsUnionWithDifferentWatermarks(plan: LogicalPlan, seen: Set[Long]): Boolean =
+      plan.exists {
+        case u: Union => u.isStreaming && unionWatermarksDiffer(u)
+        case r: CTERelationRef if !seen.contains(r.cteId) =>
+          cteDefinitions.get(r.cteId).exists(readsUnionWithDifferentWatermarks(_, seen + r.cteId))
+        case _ => false
+      }
+    def hasLeftSemiJoinOverDifferentWatermarks: Boolean = analyzedPlan.exists {
+      case Join(left, right, LeftSemi, _, _) if left.isStreaming && right.isStreaming =>
+        readsUnionWithDifferentWatermarks(left, Set.empty)
+      case _ => false
+    }
+    if (initialLatestOffsetSeq.isEmpty &&
+        !streamConf.contains(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key) &&
+        !streamConf.getConf(SQLConf.PUSH_DOWN_JOIN_THROUGH_UNION_ENABLED) &&
+        !streamConf.getConf(SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN) &&
+        hasLeftSemiJoinOverDifferentWatermarks) {
+      logInfo(log"Setting " +
+        log"${MDC(CONFIG, SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key)} to " +
+        log"${MDC(NEW_VALUE, true)} because a stream-stream left semi join reads a union whose " +
+        log"inputs have their watermarks on different columns.")
+      streamConf.setConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION, true)
+    }
 
     val configuredVersion = streamConf.getConf(SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION)
     if (initialLatestOffsetSeq.isEmpty && configuredVersion >= 3 && hasStreamStreamJoin) {

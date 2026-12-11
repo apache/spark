@@ -67,6 +67,13 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     first in the union. A watermark on the union itself works only when no union input has one.
   - Shuffles: union inputs that are already partitioned on the join keys, for example because
     they were aggregated or deduplicated on those keys, are shuffled again with the other inputs.
+  - Left semi joins over a union whose later input has its watermark on a column that the first
+    input has none on still get one join per union input, as in earlier versions, and the
+    checkpoint records `spark.sql.optimizer.canPushStatefulJoinThroughStreamingUnion` as `true`.
+    One join over such a union would evict the later input's rows by the first input's
+    watermarked column and lose matches. This does not apply when the query sets that
+    configuration itself, or when `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` or
+    `spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren` is enabled.
   - Queries restarted from checkpoints written by earlier Spark versions keep their previous
     behavior, including the cases above in which the number of joins can change, and
     `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
