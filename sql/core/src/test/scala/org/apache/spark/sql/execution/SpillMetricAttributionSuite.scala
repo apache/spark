@@ -39,14 +39,17 @@ class SpillMetricAttributionSuite extends SharedSparkSession {
 
   /**
    * An RDD whose iterator spills in the task that consumes it: `distinct` keeps the partitioner,
-   * so it deduplicates in an `ExternalAppendOnlyMap` instead of shuffling.
+   * so it deduplicates each partition in an `ExternalAppendOnlyMap` instead of shuffling. Both
+   * partitions spill, and `coalesce(1)` computes the second one only after the operator under
+   * test has started reading its input, so that spill happens while the operator runs.
    */
   private def spillingInput(): DataFrame = {
-    sparkContext.parallelize(0 until 100, 1)
+    sparkContext.parallelize(0 until 100, 2)
       .map(i => (i, i))
-      .partitionBy(new HashPartitioner(1))
+      .partitionBy(new HashPartitioner(2))
       .mapPartitions(it => it.flatMap(pair => Iterator(pair, pair)), preservesPartitioning = true)
       .distinct()
+      .coalesce(1)
       .toDF("k", "v")
   }
 
