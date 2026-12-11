@@ -2163,6 +2163,60 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62677: aggregate code-gen eliminates common subexpressions only when " +
+    "spark.sql.subexpressionElimination.enabled is on") {
+    val data = Seq((1, "a"), (1, "bb"), (2, null)).toDF("k", "s")
+    val hashAgg = Seq(SQLConf.USE_HASH_AGG.key -> "true")
+    val sortAgg = Seq(
+      SQLConf.USE_HASH_AGG.key -> "false",
+      SQLConf.USE_OBJECT_HASH_AGG.key -> "false",
+      SQLConf.ENABLE_SORT_AGGREGATE_CODEGEN.key -> "true",
+      SQLConf.ENABLE_SORT_AGGREGATE_CODEGEN_WITH_KEYS.key -> "true")
+    val twoLevelMap = Seq(SQLConf.ENABLE_TWOLEVEL_AGG_MAP.key -> "true")
+    // (description, configs, grouped, aggregate operator)
+    val cases = Seq(
+      ("hash aggregate without keys", hashAgg, false, classOf[HashAggregateExec]),
+      ("hash aggregate with keys", hashAgg :+ (SQLConf.ENABLE_TWOLEVEL_AGG_MAP.key -> "false"),
+        true, classOf[HashAggregateExec]),
+      ("hash aggregate with a row-based fast hash map",
+        hashAgg ++ twoLevelMap :+ (SQLConf.ENABLE_VECTORIZED_HASH_MAP.key -> "false"),
+        true, classOf[HashAggregateExec]),
+      ("hash aggregate with a vectorized fast hash map",
+        hashAgg ++ twoLevelMap :+ (SQLConf.ENABLE_VECTORIZED_HASH_MAP.key -> "true"),
+        true, classOf[HashAggregateExec]),
+      ("sort aggregate without keys", sortAgg, false, classOf[SortAggregateExec]),
+      ("sort aggregate with keys", sortAgg, true, classOf[SortAggregateExec]))
+    cases.foreach { case (desc, confs, grouped, aggClass) =>
+      // The update expressions of max and min share md5(s), so code-gen evaluates it once when
+      // it eliminates the common subexpressions, and once for each function when it does not.
+      def md5Count(cseEnabled: Boolean): Int = {
+        withSQLConf(confs :+
+            (SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> cseEnabled.toString): _*) {
+          val aggs = Seq(max(length(md5($"s"))), min(length(md5($"s"))))
+          val df = if (grouped) {
+            data.groupBy("k").agg(aggs.head, aggs.tail: _*)
+          } else {
+            data.agg(aggs.head, aggs.tail: _*)
+          }
+          val plan = df.queryExecution.executedPlan
+          assert(plan.exists {
+            case w: WholeStageCodegenExec => aggClass.isInstance(w.child)
+            case _ => false
+          }, s"$desc: expected a code-gen'd ${aggClass.getSimpleName} in:\n$plan")
+          checkAnswer(df,
+            if (grouped) Seq(Row(1, 32, 32), Row(2, null, null)) else Seq(Row(32, 32)))
+          "md5Hex".r.findAllIn(codegenString(plan)).length
+        }
+      }
+      val withCse = md5Count(cseEnabled = true)
+      val withoutCse = md5Count(cseEnabled = false)
+      assert(withCse > 0, s"$desc: md5Hex not found in the generated code")
+      assert(withoutCse == 2 * withCse,
+        s"$desc: md5Hex appears $withCse times with subexpression elimination and " +
+          s"$withoutCse times without it")
+    }
+  }
+
   test("SPARK-56032: subexpression elimination in FilterExec codegen") {
     val schema = StructType(Seq(
       StructField("a", DayTimeIntervalType(), nullable = true),
