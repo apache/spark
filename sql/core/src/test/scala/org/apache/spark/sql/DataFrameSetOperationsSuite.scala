@@ -1618,10 +1618,11 @@ class DataFrameSetOperationsSuite extends SharedSparkSession with AdaptiveSparkP
           s"expected a qualifier difference: $outputId vs $partitioningId")
 
         // Child 0's `HashPartitioning` references `id` with the `t1` qualifier while its output
-        // `id` carries the subquery qualifier; remapping both to the union's output attributes
-        // still propagates the hash partitioning despite the qualifier difference. The propagated
-        // partitioning must be expressed in the union's own output attribute (the subquery
-        // qualifier), not child 0's `[t1]` attribute, since `toUnionOutput` was removed.
+        // `id` carries the subquery qualifier; remapping both to the first child's output
+        // attributes still propagates the hash partitioning despite the qualifier difference. The
+        // propagated partitioning must be expressed in the union's own output attribute (the
+        // subquery qualifier), not child 0's `[t1]` attribute, since `toUnionOutput` lifts the
+        // result to the union's output.
         assert(unionExec.head.outputPartitioning.isInstanceOf[HashPartitioning],
           s"expected a HashPartitioning pass-through but got ${unionExec.head.outputPartitioning}")
         val hashPartitioning =
