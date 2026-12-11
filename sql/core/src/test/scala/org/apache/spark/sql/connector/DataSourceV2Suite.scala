@@ -1953,6 +1953,31 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("a post-scan filter that the scan also reports as inferred is evaluated when the scan " +
+    "opts into separate estimates") {
+    // Spark adds no adjustment filter for such a scan, so it leaves out no filter after it.
+    withSQLConf(SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> "true") {
+      val query = spark.read
+        .format(classOf[CatalystFilterDataSourceV2].getName)
+        .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+          CatalystFilterScanBuilder.REPEAT_PUSHED_FILTERS)
+        .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "true")
+        .option(CatalystFilterScanBuilder.KEEP_RESIDUAL_FILTERS, "true")
+        .load()
+        .filter($"i" > 2)
+
+      checkAnswer(query, (3 until 10).map(i => Row(i, -i)))
+      val scan = getScanRelation(query)
+      assert(scan.pushedFilters.isEmpty)
+      assert(scan.inferredFilters.exists(containsFilter(_, "i > 2")))
+      val execFilters = query.queryExecution.executedPlan.collect {
+        case filter: FilterExec => filter.condition
+      }
+      assert(execFilters.exists(containsFilter(_, "i > 2")),
+        s"i > 2 should be evaluated after the scan:\n${query.queryExecution.executedPlan}")
+    }
+  }
+
   test("a conjunct of a post-scan filter that the scan also reports as inferred is not " +
     "evaluated") {
     // The source returns the query filters as one conjunction and reports i > 2 as inferred. It
