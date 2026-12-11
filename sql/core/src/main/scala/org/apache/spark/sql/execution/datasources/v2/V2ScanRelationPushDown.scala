@@ -152,8 +152,12 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // Compute the pushed filter expressions: the normalized filters that were fully pushed
       // down (i.e., not in postScanFilters). These are stored on the scan relation for potential
       // future use in constraint propagation, and are read by a Spark-side scan merge (see
-      // TableCapability.SCAN_MERGING) to compare and re-enforce a scan's filters.
-      val postScanFilterSet = ExpressionSet(postScanFiltersWithoutSubquery)
+      // TableCapability.SCAN_MERGING) to compare and re-enforce a scan's filters. A source can
+      // return several filters as one conjunction. A filter that is a conjunct of a post-scan
+      // filter is not fully pushed either: DataSourceV2Strategy does not evaluate a fully pushed
+      // filter after the scan, and would then leave out the conjuncts of that post-scan filter.
+      val postScanFilterSet =
+        ExpressionSet(postScanFiltersWithoutSubquery.flatMap(splitConjunctivePredicates))
       sHolder.pushedFilterExpressions = normalizedFiltersWithoutSubquery
         .filterNot(postScanFilterSet.contains)
         .filter(_.deterministic)

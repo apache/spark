@@ -32,10 +32,10 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    * Pushes down catalyst Expression filters (which will be separated into partition filters and
    * data filters), and returns data filters that need to be evaluated after scanning.
    *
-   * Spark takes a filter that is not among the returned ones as fully evaluated by the scan, and
-   * does not evaluate it after scanning. So the scan and the returned filters together must
-   * enforce every filter that was passed in, also when the scan returns a filter in another
-   * form than the one that it was passed in.
+   * Spark takes a filter that is neither one of the returned filters nor a conjunct of one of
+   * them as fully evaluated by the scan, and does not evaluate it after scanning. So the scan
+   * and the returned filters together must enforce every filter that was passed in, also when
+   * the scan returns a filter in a form other than the one it was passed in.
    */
   def pushFilters(filters: Seq[Expression]): Seq[Expression]
 
@@ -53,10 +53,10 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    * inferred predicates as logical filters for statistics adjustment by default. Spark does not
    * evaluate such a filter after the scan as long as it still matches the inferred filter. This
    * is best effort: one that an optimizer rule rewrote, for example by factoring it with another
-   * predicate, is evaluated. Spark cannot tell such a filter from a query filter that matches
-   * it, so it does not evaluate that query filter either. A scan must therefore not report as
-   * inferred a filter that it returns from [[pushFilters]] for Spark to evaluate, unless it
-   * guarantees that filter for every row it returns.
+   * predicate, is evaluated. Spark cannot tell an inferred predicate from a query filter that
+   * matches it, so it does not evaluate that query filter either. A scan must therefore not
+   * report as inferred a filter that it returns from [[pushFilters]] for Spark to evaluate,
+   * unless it guarantees that filter for every row it returns.
    *
    * Scans can opt into separate estimation with
    * `SupportsReportStatistics.useInferredFilterEstimation`. For those scans, inferred filters
