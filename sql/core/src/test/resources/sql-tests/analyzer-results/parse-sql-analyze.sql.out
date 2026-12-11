@@ -231,3 +231,39 @@ Project [parse_sql(BEGIN
    SELECT n AS total, missing_v AS m;
  END, ANALYZE, NULL, NULL, NULL, NULL, array(named_struct(name, parse_sql_script_t, schema, id INT, name STRING)))#x]
 +- OneRowRelation
+
+
+-- !query
+SET spark.sql.analyzer.singlePassResolver.enabled=false
+-- !query analysis
+SetCommand (spark.sql.analyzer.singlePassResolver.enabled,Some(false))
+
+
+-- !query
+SET spark.sql.scripting.cursorEnabled=true
+-- !query analysis
+SetCommand (spark.sql.scripting.cursorEnabled,Some(true))
+
+
+-- !query
+SELECT parse_sql(
+  'BEGIN
+     DECLARE c CURSOR FOR SELECT a + ? AS n FROM parse_sql_cursor_v;
+     CREATE TEMP VIEW parse_sql_cursor_v AS SELECT 1 AS a;
+     OPEN c USING 2;
+     CLOSE c;
+   END',
+  'ANALYZE')
+-- !query analysis
+Project [parse_sql(BEGIN
+     DECLARE c CURSOR FOR SELECT a + ? AS n FROM parse_sql_cursor_v;
+     CREATE TEMP VIEW parse_sql_cursor_v AS SELECT 1 AS a;
+     OPEN c USING 2;
+     CLOSE c;
+   END, ANALYZE, null, null, null, null, null, null) AS parse_sql(BEGIN
+     DECLARE c CURSOR FOR SELECT a + ? AS n FROM parse_sql_cursor_v;
+     CREATE TEMP VIEW parse_sql_cursor_v AS SELECT 1 AS a;
+     OPEN c USING 2;
+     CLOSE c;
+   END, ANALYZE)#x]
++- OneRowRelation

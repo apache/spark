@@ -28,11 +28,23 @@ import org.apache.spark.util.LexicalThreadLocal
 
 /**
  * One lexical SQL script scope supplied by an analysis caller: the scope label
- * and the local variables declared in it so far, in declaration order.
+ * and the local variables and cursors declared in it so far. The cursor map is keyed by
+ * normalized name, as in the interpreter.
  */
 private[sql] case class SuppliedLocalScope(
     label: String,
-    variables: Seq[(String, DataType)])
+    variables: Seq[(String, DataType)],
+    cursors: Map[String, SuppliedCursor] = Map.empty)
+
+/** A representative declaration; OPEN may use its text only if every path agrees on it. */
+private[sql] case class SuppliedCursor(
+    queryText: String,
+    definite: Boolean = true,
+    uniqueBody: Boolean = true) {
+  def join(other: SuppliedCursor): SuppliedCursor =
+    copy(definite = definite && other.definite,
+      uniqueBody = uniqueBody && other.uniqueBody && queryText == other.queryText)
+}
 
 /**
  * A lexical registry of SQL script local scopes supplied by an analysis
@@ -40,40 +52,80 @@ private[sql] case class SuppliedLocalScope(
  *
  * Scopes are ordered outermost first. Lookup mirrors the SQL script
  * interpreter: an unqualified name binds to the innermost scope declaring it,
- * and `label.name` binds to the innermost scope with that label.
+ * and `label.name` binds to the innermost scope with that label. Variables and
+ * cursors are separate namespaces.
  */
-private[sql] object SuppliedLocalScopeRegistry
-  extends LexicalThreadLocal[Seq[SuppliedLocalScope]] {
+private[sql] object SuppliedLocalScopeRegistry {
 
-  def create(scopes: Seq[SuppliedLocalScope]): Handle = {
-    // The interpreter keys its variable maps by Locale.ROOT-lowercased strings, not by
+  final class Binding private[SuppliedLocalScopeRegistry](
+      val scopes: Seq[SuppliedLocalScope],
+      val variablesVisible: Boolean) {
+    def runWith[A](f: => A): A = Active.bind(this).runWith(f)
+  }
+
+  private object Active extends LexicalThreadLocal[Binding] {
+    def bind(binding: Binding): Handle = createHandle(Option.when(binding.scopes.nonEmpty)(binding))
+  }
+
+  def create(scopes: Seq[SuppliedLocalScope]): Binding = {
+    // The interpreter keys its variable and cursor maps by Locale.ROOT-lowercased strings, not by
     // equalsIgnoreCase (the two disagree, for example, on dotless i).
     val normalized = if (scopes.isEmpty || SQLConf.get.caseSensitiveAnalysis) scopes else {
+      def normalize[T](entries: Seq[(String, T)]): Seq[(String, T)] =
+        entries.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> value }
       scopes.map { scope =>
-        SuppliedLocalScope(scope.label.toLowerCase(Locale.ROOT), scope.variables.map {
-          case (name, dataType) => name.toLowerCase(Locale.ROOT) -> dataType
-        })
+        scope.copy(label = scope.label.toLowerCase(Locale.ROOT),
+          variables = normalize(scope.variables))
       }
     }
-    createHandle(Option.when(normalized.nonEmpty)(normalized))
+    new Binding(normalized, variablesVisible = true)
+  }
+
+  def inScript: Boolean = Active.get().isDefined
+
+  /** The scopes visible to variable resolution and variable DDL. */
+  def get(): Option[Seq[SuppliedLocalScope]] = Active.get().filter(_.variablesVisible).map(_.scopes)
+
+  /** EXECUTE IMMEDIATE hides script variables and their labels, but still resolves cursors. */
+  def withoutVariables[A](f: => A): A = Active.get() match {
+    case Some(binding) if binding.variablesVisible =>
+      new Binding(binding.scopes, variablesVisible = false).runWith(f)
+    case _ => f
   }
 
   /** Look up a case-normalized name, as in the scripting variable manager. */
   def lookup(nameParts: Seq[String]): Option[VariableDefinition] = {
-    get().flatMap { scopes =>
-      def variableIn(scope: SuppliedLocalScope, name: String): Option[VariableDefinition] =
-        scope.variables.reverseIterator.collectFirst {
-          case (`name`, dataType) =>
-            val ident = Identifier.of(Array(scope.label), name)
-            VariableDefinition(ident, "NULL", Literal.create(null, dataType))
-        }
-      nameParts match {
-        case Seq(name) =>
-          scopes.reverseIterator.flatMap(variableIn(_, name)).nextOption()
-        case Seq(label, name) =>
-          scopes.reverseIterator.find(_.label == label).flatMap(variableIn(_, name))
-        case _ => None
+    val scopes = get().iterator.flatMap(lookupScopes(_, nameParts))
+    scopes.flatMap { scope =>
+      scope.variables.reverseIterator.collectFirst {
+        case (name, dataType) if name == nameParts.last =>
+          val ident = Identifier.of(Array(scope.label), name)
+          VariableDefinition(ident, "NULL", Literal.create(null, dataType))
       }
+    }.nextOption()
+  }
+
+  /** A conditional declaration can shadow an outer cursor on some, but not all, paths. */
+  def lookupCursor(nameParts: Seq[String]): Option[SuppliedCursor] = {
+    val scopes = Active.get().iterator.flatMap(binding => lookupScopes(binding.scopes, nameParts))
+    val candidates = scopes.flatMap(_.cursors.get(nameParts.last))
+    var possible: Option[SuppliedCursor] = None
+    while (candidates.hasNext) {
+      val candidate = candidates.next()
+      val visible = possible.fold(candidate)(_.join(candidate))
+      if (candidate.definite) {
+        return Some(visible.copy(definite = true))
+      }
+      possible = Some(visible)
     }
+    None
+  }
+
+  private def lookupScopes(
+      scopes: Seq[SuppliedLocalScope],
+      nameParts: Seq[String]): Iterator[SuppliedLocalScope] = nameParts match {
+    case Seq(_) => scopes.reverseIterator
+    case Seq(label, _) => scopes.reverseIterator.find(_.label == label).iterator
+    case _ => Iterator.empty
   }
 }

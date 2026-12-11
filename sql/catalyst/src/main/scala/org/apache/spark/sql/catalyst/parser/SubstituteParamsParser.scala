@@ -139,9 +139,20 @@ class SubstituteParamsParser extends Logging {
       }
     }
 
-    // Substitute parameters in the original text.
+    // An analysis-only argument has no SQL value to substitute. Keep its original markers for
+    // the analyzer, including their spelling for aliases derived from the query's tokens.
+    val deferred = if (hasNamed) {
+      originalParamNames.iterator.zip(originalArgs).collect {
+        case (name, _: DeferredParameter) =>
+          parameterLocations.namedParameterLocations.getOrElse(name, Nil)
+      }.flatten.toSet
+    } else {
+      parameterLocations.positionalParameterLocations.iterator.zip(originalArgs).collect {
+        case (location, _: DeferredParameter) => location
+      }.toSet
+    }
     val (substitutedSql, appliedSubstitutions) = substituteAtLocations(sqlText, parameterLocations,
-      namedParams, positionalParams)
+      namedParams, positionalParams, deferred)
     val consumedPositionalParams = parameterLocations.positionalParameterLocations.length
 
     // Create position mapper for error context translation.
@@ -201,7 +212,8 @@ class SubstituteParamsParser extends Logging {
       sqlText: String,
       locations: ParameterLocationInfo,
       namedParams: Map[String, String],
-      positionalParams: List[String]): (String, List[Substitution]) = {
+      positionalParams: List[String],
+      deferred: Set[ParameterLocation]): (String, List[Substitution]) = {
 
     val substitutions = scala.collection.mutable.ListBuffer[Substitution]()
 
@@ -262,7 +274,9 @@ class SubstituteParamsParser extends Logging {
         substitutions += Substitution(location, value)
     }
 
-    applySubstitutions(sqlText, substitutions.toList)
+    val replacements = substitutions.toList
+    applySubstitutions(sqlText,
+      if (deferred.isEmpty) replacements else replacements.filterNot(s => deferred(s.location)))
   }
 
   /**
