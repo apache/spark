@@ -29,10 +29,10 @@ import scala.util.control.NonFatal
 import test.org.apache.spark.sql.connector.catalog.functions.JavaStrLen.JavaStrLenStaticMagic
 
 import org.apache.spark.{SparkConf, SparkException, SparkIllegalArgumentException}
-import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, Row}
+import org.apache.spark.sql.{AnalysisException, Column, DataFrame, ExplainSuiteHelper, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, IndexAlreadyExistsException, NoSuchIndexException}
-import org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain
+import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, CheckOverflow}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, LocalLimit, Offset, Sort}
 import org.apache.spark.sql.connector.{IntegralAverage, NondeterministicIntegralAverage, StrLen}
 import org.apache.spark.sql.connector.catalog.{Catalogs, Identifier, TableCatalog}
@@ -43,10 +43,10 @@ import org.apache.spark.sql.execution.{FormattedMode, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JDBCOptions, JDBCRDD}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanRelation, V1ScanWrapper}
 import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog
-import org.apache.spark.sql.functions.{abs, acos, asin, atan, atan2, avg, ceil, coalesce, cos, cosh, cot, count, count_distinct, degrees, exp, floor, lit, log => logarithm, log10, not, pow, radians, round, signum, sin, sinh, sqrt, sum, tan, tanh, udf, when}
+import org.apache.spark.sql.functions.{abs, acos, asin, atan, atan2, avg, ceil, coalesce, cos, cosh, cot, count, count_distinct, degrees, exp, floor, lit, log => logarithm, log10, not, pow, radians, round, signum, sin, sinh, sqrt, sum, tan, tanh, try_sum, udf, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DataType, IntegerType, StringType}
+import org.apache.spark.sql.types.{DataType, DecimalType, IntegerType, StringType}
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
@@ -149,6 +149,12 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     .set("spark.sql.catalog.h2.pushDownLimit", "true")
     .set("spark.sql.catalog.h2.pushDownOffset", "true")
     .set("spark.sql.catalog.h2.pushDownJoin", "true")
+    // A `pushDownAggregate=false` catalog, since a catalog's push-down options are fixed
+    // the first time it is initialized and do not react to later `withSQLConf` changes.
+    .set("spark.sql.catalog.h2NoAggPushDown", classOf[JDBCTableCatalog].getName)
+    .set("spark.sql.catalog.h2NoAggPushDown.url", url)
+    .set("spark.sql.catalog.h2NoAggPushDown.driver", "org.h2.Driver")
+    .set("spark.sql.catalog.h2NoAggPushDown.pushDownAggregate", "false")
 
   private def withConnection[T](f: Connection => T): T = {
     val conn = DriverManager.getConnection(url, new Properties())
@@ -206,6 +212,14 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         "VALUES (1, 'bottle', 11111111111111111111.123)")
       batchStmt.addBatch("INSERT INTO \"test\".\"item\"" +
         "VALUES (1, 'bottle', 99999999999999999999.123)")
+
+      // A small-precision counterpart to `item`: with a precision of 8 or less, its SUM result
+      // type, DECIMAL(17, 2), fits within `Decimal.MAX_LONG_DIGITS`. Both rows share one JDBC
+      // partition, whose own partial SUM already needs more digits than the column type.
+      batchStmt.addBatch(
+        "CREATE TABLE \"test\".\"small_item\" (id INTEGER, price NUMERIC(7, 2))")
+      batchStmt.addBatch("INSERT INTO \"test\".\"small_item\" VALUES (1, 99999.99)")
+      batchStmt.addBatch("INSERT INTO \"test\".\"small_item\" VALUES (1, 99999.99)")
 
       batchStmt.addBatch(
         "CREATE TABLE \"test\".\"datetime\" (name TEXT(32), date1 DATE, time1 TIMESTAMP)")
@@ -2077,7 +2091,8 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(sql("SHOW TABLES IN h2.test"),
       Seq(Row("test", "address", false), Row("test", "people", false),
         Row("test", "empty_table", false), Row("test", "employee", false),
-        Row("test", "item", false), Row("test", "dept", false),
+        Row("test", "item", false), Row("test", "small_item", false),
+        Row("test", "dept", false),
         Row("test", "null_literal", false), Row("test", "person", false),
         Row("test", "view1", false), Row("test", "view2", false),
         Row("test", "datetime", false), Row("test", "binary_tab", false),
@@ -2671,6 +2686,52 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         |[CASE WHEN NOT (IS_MANAGER = true) THEN SALARY ELSE 0.00 END],
         |""".stripMargin.replaceAll("\n", " "))
     checkAnswer(df8, Seq(Row(0, 32000), Row(12000, 12000), Row(9000, 9000)))
+  }
+
+  test("SPARK-62455: partial push-down compensation does not mis-rewrite an aggregate " +
+      "argument that is itself a GROUP BY key") {
+    // `is_manager` is both `count`'s argument and the GROUP BY key, so the compensation
+    // rewrite must replace the whole `count(is_manager)` aggregate before it ever looks at
+    // its `is_manager` child, instead of first replacing that child with the pushed GROUP BY
+    // output. Grouping by `is_manager` (rather than e.g. `name`) matters: every JDBC
+    // partition's own partial COUNT already needs to combine more than one row per group
+    // (3 `true` and 2 `false` rows, all in the same `dept >= 1` partition), so a compensation
+    // that silently dropped back to 1 row per group would be caught instead of accidentally
+    // producing the right answer.
+    val df = spark.read
+      .option("partitionColumn", "dept")
+      .option("lowerBound", "0")
+      .option("upperBound", "2")
+      .option("numPartitions", "2")
+      .table("h2.test.employee")
+      .groupBy($"is_manager")
+      .agg(count($"is_manager").as("cnt"))
+    checkAggregateRemoved(df, false)
+    checkPushedInfo(df,
+      "PushedAggregates: [COUNT(IS_MANAGER)]",
+      "PushedGroupByExpressions: [IS_MANAGER]")
+    checkAnswer(df, Seq(Row(false, 2), Row(true, 3)))
+  }
+
+  test("SPARK-62455: partial push-down compensation does not mis-rewrite a GROUP BY " +
+      "expression that itself contains another GROUP BY key") {
+    // `DEPT` is both a standalone GROUP BY key and referenced inside the `CASE WHEN` GROUP BY
+    // key, so the compensation rewrite must replace the whole `CASE WHEN` expression before
+    // it ever looks at the `DEPT` reference nested inside it.
+    val df = spark.read
+      .option("partitionColumn", "dept")
+      .option("lowerBound", "0")
+      .option("upperBound", "2")
+      .option("numPartitions", "2")
+      .table("h2.test.employee")
+      .groupBy($"DEPT", when($"DEPT" > 1, $"SALARY").otherwise(0).as("key"))
+      .agg(sum($"SALARY"))
+    checkAggregateRemoved(df, false)
+    checkPushedInfo(df,
+      "PushedAggregates: [SUM(SALARY)]",
+      "PushedGroupByExpressions: [DEPT, CASE WHEN DEPT > 1 THEN SALARY ELSE 0.00 END]")
+    checkAnswer(df, Seq(
+      Row(1, 0, 19000), Row(2, 12000, 12000), Row(2, 10000, 10000), Row(6, 12000, 12000)))
   }
 
   test("scan with aggregate push-down: DISTINCT SUM with group by") {
@@ -3372,7 +3433,92 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       Row("cathy", 9000.00), Row("david", 10000.00), Row("jen", 12000.00)))
   }
 
-  test("scan with aggregate push-down: partial push-down AVG with overflow") {
+  test("scan with aggregate push-down: partial push-down SUM does not overflow " +
+    "when a single JDBC partition's own partial sum already needs extra precision") {
+    // `h2` pushes the aggregate down (partially, since numPartitions > 1); `h2NoAggPushDown`
+    // never pushes it down, so Spark computes the whole SUM itself. Both must agree on the
+    // correct answer: only `h2`'s compensation path exercises the fix under test, but
+    // cross-checking against the never-pushed-down catalog guards against the fix
+    // accidentally changing the answer instead of just avoiding the overflow.
+    Seq("h2" -> true, "h2NoAggPushDown" -> false).foreach { case (catalog, pushedDown) =>
+      val df = spark.read
+        .option("partitionColumn", "id")
+        .option("lowerBound", "0")
+        .option("upperBound", "2")
+        .option("numPartitions", "2")
+        .table(s"$catalog.test.item")
+        .agg(sum($"PRICE").as("sum"))
+      checkAggregateRemoved(df, false)
+      if (pushedDown) {
+        checkPushedInfo(df, "PushedAggregates: [SUM(PRICE)]")
+      }
+      checkAnswer(df, Seq(Row(new java.math.BigDecimal("111111111111111111110.246"))))
+    }
+  }
+
+  test("scan with aggregate push-down: partial push-down SUM over a small-precision " +
+    "DECIMAL(7, 2) column does not overflow when a single JDBC partition's own partial " +
+    "sum already needs extra precision") {
+    // Unlike `item`'s DECIMAL(23, 3), `small_item`'s DECIMAL(7, 2) has a SUM result type,
+    // DECIMAL(17, 2), within `Decimal.MAX_LONG_DIGITS`. So Spark's own SUM over it, which
+    // `h2NoAggPushDown` runs, takes the `DecimalAggregates` unscaled-Long path, while the
+    // partial push-down re-sums the DECIMAL(17, 2) partial sums in decimal and narrows the
+    // total back to DECIMAL(17, 2).
+    Seq(true, false).foreach { ansiEnabled =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+        Seq("h2" -> true, "h2NoAggPushDown" -> false).foreach { case (catalog, pushedDown) =>
+          val df = spark.read
+            .option("partitionColumn", "id")
+            .option("lowerBound", "0")
+            .option("upperBound", "2")
+            .option("numPartitions", "2")
+            .table(s"$catalog.test.small_item")
+            .agg(sum($"PRICE").as("sum"))
+          checkAggregateRemoved(df, false)
+          if (pushedDown) {
+            checkPushedInfo(df, "PushedAggregates: [SUM(PRICE)]")
+          }
+          checkAnswer(df, Seq(Row(new java.math.BigDecimal("199999.98"))))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62455: partial push-down SUM narrows via a CheckOverflow using SUM's own " +
+      "eval mode") {
+    def narrowingCheckOverflow(df: DataFrame): CheckOverflow = {
+      val checkOverflows = df.queryExecution.optimizedPlan.collect {
+        case agg: Aggregate => agg.aggregateExpressions
+      }.flatten.flatMap(_.collect { case c: CheckOverflow => c })
+      assert(checkOverflows.size == 1, checkOverflows)
+      checkOverflows.head
+    }
+
+    def read(agg: Column): DataFrame = spark.read
+      .option("partitionColumn", "id")
+      .option("lowerBound", "0")
+      .option("upperBound", "2")
+      .option("numPartitions", "2")
+      .table("h2.test.item")
+      .agg(agg.as("sum"))
+
+    Seq(true, false).foreach { ansiEnabled =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+        // A plain SUM takes its eval mode (and so whether it throws or returns null on
+        // overflow) from ANSI_ENABLED, same as the un-pushed-down SUM it compensates for.
+        val sumCheckOverflow = narrowingCheckOverflow(read(sum($"PRICE")))
+        assert(sumCheckOverflow.dataType === DecimalType(33, 3))
+        assert(sumCheckOverflow.nullOnOverflow === !ansiEnabled)
+
+        // TRY_SUM always returns null on overflow, regardless of ANSI_ENABLED.
+        val trySumCheckOverflow = narrowingCheckOverflow(read(try_sum($"PRICE")))
+        assert(trySumCheckOverflow.nullOnOverflow)
+      }
+    }
+  }
+
+  test("scan with aggregate push-down: partial push-down AVG does not overflow " +
+    "when a single JDBC partition's own partial sum already needs extra precision") {
     Seq(true, false).foreach { ansiEnabled =>
       withSQLConf((SQLConf.ANSI_ENABLED.key, ansiEnabled.toString)) {
         val df = spark.read
@@ -3384,15 +3530,7 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           .agg(avg($"PRICE").as("avg"))
         checkAggregateRemoved(df, false)
         checkPushedInfo(df, "PushedAggregates: [COUNT(PRICE), SUM(PRICE)]")
-        if (ansiEnabled) {
-          val e = intercept[ArithmeticException] {
-            df.collect()
-          }
-          assert(e.getMessage.contains("cannot be represented as Decimal") ||
-            e.getMessage.contains("Overflow in sum of decimals"))
-        } else {
-          checkAnswer(df, Seq(Row(null)))
-        }
+        checkAnswer(df, Seq(Row(new java.math.BigDecimal("55555555555555555555.1230000"))))
       }
     }
   }

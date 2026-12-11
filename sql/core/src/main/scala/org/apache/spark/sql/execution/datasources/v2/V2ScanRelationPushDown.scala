@@ -24,7 +24,7 @@ import scala.collection.mutable
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAME, COLUMN_NAMES, EXPR, GROUP_BY_EXPRS, JOIN_CONDITION, JOIN_TYPE, POST_SCAN_FILTERS, PUSHED_FILTERS, RELATION_NAME, RELATION_OUTPUT}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, Expression, ExpressionSet, ExprId, GetArrayStructFields, GetStructField, IntegerLiteral, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, CheckOverflow, Expression, ExpressionSet, ExprId, GetArrayStructFields, GetStructField, IntegerLiteral, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{CollapseGroupedSumOfCount, CollapseProject}
 import org.apache.spark.sql.catalyst.planning.{PhysicalOperation, ScanOperation}
@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, VariantIn
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SupportsPushDownCatalystFilters, VariantExtractionImpl}
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{BooleanType, DataType, DecimalType, IntegerType, StringType, StructField, StructType, VariantType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StringType, StructField, StructType, VariantType}
 import org.apache.spark.sql.util.SchemaUtils._
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -801,30 +801,32 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         // +- RelationV2[c2#10, min(c1)#21, max(c1)#22] ...
         // scalastyle:on
         val aggExprs = finalResultExprs.map(_.transform {
-          case agg: AggregateExpression =>
+          case agg: AggregateExpression if aggExprToOutputOrdinal.contains(agg.canonicalized) =>
             val ordinal = aggExprToOutputOrdinal(agg.canonicalized)
             val aggAttribute = aggOutput(ordinal)
-            val aggFunction: aggregate.AggregateFunction =
-              agg.aggregateFunction match {
-                case max: aggregate.Max =>
-                  max.copy(child = aggAttribute)
-                case min: aggregate.Min =>
-                  min.copy(child = aggAttribute)
-                case sum: aggregate.Sum =>
-                  // To keep the dataType of `Sum` unchanged, we need to cast the
-                  // data-source-aggregated result to `Sum.child.dataType` if it's decimal.
-                  // See `SumBase.resultType`
-                  val newChild = if (sum.dataType.isInstanceOf[DecimalType]) {
-                    addCastIfNeeded(aggAttribute, sum.child.dataType)
-                  } else {
-                    aggAttribute
-                  }
-                  sum.copy(child = newChild)
-                case _: aggregate.Count =>
-                  aggregate.Sum(aggAttribute)
-                case other => other
-              }
-            agg.copy(aggregateFunction = aggFunction)
+            agg.aggregateFunction match {
+              case max: aggregate.Max =>
+                agg.copy(aggregateFunction = max.copy(child = aggAttribute))
+              case min: aggregate.Min =>
+                agg.copy(aggregateFunction = min.copy(child = aggAttribute))
+              case sum: aggregate.Sum =>
+                // For a SUM over a decimal of precision 27 or less, `aggAttribute` already has
+                // the widened `sum.dataType`, so the re-aggregation `Sum` over it re-derives a
+                // type up to 10 digits wider still, and `CheckOverflow.ifNeeded` narrows the
+                // total back to `sum.dataType`; every other SUM re-derives `sum.dataType` and
+                // passes through unchanged.
+                // TODO(SPARK-62455): for `sum.dataType` of at most `Decimal.MAX_LONG_DIGITS`
+                // (i.e. the original column's precision is 8 or less), re-aggregating on
+                // unscaled Longs via `DecimalAggregates`'s fast path would be cheaper than this
+                // decimal re-sum, at the cost of a Long-range false overflow mid-accumulation
+                // that the exact decimal re-sum cannot hit.
+                val newSum = agg.copy(aggregateFunction = sum.copy(child = aggAttribute))
+                CheckOverflow.ifNeeded(newSum, sum.dataType, sum.evalContext.evalMode)
+              case _: aggregate.Count =>
+                agg.copy(aggregateFunction = aggregate.Sum(aggAttribute))
+              case other =>
+                agg.copy(aggregateFunction = other)
+            }
           case expr if groupByExprToOutputOrdinal.contains(expr.canonicalized) =>
             val ordinal = groupByExprToOutputOrdinal(expr.canonicalized)
             expr match {
