@@ -149,7 +149,8 @@ object UnsupportedOperationChecker extends Logging {
               "the possible risk of correctness issue and still need to run the query, " +
               "you can disable this check by setting the config " +
               "`spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false. " +
-              "This config is deprecated, and will be removed in Spark 5.0."
+              "This config is deprecated, and will be removed in Spark 5.0. Change the query " +
+              "instead, as the Structured Streaming migration guide describes."
             throwError(errorMsg)(plan)
           }
         }

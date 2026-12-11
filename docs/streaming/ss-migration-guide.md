@@ -171,8 +171,13 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   again for a key as a new row. Instead of setting the config, change the query: run an aggregation
   or SQL `DISTINCT` in Append output mode; use `transformWithState` with an event time column
   instead of an event time timeout; or run the downstream stateful operator in a separate query that
-  handles updated rows. (See [SPARK-62866](https://issues.apache.org/jira/browse/SPARK-62866) for
-  more details.)
+  handles updated rows. `transformWithState` with an event time column fails the query when its
+  function emits a row older than the watermark, but nothing stops its function from emitting a row
+  for a key again in a later trigger, which a downstream aggregation then counts again. Spark cannot
+  check what the function emits: make it emit each row once, and never with an event time older than
+  the watermark. (See [SPARK-62866](https://issues.apache.org/jira/browse/SPARK-62866) for more
+  details.)
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a watermark defined on a window column, such as
@@ -377,7 +382,7 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 3.0 to 3.1
 
-- In Spark 3.0 and before, for the queries that have stateful operation which can emit rows older than the current watermark plus allowed late record delay, which are "late rows" in downstream stateful operations and these rows can be discarded, Spark only prints a warning message. Since Spark 3.1, Spark will check for such queries with possible correctness issue and throw AnalysisException for it by default. For the users who understand the possible risk of correctness issue and still decide to run the query, please disable this check by setting the config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false.
+- In Spark 3.0 and before, for the queries that have stateful operation which can emit rows older than the current watermark plus allowed late record delay, which are "late rows" in downstream stateful operations and these rows can be discarded, Spark only prints a warning message. Since Spark 3.1, Spark will check for such queries with possible correctness issue and throw AnalysisException for it by default. For the users who understand the possible risk of correctness issue and still decide to run the query, please disable this check by setting the config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false. Since Spark 4.5, this config is deprecated; see the 4.4 to 4.5 entry above for how to change such a query instead.
 
 - In Spark 3.0 and before Spark uses `KafkaConsumer` for offset fetching which could cause infinite wait in the driver.
   In Spark 3.1 a new configuration option added `spark.sql.streaming.kafka.useDeprecatedOffsetFetching` (default: `true`)
