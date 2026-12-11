@@ -325,17 +325,14 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
       cause = null)
   }
 
-  def vectorTypeNotEnabledError(origin: Origin): SparkException = {
-    val context = origin.getQueryContext
+  def vectorTypeNotEnabledError(): SparkException = {
     new SparkException(
       errorClass = "FEATURE_NOT_ENABLED",
       messageParameters = Map(
         "featureName" -> "VECTOR data type",
         "configKey" -> "spark.sql.vectorType.enabled",
         "configValue" -> "true"),
-      cause = null,
-      context = context,
-      summary = context.headOption.fold("")(_.summary))
+      cause = null)
   }
 
   def invalidVectorDimensionError(dimension: String): SparkIllegalArgumentException = {
