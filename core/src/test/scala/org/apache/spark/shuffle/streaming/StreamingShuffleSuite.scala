@@ -54,7 +54,7 @@ import org.apache.spark.scheduler.MyRDD
 import org.apache.spark.serializer.JavaSerializerInstance
 import org.apache.spark.shuffle.ShuffleHandle
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager.QUERY_ID_PROPERTY_KEY
-import org.apache.spark.util.{ErrorNotifier, NextIterator, ThreadUtils}
+import org.apache.spark.util.{ErrorNotifier, NextIterator, SslTestUtils, ThreadUtils}
 
 class StreamingShuffleSuite
   extends SparkFunSuite
@@ -313,6 +313,21 @@ class StreamingShuffleSuite
           await(write)
         }
       UserGroupInformation.createUserForTesting("authTest", Array()).doAs(readAndWrite)
+    }
+  }
+
+  test("SPARK-62760: read and write with RPC SSL") {
+    // Only the RPC SSL flag is in the `spark.ssl.rpc` namespace, so the key and trust
+    // stores come from `spark.ssl`.
+    val conf = SslTestUtils.updateWithSSLConfig(sparkConf.clone)
+      .remove("spark.ssl.rpc.openSslEnabled")
+      .remove("spark.ssl.rpc.privateKey")
+      .remove("spark.ssl.rpc.certChain")
+    withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
+      val g = new ShuffleGroup[Int](sc, 1, 1)
+      val write = g.write(0, Iterator((1, 1), (2, 2)))
+      await(g.read(0)._2) should be(Set((1, 1), (2, 2)))
+      await(write)
     }
   }
 
