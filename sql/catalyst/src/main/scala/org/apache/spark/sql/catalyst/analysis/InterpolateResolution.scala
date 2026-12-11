@@ -23,18 +23,19 @@ import org.apache.spark.sql.types.{AnyTimestampNanoType, DateType, TimestampNTZT
 
 /**
  * The checks of an INTERPOLATE window function call, for [[WindowResolution.resolveOrder]]. For
- * `f(v) OVER (PARTITION BY p ORDER BY o)`, the function gets the ORDER BY expression `o` and the
- * frame of the whole partition. One window frame then fills the NULL values of `v`, together with
- * the other INTERPOLATE calls of the same window.
+ * `f(v) OVER (PARTITION BY p ORDER BY o)`, the function gets the ORDER BY expression `o`.
+ * [[WindowResolution.resolveFrame]] gives the window the frame of the whole partition, as it gives
+ * LEAD and LAG their frame. One window frame then fills the NULL values of `v`, together with the
+ * other INTERPOLATE calls of the same window.
  */
 object InterpolateResolution {
 
   /**
-   * Checks the ORDER BY of the call, then gives the function its ORDER BY expression and the
-   * window the frame of the whole partition. It raises the first error in this order. The number
-   * of ORDER BY expressions, then the ORDER BY type, with its own error for a TIMESTAMP_LTZ or
-   * TIMESTAMP_NTZ ORDER BY with a precision from 7 to 9. Each error points to the call in the
-   * query. CheckAnalysis rejects a streaming input after these checks.
+   * Checks the ORDER BY of the call, then gives the function its ORDER BY expression. It raises
+   * the first error in this order. The number of ORDER BY expressions, then the ORDER BY type,
+   * with its own error for a TIMESTAMP_LTZ or TIMESTAMP_NTZ ORDER BY with a precision from 7 to 9.
+   * Each error points to the call in the query. CheckAnalysis rejects a streaming input after
+   * these checks.
    */
   def resolve(w: WindowExpression): WindowExpression = {
     val function = w.windowFunction.asInstanceOf[InterpolateFunction]
@@ -55,6 +56,6 @@ object InterpolateResolution {
       case _ =>
         throw QueryCompilationErrors.interpolateOrderByTypeMismatchError(name, order, w.origin)
     }
-    WindowExpression(function.withOrder(Seq(order)), spec.copy(frameSpecification = function.frame))
+    WindowExpression(function.withOrder(Seq(order)), spec)
   }
 }

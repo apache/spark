@@ -101,6 +101,9 @@ class JSONOptions(
   val ignoreNullFields = parameters.get(IGNORE_NULL_FIELDS).map(_.toBoolean)
     .getOrElse(SQLConf.get.jsonGeneratorIgnoreNullFields)
 
+  val legacyBinaryMapKeyToString: Boolean =
+    SQLConf.get.getConf(SQLConf.LEGACY_JSON_BINARY_MAP_KEY_TO_STRING)
+
   // If this is true, when writing NULL values to columns of JSON tables with explicit DEFAULT
   // values, never skip writing the NULL values to storage, overriding 'ignoreNullFields' above.
   // This can be useful to enforce that inserted NULL values are present in storage to differentiate
@@ -219,6 +222,15 @@ class JSONOptions(
   // as a single VARIANT type column in the table with the given column name.
   // E.g. spark.read.format("json").option("singleVariantColumn", "colName")
   val singleVariantColumn: Option[String] = parameters.get(SINGLE_VARIANT_COLUMN)
+
+  // When true, JSON number and boolean values read into a VARIANT are stored as strings holding
+  // their text as written, instead of numeric or boolean values. This avoids precision loss for
+  // numbers that do not fit a variant decimal. The one exception is leading zeros accepted via
+  // `allowNumericLeadingZeros`, which the JSON parser drops before the text is read. See
+  // `DataSourceOptions.VARIANT_PRIMITIVES_AS_STRING`. Unlike `primitivesAsString`, which applies
+  // to non-variant columns, it has no effect on schema inference.
+  val variantPrimitivesAsString: Boolean =
+    parameters.get(VARIANT_PRIMITIVES_AS_STRING).exists(_.toBoolean)
 
   // This option takes in a field name and specifies that the input JSON files are object
   // documents with a top-level array-valued field of that name, i.e.
@@ -346,6 +358,7 @@ object JSONOptions extends DataSourceOptions {
   val TIME_ZONE = newOption("timeZone")
   val WRITE_NON_ASCII_CHARACTER_AS_CODEPOINT = newOption("writeNonAsciiCharacterAsCodePoint")
   val SINGLE_VARIANT_COLUMN = newOption(DataSourceOptions.SINGLE_VARIANT_COLUMN)
+  val VARIANT_PRIMITIVES_AS_STRING = newOption(DataSourceOptions.VARIANT_PRIMITIVES_AS_STRING)
   val EXPLODE_EMBEDDED_ARRAY = newOption(DataSourceOptions.EXPLODE_EMBEDDED_ARRAY)
   val USE_UNSAFE_ROW = newOption("useUnsafeRow")
   val ENABLE_STREAMING_TOP_LEVEL_ARRAY = newOption("enableStreamingTopLevelArray")

@@ -120,9 +120,11 @@ object DataSourceManager extends Logging {
         }
 
         dataSourceBuilders = maybeResult.map { result =>
-          result.names.zip(result.dataSources).map { case (name, dataSource) =>
-            normalize(name) ->
-              UserDefinedPythonDataSource(PythonUtils.createPythonFunction(dataSource))
+          result.names.indices.map { i =>
+            normalize(result.names(i)) -> UserDefinedPythonDataSource(
+              PythonUtils.createPythonFunction(result.dataSources(i)),
+              implementsLookupReader = result.implementsLookupReader(i),
+              implementsReader = result.implementsReader(i))
           }.toMap
         }
       }

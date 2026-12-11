@@ -18,13 +18,17 @@
 package org.apache.spark.network.protocol;
 
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.InputStream;
 import java.util.Random;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.stream.ChunkedStream;
+import io.netty.handler.stream.ChunkedWriteHandler;
 
 import org.junit.jupiter.api.Test;
 
@@ -142,6 +146,19 @@ public class EncryptedMessageWithHeaderSuite {
   }
 
   @Test
+  public void testChunkedStreamShorterThanBodyLength() {
+    // SPARK-62813: A ChunkedStream body shorter than its declared length fails the write.
+    EmbeddedChannel channel = new EmbeddedChannel(new ChunkedWriteHandler());
+    ChunkedStream body = new ChunkedStream(new ByteArrayInputStream(new byte[4]));
+    ByteBuf source = Unpooled.buffer(1);
+    ChannelFuture future = channel.writeAndFlush(new EncryptedMessageWithHeader(
+      new NettyManagedBuffer(source), Unpooled.copyLong(42), body, 10));
+    assertInstanceOf(EOFException.class, future.cause());
+    assertEquals(0, source.refCnt());
+    channel.finishAndReleaseAll();
+  }
+
+  @Test
   public void testByteBufIsNotSupported() throws Exception {
     // Validate that ByteBufs are not supported. This test can be updated
     // when we add support for them
@@ -150,5 +167,20 @@ public class EncryptedMessageWithHeaderSuite {
       EncryptedMessageWithHeader msg = new EncryptedMessageWithHeader(
         null, header, header, 4);
     });
+  }
+
+  @Test
+  public void testSslMessageEncoderReleasesByteBufBody() {
+    testSslMessageEncoderReleasesByteBufBody(Unpooled.copyLong(42));
+    testSslMessageEncoderReleasesByteBufBody(Unpooled.buffer(0));
+  }
+
+  private void testSslMessageEncoderReleasesByteBufBody(ByteBuf body) {
+    EmbeddedChannel channel = new EmbeddedChannel(SslMessageEncoder.INSTANCE);
+    channel.writeOutbound(new OneWayMessage(new NettyManagedBuffer(body)));
+    ByteBuf encoded = channel.readOutbound();
+    assertEquals(1, body.refCnt());
+    encoded.release();
+    assertEquals(0, body.refCnt());
   }
 }

@@ -47,8 +47,8 @@ class DetermineModulesForFilesTests(unittest.TestCase):
                 modules.lint_js,
                 modules.lint_java,
             },
-            "ui-test/tests/__snapshots__/utils.test.js.snap": {modules.lint_js},
-            "ui-test/package.json": set(),
+            "ui-test/tests/utils.test.js": {modules.lint_js, modules.ui_test},
+            "ui-test/tests/__snapshots__/utils.test.js.snap": {modules.ui_test},
         }
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
@@ -68,7 +68,10 @@ class DetermineModulesForFilesTests(unittest.TestCase):
                 modules.tags,
                 modules.lint_java,
             },
-            "core/src/main/scala/org/apache/spark/SparkContext.scala": {modules.core},
+            "core/src/main/scala/org/apache/spark/SparkContext.scala": {
+                modules.core,
+                modules.ui_test,
+            },
             "sql/core/src/test/resources/log4j2.properties": {modules.sql, modules.lint_java},
             "project/build.properties": {modules.build, modules.lint_java},
             "dev/checkstyle.xml": {modules.lint_java},
@@ -78,6 +81,25 @@ class DetermineModulesForFilesTests(unittest.TestCase):
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
                 self.assertEqual(determine_modules_for_files([filename]), expected)
+
+    def test_ui_test_module_selection(self):
+        cases = {
+            "ui-test/package.json": {modules.ui_test},
+            "core/src/main/resources/org/apache/spark/ui/static/utils.js": {
+                modules.core,
+                modules.lint_js,
+                modules.ui_test,
+            },
+            "project/SparkBuild.scala": {modules.build, modules.ui_test},
+            "docs/css/custom.css": {modules.docs, modules.ui_test},
+        }
+        for filename, expected in cases.items():
+            with self.subTest(filename=filename):
+                self.assertEqual(determine_modules_for_files([filename]), expected)
+        self.assertNotIn(
+            modules.ui_test,
+            determine_modules_for_files(["python/pyspark/sql/dataframe.py"]),
+        )
 
     def test_build_module_selection(self):
         for filename in (
@@ -108,7 +130,10 @@ class IdentifyChangedFilesFromGitHistoryTests(unittest.TestCase):
         return determine_modules_for_files(changed_files)
 
     def test_graphx_commit_selects_graphx_module(self):
-        self.assertEqual(self.changed_modules("fc0a1475ef", "5da21f07"), {modules.graphx})
+        self.assertEqual(
+            self.changed_modules("fc0a1475ef", "5da21f07"),
+            {modules.graphx, modules.ui_test},
+        )
 
     def test_unmatched_commit_selects_root_module(self):
         self.assertIn(modules.root, self.changed_modules("50a0496a43", "6765ef9"))
