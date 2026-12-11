@@ -3115,7 +3115,9 @@ class OverlappingFilterDataSourceV2WithSparkPostPushdownAdjustments extends Test
 /**
  * A source that evaluates no filter and returns the filters that it is passed as one conjunction,
  * with a scan that leaves it to Spark to adjust statistics. The option `filterApi` selects the
- * interface that the filters are pushed with.
+ * interface that the filters are pushed with. `SupportsPushDownV2Filters` asks for a predicate
+ * to be returned as it was passed, so the V2 builder is one that does not follow it: Spark must
+ * evaluate the filters after its scan all the same.
  */
 class ConjunctionReturningDataSourceV2 extends TestingV2Source {
 
