@@ -2936,6 +2936,11 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     // enqueued again when the reason arrives, so they are charged again from now on. executor1
     // is still decommissioning, so its task stays left out: 4 - 1 = 3.
     taskScheduler.executorLost("executor0", LossReasonPending)
+    // The next count catches a count keyed on the retained decommission state only while
+    // executor0's decommission state is on record and its two tasks still run in the task set.
+    assert(taskScheduler.getExecutorDecommissionState("executor0").isDefined)
+    val tsm = taskScheduler.taskSetManagerForAttempt(0, 0).get
+    assert(tsm.runningTasksSet.count(tid => tsm.taskInfos(tid).executorId == "executor0") === 2)
     assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 3)
 
     // The reason arrives, and the two tasks are enqueued again. Three tasks are now enqueued, and
