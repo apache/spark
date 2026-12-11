@@ -27,7 +27,7 @@ import scala.util.control.NonFatal
 
 import com.google.common.cache.CacheBuilder
 
-import org.apache.spark.{SparkEnv, SparkSQLException}
+import org.apache.spark.{SparkEnv, SparkException, SparkSQLException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{INTERVAL, SESSION_HOLD_INFO}
 import org.apache.spark.sql.classic.SparkSession
@@ -55,9 +55,9 @@ class SparkConnectSessionManager extends Logging {
       .maximumSize(SparkEnv.get.conf.get(CONNECT_SESSION_MANAGER_CLOSED_SESSIONS_TOMBSTONES_SIZE))
       .build[SessionKey, SessionHolderInfo]()
 
-  private def baseSession: Option[SparkSession] = {
-    if (_baseSession.isEmpty && baseSessionCreator.isDefined) {
-      _baseSession = Some(baseSessionCreator.get())
+  private def baseSession: Option[SparkSession] = synchronized {
+    if (_baseSession.isEmpty) {
+      _baseSession = baseSessionCreator.map(_())
     }
     _baseSession
   }
@@ -66,7 +66,7 @@ class SparkConnectSessionManager extends Logging {
    * Initialize the base SparkSession from the provided SparkContext. This should be called once
    * during SparkConnectService startup.
    */
-  def initializeBaseSession(createSession: () => SparkSession): Unit = {
+  def initializeBaseSession(createSession: () => SparkSession): Unit = synchronized {
     if (baseSessionCreator.isEmpty) {
       baseSessionCreator = Some(createSession)
     }
@@ -367,12 +367,18 @@ class SparkConnectSessionManager extends Logging {
   }
 
   private def newIsolatedSession(): SparkSession = {
-    val session = baseSession.get
-    if (session.sparkContext.isStopped) {
-      assert(SparkSession.getDefaultSession.nonEmpty)
-      SparkSession.getDefaultSession.get.newSession()
-    } else {
-      session.newSession()
+    baseSession match {
+      case None =>
+        throw SparkException.internalError(
+          "SparkConnectSessionManager: base session is not initialized. " +
+            "Call initializeBaseSession before creating isolated sessions.")
+      case Some(session) =>
+        if (session.sparkContext.isStopped) {
+          assert(SparkSession.getDefaultSession.nonEmpty)
+          SparkSession.getDefaultSession.get.newSession()
+        } else {
+          session.newSession()
+        }
     }
   }
 
@@ -443,9 +449,21 @@ class SparkConnectSessionManager extends Logging {
   private[connect] def invalidateAllSessions(): Unit = {
     sessionStore.forEach((key, sessionHolder) => {
       removeSessionHolder(key)
-      shutdownSessionHolder(sessionHolder)
+      try {
+        shutdownSessionHolder(sessionHolder)
+      } catch {
+        case NonFatal(ex) => logWarning("Unexpected exception closing session", ex)
+      }
     })
     closedSessionsCache.invalidateAll()
+  }
+
+  /**
+   * Used for testing.
+   */
+  private[connect] def resetBaseSessionForTesting(): Unit = synchronized {
+    baseSessionCreator = None
+    _baseSession = None
   }
 
   /**

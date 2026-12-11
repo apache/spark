@@ -38,7 +38,7 @@ class StreamingForeachBatchHelperSuite extends SharedSparkSession with MockitoSu
   // (unlike SparkConnectTestUtils.createDummySessionHolder). The closing-session tests below call
   // sessionHolder.close() directly, bypassing the manager; a holder registered in the manager's
   // store at that point would stay there as a closed entry, and a later suite's
-  // invalidateAllSessions() would fail closing it a second time (SESSION_ALREADY_CLOSED).
+  // invalidateAllSessions() would log a warning closing it a second time (SESSION_ALREADY_CLOSED).
   private def unregisteredSessionHolder(): SessionHolder = {
     SessionHolder(userId = "testUser", sessionId = UUID.randomUUID().toString, session = spark)
   }

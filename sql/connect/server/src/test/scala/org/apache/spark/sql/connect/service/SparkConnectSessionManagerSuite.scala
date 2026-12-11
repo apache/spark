@@ -19,21 +19,17 @@ package org.apache.spark.sql.connect.service
 
 import java.util.UUID
 
+import scala.collection.mutable
+
 import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.SparkSQLException
+import org.apache.spark.{SparkException, SparkSQLException}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.pipelines.graph.{DataflowGraph, PipelineUpdateContextImpl}
 import org.apache.spark.sql.pipelines.logging.PipelineEvent
 import org.apache.spark.sql.test.SharedSparkSession
 
-class SparkConnectSessionManagerSuite extends SharedSparkSession {
-
-  override def beforeEach(): Unit = {
-    super.beforeEach()
-    SparkConnectService.sessionManager.invalidateAllSessions()
-    SparkConnectService.sessionManager.initializeBaseSession(() => spark.newSession())
-  }
+class SparkConnectSessionManagerSuite extends SharedSparkSession with SharedSparkConnectSession {
 
   test("sessionId needs to be an UUID") {
     val key = SessionKey("user", "not an uuid")
@@ -199,6 +195,46 @@ class SparkConnectSessionManagerSuite extends SharedSparkSession {
 
     // Clean up
     sessionManager.closeSession(key)
+  }
+
+  test("newIsolatedSession throws a clear internal error when base session is not initialized") {
+    val sessionManager = new SparkConnectSessionManager()
+    val key = SessionKey("user", UUID.randomUUID().toString)
+    val ex = intercept[SparkException] {
+      sessionManager.getOrCreateIsolatedSession(key, None)
+    }
+    assert(ex.isInternalError)
+    assert(ex.getMessage.contains("base session"))
+  }
+
+  test("invalidateAllSessions closes the other sessions when a holder was already closed") {
+    val sessionManager = new SparkConnectSessionManager()
+    sessionManager.initializeBaseSession(() => spark.newSession())
+    val closedKey = SessionKey("user", UUID.randomUUID().toString)
+    sessionManager.getOrCreateIsolatedSession(closedKey, None).close()
+    val other = sessionManager.getOrCreateIsolatedSession(
+      SessionKey("user", UUID.randomUUID().toString),
+      None)
+
+    sessionManager.invalidateAllSessions()
+    assert(other.eventManager.status == SessionStatus.Closed)
+  }
+
+  test("resetBaseSessionForTesting lets a new creator take effect") {
+    val sessionManager = new SparkConnectSessionManager()
+    val calls = mutable.ArrayBuffer.empty[String]
+    sessionManager.initializeBaseSession(() => { calls += "first"; spark.newSession() })
+    val key1 = SessionKey("user", UUID.randomUUID().toString)
+    sessionManager.getOrCreateIsolatedSession(key1, None)
+
+    sessionManager.resetBaseSessionForTesting()
+    sessionManager.initializeBaseSession(() => { calls += "second"; spark.newSession() })
+    val key2 = SessionKey("user", UUID.randomUUID().toString)
+    sessionManager.getOrCreateIsolatedSession(key2, None)
+    assert(calls.toSeq == Seq("first", "second"))
+
+    sessionManager.closeSession(key1)
+    sessionManager.closeSession(key2)
   }
 
   test("initializeBaseSession is idempotent") {
