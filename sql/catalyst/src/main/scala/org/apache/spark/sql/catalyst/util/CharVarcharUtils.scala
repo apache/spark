@@ -99,15 +99,15 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   private[sql] def charVarcharSchema(
       st: StructType,
       firstClassTypes: => Boolean,
-      fromTableColumns: Boolean = false): StructType = {
+      restoreDeclaredTypes: Boolean = false): StructType = {
     lazy val keepTypes = firstClassTypes
-    StructType(st.map(charVarcharField(_, keepTypes, fromTableColumns)))
+    StructType(st.map(charVarcharField(_, keepTypes, restoreDeclaredTypes)))
   }
 
   private[sql] def charVarcharField(
       field: StructField,
       firstClassTypes: => Boolean,
-      fromTableColumns: Boolean = false): StructField = {
+      restoreDeclaredTypes: Boolean = false): StructField = {
     if (hasCharVarchar(field.dataType)) {
       val metadata = new MetadataBuilder().withMetadata(field.metadata)
         .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, field.dataType.catalogString).build()
@@ -115,11 +115,12 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         replaceCharVarcharWithStringAlways(field.dataType)
       }
       field.copy(dataType = dt, metadata = metadata)
-    } else if (fromTableColumns && field.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY)) {
+    } else if (restoreDeclaredTypes) {
       // Some tables (e.g. JDBC) report fields converted to STRING by the session that loaded
       // them. The declaration supplies the bounds and collation for this read.
-      val declared = getRawType(field.metadata).get
-      field.copy(dataType = restoreCharVarcharType(field.dataType, declared, firstClassTypes))
+      getRawType(field.metadata).fold(field) { declared =>
+        field.copy(dataType = restoreCharVarcharType(field.dataType, declared, firstClassTypes))
+      }
     } else {
       field
     }

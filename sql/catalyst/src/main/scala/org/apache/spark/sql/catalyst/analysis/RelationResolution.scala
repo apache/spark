@@ -652,12 +652,7 @@ class RelationResolution(
     val plan = cached transform {
       case multi: MultiInstanceRelation =>
         val newRelation = multi match {
-          // Reuse the pinned table, not a previous read's output. A plain read resolves CHAR
-          // and VARCHAR as first-class types or STRING in its own session, then derives its
-          // read mode in ApplyCharTypePadding. References instead keep their captured output.
-          case r: DataSourceV2Relation =>
-            DataSourceV2Relation.create(r.table, r.catalog, r.identifier, r.options,
-              r.timeTravelSpec)
+          case r: DataSourceV2Relation => DataSourceV2Relation.newInstanceForRead(r)
           case _ => multi.newInstance()
         }
         newRelation.copyTagsFrom(multi)

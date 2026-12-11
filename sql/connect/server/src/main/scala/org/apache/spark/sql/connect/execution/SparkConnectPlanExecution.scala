@@ -228,13 +228,9 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
       sendLocalRows(rows.iterator)
     }
     dataframe.queryExecution.executedPlan match {
-      case scan: LocalTableScanExec =>
-        if (scan.normalization.isDefined) {
-          sendCollectedRows(scan.executeCollect())
-        } else {
-          executePlan.eventsManager.postFinished(Some(scan.rows.length))
-          sendLocalRows(scan.rows.iterator)
-        }
+      case LocalTableScanExec(_, rows, _, _) =>
+        executePlan.eventsManager.postFinished(Some(rows.length))
+        sendLocalRows(rows.iterator)
       case collectLimit: CollectLimitExec =>
         SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectLimitArrow")) {
           sendCollectedRows(collectLimit.executeCollect())

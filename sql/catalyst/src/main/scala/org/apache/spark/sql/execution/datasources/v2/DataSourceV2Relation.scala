@@ -125,14 +125,23 @@ case class DataSourceV2Relation(
     catalog: Option[CatalogPlugin],
     identifier: Option[Identifier],
     options: CaseInsensitiveStringMap,
-    timeTravelSpec: Option[TimeTravelSpec] = None,
-    charVarcharReadMode: Option[CharVarcharReadMode] = None)(
-    implicit private[sql] val readPolicy: CharVarcharReadPolicy =
-      CharVarcharReadPolicy.fromConf(SQLConf.get))
+    timeTravelSpec: Option[TimeTravelSpec],
+    charVarcharReadMode: Option[CharVarcharReadMode])(
+    private[sql] val readPolicy: CharVarcharReadPolicy)
   extends DataSourceV2RelationBase(table, output, catalog, identifier, options, timeTravelSpec)
   with ExposesMetadataColumns {
 
   import DataSourceV2Implicits._
+
+  def this(
+      table: Table,
+      output: Seq[AttributeReference],
+      catalog: Option[CatalogPlugin],
+      identifier: Option[Identifier],
+      options: CaseInsensitiveStringMap,
+      timeTravelSpec: Option[TimeTravelSpec] = None) =
+    this(table, output, catalog, identifier, options, timeTravelSpec, None)(
+      CharVarcharReadPolicy.fromConf(SQLConf.get))
 
   private[v2] lazy val readNormalization =
     CharVarcharReadNormalization.ofRelation(charVarcharReadMode, output)
@@ -167,6 +176,16 @@ case class DataSourceV2Relation(
   // The policy in the second parameter list is for a future schema change, not the cache key.
   // Preserve it in both tree copies and direct Scala copies.
   override protected def otherCopyArgs: Seq[AnyRef] = Seq(readPolicy)
+
+  // Keep the original six-argument copy for already compiled callers.
+  def copy(
+      table: Table,
+      output: Seq[AttributeReference],
+      catalog: Option[CatalogPlugin],
+      identifier: Option[Identifier],
+      options: CaseInsensitiveStringMap,
+      timeTravelSpec: Option[TimeTravelSpec]): DataSourceV2Relation =
+    copy(table, output, catalog, identifier, options, timeTravelSpec, charVarcharReadMode)
 
   def copy(
       table: Table = this.table,
@@ -234,7 +253,7 @@ case class DataSourceV2Relation(
 
   /** Expose the current table columns in this read's analyzed CHAR/VARCHAR representation. */
   private[sql] def outputForRefreshedTable(currentTable: Table): Seq[AttributeReference] =
-    DataSourceV2Relation.outputAttributes(currentTable, readPolicy.firstClassTypes)
+    DataSourceV2Relation.outputAttributes(currentTable, readPolicy)
 
   override val nodePatterns: Seq[TreePattern] = Seq(DATA_SOURCE_V2_RELATION)
 
@@ -784,7 +803,7 @@ object ExtractV2Table {
 object ExtractV2CatalogAndIdentifier {
   def unapply(relation: DataSourceV2Relation): Option[(TableCatalog, Identifier)] = {
     relation match {
-      case DataSourceV2Relation(_, _, Some(catalog), Some(identifier), _, _, _) =>
+      case DataSourceV2Relation(_, _, Some(catalog), Some(identifier), _, _) =>
         Some((catalog.asTableCatalog, identifier))
       case _ =>
         None
@@ -808,6 +827,22 @@ object DataSourceV2Relation {
   private val EMPTY_V2_COLUMN_STATS =
     Collections.emptyMap[NamedReference, ColumnStatistics]()
 
+  def apply(
+      table: Table,
+      output: Seq[AttributeReference],
+      catalog: Option[CatalogPlugin],
+      identifier: Option[Identifier],
+      options: CaseInsensitiveStringMap,
+      timeTravelSpec: Option[TimeTravelSpec] = None): DataSourceV2Relation =
+    new DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec)
+
+  // Preserve the six-field extractor without dropping the scan's read mode from plan equality.
+  def unapply(relation: DataSourceV2Relation): Option[(
+      Table, Seq[AttributeReference], Option[CatalogPlugin], Option[Identifier],
+      CaseInsensitiveStringMap, Option[TimeTravelSpec])] = Option(relation).map { r =>
+    (r.table, r.output, r.catalog, r.identifier, r.options, r.timeTravelSpec)
+  }
+
   def create(
       table: Table,
       catalog: Option[CatalogPlugin],
@@ -815,13 +850,32 @@ object DataSourceV2Relation {
       options: CaseInsensitiveStringMap,
       timeTravelSpec: Option[TimeTravelSpec] = None): DataSourceV2Relation = {
     val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
-    val output = outputAttributes(table, policy.firstClassTypes)
-    DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec)(policy)
+    val output = outputAttributes(table, policy)
+    DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec, None)(policy)
+  }
+
+  /** Resolve a fresh read of a cached table, as opposed to a reference to an analyzed read. */
+  private[sql] def newInstanceForRead(r: DataSourceV2Relation): DataSourceV2Relation = {
+    val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
+    if (policy.inScan || r.readPolicy.inScan) {
+      // Scan-owned reads may restore bounds and collation from metadata. Start from the table
+      // when entering or leaving that representation.
+      val output = outputAttributes(r.table, policy)
+      DataSourceV2Relation(r.table, output, r.catalog, r.identifier, r.options, r.timeTravelSpec,
+        None)(policy)
+    } else {
+      // Keep the cached input, but use the current settings for the projection above it.
+      val read = policy.copy(tableFirstClassTypes = r.readPolicy.tableFirstClassTypes)
+      if (read == r.readPolicy) r.newInstance() else {
+        DataSourceV2Relation(r.table, r.output.map(_.newInstance()), r.catalog, r.identifier,
+          r.options, r.timeTravelSpec, None)(read)
+      }
+    }
   }
 
   private def outputAttributes(
       table: Table,
-      firstClassTypes: => Boolean): Seq[AttributeReference] = {
+      policy: CharVarcharReadPolicy): Seq[AttributeReference] = {
     import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
     // Annotate CHAR/VARCHAR columns whether represented as first-class types or STRING.
     // Strip internal metadata that may have leaked onto the table columns, so it does
@@ -829,8 +883,8 @@ object DataSourceV2Relation {
     // although the key is listed in INTERNAL_METADATA_KEYS so that other paths drop it, the
     // column-ID feature deliberately surfaces field IDs on the relation's output, so we keep them.
     val schema = removeInternalMetadata(
-      CharVarcharUtils.charVarcharSchema(table.columns.asSchema, firstClassTypes,
-        fromTableColumns = true),
+      CharVarcharUtils.charVarcharSchema(table.columns.asSchema, policy.tableFirstClassTypes,
+        restoreDeclaredTypes = policy.inScan),
       keepFieldIds = true)
     toAttributes(schema)
   }

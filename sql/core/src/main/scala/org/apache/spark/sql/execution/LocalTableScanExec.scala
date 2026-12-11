@@ -30,12 +30,11 @@ import org.apache.spark.util.ArrayImplicits._
 /**
  * Physical plan node for scanning data from a local collection.
  *
- * `Seq` may not be serializable and ideally we should not send `rows` and `unsafeRows`
- * to the executors. Thus marking them as transient.
+ * The local rows stay on the driver; the input `Seq` need not be serializable.
  */
 case class LocalTableScanExec(
     output: Seq[Attribute],
-    @transient rows: Seq[InternalRow],
+    @transient private val inputRows: Seq[InternalRow],
     @transient stream: Option[SparkDataStream],
     // When true, the relation is scanned in a single partition, so this node reports a
     // `SinglePartition` output partitioning. Set by the `MarkSingleTaskExecution` optimizer rule.
@@ -48,8 +47,18 @@ case class LocalTableScanExec(
   override lazy val metrics = Map(
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"))
 
+  /** Rows as returned by the scan, without forcing a projection just to inspect the plan. */
+  @transient lazy val rows: Seq[InternalRow] = if (normalization.isEmpty) {
+    inputRows
+  } else {
+    new IndexedSeq[InternalRow] {
+      override lazy val length: Int = inputRows.length
+      override def apply(i: Int): InternalRow = unsafeRows(i)
+    }
+  }
+
   @transient private lazy val unsafeRows: Array[InternalRow] = {
-    if (rows.isEmpty) {
+    if (inputRows.isEmpty) {
       Array.empty
     } else {
       val raw = UnsafeProjection.create(output, output)
@@ -60,12 +69,12 @@ case class LocalTableScanExec(
         pad.initialize(0)
         row => pad(raw(row))
       }
-      rows.map(row => project(row).copy()).toArray
+      inputRows.map(row => project(row).copy()).toArray
     }
   }
 
   @transient private lazy val rdd: RDD[InternalRow] = {
-    if (rows.isEmpty) {
+    if (inputRows.isEmpty) {
       if (useSingleTask) {
         // Produce a single empty partition to match the `SinglePartition` reported by
         // `outputPartitioning`. `emptyRDD` has zero partitions, and running e.g. a global
@@ -102,7 +111,7 @@ case class LocalTableScanExec(
   }
 
   override protected def stringArgs: Iterator[Any] = {
-    if (rows.isEmpty) {
+    if (inputRows.isEmpty) {
       Iterator("<empty>", output)
     } else {
       Iterator(output)
@@ -123,10 +132,10 @@ case class LocalTableScanExec(
   }
 
   override def executeTail(limit: Int): Array[InternalRow] = {
-    val taken = unsafeRows.takeRight(limit)
-    longMetric("numOutputRows").add(taken.length)
+    val taken: Seq[InternalRow] = unsafeRows.takeRight(limit).toImmutableArraySeq
+    longMetric("numOutputRows").add(taken.size)
     sendDriverMetrics()
-    taken
+    taken.toArray
   }
 
   // Input is already UnsafeRows.
@@ -145,4 +154,11 @@ case class LocalTableScanExec(
   override protected def doCanonicalize(): SparkPlan = {
     super.doCanonicalize().asInstanceOf[LocalTableScanExec].copy(stream = None)
   }
+}
+
+object LocalTableScanExec {
+  // Keep the original extractor, but expose the scan's output rows, not its constructor input.
+  def unapply(scan: LocalTableScanExec)
+      : Option[(Seq[Attribute], Seq[InternalRow], Option[SparkDataStream], Boolean)] =
+    Option(scan).map(s => (s.output, s.rows, s.stream, s.useSingleTask))
 }

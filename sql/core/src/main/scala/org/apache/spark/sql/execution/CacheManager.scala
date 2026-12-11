@@ -274,7 +274,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         isSameName(name, catalogTable.identifier.nameParts, resolver) &&
           (includeTimeTravel || !isTimeTravelRelation(relation))
 
-      case DataSourceV2Relation(_, _, Some(catalog), Some(v2Ident), _, timeTravelSpec, _) =>
+      case DataSourceV2Relation(_, _, Some(catalog), Some(v2Ident), _, timeTravelSpec) =>
         val nameInCache = v2Ident.toQualifiedNameParts(catalog)
         isSameName(name, nameInCache, resolver) && (includeTimeTravel || timeTravelSpec.isEmpty)
 
@@ -540,12 +540,27 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private def tryRefreshPlan(spark: SparkSession, plan: LogicalPlan): Option[LogicalPlan] = {
     try {
-      ApplyCharTypePadding.stripV2TablePadding(stripRootSubqueryAliases(plan)) match {
+      val root = stripRootSubqueryAliases(plan)
+      val unwrapped = ApplyCharTypePadding.stripV2TablePadding(root)
+      // Only a scan-mode read or refresh needs the captured policy. With the switch off for
+      // both, keep the original distinction between a cached table and a cached projection.
+      val useReadPolicy = unwrapped match {
+        case r: DataSourceV2Relation =>
+          r.readPolicy.inScan || spark.sessionState.conf.getConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
+        case _ => false
+      }
+      val candidate = if (useReadPolicy) unwrapped else root
+      candidate match {
         case r @ ExtractV2CatalogAndIdentifier(catalog, ident)
             if r.timeTravelSpec.isEmpty && !r.table.isInstanceOf[ChangelogTable] =>
           val table = CatalogV2Util.getTable(catalog, ident, options = r.options)
           if (r.table.id == table.id) {
-            Some(ApplyCharTypePadding.refreshedTableRead(r, table))
+            Some(if (useReadPolicy) {
+              ApplyCharTypePadding.refreshedTableRead(r, table)
+            } else {
+              DataSourceV2Relation.create(table, Some(catalog), Some(ident), r.options)
+            })
           } else {
             None
           }

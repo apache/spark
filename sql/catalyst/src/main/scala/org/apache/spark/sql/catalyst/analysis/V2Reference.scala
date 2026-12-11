@@ -83,7 +83,7 @@ private[sql] sealed abstract class V2Reference
 
   def toRelation(table: Table, resolvedCatalog: TableCatalog = catalog): DataSourceV2Relation = {
     DataSourceV2Relation(table, output, Some(resolvedCatalog), Some(identifier), options,
-      charVarcharReadMode = charVarcharReadMode)(readPolicy)
+      timeTravelSpec = None, charVarcharReadMode = charVarcharReadMode)(readPolicy)
   }
 }
 

@@ -61,17 +61,26 @@ private[sql] object CharVarcharReadMode {
   }
 }
 
-/** How an analyzed V2 table read would handle CHAR/VARCHAR, even if it has no such columns yet. */
+/**
+ * How an analyzed V2 table read would handle CHAR/VARCHAR, even if it has no such columns yet.
+ * A flag-off relation cache hit keeps the input types of the cached leaf (`tableFirstClassTypes`),
+ * while its read projection uses the current setting (`firstClassTypes`).
+ */
 private[sql] case class CharVarcharReadPolicy(
     mode: Option[CharVarcharReadMode],
     inScan: Boolean,
-    firstClassTypes: Boolean)
+    firstClassTypes: Boolean,
+    tableFirstClassTypes: Boolean)
 
 private[sql] object CharVarcharReadPolicy {
-  def fromConf(conf: SQLConf): CharVarcharReadPolicy = CharVarcharReadPolicy(
-    CharVarcharReadMode.fromConf(conf),
-    conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED),
-    conf.charVarcharFirstClassTypes)
+  def fromConf(conf: SQLConf): CharVarcharReadPolicy = {
+    val firstClassTypes = conf.charVarcharFirstClassTypes
+    CharVarcharReadPolicy(
+      CharVarcharReadMode.fromConf(conf),
+      conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED),
+      firstClassTypes,
+      tableFirstClassTypes = firstClassTypes)
+  }
 }
 
 /**
@@ -93,12 +102,23 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *
  * A scan is meant to derive it from its output attributes and to apply it to the rows or the
  * columnar batches it returns, so that the scan keeps ordinary attributes in the logical plan,
- * without a normalization projection above it. When spark.sql.charVarchar.readSideInScan.enabled
- * is on, V1 file scans (SPARK-62526) and legacy row scans (SPARK-62528) can use it. Hive table
- * scans and DSv2 batch scans (including V1 fallback and local scans) can normalize direct reads;
- * other Hive and DSv2 queries get the ordinary normalization projection before optimization.
- * With the setting off, or for other relations such as external lookups, ApplyCharTypePadding
- * adds the projection.
+ * without a normalization projection above it. With spark.sql.charVarchar.readSideInScan.enabled
+ * off, or for unsupported relations such as external lookups, ApplyCharTypePadding adds the
+ * ordinary projection. With it on:
+ *
+ *  - V1 legacy row scans copy their output and normalize the columns the query reads before a
+ *    Spark filter runs. A rejected row can therefore fail a length or duplicate-map-key check.
+ *  - V1 Parquet and ORC can normalize top-level values on access in a columnar batch. Nested
+ *    normalization uses rows. Storage filters can use columns the scan does not normalize.
+ *    The file-source metadata-only optimization cannot answer from a normalized partition column.
+ *  - PrepareHiveScanRead admits a direct selection of distinct columns, including partition
+ *    columns. A filter may run first if it uses only safe predicates on unnormalized scalars.
+ *  - PrepareV2ScanRead admits unfiltered whole rows of strings, binary values and JVM primitives
+ *    in source order. Local scans and V1 fallback can pad; only native row-only batch scans run
+ *    length checks in the scan.
+ *
+ * Hive and V2 restore the projection before optimization for other query shapes, excluded rules,
+ * or optimizer and planner extensions. This preserves which values are decoded and checked.
  *
  * The descriptor holds no attributes, so it does not depend on the attribute IDs of the scan.
  * It is only valid for the output it was derived from, which a scan passes where the layout of

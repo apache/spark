@@ -371,7 +371,7 @@ private class BatchRowsReaderFactory(delegate: PartitionReaderFactory)
     new BatchRowsReader(delegate.createColumnarReader(partition))
 }
 
-/** Returns the normalized rows of the batches of `reader`, one batch after another. */
+/** Reads rows before advancing the delegate, which may refill the same batch in `next()`. */
 private class BatchRowsReader(
     reader: PartitionReader[ColumnarBatch]) extends PartitionReader[InternalRow] {
 
@@ -379,6 +379,8 @@ private class BatchRowsReader(
   private var rows: java.util.Iterator[InternalRow] = java.util.Collections.emptyIterator()
   private var current: InternalRow = _
 
+  // Like ColumnarToRow, release only consumer-owned vectors. A reader that reuses its vectors
+  // (e.g. ReusedArrowColumnVector) makes closeIfFreeable a no-op and frees them in close().
   private def releaseBatch(): Unit = {
     val previous = batch
     batch = null

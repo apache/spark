@@ -17,81 +17,97 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import scala.collection.mutable.ArrayBuffer
+import java.io.IOException
+
+import org.apache.arrow.vector.IntVector
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReader, PartitionReaderFactory, Scan}
 import org.apache.spark.sql.connector.read.Scan.ColumnarSupportMode
-import org.apache.spark.sql.execution.vectorized.ConstantColumnVector
-import org.apache.spark.sql.types.{IntegerType, StringType, StructType}
-import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+import org.apache.spark.sql.execution.vectorized.ReusedArrowColumnVector
+import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.util.ArrowUtils
+import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnVector}
 import org.apache.spark.tags.DataSourceV2Test
-import org.apache.spark.unsafe.types.UTF8String
 
 @DataSourceV2Test
 class BatchScanExecSuite extends SparkFunSuite {
 
-  // Each batch owns its first vector. The reader owns the second and reuses it across batches.
-  private class Batches(sizes: Int*) extends PartitionReader[ColumnarBatch] {
-    val events = ArrayBuffer.empty[String]
-    private val shared = new ConstantColumnVector(sizes.max, StringType)
-    shared.setUtf8String(UTF8String.fromString("shared"))
-    private val batches = sizes.iterator.zipWithIndex.map { case (size, index) =>
-      val owned = new ConstantColumnVector(size, IntegerType) {
-        override def closeIfFreeable(): Unit = {
-          events += s"release $index"
-          super.close()
+  private def withReusedBatch(
+      sizes: Iterator[Int])(f: PartitionReader[InternalRow] => Unit): Unit = {
+    val values = new IntVector("id", ArrowUtils.rootAllocator)
+    values.allocateNew(2)
+    // The delegate refills the same batch and first vector, but transfers ownership of a
+    // fresh second vector with every batch, including empty ones.
+    val columns = Array[ColumnVector](new ReusedArrowColumnVector(values), null)
+    val batch = new ColumnarBatch(columns)
+    var owned: IntVector = null
+    var closedWithLiveBatch = false
+    val delegate = new PartitionReader[ColumnarBatch] {
+      private var id = 0
+
+      override def next(): Boolean = {
+        assert(owned == null || owned.getValueCapacity == 0, "previous batch leaked a vector")
+        if (!sizes.hasNext) return false
+        val size = sizes.next()
+        assert(values.getValueCapacity > 0, "batch released before the reader could refill it")
+        owned = new IntVector("owned", ArrowUtils.rootAllocator)
+        owned.allocateNew(2)
+        owned.setValueCount(size)
+        columns(1) = new ArrowColumnVector(owned)
+        (0 until size).foreach { i =>
+          values.set(i, id)
+          id += 1
         }
+        values.setValueCount(size)
+        batch.setNumRows(size)
+        true
       }
-      new ColumnarBatch(Array[ColumnVector](owned, shared), size)
+
+      override def get(): ColumnarBatch = batch
+
+      override def close(): Unit = {
+        closedWithLiveBatch = values.getValueCapacity > 0 &&
+          (owned == null || owned.getValueCapacity == 0)
+        if (owned != null && owned.getValueCapacity > 0) owned.close()
+        values.close()
+      }
     }
-    private var current: ColumnarBatch = _
-
-    override def next(): Boolean = {
-      events += "next"
-      current = if (batches.hasNext) batches.next() else null
-      current != null
-    }
-
-    override def get(): ColumnarBatch = current
-
-    override def close(): Unit = {
-      events += "close"
-      shared.close()
-    }
-
-    def rowReader: PartitionReader[InternalRow] = new BatchRowsReader(this)
+    val reader = new BatchRowsReader(delegate)
+    try f(reader) finally reader.close()
+    assert(closedWithLiveBatch)
+    assert(values.getValueCapacity == 0)
   }
 
-  test("release each batch before advancing, including empty and final batches") {
-    val batches = new Batches(1, 0, 1)
-    val reader = batches.rowReader
-    try {
+  test("read rows from a reused Arrow batch across empty and nonempty batches") {
+    withReusedBatch(Iterator(2, 0, 1)) { reader =>
       assert(reader.next())
-      assert(reader.get().getUTF8String(1).toString == "shared")
+      val first = reader.get()
+      assert(first.getInt(0) == 0)
+      assert(reader.get() eq first)
       assert(reader.next())
-      assert(reader.get().getUTF8String(1).toString == "shared")
+      assert(reader.get().getInt(0) == 1)
+      assert(reader.next())
+      assert(reader.get().getInt(0) == 2)
       assert(!reader.next())
-      assert(batches.events ==
-        Seq("next", "release 0", "next", "release 1", "next", "release 2", "next"))
-    } finally {
-      reader.close()
     }
-    assert(batches.events.takeRight(2) == Seq("next", "close"))
   }
 
-  test("closing a partially consumed batch releases it before closing the reader") {
-    val batches = new Batches(2, 1)
-    val reader = batches.rowReader
-    try {
+  test("leave a partially consumed batch for the delegate to close") {
+    withReusedBatch(Iterator(2)) { reader =>
       assert(reader.next())
-      assert(reader.get().getUTF8String(1).toString == "shared")
-      assert(batches.events == Seq("next"))
-    } finally {
-      reader.close()
+      assert(reader.get().getInt(0) == 0)
     }
-    assert(batches.events == Seq("next", "release 0", "close"))
+  }
+
+  test("leave the batch for the delegate to close after a read failure") {
+    val failure = new IOException("reading the next batch")
+    val sizes = Iterator.single(1) ++ Iterator.continually(throw failure)
+    withReusedBatch(sizes) { reader =>
+      assert(reader.next())
+      assert(intercept[IOException](reader.next()) eq failure)
+    }
   }
 
   test("checking fixed columnar support does not plan partitions or create a reader factory") {

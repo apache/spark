@@ -138,9 +138,10 @@ private[sql] object V2TableRefreshUtil extends Logging {
     val refreshed = relation.copy(table = currentTable)
     if (schemaValidationMode == ALLOW_NEW_FIELDS) {
       val rebound = AnalyzedSchemaProjection.rebindToAnalyzedSchema(refreshed)
-      // The rebound read is fully resolved against the validated table. If a cache rebuild
-      // analyzes the parent again, don't apply the writer's read rules to this leaf.
-      rebound.setAnalyzed()
+      if (relation.readPolicy.inScan) {
+        // Keep the captured read policy even if a cache rebuild analyzes the parent again.
+        rebound.setAnalyzed()
+      }
       rebound
     } else {
       refreshed

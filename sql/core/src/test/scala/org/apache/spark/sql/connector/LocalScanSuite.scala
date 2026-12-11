@@ -19,7 +19,8 @@ package org.apache.spark.sql.connector
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharReadMode, CharVarcharReadNormalization, GenericArrayData, NormalizedColumn}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, SupportsRead, Table, TableCapability, TableInfo}
 import org.apache.spark.sql.connector.read.{LocalScan, Scan, ScanBuilder, SupportsPushDownRequiredColumns}
@@ -27,7 +28,7 @@ import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{CharType, StringType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
@@ -56,6 +57,34 @@ class LocalScanSuite extends SharedSparkSession {
     }
     assert(localScan.length == 1)
     checkAnswer(df, TestLocalScanTable.data.map(Row(_)))
+  }
+
+  test("local scan rows and pattern matches expose the same lazy scan output") {
+    val input = InternalRow(UTF8String.fromString("a"))
+    val rows = Seq(input)
+    val plain = LocalTableScanExec(Seq(AttributeReference("c", StringType)()), rows, None)
+    val LocalTableScanExec(_, plainRows, _, _) = plain
+    // Connect can stream these rows directly, without copying them to UnsafeRows first.
+    assert(plainRows eq rows)
+    assert(plain.rows eq rows)
+
+    val normalization = CharVarcharReadNormalization(
+      CharVarcharReadMode.Padding, Seq(NormalizedColumn(0, CharType(2))))
+    val padded = plain.copy(normalization = Some(normalization))
+    val LocalTableScanExec(_, paddedRows, _, _) = padded
+    assert(paddedRows.size == 1)
+
+    // Extracting the rows and checking their count must not evaluate row getters.
+    input.update(0, UTF8String.fromString("b"))
+    assert(paddedRows.head.getUTF8String(0).toString == "b ")
+    assert(padded.rows.head eq paddedRows.head)
+    assert(padded.executeCollect().head eq paddedRows.head)
+
+    // Even a zero-limit tail materializes the local input before taking the suffix.
+    val fresh = padded.copy()
+    assert(fresh.executeTail(0).isEmpty)
+    input.update(0, UTF8String.fromString("c"))
+    assert(fresh.executeTail(1).head.getUTF8String(0).toString == "b ")
   }
 
   test("a non-pruning local scan keeps its complete positional row") {

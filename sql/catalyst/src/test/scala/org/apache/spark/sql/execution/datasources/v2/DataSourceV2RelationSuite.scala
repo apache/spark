@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Filter, Histogram, Histogram
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadPolicy, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.catalyst.util.INTERNAL_METADATA_KEYS
 import org.apache.spark.sql.connector.catalog.{Column, MetadataColumn, SupportsMetadataColumns, Table, TableCapability}
@@ -402,9 +402,9 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
         rows = OptionalLong.of(2L),
         colStats = v2ColumnStatsMap("c" -> v2ColumnStat(distinct = Some(2L), avg = Some(3L)))),
       schema = StructType(Seq(StructField("c", StringType))))
-    def relation(mode: Option[CharVarcharReadMode]): DataSourceV2Relation = DataSourceV2Relation(
-      new FakeTableWithSchema(), Seq(relationAttr), None, None, CaseInsensitiveStringMap.empty(),
-      charVarcharReadMode = mode)
+    def relation(mode: Option[CharVarcharReadMode]): DataSourceV2Relation =
+      DataSourceV2Relation(new FakeTableWithSchema(), Seq(relationAttr), None, None,
+        CaseInsensitiveStringMap.empty()).copy(charVarcharReadMode = mode)
 
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
       val padded = DataSourceV2ScanRelation(
@@ -789,14 +789,42 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     assert(field.metadata.contains(FIELD_ID_METADATA_KEY))
   }
 
+  test("V2 relations capture the read policy at construction and retain it across copies") {
+    val schema = new StructType().add("c", CharType(2))
+    val table = new FakeTableWithSchema(schema)
+    val output = DataTypeUtils.toAttributes(
+      CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(schema))
+    val options = CaseInsensitiveStringMap.empty()
+    val inScan = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
+    withSQLConf(inScan -> "true") {
+      val expected = CharVarcharReadPolicy.fromConf(SQLConf.get)
+      implicit val ambient: CharVarcharReadPolicy = expected.copy(inScan = false)
+      val raw = DataSourceV2Relation(table, output, None, None, options)
+      assert(raw.readPolicy == expected)
+
+      withSQLConf(inScan -> "false") {
+        val mode = Some(CharVarcharReadMode.Padding)
+        val read = raw.copy(charVarcharReadMode = mode)
+        val differentPolicy = DataSourceV2Relation(table, output, None, None, options, None,
+          mode)(ambient)
+        assert(read == differentPolicy)
+        assert(read.hashCode == differentPolicy.hashCode)
+        assert(read != raw)
+        Seq(read, read.newInstance(), read.clone(), read.canonicalized).foreach { plan =>
+          assert(plan.asInstanceOf[DataSourceV2Relation].readPolicy == expected)
+        }
+      }
+    }
+  }
+
   test("canonical V2 reads distinguish only the declarations they normalize") {
     val table = new FakeTableWithSchema()
     def padded(a: DataType, b: DataType): DataSourceV2Relation = {
       val schema = StructType(Seq(StructField("a", a), StructField("b", b)))
       val output = DataTypeUtils.toAttributes(
         CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(schema))
-      DataSourceV2Relation(table, output, None, None, CaseInsensitiveStringMap.empty(),
-        charVarcharReadMode = Some(CharVarcharReadMode.Padding))
+      DataSourceV2Relation(table, output, None, None, CaseInsensitiveStringMap.empty())
+        .copy(charVarcharReadMode = Some(CharVarcharReadMode.Padding))
     }
 
     val read = padded(CharType(2), VarcharType(4))
