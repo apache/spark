@@ -54,6 +54,10 @@ class StreamingShuffleReaderIteratorFactory {
       def getNext(): Product2[K, C] = {
         while (!rowIterator.hasNext) {
           checkTaskFailure()
+          if (hasNoShuffleWriters()) {
+            finished = true
+            return null.asInstanceOf[Product2[K, C]]
+          }
           messageQueue.poll(10, TimeUnit.MILLISECONDS) match {
             case msg: TerminationControlMessage =>
               if (handleTerminationMessage(msg)) {
@@ -62,9 +66,6 @@ class StreamingShuffleReaderIteratorFactory {
               }
             case dataMessage: DataMessage =>
               rowIterator = handleDataMessage(dataMessage)
-            case null if hasNoShuffleWriters() =>
-              finished = true
-              return null.asInstanceOf[Product2[K, C]]
             case null => // no message received, continue to poll
             case other =>
               throw new IllegalArgumentException(
