@@ -8105,6 +8105,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_APPROX_TOP_K_KEEP_ITEMS_AT_MAXIMUM_ERROR =
+    buildConf("spark.sql.legacy.approxTopK.keepItemsAtMaximumError")
+      .internal()
+      .doc("When true, approx_top_k and approx_top_k_estimate also return an item whose lower " +
+        "bound equals the maximum error of the sketch, as in Spark 4.4 and earlier. Such an " +
+        "item can be a false positive. When false, they return only items whose lower bound " +
+        "is above the maximum error.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val TRUNCATE_TABLE_IGNORE_PERMISSION_ACL =
     buildConf("spark.sql.truncateTable.ignorePermissionAcl.enabled")
       .internal()
@@ -11993,6 +12005,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED)
 
   def legacyStatisticalAggregate: Boolean = getConf(SQLConf.LEGACY_STATISTICAL_AGGREGATE)
+
+  def legacyApproxTopKKeepItemsAtMaximumError: Boolean =
+    getConf(SQLConf.LEGACY_APPROX_TOP_K_KEEP_ITEMS_AT_MAXIMUM_ERROR)
 
   def truncateTableIgnorePermissionAcl: Boolean =
     getConf(SQLConf.TRUNCATE_TABLE_IGNORE_PERMISSION_ACL)

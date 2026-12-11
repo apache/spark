@@ -94,7 +94,8 @@ case class ApproxTopK(
     k: Expression,
     maxItemsTracked: Expression,
     mutableAggBufferOffset: Int = 0,
-    inputAggBufferOffset: Int = 0)
+    inputAggBufferOffset: Int = 0,
+    legacyKeepItemsAtMaximumError: Boolean = SQLConf.get.legacyApproxTopKKeepItemsAtMaximumError)
   extends TypedImperativeAggregate[ApproxTopKAggregateBuffer[Any]]
   with ImplicitCastInputTypes
   with TernaryLike[Expression] {
@@ -170,7 +171,7 @@ case class ApproxTopK(
     buffer.merge(input)
 
   override def eval(buffer: ApproxTopKAggregateBuffer[Any]): GenericArrayData =
-    buffer.eval(kVal, itemDataType, itemDataType)
+    buffer.eval(kVal, itemDataType, itemDataType, legacyKeepItemsAtMaximumError)
 
   override def serialize(buffer: ApproxTopKAggregateBuffer[Any]): Array[Byte] =
     buffer.serialize(ApproxTopK.genSketchSerDe(itemDataType))
@@ -189,6 +190,10 @@ case class ApproxTopK(
       newK: Expression,
       newMaxItemsTracked: Expression): Expression =
     copy(expr = newExpr, k = newK, maxItemsTracked = newMaxItemsTracked)
+
+  // Leaves out `legacyKeepItemsAtMaximumError`, so plan strings do not change.
+  override protected def stringArgs: Iterator[Any] =
+    Iterator(expr, k, maxItemsTracked, mutableAggBufferOffset, inputAggBufferOffset)
 
   override def nullable: Boolean = false
 
@@ -444,9 +449,16 @@ class ApproxTopKAggregateBuffer[T](val sketch: ItemsSketch[T], private var nullC
    * Evaluate the buffer and return top K items (including null) with their estimated frequency.
    * The result is sorted by frequency in descending order.
    */
-  def eval(k: Int, sketchItemType: DataType, outputItemType: DataType): GenericArrayData = {
-    // frequent items from sketch
-    val frequentItems = sketch.getFrequentItems(ErrorType.NO_FALSE_POSITIVES)
+  def eval(
+      k: Int,
+      sketchItemType: DataType,
+      outputItemType: DataType,
+      legacyKeepItemsAtMaximumError: Boolean): GenericArrayData = {
+    // datasketches-java 6.2.0 keeps lower bound >= threshold, so + 1 makes the check strict.
+    // TODO(SPARK-62804): remove + 1 once Spark uses a datasketches-java release with
+    // apache/datasketches-java#821, and keep the legacy result another way.
+    val threshold = sketch.getMaximumError + (if (legacyKeepItemsAtMaximumError) 0 else 1)
+    val frequentItems = sketch.getFrequentItems(threshold, ErrorType.NO_FALSE_POSITIVES)
     // total number of frequent items (including null, if any)
     val itemsLength = frequentItems.length + (if (nullCount > 0) 1 else 0)
     // actual number of items to return
