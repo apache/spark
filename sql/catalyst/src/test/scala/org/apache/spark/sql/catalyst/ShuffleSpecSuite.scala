@@ -84,6 +84,47 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       argument: Expression): TransformExpression =
     TransformExpression(fn, Seq(Literal(numBuckets), argument), fromBucketTransform = true)
 
+  /**
+   * A non-bucket reducible function: it implements only the one-argument overload, as `days` does.
+   * Local to the suite for the same reason as `FakeBucket`.
+   */
+  private class FakeDays extends ScalarFunction[java.lang.Long]
+      with ReducibleFunction[java.lang.Long, java.lang.Long] {
+    override def inputTypes(): Array[DataType] = Array(LongType)
+    override def resultType(): DataType = LongType
+    override def name(): String = "test.fakeDays"
+    override def canonicalName(): String = name()
+    override def produceResult(input: InternalRow): java.lang.Long = input.getLong(0)
+    override def reducer(other: ReducibleFunction[_, _]): Reducer[java.lang.Long, java.lang.Long] =
+      null
+  }
+
+  test("SPARK-62742: a bucket transform has no reducer onto a plain function") {
+    val a = $"a".long
+    val bucket = bucketTransform(new FakeBucket, 4, a)
+    val days = TransformExpression(new FakeDays, Seq(a))
+    // One side carries a bucket count and the other does not, so the dispatch asks the
+    // one-argument overload of the bucket function, which its contract leaves unimplemented.
+    assert(!bucket.isCompatible(days))
+    assert(!days.isCompatible(bucket))
+    assert(bucket.reducers(days).isEmpty)
+    assert(days.reducers(bucket).isEmpty)
+
+    // The count lives on the transform, so a plain function carrying one is the same class. Both
+    // sides then carry a count, and the dispatch asks the bucket overload, which a plain function
+    // does not implement. That is also no reducer, not a failed lookup.
+    val counted = bucketTransform(new FakeDays, 8, a)
+    assert(!bucket.isCompatible(counted))
+    assert(!counted.isCompatible(bucket))
+    assert(bucket.reducers(counted).isEmpty)
+    assert(counted.reducers(bucket).isEmpty)
+
+    // The same function on both sides with no count on either side: `isSameFunction` admits the
+    // pair, and `reducersBothWays` still asks for a reducer.
+    val unbucketed = TransformExpression(new FakeBucket, Seq(a))
+    assert(unbucketed.reducers(unbucketed).isEmpty)
+  }
+
   test("SPARK-59289: createShuffleSpec keeps a member that only satisfies after a projection") {
     val a = AttributeReference("a", IntegerType)()
     val b = AttributeReference("b", IntegerType)()

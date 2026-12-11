@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import java.util.Locale
 
 import org.apache.spark.sql.catalyst.{SQLConfHelper, SqlScriptingContextManager}
-import org.apache.spark.sql.catalyst.catalog.TempVariableManager
+import org.apache.spark.sql.catalyst.catalog.{TempVariableManager, VariableDefinition}
 import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   ExtractValue,
@@ -32,6 +32,7 @@ import org.apache.spark.sql.connector.catalog.{
   CatalogManager,
   Identifier
 }
+import org.apache.spark.sql.errors.QueryCompilationErrors
 
 class VariableResolution(
     tempVariableManager: TempVariableManager,
@@ -159,15 +160,24 @@ class VariableResolution(
   def lookupVariable(nameParts: Seq[String]): Option[VariableReference] = {
     val namePartsCaseAdjusted = normalizeNameParts(nameParts)
 
+    lookupScriptLocal(nameParts, namePartsCaseAdjusted)
+      .orElse(lookupSuppliedLocal(nameParts, namePartsCaseAdjusted))
+      .orElse(lookupUnqualifiedSuppliedLocal(nameParts, namePartsCaseAdjusted))
+      .orElse(lookupSession(nameParts, namePartsCaseAdjusted))
+  }
+
+  // If variable name is qualified with session.<varName> treat it as a session variable.
+  private def maybeScriptLocalName(nameParts: Seq[String]): Boolean =
+    !(nameParts.length > 2 ||
+      (nameParts.length == 2 && isForbiddenLabelOrForVariableName(nameParts.head)))
+
+  private def lookupScriptLocal(
+      nameParts: Seq[String],
+      namePartsCaseAdjusted: Seq[String]): Option[VariableReference] = {
     SqlScriptingContextManager
       .get()
       .flatMap(_.getVariableManager)
-      // If variable name is qualified with session.<varName> treat it as a session variable.
-      .filterNot(
-        _ =>
-          nameParts.length > 2
-          || (nameParts.length == 2 && isForbiddenLabelOrForVariableName(nameParts.head))
-      )
+      .filter(_ => maybeScriptLocalName(nameParts))
       .flatMap(_.get(namePartsCaseAdjusted))
       .map { varDef =>
         VariableReference(
@@ -177,23 +187,88 @@ class VariableResolution(
           varDef
         )
       }
-      .orElse(
-        if (maybeTempVariableName(nameParts) &&
-            allowUnqualifiedSessionTempVariableLookup(nameParts)) {
-          tempVariableManager
-            .get(namePartsCaseAdjusted)
-            .map { varDef =>
-              VariableReference(
-                nameParts,
-                FakeSystemCatalog,
-                Identifier.of(Array(CatalogManager.SESSION_NAMESPACE), namePartsCaseAdjusted.last),
-                varDef
-              )
-            }
-        } else {
-          None
+  }
+
+  private def lookupSuppliedLocal(
+      nameParts: Seq[String],
+      namePartsCaseAdjusted: Seq[String]): Option[VariableReference] = {
+    if (SuppliedVariableRegistry.isSessionName(nameParts)) {
+      None
+    } else {
+      SuppliedVariableRegistry.lookup(nameParts, conf.resolver).map { dataType =>
+        // A name that is not a session name is qualified, as in proc.p.
+        val ident = Identifier.of(
+          Array(namePartsCaseAdjusted.dropRight(1).last), namePartsCaseAdjusted.last)
+        VariableReference(
+          nameParts,
+          FakeLocalCatalog,
+          ident,
+          VariableDefinition(ident, "NULL", Literal.create(null, dataType)))
+      }
+    }
+  }
+
+  /**
+   * A one-part name that is no script local names a supplied local `proc.p` by its last part, as
+   * a procedure or script body refers to its own locals. Two supplied locals with that last part
+   * are ambiguous. Session variables are looked up after this, so a supplied local shadows them.
+   */
+  private def lookupUnqualifiedSuppliedLocal(
+      nameParts: Seq[String],
+      namePartsCaseAdjusted: Seq[String]): Option[VariableReference] = {
+    if (nameParts.length != 1) {
+      None
+    } else {
+      SuppliedVariableRegistry.get().flatMap { variables =>
+        val locals = variables.collect {
+          case (name, dataType)
+              if name.length == 2 && !SuppliedVariableRegistry.isSessionName(name) &&
+                conf.resolver(name.last, nameParts.head) =>
+            name -> dataType
         }
-      )
+        locals match {
+          case Seq() => None
+          case Seq((name, dataType)) =>
+            val qualified = normalizeNameParts(name)
+            val ident = Identifier.of(Array(qualified.head), qualified.last)
+            Some(VariableReference(
+              nameParts,
+              FakeLocalCatalog,
+              ident,
+              VariableDefinition(ident, "NULL", Literal.create(null, dataType))))
+          case _ =>
+            throw QueryCompilationErrors.ambiguousSuppliedLocalError(
+              nameParts, locals.map { case (name, _) => name })
+        }
+      }
+    }
+  }
+
+  private def lookupSession(
+      nameParts: Seq[String],
+      namePartsCaseAdjusted: Seq[String]): Option[VariableReference] = {
+    if (!(SuppliedVariableRegistry.isSessionName(nameParts) &&
+        allowUnqualifiedSessionTempVariableLookup(nameParts))) {
+      None
+    } else {
+      // The identifier is built only for a hit. The supplied lookup reads the registry first.
+      def sessionIdent: Identifier =
+        Identifier.of(Array(CatalogManager.SESSION_NAMESPACE), namePartsCaseAdjusted.last)
+      val supplied = SuppliedVariableRegistry.lookup(
+        SuppliedVariableRegistry.sessionIdentity(namePartsCaseAdjusted.last),
+        conf.resolver).map { dataType =>
+        VariableReference(
+          nameParts,
+          FakeSystemCatalog,
+          sessionIdent,
+          VariableDefinition(sessionIdent, "NULL", Literal.create(null, dataType)))
+      }
+      supplied.orElse {
+        tempVariableManager.get(namePartsCaseAdjusted).map { varDef =>
+          VariableReference(nameParts, FakeSystemCatalog, sessionIdent, varDef)
+        }
+      }
+    }
   }
 
   private def resolveVariable(
@@ -234,11 +309,6 @@ class VariableResolution(
     } else {
       nameParts.map(_.toLowerCase(Locale.ROOT))
     }
-  }
-
-  // The temp variables live in `SYSTEM.SESSION`, and the name can be qualified or not.
-  private def maybeTempVariableName(nameParts: Seq[String]): Boolean = {
-    nameParts.length == 1 || isSessionVariableQualifier(nameParts.init)
   }
 
   private def isSessionVariableQualifier(qualifier: Seq[String]): Boolean = qualifier match {

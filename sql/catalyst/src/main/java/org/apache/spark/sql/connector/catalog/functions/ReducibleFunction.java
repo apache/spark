@@ -54,6 +54,11 @@ import org.apache.spark.sql.connector.expressions.Literal;
  *        <li>r(x) = floorDiv(x, 24)</li>
  *     </ul>
  * </ul>
+ * <p>
+ * Each overload throws {@link UnsupportedOperationException} by default, which Spark reads as that
+ * overload not being implemented; see the dispatch order on
+ * {@link #reducer(Literal[], ReducibleFunction, Literal[])}.
+ *
  * @param <I> reducer function input type
  * @param <O> reducer function output type
  * @since 4.0.0

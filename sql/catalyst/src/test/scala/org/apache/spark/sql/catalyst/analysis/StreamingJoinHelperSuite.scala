@@ -115,7 +115,12 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     // compare with a column other than the watermark, or have a term that the solver cannot read
     // or evaluate.
     assert(find(left + left < right + 10) === None)
-    assert(find(Between(right, left + left - 10, left + 10)) === None)
+    val between = Between(right, left + left - 10, 100)
+    assert(find(between) === None)
+    assert(StreamingJoinHelper.getStateValueWatermark(
+      AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
+      Some(between), Some(1000000L), inexactTermsAsExact = false,
+      seesThroughUnixTimeFunctions = true) === None)
     assert(find(left + left - left > right) === None)
     assert(find(left + left + right > 100) === None)
     assert(find(left + left > rightKey + 10) === None)
@@ -150,6 +155,16 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     // The first repeated column, reading the smaller side before the greater one.
     val bothRepeated = left + left > right + right + 10
     assert(find(bothRepeated) === Some((bothRepeated, rightTime)))
+    // Through a unix time function, the search follows the solver's rules for them: without
+    // them, as for a checkpoint written before they existed, the terms are not read at all.
+    val throughUnixSeconds =
+      UnixSeconds(leftTime) + UnixSeconds(leftTime) > UnixSeconds(rightTime) + 10
+    Seq(true -> Some((throughUnixSeconds, leftTime)), false -> None).foreach {
+      case (seesThrough, expected) =>
+        assert(StreamingJoinHelper.findComparisonWithRepeatedColumn(
+          AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
+          Some(throughUnixSeconds), seesThrough) === expected, s"seesThrough=$seesThrough")
+    }
     // The first comparison that writing each column once makes give a cutoff.
     val boundedFromBelow = left + left > right + 10
     assert(find(left + left < right + 100 && boundedFromBelow) ===
@@ -210,6 +225,50 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(!hasCalendarInterval(bound(calendar(0, 0, MICROS_PER_DAY))))
     assert(!hasCalendarInterval(rightTime <= TimestampAdd("HOUR", Literal(25), leftTime)))
     assert(!hasCalendarInterval(rightTime >= leftTime))
+  }
+
+  test("SPARK-62839: the least and the most by which adding one constant moves a time") {
+    val time = AttributeReference("time", TimestampType)()
+    val quantity = AttributeReference("quantity", LongType)()
+    val hour = 3600L * 1000000L
+    def dayTime(micros: Long, zone: Option[String] = Some("America/Los_Angeles")): Expression =
+      TimestampAddInterval(time, Literal(micros, DayTimeIntervalType()), zone)
+    def calendar(months: Int, days: Int, micros: Long, zone: String): Expression =
+      TimestampAddInterval(time,
+        Literal(new CalendarInterval(months, days, micros), CalendarIntervalType), Some(zone))
+    import StreamingJoinHelper.constantTimeShiftMicros
+
+    // Exact lengths.
+    assert(constantTimeShiftMicros(dayTime(1000000L)) === Some((1000000L, 1000000L)))
+    assert(constantTimeShiftMicros(dayTime(-2 * hour)) === Some((-2 * hour, -2 * hour)))
+    assert(constantTimeShiftMicros(dayTime(MICROS_PER_DAY, Some("UTC"))) ===
+      Some((MICROS_PER_DAY, MICROS_PER_DAY)))
+    assert(constantTimeShiftMicros(calendar(0, 0, 1000000L, "America/Los_Angeles")) ===
+      Some((1000000L, 1000000L)))
+    assert(constantTimeShiftMicros(TimestampAdd("minute", Literal(2L), time)) ===
+      Some((120000000L, 120000000L)))
+    // Whole days in a zone whose offset changes, give or take its range of UTC offsets.
+    assert(constantTimeShiftMicros(dayTime(MICROS_PER_DAY)) ===
+      Some((MICROS_PER_DAY - hour, MICROS_PER_DAY + hour)))
+    assert(constantTimeShiftMicros(dayTime(36 * hour)) === Some((35 * hour, 37 * hour)))
+    assert(constantTimeShiftMicros(calendar(0, 1, hour, "America/Los_Angeles")) ===
+      Some((MICROS_PER_DAY, MICROS_PER_DAY + 2 * hour)))
+    // A zone that cannot be resolved counts as having every offset from -18 to +18 hours.
+    assert(constantTimeShiftMicros(dayTime(MICROS_PER_DAY, None)) ===
+      Some((MICROS_PER_DAY - 36 * hour, MICROS_PER_DAY + 36 * hour)))
+    // Not known: months, TIMESTAMPADD in DAY or a longer unit, a constant whose value is not
+    // known, and a shift beyond the range of microseconds.
+    assert(constantTimeShiftMicros(calendar(1, 0, 0L, "UTC")).isEmpty)
+    assert(constantTimeShiftMicros(
+      TimestampAddYMInterval(time, Literal(1, YearMonthIntervalType()))).isEmpty)
+    assert(constantTimeShiftMicros(TimestampAdd("DAY", Literal(1L), time)).isEmpty)
+    assert(constantTimeShiftMicros(TimestampAdd("HOUR", quantity, time)).isEmpty)
+    assert(constantTimeShiftMicros(TimestampAdd("HOUR", Literal(Long.MaxValue), time)).isEmpty)
+    assert(constantTimeShiftMicros(dayTime(Long.MaxValue)).isEmpty)
+    assert(constantTimeShiftMicros(time).isEmpty)
+    // A TIMESTAMPADD in a unit up to HOUR adds an exact length whatever its quantity, so it is
+    // not a calendar interval even when its quantity is not known.
+    assert(!StreamingJoinHelper.hasCalendarInterval(TimestampAdd("HOUR", quantity, time)))
   }
 
   test("V4 range scan offsets come only from comparisons that give exact offsets") {
