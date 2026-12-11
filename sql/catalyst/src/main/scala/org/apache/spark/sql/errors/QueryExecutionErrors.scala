@@ -1058,6 +1058,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("entry" -> entry, "path" -> path))
   }
 
+  def archiveEntrySizeMismatchError(status: FileStatus): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "ARCHIVE_ENTRY_SIZE_MISMATCH",
+      messageParameters = Map("path" -> status.getPath.toString, "size" -> status.getLen.toString))
+  }
+
   def maxArchiveDepthExceeded(entry: String, path: String, maxDepth: Int): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "MAX_ARCHIVE_DEPTH_EXCEEDED",
@@ -3000,6 +3006,31 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     s"DATE '${formatter.format(days)}'"
   }
 
+  def dateAddDaysOverflowError(
+      days: Int,
+      numDays: Int,
+      context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" -> s"add ${toSQLValue(numDays, IntegerType)} days to ${toSQLDate(days)}"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
+  def dateSubtractDaysOverflowError(
+      days: Int,
+      numDays: Int,
+      context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" ->
+          s"subtract ${toSQLValue(numDays, IntegerType)} days from ${toSQLDate(days)}"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
   def nextDayOverflowError(days: Int, dayOfWeek: String): SparkArithmeticException = {
     new SparkArithmeticException(
       errorClass = "DATETIME_OVERFLOW",
@@ -3951,6 +3982,25 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("operation" -> "compute BIN BY bucket boundaries"),
       context = Array.empty,
       summary = "")
+  }
+
+  def invalidParseSqlContext(parameter: String, value: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" -> toSQLValue(value, StringType)))
+  }
+
+  /** A NULL element or field of a parse_sql context argument. The value is named as is. */
+  def invalidParseSqlContextNull(parameter: String, nullPart: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" -> nullPart))
   }
 
   def parseSqlAnalyzeRequiresSession(): SparkRuntimeException = {

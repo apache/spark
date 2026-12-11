@@ -41,6 +41,7 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_STORING_ANALYZED_
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, Cast, ExprId, Literal}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
+import org.apache.spark.sql.catalyst.trees.TreePattern.{HIVE_SCAN_WITH_READ_MODE, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.connector.catalog.CatalogManager
@@ -1184,7 +1185,9 @@ case class HiveTableRelation(
     dataCols: Seq[AttributeReference],
     partitionCols: Seq[AttributeReference],
     tableStats: Option[Statistics] = None,
-    @transient prunedPartitions: Option[Seq[CatalogTablePartition]] = None)
+    @transient prunedPartitions: Option[Seq[CatalogTablePartition]] = None,
+    // Part of the plan identity: the same table can be read with different CHAR/VARCHAR modes.
+    charVarcharReadMode: Option[CharVarcharReadMode] = None)
   extends LeafNode with MultiInstanceRelation with NormalizeableRelation {
   assert(tableMeta.identifier.database.isDefined,
     "Table identifier " + tableMeta.identifier.quotedString + " is missing database name. " +
@@ -1196,6 +1199,12 @@ case class HiveTableRelation(
   override def output: Seq[AttributeReference] = dataCols ++ partitionCols
 
   def isPartitioned: Boolean = partitionCols.nonEmpty
+
+  override val nodePatterns: Seq[TreePattern] =
+    if (charVarcharReadMode.isDefined) Seq(HIVE_SCAN_WITH_READ_MODE) else Nil
+
+  @transient private[sql] lazy val readNormalization: Option[CharVarcharReadNormalization] =
+    CharVarcharReadNormalization.ofRelation(charVarcharReadMode, output)
 
   override def doCanonicalize(): HiveTableRelation = copy(
     tableMeta = CatalogTable.normalize(tableMeta),
@@ -1209,11 +1218,11 @@ case class HiveTableRelation(
   )
 
   override def computeStats(): Statistics = {
-    tableMeta.stats.map(_.toPlanStats(output, conf.cboEnabled || conf.planStatsEnabled))
+    val stats = tableMeta.stats
+      .map(_.toPlanStats(output, conf.cboEnabled || conf.planStatsEnabled))
       .orElse(tableStats)
-      .getOrElse {
-      throw SparkException.internalError("Table stats must be specified.")
-    }
+      .getOrElse(throw SparkException.internalError("Table stats must be specified."))
+    if (charVarcharReadMode.isEmpty) stats else EstimationUtils.padCharColumnStats(stats, output)
   }
 
   override def newInstance(): HiveTableRelation = copy(
@@ -1250,7 +1259,7 @@ case class HiveTableRelation(
       case (key, value) if key == "CatalogTable" => value
       case (key, value) =>
         key + ": " + Utils.abbreviate(value, SQLConf.get.maxMetadataStringLength)
-    }
+    } ++ charVarcharReadMode.map(mode => s"Read Mode: $mode")
 
     val metadataStr = truncatedString(metadataEntries, "[", ", ", "]", maxFields)
     s"$nodeName $metadataStr"

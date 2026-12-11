@@ -18,7 +18,7 @@ package org.apache.spark.sql.catalyst.parser
 
 import scala.collection.mutable
 
-import org.antlr.v4.runtime.{CharStreams, CommonTokenStream, ParserRuleContext}
+import org.antlr.v4.runtime.{CharStreams, CommonTokenStream, Token}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
@@ -40,16 +40,11 @@ object ParameterExpectation extends Enumeration {
  * @param sqlText The SQL text with the values of the parameter markers.
  * @param consumedPositionalParams The number of positional values that were substituted.
  * @param positionMapper Maps the positions in `sqlText` back to the original SQL text.
- * @param parsedWithOptionalReferences Whether the original SQL text was parsed with optional
- *   references (`x?`), see `AbstractParser.restartWithOptionalReferences`. The parser must parse
- *   `sqlText` with them too: the substitution of an optional named parameter marker (`:x?`) can
- *   remove the syntax that selected them, and every other `?` must keep its meaning.
  */
 case class ParameterSubstitution(
     sqlText: String,
     consumedPositionalParams: Int,
-    positionMapper: PositionMapper,
-    parsedWithOptionalReferences: Boolean)
+    positionMapper: PositionMapper)
 
 /**
  * A parameter substitution parser that replaces parameter markers in SQL text with their values.
@@ -66,8 +61,7 @@ class SubstituteParamsParser extends Logging {
    * @param namedParams      Map of named parameter values (paramName -> value)
    * @param positionalParams List of positional parameter values in order
    * @return The SQL text with the parameters substituted, the number of consumed positional
-   *   parameters, the position mapper, and whether the statement was parsed with optional
-   *   references, see [[ParameterSubstitution]]
+   *   parameters, and the position mapper, see [[ParameterSubstitution]]
    */
   def substitute(
       sqlText: String,
@@ -80,8 +74,12 @@ class SubstituteParamsParser extends Logging {
 
     // Quick pre-check: if there are no parameter markers in the text, skip parsing entirely
     if (!sqlText.contains("?") && !sqlText.contains(":")) {
-      return ParameterSubstitution(sqlText, 0, PositionMapper.identity(sqlText),
-        parsedWithOptionalReferences = false)
+      return ParameterSubstitution(sqlText, 0, PositionMapper.identity(sqlText))
+    }
+    // The characters can also be in literals, comments, quoted identifiers, `::` casts and URIs,
+    // so check the tokens before the more costly parse.
+    if (!SubstituteParamsParser.hasParameterMarkerTokens(sqlText)) {
+      return ParameterSubstitution(sqlText, 0, PositionMapper.identity(sqlText))
     }
 
     val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(sqlText)))
@@ -95,32 +93,13 @@ class SubstituteParamsParser extends Logging {
     AbstractParser.configureParser(parser, sqlText, tokenStream, SQLConf.get)
 
     // Use shared two-stage parsing strategy for consistent error handling.
-    def parseParameterLocations(): (ParserRuleContext, ParameterLocationInfo) = {
-      val ctx = AbstractParser.executeWithTwoStageStrategy(parser, tokenStream,
-        _.compoundOrSingleStatement())
-      (ctx, new SubstituteParmsAstBuilder().extractParameterLocations(ctx))
-    }
-    val (ctx, unresolvedParameterLocations) = parseParameterLocations() match {
-      // A rule that accepts any tokens, such as `SET .*?`, parses a statement such as
-      // `SET VAR v = :p?`, which is not valid without optional references. Only the parser that
-      // builds the plan can tell, so parse a statement with a `?` that the grammar did not parse
-      // as a parameter marker again with optional references. The markers of a DECLARE CURSOR
-      // query are bound when the cursor is opened, so they have no locations here, but they are
-      // parameter markers too.
-      case _
-          if parser.optional_references_enabled &&
-            AbstractParser.questions(tokenStream).length >
-            AbstractParser.positionalParameterMarkerCount(parser) &&
-            AbstractParser.restartWithOptionalReferences(parser, tokenStream) =>
-        parseParameterLocations()
-      case parsed =>
-        parsed
-    }
+    val ctx = AbstractParser.executeWithTwoStageStrategy(parser, tokenStream,
+      _.compoundOrSingleStatement())
     val parameterLocations = resolveConditionalNamedParameters(
-      unresolvedParameterLocations, namedParams, positionalParams)
-    // In a statement with optional references, a `?` after an identifier or a non-reserved keyword
-    // is an optional reference where the syntax allows a reference. The remaining markers must
-    // not take the values of such a `?` silently, so a value without a marker is an error. With
+      new SubstituteParmsAstBuilder().extractParameterLocations(ctx), namedParams, positionalParams)
+    // In a statement with optional references, a `?` directly after a name is an optional
+    // reference where the syntax allows a reference. The markers must not take the values that
+    // were meant for such a `?` silently, so a value without a marker is an error. With
     // named markers, every value binds by name instead: EXECUTE IMMEDIATE passes its named USING
     // values as positional values too, and a value or a marker that cannot bind is an error below.
     val numPositionalMarkers = parameterLocations.positionalParameterLocations.length
@@ -168,8 +147,7 @@ class SubstituteParamsParser extends Logging {
     // Create position mapper for error context translation.
     val positionMapper = PositionMapper(sqlText, substitutedSql, appliedSubstitutions)
 
-    ParameterSubstitution(substitutedSql, consumedPositionalParams, positionMapper,
-      parsedWithOptionalReferences = AbstractParser.parsedWithOptionalReferences(tokenStream))
+    ParameterSubstitution(substitutedSql, consumedPositionalParams, positionMapper)
   }
 
   private def resolveConditionalNamedParameters(
@@ -350,6 +328,34 @@ class SubstituteParamsParser extends Logging {
 object SubstituteParamsParser {
   /** Singleton instance for convenience */
   private val instance = new SubstituteParamsParser()
+
+  /**
+   * Returns false only if `sqlText` has no parameter marker, which skips parsing it. Every
+   * parameter marker starts with a `:`, `?` or QUESTION_WITH_OPTIONAL_REFERENCES token, so a `:`
+   * or `?` in a string literal, a comment, a backquoted identifier, a `::` cast or a URI is not a
+   * marker. The statement is parsed again after the substitution, which reports its syntax errors
+   * as this parse would. An unclosed bracketed comment is reported by the full path as before.
+   *
+   * Lexes with its own lexer and stops at the first such token. The parse must not read these
+   * tokens: the lexer has parser-driven state (`complex_type_level_counter`, which decides whether
+   * `>>` is one token), so lexing ahead of the parse can split a token the parse would read whole.
+   * That state never changes how `:` or `?` are lexed, so the check itself is not affected.
+   */
+  private def hasParameterMarkerTokens(sqlText: String): Boolean = {
+    val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(sqlText)))
+    AbstractParser.configureLexer(lexer, SQLConf.get)
+    lexer.removeErrorListeners()
+    lexer.addErrorListener(ParseErrorListener)
+    var tokenType = lexer.nextToken().getType
+    while (tokenType != Token.EOF) {
+      if (tokenType == SqlBaseLexer.COLON || tokenType == SqlBaseLexer.QUESTION ||
+          tokenType == SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES) {
+        return true
+      }
+      tokenType = lexer.nextToken().getType
+    }
+    lexer.has_unclosed_bracketed_comment
+  }
 
   def substitute(
       sqlText: String,

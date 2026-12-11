@@ -92,7 +92,7 @@ class ParquetFileFormat
       sparkSession: SparkSession,
       parameters: Map[String, String],
       files: Seq[FileStatus]): Option[StructType] = {
-    ParquetUtils.inferSchema(sparkSession, parameters, files)
+    ParquetUtils.inferSchema(sparkSession, parameters, files, supportsArchiveScan = true)
   }
 
   /**
