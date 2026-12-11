@@ -23,7 +23,7 @@ import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ZippedPartitionsBaseRDD, ZippedPartitionsPartition}
 import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, PredicateHelper, TimestampAdd, TimestampAddInterval}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, PredicateHelper, TimestampAddInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_MILLIS
 import org.apache.spark.sql.execution.SparkPlan
@@ -196,7 +196,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
         // event time shifted forward, the state still holds rows with the event time down to
         // the watermark minus the shift, and the join can still emit them.
         val shiftMicros = if (accountsForKeyShift) {
-          forwardShiftOfEventTimeMicros(
+          StreamingJoinHelper.forwardShiftOfEventTimeMicros(
             oneSideKeys(joinKeyOrdinalForWatermark.get), oneSideInputAttributes)
         } else {
           None
@@ -222,39 +222,6 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       getOneSideStateWatermark(rightAttributes, leftAttributes, rightKeys)
 
     (leftStateWatermark, rightStateWatermark)
-  }
-
-  /**
-   * The most, in microseconds, by which `key` can shift an event time of `input` forward, when
-   * the expression of `key` is that event time plus one constant whose shift
-   * [[StreamingJoinHelper.constantTimeShiftMicros]] bounds: a day-time interval, a calendar
-   * interval without months, or a TIMESTAMPADD in a unit up to HOUR. An interval with whole days
-   * counts the time zone's range of UTC offsets, as Spark adds days in that zone. None for every
-   * other key, which keeps the watermark: the event time itself, a zero or backward shift, a shift
-   * by months or by TIMESTAMPADD in DAY or a longer unit, more than one constant, a column
-   * without a watermark, and a key column that a projection computes before the join, whose
-   * expression is not visible here.
-   */
-  private[join] def forwardShiftOfEventTimeMicros(
-      key: Expression,
-      input: Seq[Attribute]): Option[Long] = {
-    // The watermark comes from the input's output, not from the key's reference, which keeps the
-    // metadata of the plan it was taken from.
-    def isEventTime(e: Expression): Boolean = e match {
-      case a: Attribute => a.dataType == TimestampType &&
-        input.exists(i => i.semanticEquals(a) && i.metadata.contains(delayKey))
-      case _ => false
-    }
-    val shiftsEventTime = key match {
-      case TimestampAddInterval(start, _, _) => isEventTime(start)
-      case TimestampAdd(_, _, start, _) => isEventTime(start)
-      case _ => false
-    }
-    if (shiftsEventTime) {
-      StreamingJoinHelper.constantTimeShiftMicros(key).map(_._2).filter(_ > 0)
-    } else {
-      None
-    }
   }
 
   /** Get the predicates defining the state watermarks for both sides of the join */

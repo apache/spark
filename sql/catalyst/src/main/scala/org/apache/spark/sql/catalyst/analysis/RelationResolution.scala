@@ -258,7 +258,7 @@ class RelationResolution(
   private def resolveAnyRelation(
       u: UnresolvedRelation,
       timeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
-    val isWriteTarget = u.options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
+    val isWriteTarget = u.isWriteTarget
     val hasTimeTravelWriteOptions =
       isWriteTarget && CatalogV2Util.containsTimeTravelOptions(u.options)
     val timeTravelSpecFromOptions = if (hasTimeTravelWriteOptions) {
