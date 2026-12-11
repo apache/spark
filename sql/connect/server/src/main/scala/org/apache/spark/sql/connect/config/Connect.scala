@@ -105,6 +105,7 @@ object Connect {
           "requests will be removed.")
       .version("4.0.0")
       .intConf
+      .checkValue(_ >= 0, "The closed sessions tombstones size must be non-negative.")
       .createWithDefaultString("1000")
 
   val CONNECT_SESSION_MANAGER_MAINTENANCE_INTERVAL =
@@ -137,6 +138,7 @@ object Connect {
       .doc("Maximum size of the cache of abandoned executions.")
       .version("3.5.0")
       .intConf
+      .checkValue(_ >= 0, "The abandoned tombstones size must be non-negative.")
       .createWithDefaultString("10000")
 
   val CONNECT_EXECUTE_REATTACHABLE_ENABLED =

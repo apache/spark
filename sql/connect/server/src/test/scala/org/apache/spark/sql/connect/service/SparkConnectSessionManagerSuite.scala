@@ -22,7 +22,8 @@ import java.util.UUID
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.SparkSQLException
+import org.apache.spark.{SparkEnv, SparkSQLException}
+import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.test.SharedSparkSession
 
 class SparkConnectSessionManagerSuite extends SharedSparkSession with BeforeAndAfterEach {
@@ -151,5 +152,22 @@ class SparkConnectSessionManagerSuite extends SharedSparkSession with BeforeAndA
     assert(closedSessionInfo.isDefined)
     assert(closedSessionInfo.get.status == SessionStatus.Closed)
     assert(closedSessionInfo.get.closedTimeMs.isDefined)
+  }
+
+  test("SPARK-62721: Reject a negative closed sessions tombstones size") {
+    val key = Connect.CONNECT_SESSION_MANAGER_CLOSED_SESSIONS_TOMBSTONES_SIZE.key
+    try {
+      SparkEnv.get.conf.set(key, "-1")
+      val e = intercept[IllegalArgumentException] {
+        new SparkConnectSessionManager()
+      }
+      assert(e.getMessage ===
+        s"'-1' in $key is invalid. The closed sessions tombstones size must be non-negative.")
+      // Zero, which keeps no tombstones, is still allowed.
+      SparkEnv.get.conf.set(key, "0")
+      assert(new SparkConnectSessionManager().listClosedSessions.isEmpty)
+    } finally {
+      SparkEnv.get.conf.remove(key)
+    }
   }
 }
