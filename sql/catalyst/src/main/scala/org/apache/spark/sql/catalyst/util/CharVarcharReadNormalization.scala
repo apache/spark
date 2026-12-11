@@ -126,10 +126,15 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *
  * @param mode the read-side normalization that applies to the columns
  * @param columns the columns to normalize, in ascending order of ordinal
+ * @param trustNestedNotNull whether the normalization keeps the nested NOT NULL that the type of
+ *                           a column declares, see [[CharVarcharUtils.trustsNestedNotNull]]. It
+ *                           is taken from the session when the descriptor is derived, because a
+ *                           scan builds the normalization when it executes.
  */
 private[sql] case class CharVarcharReadNormalization(
     mode: CharVarcharReadMode,
-    columns: Seq[NormalizedColumn]) {
+    columns: Seq[NormalizedColumn],
+    trustNestedNotNull: Boolean = true) {
 
   require(columns.map(_.ordinal).sliding(2).forall {
     case Seq(previous, next) => previous < next
@@ -169,7 +174,8 @@ private[sql] case class CharVarcharReadNormalization(
       rawTypeByOrdinal.get(ordinal) match {
         case Some(rawType) =>
           lazy val firstClassTypes = CharVarcharUtils.hasCharVarchar(attr.dataType)
-          CharVarcharUtils.addPaddingForScan(ref, rawType, mode, firstClassTypes)
+          CharVarcharUtils.addPaddingForScan(
+            ref, rawType, mode, firstClassTypes, trustNestedNotNull)
         case None =>
           ref
       }
@@ -256,7 +262,8 @@ private[sql] object CharVarcharReadNormalization {
     if (columns.isEmpty) {
       None
     } else {
-      Some(CharVarcharReadNormalization(mode, columns))
+      Some(CharVarcharReadNormalization(
+        mode, columns, CharVarcharUtils.trustsNestedNotNull(SQLConf.get)))
     }
   }
 
@@ -320,7 +327,7 @@ private[sql] object CharVarcharReadNormalization {
     } yield {
       val attr = output(column.ordinal)
       attr.exprId -> CharVarcharUtils.addPaddingForScan(attr, column.rawType, n.mode,
-        CharVarcharUtils.hasCharVarchar(attr.dataType))
+        CharVarcharUtils.hasCharVarchar(attr.dataType), n.trustNestedNotNull)
     }).toMap
     if (exprs.isEmpty) {
       identity

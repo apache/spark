@@ -4772,6 +4772,105 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
     }
   }
 
+  // A column whose nested fields are NOT NULL next to CHAR fields, and the values that put a NULL
+  // into one of them.
+  private val writeCheckColumns = "i INT, s STRUCT<c: CHAR(2), z: STRING NOT NULL, " +
+    "d: CHAR(2) NOT NULL, n: STRUCT<c: CHAR(2), z: STRING NOT NULL> NOT NULL>, " +
+    "a ARRAY<STRUCT<c: CHAR(2), z: STRING NOT NULL>>"
+  private def writeCheckStruct(z: String = "'z'", d: String = "'d'", n: String = ""): String = {
+    val nested = if (n.nonEmpty) n else "named_struct('c', 'b', 'z', 'y')"
+    s"named_struct('c', 'a', 'z', $z, 'd', $d, 'n', $nested)"
+  }
+  private val writeCheckArray = "array(named_struct('c', 'e', 'z', 'x'))"
+  private val nullString = "CAST(NULL AS STRING)"
+  private val writeCheckNulls = Seq(
+    "s.z" -> (writeCheckStruct(z = nullString), writeCheckArray),
+    "s.d" -> (writeCheckStruct(d = nullString), writeCheckArray),
+    "s.n" -> (writeCheckStruct(n = "CAST(NULL AS STRUCT<c: STRING, z: STRING>)"), writeCheckArray),
+    "s.n.z" -> (writeCheckStruct(n = s"named_struct('c', 'b', 'z', $nullString)"),
+      writeCheckArray),
+    "a[].z" -> (writeCheckStruct(), s"array(named_struct('c', 'e', 'z', $nullString))"))
+
+  private def assertNotNullViolation(what: String)(f: => Any): Unit = {
+    val e = intercept[Exception](f)
+    val conditions = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).collect {
+      case t: SparkThrowable => t.getCondition
+    }.toSeq
+    assert(conditions.contains("NOT_NULL_ASSERT_VIOLATION"), s"$what: $e")
+  }
+
+  test("SPARK-61579: MERGE UPDATE SET * with nested type coercion checks a nested NOT NULL") {
+    withSQLConf(
+        "spark.sql.catalog.rowlevel" -> classOf[InMemoryRowLevelOperationTableCatalog].getName,
+        SQLConf.MERGE_INTO_NESTED_TYPE_COERCION_ENABLED.key -> "true") {
+      withTable("rowlevel.t", "rowlevel.src") {
+        val columns =
+          "i INT, s STRUCT<c: CHAR(2), n: STRUCT<c: CHAR(2), z: STRING NOT NULL> NOT NULL>"
+        sql(s"CREATE TABLE rowlevel.t($columns)")
+        sql(s"CREATE TABLE rowlevel.src(${columns.replace(" NOT NULL", "")})")
+        sql("INSERT INTO rowlevel.t VALUES " +
+          "(1, named_struct('c', 'a', 'n', named_struct('c', 'b', 'z', 'y')))")
+        sql("""INSERT INTO rowlevel.src VALUES
+          |(1, named_struct('c', 'x', 'n', named_struct('c', 'w', 'z', 'v'))), (2, NULL),
+          |(3, named_struct('c', 'u', 'n', NULL))""".stripMargin)
+        sql("""MERGE INTO rowlevel.t t USING (SELECT * FROM rowlevel.src WHERE i < 3) src
+          |ON t.i = src.i
+          |WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+        checkAnswer(spark.table("rowlevel.t"), Seq(Row(1, Row("x ", Row("w ", "v"))), Row(2, null)))
+        assertNotNullViolation("NULL in s.n") {
+          sql("""MERGE INTO rowlevel.t t USING (SELECT * FROM rowlevel.src WHERE i = 3) src
+            |ON t.i = 1 WHEN MATCHED THEN UPDATE SET *""".stripMargin)
+        }
+      }
+    }
+  }
+
+  test("SPARK-61579: writes check a nested NOT NULL next to a CHAR field") {
+    withSQLConf(
+        "spark.sql.catalog.rowlevel" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable("rowlevel.t", "rowlevel.src") {
+        sql(s"CREATE TABLE rowlevel.t($writeCheckColumns)")
+        // The source declares the same columns without the nested NOT NULL.
+        sql(s"CREATE TABLE rowlevel.src(${writeCheckColumns.replace(" NOT NULL", "")})")
+        sql(s"INSERT INTO rowlevel.t VALUES (1, ${writeCheckStruct()}, $writeCheckArray)")
+        writeCheckNulls.zipWithIndex.foreach { case ((field, (struct, array)), index) =>
+          val i = index + 2
+          sql(s"INSERT INTO rowlevel.src VALUES ($i, $struct, $array)")
+          val source = s"(SELECT * FROM rowlevel.src WHERE i = $i) src"
+          Seq(
+            s"INSERT INTO rowlevel.t VALUES ($i, $struct, $array)",
+            s"INSERT INTO rowlevel.t SELECT * FROM rowlevel.src WHERE i = $i",
+            s"UPDATE rowlevel.t SET s = $struct, a = $array WHERE i = 1",
+            s"""MERGE INTO rowlevel.t t USING $source ON t.i = 1
+               |WHEN MATCHED THEN UPDATE SET s = src.s, a = src.a""".stripMargin,
+            s"""MERGE INTO rowlevel.t t USING $source ON t.i = src.i
+               |WHEN NOT MATCHED THEN INSERT *""".stripMargin).foreach { query =>
+            assertNotNullViolation(s"NULL in $field: $query")(sql(query).collect())
+          }
+        }
+        checkAnswer(spark.table("rowlevel.t"),
+          Row(1, Row("a ", "z", "d ", Row("b ", "y")), Seq(Row("e ", "x"))))
+      }
+    }
+  }
+
+  test("SPARK-61579: the legacy config ignores a nested NOT NULL next to a CHAR field") {
+    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key -> "true") {
+      withTable("t", "src") {
+        sql(s"CREATE TABLE t($writeCheckColumns) USING $format")
+        sql(s"CREATE TABLE src(${writeCheckColumns.replace(" NOT NULL", "")}) USING $format")
+        sql(s"""INSERT INTO src VALUES
+          |(1, ${writeCheckStruct(z = nullString)}, $writeCheckArray),
+          |(2, ${writeCheckStruct(d = nullString)}, $writeCheckArray)""".stripMargin)
+        sql("INSERT INTO t SELECT * FROM src")
+        val df = spark.table("t")
+        assert(notNullPaths(df.schema).isEmpty)
+        checkAnswer(sql("SELECT i FROM t WHERE s.z IS NULL"), Row(1))
+        checkAnswer(sql("SELECT i, s.d FROM t"), Seq(Row(1, "d "), Row(2, null)))
+      }
+    }
+  }
+
   test("SPARK-61579: writes between tables with a nested NOT NULL next to a CHAR field") {
     withSQLConf(
         "spark.sql.catalog.rowlevel" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
@@ -5018,8 +5117,9 @@ class DSV2CharVarcharScanTestSuite extends DSV2CharVarcharTestSuite {
         val padded = analyze(inScan = false)
         val read = analyze(inScan = true)
         assert(read.schema == padded.schema)
+        // The padded CHAR field keeps the NOT NULL it is stored with, but not its comment.
         val field = read.schema("s").dataType.asInstanceOf[StructType]("c")
-        assert(field.nullable && field.getComment().isEmpty)
+        assert(!field.nullable && field.getComment().isEmpty)
 
         val source = read.collectFirst { case r: DataSourceV2Relation => r }.get
         val stored = source.schema("s").dataType.asInstanceOf[StructType]("c")

@@ -360,7 +360,27 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       dt,
       charFuncName = Some("charTypeWriteSideCheck"),
       varcharFuncName = Some("varcharTypeWriteSideCheck"),
-      firstClassTypes = firstClassTypes)
+      firstClassTypes = firstClassTypes,
+      trustNestedNotNull = trustsNestedNotNull(SQLConf.get))
+  }
+
+  /**
+   * Whether the CHAR/VARCHAR processing of a struct, array or map keeps the nested NOT NULL that
+   * the type of its input declares, and whether writes check it, which
+   * `spark.sql.legacy.charVarcharIgnoreNestedNotNull` turns off.
+   */
+  private[sql] def trustsNestedNotNull(conf: SQLConf): Boolean =
+    !conf.getConf(SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL)
+
+  /**
+   * The CHAR/VARCHAR type of `attr` restored from its metadata, with the nested nullability of
+   * the type of `attr` where the two have the same shape. The type string in the metadata does
+   * not record a nested NOT NULL, so a write resolved against it would not check one.
+   */
+  def getRawTypeWithNullability(attr: Attribute): Option[DataType] = {
+    getRawType(attr.metadata).map { rawType =>
+      if (trustsNestedNotNull(SQLConf.get)) withNullabilityOf(rawType, attr.dataType) else rawType
+    }
   }
 
   // `firstClassTypes` decides whether the expressions it builds, the padding and the checks
@@ -370,15 +390,16 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   //
   // `dt` is often restored from the CHAR/VARCHAR type string in the column metadata, which does
   // not record nested NOT NULL. A rebuilt struct therefore takes the nullability of its fields
-  // from `expr.dataType`. `knownNotNull` says that `expr` cannot be NULL where the result is
-  // evaluated, although `expr.nullable` may say otherwise: it is a field that the input type
-  // declares NOT NULL, read where its parent struct is not NULL.
+  // from `expr.dataType`, unless `trustNestedNotNull` is false. `knownNotNull` says that `expr`
+  // cannot be NULL where the result is evaluated, although `expr.nullable` may say otherwise: it
+  // is a field that the input type declares NOT NULL, read where its parent struct is not NULL.
   private def processStringForCharVarchar(
       expr: Expression,
       dt: DataType,
       charFuncName: Option[String],
       varcharFuncName: Option[String],
       firstClassTypes: => Boolean,
+      trustNestedNotNull: Boolean,
       knownNotNull: Boolean = false): Expression = {
     // The padding and the checks return NULL only for a NULL input.
     def stringArg: Expression = if (knownNotNull && expr.nullable) KnownNotNull(expr) else expr
@@ -409,7 +430,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
       case StructType(fields) =>
         val inputFields = expr.dataType match {
-          case st: StructType if st.length == fields.length => Some(st.fields)
+          case st: StructType if trustNestedNotNull && st.length == fields.length => Some(st.fields)
           case _ => None
         }
         // The fields of the rebuilt struct are only evaluated where `expr` is not NULL, so a field
@@ -422,6 +443,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
             charFuncName,
             varcharFuncName,
             firstClassTypes,
+            trustNestedNotNull,
             fieldKnownNotNull(i))
         }
         if (fieldValues.forall(_.isInstanceOf[GetStructField])) {
@@ -443,15 +465,18 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
       case ArrayType(et, containsNull) =>
         processStringForCharVarcharInArray(
-          expr, et, containsNull, charFuncName, varcharFuncName, firstClassTypes)
+          expr, et, containsNull, charFuncName, varcharFuncName, firstClassTypes,
+          trustNestedNotNull)
 
       case MapType(kt, vt, valueContainsNull) =>
         val keys = MapKeys(expr)
         val newKeys = processStringForCharVarcharInArray(
-          keys, kt, containsNull = false, charFuncName, varcharFuncName, firstClassTypes)
+          keys, kt, containsNull = false, charFuncName, varcharFuncName, firstClassTypes,
+          trustNestedNotNull)
         val values = MapValues(expr)
         val newValues = processStringForCharVarcharInArray(
-          values, vt, valueContainsNull, charFuncName, varcharFuncName, firstClassTypes)
+          values, vt, valueContainsNull, charFuncName, varcharFuncName, firstClassTypes,
+          trustNestedNotNull)
         if (newKeys.fastEquals(keys) && newValues.fastEquals(values)) {
           // If map key/value does not need char/varchar processing, return the original expression.
           expr
@@ -482,18 +507,19 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       containsNull: Boolean,
       charFuncName: Option[String],
       varcharFuncName: Option[String],
-      firstClassTypes: => Boolean): Expression = {
+      firstClassTypes: => Boolean,
+      trustNestedNotNull: Boolean): Expression = {
     val elementType = if (firstClassTypes) et else replaceCharVarcharWithStringAlways(et)
     // The lambda variable takes its nullability from the elements of `arr`, as a rebuilt struct
     // takes it from its input, rather than from `et`.
     val param = arr.dataType match {
-      case ArrayType(inputType, inputContainsNull) =>
+      case ArrayType(inputType, inputContainsNull) if trustNestedNotNull =>
         NamedLambdaVariable("x", withNullabilityOf(elementType, inputType), inputContainsNull)
       case _ =>
         NamedLambdaVariable("x", elementType, containsNull)
     }
-    val funcBody =
-      processStringForCharVarchar(param, et, charFuncName, varcharFuncName, firstClassTypes)
+    val funcBody = processStringForCharVarchar(
+      param, et, charFuncName, varcharFuncName, firstClassTypes, trustNestedNotNull)
     if (funcBody.fastEquals(param)) {
       // If array element does not need char/varchar processing, return the original expression.
       arr
@@ -528,7 +554,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         CharVarcharReadMode.Padding
       }
       lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
-      addPaddingForScan(attr, dt, mode, firstClassTypes)
+      addPaddingForScan(attr, dt, mode, firstClassTypes, trustsNestedNotNull(SQLConf.get))
     }.getOrElse(attr)
   }
 
@@ -538,14 +564,17 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * overload for an attribute, building the expression does not read the session configs, so a
    * scan can build it when it executes. `firstClassTypes` decides whether the normalization, in
    * either mode, returns CHAR/VARCHAR or STRING, and has to agree with the type of `expr`. It is
-   * by-name and only evaluated where an expression is built. Evaluating a map still reads the map
-   * key dedup policy, because padding can make keys equal.
+   * by-name and only evaluated where an expression is built. `trustNestedNotNull` decides whether
+   * the normalization keeps the nested NOT NULL that the type of `expr` declares (see
+   * [[trustsNestedNotNull]]). Evaluating a map still reads the map key dedup policy, because
+   * padding can make keys equal.
    */
   private[sql] def addPaddingForScan(
       expr: Expression,
       rawType: DataType,
       mode: CharVarcharReadMode,
-      firstClassTypes: => Boolean): Expression = mode match {
+      firstClassTypes: => Boolean,
+      trustNestedNotNull: Boolean = true): Expression = mode match {
     case CharVarcharReadMode.Check =>
       // Pad CHAR and enforce length limits for CHAR/VARCHAR (trim trailing blanks first).
       processStringForCharVarchar(
@@ -553,14 +582,16 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         rawType,
         charFuncName = Some(CHAR_TYPE_READ_SIDE_CHECK),
         varcharFuncName = Some(VARCHAR_TYPE_READ_SIDE_CHECK),
-        firstClassTypes = firstClassTypes)
+        firstClassTypes = firstClassTypes,
+        trustNestedNotNull = trustNestedNotNull)
     case CharVarcharReadMode.Padding =>
       processStringForCharVarchar(
         expr,
         rawType,
         charFuncName = Some(READ_SIDE_PADDING),
         varcharFuncName = None,
-        firstClassTypes = firstClassTypes)
+        firstClassTypes = firstClassTypes,
+        trustNestedNotNull = trustNestedNotNull)
   }
 
   /**

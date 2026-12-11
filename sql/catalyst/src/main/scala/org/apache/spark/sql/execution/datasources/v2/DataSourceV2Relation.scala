@@ -160,7 +160,7 @@ case class DataSourceV2Relation(
           case Some(rawType) =>
             val raw = cleaned.newInstance()
             val value = CharVarcharUtils.addPaddingForScan(
-              raw, rawType, norm.mode, readPolicy.firstClassTypes)
+              raw, rawType, norm.mode, readPolicy.firstClassTypes, norm.trustNestedNotNull)
             raw -> Alias(value, attr.name)(attr.exprId, attr.qualifier, Some(attr.metadata))
           case None => cleaned -> attr
         }
