@@ -43,11 +43,11 @@ import org.apache.spark.util.Utils
 class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   import testImplicits._
 
-  private def withJoinConf(version: Int)(f: => Unit): Unit = {
-    withSQLConf(
+  private def withJoinConf(version: Int, confs: (String, String)*)(f: => Unit): Unit = {
+    withSQLConf(Seq(
       SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION.key -> version.toString,
       SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
-      SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false")(f)
+      SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") ++ confs: _*)(f)
   }
 
   // The left input has the event time leftTime and another TIMESTAMP column expiry. A negative
@@ -262,13 +262,16 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
         parameters = Map("side" -> side, "joinType" -> joinType))
     }
 
-  // The analysis accepts a full outer join whose condition bounds only one input. The other
-  // input is not evicted, so its unmatched rows are never emitted, as in earlier versions.
+  // The other input of a full outer join whose condition bounds only one input is not evicted,
+  // so its unmatched rows are never emitted, as in earlier versions. The watermark direction
+  // check rejects such a new join, so the test runs it as a query restarted from a checkpoint of
+  // an earlier version, which only warns.
   for (version <- Seq(2, 4)) {
     Seq(true, false).foreach { rightWatermark =>
       test(s"full outer join whose condition bounds only one input, V$version, " +
           s"rightWatermark=$rightWatermark") {
-        withJoinConf(version) {
+        withJoinConf(version,
+            SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
           val leftInput = MemoryStream[(Int, Long)]
           val rightInput = MemoryStream[(Int, Long)]
           val left = leftInput.toDF().toDF("leftKey", "time")

@@ -1109,6 +1109,77 @@ class DataSourceV2SQLSuiteV1Filter
       spark.table("source"))
   }
 
+  test("CreateTableAsSelect: if not exists on an existing table returns zero counts") {
+    // testcat_atomic is a staging catalog
+    Seq("testcat", "testcat_atomic").foreach { catalogName =>
+      val t = s"$catalogName.table_name"
+      withTable(t) {
+        checkAnswer(
+          sql(s"CREATE TABLE IF NOT EXISTS $t USING foo AS SELECT id, data FROM source"),
+          Row(3L, 3L))
+        checkAnswer(
+          sql(s"CREATE TABLE IF NOT EXISTS $t USING foo AS SELECT id, data FROM source2"),
+          Row(0L, 0L))
+        checkAnswer(spark.table(t), spark.table("source"))
+      }
+    }
+  }
+
+  test("ReplaceTableAsSelect: a non-staging catalog returns the counts") {
+    val t = "testcat.table_name"
+    withSQLConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "false") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t USING foo AS SELECT id, data FROM source2")
+        val result = sql(s"REPLACE TABLE $t USING foo AS SELECT id, data FROM source")
+        assert(result.schema === StructType(Seq(
+          StructField("num_affected_rows", LongType, nullable = false),
+          StructField("num_inserted_rows", LongType, nullable = false))))
+        checkAnswer(result, Row(3L, 3L))
+        checkAnswer(spark.table(t), spark.table("source"))
+      }
+    }
+  }
+
+  test("legacy DSv2 command output is empty") {
+    val t = "legacyrow.t"
+    val ctas = "testcat.legacy_ctas"
+    val atomic = "testcat_atomic.legacy_ctas"
+    withSQLConf(
+        SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "true",
+        "spark.sql.catalog.legacyrow" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable(t, ctas, atomic) {
+        def checkCommand(statement: String, table: String, expected: Row*): Unit = {
+          val result = sql(statement)
+          assert(result.schema.isEmpty, statement)
+          checkAnswer(result, Seq.empty[Row])
+          checkAnswer(spark.table(table), expected)
+        }
+
+        checkCommand(s"CREATE TABLE $t AS SELECT 1 AS pk, 'a' AS dep", t, Row(1, "a"))
+        checkCommand(s"INSERT INTO $t VALUES (2, 'b')", t, Row(1, "a"), Row(2, "b"))
+        checkCommand(s"INSERT OVERWRITE $t VALUES (3, 'c'), (4, 'd')",
+          t, Row(3, "c"), Row(4, "d"))
+        checkCommand(s"UPDATE $t SET dep = 'e' WHERE pk = 3", t, Row(3, "e"), Row(4, "d"))
+        checkCommand(s"DELETE FROM $t WHERE pk < 4", t, Row(4, "d"))
+        checkCommand(
+          s"""MERGE INTO $t AS target
+             |USING (SELECT * FROM VALUES (4, 'f'), (5, 'g') AS s(pk, dep)) AS source
+             |ON target.pk = source.pk
+             |WHEN MATCHED THEN UPDATE SET *
+             |WHEN NOT MATCHED THEN INSERT *""".stripMargin,
+          t, Row(4, "f"), Row(5, "g"))
+        checkCommand(s"REPLACE TABLE $t AS SELECT 6 AS pk, 'h' AS dep", t, Row(6, "h"))
+        checkCommand(s"DELETE FROM $t", t)
+
+        checkCommand(s"CREATE TABLE $ctas AS SELECT 1 AS id", ctas, Row(1))
+        checkCommand(s"CREATE TABLE IF NOT EXISTS $ctas AS SELECT 2 AS id", ctas, Row(1))
+        checkCommand(s"CREATE TABLE $atomic AS SELECT 1 AS id", atomic, Row(1))
+        checkCommand(s"CREATE TABLE IF NOT EXISTS $atomic AS SELECT 2 AS id", atomic, Row(1))
+        checkCommand(s"REPLACE TABLE $atomic AS SELECT 3 AS id", atomic, Row(3))
+      }
+    }
+  }
+
   test("CreateTableAsSelect: use default catalog for v2 sources when default catalog is set") {
     spark.conf.set(SQLConf.DEFAULT_CATALOG.key, "testcat")
 
@@ -5215,47 +5286,37 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
-  test("SPARK-40045: Move the post-Scan Filters to the far right") {
-    val t1 = s"${catalogAndNamespace}table"
-    withUserDefinedFunction("udfStrLen" -> true) {
-      withTable(t1) {
-        spark.udf.register("udfStrLen", (str: String) => str.length)
-        sql(s"CREATE TABLE $t1 (id bigint, data string) USING $v2Format")
-        sql(s"INSERT INTO $t1 VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+  gridTest("SPARK-40045: post-scan filter order")(
+      for {
+        preserveOrder <- Seq(false, true)
+        udfFirst <- Seq(false, true)
+      } yield (preserveOrder, udfFirst)) { case (preserveOrder, udfFirst) =>
+    withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
+      val t1 = s"${catalogAndNamespace}table"
+      withUserDefinedFunction("udfStrLen" -> true) {
+        withTable(t1) {
+          spark.udf.register("udfStrLen", (str: String) => str.length)
+          sql(s"CREATE TABLE $t1 (id bigint, data string) USING $v2Format")
+          sql(s"INSERT INTO $t1 VALUES (1, 'a'), (2, 'b'), (3, 'c')")
 
-        val filterBefore = spark.sql(
-          s"""
-             |SELECT id, data FROM $t1
-             |WHERE udfStrLen(data) = 1
-             |and id = 2
-             |""".stripMargin
-        )
-        val conditionBefore =
-          find(filterBefore.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
-            .head.asInstanceOf[FilterExec]
-            .condition
-        val expressionsBefore = splitConjunctivePredicates(conditionBefore)
-        assert(expressionsBefore.length == 3
-          && expressionsBefore(0).toString.trim.startsWith("isnotnull(id")
-          && expressionsBefore(1).toString.trim.startsWith("(id")
-          && expressionsBefore(2).toString.trim.startsWith("(udfStrLen(data"))
-
-        val filterAfter = spark.sql(
-          s"""
-             |SELECT id, data FROM $t1
-             |WHERE id = 2
-             |and udfStrLen(data) = 1
-             |""".stripMargin
-        )
-        val conditionAfter =
-          find(filterAfter.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
-            .head.asInstanceOf[FilterExec]
-            .condition
-        val expressionsAfter = splitConjunctivePredicates(conditionAfter)
-        assert(expressionsAfter.length == 3
-          && expressionsAfter(0).toString.trim.startsWith("isnotnull(id")
-          && expressionsAfter(1).toString.trim.startsWith("(id")
-          && expressionsAfter(2).toString.trim.startsWith("(udfStrLen(data"))
+          val predicates = if (udfFirst) {
+            Seq("udfStrLen(data) = 1", "id = 2")
+          } else {
+            Seq("id = 2", "udfStrLen(data) = 1")
+          }
+          val df = sql(s"SELECT id, data FROM $t1 WHERE ${predicates.mkString(" AND ")}")
+          val condition = find(df.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
+            .head.asInstanceOf[FilterExec].condition
+          val expressions = splitConjunctivePredicates(condition).map(_.toString.trim)
+          val expected = if (preserveOrder && udfFirst) {
+            Seq("isnotnull(id", "(udfStrLen(data", "(id")
+          } else {
+            Seq("isnotnull(id", "(id", "(udfStrLen(data")
+          }
+          assert(expressions.corresponds(expected)(_.startsWith(_)),
+            s"Unexpected filter order: $expressions")
+          checkAnswer(df, Row(2L, "b"))
+        }
       }
     }
   }
@@ -5445,9 +5506,15 @@ class DataSourceV2SQLSuiteV1Filter
 
   test("SPARK-49211: V2 Catalog support CTAS") {
     def checkCTAS(tableName: String, path: String): Unit = {
-      sql("CREATE TABLE " + tableName + " USING PARQUET LOCATION '" + path +
-        "' AS SELECT 1, 2, 3")
-      checkAnswer(sql("SELECT * FROM " + tableName), Row(1, 2, 3))
+      withSQLConf(
+          SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "false",
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
+        val result = sql("CREATE TABLE " + tableName + " USING PARQUET LOCATION '" + path +
+          "' AS SELECT 1, 2, 3")
+        assert(result.schema.fieldNames.toSeq === Seq("num_affected_rows", "num_inserted_rows"))
+        checkAnswer(result, Row(-1L, -1L))
+        checkAnswer(sql("SELECT * FROM " + tableName), Row(1, 2, 3))
+      }
     }
 
     // Reset CatalogManager to clear the materialized `spark_catalog` instance, so that we can

@@ -245,6 +245,8 @@ case class StreamingSymmetricHashJoinExec(
    * that the checkpoint restores. They travel with the plan, so executors do not read them.
    */
   private[sql] val evictionRules: JoinEvictionRules = JoinEvictionRules.fromConf(conf)
+  private val accountsForKeyShiftInStateWatermark =
+    !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK)
 
 
   private val joinKeyOrdinalForWatermark =
@@ -1414,7 +1416,7 @@ case class StreamingSymmetricHashJoinExec(
     val (leftStateWatermark, rightStateWatermark) =
       StreamingSymmetricHashJoinHelper.getStateWatermark(
         left.output, right.output, leftKeys, rightKeys, condition.full, Some(inputWatermarkMs),
-        evictionRules)
+        evictionRules, accountsForKeyShiftInStateWatermark)
 
     if (joinType == LeftSemi) {
       // Only left columns are output. Without a watermarked left column, the watermark is lost;

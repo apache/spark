@@ -26,17 +26,15 @@ import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ZippedPartitionsBaseRDD, ZippedPartitionsPartition}
 import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, Literal, NamedExpression, PredicateHelper, TimestampAddInterval}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, NamedExpression, PredicateHelper, TimestampAddInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
-import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
-import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_MILLIS
 import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLId
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.operators.stateful.WatermarkSupport.watermarkExpression
 import org.apache.spark.sql.execution.streaming.state.{StateStoreCheckpointInfo, StateStoreCoordinatorRef, StateStoreProviderId}
-import org.apache.spark.sql.types.{CalendarIntervalType, DayTimeIntervalType, TimestampType}
-import org.apache.spark.unsafe.types.CalendarInterval
+import org.apache.spark.sql.types.TimestampType
 
 
 /**
@@ -174,9 +172,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
    *  - an input evicted by its event time has that cutoff, so no row of the input that the join
    *    can still emit has its event time at or below it. In the legacy mode and in a restored
    *    checkpoint, that is the cutoff solved over the whole input, as in earlier versions;
-   *  - an input evicted by a watermarked join key has the key's watermark, which bounds the event
-   *    time of its rows only when the key is that event time or the end of its window. The output
-   *    watermark check counts any other such input as having no cutoff on its event time;
+   *  - an input evicted by a watermarked join key has the key's watermark. When its side of the
+   *    key is its event time plus one constant that moves it forward, it has the watermark minus
+   *    that shift, unless `accountsForKeyShift` is off for a restored checkpoint that ignores it;
    *  - an input that is not evicted, or is evicted by another column, can keep rows of any event
    *    time, so it has none.
    */
@@ -187,7 +185,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       rightKeys: Seq[Expression],
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
-      rules: JoinEvictionRules): (Option[Long], Option[Long]) = {
+      rules: JoinEvictionRules,
+      accountsForKeyShift: Boolean): (Option[Long], Option[Long]) = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -203,11 +202,24 @@ object StreamingSymmetricHashJoinHelper extends Logging {
 
     def getOneSideStateWatermark(
         oneSideInputAttributes: Seq[Attribute],
-        otherSideInputAttributes: Seq[Attribute]): Option[Long] = {
+        otherSideInputAttributes: Seq[Attribute],
+        oneSideKeys: Seq[Expression]): Option[Long] = {
       StreamingJoinHelper.stateEviction(oneSideInputAttributes, otherSideInputAttributes,
           joinKeyOrdinalForWatermark, condition, rules) match {
         // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
-        case JoinStateEviction.ByKey(_) => eventTimeWatermarkForEviction
+        case JoinStateEviction.ByKey(keyOrdinal) =>
+          // Eviction removes a row once its key is at or below the watermark. When the key is the
+          // event time shifted forward, the state still holds rows with the event time down to
+          // the watermark minus the shift, and the join can still emit them.
+          val shiftMicros = if (accountsForKeyShift) {
+            StreamingJoinHelper.forwardShiftOfEventTimeMicros(
+              oneSideKeys(keyOrdinal), oneSideInputAttributes)
+          } else {
+            None
+          }
+          // Rounded up to whole milliseconds, so that the reported watermark stays a lower bound.
+          val shiftMillis = shiftMicros.map(micros => -Math.floorDiv(-micros, MICROS_PER_MILLIS))
+          eventTimeWatermarkForEviction.map(_ - shiftMillis.getOrElse(0L))
         // case 2 in the StreamingSymmetricHashJoinExec docs
         case eviction @ JoinStateEviction.ByValue(column, _)
             if column.metadata.contains(delayKey) =>
@@ -217,8 +229,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       }
     }
 
-    val leftStateWatermark = getOneSideStateWatermark(leftAttributes, rightAttributes)
-    val rightStateWatermark = getOneSideStateWatermark(rightAttributes, leftAttributes)
+    val leftStateWatermark = getOneSideStateWatermark(leftAttributes, rightAttributes, leftKeys)
+    val rightStateWatermark =
+      getOneSideStateWatermark(rightAttributes, leftAttributes, rightKeys)
 
     (leftStateWatermark, rightStateWatermark)
   }
@@ -368,20 +381,18 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       }
     }
 
-    // Whether the expression is the column shifted only by literal intervals that the solver
-    // counts exactly: no months, and whole days only where the zone that the shift adds them in
-    // has a fixed offset. Elsewhere a day can be 23 or 25 hours, but the solver counts 24.
-    def addsDaysExactly(shift: TimestampAddInterval): Boolean =
-      shift.timeZoneId.exists(zone => DateTimeUtils.getZoneId(zone).getRules.isFixedOffset)
+    // Whether the expression is the column shifted only by intervals that the solver counts
+    // exactly, those whose shift StreamingJoinHelper.constantTimeShiftMicros knows exactly: no
+    // months, and whole days only where the zone that the shift adds them in has a fixed offset.
+    // Elsewhere a day can be 23 or 25 hours, but the solver counts 24.
     def isExactShiftOf(e: Expression, column: Attribute): Boolean = e match {
       case a: Attribute => a.semanticEquals(column)
       case Cast(child, TimestampType, _, _) if child.dataType == TimestampType =>
         isExactShiftOf(child, column)
-      case s @ TimestampAddInterval(start, Literal(micros: Long, _: DayTimeIntervalType), _) =>
-        (-MICROS_PER_DAY < micros && micros < MICROS_PER_DAY || addsDaysExactly(s)) &&
-          isExactShiftOf(start, column)
-      case s @ TimestampAddInterval(start, Literal(i: CalendarInterval, CalendarIntervalType), _) =>
-        i.months == 0 && (i.days == 0 || addsDaysExactly(s)) && isExactShiftOf(start, column)
+      case s @ TimestampAddInterval(start, _, _) =>
+        StreamingJoinHelper.constantTimeShiftMicros(s).exists { case (least, most) =>
+          least == most
+        } && isExactShiftOf(start, column)
       case _ => false
     }
     def conjuncts(e: Expression): Seq[Expression] = e match {
