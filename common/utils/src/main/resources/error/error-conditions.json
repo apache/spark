@@ -126,6 +126,12 @@
     ],
     "sqlState" : "42846"
   },
+  "ARCHIVE_ENTRY_SIZE_MISMATCH" : {
+    "message" : [
+      "The archive entry <path> does not have the <size> bytes that its archive declares for it. The archive may be corrupted."
+    ],
+    "sqlState" : "KD003"
+  },
   "ARITHMETIC_OVERFLOW" : {
     "message" : [
       "<message>.<alternative> If necessary set <config> to \"false\" to bypass this error."
