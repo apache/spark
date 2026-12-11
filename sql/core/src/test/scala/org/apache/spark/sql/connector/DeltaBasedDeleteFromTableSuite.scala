@@ -17,15 +17,17 @@
 
 package org.apache.spark.sql.connector
 
-import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.InSubquery
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.tags.DataSourceV2Test
 
+@DataSourceV2Test
 class DeltaBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
 
   import testImplicits._
 
-  override protected def deltaDelete: Boolean = true
+  override protected def deltaBasedDelete: Boolean = true
 
   override protected lazy val extraTableProps: java.util.Map[String, String] = {
     val props = new java.util.HashMap[String, String]()
@@ -43,7 +45,10 @@ class DeltaBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         |{ "pk": 4, "id": 4, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE id IN (1, 100)")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE id IN (1, 100)"),
+      numDeletedRows = 1,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
@@ -54,7 +59,6 @@ class DeltaBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
       expectedMetadataSchema = Some(StructType(Array(PARTITION_FIELD, INDEX_FIELD_NULLABLE))))
 
     checkLastWriteLog(deleteWriteLogEntry(id = 1, metadata = Row("hr", null)))
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
   }
 
   test("delete with subquery handles metadata columns correctly") {
@@ -69,13 +73,15 @@ class DeltaBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
       val updatedDepDF = Seq(Some("hr"), Some("it")).toDF()
       updatedDepDF.createOrReplaceTempView("updated_dep")
 
-      sql(
-        s"""DELETE FROM $tableNameAsString
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString
            |WHERE
            | id IN (1, 100)
            | AND
            | dep IN (SELECT * FROM updated_dep)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 1,
+        numCopiedRows = 0)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
@@ -86,7 +92,6 @@ class DeltaBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         expectedMetadataSchema = Some(StructType(Array(PARTITION_FIELD, INDEX_FIELD_NULLABLE))))
 
       checkLastWriteLog(deleteWriteLogEntry(id = 1, metadata = Row("hr", null)))
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
     }
   }
 
@@ -102,7 +107,8 @@ class DeltaBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         sql(s"DELETE FROM $tableNameAsString WHERE id <= 1 AND rand() > 0.5")),
       condition = "INVALID_NON_DETERMINISTIC_EXPRESSIONS",
       parameters = Map(
-        "sqlExprs" -> "\"((id <= 1) AND (rand() > 0.5))\""),
+        "sqlExprs" ->
+          "\"((id <= 1) AND (rand() > 0.5))\", \"num_affected_rows\""),
       context = ExpectedContext(
         fragment = "DELETE FROM cat.ns1.test_table WHERE id <= 1 AND rand() > 0.5",
         start = 0,
@@ -130,17 +136,17 @@ class DeltaBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         |{ "pk": 3, "id": 3, "country": "canada", "dep": "hr" }
         |""".stripMargin)
 
-    executeAndCheckScan(
+    val result = executeAndCheckScan(
       s"DELETE FROM $tableNameAsString WHERE id <= 1",
       // `pk` is used to encode deletes
       // `id` is used in the condition
       // `_partition` is used in the requested write distribution
       expectedScanSchema = "pk INT, id INT, _partition STRING")
+    validateDelete(result, numDeletedRows = 1, numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(2, 2, "us", "software") :: Row(3, 3, "canada", "hr") :: Nil)
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
   }
 
   test("delete does not double plan table") {
@@ -150,12 +156,14 @@ class DeltaBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         |{ "pk": 3, "id": 3, "salary": 120, "dep": 'hr' }
         |""".stripMargin)
 
+    var result: DataFrame = null
     val (cond, groupFilterCond) = executeAndKeepConditions {
-      sql(
+      result = sql(
         s"""DELETE FROM $tableNameAsString
            |WHERE id IN (SELECT id FROM $tableNameAsString WHERE salary > 200)
            |""".stripMargin)
     }
+    validateDelete(result, numDeletedRows = 1, numCopiedRows = 0)
 
     cond match {
       case InSubquery(_, query) => assertNoScanPlanning(query.plan)
@@ -167,6 +175,5 @@ class DeltaBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(2, 2, 150, "software") :: Row(3, 3, 120, "hr") :: Nil)
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
   }
 }

@@ -22,7 +22,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, Dataset, SaveMode}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes.Append
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorsUtils, StreamingDeduplicateWithinWatermarkExec}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
-import org.apache.spark.sql.functions.timestamp_seconds
+import org.apache.spark.sql.functions.{timestamp_seconds, window}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types.{LongType, StringType, StructType}
@@ -567,6 +567,93 @@ class StreamingDeduplicationWithinWatermarkSuite extends StateStoreMetricsTest
       AddData(inputData, (1, 2)),
       CheckAnswer(2)
     )
+  }
+
+  test("SPARK-62479: a watermark on a window column keeps a key until the window end + delay") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val inputData = MemoryStream[(String, Int)]
+      val result = inputData.toDS()
+        .select($"_1".as("id"), window(timestamp_seconds($"_2"), "10 seconds").as("w"))
+        .withWatermark("w", "10 seconds")
+        .dropDuplicatesWithinWatermark("id")
+        .select($"id", $"w.end".cast("long").as[Long])
+
+      // Real event times, far later than the time a struct reads as when taken for a timestamp.
+      val t = 1700000000
+      testStream(result, Append)(
+        // Window [t, t + 10) ends at t + 10, so "a" expires at t + 20.
+        AddData(inputData, "a" -> (t + 1)),
+        CheckNewAnswer(("a", t + 10L)),
+        // The watermark moves to t + 20 - 10 seconds, before "a" expires.
+        AddData(inputData, "b" -> (t + 15)),
+        CheckNewAnswer(("b", t + 20L)),
+        // A duplicate of "a" within the delay is still dropped.
+        AddData(inputData, "a" -> (t + 12)),
+        CheckNewAnswer(),
+        // The watermark moves to t + 30 - 10 seconds, when "a" expires, so "a" is new again.
+        AddData(inputData, "c" -> (t + 25)),
+        CheckNewAnswer(("c", t + 30L)),
+        AddData(inputData, "a" -> (t + 21)),
+        CheckNewAnswer(("a", t + 30L)))
+    }
+  }
+
+  test("SPARK-62479: dropDuplicatesWithinWatermark on a window column after a restart") {
+    withTempDir { dir =>
+      val input = MemoryStream[(String, Int)]
+      val result = input.toDS()
+        .select($"_1".as("id"), window(timestamp_seconds($"_2"), "10 seconds").as("w"))
+        .withWatermark("w", "10 seconds")
+        .dropDuplicatesWithinWatermark("id")
+        .select($"id", $"w.end".cast("long").as[Long])
+      val t = 1700000000
+      // Run as earlier versions do: the key gets an expiry near 1970.
+      testStream(result, Append)(
+        StartStream(checkpointLocation = dir.getCanonicalPath,
+          additionalConfs = Map(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "false")),
+        AddData(input, "a" -> (t + 1)),
+        CheckNewAnswer(("a", t + 10L)),
+        StopStream)
+      testStream(result, Append)(
+        StartStream(checkpointLocation = dir.getCanonicalPath,
+          additionalConfs = Map(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true")),
+        // The first batch after the restart still uses the restored watermark.
+        AddData(input, "a" -> (t + 3)),
+        CheckNewAnswer(),
+        // The key kept before the restart expired when the watermark moved to t.
+        AddData(input, "a" -> (t + 4)),
+        CheckNewAnswer(("a", t + 10L)),
+        // The key is stored again, now with the expiry t + 20.
+        AddData(input, "a" -> (t + 5)),
+        CheckNewAnswer())
+    }
+  }
+
+  test("SPARK-62479: the expiry of a key on a window column follows readWindowEnd") {
+    // The window is derived from a watermarked timestamp, so the watermark follows real time
+    // whatever readWindowEnd is, and only the expiry of the key depends on it.
+    val t = 1700000000
+    Seq(true, false).foreach { readWindowEnd =>
+      withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> readWindowEnd.toString) {
+        val input = MemoryStream[(String, Int)]
+        val result = input.toDS()
+          .select($"_1".as("id"), timestamp_seconds($"_2").as("ts"))
+          .withWatermark("ts", "10 seconds")
+          .select($"id", window($"ts", "10 seconds").as("w"))
+          .dropDuplicatesWithinWatermark("id")
+          .select($"id", $"w.end".cast("long").as[Long])
+        testStream(result, Append)(
+          AddData(input, "a" -> (t + 1)),
+          CheckNewAnswer(("a", t + 10L)),
+          // The watermark moves to t + 15 - 10 seconds.
+          AddData(input, "b" -> (t + 15)),
+          CheckNewAnswer(("b", t + 20L)),
+          AddData(input, "a" -> (t + 12)),
+          // With the window end, "a" expires at t + 20 and its duplicate is dropped. Without it,
+          // its expiry is near 1970, so it was evicted and the duplicate is emitted.
+          if (readWindowEnd) CheckNewAnswer() else CheckNewAnswer(("a", t + 20L)))
+      }
+    }
   }
 
   test("Partition key extraction - DedupeWithinWatermark") {

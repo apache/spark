@@ -27,7 +27,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{BATCH_TIMESTAMP, ERROR}
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
-import org.apache.spark.sql.catalyst.analysis.WidenStatefulOperatorAttributeNullability
+import org.apache.spark.sql.catalyst.analysis.{UnsupportedOperationChecker, WidenStatefulOperatorAttributeNullability}
 import org.apache.spark.sql.catalyst.expressions.{CurrentBatchTimestamp, ExpressionWithRandomSeed}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -64,6 +64,9 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  *                             StatefulOperatorStateInfo on every subsequent batch
  * @param pushedFilterRewrites the rewrites of the pushed filters of the query, which its
  *                             micro-batches share, see StreamingV2ScanPushDown.checkPushedFilters
+ * @param watermarkDirectionCheckedAtStart whether the watermark direction check of stream-stream
+ *                                         joins ran when the execution started, see
+ *                                         StreamStreamJoinWatermarkDirectionStartupCheck
  */
 class IncrementalExecution(
     sparkSession: SparkSession,
@@ -88,7 +91,8 @@ class IncrementalExecution(
     val isTerminatingTrigger: Boolean = false,
     val isRealTimeMode: Boolean = false,
     pushedFilterRewrites: StreamingV2ScanPushDown.PushedFilterRewrites =
-      new StreamingV2ScanPushDown.PushedFilterRewrites)
+      new StreamingV2ScanPushDown.PushedFilterRewrites,
+    watermarkDirectionCheckedAtStart: Boolean = false)
   extends QueryExecution(sparkSession, logicalPlan, mode = mode,
     shuffleCleanupModeOpt =
       Some(QueryExecution.determineShuffleCleanupMode(sparkSession.sessionState.conf)),
@@ -158,6 +162,14 @@ class IncrementalExecution(
     // query started, which the plan must still apply to all the rows that it reads, see
     // StreamingV2ScanPushDown.
     StreamingV2ScanPushDown.checkPushedFilters(sparkSession, optimized, pushedFilterRewrites)
+    // The watermark direction check runs when the execution starts. When the optimization there
+    // fails, it runs here instead, once the confs of the checkpoint are restored, on the join
+    // keys that eviction uses. It reads only the join's keys and conditions and the watermarks of
+    // its inputs, which a source without data in this micro-batch keeps.
+    if (isFirstBatch && !watermarkDirectionCheckedAtStart &&
+        sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
+      UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(optimized)
+    }
     WidenStatefulOperatorAttributeNullability(optimized)
   }
 
@@ -600,11 +612,13 @@ class IncrementalExecution(
         // and silently stop state eviction. Fall back to None (full scan) in that mode, as we
         // don't expect the legacy mode to be used by many users.
         //
-        // The prevOffsetSeqMetadata.isDefined check guards against the first batch, where
+        // The isFirstBatch check guards against the first batch of each run. In batch 0,
         // watermark propagation yields Some(0) for late events even though no state has been
-        // evicted yet, which would incorrectly skip entries at timestamp 0.
+        // evicted yet, which would incorrectly skip entries at timestamp 0. After a restart, the
+        // previous run, such as an older version, can have evicted less state than this run's
+        // cutoffs imply, so the rows it left would be skipped.
         val prevBatchLateEventsWm =
-          if (prevOffsetSeqMetadata.isDefined && allowMultipleStatefulOperators) {
+          if (!isFirstBatch && allowMultipleStatefulOperators) {
             iwLateEvents
           } else {
             None
@@ -615,7 +629,11 @@ class IncrementalExecution(
           stateWatermarkPredicates =
             StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
               j.left.output, j.right.output, j.leftKeys, j.rightKeys, j.condition.full,
-              iwEviction, prevBatchLateEventsWm, !allowMultipleStatefulOperators)
+              iwEviction, prevBatchLateEventsWm, !allowMultipleStatefulOperators,
+              sparkSession.sessionState.conf.getConf(
+                SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT),
+              !sparkSession.sessionState.conf.getConf(
+                SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS))
         )
     }
   }

@@ -92,8 +92,6 @@ jobs:
       image_docs_url_link: ${{ steps.infra-image-link.outputs.image_docs_url_link }}
       image_lint_url: ${{ steps.infra-image-lint-outputs.outputs.image_lint_url }}
       image_lint_url_link: ${{ steps.infra-image-link.outputs.image_lint_url_link }}
-      image_sparkr_url: ${{ steps.infra-image-sparkr-outputs.outputs.image_sparkr_url }}
-      image_sparkr_url_link: ${{ steps.infra-image-link.outputs.image_sparkr_url_link }}
       image_pyspark_url: ${{ steps.infra-image-pyspark-outputs.outputs.image_pyspark_url }}
       image_pyspark_url_link: ${{ steps.infra-image-link.outputs.image_pyspark_url_link }}
     steps:
@@ -117,6 +115,7 @@ jobs:
           pandas=`./dev/is-changed.py -m $pyspark_pandas_modules`
           pyspark_periodic=`./dev/is-changed.py -m pyspark-periodic`
           pyspark_connect_old_client="$pyspark"
+          lint_python=true
           if [[ "${{ github.repository }}" != 'apache/spark' ]]; then
             yarn=`./dev/is-changed.py -m yarn`
             kubernetes=`./dev/is-changed.py -m kubernetes`
@@ -124,10 +123,10 @@ jobs:
             # must run when either the Kubernetes support or the credential-aws module
             # (including its integration-tests module, mapped to credential-aws) changes.
             oidc_e2e=`./dev/is-changed.py -m kubernetes,credential-aws`
-            sparkr=`./dev/is-changed.py -m sparkr`
             tpcds=`./dev/is-changed.py -m sql`
             docker=`./dev/is-changed.py -m docker-integration-tests`
-            # Skip PySpark, SparkR, TPC-DS when only static UI resources (JS/CSS/HTML) changed.
+            rust_sdk=`./dev/is-changed.py -m rust-sdk`
+            # Skip PySpark, TPC-DS when only static UI resources (JS/CSS/HTML) changed.
             # These tests are unaffected by UI static resource modifications.
             # Also we only run the very slow transpile changes when that logic changes
             transpile=false
@@ -146,18 +145,30 @@ jobs:
                   *transpile*) transpile=true; break ;;
                 esac
               done
+              # Run the Python linter only when the files it checks, its configurations, its
+              # tools, or its steps in this workflow change.
+              lint_python=false
+              for f in $changed_files; do
+                case "$f" in
+                  *.py|*.pyi|*/tests/typing/*) lint_python=true; break ;;
+                  pyproject.toml|python/mypy.ini) lint_python=true; break ;;
+                  dev/lint-python|dev/spark-test-image/lint/*) lint_python=true; break ;;
+                  .github/workflows/build_and_test.yml) lint_python=true; break ;;
+                esac
+              done
             fi
             if [ "$static_only" = "true" ]; then
               pyspark=false
               pandas=false
-              sparkr=false
               tpcds=false
               docker=false
             fi
             buf=true
-            ui=true
+            ui=`./dev/is-changed.py -m ui-test`
             docs=true
-            java25=true
+            # The scheduled Java 25 builds cover the whole build. On PRs, run this job only
+            # when the native data source tests, which are skipped before Java 22, are affected.
+            java25=`./dev/is-changed.py -m "sql,connect"`
           else
             pyspark_periodic=false
             pyspark_connect_old_client=false
@@ -165,15 +176,15 @@ jobs:
             yarn=false
             kubernetes=false
             oidc_e2e=false
-            sparkr=false
             tpcds=false
             docker=false
+            rust_sdk=false
             buf=false
             ui=false
             docs=false
             java25=false
           fi
-          build=`./dev/is-changed.py -m "core,unsafe,kvstore,avro,utils,utils-java,config,network-common,network-shuffle,repl,launcher,examples,sketch,variant,api,catalyst,hive-thriftserver,mllib-local,mllib,graphx,streaming,sql-kafka-0-10,streaming-kafka-0-10,streaming-kinesis-asl,credential-aws,kubernetes,hadoop-cloud,spark-ganglia-lgpl,profiler,protobuf,yarn,connect,sql,hive,pipelines"`
+          build=`./dev/is-changed.py -m "core,unsafe,kvstore,avro,utils,utils-java,config,network-common,network-shuffle,repl,launcher,examples,sketch,variant,api,catalyst,hive-thriftserver,mllib-local,mllib,graphx,graph,streaming,sql-kafka-0-10,streaming-kafka-0-10,streaming-kinesis-asl,credential-aws,kubernetes,hadoop-cloud,spark-ganglia-lgpl,profiler,protobuf,yarn,connect,sql,hive,pipelines"`
           build_core_utils=`./dev/is-changed.py -m "core,unsafe,kvstore,utils,utils-java,config,network-common,network-shuffle,sketch,variant,launcher"`
           precondition="
             {
@@ -183,10 +194,10 @@ jobs:
               \"pyspark-pandas\": \"$pandas\",
               \"pyspark-periodic\": \"$pyspark_periodic\",
               \"pyspark-connect-old-client\": \"$pyspark_connect_old_client\",
-              \"sparkr\": \"$sparkr\",
               \"tpcds-1g\": \"$tpcds\",
               \"docker-integration-tests\": \"$docker\",
               \"lint\" : \"true\",
+              \"lint-python\" : \"$lint_python\",
               \"java25\" : \"$java25\",
               \"docs\" : \"$docs\",
               \"yarn\" : \"$yarn\",
@@ -194,6 +205,7 @@ jobs:
               \"oidc-e2e\" : \"$oidc_e2e\",
               \"buf\" : \"$buf\",
               \"ui\" : \"$ui\",
+              \"rust-sdk\" : \"$rust_sdk\",
               \"transpile\": \"$transpile\",
             }"
           echo $precondition # For debugging
@@ -244,14 +256,6 @@ jobs:
         IMG_NAME="apache-spark-ci-image-lint:${{ inputs.branch }}-${{ github.run_id }}"
         IMG_URL="ghcr.io/$REPO_OWNER/$IMG_NAME"
         echo "image_lint_url=$IMG_URL" >> $GITHUB_OUTPUT
-    - name: Generate infra image URL (SparkR)
-      id: infra-image-sparkr-outputs
-      run: |
-        # Convert to lowercase to meet Docker repo name requirement
-        REPO_OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-        IMG_NAME="apache-spark-ci-image-sparkr:${{ inputs.branch }}-${{ github.run_id }}"
-        IMG_URL="ghcr.io/$REPO_OWNER/$IMG_NAME"
-        echo "image_sparkr_url=$IMG_URL" >> $GITHUB_OUTPUT
     - name: Generate infra image URL (PySpark ${{ env.PYSPARK_IMAGE_TO_TEST }})
       id: infra-image-pyspark-outputs
       if: ${{ env.PYSPARK_IMAGE_TO_TEST }}
@@ -270,7 +274,6 @@ jobs:
         # Should delete the link and directly use image_docs_url after SPARK 3.x EOL
         echo "image_docs_url_link=${{ steps.infra-image-docs-outputs.outputs.image_docs_url }}" >> $GITHUB_OUTPUT
         echo "image_lint_url_link=${{ steps.infra-image-lint-outputs.outputs.image_lint_url }}" >> $GITHUB_OUTPUT
-        echo "image_sparkr_url_link=${{ steps.infra-image-sparkr-outputs.outputs.image_sparkr_url }}" >> $GITHUB_OUTPUT
         echo "image_pyspark_url_link=${{ steps.infra-image-pyspark-outputs.outputs.image_pyspark_url }}" >> $GITHUB_OUTPUT
 
   # Build: build Spark and run the tests for specified modules.
@@ -298,7 +301,7 @@ jobs:
           - >-
             api, catalyst, hive-thriftserver
           - >-
-            mllib-local, mllib, graphx, profiler, pipelines, repl, examples
+            mllib-local, mllib, graphx, graph, profiler, pipelines, repl, examples
           - >-
             streaming, sql-kafka-0-10, streaming-kafka-0-10, streaming-kinesis-asl,
             credential-aws, kubernetes, hadoop-cloud, spark-ganglia-lgpl, protobuf, connect, avro
@@ -338,7 +341,13 @@ jobs:
             java: ${{ inputs.java }}
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
-            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest
+            included-tags: org.apache.spark.tags.DataSourceV2Test
+            comment: "- DSv2 tests"
+          - modules: sql
+            java: ${{ inputs.java }}
+            hadoop: ${{ inputs.hadoop }}
+            hive: hive2.3
+            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test
             comment: "- other tests"
         exclude:
           - modules: ${{ fromJson(needs.precondition.outputs.required).yarn != 'true' && 'yarn' }}
@@ -439,15 +448,14 @@ jobs:
       fromJson(needs.precondition.outputs.required).pyspark == 'true' ||
       fromJson(needs.precondition.outputs.required).pyspark-pandas == 'true' ||
       fromJson(needs.precondition.outputs.required).lint == 'true' ||
-      fromJson(needs.precondition.outputs.required).docs == 'true' ||
-      fromJson(needs.precondition.outputs.required).sparkr == 'true'
+      fromJson(needs.precondition.outputs.required).docs == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
       packages: write
     steps:
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -488,17 +496,6 @@ jobs:
             ${{ needs.precondition.outputs.image_lint_url }}
           # Use the infra image cache to speed up
           cache-from: type=registry,ref=ghcr.io/apache/spark/apache-spark-github-action-image-lint-cache:${{ inputs.branch }}
-      - name: Build and push (SparkR)
-        if: ${{ fromJson(needs.precondition.outputs.required).sparkr == 'true' && hashFiles('dev/spark-test-image/sparkr/Dockerfile') != '' }}
-        id: docker_build_sparkr
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
-        with:
-          context: ./dev/spark-test-image/sparkr/
-          push: true
-          tags: |
-            ${{ needs.precondition.outputs.image_sparkr_url }}
-          # Use the infra image cache to speed up
-          cache-from: type=registry,ref=ghcr.io/apache/spark/apache-spark-github-action-image-sparkr-cache:${{ inputs.branch }}
       - name: Build and push (PySpark with ${{ env.PYSPARK_IMAGE_TO_TEST }})
         if: ${{ (fromJson(needs.precondition.outputs.required).pyspark == 'true' || fromJson(needs.precondition.outputs.required).pyspark-pandas == 'true') && env.PYSPARK_IMAGE_TO_TEST != '' }}
         id: docker_build_pyspark
@@ -523,7 +520,6 @@ jobs:
         fromJson(needs.precondition.outputs.required).pyspark == 'true' ||
         fromJson(needs.precondition.outputs.required).pyspark-pandas == 'true' ||
         fromJson(needs.precondition.outputs.required).pyspark-periodic == 'true' ||
-        fromJson(needs.precondition.outputs.required).sparkr == 'true' ||
         fromJson(needs.precondition.outputs.required).docker-integration-tests == 'true' ||
         fromJson(needs.precondition.outputs.required).k8s-integration-tests == 'true' ||
         fromJson(needs.precondition.outputs.required).oidc-e2e == 'true' ||
@@ -753,69 +749,6 @@ jobs:
         name: unit-tests-log-${{ matrix.modules }}--${{ matrix.java }}-${{ inputs.hadoop }}-hive2.3-${{ env.PYTHON_TO_TEST }}
         path: "**/target/unit-tests.log"
 
-  sparkr:
-    needs: [precondition, infra-image, precompile]
-    if: fromJson(needs.precondition.outputs.required).sparkr == 'true'
-    name: "Build modules: sparkr"
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    container:
-      image: ${{ needs.precondition.outputs.image_sparkr_url_link }}
-    env:
-      HADOOP_PROFILE: ${{ inputs.hadoop }}
-      HIVE_PROFILE: hive2.3
-      GITHUB_PREV_SHA: ${{ github.event.before }}
-      SPARK_LOCAL_IP: localhost
-      SKIP_UNIDOC: true
-      SKIP_MIMA: true
-      SKIP_PACKAGING: true
-    steps:
-    - name: Bootstrap composite actions
-      uses: actions/checkout@v7
-    - name: Checkout and sync Spark repository
-      uses: ./.github/actions/checkout-and-sync
-      with:
-        ref: ${{ needs.precondition.outputs.head_sha }}
-        set-safe-directory: 'true'
-    - name: Setup build environment
-      uses: ./.github/actions/setup-build-env
-      with:
-        java-version: ${{ inputs.java }}
-        free-disk-space: container
-    - name: Download precompiled artifact
-      uses: actions/download-artifact@v8
-      with:
-        name: spark-compile-${{ inputs.branch }}-${{ github.run_id }}
-    - name: Extract precompiled artifact
-      run: |
-        zstd -dc compile-artifact.tar.zst | tar -xf -
-        rm compile-artifact.tar.zst
-    - name: Run tests
-      env: ${{ fromJSON(inputs.envs) }}
-      run: |
-        # The followings are also used by `r-lib/actions/setup-r` to avoid
-        # R issues at docker environment
-        export TZ=UTC
-        export _R_CHECK_SYSTEM_CLOCK_=FALSE
-        export SKIP_SCALA_BUILD=true
-        echo "Reusing precompiled artifact, skipping local SBT build."
-        ./dev/run-tests --parallelism 1 --modules sparkr
-    - name: Upload test results to report
-      if: always()
-      uses: actions/upload-artifact@v7
-      with:
-        name: test-results-sparkr--${{ inputs.java }}-${{ inputs.hadoop }}-hive2.3
-        path: |
-          **/target/test-reports/*.xml
-          **/target/surefire-reports/*.xml
-    - name: Test Summary
-      if: always()
-      uses: test-summary/action@37b508cfee6d4d080eedd00b5bb240a6a784a6a5 # v2.6
-      with:
-        paths: |
-          **/target/test-reports/*.xml
-          **/target/surefire-reports/*.xml
-
   buf:
     needs: [precondition]
     if: (!cancelled()) && fromJson(needs.precondition.outputs.required).buf == 'true'
@@ -880,6 +813,9 @@ jobs:
       with:
         java-version: ${{ inputs.java }}
         free-disk-space: container
+    - name: Agent instruction files check
+      if: hashFiles('dev/agent_docs_lint.py') != ''
+      run: python3.12 ./dev/agent_docs_lint.py --strict
     - name: License test
       run: ./dev/check-license
     - name: Dependencies test
@@ -921,25 +857,30 @@ jobs:
       run: |
         python3.12 ./dev/structured_logging_style.py
     - name: Java linter
-      run: ./dev/lint-java
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules lint-java
     - name: Spark connect jvm client mima check
       run: ./dev/connect-jvm-client-mima-check
+    # The callers that pass `jobs` without `lint-python`, e.g. scheduled builds, run these steps.
     - name: List Python packages
+      if: fromJson(needs.precondition.outputs.required).lint-python != 'false'
       shell: 'script -q -e -c "bash {0}"'
       run: |
         lsb_release -a
         python3.12 --version
         python3.12 -m pip list
     - name: Python linter
+      if: fromJson(needs.precondition.outputs.required).lint-python != 'false'
       shell: 'script -q -e -c "bash {0}"'
       run: |
         PYTHON_EXECUTABLE=python3.12 ./dev/lint-python
     - name: JS linter
-      run: ./dev/lint-js
-    - name: Install R linter dependencies and SparkR
-      run: ./R/install-dev.sh
-    - name: R linter
-      run: ./dev/lint-r
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules lint-js
 
   java25:
     needs: [precondition]
@@ -1016,10 +957,9 @@ jobs:
         # language docs to be built beforehand.
         cd docs; SKIP_ERRORDOC=1 SKIP_API=1 bundle exec jekyll build; cd ..
         if [ -f "./dev/is-changed.py" ]; then
-          # Skip PySpark and SparkR docs while keeping Scala/Java/SQL docs
+          # Skip PySpark docs while keeping Scala/Java/SQL docs
           pyspark_modules=`cd dev && python3.12 -c "import sparktestsupport.modules as m; print(','.join(m.name for m in m.all_modules if m.name.startswith('pyspark')))"`
           if [ `./dev/is-changed.py -m $pyspark_modules` = false ]; then export SKIP_PYTHONDOC=1; fi
-          if [ `./dev/is-changed.py -m sparkr` = false ]; then export SKIP_RDOC=1; fi
         fi
         cd docs
         bundle exec jekyll build
@@ -1224,10 +1164,6 @@ jobs:
         run: |
           zstd -dc compile-artifact.tar.zst | tar -xf -
           rm compile-artifact.tar.zst
-      - name: Install R
-        run: |
-          sudo apt update
-          sudo apt-get install r-base
       - name: Start Minikube
         uses: medyagh/setup-minikube@e9e035a86bbc3caea26a450bd4dbf9d0c453682e # v0.0.21
         with:
@@ -1255,7 +1191,7 @@ jobs:
           kubectl create clusterrolebinding serviceaccounts-cluster-admin --clusterrole=cluster-admin --group=system:serviceaccounts || true
           kubectl apply -f https://raw.githubusercontent.com/volcano-sh/volcano/v1.14.2/installer/volcano-development.yaml || true
           eval $(minikube docker-env)
-          build/sbt -Phadoop-3 -Psparkr -Pkubernetes -Pvolcano -Pkubernetes-integration-tests -Dspark.kubernetes.test.volcanoMaxConcurrencyJobNum=1 -Dtest.exclude.tags=local "kubernetes-integration-tests/test"
+          build/sbt -Phadoop-3 -Pkubernetes -Pvolcano -Pkubernetes-integration-tests -Dspark.kubernetes.test.volcanoMaxConcurrencyJobNum=1 -Dtest.exclude.tags=local "kubernetes-integration-tests/test"
       - name: Upload Spark on K8S integration tests log files
         if: ${{ !success() }}
         uses: actions/upload-artifact@v7
@@ -1415,7 +1351,7 @@ jobs:
     # `ubuntu-slim` is lighter than `ubuntu-latest`.
     # Please see https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job#standard-github-hosted-runners-for-public-repositories
     runs-on: ubuntu-slim
-    timeout-minutes: 120
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Use Node.js
@@ -1424,7 +1360,23 @@ jobs:
           node-version: 24.13.0
           cache: 'npm'
           cache-dependency-path: ui-test/package-lock.json
-      - run: |
-          cd ui-test
-          npm install --save-dev
-          node --experimental-vm-modules node_modules/.bin/jest
+      - run: ./ui-test/run-tests
+
+  rust-sdk:
+    needs: [precondition]
+    if: fromJson(needs.precondition.outputs.required).rust-sdk == 'true'
+    name: Run Rust SDK tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Bootstrap composite actions
+      uses: actions/checkout@v7
+    - name: Checkout and sync Spark repository
+      uses: ./.github/actions/checkout-and-sync
+      with:
+        ref: ${{ needs.precondition.outputs.head_sha }}
+    - name: Build, test, and lint the SDK and its examples
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules rust-sdk

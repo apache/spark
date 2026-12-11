@@ -29,7 +29,7 @@ import '../../core/src/main/resources/org/apache/spark/ui/static/jquery.min.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const vizPath = join(
   __dirname,
-  '../../sql/core/src/main/resources/org/apache/spark/sql/execution/ui/static/spark-sql-viz.js');
+  '../../core/src/main/resources/org/apache/spark/ui/static/sql/spark-sql-viz.js');
 const src = readFileSync(vizPath, 'utf8');
 
 document.body.innerHTML = '<button id="plan-viz-download-btn"></button>';
@@ -78,6 +78,56 @@ test('filterMetricRows restores all rows when the query is cleared', function ()
 
   body.querySelectorAll('table.sortable > tbody > tr')
     .forEach(r => expect(r.style.display).toBe(''));
+});
+
+test('an average metric of 1,000 or more renders its min, med, max and task', function () {
+  // The stage link needs these globals of the page.
+  window.uiRoot = '';
+  window.appBasePath = '';
+  document.body.innerHTML = buildMetricsTable([{
+    name: 'avg hash probes per key',
+    value: '(min, med, max (stageId: taskId)):\n' +
+      '(30,000, 30,000.5, 1,250,000 (stage 3.0: task 12))',
+    type: 'average'
+  }], true, false);
+
+  const statRow = document.body.querySelector('td table tbody tr');
+  expect([...statRow.cells].map(c => c.textContent))
+    .toEqual(['30,000', '30,000.5', '1,250,000', '3.0', '12']);
+});
+
+test('a V2 custom metric in the size format renders its total, min, med and max', function () {
+  // A Python data source reports its size metrics in the size format under a V2 custom type.
+  document.body.innerHTML = buildMetricsTable([{
+    name: 'data sent to Python workers',
+    value: 'total (min, med, max (stageId: taskId))\n' +
+      '1.2 KiB (300.0 B, 400.0 B, 500.0 B (driver))',
+    type: 'v2Custom_org.apache.spark.sql.execution.datasources.v2.python.PythonCustomMetric'
+  }], false, false);
+
+  const statTable = document.body.querySelector('td table');
+  expect([...statTable.querySelectorAll('th')].map(c => c.textContent))
+    .toEqual(['Total', 'Min', 'Med', 'Max']);
+  expect([...statTable.querySelectorAll('td')].map(c => c.textContent))
+    .toEqual(['1.2 KiB', '300.0 B', '400.0 B', '500.0 B (driver)']);
+});
+
+test('a metric of an unknown type renders its total, stage and task', function () {
+  // The stage link needs these globals of the page.
+  window.uiRoot = '';
+  window.appBasePath = '';
+  document.body.innerHTML = buildMetricsTable([{
+    name: 'engine metric',
+    value: 'total (min, med, max (stageId: taskId))\n' +
+      '[unknown] 6 ([unknown] 1, [unknown] 2, [unknown] 3 (stage 1.0: task 7))',
+    type: 'someEngineType'
+  }], true, false);
+
+  const statTable = document.body.querySelector('td table');
+  expect([...statTable.querySelectorAll('th')].map(c => c.textContent))
+    .toEqual(['Total', 'Min', 'Med', 'Max', 'Stage', 'Task']);
+  expect([...statTable.querySelectorAll('td')].map(c => c.textContent))
+    .toEqual(['[unknown] 6', '[unknown] 1', '[unknown] 2', '[unknown] 3', '1.0', '7']);
 });
 
 // postprocessForAdditionalMetrics() runs on every render, including each detailed-mode re-render.

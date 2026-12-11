@@ -19,10 +19,11 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
+import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery.{withoutPlaceholders, WithPlaceholders}
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.{INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -41,18 +42,181 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       plan: LogicalPlan,
       useMaterializedThreshold: Boolean,
       materializedRowCount: Option[BigInt] = None,
-      materializedSizeInBytes: Option[BigInt] = None)
+      materializedSizeInBytes: Option[BigInt] = None) {
 
+    // The creation side's row count, when known. A count of 0 is taken as unknown.
+    def rowCount: Option[BigInt] =
+      materializedRowCount.orElse(plan.stats.rowCount).filter(_ > 0)
+
+    // The creation side's size, and the threshold it must be within for a bloom filter of all its
+    // keys.
+    def sizeInBytes: BigInt = materializedSizeInBytes.getOrElse(plan.stats.sizeInBytes)
+    def sizeThreshold: Long = if (useMaterializedThreshold) {
+      conf.runtimeFilterMaterializedCreationSideThreshold
+    } else {
+      conf.runtimeFilterCreationSideThreshold
+    }
+  }
+
+  // `filterApplicationSidePlan` with a bloom filter of the whole creation side, or with the
+  // placeholder of a per-partition one when `perPartition` is true, if it gets one. Only a creation
+  // side too big for the former can give the latter.
   private def injectFilter(
       filterApplicationSideKey: Expression,
       filterApplicationSidePlan: LogicalPlan,
-      filterCreationSide: FilterCreationSide): LogicalPlan = {
-    injectBloomFilter(
-      filterApplicationSideKey,
-      filterApplicationSidePlan,
-      filterCreationSide
-    )
+      filterCreationSide: FilterCreationSide,
+      perPartition: Boolean): Option[LogicalPlan] = {
+    if (!perPartition) {
+      Some(injectBloomFilter(
+        filterApplicationSideKey,
+        filterApplicationSidePlan,
+        filterCreationSide
+      )).filterNot(_ eq filterApplicationSidePlan)
+    } else if (filterCreationSide.sizeInBytes > filterCreationSide.sizeThreshold) {
+      perPartitionTransform(filterApplicationSideKey, filterApplicationSidePlan, filterCreationSide)
+        .flatMap(injectPerPartitionBloomFilter(
+          filterApplicationSideKey, filterApplicationSidePlan, filterCreationSide, _))
+    } else {
+      None
+    }
   }
+
+  /**
+   * The partition transform of the creation side, when the application side can get a
+   * per-partition bloom filter. It needs a V2 scan under each side that reports a keyed
+   * partitioning by the same transform of its join key, and the scan of the application side to
+   * take a storage filter on the key (`perPartitionCreationTransform`). A per-partition bloom
+   * filter is a storage filter of that scan, with one bloom filter per partition key of the
+   * creation side. Each split of the scan gets the bloom filter of its own partition key.
+   *
+   * `injectPerPartitionBloomFilter` then adds its [[PerPartitionRuntimeFilterSubquery]]. Predicate
+   * pushdown moves it along the key. [[CleanupPerPartitionRuntimeFilters]] keeps it only where it
+   * landed right above that scan, and the V2 scan strategy gives it to the scan.
+   * `SizePerPartitionStorageFilters` then sizes it or drops it.
+   *
+   * A key gets one per-partition bloom filter at most, so a later join on the same key adds none.
+   */
+  private def perPartitionTransform(
+      filterApplicationSideKey: Expression,
+      filterApplicationSidePlan: LogicalPlan,
+      filterCreationSide: FilterCreationSide): Option[TransformExpression] = {
+    if (!conf.runtimeBloomFilterPerPartitionEnabled) {
+      None
+    } else {
+      perPartitionCreationTransform(filterApplicationSideKey, filterApplicationSidePlan,
+        filterCreationSide.key, filterCreationSide.plan)
+        .filterNot(_ => hasPerPartitionRuntimeFilter(filterApplicationSidePlan,
+          filterApplicationSideKey))
+    }
+  }
+
+  /**
+   * The partition transform of a creation side's key, when the application side's key can get a
+   * per-partition bloom filter from it. Both keys need a partition transform (see
+   * `partitionTransform`) of the same function, and the scan of the application side's key needs
+   * to take a storage filter on it (`PerPartitionRuntimeFilterSubquery.storageFilterColumnsOf`).
+   */
+  private[optimizer] def perPartitionCreationTransform(
+      applicationKey: Expression,
+      applicationPlan: LogicalPlan,
+      creationKey: Expression,
+      creationPlan: LogicalPlan): Option[TransformExpression] =
+    for {
+      (application, column, scan) <- partitionTransform(applicationKey, applicationPlan)
+      if PerPartitionRuntimeFilterSubquery.storageFilterColumnsOf(scan).contains(column)
+      (creation, _, _) <- partitionTransform(creationKey, creationPlan)
+      if application.isSameFunction(creation)
+    } yield creation
+
+  /**
+   * The partition transform of the V2 scan `key` comes from under `plan`, rebuilt over `key`, with
+   * the scan's column and the scan. Defined when:
+   *  - V2 bucketing is on;
+   *  - `key` is one of the scan's columns, followed down through `plan`;
+   *  - the scan reports a keyed partitioning by a single transform of that column;
+   *  - the transform is deterministic, since the aggregate of the creation side groups by it;
+   *  - Spark can evaluate the transform (`TransformExpression.evaluableFunction`).
+   */
+  private def partitionTransform(
+      key: Expression,
+      plan: LogicalPlan): Option[(TransformExpression, Attribute, DataSourceV2ScanRelation)] = {
+    if (!conf.v2BucketingEnabled) {
+      None
+    } else {
+      findExpressionAndTrackLineageDown(key, plan).flatMap {
+        case (column: Attribute, scan: DataSourceV2ScanRelation) =>
+          scan.keyGroupedPartitioning.collect {
+            case Seq(t @ TransformExpression(_, Seq(child), _, _, _))
+                if child.semanticEquals(column) && t.function.isDeterministic &&
+                  t.evaluableFunction.isDefined =>
+              (t.copy(children = Seq(key)), column, scan)
+          }
+        case _ => None
+      }
+    }
+  }
+
+  // `filterApplicationSidePlan` with the placeholder of a per-partition bloom filter of its key,
+  // over the partition transform `creation` of the creation side. The aggregate that builds the
+  // bloom filters reads the creation side again, apart from the join. So a creation side gives
+  // none when:
+  //  - it has a Python or external UDF, or is not deterministic, as for the bloom filter of the
+  //    whole creation side;
+  //  - it reads a V2 scan with a pushed operation that does not work on each row by itself, such as
+  //    a limit. Such a scan can return other rows when read again (see `canEvaluateAgain`).
+  // A creation side also gives none when it needs more partition keys than a `bucket` transform
+  // gives (its buckets and null). `SizePerPartitionStorageFilters` would drop the storage filter,
+  // and its placeholder would keep another join on the key from getting one.
+  private def injectPerPartitionBloomFilter(
+      filterApplicationSideKey: Expression,
+      filterApplicationSidePlan: LogicalPlan,
+      filterCreationSide: FilterCreationSide,
+      creation: TransformExpression): Option[LogicalPlan] = {
+    val sizing = perPartitionSizing(filterCreationSide)
+    lazy val creationSide = ConstantFolding(ColumnPruning(
+      Project(Seq(Alias(filterCreationSide.key, "key")()), filterCreationSide.plan)))
+    if (creation.numBucketsOpt.exists(sizing.minPartitionKeys > _ + 1L) ||
+        creationSide.containsAnyPattern(PYTHON_UDF, EXTERNAL_UDF) || !creationSide.deterministic ||
+        creationSide.exists {
+          case scan: DataSourceV2ScanRelation => !scan.onlyRowWisePushdowns
+          case _ => false
+        }) {
+      None
+    } else {
+      Some(Filter(
+        PerPartitionRuntimeFilterSubquery(filterApplicationSideKey, creationSide, sizing),
+        filterApplicationSidePlan))
+    }
+  }
+
+  /**
+   * The sizing of a per-partition bloom filter of the creation side. Each of its bloom filters
+   * holds the keys of one partition key and is built in its own task. The creation side needs at
+   * least one partition key for each per-partition threshold's worth of its size. Without a row
+   * count, the per-partition expected number of items and number of bits are for a creation side
+   * within that threshold. A bigger one gets them once for each threshold's worth of its size.
+   * With an expected false positive probability, the number of bits comes from it instead. With
+   * folding on and version 3 bloom filters, each bloom filter also folds to it.
+   */
+  private def perPartitionSizing(filterCreationSide: FilterCreationSide): PerPartitionSizing = {
+    val threshold = math.max(1L,
+      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD))
+    val thresholds = ((filterCreationSide.sizeInBytes + threshold - 1) / threshold).max(1)
+    val rowCount = filterCreationSide.rowCount
+    // Only version 3 keeps its expected false positive probability in a small filter.
+    val folds = conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_FOLD_ENABLED) &&
+      conf.getConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION) == 3
+    PerPartitionSizing(
+      capped(rowCount.getOrElse(
+        thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS))),
+      Option.when(rowCount.isEmpty)(
+        capped(thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS))),
+      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP),
+      capped(thresholds),
+      folds)
+  }
+
+  private def capped(n: BigInt): Long = n.min(Long.MaxValue).longValue
 
   private def injectBloomFilter(
       filterApplicationSideKey: Expression,
@@ -60,31 +224,26 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       filterCreationSide: FilterCreationSide): LogicalPlan = {
     val filterCreationSideKey = filterCreationSide.key
     val filterCreationSidePlan = filterCreationSide.plan
-    val creationSideThreshold = if (filterCreationSide.useMaterializedThreshold) {
-      conf.runtimeFilterMaterializedCreationSideThreshold
-    } else {
-      conf.runtimeFilterCreationSideThreshold
-    }
     // Skip if the filter creation side is too big
-    if (filterCreationSide.materializedSizeInBytes
-        .getOrElse(filterCreationSidePlan.stats.sizeInBytes) > creationSideThreshold) {
+    if (filterCreationSide.sizeInBytes > filterCreationSide.sizeThreshold) {
       return filterApplicationSidePlan
     }
-    val rowCount = filterCreationSide.materializedRowCount
-      .orElse(filterCreationSidePlan.stats.rowCount)
-    val bloomFilterAgg =
-      if (rowCount.isDefined && rowCount.get.longValue > 0L) {
-        new BloomFilterAggregate(new XxHash64(Seq(filterCreationSideKey)), rowCount.get.longValue)
-      } else {
-        new BloomFilterAggregate(new XxHash64(Seq(filterCreationSideKey)))
-      }
+    val hash = new XxHash64(Seq(filterCreationSideKey))
+    val rowCount = filterCreationSide.rowCount
+    val expectedNumItems = BigInt(conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS))
+    // With an expected false positive probability, the bits are for all the expected items, even
+    // over the max number of items. The aggregate caps them at the max number of bits.
+    val bloomFilterAgg = BloomFilterAggregate.sized(hash,
+      capped(rowCount.getOrElse(expectedNumItems)),
+      Option.when(rowCount.isEmpty)(conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS)),
+      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_FPP))
 
     val alias = Alias(bloomFilterAgg.toAggregateExpression(), "bloomFilter")()
     val aggregate =
       ConstantFolding(ColumnPruning(Aggregate(Nil, Seq(alias), filterCreationSidePlan)))
-    // Runtime filters are introduced after subquery optimization, so Python UDFs in a new
-    // creation-side subquery cannot be extracted into a Python evaluation operator.
-    if (aggregate.containsPattern(PYTHON_UDF)) {
+    // Runtime filters are introduced after subquery optimization, so Python and external UDFs in
+    // a new creation-side subquery cannot be extracted into their evaluation operators.
+    if (aggregate.containsAnyPattern(PYTHON_UDF, EXTERNAL_UDF)) {
       return filterApplicationSidePlan
     }
     // The subquery evaluates the creation side again, apart from the join. A non-deterministic
@@ -239,6 +398,10 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
               useMaterializedThreshold = false))
           case _ => None
         }
+      // The bloom filter's subquery reads a DSv2 scan again, so only a scan that
+      // `isRepeatableRead` counts. A pushed limit, for example, lets the source pick other rows on
+      // a second read.
+      case scan: DataSourceV2ScanRelation if !scan.isRepeatableRead => None
       case _: LeafNode if hasHitSelectiveFilter =>
         Some(FilterCreationSide(
           targetKey,
@@ -257,18 +420,24 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
 
   private def isSimpleExpression(e: Expression): Boolean = {
     !e.containsAnyPattern(PYTHON_UDF, SCALA_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY,
-      REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE)
+      REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF)
   }
 
-  private def isProbablyShuffleJoin(left: LogicalPlan,
-      right: LogicalPlan, hint: JoinHint): Boolean = {
-    !hintToBroadcastLeft(hint) && !hintToBroadcastRight(hint) &&
-      !canBroadcastBySize(left, conf) && !canBroadcastBySize(right, conf)
+  // A broadcast hash join can build only a side that its join type allows, and a hint can rule it
+  // out. A join without equi-join keys is not a hash join, so its join type does not matter here.
+  private def isProbablyShuffleJoin(join: Join): Boolean = join match {
+    case ExtractEquiJoinKeys(_, _, _, _, _, _, _, _) =>
+      // A hinted broadcast outranks a merge hint, which outranks a size-based broadcast.
+      getBroadcastBuildSide(join, hintOnly = true, conf).isEmpty &&
+        (hintToSortMergeJoin(join.hint) || !canPlanAsBroadcastHashJoin(join, conf))
+    case Join(left, right, _, _, hint) =>
+      !hintToBroadcastLeft(hint) && !hintToBroadcastRight(hint) &&
+        !canBroadcastBySize(left, conf) && !canBroadcastBySize(right, conf)
   }
 
   private def probablyHasShuffle(plan: LogicalPlan): Boolean = {
     plan.exists {
-      case Join(left, right, _, _, hint) => isProbablyShuffleJoin(left, right, hint)
+      case join: Join => isProbablyShuffleJoin(join)
       case _: Aggregate => true
       case _: Window => true
       case _ => false
@@ -396,6 +565,14 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     case _ => Nil
   }
 
+  // `plan` without the placeholders of per-partition bloom filters, which joins below added. A
+  // creation side leaves them out. A copy there would count as a second one, and the original would
+  // get no storage filter.
+  private def withoutPerPartitionRuntimeFilters(plan: LogicalPlan): LogicalPlan =
+    plan.transformUpWithPruning(_.containsPattern(PER_PARTITION_RUNTIME_FILTER_SUBQUERY)) {
+      case WithPlaceholders(conjuncts, _, child) => withoutPlaceholders(conjuncts, child)
+    }
+
   // `plan` without the DPP filters on top of it that `drop` picks, by default all of them.
   private def withoutDppFilters(
       plan: LogicalPlan,
@@ -425,8 +602,10 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   // plan it reads must give the same rows again (SPARK-60808). So it must read no CTE, whose
   // reference hides the determinism of its plan, a cache only if Spark can tell that scanning it
   // again gives the same rows, and a V2 scan only if every operation pushed into it works on each
-  // row by itself. A pushed limit or top-N, for example, lets the source pick other rows on a
-  // second read. It must not read a file metadata column either, such as
+  // row by itself. That is stricter than `extract`, which also takes a scan with a pushed aggregate
+  // or join, or the target read of a copy-on-write operation, when it `isRepeatableRead`. Such a
+  // scan gives no bloom filter for a key whose DPP filters are all dropped. The plan must not read
+  // a file metadata column either, such as
   // `_metadata.file_block_start`, which depends on how the scan splits its files. The subquery can
   // split them differently. Its filters, and the projections that the key and the filters need,
   // must pass `cannotFail`, which takes only expressions that are deterministic in the subquery
@@ -476,8 +655,27 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     }
   }
 
+  // Whether `plan` already holds a placeholder of a per-partition bloom filter of `key`. That can
+  // be one an earlier optimizer pass kept, as when the recursion of a recursive CTE is optimized
+  // again. A placeholder holds the key as pushdown left it, rewritten through the aliases it
+  // passed. So the keys are compared by the scan column they come from.
+  private def hasPerPartitionRuntimeFilter(plan: LogicalPlan, key: Expression): Boolean = {
+    def columnOf(k: Expression, below: LogicalPlan): Option[Expression] =
+      findExpressionAndTrackLineageDown(k, below).map(_._1)
+    lazy val column = columnOf(key, plan)
+    def isKey(k: Expression, below: LogicalPlan): Boolean =
+      columnOf(k, below).exists(c => column.exists(_.semanticEquals(c)))
+    plan.exists {
+      case WithPlaceholders(_, placeholders, child) => placeholders.exists(p => isKey(p.key, child))
+      case _ => false
+    }
+  }
+
   private def tryInjectRuntimeFilter(plan: LogicalPlan): LogicalPlan = {
     var filterCounter = 0
+    // Per-partition bloom filters count apart, under a limit of the same value. So one that is
+    // dropped later uses up no place that a bloom filter of a whole creation side could take.
+    var perPartitionCounter = 0
     val numFilterThreshold = conf.getConf(SQLConf.RUNTIME_FILTER_NUMBER_THRESHOLD)
     // A key with a DPP filter gets no bloom filter, unless physical planning drops that filter. It
     // drops an `onlyInBroadcast` DPP filter when no broadcast join broadcasts a plan that the
@@ -528,7 +726,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       }
     }
     plan transformUp {
-      case join @ ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, _, _, left, right, hint) =>
+      case join @ ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, _, _, left, right, _) =>
         var newLeft = left
         var newRight = right
         leftKeys.lazyZip(rightKeys).foreach((l, r) => {
@@ -538,8 +736,6 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
           // 2. There is no DPP filter on the key that physical planning may keep
           if (filterCounter < numFilterThreshold &&
             isSimpleExpression(l) && isSimpleExpression(r) && !keyDpps.exists(isKept)) {
-            val oldLeft = newLeft
-            val oldRight = newRight
             // The creation side for a bloom filter on `key` of `side`. It leaves out the key's own
             // DPP filters, which physical planning drops. An expression such as a UDF or a `LIKE`
             // in their build plan would also stop the search for the creation side, since
@@ -555,32 +751,71 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
                 other: LogicalPlan,
                 otherKey: Expression): Option[FilterCreationSide] =
               extractBeneficialFilterCreatePlan(
-                side, withoutDppFilters(other, keyDpps.contains), key, otherKey).filter { c =>
+                side, withoutPerPartitionRuntimeFilters(withoutDppFilters(other, keyDpps.contains)),
+                key, otherKey).filter { c =>
                 keyDpps.isEmpty || (UnsafeRowUtils.isBinaryStable(key.dataType) &&
                   canPushDown(key, side) && canEvaluateAgain(c))
               }
+            // `injectFilter` on `key` of `plan`, with its filters counted under the number
+            // threshold.
+            def inject(
+                key: Expression,
+                plan: LogicalPlan,
+                c: FilterCreationSide,
+                perPartition: Boolean): Option[LogicalPlan] = {
+              val injected = if (perPartition && perPartitionCounter >= numFilterThreshold) {
+                None
+              } else {
+                injectFilter(key, plan, c, perPartition)
+              }
+              if (injected.isDefined) {
+                if (perPartition) perPartitionCounter += 1 else filterCounter += 1
+              }
+              injected
+            }
             // Check if:
             // 1. The current join type supports prune the left side with runtime filter
             // 2. The current join is a shuffle join or a broadcast join that
             //    has a shuffle below it
             // 3. There is no bloom filter on the left key yet
-            val hasShuffle = isProbablyShuffleJoin(left, right, hint)
-            if (canPruneLeft(joinType) && (hasShuffle || probablyHasShuffle(left)) &&
-              !hasBloomFilter(newLeft, l)) {
-              creationSide(left, l, right, r).foreach(c => newLeft = injectFilter(l, newLeft, c))
+            val hasShuffle = isProbablyShuffleJoin(join)
+            lazy val leftCreationSide = if (canPruneLeft(joinType) &&
+                (hasShuffle || probablyHasShuffle(left)) && !hasBloomFilter(newLeft, l)) {
+              creationSide(left, l, right, r)
+            } else {
+              None
             }
-            // Did we actually inject on the left? If not, try on the right
             // Check if:
             // 1. The current join type supports prune the right side with runtime filter
             // 2. The current join is a shuffle join or a broadcast join that
             //    has a shuffle below it
             // 3. There is no bloom filter on the right key yet
-            if (newLeft.fastEquals(oldLeft) && canPruneRight(joinType) &&
-              (hasShuffle || probablyHasShuffle(right)) && !hasBloomFilter(newRight, r)) {
-              creationSide(right, r, left, l).foreach(c => newRight = injectFilter(r, newRight, c))
+            lazy val rightCreationSide = if (canPruneRight(joinType) &&
+                (hasShuffle || probablyHasShuffle(right)) && !hasBloomFilter(newRight, r)) {
+              creationSide(right, r, left, l)
+            } else {
+              None
             }
-            if (!newLeft.fastEquals(oldLeft) || !newRight.fastEquals(oldRight)) {
-              filterCounter = filterCounter + 1
+            // Did we actually inject on the left? If not, try on the right. Whether either side
+            // got a filter.
+            def injectOnOneSide(perPartition: Boolean): Boolean =
+              leftCreationSide.flatMap(inject(l, newLeft, _, perPartition)) match {
+                case Some(injected) =>
+                  newLeft = injected
+                  true
+                case None =>
+                  rightCreationSide.flatMap(inject(r, newRight, _, perPartition)) match {
+                    case Some(injected) =>
+                      newRight = injected
+                      true
+                    case None => false
+                  }
+              }
+            // Bloom filters of the whole creation side come first. Only a pair of keys that gets
+            // none on either side can get a per-partition one. So a per-partition bloom filter
+            // never reads one side again where a bloom filter reads the other side again.
+            if (!injectOnOneSide(perPartition = false)) {
+              injectOnOneSide(perPartition = true)
             }
           }
         })

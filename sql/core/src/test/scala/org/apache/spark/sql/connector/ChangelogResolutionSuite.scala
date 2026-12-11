@@ -30,16 +30,19 @@ import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.ChangelogRange
 import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference, Transform}
 import org.apache.spark.sql.connector.read.ScanBuilder
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation, V2TableRefreshUtil}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ArrayType, IntegerType, LongType, MapType, StringType, StructField, StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Tests for the CDC (Change Data Capture) analyzer resolution path:
  * RelationChanges -> resolveChangelog -> DataSourceV2Relation(ChangelogTable).
  */
+@DataSourceV2Test
 class ChangelogResolutionSuite extends SharedSparkSession {
 
   private val cdcCatalogName = "cdc_catalog"
@@ -71,6 +74,7 @@ class ChangelogResolutionSuite extends SharedSparkSession {
     super.beforeEach()
     cdcCatalog.changelogKeys = None
     cdcCatalog.rejectCurrentTableLoads = false
+    cdcCatalog.reportsChangelogIds = true
     cdcCatalog.clearChangeRows(ident)
     cdcCatalog.setChangelogProperties(ident, ChangelogProperties())
     val catalog = spark.sessionState.catalogManager.catalog(cdcCatalogName).asTableCatalog
@@ -162,6 +166,135 @@ class ChangelogResolutionSuite extends SharedSparkSession {
     assert(colNames.contains("_change_type"))
     assert(colNames.contains("_commit_version"))
     assert(colNames.contains("_commit_timestamp"))
+  }
+
+  test("CHANGES metadata columns are available internally but not user-queryable") {
+    val ident = Identifier.of(Array.empty, "test_table")
+    val catalog = spark.sessionState.catalogManager
+      .catalog(cdcCatalogName)
+      .asInstanceOf[InMemoryChangelogCatalog]
+    val metadataColumn = new MetadataColumn {
+      override def name(): String = "_metadata"
+      override def dataType(): StructType = new StructType()
+        .add("row_id", LongType, nullable = false)
+      override def isNullable(): Boolean = false
+    }
+    catalog.setChangelogProperties(ident, ChangelogProperties(
+      containsCarryoverRows = true,
+      containsIntermediateChanges = true,
+      rowIdPaths = Seq(Seq("_metadata", "row_id")),
+      rowVersionName = Some("_commit_version"),
+      metadataColumns = Seq(metadataColumn)))
+
+    val changes =
+      s"$cdcCatalogName.test_table CHANGES FROM VERSION 1 TO VERSION 5"
+    val starSchema = sql(s"SELECT * FROM $changes").schema
+    assert(!starSchema.fieldNames.contains("_metadata"))
+
+    Seq(false, true).foreach { computeUpdates =>
+      val netChanges = spark.read
+        .option("startingVersion", "1")
+        .option("endingVersion", "5")
+        .option("deduplicationMode", "netChanges")
+        .option("computeUpdates", computeUpdates.toString)
+        .changes(s"$cdcCatalogName.test_table")
+      assert(netChanges.schema == starSchema)
+    }
+
+    def assertMetadataUnavailable(query: => Unit): Unit = {
+      val error = intercept[AnalysisException](query)
+      assert(error.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+      assert(error.getMessageParameters.get("objectName").contains("_metadata"))
+    }
+
+    assertMetadataUnavailable {
+      sql(s"SELECT _metadata.row_id FROM $changes").schema
+    }
+    val changesDf = spark.read
+      .option("startingVersion", "1")
+      .option("endingVersion", "5")
+      .changes(s"$cdcCatalogName.test_table")
+    checkError(
+      intercept[AnalysisException] {
+        changesDf.select(changesDf.metadataColumn("_metadata").getField("row_id")).schema
+      },
+      condition = "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+      parameters = Map("objectName" -> "`_metadata`"))
+    Seq(
+      s"SELECT * FROM $changes WHERE _metadata.row_id = 1",
+      s"SELECT * FROM $changes ORDER BY _metadata.row_id",
+      s"SELECT (SELECT max(_metadata.row_id) FROM $changes)",
+      s"SELECT 1 WHERE EXISTS (SELECT _metadata.row_id FROM $changes)",
+      s"SELECT 1L WHERE 1L IN (SELECT _metadata.row_id FROM $changes)").foreach { query =>
+      assertMetadataUnavailable { sql(query).schema }
+    }
+  }
+
+  for {
+    streaming <- Seq(false, true)
+    mode <- Seq("none", "dropCarryovers", "netChanges")
+  } {
+    test(s"changelog output boundary: streaming=$streaming, mode=$mode") {
+      val metadataColumn = new MetadataColumn {
+        override def name(): String = "_metadata"
+        override def dataType(): StructType = new StructType()
+          .add("row_id", LongType, nullable = false)
+        override def isNullable(): Boolean = false
+      }
+      cdcCatalog.setChangelogProperties(ident, ChangelogProperties(
+        containsCarryoverRows = true,
+        containsIntermediateChanges = true,
+        rowIdPaths = Seq(Seq("_metadata", "row_id")),
+        rowVersionName = Some("_commit_version"),
+        metadataColumns = Seq(metadataColumn)))
+      val changes = if (streaming) {
+        spark.readStream.option("deduplicationMode", mode)
+          .changes(s"$cdcCatalogName.test_table")
+      } else {
+        spark.read.option("startingVersion", "1").option("endingVersion", "5")
+          .option("deduplicationMode", mode).changes(s"$cdcCatalogName.test_table")
+      }
+      assert(changes.schema.fieldNames.toSeq ==
+        Seq("id", "data", "_change_type", "_commit_version", "_commit_timestamp"))
+      assert(changes.queryExecution.analyzed.metadataOutput.isEmpty)
+      assert(changes.alias("c").select("c.id").schema.fieldNames.toSeq == Seq("id"))
+      if (!streaming) {
+        val joined = changes.alias("left").join(changes.alias("right"), Seq("id"))
+        assert(!joined.schema.fieldNames.exists(_.startsWith("_metadata")))
+      }
+      val error = intercept[AnalysisException] {
+        changes.select(changes.metadataColumn("_metadata")).schema
+      }
+      checkError(
+        error,
+        condition = "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+        parameters = Map("objectName" -> "`_metadata`"))
+    }
+  }
+
+  test("streaming netChanges preserves internal changelog row identity") {
+    val metadataColumn = new MetadataColumn {
+      override def name(): String = "_metadata"
+      override def dataType(): StructType = new StructType()
+        .add("row_id", LongType, nullable = false)
+      override def isNullable(): Boolean = false
+    }
+    cdcCatalog.setChangelogProperties(ident, ChangelogProperties(
+      containsCarryoverRows = true,
+      containsIntermediateChanges = true,
+      representsUpdateAsDeleteAndInsert = true,
+      rowIdPaths = Seq(Seq("_metadata", "row_id"), Seq("id")),
+      rowVersionName = Some("_commit_version"),
+      metadataColumns = Seq(metadataColumn)))
+    val expectedSchema = sql(
+      s"SELECT * FROM $cdcCatalogName.test_table CHANGES FROM VERSION 1 TO VERSION 5").schema
+    Seq(false, true).foreach { computeUpdates =>
+      val changes = spark.readStream
+        .option("deduplicationMode", "netChanges")
+        .option("computeUpdates", computeUpdates.toString)
+        .changes(s"$cdcCatalogName.test_table")
+      assert(changes.schema == expectedSchema)
+    }
   }
 
   test("DataStreamReader - changes() rejects user-specified schema") {
@@ -505,16 +638,103 @@ class ChangelogResolutionSuite extends SharedSparkSession {
       Dataset.ofRows(spark, refreshed).select("id"), expected, checkToRDD = false)
   }
 
-  test("versioned-only refresh leaves an unversioned changelog captured") {
+  test("versioned-only refresh reloads an open-ended changelog") {
     val cat = cdcCatalog
     val analyzed = spark.read.option("startingVersion", "1")
       .changes(s"$cdcCatalogName.test_table").queryExecution.analyzed
     cat.resetLoadChangelogCalls()
     cat.resetLoadTableCalls()
-    val refreshed = V2TableRefreshUtil.refresh(spark, analyzed, versionedOnly = true)
-    assert(refreshed.fastEquals(analyzed))
-    assert(cat.loadChangelogCalls.isEmpty)
+    V2TableRefreshUtil.refresh(spark, analyzed, versionedOnly = true)
+    assert(cat.loadChangelogCalls.size == 1)
     assert(cat.loadTableCalls.isEmpty)
+  }
+
+  private def recreateTestTable(): Unit = {
+    val cat = cdcCatalog
+    cat.dropTable(ident)
+    cat.createTable(
+      ident,
+      Array(Column.create("id", LongType), Column.create("data", StringType)),
+      Array.empty[Transform],
+      Collections.emptyMap[String, String]())
+  }
+
+  test("CDC refresh rejects the changelog of a dropped and recreated table") {
+    val cat = cdcCatalog
+    val tableName = s"$cdcCatalogName.test_table"
+    cat.addChangeRows(ident, Seq(changeRow(1L, 1L)))
+    val df = spark.read.option("startingVersion", "1").changes(tableName)
+    val analyzed = df.queryExecution.analyzed
+    val capturedId = cat.loadTable(ident).id
+    val captured = analyzed.collectFirst { case r: DataSourceV2Relation => r.table }.get
+    assert(captured.id == capturedId)
+
+    recreateTestTable()
+    val currentId = cat.loadTable(ident).id
+    assert(currentId != capturedId)
+    val expectedParameters = Map(
+      "tableName" -> s"`$cdcCatalogName`.`test_table`",
+      "capturedTableId" -> capturedId,
+      "currentTableId" -> currentId)
+    Seq(false, true).foreach { versionedOnly =>
+      checkError(
+        intercept[AnalysisException] {
+          V2TableRefreshUtil.refresh(spark, analyzed, versionedOnly)
+        },
+        condition = "INCOMPATIBLE_TABLE_CHANGE_AFTER_ANALYSIS.TABLE_ID_MISMATCH",
+        parameters = expectedParameters)
+    }
+    // The query execution of an action refreshes the changelog in the same way.
+    checkError(
+      intercept[AnalysisException] { df.collect() },
+      condition = "INCOMPATIBLE_TABLE_CHANGE_AFTER_ANALYSIS.TABLE_ID_MISMATCH",
+      parameters = expectedParameters)
+  }
+
+  test("CDC refresh skips the table ID check when the changelog has no ID") {
+    val cat = cdcCatalog
+    cat.reportsChangelogIds = false
+    cat.addChangeRows(ident, Seq(changeRow(1L, 1L)))
+    val analyzed = spark.read.option("startingVersion", "1")
+      .changes(s"$cdcCatalogName.test_table").queryExecution.analyzed
+    assert(analyzed.collectFirst { case r: DataSourceV2Relation => r.table.id }.contains(null))
+
+    recreateTestTable()
+    val refreshed = V2TableRefreshUtil.refresh(spark, analyzed, versionedOnly = true)
+    QueryTest.checkAnswer(
+      Dataset.ofRows(spark, refreshed).select("id"), Seq(Row(1L)), checkToRDD = false)
+  }
+
+  test("Dataset cache of an open-ended changelog hits after the changelog is reloaded") {
+    val cat = cdcCatalog
+    cat.addChangeRows(ident, Seq(changeRow(1L, 1L)))
+    val cacheManager = spark.sharedState.cacheManager
+    def usesCache(df: Dataset[_]): Boolean = {
+      df.queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation])
+    }
+    try {
+      val changes = spark.read.option("startingVersion", "1")
+        .changes(s"$cdcCatalogName.test_table")
+      changes.cache()
+      checkAnswer(changes.select("id"), Seq(Row(1L)))
+      assert(cacheManager.numCachedEntries == 1)
+
+      // Each query execution loads the open-ended changelog again. The reloaded changelog
+      // reads the same data and is equal to the cached one, so the cached data is used.
+      cat.resetLoadChangelogCalls()
+      val derived = changes.filter("id > 0").select("id")
+      assert(usesCache(derived))
+      assert(cat.loadChangelogCalls.size == 1)
+      checkAnswer(derived, Seq(Row(1L)))
+
+      // New changes make the reloaded changelog different, so the stale cache is not used.
+      cat.addChangeRows(ident, Seq(changeRow(2L, 2L)))
+      val afterChange = changes.filter("id > 0").select("id")
+      assert(!usesCache(afterChange))
+      checkAnswer(afterChange, Seq(Row(1L), Row(2L)))
+    } finally {
+      spark.catalog.clearCache()
+    }
   }
 
   test("CDC refresh uses CDC state keys and validates the captured schema") {

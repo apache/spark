@@ -49,6 +49,15 @@ class FileSourceOptions(
   val ignoreCorruptFiles: Boolean = parameters.get(IGNORE_CORRUPT_FILES).map(_.toBoolean)
     .getOrElse(SQLConf.get.ignoreCorruptFiles)
 
+  /**
+   * Whether [[ignoreCorruptFiles]] also skips the rest of a file whose read raises a
+   * `SparkUpgradeException`. Resolved at construction, on the driver, so the value travels with
+   * the scan to its tasks like [[ignoreCorruptFiles]], even for a job that does not propagate the
+   * session's SQL confs, such as an action on `Dataset.rdd`.
+   */
+  val ignoreCorruptFilesSkipsUpgradeErrors: Boolean =
+    SQLConf.get.getConf(SQLConf.LEGACY_IGNORE_CORRUPT_FILES_SKIPS_UPGRADE_ERRORS)
+
   val ignoreMissingFiles: Boolean = parameters.get(IGNORE_MISSING_FILES).map(_.toBoolean)
     .getOrElse(SQLConf.get.ignoreMissingFiles)
 
@@ -58,10 +67,10 @@ class FileSourceOptions(
   def hasStrictFileReads: Boolean = !ignoreCorruptFiles && !ignoreMissingFiles
 
   /**
-   * Whether the data source may read tar archives (.tar/.tar.gz/.tgz) by streaming their entries.
+   * Whether the data source may read tar/zip/7z archives by streaming their entries.
    * Gated by [[SQLConf.ARCHIVE_FORMAT_READER_ENABLED]] and resolved at construction (on the driver,
    * where SQLConf is instantiated) so the value is stable once the options are serialized to
-   * executors. Only the CSV data source currently honors this.
+   * executors. Only V1 file sources honor this; DSv2 file scans cannot read archives.
    */
   val archiveFormatEnabled: Boolean = SQLConf.get.getConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED)
 

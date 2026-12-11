@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, BloomFilterMightContain, Descending, DynamicPruningExpression, ExprId, Literal, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, Inner, JoinType, LeftAnti, LeftSemi, LeftSingle, RightOuter}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.plans.physical
 import org.apache.spark.sql.catalyst.plans.physical.{HASH_ROUTING, KeyedPartitioning, PartitioningCollection, REPLICATED_FOR_JOIN, ROUTING_LOST, SPLIT_FOR_JOIN}
 import org.apache.spark.sql.connector.catalog.{BufferedRows, Column, Identifier, InMemoryBaseTable, InMemoryCatalog, InMemoryCatalystRuntimeFilterCatalog, InMemoryTable, InMemoryTableCatalog, InMemoryWithV2FilterCatalog}
@@ -38,35 +39,26 @@ import org.apache.spark.sql.connector.expressions._
 import org.apache.spark.sql.connector.expressions.Expressions._
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, Scan, ScanBuilder, SupportsReportOrdering, SupportsReportPartitioning}
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning, Partitioning}
-import org.apache.spark.sql.execution.{
-  ExtendedMode,
-  FormattedMode,
-  InputAdapter,
-  InSubqueryExec,
-  LocalTableScanExec,
-  ProjectExec,
-  RDDScanExec,
-  SimpleMode,
-  SortExec,
-  SparkPlan,
-  SubqueryExec,
-  UnionExec,
-  WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, ExtendedMode, FormattedMode, InputAdapter,
+  InSubqueryExec, LocalTableScanExec, ProjectExec, RDDScanExec, SimpleMode, SortExec, SparkPlan,
+  SparkStrategy, SubqueryExec, UnionExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, ResultQueryStageExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, SortAggregateExec}
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, GroupPartitionsExec, PlannedScan}
-import org.apache.spark.sql.execution.exchange.{EnsureRequirements, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, ValidateRequirements}
+import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, GroupPartitionsExec}
+import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, EnsureRequirements, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, ValidateRequirements}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.execution.metric.SQLMetricsTestUtils
 import org.apache.spark.sql.execution.ui.SparkPlanGraphNode
 import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitExec, WindowGroupLimitMode}
-import org.apache.spark.sql.functions.{col, max}
+import org.apache.spark.sql.expressions.Window
+import org.apache.spark.sql.functions.{col, count, lit, max, row_number}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.tags.ExtendedSQLTest
+import org.apache.spark.tags.DataSourceV2Test
 
 abstract class KeyGroupedPartitioningSuiteBase extends DistributionAndOrderingSuiteBase {
 
@@ -120,6 +112,16 @@ abstract class KeyGroupedPartitioningSuiteBase extends DistributionAndOrderingSu
 
   protected def collectScans(plan: SparkPlan): Seq[BatchScanExec] = {
     collect(plan) { case s: BatchScanExec => s }
+  }
+
+  /** The nodes of the whole-stage codegen stages of `plan`, down to their inputs. */
+  protected def codegenStageNodes(plan: SparkPlan): Seq[SparkPlan] = {
+    def inStage(plan: SparkPlan): Seq[SparkPlan] = plan match {
+      case _: InputAdapter => Nil
+      case _ => plan +: plan.children.flatMap(inStage)
+    }
+    collect(plan) { case stage: WholeStageCodegenExec => stage }
+      .flatMap(stage => inStage(stage.child))
   }
 
 }
@@ -661,7 +663,7 @@ trait KeyGroupedPartitioningRuntimeFilterTests extends KeyGroupedPartitioningSui
   }
 }
 
-@ExtendedSQLTest
+@DataSourceV2Test
 class KeyGroupedPartitioningSuite
   extends KeyGroupedPartitioningSuiteBase with ExplainSuiteHelper with SQLMetricsTestUtils {
   private val functions = Seq(
@@ -672,6 +674,7 @@ class KeyGroupedPartitioningSuite
 
   override def sparkConf: SparkConf = super.sparkConf
     .set(V2_BUCKETING_ENABLED, true)
+    .set(SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key, "true")
     .set(AUTO_BROADCASTJOIN_THRESHOLD, -1L)
 
   before {
@@ -696,6 +699,78 @@ class KeyGroupedPartitioningSuite
     Column.create("data", StringType),
     Column.create("ts", TimestampType))
 
+  /** Every exchange of the executed plan, whose query stages hold the ones AQE created. */
+  private def allExchanges(plan: SparkPlan): Seq[ShuffleExchangeExec] =
+    collect(plan) { case shuffle: ShuffleExchangeExec => shuffle }
+
+  /**
+   * Whether every node of the plan answers its children's requirements. An adaptive plan is a
+   * leaf over the plan it settled on, so it has to be judged through `finalPhysicalPlan`.
+   */
+  private def satisfiesRequirements(plan: SparkPlan): Boolean = plan match {
+    case adaptive: AdaptiveSparkPlanExec =>
+      ValidateRequirements.validate(adaptive.finalPhysicalPlan)
+    case other => ValidateRequirements.validate(other)
+  }
+
+  /** An adapter in the executed plan, which hides the node below it. */
+  private def unwrap(plan: SparkPlan): SparkPlan = plan match {
+    case shell: WholeStageCodegenExec => unwrap(shell.child)
+    case adapter: InputAdapter => unwrap(adapter.child)
+    case columnar: ColumnarToRowExec => unwrap(columnar.child)
+    case other => other
+  }
+
+  /**
+   * The exchanges by kind: keyed, hash laid out by the planner or the rule, and hash repartitions
+   * the user asked for.
+   */
+  private def exchangeKinds(plan: SparkPlan): (Int, Int, Int) = {
+    val exchanges = allExchanges(plan)
+    (
+      exchanges.count(_.outputPartitioning.isInstanceOf[physical.KeyedPartitioning]),
+      exchanges.count { exchange =>
+        exchange.outputPartitioning.isInstanceOf[physical.HashPartitioning] &&
+          exchange.shuffleOrigin == ENSURE_REQUIREMENTS
+      },
+      exchanges.count { exchange =>
+        exchange.outputPartitioning.isInstanceOf[physical.HashPartitioning] &&
+          exchange.shuffleOrigin != ENSURE_REQUIREMENTS
+      })
+  }
+
+  /** The exchanges this rewrite moves: those directly over a union. */
+  private def exchangesOverUnion(plan: SparkPlan): Seq[ShuffleExchangeExec] =
+    collect(plan) {
+      case shuffle: ShuffleExchangeExec
+          if unwrap(shuffle.child).isInstanceOf[UnionExec] => shuffle
+    }
+
+  private def hasGroupedUnion(plan: SparkPlan): Boolean =
+    collect(plan) {
+      case group: GroupPartitionsExec
+          if unwrap(group.child).isInstanceOf[UnionExec] => group
+    }.nonEmpty
+
+  /**
+   * The configuration the keyed push-down and its replays need: V2 bucketing shuffles on,
+   * coalescing off so a kept keyed scan survives, shuffled joins, the rule on, the keyed
+   * permission (off by default) on, and the partial replay on.
+   */
+  private def withReplay(f: => Unit): Unit = withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+      SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+      SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+      SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+      SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+      SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "true",
+      SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_PARTIAL_REPLAY_ENABLED.key -> "true",
+      SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_KEEP_NON_COALESCIBLE_BRANCHES_ENABLED.key ->
+        "true")(f)
+
   private val columns2: Array[Column] = Array(
       Column.create("store_id", IntegerType),
       Column.create("dept_id", IntegerType),
@@ -718,6 +793,1109 @@ class KeyGroupedPartitioningSuite
         catalog.dropFunction(id)
         oldFn.foreach(catalog.createFunction(id, _))
       }
+    }
+  }
+
+  test("SPARK-61785: regroup V2 union domains instead of shuffling all rows") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true") {
+      createTable("keyed_left", columns, Array(Expressions.identity("id")))
+      createTable("keyed_right", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.keyed_left VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (1, 'b', timestamp'2022-01-02'), " +
+        "(2, 'c', timestamp'2022-01-03')")
+      sql("INSERT INTO testcat.ns.keyed_right VALUES " +
+        "(1, 'd', timestamp'2022-01-04'), (2, 'e', timestamp'2022-01-05')")
+      val previous = spark.experimental.extraStrategies
+      // Reach the rule with the exchange in place: the stock planner groups this all-keyed union
+      // before the rule sees it, so no exchange is left to push down. An extension can introduce
+      // such an exchange as well, which this strategy stands in for.
+      spark.experimental.extraStrategies = Seq(new SparkStrategy {
+        override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
+          case union: org.apache.spark.sql.catalyst.plans.logical.Union =>
+            val child = UnionExec(union.children.map(planLater))
+            Seq(ShuffleExchangeExec(physical.HashPartitioning(Seq(union.output.head), 2),
+              child, org.apache.spark.sql.execution.exchange.ENSURE_REQUIREMENTS))
+          case _ => Nil
+        }
+      }) ++ previous
+      try {
+        Seq(false, true).foreach { enabled =>
+          withSQLConf(SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key ->
+              enabled.toString) {
+            val df = sql("SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn " +
+              "FROM (SELECT id, data FROM testcat.ns.keyed_left UNION ALL " +
+              "SELECT id, data FROM testcat.ns.keyed_right)")
+            checkAnswer(df, Seq(Row(1, "a", 1), Row(1, "b", 2), Row(1, "d", 3),
+              Row(2, "c", 1), Row(2, "e", 2)))
+            val plan = df.queryExecution.executedPlan
+            assert(satisfiesRequirements(plan))
+            // The exchange only survives while the keyed permission is off.
+            assert(allExchanges(plan).size === (if (enabled) { 0 } else { 1 }),
+              s"unexpected shuffles:\n$plan")
+            if (enabled) {
+              assert(hasGroupedUnion(plan), s"expected a grouped union:\n$plan")
+              assert(exchangesOverUnion(plan).isEmpty,
+                s"the union's scans keep their layouts:\n$plan")
+              val union = collect(plan) { case u: UnionExec => u }.head
+              assert(union.children.forall(!_.exists(_.isInstanceOf[ShuffleExchangeExec])),
+                s"the union's scans keep their layouts:\n$plan")
+              assert(union.outputPartitioning.isInstanceOf[physical.KeyedPartitioning],
+                s"expected a keyed layout:\n$plan")
+            } else {
+              assert(exchangesOverUnion(plan).size === 1,
+                s"expected the union to be shuffled:\n$plan")
+            }
+          }
+        }
+      } finally {
+        spark.experimental.extraStrategies = previous
+      }
+    }
+  }
+
+  test("SPARK-61785: lay a union's other children out on a V2 keyed domain") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true") {
+      createTable("keyed_domain", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.keyed_domain VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (2, 'c', timestamp'2022-01-03')")
+      Seq(false, true).foreach { enabled =>
+        withSQLConf(SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key ->
+            enabled.toString) {
+          // A union over a keyed table and a scan with no layout of its own: the planner puts the
+          // requirement exchange above the union, and the rule keeps the keyed leg and lays the
+          // other one out on its domain. The value side has a key (3) the domain does not
+          // declare, which the grouped union routes by hash and keeps whole.
+          val df = sql("SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn " +
+            "FROM (SELECT id, data FROM testcat.ns.keyed_domain UNION ALL " +
+            "SELECT * FROM VALUES (1, 'b'), (3, 'f'), (3, 'g') AS v(id, data))")
+          checkAnswer(df, Seq(Row(1, "a", 1), Row(1, "b", 2), Row(2, "c", 1), Row(3, "f", 1),
+            Row(3, "g", 2)))
+          val plan = df.queryExecution.executedPlan
+          assert(satisfiesRequirements(plan))
+          // The keyed scan keeps its partitions and the leg without a layout is laid out on its
+          // domain, so the only shuffle is that leg's.
+          assert(allExchanges(plan).size === 1, s"expected one shuffle:\n$plan")
+          if (enabled) {
+            assert(hasGroupedUnion(plan), s"expected a grouped union:\n$plan")
+            val union = collect(plan) { case u: UnionExec => u }.head
+            assert(union.children.head.exists(_.isInstanceOf[BatchScanExec]),
+              s"expected the keyed scan to keep its layout:\n$plan")
+            assert(collect(union.children(1)) {
+              case shuffle: ShuffleExchangeExec => shuffle
+            }.nonEmpty, s"expected the other leg to be laid out:\n$plan")
+            assert(union.outputPartitioning.isInstanceOf[physical.KeyedPartitioning],
+              s"expected a keyed layout:\n$plan")
+          } else {
+            assert(exchangesOverUnion(plan).size === 1,
+              s"expected the union to be shuffled:\n$plan")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-61785: keep a leg whose layout the planner marked as hash-routed") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_KEEP_JOIN_BRANCHES_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_KEEP_NON_COALESCIBLE_BRANCHES_ENABLED.key ->
+          "true") {
+      createTable("marked_left", columns, Array(Expressions.identity("id")))
+      createTable("marked_right", columns, Array(Expressions.bucket(2, "id")))
+      sql("INSERT INTO testcat.ns.marked_left VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (2, 'c', timestamp'2022-01-02')")
+      sql("INSERT INTO testcat.ns.marked_right VALUES " +
+        "(1, 'b', timestamp'2022-01-03'), (2, 'd', timestamp'2022-01-04'), " +
+        "(3, 'e', timestamp'2022-01-05')")
+      // The planner lays the right side's bucket(2, id) layout out on the left side's
+      // identity(id) domain {1, 2}, which marks the laid-out layout: rows of a key the domain
+      // does not declare, such as key 3, were routed by hash. A right outer join reports its
+      // right side, so the union's join leg carries the marker, and the rule keeps it beside an
+      // unmarked scan on the same domain.
+      val df = sql("SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn " +
+        "FROM (SELECT id, data FROM testcat.ns.marked_left UNION ALL " +
+        "SELECT b.id, b.data FROM testcat.ns.marked_left a " +
+        "RIGHT OUTER JOIN testcat.ns.marked_right b ON a.id = b.id UNION ALL " +
+        "SELECT * FROM VALUES (1, 'z') AS v(id, data))")
+      checkAnswer(df, Seq(Row(1, "a", 1), Row(1, "b", 2), Row(1, "z", 3), Row(2, "c", 1),
+        Row(2, "d", 2), Row(3, "e", 1)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan))
+      val union = collect(plan) { case u: UnionExec => u }.head
+      assert(union.children.head.exists(_.isInstanceOf[BatchScanExec]),
+        s"the scan keeps its layout:\n$plan")
+      union.children(1).outputPartitioning match {
+        case keyed: physical.KeyedPartitioning =>
+          assert(keyed.mayContainUnknownPartitionKeys && keyed.unknownKeysRouted,
+            s"expected a hash-routed marked leg:\n$plan")
+        case other => fail(s"expected a keyed join leg, got $other:\n$plan")
+      }
+      assert(collect(union.children(1)) { case s: ShuffleExchangeExec => s }.size === 1,
+        s"the leg keeps its layout, so only the join's own side shuffles:\n$plan")
+      // The join's own alignment and the values leg take one shuffle each; the exchange the
+      // planner put above the union is gone.
+      assert(allExchanges(plan).size === 2, s"expected two shuffles:\n$plan")
+      assert(exchangesOverUnion(plan).isEmpty, s"the target is pushed down:\n$plan")
+      assert(hasGroupedUnion(plan), s"expected a grouped union:\n$plan")
+    }
+  }
+
+  test("SPARK-61785: one pass keeps a keyed site beside a hash site") {
+    withReplay {
+      createTable("one_pass_keyed", columns, Array(Expressions.identity("id")))
+      createTable("one_pass_plain", columns, Array.empty[Transform])
+      sql("INSERT INTO testcat.ns.one_pass_keyed VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (2, 'c', timestamp'2022-01-02')")
+      sql("INSERT INTO testcat.ns.one_pass_plain VALUES " +
+        "(1, 'b', timestamp'2022-01-03'), (2, 'd', timestamp'2022-01-04')")
+      // Two independent sites: the first keeps its keyed scan, the second keeps a repartition
+      // and lays its values leg out on that layout.
+      val query =
+        """SELECT id, data, rn FROM (
+          |  SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |    SELECT id, data FROM testcat.ns.one_pass_keyed
+          |    UNION ALL SELECT * FROM VALUES (1, 'v') AS v(id, data))
+          |  UNION ALL
+          |  SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |    SELECT /*+ REPARTITION(2, id) */ id, data FROM testcat.ns.one_pass_plain
+          |    UNION ALL SELECT * FROM VALUES (2, 'w') AS w(id, data))
+          |)""".stripMargin
+      val expected = Seq(Row(1, "a", 1), Row(1, "v", 2), Row(2, "c", 1), Row(1, "b", 1),
+        Row(2, "d", 1), Row(2, "w", 2))
+      def check(plan: SparkPlan): Unit = {
+        assert(satisfiesRequirements(plan), s"invalid plan:\n$plan")
+        // The keyed site lays its values leg out; the hash site keeps its repartition and lays
+        // the other leg out.
+        assert(exchangeKinds(plan) === (1, 1, 1), s"unexpected shuffle kinds:\n$plan")
+        assert(hasGroupedUnion(plan), s"expected a grouped keyed union:\n$plan")
+        val unions = collect(plan) { case u: UnionExec => u }
+        assert(unions.exists(_.outputPartitioning.isInstanceOf[physical.KeyedPartitioning]),
+          s"expected a keyed union:\n$plan")
+        assert(unions.exists(_.outputPartitioning.isInstanceOf[physical.HashPartitioning]),
+          s"expected a hash union:\n$plan")
+      }
+      val df = sql(query)
+      checkAnswer(df, expected)
+      check(df.queryExecution.executedPlan)
+    }
+  }
+
+  test("SPARK-61785: the replay keeps a keyed site beside a hash site") {
+    withReplay {
+      createTable("replay_a", columns, Array(Expressions.identity("id")))
+      createTable("replay_pa", columns, Array.empty[Transform])
+      createTable("replay_b", columns, Array(Expressions.identity("id")))
+      createTable("replay_pc", columns, Array.empty[Transform])
+      sql("INSERT INTO testcat.ns.replay_a VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (2, 'c', timestamp'2022-01-02')")
+      sql("INSERT INTO testcat.ns.replay_pa VALUES (1, 'p', timestamp'2022-01-03')")
+      sql("INSERT INTO testcat.ns.replay_b VALUES " +
+        "(2, 'b', timestamp'2022-01-04'), (3, 'e', timestamp'2022-01-05')")
+      sql("INSERT INTO testcat.ns.replay_pc VALUES (1, 'q', timestamp'2022-01-06')")
+      // The first site's keyed target cannot pair with its join partner, so the whole plan
+      // rejects the first pass. The replay keeps the other two sites: one keyed, one hash.
+      val df = sql(
+        """SELECT id, data, rn FROM (
+          |  SELECT /*+ MERGE(u, p) */ u.id, u.data, u.rn FROM (
+          |    SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |      SELECT id, data FROM testcat.ns.replay_a
+          |      UNION ALL SELECT * FROM VALUES (1, 'x') AS v(id, data))) u
+          |  JOIN (SELECT /*+ REPARTITION(2, id) */ id, data FROM testcat.ns.replay_pa) p
+          |    ON u.id = p.id
+          |  UNION ALL
+          |  SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |    SELECT id, data FROM testcat.ns.replay_b
+          |    UNION ALL SELECT * FROM VALUES (2, 'y') AS w(id, data))
+          |  UNION ALL
+          |  SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |    SELECT /*+ REPARTITION(2, id) */ id, data FROM testcat.ns.replay_pc
+          |    UNION ALL SELECT * FROM VALUES (1, 'z') AS q(id, data))
+          |)""".stripMargin)
+      checkAnswer(df, Seq(Row(1, "a", 1), Row(1, "x", 2), Row(2, "b", 1), Row(2, "y", 2),
+        Row(3, "e", 1), Row(1, "q", 1), Row(1, "z", 2)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan), s"invalid plan:\n$plan")
+      // The rejected site keeps the exchange it came with; the other two keep their layouts.
+      assert(exchangesOverUnion(plan).size === 1, s"expected the rejected site's exchange:\n$plan")
+      assert(exchangeKinds(plan) === (1, 2, 2), s"unexpected shuffle kinds:\n$plan")
+      assert(hasGroupedUnion(plan), s"expected the kept keyed site:\n$plan")
+      val unions = collect(plan) { case u: UnionExec => u }
+      assert(unions.exists(_.outputPartitioning.isInstanceOf[physical.HashPartitioning]),
+        s"expected the kept hash site:\n$plan")
+    }
+  }
+
+  test("SPARK-61785: the hash-only pass falls a site back to the layout it removes") {
+    withReplay {
+      createTable("fallback_a", columns, Array(Expressions.identity("id")))
+      createTable("fallback_pa", columns, Array.empty[Transform])
+      createTable("fallback_b", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.fallback_a VALUES " +
+        "(1, 'a1', timestamp'2022-01-01'), (1, 'a2', timestamp'2022-01-02'), " +
+        "(2, 'c1', timestamp'2022-01-03'), (2, 'c2', timestamp'2022-01-04')")
+      sql("INSERT INTO testcat.ns.fallback_pa VALUES (1, 'p', timestamp'2022-01-05')")
+      sql("INSERT INTO testcat.ns.fallback_b VALUES " +
+        "(2, 'b', timestamp'2022-01-06'), (3, 'e', timestamp'2022-01-07')")
+      // The first site's keyed target outranks its repartition leg but cannot pair with the join
+      // partner, so the hash-only pass takes the layout of the exchange that site removes, which
+      // the repartition leg reports. The replay then keeps the other site's keyed target.
+      val df = sql(
+        """SELECT id, data, rn FROM (
+          |  SELECT /*+ MERGE(u, p) */ u.id, u.data, u.rn FROM (
+          |    SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |      SELECT id, data FROM testcat.ns.fallback_a
+          |      UNION ALL SELECT /*+ REPARTITION(2, id) */ id, data FROM testcat.ns.fallback_pa
+          |      UNION ALL SELECT * FROM VALUES (1, 'x') AS v(id, data))) u
+          |  JOIN (SELECT /*+ REPARTITION(2, id) */ id, data FROM testcat.ns.fallback_pa) p
+          |    ON u.id = p.id
+          |  UNION ALL
+          |  SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |    SELECT id, data FROM testcat.ns.fallback_b
+          |    UNION ALL SELECT * FROM VALUES (2, 'y') AS w(id, data))
+          |)""".stripMargin)
+      checkAnswer(df, Seq(Row(1, "a1", 1), Row(1, "a2", 2), Row(1, "p", 3), Row(1, "x", 4),
+        Row(2, "b", 1), Row(2, "y", 2), Row(3, "e", 1)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan), s"invalid plan:\n$plan")
+      // Both sites are pushed down: neither keeps an exchange above its union.
+      assert(exchangesOverUnion(plan).isEmpty, s"expected both sites pushed:\n$plan")
+      assert(exchangeKinds(plan) === (1, 2, 2), s"unexpected shuffle kinds:\n$plan")
+      assert(hasGroupedUnion(plan), s"expected the keyed site:\n$plan")
+      val unions = collect(plan) { case u: UnionExec => u }
+      assert(unions.exists(_.outputPartitioning.isInstanceOf[physical.HashPartitioning]),
+        s"expected the site on the layout it removes:\n$plan")
+    }
+  }
+
+  test("SPARK-61785: the replay leaves the rejected site alone") {
+    withReplay {
+      createTable("partial_a", columns, Array(Expressions.identity("id")))
+      createTable("partial_pa", columns, Array.empty[Transform])
+      createTable("partial_b", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.partial_a VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (2, 'c', timestamp'2022-01-02')")
+      sql("INSERT INTO testcat.ns.partial_pa VALUES (1, 'p', timestamp'2022-01-03')")
+      sql("INSERT INTO testcat.ns.partial_b VALUES " +
+        "(2, 'b', timestamp'2022-01-04'), (3, 'e', timestamp'2022-01-05')")
+      // The first site's keyed target cannot pair with its join partner and has no other target,
+      // so the replay leaves it as it came; the second site keeps its keyed target.
+      val df = sql(
+        """SELECT id, data, rn FROM (
+          |  SELECT /*+ MERGE(u, p) */ u.id, u.data, u.rn FROM (
+          |    SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |      SELECT id, data FROM testcat.ns.partial_a
+          |      UNION ALL SELECT * FROM VALUES (1, 'x') AS v(id, data))) u
+          |  JOIN (SELECT /*+ REPARTITION(2, id) */ id, data FROM testcat.ns.partial_pa) p
+          |    ON u.id = p.id
+          |  UNION ALL
+          |  SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |    SELECT id, data FROM testcat.ns.partial_b
+          |    UNION ALL SELECT * FROM VALUES (2, 'y') AS w(id, data))
+          |)""".stripMargin)
+      checkAnswer(df, Seq(Row(1, "a", 1), Row(1, "x", 2), Row(2, "b", 1), Row(2, "y", 2),
+        Row(3, "e", 1)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan), s"invalid plan:\n$plan")
+      // Only the rejected site keeps an exchange above its union; the other site is pushed down.
+      assert(exchangesOverUnion(plan).size === 1, s"expected one rejected site:\n$plan")
+      assert(exchangeKinds(plan) === (1, 1, 1), s"unexpected shuffle kinds:\n$plan")
+      assert(hasGroupedUnion(plan), s"expected the kept site:\n$plan")
+    }
+  }
+
+  test("SPARK-61785: the replay keeps the keyed domain the planner pairs the union on") {
+    withSQLConf(
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_MAX_TARGET_PARTITION_NUM_FACTOR.key -> "2.0",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_JOIN_INPUTS_ENABLED.key -> "true") {
+      withReplay {
+        createTable("e2e_d1k", columns, Array(Expressions.identity("id")))
+        createTable("e2e_dpk", columns, Array(Expressions.identity("id")))
+        createTable("e2e_probe", columns, Array(Expressions.identity("id")))
+        createTable("e2e_wa", columns, Array(Expressions.identity("id")))
+        createTable("e2e_wb", columns, Array(Expressions.identity("id")))
+        createTable("e2e_plain", columns, Array.empty[Transform])
+        sql("INSERT INTO testcat.ns.e2e_d1k VALUES " +
+          "(1, 'a', timestamp'2022-01-01'), (2, 'b', timestamp'2022-01-02'), " +
+          "(3, 'c', timestamp'2022-01-03')")
+        sql("INSERT INTO testcat.ns.e2e_dpk VALUES " +
+          "(1, 'd', timestamp'2022-01-04'), (2, 'e', timestamp'2022-01-05')")
+        sql("INSERT INTO testcat.ns.e2e_probe VALUES " +
+          "(1, 'p', timestamp'2022-01-06'), (2, 'q', timestamp'2022-01-07')")
+        sql("INSERT INTO testcat.ns.e2e_wa VALUES " +
+          "(1, 'w', timestamp'2022-01-08'), (2, 'u', timestamp'2022-01-09')")
+        sql("INSERT INTO testcat.ns.e2e_wb VALUES (2, 'm', timestamp'2022-01-10')")
+        sql("INSERT INTO testcat.ns.e2e_plain VALUES (1, 'r', timestamp'2022-01-11')")
+        val query = """SELECT id, ud, pd FROM (
+          |  SELECT /*+ MERGE(u, p) */ u.id, u.data AS ud, p.data AS pd FROM (
+          |    SELECT id, data FROM testcat.ns.e2e_d1k
+          |    UNION ALL SELECT id, data FROM testcat.ns.e2e_dpk
+          |    UNION ALL SELECT * FROM VALUES (1, 'x') AS v(id, data)) u
+          |  JOIN testcat.ns.e2e_probe p ON u.id = p.id
+          |  UNION ALL
+          |  SELECT /*+ MERGE(u, p) */ u.id, u.data AS ud, cast(u.rn AS string) AS pd FROM (
+          |    SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |      SELECT id, data FROM testcat.ns.e2e_wa
+          |      UNION ALL SELECT /*+ REPARTITION(2, id) */ id, data FROM testcat.ns.e2e_plain
+          |      UNION ALL SELECT * FROM VALUES (1, 'y') AS v1(id, data))) u
+          |  JOIN (SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |      SELECT id, data FROM testcat.ns.e2e_wb
+          |      UNION ALL SELECT /*+ REPARTITION(2, id) */ id, data FROM testcat.ns.e2e_plain
+          |      UNION ALL SELECT * FROM VALUES (2, 'z') AS v2(id, data))) p
+          |    ON u.id = p.id
+          |) x""".stripMargin
+        val expected = Seq(Row(1, "a", "p"), Row(1, "d", "p"), Row(1, "x", "p"),
+          Row(2, "b", "q"), Row(2, "e", "q"),
+          Row(1, "r", "1"), Row(1, "w", "2"), Row(1, "y", "3"),
+          Row(2, "u", "1"), Row(2, "u", "1"))
+        def check(df: DataFrame): Unit = {
+          checkAnswer(df, expected)
+          val plan = df.queryExecution.executedPlan
+          assert(satisfiesRequirements(plan))
+          assert(exchangesOverUnion(plan).isEmpty, s"both sites are pushed down:\n$plan")
+          val grouped = collect(plan) { case group: GroupPartitionsExec => group }
+          assert(grouped.length === 1, s"expected one keyed site:\n$plan")
+          grouped.head.outputPartitioning match {
+            case keyed: physical.KeyedPartitioning =>
+              assert(keyed.partitionKeys.map(_.row.getInt(0)) === Seq(1, 2),
+                s"the site should keep the domain the planner pairs on:\n$plan")
+            case other => fail(s"expected a keyed layout, got $other:\n$plan")
+          }
+          val union = grouped.head.child.asInstanceOf[UnionExec]
+          assert(collect(union.children.head) {
+            case exchange: ShuffleExchangeExec => exchange
+            case stage: ShuffleQueryStageExec => stage
+          }.nonEmpty, s"the bigger domain's leg should be laid out:\n$plan")
+          assert(collect(union.children(1)) { case scan: BatchScanExec => scan }.nonEmpty,
+            s"the paired domain's leg should be kept:\n$plan")
+        }
+        check(sql(query))
+        // With the replay off the keyed exchange the planner added is left in place.
+        withSQLConf(
+            SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_PARTIAL_REPLAY_ENABLED.key -> "false") {
+          val hashOnly = sql(query)
+          checkAnswer(hashOnly, expected)
+          val plan = hashOnly.queryExecution.executedPlan
+          assert(satisfiesRequirements(plan))
+          assert(exchangesOverUnion(plan).size === 1,
+            s"only the keyed exchange remains:\n$plan")
+        }
+      }
+    }
+  }
+
+  test("SPARK-61785: two keyed sites that cannot pair keep the layouts they remove") {
+    withSQLConf(
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_MAX_TARGET_PARTITION_NUM_FACTOR.key -> "2.0") {
+      withReplay {
+        createTable("retry_a", columns, Array(Expressions.identity("id")))
+        createTable("retry_b", columns, Array(Expressions.identity("id")))
+        createTable("retry_plain", columns, Array.empty[Transform])
+        sql("INSERT INTO testcat.ns.retry_a VALUES " +
+          "(1, 'a1', timestamp'2022-01-01'), (1, 'a2', timestamp'2022-01-02'), " +
+          "(2, 'c1', timestamp'2022-01-03'), (2, 'c2', timestamp'2022-01-04')")
+        sql("INSERT INTO testcat.ns.retry_b VALUES " +
+          "(1, 'b1', timestamp'2022-01-05'), (2, 'd1', timestamp'2022-01-06'), " +
+          "(3, 'e1', timestamp'2022-01-07')")
+        sql("INSERT INTO testcat.ns.retry_plain VALUES (1, 'p1', timestamp'2022-01-08')")
+        // Both sides of the join are sites, with keyed targets of 2 and 3 partitions: neither
+        // target pairs with the other side, so the whole plan rejects the first pass. The
+        // repartition legs report the layout of the exchange each site removes, so the hash-only
+        // pass pushes both unions down on it.
+        val query = """SELECT l.id, l.rn, r.rn FROM (
+          |  SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |    SELECT id, data FROM testcat.ns.retry_a
+          |    UNION ALL SELECT /*+ REPARTITION(2, id) */ id, data FROM testcat.ns.retry_plain
+          |    UNION ALL SELECT * FROM VALUES (1, 'x') AS v(id, data))) l
+          |  JOIN (SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |    SELECT id, data FROM testcat.ns.retry_b
+          |    UNION ALL SELECT /*+ REPARTITION(2, id) */ id, data FROM testcat.ns.retry_plain
+          |    UNION ALL SELECT * FROM VALUES (2, 'y') AS w(id, data))) r
+          |    ON l.id = r.id""".stripMargin
+        val expected = Seq(
+          Row(1, 1, 1), Row(1, 1, 2), Row(1, 2, 1), Row(1, 2, 2),
+          Row(1, 3, 1), Row(1, 3, 2), Row(1, 4, 1), Row(1, 4, 2),
+          Row(2, 1, 1), Row(2, 1, 2), Row(2, 2, 1), Row(2, 2, 2))
+        def check(plan: SparkPlan): Unit = {
+          assert(satisfiesRequirements(plan))
+          assert(!hasGroupedUnion(plan), s"no keyed target survives:\n$plan")
+          assert(exchangesOverUnion(plan).isEmpty, s"both sites are pushed down:\n$plan")
+          val unions = collect(plan) { case union: UnionExec => union }
+          assert(unions.length === 2)
+          assert(unions.forall(union =>
+            union.outputPartitioning.isInstanceOf[physical.HashPartitioning] &&
+              union.outputPartitioning.numPartitions === 2),
+            s"both unions take the layout they remove:\n$plan")
+          assert(exchangeKinds(plan) === (0, 4, 1), s"unexpected shuffle kinds:\n$plan")
+        }
+        val df = sql(query)
+        checkAnswer(df, expected)
+        check(df.queryExecution.executedPlan)
+      }
+    }
+  }
+
+  test("SPARK-61785: paired sites keep the hash target they share") {
+    withSQLConf(
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_MAX_TARGET_PARTITION_NUM_FACTOR.key -> "2.0") {
+      withReplay {
+        createTable("pair_a", columns, Array(Expressions.identity("id")))
+        createTable("pair_plain", columns, Array.empty[Transform])
+        sql("INSERT INTO testcat.ns.pair_a VALUES " +
+          "(1, 'a', timestamp'2022-01-01'), (2, 'b', timestamp'2022-01-02'), " +
+          "(3, 'c', timestamp'2022-01-03')")
+        sql("INSERT INTO testcat.ns.pair_plain VALUES (1, 'p', timestamp'2022-01-04')")
+        // Both windows sit on a hash(id, 2) exchange and the join pairs them. The left union
+        // ranks its keyed table first beside a repartition leg that offers hash(id, 3); the right
+        // union offers hash(id, 3) only. The keyed target cannot pair with the right window, and
+        // neither window pairs with the other's exchange on its own, so the whole plan rejects
+        // the proposal; the hash target the two unions share keeps both sites.
+        val query = """SELECT u.id, u.data, u.rn, p.rn AS prn FROM (
+          |  SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |    SELECT id, data FROM testcat.ns.pair_a
+          |    UNION ALL SELECT /*+ REPARTITION(3, id) */ id, data FROM testcat.ns.pair_plain
+          |    UNION ALL SELECT * FROM VALUES (1, 'x') AS v(id, data))) u
+          |  JOIN (SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |    SELECT /*+ REPARTITION(3, id) */ id, data FROM testcat.ns.pair_plain
+          |    UNION ALL SELECT * FROM VALUES (2, 'y') AS w(id, data))) p
+          |    ON u.id = p.id""".stripMargin
+        val expected = Seq(Row(1, "a", 1, 1), Row(1, "p", 2, 1), Row(1, "x", 3, 1),
+          Row(2, "b", 1, 1))
+        def check(plan: SparkPlan): Unit = {
+          assert(satisfiesRequirements(plan))
+          assert(!hasGroupedUnion(plan), s"no keyed target survives:\n$plan")
+          assert(exchangesOverUnion(plan).isEmpty, s"both sites are pushed down:\n$plan")
+          val unions = collect(plan) { case union: UnionExec => union }
+          assert(unions.length === 2)
+          assert(unions.forall(union =>
+            union.outputPartitioning.isInstanceOf[physical.HashPartitioning] &&
+              union.outputPartitioning.numPartitions === 3),
+            s"both unions take the target they share:\n$plan")
+        }
+        val df = sql(query)
+        checkAnswer(df, expected)
+        check(df.queryExecution.executedPlan)
+      }
+    }
+  }
+
+  test("SPARK-61785: two join inputs keep the hash target they share") {
+    withSQLConf(
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_MAX_TARGET_PARTITION_NUM_FACTOR.key -> "2.0",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_JOIN_INPUTS_ENABLED.key -> "true") {
+      withReplay {
+        createTable("inputs_a", columns, Array(Expressions.identity("id")))
+        createTable("inputs_plain", columns, Array.empty[Transform])
+        sql("INSERT INTO testcat.ns.inputs_a VALUES " +
+          "(1, 'a', timestamp'2022-01-01'), (2, 'b', timestamp'2022-01-02'), " +
+          "(3, 'c', timestamp'2022-01-03')")
+        sql("INSERT INTO testcat.ns.inputs_plain VALUES (1, 'p', timestamp'2022-01-04')")
+        // The join's joint attempt takes the left input's keyed target, which the right input
+        // cannot pair with; the attempt's hash-only retry then puts both inputs on the target
+        // they share, so the plan is accepted without a fallback.
+        val query = """SELECT /*+ MERGE(u, p) */ u.id, u.data, p.data FROM (
+          |  SELECT id, data FROM testcat.ns.inputs_a
+          |  UNION ALL SELECT /*+ REPARTITION(3, id) */ id, data FROM testcat.ns.inputs_plain
+          |  UNION ALL SELECT * FROM VALUES (1, 'x') AS v(id, data)) u
+          |  JOIN (SELECT /*+ REPARTITION(3, id) */ id, data FROM testcat.ns.inputs_plain
+          |    UNION ALL SELECT * FROM VALUES (2, 'y') AS w(id, data)) p
+          |    ON u.id = p.id""".stripMargin
+        val expected = Seq(Row(1, "a", "p"), Row(1, "p", "p"), Row(1, "x", "p"),
+          Row(2, "b", "y"))
+        def check(df: DataFrame): Unit = {
+          checkAnswer(df, expected)
+          val plan = df.queryExecution.executedPlan
+          assert(satisfiesRequirements(plan))
+          assert(!hasGroupedUnion(plan), s"no keyed target survives:\n$plan")
+          assert(exchangesOverUnion(plan).isEmpty, s"both inputs are pushed down:\n$plan")
+          val unions = collect(plan) { case union: UnionExec => union }
+          assert(unions.length === 2)
+          assert(unions.forall(union =>
+            union.outputPartitioning.isInstanceOf[physical.HashPartitioning] &&
+              union.outputPartitioning.numPartitions === 3),
+            s"both inputs take the target they share:\n$plan")
+        }
+        check(sql(query))
+      }
+    }
+  }
+
+  test("SPARK-61785: a failed joint attempt keeps the base push-down") {
+    withSQLConf(
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_MAX_TARGET_PARTITION_NUM_FACTOR.key -> "2.0",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_JOIN_INPUTS_ENABLED.key -> "true") {
+      withReplay {
+        createTable("resid_a", columns, Array(Expressions.identity("id")))
+        createTable("resid_b", columns, Array(Expressions.identity("id")))
+        createTable("resid_plain", columns, Array.empty[Transform])
+        sql("INSERT INTO testcat.ns.resid_a VALUES " +
+          "(1, 'a', timestamp'2022-01-01'), (2, 'b', timestamp'2022-01-02'), " +
+          "(3, 'c', timestamp'2022-01-03')")
+        sql("INSERT INTO testcat.ns.resid_b VALUES " +
+          "(4, 'd', timestamp'2022-01-04'), (5, 'e', timestamp'2022-01-05')")
+        sql("INSERT INTO testcat.ns.resid_plain VALUES (1, 'p', timestamp'2022-01-06')")
+        // The join's joint attempt takes the left input's keyed target, which the right input
+        // cannot pair with. The joint attempt is retried with keyed targets off before the
+        // inputs are fixed one by one, so both inputs keep the target they share, beside the
+        // unrelated keyed site.
+        val query = """SELECT id, ud, pd FROM (
+          |  SELECT /*+ MERGE(u, p) */ u.id, u.data AS ud, p.data AS pd FROM (
+          |    SELECT id, data FROM testcat.ns.resid_a
+          |    UNION ALL SELECT /*+ REPARTITION(3, id) */ id, data FROM testcat.ns.resid_plain
+          |    UNION ALL SELECT * FROM VALUES (1, 'x') AS v(id, data)) u
+          |  JOIN (SELECT /*+ REPARTITION(3, id) */ id, data FROM testcat.ns.resid_plain
+          |    UNION ALL SELECT * FROM VALUES (2, 'y') AS w(id, data)) p
+          |    ON u.id = p.id
+          |  UNION ALL
+          |  SELECT id, data AS ud, cast(rn AS string) AS pd FROM (
+          |    SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |      SELECT id, data FROM testcat.ns.resid_b
+          |      UNION ALL SELECT * FROM VALUES (4, 'z') AS q(id, data)) s) t)""".stripMargin
+        val expected = Seq(Row(1, "a", "p"), Row(1, "p", "p"), Row(1, "x", "p"),
+          Row(2, "b", "y"), Row(4, "d", "1"), Row(4, "z", "2"), Row(5, "e", "1"))
+        val df = sql(query)
+        checkAnswer(df, expected)
+        val plan = df.queryExecution.executedPlan
+        assert(satisfiesRequirements(plan))
+        assert(hasGroupedUnion(plan), s"the unrelated site keeps its keyed layout:\n$plan")
+        assert(exchangesOverUnion(plan).isEmpty, s"the join inputs are pushed down:\n$plan")
+        // With keyed targets off the join's joint attempt picks the shared hash target, and the
+        // unrelated site keeps its own exchange.
+        withSQLConf(
+            SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "false") {
+          val hashOnly = sql(query)
+          checkAnswer(hashOnly, expected)
+          val hashPlan = hashOnly.queryExecution.executedPlan
+          assert(satisfiesRequirements(hashPlan))
+          assert(!hasGroupedUnion(hashPlan), s"no keyed target survives:\n$hashPlan")
+          assert(exchangesOverUnion(hashPlan).size === 1,
+            s"only the unrelated site keeps its exchange:\n$hashPlan")
+        }
+      }
+    }
+  }
+
+  test("SPARK-61785: a child whose keys are a subset of the domain keeps its layout") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "3",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "true") {
+      createTable("keyed_small", columns, Array(Expressions.identity("id")))
+      createTable("keyed_big", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.keyed_small VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (2, 'c', timestamp'2022-01-02')")
+      sql("INSERT INTO testcat.ns.keyed_big VALUES " +
+        "(1, 'b', timestamp'2022-01-03'), (2, 'd', timestamp'2022-01-04'), " +
+        "(3, 'e', timestamp'2022-01-05')")
+      // The domain is {1, 2, 3}, declared by keyed_big; keyed_small holds keys {1, 2}, a subset of
+      // it, so that leg keeps its layout and only the leg without one is laid out.
+      val df = sql("SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (" +
+        "SELECT id, data FROM testcat.ns.keyed_small UNION ALL " +
+        "SELECT id, data FROM testcat.ns.keyed_big UNION ALL " +
+        "SELECT * FROM VALUES (1, 'v') AS v(id, data))")
+      checkAnswer(df, Seq(Row(1, "a", 1), Row(1, "b", 2), Row(1, "v", 3), Row(2, "c", 1),
+        Row(2, "d", 2), Row(3, "e", 1)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan))
+      assert(allExchanges(plan).size === 1, s"expected one shuffle:\n$plan")
+      assert(hasGroupedUnion(plan), s"expected a grouped union:\n$plan")
+      val union = collect(plan) { case union: UnionExec => union }.head
+      assert(union.children.take(2).forall(_.exists(_.isInstanceOf[BatchScanExec])),
+        s"both keyed legs keep their layouts:\n$plan")
+      assert(collect(union.children(2)) {
+        case shuffle: ShuffleExchangeExec => shuffle
+      }.nonEmpty, s"the leg without a layout is laid out:\n$plan")
+    }
+  }
+
+  test("SPARK-61785: regroup an out-of-order subset leg beside a bigger keyed domain") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "3",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true") {
+      Seq(1, 2, 3).foreach { id =>
+        createTable(s"ordered_$id", columns, Array(Expressions.identity("id")))
+        sql(s"INSERT INTO testcat.ns.ordered_$id VALUES " +
+          s"($id, 'v$id', timestamp'2022-01-0$id')")
+      }
+      // Each leg is an aggregate over an inner union, so `CombineUnions` cannot flatten it and
+      // each leg reports its children's order: [1, 2, 3] for the first, the only domain whose
+      // partition count fits the bounds, and [2, 1] for the second, a subset in another order.
+      val df = sql(
+        """SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |  SELECT id, max(data) AS data FROM (
+          |    SELECT id, data FROM testcat.ns.ordered_1
+          |    UNION ALL SELECT id, data FROM testcat.ns.ordered_2
+          |    UNION ALL SELECT id, data FROM testcat.ns.ordered_3) GROUP BY id
+          |  UNION ALL
+          |  SELECT id, max(data) AS data FROM (
+          |    SELECT id, data FROM testcat.ns.ordered_2
+          |    UNION ALL SELECT id, data FROM testcat.ns.ordered_1) GROUP BY id
+          |  UNION ALL SELECT * FROM VALUES (1, 'v0') AS v(id, data))""".stripMargin)
+      checkAnswer(df, Seq(Row(1, "v0", 1), Row(1, "v1", 2), Row(1, "v1", 3), Row(2, "v2", 1),
+        Row(2, "v2", 2), Row(3, "v3", 1)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan))
+      assert(allExchanges(plan).size === 1, s"only the leg without a layout shuffles:\n$plan")
+      assert(hasGroupedUnion(plan), s"expected a grouped union:\n$plan")
+      // The first leg's inner union has three children too, so the outer union is the one the
+      // grouping above the site reads.
+      val union = collect(plan) { case group: GroupPartitionsExec => group }
+        .flatMap { group =>
+          unwrap(group.child) match {
+            case u: UnionExec => Some(u)
+            case _ => None
+          }
+        }.head
+      assert(collect(union.children(1)) { case s: ShuffleExchangeExec => s }.isEmpty,
+        s"the out-of-order subset leg keeps its layout:\n$plan")
+      union.children(1).outputPartitioning match {
+        case keyed: physical.KeyedPartitioning =>
+          assert(keyed.partitionKeys.map(_.row.getInt(0)) === Seq(2, 1),
+            s"expected the leg's own order [2, 1]:\n$plan")
+        case other => fail(s"expected a kept keyed leg, got $other:\n$plan")
+      }
+    }
+  }
+
+  test("SPARK-61785: a keyed union side pairs with a keyed table") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_JOIN_INPUTS_ENABLED.key -> "true") {
+      createTable("keyed_union", columns, Array(Expressions.identity("id")))
+      createTable("keyed_probe", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.keyed_union VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (2, 'c', timestamp'2022-01-03')")
+      sql("INSERT INTO testcat.ns.keyed_probe VALUES " +
+        "(1, 'x', timestamp'2022-01-06'), (2, 'y', timestamp'2022-01-07')")
+      Seq(false, true).foreach { enabled =>
+        withSQLConf(SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key ->
+            enabled.toString) {
+          // The planner lines the union up on the probe's keyed domain by shuffling the union,
+          // and the rule keeps the union's keyed leg instead, laying only the leg without a
+          // layout. The pair then holds with the probe as it stands.
+          val df = sql(
+            """SELECT /*+ MERGE(u, p) */ u.id, u.data, p.data
+              |FROM (SELECT id, data FROM testcat.ns.keyed_union UNION ALL
+              |      SELECT * FROM VALUES (1, 'b'), (3, 'f') AS v(id, data)) u
+              |JOIN testcat.ns.keyed_probe p ON u.id = p.id""".stripMargin)
+          checkAnswer(df, Seq(Row(1, "a", "x"), Row(1, "b", "x"), Row(2, "c", "y")))
+          val plan = df.queryExecution.executedPlan
+          assert(satisfiesRequirements(plan))
+          assert(allExchanges(plan).size === 1, s"expected one shuffle:\n$plan")
+          if (enabled) {
+            assert(hasGroupedUnion(plan), s"expected a grouped union:\n$plan")
+            val union = collect(plan) { case u: UnionExec => u }.head
+            assert(union.children.head.exists(_.isInstanceOf[BatchScanExec]),
+              s"expected the keyed leg to keep its layout:\n$plan")
+            assert(collect(union.children(1)) {
+              case shuffle: ShuffleExchangeExec => shuffle
+            }.nonEmpty, s"expected the leg without a layout to be shuffled:\n$plan")
+          } else {
+            assert(exchangesOverUnion(plan).size === 1,
+              s"expected the union to be shuffled:\n$plan")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-61785: an unsorted keyed side is not paired with") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_JOIN_INPUTS_ENABLED.key -> "true") {
+      createTable("keyed_union", columns, Array(Expressions.identity("id")))
+      createTable("keyed_two", columns, Array(Expressions.identity("id")))
+      createTable("keyed_one", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.keyed_union VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (2, 'c', timestamp'2022-01-03')")
+      sql("INSERT INTO testcat.ns.keyed_two VALUES (2, 'y', timestamp'2022-01-07')")
+      sql("INSERT INTO testcat.ns.keyed_one VALUES (1, 'x', timestamp'2022-01-06')")
+      // The inner union reports its grouped domain in child order, [2, 1], and the planner
+      // shuffles the outer union onto it. Keeping the outer union's keyed leg would group it on
+      // the sorted [1, 2], which cannot pair with [2, 1], so the rewrite declines and the union
+      // keeps the exchange it was given.
+      val df = sql(
+        """SELECT /*+ MERGE(u, p) */ u.id, u.data, p.data
+          |FROM (SELECT id, data FROM testcat.ns.keyed_union UNION ALL
+          |      SELECT * FROM VALUES (1, 'b') AS v(id, data)) u
+          |JOIN (SELECT id, data FROM testcat.ns.keyed_two UNION ALL
+          |      SELECT id, data FROM testcat.ns.keyed_one) p ON u.id = p.id""".stripMargin)
+      checkAnswer(df, Seq(Row(1, "a", "x"), Row(1, "b", "x"), Row(2, "c", "y")))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan))
+      assert(allExchanges(plan).size === 1, s"expected one shuffle:\n$plan")
+      assert(!hasGroupedUnion(plan), s"the keyed target must not pair:\n$plan")
+      assert(exchangesOverUnion(plan).size === 1,
+        s"expected one exchange over a union:\n$plan")
+      exchangesOverUnion(plan).head.outputPartitioning match {
+        case keyed: physical.KeyedPartitioning =>
+          assert(keyed.partitionKeys.map(_.row.getInt(0)) === Seq(2, 1),
+            s"expected the sibling's unsorted order:\n$plan")
+        case other =>
+          fail(s"expected a keyed exchange over the union, got $other:\n$plan")
+      }
+    }
+  }
+
+  test("SPARK-61785: a keyed target that breaks an upper join takes the layout it removes") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "true") {
+      createTable("keyed_union", columns, Array(Expressions.identity("id")))
+      createTable("plain_hash", columns, Array.empty[Transform])
+      createTable("plain_probe", columns, Array.empty[Transform])
+      sql("INSERT INTO testcat.ns.keyed_union VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (1, 'b', timestamp'2022-01-02'), " +
+        "(2, 'c', timestamp'2022-01-03'), (2, 'd', timestamp'2022-01-04')")
+      sql("INSERT INTO testcat.ns.plain_hash VALUES (3, 'x', timestamp'2022-01-05')")
+      sql("INSERT INTO testcat.ns.plain_probe VALUES " +
+        "(1, 'p', timestamp'2022-01-06'), (2, 'q', timestamp'2022-01-07')")
+      // The keyed leg is the first child and the biggest, so the first attempt takes its domain.
+      // The REPARTITION leg offers the hash layout of the exchange above the union, which is what
+      // the site falls back to.
+      val core =
+        """SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+          |  SELECT id, data FROM testcat.ns.keyed_union
+          |  UNION ALL SELECT 3 AS id, 'y' AS data
+          |  UNION ALL SELECT /*+ REPARTITION(2, id) */ id, data
+          |    FROM testcat.ns.plain_hash)""".stripMargin
+      // Without the join the keyed target is taken, which is what makes the join the deciding
+      // factor below.
+      val keyed = sql(core)
+      checkAnswer(keyed, Seq(Row(1, "a", 1), Row(1, "b", 2), Row(2, "c", 1), Row(2, "d", 2),
+        Row(3, "x", 1), Row(3, "y", 2)))
+      val keyedPlan = keyed.queryExecution.executedPlan
+      assert(satisfiesRequirements(keyedPlan))
+      // The values leg is laid out, and the user repartition leg keeps its exchange and takes
+      // the keyed one on top.
+      assert(allExchanges(keyedPlan).size === 3, s"expected three shuffles:\n$keyedPlan")
+      assert(hasGroupedUnion(keyedPlan), s"expected the keyed target:\n$keyedPlan")
+      assert(exchangesOverUnion(keyedPlan).isEmpty,
+        s"the keyed target keeps the union's exchange down:\n$keyedPlan")
+      // With the join, the keyed layout cannot pair with the other side's hash layout; the site
+      // takes the removed hash layout instead.
+      val joined = sql(s"SELECT w.id, w.rn, p.data FROM ($core) w " +
+        "JOIN testcat.ns.plain_probe p ON w.id = p.id")
+      checkAnswer(joined, Seq(Row(1, 1, "p"), Row(1, 2, "p"), Row(2, 1, "q"), Row(2, 2, "q")))
+      // AQE re-plans around the stages it creates, so the retried layout has to hold there.
+      val plan = joined.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan))
+      assert(!hasGroupedUnion(plan),
+        s"the keyed target must not survive the join's pairing:\n$plan")
+      assert(collect(plan) { case u: UnionExec => u }.head.outputPartitioning
+        .isInstanceOf[physical.HashPartitioning],
+        s"the site should rebuild the union on the removed layout:\n$plan")
+      assert(exchangesOverUnion(plan).isEmpty,
+        s"the site should push the removed layout down:\n$plan")
+      // The two legs laid out on the removed layout and the probe side take one each; the user
+      // repartition leg already reports it.
+      assert(allExchanges(plan).size === 4, s"expected four shuffles:\n$plan")
+    }
+  }
+
+  test("SPARK-61785: a keyed target Spark cannot evaluate is not laid out") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_PARTITION_KEYS_SUBSET_OF_CLUSTER_KEYS_ENABLED
+          .key -> "true") {
+      // Laying the plain leg out on `bucket(4, id)` evaluates the transform for each row. With a
+      // function Spark cannot call, the rule must leave that leg to the hash shuffle the planner
+      // planned; the evaluable function shows the target is otherwise admissible.
+      val expected = (0L until 8L).flatMap { i =>
+        if (i == 1L) {
+          Seq(Row(1L, "a", 1), Row(1L, "v1", 2))
+        } else if (i == 2L) {
+          Seq(Row(2L, "b", 1), Row(2L, "v2", 2))
+        } else {
+          Seq(Row(i, s"v$i", 1))
+        }
+      }
+      Seq(UnboundNonScalarBucketFunction -> false, UnboundBucketFunction -> true).foreach {
+        case (fn, pushed) =>
+          withFunction(fn) {
+            createBucketedIdTable("bucket4", 4, numIds = 8)
+            val df = sql(
+              """SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (
+                |  SELECT id, data FROM testcat.ns.bucket4
+                |  UNION ALL SELECT * FROM VALUES (1L, 'a'), (2L, 'b') AS v(id, data)
+                |)""".stripMargin)
+            checkAnswer(df, expected)
+            val plan = df.queryExecution.executedPlan
+            assert(hasGroupedUnion(plan) === pushed,
+              s"expected the keyed target to be laid out == $pushed:\n$plan")
+            assert(allExchanges(plan).size === 1, s"expected one shuffle:\n$plan")
+            catalog.clearTables()
+          }
+      }
+    }
+  }
+
+  test("SPARK-61785: a grouped but unsorted union leg supplies the domain") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "true") {
+      createTable("keyed_13", columns, Array(Expressions.identity("id")))
+      createTable("keyed_24", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.keyed_13 VALUES (1, 'a', timestamp'2022-01-01'), " +
+        "(3, 'b', timestamp'2022-01-02')")
+      sql("INSERT INTO testcat.ns.keyed_24 VALUES (2, 'c', timestamp'2022-01-03'), " +
+        "(4, 'd', timestamp'2022-01-04')")
+      // The aggregate between the two unions blocks `CombineUnions`, so the inner union stays a
+      // node: it reports a grouped domain in child order, [1, 3, 2, 4], and the aggregate keeps
+      // that layout. A grouped leg is offered as it stands, so that order is the target, and the
+      // rebuild keeps it because its final check compares key sets rather than their order; the
+      // grouping above the outer union then sorts the legs into it.
+      val df = sql("SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (" +
+        "SELECT id, max(data) AS data FROM (" +
+        "SELECT id, data FROM testcat.ns.keyed_13 UNION ALL " +
+        "SELECT id, data FROM testcat.ns.keyed_24) GROUP BY id UNION ALL " +
+        "SELECT * FROM VALUES (5, 'e') AS v(id, data))")
+      checkAnswer(df, Seq(Row(1, "a", 1), Row(2, "c", 1), Row(3, "b", 1), Row(4, "d", 1),
+        Row(5, "e", 1)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan))
+      assert(hasGroupedUnion(plan), s"expected the union's domain to be the target:\n$plan")
+      assert(exchangesOverUnion(plan).isEmpty, s"the target must be pushed down:\n$plan")
+      assert(allExchanges(plan).size === 1, s"expected one shuffle:\n$plan")
+    }
+  }
+
+  test("SPARK-61785: a kept keyed leg keeps its layout while AQE coalesces") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "true",
+        SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_NUM.key -> "1",
+        SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "10g",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_KEEP_NON_COALESCIBLE_BRANCHES_ENABLED.key ->
+          "true") {
+      createTable("keyed_coalesced", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.keyed_coalesced VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (1, 'b', timestamp'2022-01-02'), " +
+        "(2, 'c', timestamp'2022-01-03')")
+      val df = sql("SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn FROM (" +
+        "SELECT id, data FROM testcat.ns.keyed_coalesced UNION ALL " +
+        "SELECT * FROM VALUES (1, 'd'), (3, 'e') AS v(id, data))")
+      checkAnswer(df, Seq(Row(1, "a", 1), Row(1, "b", 2), Row(1, "d", 3), Row(2, "c", 1),
+        Row(3, "e", 1)))
+      val plan = df.queryExecution.executedPlan
+      // The kept scan leaves the union's coalesce group ineligible, so the keyed layout survives
+      // the coalescing the opt-in allows.
+      assert(collect(plan) { case r: AQEShuffleReadExec => r }.isEmpty,
+        s"expected no coalesced read over the keyed stage:\n$plan")
+      assert(hasGroupedUnion(plan), s"expected a grouped union:\n$plan")
+      assert(allExchanges(plan).size === 1, s"expected one shuffle:\n$plan")
+    }
+  }
+
+  test("SPARK-61785: keep the bigger keyed domain when children declare different ones") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "true") {
+      createTable("keyed_big", columns, Array(Expressions.identity("id")))
+      createTable("keyed_small", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.keyed_big VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (1, 'b', timestamp'2022-01-02'), " +
+        "(2, 'c', timestamp'2022-01-03')")
+      sql("INSERT INTO testcat.ns.keyed_small VALUES " +
+        "(1, 'd', timestamp'2022-01-04'), (3, 'e', timestamp'2022-01-05')")
+      // Two keyed domains, {1,2} and {1,3}, and a leg with no layout. The bigger domain is not
+      // the first child, and each has one offer and two partitions, so only the byte ranking
+      // picks {1,2}; the two children that do not declare it are laid out on it.
+      val df = sql("SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn " +
+        "FROM (SELECT id, data FROM testcat.ns.keyed_small UNION ALL " +
+        "SELECT id, data FROM testcat.ns.keyed_big UNION ALL " +
+        "SELECT * FROM VALUES (2, 'f') AS v(id, data))")
+      checkAnswer(df, Seq(Row(1, "a", 1), Row(1, "b", 2), Row(1, "d", 3), Row(2, "c", 1),
+        Row(2, "f", 2), Row(3, "e", 1)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan))
+      // The two legs that do not declare the picked domain are laid out on it.
+      assert(allExchanges(plan).size === 2, s"expected two shuffles:\n$plan")
+      assert(exchangesOverUnion(plan).isEmpty, s"unexpected shuffles over the union:\n$plan")
+      val union = collect(plan) { case u: UnionExec => u }.head
+      assert(union.children(1).exists(_.isInstanceOf[BatchScanExec]),
+        s"expected the bigger domain to keep its layout:\n$plan")
+      assert(collect(union.children(0)) {
+        case shuffle: ShuffleExchangeExec => shuffle
+      }.nonEmpty, s"expected the other keyed leg to be laid out:\n$plan")
+      assert(collect(union.children(2)) {
+        case shuffle: ShuffleExchangeExec => shuffle
+      }.nonEmpty, s"expected the leg without a layout to be laid out:\n$plan")
+      assert(hasGroupedUnion(plan), s"expected a grouped union:\n$plan")
+    }
+  }
+
+  test("SPARK-61785: a keyed domain covering part of the cluster keys needs permission") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "true") {
+      createTable("keyed_part", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.keyed_part VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (1, 'a', timestamp'2022-01-02'), " +
+        "(2, 'c', timestamp'2022-01-03')")
+      // The domain is partitioned by `id`, the window clusters on `(id, data)`: the layout names
+      // part of the cluster keys only. Two locks admit it: the planner's V2 requirement that the
+      // partition keys cover every cluster key, which gates the target before the rule is asked,
+      // and the rule's own subset permission.
+      val query = "SELECT id, data, row_number() OVER (PARTITION BY id, data ORDER BY ts) rn " +
+        "FROM (SELECT id, data, ts FROM testcat.ns.keyed_part UNION ALL " +
+        "SELECT * FROM VALUES (1, 'b', timestamp'2022-01-04') AS v(id, data, ts))"
+      val expected = Seq(Row(1, "a", 1), Row(1, "a", 2), Row(1, "b", 1), Row(2, "c", 1))
+      Seq(false, true).foreach { v2RequiresAllKeys =>
+        Seq(false, true).foreach { allowed =>
+          withSQLConf(
+              SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key ->
+                v2RequiresAllKeys.toString,
+              SQLConf
+                .PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_PARTITION_KEYS_SUBSET_OF_CLUSTER_KEYS_ENABLED
+                .key -> allowed.toString) {
+            val df = sql(query)
+            checkAnswer(df, expected)
+            val plan = df.queryExecution.executedPlan
+            assert(satisfiesRequirements(plan))
+            // Both locks are open only in one of the four arms: there the values leg is the only
+            // exchange; otherwise the union's own exchange stays.
+            assert(allExchanges(plan).size === 1, s"expected one shuffle:\n$plan")
+            assert(exchangesOverUnion(plan).size ===
+              (if (allowed && !v2RequiresAllKeys) { 0 } else { 1 }),
+              s"unexpected shuffles over the union:\n$plan")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-61785: a null partition key joins the keyed domain") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_MAX_TARGET_PARTITION_NUM_FACTOR.key -> "2") {
+      createTable("keyed_nulls", columns, Array(Expressions.identity("id")))
+      sql("INSERT INTO testcat.ns.keyed_nulls VALUES " +
+        "(null, 'n', timestamp'2022-01-01'), (1, 'a', timestamp'2022-01-02'), " +
+        "(2, 'c', timestamp'2022-01-03')")
+      val df = sql("SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn " +
+        "FROM (SELECT id, data FROM testcat.ns.keyed_nulls UNION ALL " +
+        "SELECT * FROM VALUES (1, 'b') AS v(id, data))")
+      checkAnswer(df, Seq(Row(null, "n", 1), Row(1, "a", 1), Row(1, "b", 2), Row(2, "c", 1)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan))
+      assert(allExchanges(plan).size === 1, s"expected one shuffle:\n$plan")
+      assert(exchangesOverUnion(plan).isEmpty, s"unexpected shuffles over the union:\n$plan")
+      val union = collect(plan) { case u: UnionExec => u }.head
+      assert(union.children.head.exists(_.isInstanceOf[BatchScanExec]),
+        s"expected the keyed scan to keep its layout:\n$plan")
+      assert(hasGroupedUnion(plan), s"expected a grouped union:\n$plan")
+    }
+  }
+
+  test("SPARK-61785: keep the domain more children declare over a hash layout") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_V2_BUCKETING_ENABLED.key -> "true",
+        // The keyed domain holds four partitions against a two-partition exchange.
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_MAX_TARGET_PARTITION_NUM_FACTOR.key -> "2") {
+      createTable("keyed_one", columns, Array(Expressions.identity("id")))
+      createTable("keyed_two", columns, Array(Expressions.identity("id")))
+      createTable("no_layout", columns, Array.empty[Transform])
+      sql("INSERT INTO testcat.ns.keyed_one VALUES " +
+        "(1, 'a', timestamp'2022-01-01'), (2, 'c', timestamp'2022-01-02'), " +
+        "(3, 'e', timestamp'2022-01-03'), (4, 'g', timestamp'2022-01-04')")
+      sql("INSERT INTO testcat.ns.keyed_two VALUES " +
+        "(1, 'b', timestamp'2022-01-05'), (2, 'd', timestamp'2022-01-06'), " +
+        "(3, 'f', timestamp'2022-01-07'), (4, 'h', timestamp'2022-01-08')")
+      sql("INSERT INTO testcat.ns.no_layout VALUES (1, 'x', timestamp'2022-01-09')")
+      // Two children declare the keyed domain and one offers a hash layout instead: the domain
+      // wins, so the hash leg is laid out on it.
+      val df = sql("SELECT id, data, row_number() OVER (PARTITION BY id ORDER BY data) rn " +
+        "FROM (SELECT id, data FROM testcat.ns.keyed_one UNION ALL " +
+        "SELECT id, data FROM testcat.ns.keyed_two UNION ALL " +
+        "SELECT /*+ REPARTITION(2, id) */ id, data FROM testcat.ns.no_layout)")
+      checkAnswer(df, Seq(Row(1, "a", 1), Row(1, "b", 2), Row(1, "x", 3), Row(2, "c", 1),
+        Row(2, "d", 2), Row(3, "e", 1), Row(3, "f", 2), Row(4, "g", 1), Row(4, "h", 2)))
+      val plan = df.queryExecution.executedPlan
+      assert(satisfiesRequirements(plan))
+      // The user repartition leg keeps its exchange and takes the keyed one on top.
+      assert(allExchanges(plan).size === 2, s"expected two shuffles:\n$plan")
+      assert(exchangesOverUnion(plan).isEmpty, s"unexpected shuffles over the union:\n$plan")
+      val union = collect(plan) { case u: UnionExec => u }.head
+      assert(union.children.take(2).forall(_.exists(_.isInstanceOf[BatchScanExec])),
+        s"expected both keyed children to keep their layouts:\n$plan")
+      assert(hasGroupedUnion(plan), s"expected a grouped union:\n$plan")
     }
   }
 
@@ -2405,9 +3583,9 @@ class KeyGroupedPartitioningSuite
     val expected = Seq(Row(1L, 0L, 1L), Row(2L, 0L, 2L), Row(2L, 1L, 1L), Row(3L, 1L, 2L))
 
     // A one-side shuffle builds its partition expression over the other side's join key. That is
-    // `b + c` here, or `bucket(4, b + c)` over a bucketed side. No single cluster key stands for
-    // either, so a spec over one pairs with nothing and is no layout to shuffle onto. AQE
-    // validates the first plan. The second join of the second query asks what to shuffle onto.
+    // `b + c` here, or `bucket(4, b + c)` over a bucketed side. The identity form (`b + c`) pairs
+    // as it stands; the transform form does not, so it is no layout to shuffle onto. The second
+    // join of the second query asks what to shuffle onto.
     withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
@@ -2415,11 +3593,161 @@ class KeyGroupedPartitioningSuite
         sql("""SELECT i.id, p.b, p.c FROM testcat.ns.ident i
               |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c""".stripMargin),
         expected)
-      checkAnswer(
-        sql("""SELECT b4.id, q.b, q.c FROM testcat.ns.bucket4 b4
-              |JOIN testcat.ns.plain2 p ON b4.id = p.b + p.c
-              |JOIN testcat.ns.plain2 q ON p.b = q.b AND p.c = q.c""".stripMargin),
-        expected)
+      val second = sql("""SELECT b4.id, q.b, q.c FROM testcat.ns.bucket4 b4
+                         |JOIN testcat.ns.plain2 p ON b4.id = p.b + p.c
+                         |JOIN testcat.ns.plain2 q ON p.b = q.b AND p.c = q.c""".stripMargin)
+      checkAnswer(second, expected)
+      // `bucket(4, b + c)` is not paired as it stands, so the second join cannot reuse the first
+      // join's layout: the first join shuffles one side onto the bucket template, and the second
+      // join shuffles both sides onto `b` and `c`.
+      assert(collectAllShuffles(second.queryExecution.executedPlan).size === 3,
+        s"the transform template is not paired:\n${second.queryExecution.executedPlan}")
+    }
+  }
+
+  test("SPARK-62561: a partitioned side covering one of two join keys still pairs") {
+    // The keyed side is partitioned by `k2` only, while the join also names `k1`, so the V2
+    // co-partition key requirement is turned off to plan the one-side shuffle. The shuffled
+    // side's expression at that position is its own join key (`b + c`, the identity form).
+    createTable("identK",
+      Array(Column.create("k1", LongType), Column.create("k2", LongType)),
+      Array(identity("k2")))
+    sql("INSERT INTO testcat.ns.identK VALUES (1, 1), (2, 2), (3, 3), (4, 0)")
+    createTable("plainK", Array(Column.create("k1", LongType), Column.create("b", LongType),
+      Column.create("c", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plainK VALUES (1, 0, 1), (2, 0, 2), (2, 1, 1), (3, 1, 2)")
+    val expected = Seq(Row(1L, 1L, 0L, 1L), Row(2L, 2L, 0L, 2L),
+      Row(2L, 2L, 1L, 1L), Row(3L, 3L, 1L, 2L))
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+        SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN.key -> "true") {
+      val df = sql("""SELECT i.k1, i.k2, p.b, p.c FROM testcat.ns.identK i
+                     |JOIN testcat.ns.plainK p ON i.k1 = p.k1 AND i.k2 = p.b + p.c""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+        s"the one-side shuffle must not be repeated:\n${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62561: a multi-key layout pairs an identity and a transform position") {
+    // The shuffled side is laid out on the keyed side's partitioning: `identity(id)` becomes the
+    // shuffled side's own join key (`b + c`, the identity form), and `bucket(4, d)` is rebuilt over
+    // its `d`. Both positions have to pair, one through the identity clause and one through the
+    // same transform function.
+    createTable("identMulti", Array(Column.create("id", LongType), Column.create("d", LongType)),
+      Array(identity("id"), bucket(4, "d")))
+    sql("INSERT INTO testcat.ns.identMulti VALUES (1, 1), (2, 2), (3, 3), (4, 0)")
+    createTable("plain3", Array(Column.create("b", LongType), Column.create("c", LongType),
+      Column.create("d", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plain3 VALUES (0, 1, 1), (0, 2, 2), (1, 1, 2), (1, 2, 3)")
+    val expected = Seq(Row(1L, 0L, 1L, 1L), Row(2L, 0L, 2L, 2L),
+      Row(2L, 1L, 1L, 2L), Row(3L, 1L, 2L, 3L))
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN.key -> "true") {
+      val df = sql("""SELECT i.id, p.b, p.c, p.d FROM testcat.ns.identMulti i
+                     |JOIN testcat.ns.plain3 p ON i.id = p.b + p.c AND i.d = p.d""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+        s"the one-side shuffle must not be repeated:\n${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62561: a one-side shuffle's identity layout is not shuffled again on a re-plan") {
+    // A one-side shuffle builds its partition expression over the shuffled side's own join key,
+    // which can be over several columns, so `keyPositions` maps that layout to nothing. A re-plan
+    // has to pair it as it stands: `forceOptimizeSkewedJoin` re-runs `EnsureRequirements` on a
+    // plan whose pair fails validation, which is what nests a second shuffle over the first. A
+    // bucketed template (`bucket(4, b + c)`) is untouched: it neither pairs nor can be reused.
+    createIdentityIdTable()
+    createPlain2Table()
+    val expected = Seq(Row(1L, 0L, 1L), Row(2L, 0L, 2L), Row(2L, 1L, 1L), Row(3L, 1L, 2L))
+    // The keyed side may be either input.
+    val queries = Seq(
+      "keyed side first" ->
+        """SELECT i.id, p.b, p.c FROM testcat.ns.ident i
+          |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c""",
+      "keyed side second" ->
+        """SELECT i.id, p.b, p.c FROM testcat.ns.plain2 p
+          |JOIN testcat.ns.ident i ON i.id = p.b + p.c""")
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN.key -> "true") {
+      queries.foreach { case (clue, query) =>
+        withClue(s"$clue: ") {
+          val df = sql(query.stripMargin)
+          checkAnswer(df, expected)
+          assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+            s"the one-side shuffle must not be repeated:\n${df.queryExecution.executedPlan}")
+          assert(satisfiesRequirements(df.queryExecution.executedPlan))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62561: a later join pairs a join output's own-key member") {
+    // The first join shuffles `plain2` onto the identity layout of `ident`, placed by `b + c`,
+    // which is that side's own join key for the second join. The second join has to pair with the
+    // output as it stands instead of shuffling each side onto a hash layout. A RIGHT JOIN keeps
+    // the shuffled side, so the output may hold keys outside the declared ones, and a broadcast
+    // join reports the keyed side's layout over the build side's join key.
+    createIdentityIdTable()
+    createPlain2Table()
+    val rows = Seq(Row(1L, 0L, 1L), Row(2L, 0L, 2L), Row(2L, 1L, 1L), Row(3L, 1L, 2L))
+    val queries = Seq(
+      ("inner",
+        """SELECT i.id, p.b, p.c FROM testcat.ns.ident i
+          |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c
+          |JOIN testcat.ns.ident j ON p.b + p.c = j.id""".stripMargin,
+        rows, 1),
+      ("right join keeps the shuffled side",
+        """SELECT i.id, p.b, p.c FROM testcat.ns.ident i
+          |RIGHT JOIN testcat.ns.plain2 p ON i.id = p.b + p.c
+          |JOIN testcat.ns.ident j ON p.b + p.c = j.id""".stripMargin,
+        rows, 1),
+      ("broadcast join streams the keyed side",
+        """SELECT l.b, l.c FROM
+          |  (SELECT /*+ BROADCAST(p) */ p.b, p.c FROM testcat.ns.ident i
+          |   JOIN testcat.ns.plain2 p ON i.id = p.b + p.c) l
+          |JOIN testcat.ns.ident j ON l.b + l.c = j.id""".stripMargin,
+        Seq(Row(0L, 1L), Row(0L, 2L), Row(1L, 1L), Row(1L, 2L)), 0))
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+      queries.foreach { case (clue, query, expected, shuffles) =>
+        withClue(s"$clue: ") {
+          val df = sql(query)
+          checkAnswer(df, expected)
+          assert(collectAllShuffles(df.queryExecution.executedPlan).size === shuffles,
+            s"the second join must pair the output as it stands:\n" +
+              s"${df.queryExecution.executedPlan}")
+          assert(satisfiesRequirements(df.queryExecution.executedPlan))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62561: a one-side shuffle's struct-field layout is not shuffled again") {
+    // `s.a` has one reference, `s`, which is not a cluster key, so only the identity form places
+    // the layout. A re-plan has to pair it as it stands instead of shuffling it again.
+    createIdentityIdTable()
+    createStructTable()
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN.key -> "true") {
+      val df = sql(
+        "SELECT i.id, ps.s FROM testcat.ns.ident i JOIN testcat.ns.ps ps ON i.id = ps.s.a")
+      checkAnswer(df, (0 until 8).map(i => Row(i.toLong, Row(i.toLong, (7 - i).toLong))))
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+        s"the one-side shuffle must not be repeated:\n${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
     }
   }
 
@@ -2616,12 +3944,11 @@ class KeyGroupedPartitioningSuite
           }
         }
         try {
-          // A new `PlannedScan` makes the copy plan the connector's replacement partitions, and a
-          // rewritten runtime filter makes it distinct for tree replacement, while the true literal
-          // leaves those partitions unchanged.
+          // A case-class copy plans the connector's replacement partitions, and a rewritten runtime
+          // filter makes it distinct for tree replacement, while the true literal leaves those
+          // partitions unchanged.
           inMemoryScan.data = newData
-          val rebuilt = leftScan.copy(plannedScan = new PlannedScan(leftScan.scan),
-            runtimeFilters = Seq(Literal.TrueLiteral))
+          val rebuilt = leftScan.copy(runtimeFilters = Seq(Literal.TrueLiteral))
           assert(rebuilt.outputPartitioning.numPartitions == replacementKeys.size)
           assert(rebuilt.outputPartitioning != leftScan.outputPartitioning ||
             replacementKeys == Seq(1, 2))
@@ -3560,6 +4887,27 @@ class KeyGroupedPartitioningSuite
         assert(allGroupPartitions.size === 1,
           "expected 1 GroupPartitionsExec above the checkpointed join for dedup")
       }
+    }
+  }
+
+  test("SPARK-60541: a checkpointed scan with a transform partitioning stays in whole-stage " +
+      "codegen") {
+    // The test catalog's `bucket` has only `produceResult`, so a node that evaluates it runs
+    // outside whole-stage codegen. The scan of the checkpoint only reports it in its partitioning.
+    createTable(items, Array(Column.create("id", LongType), Column.create("name", StringType)),
+      Array(bucket(4, "id")))
+    sql(s"INSERT INTO testcat.ns.$items VALUES (1, 'a'), (2, 'b'), (3, 'a'), (5, 'c')")
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = spark.table(s"testcat.ns.$items").localCheckpoint().groupBy("name").count()
+      checkAnswer(df, Seq(Row("a", 2), Row("b", 1), Row("c", 1)))
+      val plan = df.queryExecution.executedPlan
+      val scans = collect(plan) { case r: RDDScanExec => r }
+      assert(scans.size == 1 && (scans.head.outputPartitioning match {
+        case k: physical.KeyedPartitioning =>
+          k.expressions.exists(_.isInstanceOf[TransformExpression])
+        case _ => false
+      }), s"test setup:\n$plan")
+      assert(codegenStageNodes(plan).exists(_.isInstanceOf[RDDScanExec]), plan)
     }
   }
 
@@ -5426,6 +6774,38 @@ class KeyGroupedPartitioningSuite
               Row(2, 2, 2, 2, "cc", "cc")
             ))
           }
+      }
+    }
+  }
+
+  test("SPARK-62742: a bucket transform does not reduce onto a days transform") {
+    // One position on each side, over the same join key: `bucket(4, ts)` against `days(ts)`. A
+    // bucket function implements only the bucket overload of `ReducibleFunction`, so there is no
+    // reducer: the pair cannot be planned as a storage-partitioned join, and the join shuffles.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("ts", TimestampType), Column.create("v", LongType)),
+        Array(bucket(4, "ts")))
+      sql("INSERT INTO testcat.ns.l VALUES " +
+        "(cast('2020-01-01 00:00:00' as timestamp), 10), " +
+        "(cast('2020-01-02 00:00:00' as timestamp), 20)")
+      createTable("r", Array(Column.create("ts", TimestampType), Column.create("w", LongType)),
+        Array(days("ts")))
+      sql("INSERT INTO testcat.ns.r VALUES " +
+        "(cast('2020-01-01 00:00:00' as timestamp), 100), " +
+        "(cast('2020-01-03 00:00:00' as timestamp), 300)")
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        val df = sql("SELECT l.ts, l.v, r.w FROM testcat.ns.l l JOIN testcat.ns.r r ON l.ts = r.ts")
+        checkAnswer(df, Seq(Row(Timestamp.valueOf("2020-01-01 00:00:00"), 10L, 100L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).size === 2,
+          s"no reducer pairs the bucket with the days transform, so the join shuffles:\n$plan")
+        assert(collectAllGroupPartitions(plan).isEmpty,
+          s"no pair is planned on the two layouts:\n$plan")
       }
     }
   }
@@ -10074,7 +11454,7 @@ class KeyGroupedPartitioningSuite
           |""".stripMargin
       // SPARK-59272: both settings of partition filtering plan the same join. Were the merge free
       // to narrow a marked layout, the inner join would keep only the [1] intersection, one group
-      // over r's two input partitions, and r would give up its keyed claim on the count clause.
+      // over r's two input partitions, and pruning the other would make r give up its keyed claim.
       Seq(false, true).foreach { partitionFilter =>
         withSQLConf(
             SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
@@ -10333,6 +11713,7 @@ class KeyGroupedPartitioningSuite
       Seq(false, true).foreach { aqe =>
         withSQLConf(
             SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
             SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
             SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
           val df = sql(query)
@@ -10362,13 +11743,19 @@ class KeyGroupedPartitioningSuite
             assert(collectAllShuffles(plan).size == 1,
               s"the join pairs instead of re-shuffling the union side:\n$plan")
           }
+          // A partner holding a subset of the declared keys pairs too. The join aligns both sides
+          // to the merged keys. That only coalesces the union side and pads the partner, so the
+          // union side keeps the claim with its routing lost, as above.
           val smaller = sql(query.replace("JOIN testcat.ns.ja a2", "JOIN testcat.ns.js a2"))
           checkAnswer(smaller, Seq(Row(1, 2), Row(2, 2)))
           if (!aqe) {
             val plan = smaller.queryExecution.executedPlan
             assert(ValidateRequirements.validate(plan))
-            assert(collectAllShuffles(plan).size == 2,
-              s"different declared key sets must fall back to a valid shuffle plan:\n$plan")
+            assert(keyedPartitioningsOf(collectAllGroupPartitions(plan)).exists(kp =>
+              kp.isGrouped && kp.mayContainUnknownPartitionKeys && !kp.unknownKeysRouted),
+              s"the union side keeps the claim and loses the routing:\n$plan")
+            assert(collectAllShuffles(plan).size == 1,
+              s"the join pairs through the alignment instead of re-shuffling:\n$plan")
           }
         }
       }
@@ -11388,14 +12775,13 @@ class KeyGroupedPartitioningSuite
     }
   }
 
-  test("SPARK-59050: SPJ: regrouping a marked layout must not keep the unknown-keyed claim") {
-    // The union declares keys in child order [3, 4, 1, 2]; the first join one-side-shuffles rt's
-    // out-of-set id=5 onto it at hash(5) % 4 and marks the layout. The second join aligns that
-    // marked side to rs's sorted keys [1, 2, 3, 4] with a GroupPartitionsExec, which reorders the
-    // partitions and moves the id=5 row, so the regrouped layout may no longer claim the
-    // hash-routing contract. b is an independent one-side-shuffled marked layout [1, 2, 3, 4] with
-    // id=5 at hash(5) % 4. If the regrouped side kept the claim, the final marked-vs-marked join
-    // would skip the shuffle and the two id=5 rows (at different partitions) would never meet.
+  test("SPARK-59050: SPJ: marked layouts in different key orders still shuffle before they join") {
+    // The union declares keys in child order [3, 4, 1, 2]. The first join one-side-shuffles rt's
+    // out-of-set id=5 onto it at hash(5) % 4 and marks the layout. The second join aligns rs to
+    // that order, so the marked side keeps its routing. b is an independent one-side-shuffled
+    // marked layout [1, 2, 3, 4] with id=5 at hash(5) % 4. The two id=5 rows sit at the same index
+    // but under different keys. Pairing the sides would align one to the other's key order and move
+    // its id=5 row, so the final marked-vs-marked join must shuffle.
     val cols = Array(Column.create("id", IntegerType), Column.create("data", StringType))
     createTable("rp", cols, Array(identity("id")))
     createTable("rq", cols, Array(identity("id")))
@@ -11433,39 +12819,269 @@ class KeyGroupedPartitioningSuite
       withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
         checkAnswer(sql(query), expected)
       }
-      withSQLConf(
-          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
-          "spark.sql.autoBroadcastJoinThreshold" -> "-1",
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-        val df = sql(query)
-        checkAnswer(df, expected)
-        // The regrouped marked side can no longer claim the hash-routing contract. Four one-side
-        // shuffles, all keyed with unknown partition keys: rt onto the union, rs onto the marked
-        // side once the second join declines, rt2 onto ra2, and the final join's one-side shuffle.
-        // Before SPARK-59050 the final join storage-partitioned (only the first and third
-        // shuffles) and silently lost the id=5 row.
-        //
-        // The second join's shuffle is this fix's. The give-up happens inside the node, so it used
-        // to arrive after that join had already committed to the pairing and skipped both
-        // shuffles, leaving a plan `ValidateRequirements` rejects, which every AQEShuffleReadRule
-        // and OptimizeSkewedJoin then refuses to touch. The join now asks its two built children
-        // whether they still declare the same aligned keys, and declines when they do not. The
-        // validation assert comes first, because it names the reason the shuffle below exists.
-        assert(ValidateRequirements.validate(df.queryExecution.executedPlan),
-          "the executed plan must satisfy every operator's required distribution")
-        assertShuffleMayContainUnknownPartitionKeys(df.queryExecution.executedPlan,
-          Seq(true, true, true, true))
+      Seq(false, true).foreach { aqe =>
+        withSQLConf(
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+            "spark.sql.autoBroadcastJoinThreshold" -> "-1",
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+          val df = sql(query)
+          checkAnswer(df, expected)
+          val plan = stripAQEPlan(df.queryExecution.executedPlan)
+          // Three one-side shuffles, all keyed with unknown partition keys: rt onto the union,
+          // rt2 onto ra2, and the final join's one-side shuffle of b onto r2. Before SPARK-59050
+          // the final join storage-partitioned (only the first two shuffles) and silently lost the
+          // id=5 row.
+          //
+          // The second join needs no shuffle (SPARK-59575). rs is aligned to the marked side's key
+          // order, and it holds only keys the marked side declares. The validation assert pins
+          // that both sides still satisfy the join's distribution.
+          assert(ValidateRequirements.validate(plan),
+            s"aqe=$aqe: the executed plan must satisfy every operator's required distribution")
+          assertShuffleMayContainUnknownPartitionKeys(plan, Seq(true, true, true))
+        }
+      }
+    }
+  }
+
+  /** Whether the cached scans in `plan` all report a marked layout whose routing still holds. */
+  private def cachedScansAreRoutedMarked(plan: SparkPlan): Boolean = {
+    val scans = collect(plan) { case s: InMemoryTableScanExec => s }
+    scans.nonEmpty && scans.forall { s =>
+      keyedPartitioningsOf(Seq(s)).exists(kp =>
+        kp.mayContainUnknownPartitionKeys && kp.unknownKeysRouted)
+    }
+  }
+
+  test("SPARK-59575: SPJ: a cached marked layout that partial clustering replicates shuffles") {
+    // A cached plan carries a marked layout into a later join, where partial clustering can make
+    // it the side that replicates. That alignment gives the keyed claim up, so the pairing gate
+    // declines and the join shuffles both sides, which keeps the plan valid.
+    val cols = Array(Column.create("id", IntegerType), Column.create("data", StringType))
+    createTable("gm", cols, Array(identity("id")))
+    createTable("gu", cols, Array.empty)
+    createTable("gp", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.gm VALUES (1, 'm1'), (2, 'm2'), (3, 'm3')")
+    sql("INSERT INTO testcat.ns.gu VALUES (1, 'u1'), (2, 'u2'), (3, 'u3'), (5, 'u5')")
+    sql("INSERT INTO testcat.ns.gp VALUES " +
+      (1 to 10).flatMap(i => Seq(s"(1, 'p$i')", s"(2, 'p$i')")).mkString(", "))
+    val expected = for (id <- 1 to 2; i <- 1 to 10) yield Row(id, s"u$id", s"p$i")
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        "spark.sql.autoBroadcastJoinThreshold" -> "-1") {
+      // The left join one-side-shuffles gu onto gm's [1, 2, 3], and its id=5 row is undeclared.
+      val marked = sql("SELECT /*+ MERGE(gm, gu) */ gu.id AS id, gu.data AS d " +
+        "FROM testcat.ns.gu LEFT JOIN testcat.ns.gm ON gm.id = gu.id")
+      marked.cache()
+      try {
+        marked.count()
+        marked.createOrReplaceTempView("gc")
+        withSQLConf(
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
+          Seq(false, true).foreach { aqe =>
+            withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+              val appender = new LogAppender("the pairing gate")
+              withLogAppender(appender, loggerNames = Seq(classOf[EnsureRequirements].getName),
+                  level = Some(Level.INFO)) {
+                val df =
+                  sql("SELECT gc.id, gc.d, gp.data FROM gc JOIN testcat.ns.gp ON gc.id = gp.id")
+                checkAnswer(df, expected)
+                if (!aqe) {
+                  val plan = df.queryExecution.executedPlan
+                  assert(cachedScansAreRoutedMarked(plan), s"the cached side is marked:\n$plan")
+                  assert(ValidateRequirements.validate(plan))
+                  assert(collectAllShuffles(plan).size == 2,
+                    s"the gate declines the pairing and both sides shuffle:\n$plan")
+                }
+              }
+              // Every earlier refusal in `checkKeyGroupCompatible` gives the same two shuffles,
+              // so the log is what shows that the gate itself declined.
+              assert(appender.loggingEvents.exists(_.getMessage.getFormattedMessage
+                .contains("Not storage-partitioning this join after all")),
+                s"aqe=$aqe: the pairing gate declines the join")
+            }
+          }
+        }
+      } finally {
+        marked.unpersist()
+        spark.catalog.dropTempView("gc")
+      }
+    }
+  }
+
+  test("SPARK-59575: SPJ: two cached marked layouts in a union's key order pair as they stand") {
+    // Two marked sides pair only while both route their undeclared rows by the hash. Each cached
+    // side declares the union's key order [3, 4, 1, 2]. Partial clustering pushes the merged keys
+    // to both, in that declared order, so neither alignment moves a partition. Both keep their
+    // routing, and the join needs no shuffle.
+    val cols = Array(Column.create("id", IntegerType), Column.create("data", StringType))
+    createTable("hp", cols, Array(identity("id")))
+    createTable("hq", cols, Array(identity("id")))
+    createTable("ht1", cols, Array.empty)
+    createTable("ht2", cols, Array.empty)
+    sql("INSERT INTO testcat.ns.hp VALUES (3, 'p3'), (4, 'p4')")
+    sql("INSERT INTO testcat.ns.hq VALUES (1, 'q1'), (2, 'q2')")
+    sql("INSERT INTO testcat.ns.ht1 VALUES " + (1 to 5).map(i => s"($i, 'a$i')").mkString(", "))
+    sql("INSERT INTO testcat.ns.ht2 VALUES " + (1 to 5).map(i => s"($i, 'b$i')").mkString(", "))
+    val expected = (1 to 5).map(i => Row(i, s"a$i", s"b$i"))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        "spark.sql.autoBroadcastJoinThreshold" -> "-1") {
+      // Each right join one-side-shuffles its table onto the union, and its id=5 row is undeclared.
+      def markedSide(t: String): DataFrame = sql(s"SELECT tt.id AS id, tt.data AS d FROM (" +
+        "SELECT id FROM testcat.ns.hp UNION ALL SELECT id FROM testcat.ns.hq" +
+        s") u RIGHT OUTER JOIN testcat.ns.$t tt ON u.id = tt.id")
+      var sides = Seq.empty[DataFrame]
+      try {
+        Seq("ht1" -> "hc1", "ht2" -> "hc2").foreach { case (t, view) =>
+          val side = markedSide(t)
+          sides :+= side
+          side.cache()
+          side.count()
+          side.createOrReplaceTempView(view)
+        }
+        withSQLConf(
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true",
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+          val df = sql("SELECT hc1.id, hc1.d, hc2.d FROM hc1 JOIN hc2 ON hc1.id = hc2.id")
+          checkAnswer(df, expected)
+          val plan = df.queryExecution.executedPlan
+          assert(cachedScansAreRoutedMarked(plan), s"both cached sides are marked:\n$plan")
+          assert(ValidateRequirements.validate(plan))
+          assert(collectAllShuffles(plan).isEmpty, s"the two sides pair as they stand:\n$plan")
+        }
+      } finally {
+        sides.foreach(_.unpersist())
+        Seq("hc1", "hc2").foreach(spark.catalog.dropTempView)
+      }
+    }
+  }
+
+  test("SPARK-59575: SPJ: a marked side aligned in its own key order stays a shuffle template") {
+    // The union declares keys in child order [3, 4, 1, 2], and the first join marks st's
+    // one-side-shuffled layout in that order. The second join aligns ss to it rather than to the
+    // sorted keys, so the marked side keeps its hash routing. The third join then shuffles only
+    // the unkeyed t3 onto it. Aligned to the sorted keys, the marked side would lose its routing,
+    // and the third join would shuffle the second join's whole output as well. The marked side is
+    // the second join's left side in one query and its right side in the other.
+    val cols = Array(Column.create("id", IntegerType), Column.create("data", StringType))
+    createTable("sp", cols, Array(identity("id")))
+    createTable("sq", cols, Array(identity("id")))
+    createTable("ss", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.sp VALUES (3, 'p3'), (4, 'p4')")
+    sql("INSERT INTO testcat.ns.sq VALUES (1, 'q1'), (2, 'q2')")
+    sql("INSERT INTO testcat.ns.ss VALUES (1, 's1'), (2, 's2'), (3, 's3'), (4, 's4')")
+
+    withTable("st", "st3") {
+      sql("CREATE TABLE st (id INT, data STRING) USING parquet")
+      sql("INSERT INTO st VALUES (1,'t1'),(2,'t2'),(3,'t3'),(4,'t4'),(5,'t5')")
+      sql("CREATE TABLE st3 (id INT, data STRING) USING parquet")
+      sql("INSERT INTO st3 VALUES (1,'y1'),(2,'y2'),(3,'y3'),(4,'y4'),(5,'y5')")
+
+      val marked =
+        """SELECT tt.id AS id FROM (
+          |  SELECT id FROM testcat.ns.sp UNION ALL SELECT id FROM testcat.ns.sq
+          |) u RIGHT OUTER JOIN st tt ON u.id = tt.id""".stripMargin
+      val queries = Seq(
+        "marked side on the left" ->
+          s"""SELECT r2.id, t3.data
+             |FROM (
+             |  SELECT r1.id FROM ($marked) r1 LEFT OUTER JOIN testcat.ns.ss ss ON r1.id = ss.id
+             |) r2
+             |JOIN st3 t3 ON r2.id = t3.id""".stripMargin,
+        "marked side on the right" ->
+          s"""SELECT r2.id, t3.data
+             |FROM (
+             |  SELECT r1.id FROM testcat.ns.ss ss RIGHT OUTER JOIN ($marked) r1 ON ss.id = r1.id
+             |) r2
+             |JOIN st3 t3 ON r2.id = t3.id""".stripMargin)
+      val expected = (1 to 5).map(i => Row(i, s"y$i"))
+
+      queries.foreach { case (clue, query) =>
+        withClue(s"$clue: ") {
+          withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+            checkAnswer(sql(query), expected)
+          }
+          withSQLConf(
+              SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+              SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+              SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+              "spark.sql.autoBroadcastJoinThreshold" -> "-1",
+              SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+            val df = sql(query)
+            checkAnswer(df, expected)
+            val plan = df.queryExecution.executedPlan
+            assert(ValidateRequirements.validate(plan))
+            // st onto the union, and st3 onto the marked side. Both are keyed one-side shuffles.
+            assertShuffleMayContainUnknownPartitionKeys(plan, Seq(true, true))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-59575: SPJ: a marked side read twice pairs over a reused exchange") {
+    // Each branch of the UNION ALL aligns a different keyed table to the same marked side, so the
+    // second branch reuses the first one's shuffle of st. A `ReusedExchangeExec` reports that
+    // shuffle's partitioning remapped onto its own output, and the `GroupPartitionsExec` above it
+    // has to accept that as the partitioning it was planned over. The union is in both key orders:
+    // the sorted one failed this way before the declared-order merge too.
+    val cols = Array(Column.create("id", IntegerType), Column.create("data", StringType))
+    Seq("sp", "sq", "ss", "ssub").foreach(t => createTable(t, cols, Array(identity("id"))))
+    sql("INSERT INTO testcat.ns.sp VALUES (3, 'p3'), (4, 'p4')")
+    sql("INSERT INTO testcat.ns.sq VALUES (1, 'q1'), (2, 'q2')")
+    sql("INSERT INTO testcat.ns.ss VALUES (1, 's1'), (2, 's2'), (3, 's3'), (4, 's4')")
+    sql("INSERT INTO testcat.ns.ssub VALUES (2, 'u2'), (4, 'u4')")
+
+    withTable("st") {
+      sql("CREATE TABLE st (id INT, data STRING) USING parquet")
+      sql("INSERT INTO st VALUES (1,'t1'),(2,'t2'),(3,'t3'),(4,'t4'),(5,'t5')")
+      val expected = (1 to 5).flatMap(i => Seq.fill(2)(Row(i, s"t$i")))
+
+      Seq("sp" -> "sq", "sq" -> "sp").foreach { case (first, second) =>
+        def side(other: String): String =
+          s"""SELECT m.id, m.data FROM (
+             |  SELECT tt.id, tt.data FROM (
+             |    SELECT id FROM testcat.ns.$first UNION ALL SELECT id FROM testcat.ns.$second
+             |  ) u RIGHT OUTER JOIN st tt ON u.id = tt.id
+             |) m LEFT OUTER JOIN testcat.ns.$other s ON m.id = s.id""".stripMargin
+        val query = side("ss") + "\nUNION ALL\n" + side("ssub")
+        Seq(false, true).foreach { aqe =>
+          withClue(s"$first first, aqe=$aqe: ") {
+            withSQLConf(
+                SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+                SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+                SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+                SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+                "spark.sql.autoBroadcastJoinThreshold" -> "-1",
+                SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+              val df = sql(query)
+              checkAnswer(df, expected)
+              val plan = stripAQEPlan(df.queryExecution.executedPlan)
+              assert(collect(plan) { case r: ReusedExchangeExec => r }.nonEmpty,
+                s"the second branch reuses the shuffle of st:\n$plan")
+              assert(collectAllShuffles(plan).size === 1, s"one shuffle of st:\n$plan")
+              assert(ValidateRequirements.validate(plan))
+            }
+          }
+        }
       }
     }
   }
 
   test("SPARK-59050: SPJ: a reducer-free identity regrouping keeps the unknown-keyed claim") {
-    // Positive counterpart to the regrouping test above. The first join one-side-shuffles pt
-    // onto pa's sorted keys [1, 2, 3] and marks the layout (pt's id=4 is out-of-set). The second
-    // join aligns that marked [1, 2, 3] superset with pb's [1, 2] by pushing the merged keys
-    // [1, 2, 3] to both sides. The marked side already holds exactly the merged keys, so its
-    // GroupPartitionsExec is a reducer-free identity grouping and must keep the claim; only the
-    // subset side pads. This pins that the identity branch is reachable, not dead code.
+    // The first join one-side-shuffles pt onto pa's sorted keys [1, 2, 3] and marks the layout
+    // (pt's id=4 is out-of-set). The second join aligns that marked [1, 2, 3] superset with pb's
+    // [1, 2] by pushing the merged keys [1, 2, 3] to both sides. The marked side already holds
+    // exactly the merged keys, so its GroupPartitionsExec is a reducer-free identity grouping and
+    // must keep the claim; only the subset side pads. This pins that the identity branch is
+    // reachable, not dead code.
     val cols = Array(Column.create("id", IntegerType), Column.create("data", StringType))
     createTable("pa", cols, Array(identity("id")))
     createTable("pb", cols, Array(identity("id")))
@@ -11488,8 +13104,8 @@ class KeyGroupedPartitioningSuite
       }
       // SPARK-59272: partition filtering must not take this join away. On the `true` arm the merge
       // would otherwise intersect down to [1, 2], two groups over the marked side's three input
-      // partitions, which breaks the count clause of `identityGrouping`, forfeits the claim and
-      // makes the pairing gate decline. Both arms plan the same join.
+      // partitions. Pruning the third would forfeit the claim and make the pairing gate decline.
+      // Both arms plan the same join.
       Seq(false, true).foreach { partitionFilter =>
         withSQLConf(
             SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
@@ -11811,13 +13427,51 @@ class KeyGroupedPartitioningSuite
         s"the aggregate's side is grouped over the join:\n$plan")
     }
   }
+
+  test("SPARK-62263: a foldable alias over a multi-key SPJ does not crowd out KeyedPartitioning") {
+    val cols = (1 to 5).map(i => Column.create(s"b$i", IntegerType)).toArray
+    val partitions = (1 to 5).map(i => identity(s"b$i")).toArray
+    createTable("spj_5k", cols, partitions)
+    sql("INSERT INTO testcat.ns.spj_5k VALUES (1, 1, 1, 1, 1), (2, 2, 2, 2, 2)")
+
+    val l = spark.range(5).selectExpr((1 to 5).map(i => s"cast(id as int) as a$i"): _*)
+    val t = spark.table("testcat.ns.spj_5k")
+    val joined = l.join(t, (1 to 5).map(i => l(s"a$i") + 1 === t(s"b$i")).reduce(_ && _))
+      .selectExpr("*", "1 as one")
+      .observe("m", count(lit(1)))
+    val expected = Seq(
+      Row(0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1),
+      Row(1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1))
+
+    Seq(false, true).foreach { aqeEnabled =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqeEnabled.toString,
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2") {
+        // Keep all columns (no narrowing `.select(...)`) so ColumnPruning keeps `1 as one`
+        // alive. Partition by scan keys (`b1..b5`, which 3^5 combinations would drop) and
+        // alias-spelled join keys (`a_i + one`, kept by `observe`).
+        Seq(
+          (1 to 5).map(i => col(s"b$i")),
+          (1 to 5).map(i => col(s"a$i") + col("one"))).foreach { partCols =>
+          val w = Window.partitionBy(partCols: _*).orderBy("a1")
+          val df = joined.withColumn("rn", row_number().over(w))
+          checkAnswer(df, expected)
+          val plan = df.queryExecution.executedPlan
+          val shuffles = collectAllShuffles(plan)
+          assert(shuffles.size == 1, s"aqe=$aqeEnabled, cols=$partCols:\n$plan")
+        }
+      }
+    }
+  }
 }
 
 /**
  * Runs the runtime filtering tests against a catalog whose scans take runtime filters as connector
  * predicates, via [[org.apache.spark.sql.connector.read.SupportsRuntimeFiltering]].
  */
-@ExtendedSQLTest
+@DataSourceV2Test
 class KeyGroupedPartitioningRuntimeFilterSuite
   extends KeyGroupedPartitioningSuiteBase with KeyGroupedPartitioningRuntimeFilterTests {
 
@@ -11832,7 +13486,7 @@ class KeyGroupedPartitioningRuntimeFilterSuite
  * single identity partition column they filter themselves in place on `=` and `IN`, so one node's
  * runtime filter prunes a scan it shares with another node (SPARK-60752).
  */
-@ExtendedSQLTest
+@DataSourceV2Test
 class KeyGroupedPartitioningV2FilterRuntimeFilterSuite
   extends KeyGroupedPartitioningSuiteBase with KeyGroupedPartitioningRuntimeFilterTests {
 
@@ -11849,7 +13503,7 @@ class KeyGroupedPartitioningV2FilterRuntimeFilterSuite
  * expressions, via
  * [[org.apache.spark.sql.internal.connector.SupportsRuntimeCatalystFiltering]].
  */
-@ExtendedSQLTest
+@DataSourceV2Test
 class KeyGroupedPartitioningCatalystRuntimeFilterSuite
   extends KeyGroupedPartitioningSuiteBase with KeyGroupedPartitioningRuntimeFilterTests {
 

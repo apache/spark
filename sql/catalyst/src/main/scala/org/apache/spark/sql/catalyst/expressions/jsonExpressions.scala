@@ -1508,7 +1508,7 @@ case class JsonArray(
           // with `to_json`) has no serializer for the spatial atomics and would fail at runtime.
           // Reject them here so a passing analysis implies a serializable element. The scan mirrors
           // `verifyType`'s traversal (struct fields, array elements, map *values* -- map keys are
-          // written via `toString`, so a spatial key is fine).
+          // written as JSON field names, so a spatial key is fine).
           if (elemCheck.isFailure) {
             result = elemCheck
           } else if (JsonArray.containsUnsupportedJsonType(dt)) {
@@ -1717,22 +1717,19 @@ case class JsonArray(
     // `RETURNING STRING`, which `DataTypeAstBuilder` maps to the companion. (A non-default
     // collation is not `==` to the companion anyway, since StringType.equals compares constraint.)
     val returningSQL = if (returning.eq(StringType)) "" else s" RETURNING ${returning.sql}"
+    // The non-default `NULL ON NULL` always renders. Canonical `sql` (`forceBuiltinOwnership`) also
+    // appends the default `ABSENT ON NULL` so the reparse stays on the direct grammar path instead
+    // of routing to a shadowing routine; the pretty form omits it to keep column names clean.
+    // Mirrors `JsonObjectExpr`.
     val nullSQL = nullBehavior match {
       case JsonConstructorNullBehavior.Null => " NULL ON NULL"
-      case JsonConstructorNullBehavior.Absent => ""
+      case JsonConstructorNullBehavior.Absent =>
+        if (forceBuiltinOwnership) " ABSENT ON NULL" else ""
     }
-    // Add `RETURNING STRING` so a clause-free render still means the built-in when reparsed (a
-    // clause-free call, even a nested one, could bind a shadow). A rendered FORMAT JSON, null, or
-    // RETURNING clause already does that.
-    val rendersFormatJson = rendered.exists {
-      case (v, isJson) => isJson && !directlyImplicit(v)
-    }
-    val ownershipClause =
-      if (forceBuiltinOwnership && !rendersFormatJson && nullSQL.isEmpty &&
-          returningSQL.isEmpty) {
-        " RETURNING STRING"
-      } else ""
-    s"JSON_ARRAY($valuesSQL$nullSQL$returningSQL$ownershipClause)"
+    // A zero-element array drops the leading space of its clauses (`JSON_ARRAY(ABSENT ON NULL)`).
+    val clausesSQL = s"$nullSQL$returningSQL"
+    val inner = if (values.isEmpty) clausesSQL.stripPrefix(" ") else s"$valuesSQL$clausesSQL"
+    s"JSON_ARRAY($inner)"
   }
 
   override protected def withNewChildrenInternal(
@@ -1760,8 +1757,8 @@ object JsonArray {
    * `JacksonGenerator` would have to serialize. These are `AtomicType`s that
    * `JacksonUtils.verifyType` accepts but the JSON writer has no serializer for, so they must be
    * rejected at analysis. The traversal mirrors `verifyType`: it descends into struct fields, array
-   * elements, and map *values* (map keys are written via `toString`, so a spatial key is fine) and
-   * unwraps UDTs.
+   * elements, and map *values* (map keys are written as JSON field names, so a spatial key is fine)
+   * and unwraps UDTs.
    */
   def containsUnsupportedJsonType(dt: DataType): Boolean = dt match {
     case _: GeometryType | _: GeographyType => true
@@ -2885,8 +2882,8 @@ object JsonObjectExpr {
    * `JacksonGenerator` would have to serialize. These are `AtomicType`s that
    * `JacksonUtils.verifyType` accepts but the JSON writer has no serializer for, so they must be
    * rejected at analysis. The traversal mirrors `verifyType`: it descends into struct fields, array
-   * elements, and map *values* (map keys are written via `toString`, so a spatial key is fine) and
-   * unwraps UDTs.
+   * elements, and map *values* (map keys are written as JSON field names, so a spatial key is fine)
+   * and unwraps UDTs.
    */
   def containsUnsupportedJsonType(dt: DataType): Boolean = dt match {
     case _: GeometryType | _: GeographyType => true
