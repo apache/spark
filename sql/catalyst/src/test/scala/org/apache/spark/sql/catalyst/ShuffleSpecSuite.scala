@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.connector.catalog.functions.{FlipLowBitFunction, NonScalarBucketFunction, Reducer, ReducibleFunction, ScalarFunction}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VarcharType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
 
 class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
 
@@ -1008,8 +1008,13 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       (Seq(IntegerType, StringType), StringType("UTF8_LCASE"), false),
       (Seq(IntegerType, StringType("UTF8_LCASE")), VarcharType(10), false),
       // A decimal suits a declared decimal of its scale, so that its unscaled digits are what a
-      // function reads, at the top level at any precision. Not one of another scale.
+      // function reads, with no more precision than declared, whose cast keeps every value
+      // (SPARK-61812), at the top level in either storage. Not one of another scale.
       (Seq(IntegerType, DecimalType(38, 2)), DecimalType(10, 2), true),
+      (Seq(IntegerType, DecimalType(20, 2)), DecimalType(18, 2), true),
+      (Seq(IntegerType, DecimalType(10, 2)), DecimalType(12, 2), false),
+      (Seq(IntegerType, DecimalType(18, 2)), DecimalType(20, 2), false),
+      (Seq(IntegerType, DecimalType(20, 10)), DecimalType(38, 10), false),
       (Seq(IntegerType, DecimalType(38, 18)), DecimalType(10, 2), false),
       (Seq(IntegerType, DecimalType(10, 2)), DecimalType(5, 0), false),
       // A `DATE` and a `TIMESTAMP` are held as an `INT` and a `BIGINT`, so they suit those.
@@ -1083,6 +1088,82 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
         assert(years.canEvaluatePartitioning == evaluable, name)
       }
+    }
+  }
+
+  test("SPARK-61812: createPartitioning refuses a key stored otherwise that it would cast") {
+    // An `INT` key is cast to the declared `BIGINT`, so Spark can evaluate the transform rebuilt
+    // over it. It is stored otherwise than the `BIGINT` column, so a cogroup's key rows would not
+    // compare alike, and the storage check refuses it.
+    val function = new ScalarFunction[Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "bucket"
+      override def canonicalName(): String = "test.bucket"
+      override def produceResult(input: InternalRow): Int =
+        Math.floorMod(input.getLong(1), input.getInt(0).toLong).toInt
+    }
+    val column = AttributeReference("c", LongType)()
+    val spec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(TransformExpression(function, Seq(column), Some(4))),
+        (0 until 4).map(InternalRow(_))),
+      ClusteredDistribution(Seq(column)))
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      val e = intercept[SparkException](
+        spec.createPartitioning(Seq(AttributeReference("k", IntegerType)())))
+      assert(e.getCondition == "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH", e)
+    }
+  }
+
+  test("SPARK-61812: an identity reduce asks the transform rebuilt over the identity column") {
+    // Two instances of one user-defined type are equal whatever their `sqlType`, so an identity
+    // column of one over a `DECIMAL(12,2)` pairs with a bucket over one over a `DECIMAL(10,2)`. The
+    // reduce evaluates the bucket on the identity side's values, which can have more digits than
+    // the function declares, so it is refused, while one over a `DECIMAL(10,2)` is reduced.
+    class DecimalUDT(underlying: DecimalType) extends UserDefinedType[Decimal] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Decimal): Any = obj
+      override def deserialize(datum: Any): Decimal = datum.asInstanceOf[Decimal]
+      override def userClass: Class[Decimal] = classOf[Decimal]
+    }
+    val function = new ScalarFunction[Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, DecimalType(10, 2))
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "bucket"
+      override def canonicalName(): String = "test.bucket"
+      override def produceResult(input: InternalRow): Int = 0
+    }
+    def spec(expression: Expression): KeyedShuffleSpec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(expression), Seq(InternalRow(1))),
+      ClusteredDistribution(expression.references.toSeq))
+    val column = AttributeReference("b", new DecimalUDT(DecimalType(10, 2)))()
+    val bucket = spec(TransformExpression(function, Seq(column), Some(4)))
+    Seq(DecimalType(12, 2) -> false, DecimalType(10, 2) -> true).foreach {
+      case (identityType, reduced) =>
+        val identity = spec(AttributeReference("a", new DecimalUDT(identityType))())
+        withSQLConf(
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+            SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+          assert(identity.areKeysCompatible(bucket, allowReduce = true) == reduced, identityType)
+          assert(bucket.areKeysCompatible(identity, allowReduce = true) == reduced, identityType)
+        }
+    }
+    // A layout Spark cannot evaluate as reported, a bucket over one over a `DECIMAL(12,2)`, is
+    // reduced onto from an identity column over a `DECIMAL(10,2)`, whose rebuilt transform it can.
+    val wider = spec(TransformExpression(function,
+      Seq(AttributeReference("w", new DecimalUDT(DecimalType(12, 2)))()), Some(4)))
+    Seq(DecimalType(10, 2) -> true, DecimalType(12, 2) -> false).foreach {
+      case (identityType, reduced) =>
+        val identity = spec(AttributeReference("a", new DecimalUDT(identityType))())
+        withSQLConf(
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+            SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+          assert(identity.areKeysCompatible(wider, allowReduce = true) == reduced, identityType)
+          assert(wider.areKeysCompatible(identity, allowReduce = true) == reduced, identityType)
+        }
     }
   }
 
