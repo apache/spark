@@ -23,7 +23,7 @@ import com.google.protobuf.{ByteString, Message}
 import com.google.protobuf.Descriptors.FieldDescriptor.JavaType
 
 private[connect] class Abbreviator(thresholds: Map[String, Int]) extends Serializable {
-  private val format = java.text.NumberFormat.getInstance()
+  private val format = java.text.NumberFormat.getInstance(java.util.Locale.US)
   private val MAX_BYTES_SIZE = 8
   private val MAX_STRING_SIZE = 1024
   private val MAX_LEVEL = Int.MaxValue
