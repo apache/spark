@@ -856,4 +856,23 @@ class ComplexTypesSuite extends PlanTest with ExpressionEvalHelper {
     comparePlans(optimized, expected)
     assert(optimized.schema === query.schema)
   }
+
+  test("SPARK-61579: extract a field of every element through a NOT NULL tag of a column") {
+    val elementType = StructType.fromDDL("x INT, y INT")
+    val s = $"s".struct(StructType(Seq(
+      StructField("a", ArrayType(elementType), nullable = false), StructField("y", StringType))))
+    val rel = LocalRelation(s)
+    val a = GetStructField(s, 0, Some("a"))
+    val x = elementType("x")
+    val other = KnownNotNull(If(IsNull(s), Literal.create(null, ArrayType(elementType)), a))
+    val query = rel.select(
+      GetArrayStructFields(KnownNotNull(a), x, 0, 2, containsNull = true) as "x",
+      GetArrayStructFields(other, x, 0, 2, containsNull = true) as "o").analyze
+    val optimized = SimplifyExtractValueOps(query)
+    val expected = rel.select(
+      KnownNotNull(GetArrayStructFields(a, x, 0, 2, containsNull = true)) as "x",
+      GetArrayStructFields(other, x, 0, 2, containsNull = true) as "o").analyze
+    comparePlans(optimized, expected)
+    assert(optimized.schema === query.schema)
+  }
 }

@@ -4680,14 +4680,19 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
 
   test("SPARK-61579: reads through a rebuilt struct keep field metadata, pruning and pushdown") {
     // The same table declared without the nested NOT NULL is read as before the change.
-    def columns(notNull: String): String = s"i INT, s STRUCT<c: CHAR(2), " +
-      s"z: STRING $notNull COMMENT 'zip', p: STRUCT<q: STRING, r: STRING> $notNull>"
+    def columns(notNull: String): String = {
+      val a = s"a: ARRAY<STRUCT<x: INT, y: INT>> $notNull"
+      s"i INT, s STRUCT<c: CHAR(2), z: STRING $notNull COMMENT 'zip', d: CHAR(2) $notNull, " +
+        s"$a, p: STRUCT<q: STRING, r: STRING, $a> $notNull>"
+    }
     withTable("t", "t_nullable") {
       sql(s"CREATE TABLE t(${columns("NOT NULL")}) USING $format")
       sql(s"CREATE TABLE t_nullable(${columns("")}) USING $format")
       Seq("t", "t_nullable").foreach { name =>
         sql(s"""INSERT INTO $name VALUES
-          |(1, named_struct('c', 'a', 'z', 'x', 'p', named_struct('q', 'q', 'r', 'r'))),
+          |(1, named_struct('c', 'a', 'z', 'x', 'd', 'ab',
+          |  'a', array(named_struct('x', 1, 'y', 2)),
+          |  'p', named_struct('q', 'q', 'r', 'r', 'a', array(named_struct('x', 3, 'y', 4))))),
           |(2, NULL)""".stripMargin)
       }
       val z = spark.table("t").schema("s").dataType.asInstanceOf[StructType]("z")
@@ -4722,7 +4727,11 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         "SELECT s.p.q FROM %s",
         "SELECT s.z FROM %s",
         "SELECT i FROM %s WHERE s.z = 'x'",
-        "SELECT i FROM %s WHERE s.p.q = 'q'").foreach { query =>
+        "SELECT i FROM %s WHERE s.p.q = 'q'",
+        "SELECT s.d FROM %s",
+        "SELECT i FROM %s WHERE s.d = 'ab'",
+        "SELECT s.a.x FROM %s",
+        "SELECT s.p.a.x FROM %s").foreach { query =>
         val df = sql(query.format("t"))
         val base = sql(query.format("t_nullable"))
         checkAnswer(df, base)
@@ -4731,6 +4740,34 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
           output(base.queryExecution.optimizedPlan), query)
         assert(readSchema(df) === readSchema(base), query)
         assert(evaluated(df) === evaluated(base), query)
+      }
+      // The comparison on a NOT NULL CHAR field still translates with its read-side padding.
+      assert(evaluated(sql("SELECT i FROM t WHERE s.d = 'ab'")).flatMap(_._2)
+        .exists(_.contains(CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING)))
+    }
+  }
+
+  test("SPARK-61579: reading keeps a NOT NULL below the first level of an element") {
+    val element = "STRUCT<c: CHAR(2), z: STRING NOT NULL>"
+    val columns = "a ARRAY<STRUCT<c: CHAR(2), n: STRUCT<z: STRING NOT NULL> NOT NULL>>, " +
+      s"aa ARRAY<ARRAY<$element>>, am ARRAY<MAP<STRING, $element>>"
+    Seq(false, true).foreach { standardSemantics =>
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standardSemantics.toString) {
+        withTable("t") {
+          sql(s"CREATE TABLE t($columns) USING $format")
+          sql("""INSERT INTO t VALUES (
+            |array(named_struct('c', 'a', 'n', named_struct('z', 'x'))),
+            |array(array(named_struct('c', 'b', 'z', 'y'))),
+            |array(map('k', named_struct('c', 'd', 'z', 'w'))))""".stripMargin)
+          val df = spark.table("t")
+          val expected = Seq("a[].n", "a[].n.z", "aa[][].z", "am[]{}.z")
+          assert(notNullPaths(df.schema) === expected)
+          assert(notNullPaths(df.queryExecution.executedPlan.schema) === expected)
+          val declared = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+            StructType.fromDDL(columns))
+          checkAnswer(df.to(declared), Row(
+            Seq(Row("a ", Row("x"))), Seq(Seq(Row("b ", "y"))), Seq(Map("k" -> Row("d ", "w")))))
+        }
       }
     }
   }
