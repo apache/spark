@@ -918,10 +918,18 @@ case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan with CodegenSup
    * the first child's attributes at the same position.
    */
   private def prepareOutputPartitioning(): Seq[Partitioning] = {
-    // Create a map of attributes from the other children to the first child.
+    // Map every child's partitioning attributes to the first child's output attributes, so all
+    // partitionings are expressed in the same attribute space before comparison. A child's
+    // `outputPartitioning` may reference attributes that differ from its own `output` in any
+    // field `AttributeReference.equals` compares other than `dataType`, which two attributes
+    // sharing an `ExprId` agree on (so name, nullability, metadata, qualifier): a Filter
+    // narrows nullability via `IsNotNull` while passing its child's partitioning through, and
+    // a partitioning built inside a view or subquery carries that relation's qualifier.
+    // `AttributeMap` is keyed by `ExprId`, so remapping every child (including the first)
+    // normalizes all of those.
     val firstAttrs = children.head.output
-    val attributesMap = children.tail.map(_.output).map { otherAttrs =>
-      AttributeMap(otherAttrs.zip(firstAttrs))
+    val attributesMap = children.map(_.output).map { childAttrs =>
+      AttributeMap(childAttrs.zip(firstAttrs))
     }
 
     val partitionings = children.map { child =>
@@ -941,11 +949,8 @@ case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan with CodegenSup
         case p => p
       }
     }
-    val firstPartitioning = partitionings.head
-    val otherPartitionings = partitionings.tail
 
-    val convertedOtherPartitionings = otherPartitionings.zipWithIndex.map { case (p, idx) =>
-      val attributeMap = attributesMap(idx)
+    partitionings.zip(attributesMap).map { case (p, attributeMap) =>
       p match {
         case e: Expression =>
           e.transform {
@@ -955,7 +960,6 @@ case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan with CodegenSup
         case _ => p
       }
     }
-    Seq(firstPartitioning) ++ convertedOtherPartitionings
   }
 
   // Compares two leaf partitionings for union pass-through equivalence. Callers pass leaf
