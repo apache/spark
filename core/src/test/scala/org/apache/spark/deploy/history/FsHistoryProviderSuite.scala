@@ -508,8 +508,9 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
   }
 
   test("SPARK-62086: custom driver log url, no driver log urls recorded") {
-    // Some cluster managers, e.g. Kubernetes, record neither log urls nor attributes for the
-    // driver. APP_ID is provided from the application info.
+    // Some cluster managers, e.g. Kubernetes without spark.ui.custom.driver.log.url, record
+    // neither log urls nor attributes for the driver. APP_ID is provided from the application
+    // info.
     val conf = createTestConf()
       .set(CUSTOM_DRIVER_LOG_URL, "http://newhost:9999/logs/{{APP_ID}}/driver")
     val execInfo = createTestExecutorInfo("app1", "user1", 1)

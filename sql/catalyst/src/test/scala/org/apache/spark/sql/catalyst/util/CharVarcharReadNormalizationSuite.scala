@@ -198,6 +198,32 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     assert(mapRow.getMap(0).valueArray().getStruct(0, 1).getUTF8String(0) === utf8("x  "))
   }
 
+  test("normalization reads untouched siblings with their pruned scan types") {
+    val raw = ArrayType(StructType(Seq(
+      StructField("dropped", IntegerType), StructField("c", CharType(2)),
+      StructField("s", StringType))))
+    val sibling = StructField("s", StringType("UTF8_LCASE"), nullable = false).withComment("read")
+    def layout(c: DataType): DataType = ArrayType(StructType(Seq(
+      sibling, StructField("c", c, nullable = false))), containsNull = false)
+
+    for (c <- Seq(StringType, CharType(2)); mode <- Seq(
+        CharVarcharReadMode.Padding, CharVarcharReadMode.Check)) {
+      val column = attr("n", raw).withDataType(layout(c))
+      val desc = CharVarcharReadNormalization.fromOutput(mode, Seq(column)).get
+      assert(desc.columns === Seq(NormalizedColumn(0, layout(CharType(2)))))
+      val expr = desc.normalizedExprs(Seq(column)).head
+      assert(expr.dataType === layout(c))
+      val input = InternalRow(new GenericArrayData(Array(InternalRow(utf8("Z"), utf8("a")))))
+      val row = desc.rowProjection(Seq(column))(input).getArray(0).getStruct(0, 2)
+      assert(row.getUTF8String(0) === utf8("Z"))
+      assert(row.getUTF8String(1) === utf8("a "))
+    }
+
+    // A bound that appears only in the reader schema must not trigger its own length check.
+    val column = attr("s", StringType).withDataType(CharType(2, "UTF8_LCASE"))
+    assert(CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Check, Seq(column)).isEmpty)
+  }
+
   test("padding pads CHAR values and tolerates values longer than the CHAR length") {
     val output = Seq(attr("c", CharType(5)), attr("long", CharType(3)), attr("v", VarcharType(3)))
     val row = normalize(CharVarcharReadMode.Padding, output,
