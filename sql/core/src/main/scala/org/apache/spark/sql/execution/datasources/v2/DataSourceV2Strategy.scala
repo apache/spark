@@ -162,8 +162,8 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
    * rows for which such a filter is true, so evaluating it again cannot drop a row. The logical
    * plan keeps these filters, and only the physical plan leaves them out.
    *
-   * This is best effort. A conjunct is left out only if it is semantically equal to an
-   * adjustment filter. One that an optimizer rule rewrote after the pushdown, for example by
+   * This is best effort. A conjunct is left out only if it is semantically equal to a conjunct
+   * of an adjustment filter. One that an optimizer rule rewrote after the pushdown, for example by
    * factoring it with another predicate, is evaluated. A conjunct that a rule adds after the
    * pushdown is evaluated unless it is equal to an adjustment filter, even when an adjustment
    * filter implies it.

@@ -55,8 +55,8 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    * is best effort: one that an optimizer rule rewrote, for example by factoring it with another
    * predicate, is evaluated. Spark cannot tell an inferred predicate from a query filter that
    * matches it, so it does not evaluate that query filter either. A scan must therefore not
-   * report as inferred a filter that it returns from [[pushFilters]] for Spark to evaluate,
-   * unless it guarantees that filter for every row it returns.
+   * report as inferred a filter, or a conjunct of one, that it returns from [[pushFilters]] for
+   * Spark to evaluate, unless it guarantees that filter for every row it returns.
    *
    * Scans can opt into separate estimation with
    * `SupportsReportStatistics.useInferredFilterEstimation`. For those scans, inferred filters
