@@ -164,8 +164,9 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
    *
    * This is best effort. A conjunct is left out only if it is semantically equal to an
    * adjustment filter. One that an optimizer rule rewrote after the pushdown, for example by
-   * factoring it with another predicate, is evaluated, and so is one that a rule added after
-   * the pushdown, even if an adjustment filter implies it.
+   * factoring it with another predicate, is evaluated. A conjunct that a rule adds after the
+   * pushdown is evaluated unless it is equal to an adjustment filter, even when an adjustment
+   * filter implies it.
    */
   private def removePostPushdownAdjustmentFilters(
       relation: DataSourceV2ScanRelation,

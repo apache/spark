@@ -2345,10 +2345,10 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     assert(filterConditions(guaranteedPlan) == Seq(And(inferred, pushed)))
     assert(plannedFilterConditions(guaranteedPlan).isEmpty)
 
-    withSQLConf(SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> "false") {
-      assert(plannedFilterConditions(pushedPlan) == Seq(And(And(inferred, pushed), residual)))
-      assert(plannedFilterConditions(guaranteedPlan) == Seq(And(inferred, pushed)))
-    }
+    assert(plannedFilterConditions(pushedPlan, removeAdjustmentFilters = false) ==
+      Seq(And(And(inferred, pushed), residual)))
+    assert(plannedFilterConditions(guaranteedPlan, removeAdjustmentFilters = false) ==
+      Seq(And(inferred, pushed)))
   }
 
   test("a rewritten adjustment filter is evaluated after the scan") {
@@ -2580,12 +2580,20 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     }, s"inferred filters must not reach FilterExec: $physicalFilters")
   }
 
-  /** The conditions of the `FilterExec` nodes that `DataSourceV2Strategy` plans for `plan`. */
-  private def plannedFilterConditions(plan: LogicalPlan): Seq[Expression] = {
-    val physicalPlans = new DataSourceV2Strategy(spark).apply(plan)
-    assert(physicalPlans.size == 1,
-      s"expected DataSourceV2Strategy to plan exactly one physical plan:\n$plan")
-    physicalPlans.head.collect { case filter: FilterExec => filter.condition }
+  /**
+   * The conditions of the `FilterExec` nodes that `DataSourceV2Strategy` plans for `plan`, with
+   * or without the removal of the adjustment filters.
+   */
+  private def plannedFilterConditions(
+      plan: LogicalPlan,
+      removeAdjustmentFilters: Boolean = true): Seq[Expression] = {
+    withSQLConf(SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key ->
+        removeAdjustmentFilters.toString) {
+      val physicalPlans = new DataSourceV2Strategy(spark).apply(plan)
+      assert(physicalPlans.size == 1,
+        s"expected DataSourceV2Strategy to plan exactly one physical plan:\n$plan")
+      physicalPlans.head.collect { case filter: FilterExec => filter.condition }
+    }
   }
 
   private def checkInferredFiltersForScan(logicalFilter: Boolean)(

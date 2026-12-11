@@ -1418,6 +1418,12 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
    * inferred filter holds for every row of the scan by the contract of
    * `SupportsPushDownCatalystFilters.inferredFilters`. So `DataSourceV2Strategy` does not
    * evaluate the ones that are still above the scan.
+   *
+   * An inferred filter can match a filter that the source returned as a post-scan filter. The
+   * rebuild of a merged scan is such a case: it offers the filters above the scan to the
+   * source, the adjustment filters among them, and the source returns the inferred one and
+   * infers it again. Spark cannot tell this from a source that returns a filter that it does
+   * not guarantee, so it relies on the contract here too.
    */
   private[v2] def postPushdownAdjustmentFilters(
       scanRelation: DataSourceV2ScanRelation): Seq[Expression] = {
