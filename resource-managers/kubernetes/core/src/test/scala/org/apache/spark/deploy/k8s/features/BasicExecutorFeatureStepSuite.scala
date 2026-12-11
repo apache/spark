@@ -362,6 +362,25 @@ class BasicExecutorFeatureStepSuite extends SparkFunSuite with BeforeAndAfter {
       ENV_EXECUTOR_ATTRIBUTE_EXECUTOR_ID -> KubernetesTestConf.EXECUTOR_ID))
   }
 
+  test("SPARK-62853: spark.executorEnv.* with $(VAR) references come after the others") {
+    // Kubernetes expands $(VAR) only with the env vars defined earlier in the container.
+    val env = Map(
+      "REGION" -> "us-west-2",
+      "ZONE" -> "us-west-2a",
+      "SPARK_EXECUTOR_ATTRIBUTE_REGION" -> "$(REGION)",
+      "SPARK_EXECUTOR_ATTRIBUTE_ZONE" -> "$(ZONE)")
+    // The iteration order of SparkConf entries changes with their number.
+    Seq(0, 20, 50, 100).foreach { numExtraConfs =>
+      val conf = baseConf.clone()
+      (0 until numExtraConfs).foreach(i => conf.set(s"spark.test.conf$i", "value"))
+      val kconf = KubernetesTestConf.createExecutorConf(sparkConf = conf, environment = env)
+      val executor = new BasicExecutorFeatureStep(kconf, new SecurityManager(conf), defaultProfile)
+        .configurePod(SparkPod.initialPod())
+      assert(executor.container.getEnv.asScala.map(_.getName).filter(env.contains).toSeq === Seq(
+        "REGION", "ZONE", "SPARK_EXECUTOR_ATTRIBUTE_REGION", "SPARK_EXECUTOR_ATTRIBUTE_ZONE"))
+    }
+  }
+
   test("SPARK-53944: Support spark.kubernetes.executor.useDriverPodIP") {
     Seq(
       (false, "bindAddress", "localhost"),
