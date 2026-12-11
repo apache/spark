@@ -622,6 +622,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   // connector.
   private def validateCachedEntryForTransaction(cd: CachedData, txn: Transaction): Boolean = {
     val txnCatalogName = txn.catalog().name()
+    // We do not expect deeply nested cached logical plans.
     def collectRelations(plan: LogicalPlan): Seq[DataSourceV2Relation] = {
       plan.collectWithSubqueries {
         case cached: InMemoryRelation => collectRelations(cached.cacheBuilder.logicalPlan)

@@ -36,6 +36,7 @@ import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.catalog.transactions.TransactionInfoImpl
 import org.apache.spark.sql.connector.distributions.Distribution
 import org.apache.spark.sql.connector.expressions.{SortOrder, Transform}
+import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
@@ -2057,16 +2058,7 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
           }
           assert(expectedScans.size == 1)
 
-          val input = if (cachedLogicalPlan) {
-            Dataset.ofRows(spark, base.queryExecution.withCachedData)
-          } else {
-            base
-          }
-          val middle = input.selectExpr("pk", "salary + 10 AS salary", "dep")
-            .repartition(2).cache()
-          middle.count()
-          val middlePlan = cacheManager.lookupCachedData(middle).get.cachedRepresentation.cachedPlan
-          assert(middlePlan.isInstanceOf[AdaptiveSparkPlanExec] == adaptiveEnabled)
+          val middle = cacheMiddlePlan(base, cachedLogicalPlan, adaptiveEnabled)
           val source = middle.where("pk = 1").union(middle.where("pk = 2")).cache()
           source.count()
           val sourceEntry = cacheManager.lookupCachedData(source).get
@@ -2081,18 +2073,8 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
           assert(nestedScans.size == 2)
           assert(nestedScans.head.relation.cachedPlan eq nestedScans.last.relation.cachedPlan)
 
-          val info = TransactionInfoImpl(s"nested-cache-$adaptiveEnabled-$cachedLogicalPlan")
-          val txn = catalog.beginTransaction(info).asInstanceOf[Txn]
-          try {
-            txn.catalog.loadTable(ident)
-            val substituted = cacheManager.useCachedData(sourceEntry.plan, txn)
-            val cached = substituted.collectFirst { case relation: InMemoryRelation => relation }
-            assert(cached.exists(_.cacheBuilder eq sourceRelation.cacheBuilder))
-            assert(txn.registeredScans.toSeq == Seq(expectedScans))
-          } finally {
-            txn.abort()
-            txn.close()
-          }
+          assertCachedScansRegistered(source, expectedScans,
+            s"nested-cache-$adaptiveEnabled-$cachedLogicalPlan", ident)
         } finally {
           spark.catalog.clearCache()
         }
@@ -2103,8 +2085,11 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
   for {
     adaptiveEnabled <- Seq(false, true)
     cachedLogicalPlan <- Seq(false, true)
+    useSubquery <- Seq(false, true)
   } {
-    test(s"all nested cache branches register scans: adaptive=$adaptiveEnabled, " +
+    val sourceShape = if (useSubquery) "subquery" else "union"
+    test(s"all nested cache branches register scans: source=$sourceShape, " +
+        s"adaptive=$adaptiveEnabled, " +
         s"cachedLogicalPlan=$cachedLogicalPlan") {
       withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptiveEnabled.toString) {
         val otherTable = "cat.ns.other"
@@ -2131,43 +2116,39 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
             assert(expectedScans.size == 2)
             assert(!(expectedScans.head eq expectedScans.last))
 
-            val branches = bases.map { base =>
-              val input = if (cachedLogicalPlan) {
-                Dataset.ofRows(spark, base.queryExecution.withCachedData)
-              } else {
-                base
-              }
-              val middle = input.selectExpr("pk", "salary + 10 AS salary", "dep")
-                .repartition(2).cache()
-              middle.count()
-              val middlePlan = cacheManager.lookupCachedData(middle).get
-                .cachedRepresentation.cachedPlan
-              assert(middlePlan.isInstanceOf[AdaptiveSparkPlanExec] == adaptiveEnabled)
-              middle
+            val source = if (useSubquery) {
+              val input = bases.head.where($"salary" < bases.last.select(max($"salary")).scalar())
+              cacheMiddlePlan(input, cachedLogicalPlan, adaptiveEnabled).where("pk = 1").cache()
+            } else {
+              val branches = bases.map(cacheMiddlePlan(_, cachedLogicalPlan, adaptiveEnabled))
+              branches.head.where("pk = 1").union(branches.last.where("pk = 3")).cache()
             }
-            val source = branches.head.where("pk = 1")
-              .union(branches.last.where("pk = 3")).cache()
-            checkAnswer(source, Seq(Row(1, 110, "hr"), Row(3, 310, "hr")))
+            val expectedRows = if (useSubquery) {
+              Seq(Row(1, 110, "hr"))
+            } else {
+              Seq(Row(1, 110, "hr"), Row(3, 310, "hr"))
+            }
+            checkAnswer(source, expectedRows)
             val sourceEntry = cacheManager.lookupCachedData(source).get
             val nestedScans = collectWithSubqueries(sourceEntry.cachedRepresentation.cachedPlan) {
               case scan: InMemoryTableScanExec => scan
             }
-            assert(nestedScans.size == 2)
-            assert(!(nestedScans.head.relation.cachedPlan eq nestedScans.last.relation.cachedPlan))
-
-            val info = TransactionInfoImpl(s"cache-branches-$adaptiveEnabled-$cachedLogicalPlan")
-            val txn = catalog.beginTransaction(info).asInstanceOf[Txn]
-            try {
-              txn.catalog.loadTable(ident)
-              txn.catalog.loadTable(Identifier.of(Array("ns"), "other"))
-              val substituted = cacheManager.useCachedData(sourceEntry.plan, txn)
-              val cached = substituted.collectFirst { case relation: InMemoryRelation => relation }
-              assert(cached.exists(_.cacheBuilder eq sourceEntry.cachedRepresentation.cacheBuilder))
-              assert(txn.registeredScans.toSeq == Seq(expectedScans))
-            } finally {
-              txn.abort()
-              txn.close()
+            if (useSubquery) {
+              assert(nestedScans.size == 1)
+              val middlePlan = nestedScans.head.relation.cachedPlan
+              assert(collect(middlePlan) { case scan: InMemoryTableScanExec => scan }.size == 1)
+              assert(collectWithSubqueries(middlePlan) {
+                case scan: InMemoryTableScanExec => scan
+              }.size == 2)
+            } else {
+              assert(nestedScans.size == 2)
+              assert(!(nestedScans.head.relation.cachedPlan eq
+                nestedScans.last.relation.cachedPlan))
             }
+
+            assertCachedScansRegistered(source, expectedScans,
+              s"cache-branches-$sourceShape-$adaptiveEnabled-$cachedLogicalPlan",
+              ident, Identifier.of(Array("ns"), "other"))
           } finally {
             spark.catalog.clearCache()
           }
@@ -2229,6 +2210,44 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
   }
 
   // Test helpers.
+
+  private def cacheMiddlePlan(
+      base: DataFrame,
+      cachedLogicalPlan: Boolean,
+      adaptiveEnabled: Boolean): DataFrame = {
+    val input = if (cachedLogicalPlan) {
+      Dataset.ofRows(spark, base.queryExecution.withCachedData)
+    } else {
+      base
+    }
+    val middle = input.selectExpr("pk", "salary + 10 AS salary", "dep")
+      .repartition(2).cache()
+    middle.count()
+    val middlePlan = spark.sharedState.cacheManager.lookupCachedData(middle).get
+      .cachedRepresentation.cachedPlan
+    assert(middlePlan.isInstanceOf[AdaptiveSparkPlanExec] == adaptiveEnabled)
+    middle
+  }
+
+  private def assertCachedScansRegistered(
+      source: DataFrame,
+      expectedScans: Seq[Scan],
+      transactionName: String,
+      tableIdentifiers: Identifier*): Unit = {
+    val cacheManager = spark.sharedState.cacheManager
+    val sourceEntry = cacheManager.lookupCachedData(source).get
+    val txn = catalog.beginTransaction(TransactionInfoImpl(transactionName)).asInstanceOf[Txn]
+    try {
+      tableIdentifiers.foreach(txn.catalog.loadTable)
+      val substituted = cacheManager.useCachedData(sourceEntry.plan, txn)
+      val cached = substituted.collectFirst { case relation: InMemoryRelation => relation }
+      assert(cached.exists(_.cacheBuilder eq sourceEntry.cachedRepresentation.cacheBuilder))
+      assert(txn.registeredScans.toSeq == Seq(expectedScans))
+    } finally {
+      txn.abort()
+      txn.close()
+    }
+  }
 
   private def checkSchemaEvolutionWriteWithWarning(
       tableName: String,
