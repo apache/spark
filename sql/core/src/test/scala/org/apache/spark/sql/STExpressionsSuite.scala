@@ -793,16 +793,19 @@ class STExpressionsSuite
     withSQLConf(SQLConf.GEOSPATIAL_ENABLED.key -> "false") {
       // Verify that type casting with geospatial types throws the expected exception.
       Seq(
-        "SELECT NULL::GEOGRAPHY(4326)",
-        "SELECT NULL::GEOGRAPHY(ANY)",
-        "SELECT NULL::GEOMETRY(4326)",
-        "SELECT NULL::GEOMETRY(ANY)"
-      ).foreach { query =>
+        "NULL::GEOGRAPHY(4326)",
+        "NULL::GEOGRAPHY(ANY)",
+        "NULL::GEOMETRY(4326)",
+        "NULL::GEOMETRY(ANY)"
+      ).foreach { cast =>
+        val query = s"SELECT $cast"
         checkError(
           exception = intercept[AnalysisException] {
             sql(query).collect()
           },
-          condition = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED")
+          condition = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
+          sqlState = "0A000",
+          context = ExpectedContext(cast, query.indexOf(cast), query.length - 1))
       }
     }
   }
@@ -823,11 +826,14 @@ class STExpressionsSuite
           s"SELECT array($geo1, $geo2)",
           s"SELECT nvl($geo1, $geo2)"
         ).foreach { query =>
+          val start = query.indexOf(geo1)
           checkError(
             exception = intercept[AnalysisException] {
               sql(query).collect()
             },
-            condition = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED")
+            condition = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
+            sqlState = "0A000",
+            context = ExpectedContext(geo1, start, start + geo1.length - 1))
         }
       }
     }
