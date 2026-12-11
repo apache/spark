@@ -173,8 +173,8 @@ case class AnalysisContext(
     referredTempVariableNames: Seq[Seq[String]] = Seq.empty,
     // The temporary variables that the analyzed plan does not mention: those that an IDENTIFIER
     // clause reads, which `ResolveIdentifierClause` records only in fixed-point analysis, like
-    // `referredTempFunctionNames`, those that a GAP FILL clause value reads, which
-    // `GapFillResolution` records because it folds the value to a literal, and those whose missing
+    // `referredTempFunctionNames`, those that a GAP FILL clause value reads, which `ResolveGapFill`
+    // records because the generator holds most clause values as literals, and those whose missing
     // optional field (`v.missing?`) resolved to NULL, which `VariableResolution` records. A
     // temporary view, temporary ALTER VIEW, or CACHE TABLE AS SELECT stores the names in its
     // metadata so they resolve when the stored view text is analyzed again. A persisted

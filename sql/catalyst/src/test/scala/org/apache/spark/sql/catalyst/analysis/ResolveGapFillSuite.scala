@@ -687,6 +687,62 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
     }
   }
 
+  test("a CONSTANT that needs a cast can hold a NULL inside where its column holds none") {
+    val longs = ArrayType(LongType, containsNull = false)
+    val longMap = MapType(StringType, LongType, valueContainsNull = false)
+    val lcase = ArrayType(StringType("UTF8_LCASE"), containsNull = false)
+    val input = LocalRelation($"ts".timestampNTZ, AttributeReference("longs", longs)(),
+      AttributeReference("long_map", longMap)(), AttributeReference("void_longs", longs)(),
+      AttributeReference("lcase", lcase)(), AttributeReference("lcase_or_null", lcase.asNullable)())
+    // Each column with its CONSTANT and the value that the column then gets.
+    val cases = Seq(
+      ("longs", Literal.create(Seq(1, null), ArrayType(IntegerType)),
+        Literal.create(Seq(1L, null), longs.asNullable)),
+      ("long_map", Literal.create(Map("k" -> null), MapType(StringType, IntegerType)),
+        Literal.create(Map("k" -> null), longMap.asNullable)),
+      ("void_longs", Literal.create(Seq(null), ArrayType(NullType)),
+        Literal.create(Seq(null), longs.asNullable)),
+      ("lcase", Literal.create(Seq("x", null), ArrayType(StringType)),
+        Literal.create(Seq("x", null), lcase.asNullable)),
+      // A value without a NULL on a column that can hold one, as a table column can.
+      ("lcase_or_null", Literal.create(Seq("x"), ArrayType(StringType, containsNull = false)),
+        Literal.create(Seq("x"), lcase.asNullable)))
+    val fill = cases.map { case (column, value, _) =>
+      GapFillColumn(UnresolvedAttribute(column), GapFillMethod.Constant(value))
+    }
+    val plan = unresolved(input).copy(fillColumns = fill)
+    // The same values with a current time function, which the optimizer evaluates.
+    val later = plan.copy(fillColumns = fill.zip(cases).map { case (column, (_, value, _)) =>
+      column.copy(method = GapFillMethod.Constant(If(IsNull(CurrentDate()), value, value)))
+    })
+    val constants = cases.map { case (_, _, expected) => GapFillMethod.Constant(expected) }
+    Seq("true", "false").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        Seq(plan, later).foreach { gapFill =>
+          val analyzed = analyze(gapFill)
+          assert(analyzed.output.map(_.dataType) ==
+            TimestampNTZType +: cases.map { case (_, _, expected) => expected.dataType })
+          assert(evalAt(generatorOf(analyzed), "2026-01-01T00:00:00Z").fillMethods == constants)
+        }
+      }
+    }
+    // A STRUCT has an implicit cast only with ANSI mode on.
+    val longStruct = new StructType().add("a", LongType, nullable = false)
+    val structPlan = unresolved(LocalRelation($"ts".timestampNTZ,
+      AttributeReference("long_struct", longStruct)())).copy(fillColumns = Seq(
+        GapFillColumn($"long_struct", GapFillMethod.Constant(
+          Literal.create(Row(null), new StructType().add("a", IntegerType))))))
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      assert(generatorOf(structPlan).fillMethods ==
+        Seq(GapFillMethod.Constant(Literal.create(Row(null), longStruct.asNullable))))
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      expectError(structPlan, "GAP_FILL_CONSTANT_TYPE_MISMATCH", Map(
+        "valueType" -> "\"STRUCT<a: INT>\"", "columnType" -> "\"STRUCT<a: BIGINT NOT NULL>\"",
+        "columnName" -> "`long_struct`"))
+    }
+  }
+
   test("a CONSTANT built with struct(... AS ...) is folded, also inside array(...)") {
     // As the analyzer builds struct(0 AS a): the field name is a literal, and the value keeps
     // its alias, which is never foldable.

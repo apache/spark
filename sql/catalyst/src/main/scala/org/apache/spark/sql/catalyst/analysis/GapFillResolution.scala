@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{AliasHelper, Attribute, AttributeSet, Cast, EmptyRow, Expression, ExprId, GapFillNeighbors, GapFillRows, Literal, OuterReference}
 import org.apache.spark.sql.catalyst.optimizer.{ComputeCurrentTime, ReplaceExpressions, SpecialDatetimeValues}
 import org.apache.spark.sql.catalyst.plans.logical.{GapFillColumn, GapFillMethod, LogicalPlan, UnresolvedGapFill, Window}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, DateTimeUtils, TypeUtils}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -34,6 +35,9 @@ import org.apache.spark.sql.util.SchemaUtils
  * The checked clause values of a GAP FILL, from
  * [[GapFillResolution.validateAndComputeParameters]].
  *
+ * Each value is a literal, or an expression that the optimizer evaluates, see
+ * [[GapFillResolution.evalCurrentTimeValues]].
+ *
  * @param fills each FILL column of the input with its method. A CONSTANT holds its value.
  * @param binWidth the BIN WIDTH value.
  * @param alignTo the ALIGN TO value, or the default origin when the clause has none.
@@ -41,9 +45,6 @@ import org.apache.spark.sql.util.SchemaUtils
  * @param rangeEnd the range_end value, if any.
  * @param maxGap the MAX GAP value, if any.
  * @param timeZoneId the session time zone, set only for a TIMESTAMP time column.
- *
- * Each value is a literal, or an expression that the optimizer evaluates, see
- * [[GapFillResolution.evalCurrentTimeValues]].
  */
 case class ResolvedGapFillParameters(
     fills: Seq[(Attribute, GapFillMethod)],
@@ -115,8 +116,10 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
    * BIN WIDTH, ALIGN TO, the range bounds, MAX GAP and each CONSTANT are evaluated here, into
    * literals. A value for which [[evaluatedByOptimizer]] holds, such as current_date() or
    * CAST('today' AS DATE), gets only its type checks here. The optimizer evaluates and checks it
-   * with [[evalCurrentTimeValues]] after ComputeCurrentTime and SpecialDatetimeValues, so that it
-   * sees the same time as the rest of the query, also when an analyzed plan is used again.
+   * with [[evalCurrentTimeValues]] after ComputeCurrentTime and SpecialDatetimeValues, also when
+   * an analyzed plan is used again. A value that ComputeCurrentTime changes takes the query's
+   * current time, while SpecialDatetimeValues reads the clock for each cast of a special datetime
+   * string, such as 'now' or 'today'.
    *
    * When several errors apply, it raises the first one in this order, after the column errors of
    * [[topLevelInputColumns]]. The time column type. The PARTITION BY and FILL column rules. BIN
@@ -199,8 +202,10 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
   /**
    * Evaluates the clause values that [[validateAndComputeParameters]] kept as expressions because
    * the optimizer evaluates them, with the value checks that it makes on the other values, in the
-   * same order. It runs after ComputeCurrentTime and SpecialDatetimeValues, so such a value now
-   * has the time of the whole query, and its errors show that time.
+   * same order. It runs after ComputeCurrentTime and SpecialDatetimeValues, so such a value is
+   * now a literal, and its errors show the time it was evaluated at. A value that
+   * ComputeCurrentTime changed has the query's current time, while a cast of a special datetime
+   * string, such as 'now' or 'today', read the clock for itself.
    */
   def evalCurrentTimeValues(generator: GapFillRows): GapFillRows = {
     val timeType = generator.timeColumn.dataType
@@ -285,13 +290,17 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
     val value = trimAliases(constant)
     val replaced = replacedClauseValue("CONSTANT", value)
     // For a CHAR or VARCHAR column the value is cast to STRING, also with first-class CHAR and
-    // VARCHAR types, and then padded and checked below.
-    val targetType = CharVarcharUtils.replaceCharVarcharWithStringAlways(column.dataType)
+    // VARCHAR types, and then padded and checked below. The target allows a NULL at each level
+    // inside where the value does, so a value such as array(1, NULL) is cast to an ARRAY<BIGINT>
+    // column that allows no NULL element, as a UNION merges its inputs.
+    val targetType = allowNullsOf(
+      CharVarcharUtils.replaceCharVarcharWithStringAlways(column.dataType), value.dataType)
     // Strings that differ only by collation are cast as is, like the arguments of a function.
     // Other types go through the implicit cast, so it rejects a day-time interval of another type
     // instead of truncating it.
-    val cast = if (SchemaUtils.replaceCollatedStringWithString(value.dataType) ==
-        SchemaUtils.replaceCollatedStringWithString(targetType)) {
+    val cast = if (DataTypeUtils.equalsIgnoreNullability(
+        SchemaUtils.replaceCollatedStringWithString(value.dataType),
+        SchemaUtils.replaceCollatedStringWithString(targetType))) {
       Some(Cast(replaced, targetType))
     } else {
       val typeCoercion = if (conf.ansiEnabled) AnsiTypeCoercion else TypeCoercion
@@ -300,17 +309,17 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
     cast.map { c =>
       // A CHAR or VARCHAR column pads and checks the value as an INSERT does. A table column keeps
       // its CHAR or VARCHAR type in its metadata. With first-class types, a CAST column keeps it
-      // only in its data type.
+      // only in its data type. The check gets the CHAR or VARCHAR type with NULL allowed where
+      // the cast value allows it, so a NULL element is kept, not passed to the check.
       val checked = if (CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
-        CharVarcharUtils.stringLengthCheck(c,
-          CharVarcharUtils.getRawType(column.metadata).getOrElse(column.dataType))
+        CharVarcharUtils.stringLengthCheck(c, allowNullsOf(
+          CharVarcharUtils.getRawType(column.metadata).getOrElse(column.dataType), c.dataType))
       } else {
         c
       }
-      // The implicit cast does not look at the nullability inside a type, so the value type can
-      // allow a NULL inside an ARRAY, MAP or STRUCT where the column type allows none. Then the
-      // value gets the column type with NULL allowed at each level where the column type or the
-      // value allows it, as a UNION merges its inputs, and so does its new column.
+      // The cast value can allow a NULL inside an ARRAY, MAP or STRUCT where the column type
+      // allows none. Then the value gets the column type with NULL allowed at each level where
+      // the column type or the value allows it, and so does its new column.
       val dataType = allowNullsOf(column.dataType, c.dataType)
       // The cast is checked too, as CONSTANT 'today' on a DATE column reads the current date.
       if (evaluatedByOptimizer(checked)) {
@@ -327,9 +336,10 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
   }
 
   /**
-   * Returns `columnType` with NULL allowed at each level where `columnType` or `valueType` allows
-   * it. The two types are the same apart from the nullability inside them, the field names and a
-   * CHAR or VARCHAR in `columnType`, so every other part keeps `columnType`.
+   * Returns `columnType` with NULL allowed at each level inside an ARRAY, MAP or STRUCT where
+   * `columnType` or `valueType` allows it. Every other part keeps `columnType`, so `valueType`
+   * may differ from it in other ways too, such as the element type of a value that is not cast
+   * yet, or a level that only one of them has.
    */
   private def allowNullsOf(columnType: DataType, valueType: DataType): DataType =
     (columnType, valueType) match {
@@ -434,11 +444,12 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
 
   /**
    * Whether a clause value is evaluated only by the optimizer, after ComputeCurrentTime and
-   * SpecialDatetimeValues, because one of them changes it. Then it gets the same values as the
-   * rest of the query. ComputeCurrentTime changes a value that reads the current date or time,
-   * such as current_date() or CAST(TIME '00:05:00' AS TIMESTAMP_NTZ). SpecialDatetimeValues
-   * changes a cast of a special datetime string, such as CAST('today' AS DATE), which a cast
-   * cannot evaluate by itself.
+   * SpecialDatetimeValues, because one of them changes it. ComputeCurrentTime changes a value
+   * that reads the current date or time, such as current_date() or CAST(TIME '00:05:00' AS
+   * TIMESTAMP_NTZ), which then gets the query's current time. SpecialDatetimeValues changes a
+   * cast of a special datetime string, such as CAST('today' AS DATE), which a cast cannot
+   * evaluate by itself. It reads the clock for each such cast, so such a value can differ from
+   * current_timestamp() or from another such cast in the query.
    */
   private def evaluatedByOptimizer(value: Expression): Boolean = {
     // A cast of a string to a DATE resolves without a time zone, but its special value needs one.

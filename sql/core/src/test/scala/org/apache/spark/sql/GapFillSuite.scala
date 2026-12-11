@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_DAY, MICROS_PER_MINUTE}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{CharType, DateType, DayTimeIntervalType, TimestampNTZType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DateType, DayTimeIntervalType, TimestampNTZType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class GapFillSuite extends QueryTest with SharedSparkSession {
@@ -556,6 +556,31 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         }
       }
     }
+  }
+
+  test("a CONSTANT with a NULL element on a CHAR or VARCHAR array column keeps the NULL") {
+    // With first-class types, these columns are an ARRAY<CHAR(3)> and an ARRAY<VARCHAR(3)> that
+    // hold no NULL element. The other elements are still padded and checked.
+    val input = "(SELECT ts, array(CAST('a' AS CHAR(3))) AS c, " +
+      "array(CAST('b' AS VARCHAR(3))) AS w FROM readings)"
+    def fill(columns: String): String =
+      s"SELECT * FROM $input GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL ($columns))"
+    Seq(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO, SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS)
+      .foreach { conf =>
+        Seq("true", "false").foreach { ansi =>
+          withReadingsAnd((SQLConf.ANSI_ENABLED.key -> ansi) +: charConfs(conf.key -> "true"): _*) {
+            assert(generatorOf(fill("c CONSTANT array('ab', NULL), w CONSTANT array('ab', NULL)"))
+              .fillMethods == Seq(
+                GapFillMethod.Constant(Literal.create(Seq("ab ", null), ArrayType(CharType(3)))),
+                GapFillMethod.Constant(Literal.create(Seq("ab", null), ArrayType(VarcharType(3))))))
+            checkError(
+              exception = intercept[SparkRuntimeException](
+                sql(fill("w CONSTANT array('abcd', NULL)"))),
+              condition = "EXCEED_LIMIT_LENGTH",
+              parameters = Map("limit" -> "3"))
+          }
+        }
+      }
   }
 
   test("FFILL and BFILL take a value of any type") {

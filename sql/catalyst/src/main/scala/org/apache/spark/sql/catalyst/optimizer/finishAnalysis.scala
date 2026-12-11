@@ -115,9 +115,12 @@ object EvalInlineTables extends Rule[LogicalPlan] with CastSupport {
 /**
  * Evaluates the GAP FILL clause values that ComputeCurrentTime or SpecialDatetimeValues change,
  * such as current_date() or CAST('today' AS DATE). The analyzer evaluates the other values. This
- * rule runs after both, so such a value sees the same time as the rest of the query, also when an
- * analyzed plan is used again, as by a temporary view of a DataFrame. The window function
- * GapFillNeighbors under the generator then gets the same evaluated values.
+ * rule runs after both, so such a value is evaluated when the query is optimized, not when it is
+ * analyzed, also when an analyzed plan is used again, as by a temporary view of a DataFrame. A
+ * value that ComputeCurrentTime changes takes the query's current time, while SpecialDatetimeValues
+ * reads the clock for each cast of a special datetime string, such as 'now' or 'today', so such a
+ * value can differ from current_timestamp() or from another such cast in the query. The window
+ * function GapFillNeighbors under the generator then gets the generator's evaluated values.
  *
  * It does not enter subquery plans, because SpecialDatetimeValues does not either. FinishAnalysis
  * runs both rules on each subquery plan later, in this order.
