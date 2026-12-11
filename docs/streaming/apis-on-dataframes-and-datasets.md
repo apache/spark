@@ -1907,6 +1907,25 @@ Some of them are as follows.
 
 - Chaining multiple stateful operations on streaming Datasets is not supported with Update and Complete mode.
   - In addition, mapGroupsWithState/flatMapGroupsWithState operation followed by other stateful operation is not supported in Append mode.
+  - An operator that drops late rows, such as an aggregation or a deduplication, is not supported
+    after a stream-stream join when its event time can come from an input of the join that has a
+    watermark but no state cutoff: no watermark in the join keys and no time range that bounds the
+    input by the other input's watermark. The join can emit old rows of that input, which the
+    operator would drop as late. An input that has its event time only inside a struct, array or map
+    column counts as having no cutoff. Add a watermark in the join keys or a time range on that
+    input, with the event time as a top-level column. With a watermark in the join keys, the query
+    is not rejected: when the input's side of the key is its event-time column plus one constant
+    that moves it forward, the join's output watermark accounts for the shift, and other keys,
+    including a key column that the input computes from its event time, are not checked yet (see
+    [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). A query restarted from a
+    checkpoint written before Spark 4.5 keeps the earlier output watermark for such a key, so Spark
+    logs a warning for it that names the input and the key; starting the query from a new checkpoint
+    location fixes it. Nor is an input whose event time reaches the later operator only through an
+    operator that computes it, such as a typed map or mapInPandas, through a value computed from
+    columns of both inputs of the join, such as `least(leftTime, rightTime)` or a struct of both
+    inputs' columns, or through a stateful operator that does not drop late rows by it, such as
+    transformWithState or flatMapGroupsWithState without an event-time timeout (see
+    [SPARK-62802](https://issues.apache.org/jira/browse/SPARK-62802)).
   - A known workaround is to split your streaming query into multiple queries having a single stateful operation per each query,
     and ensure end-to-end exactly once per query. Ensuring end-to-end exactly once for the last query is optional.
 

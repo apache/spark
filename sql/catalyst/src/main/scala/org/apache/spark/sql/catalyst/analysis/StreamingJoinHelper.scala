@@ -200,6 +200,39 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   /**
+   * The most, in microseconds, by which `key` can shift an event time of `input` forward, when
+   * the expression of `key` is that event time plus one constant whose shift
+   * [[constantTimeShiftMicros]] bounds: a day-time interval, a calendar
+   * interval without months, or a TIMESTAMPADD in a unit up to HOUR. An interval with whole days
+   * counts the time zone's range of UTC offsets, as Spark adds days in that zone. None for every
+   * other key, which keeps the watermark: the event time itself, a zero or backward shift, a shift
+   * by months or by TIMESTAMPADD in DAY or a longer unit, more than one constant, a column
+   * without a watermark, and a key column that a projection computes before the join, whose
+   * expression is not visible here.
+   */
+  def forwardShiftOfEventTimeMicros(
+      key: Expression,
+      input: Seq[Attribute]): Option[Long] = {
+    // The watermark comes from the input's output, not from the key's reference, which keeps the
+    // metadata of the plan it was taken from.
+    def isEventTime(e: Expression): Boolean = e match {
+      case a: Attribute => a.dataType == TimestampType &&
+        input.exists(i => i.semanticEquals(a) && i.metadata.contains(delayKey))
+      case _ => false
+    }
+    val shiftsEventTime = key match {
+      case TimestampAddInterval(start, _, _) => isEventTime(start)
+      case TimestampAdd(_, _, start, _) => isEventTime(start)
+      case _ => false
+    }
+    if (shiftsEventTime) {
+      constantTimeShiftMicros(key).map(_._2).filter(_ > 0)
+    } else {
+      None
+    }
+  }
+
+  /**
    * Find the ordinal of the equality key whose watermark evicts the state of both inputs.
    *
    * Join keys of both sides generate rows of the same fields, that is, same sequence of data
