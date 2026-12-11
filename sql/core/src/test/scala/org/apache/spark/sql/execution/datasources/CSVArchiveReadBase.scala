@@ -18,8 +18,12 @@
 package org.apache.spark.sql.execution.datasources
 
 import java.io.File
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+
+import org.apache.hadoop.fs.{FSDataInputStream, Path, RawLocalFileSystem}
+import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, Row}
@@ -262,6 +266,25 @@ class CSVHeaderTarArchiveReadSuite
       }
     }
   }
+
+  test("SPARK-62734: archive inference raises an access error even with ignoreCorruptFiles") {
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq(entryName(0) -> csvBytes("id,name\n1,Alice\n")))
+      val scheme = AccessDeniedLocalFileSystem.scheme
+      withSQLConf(
+          SQLConf.IGNORE_CORRUPT_FILES.key -> "true",
+          s"fs.$scheme.impl" -> classOf[AccessDeniedLocalFileSystem].getName,
+          s"fs.$scheme.impl.disable.cache" -> "true") {
+        val e = intercept[SparkException](
+          inferredSchema(Seq(s"$scheme://${archive.getCanonicalPath}")))
+        checkErrorMatchPVals(
+          exception = e,
+          condition = "FAILED_READ_FILE.NO_HINT",
+          parameters = Map("path" -> s".*${archive.getName}"))
+        assert(e.getCause.isInstanceOf[AccessControlException])
+      }
+    }
+  }
 }
 
 class CSVHeaderZipArchiveReadSuite
@@ -288,3 +311,15 @@ class CSVHeaderlessSevenZArchiveReadSuite
   extends ArchiveReadSuiteBase
   with CSVHeaderlessArchiveReadBase
   with SevenZArchiveReadBase
+
+/** A local file system whose reads fail with an access error, like an HDFS path without access. */
+class AccessDeniedLocalFileSystem extends RawLocalFileSystem {
+  override def getScheme: String = AccessDeniedLocalFileSystem.scheme
+  override def getUri: URI = URI.create(s"${AccessDeniedLocalFileSystem.scheme}:///")
+  override def open(f: Path, bufferSize: Int): FSDataInputStream =
+    throw new AccessControlException(s"Permission denied: $f")
+}
+
+object AccessDeniedLocalFileSystem {
+  val scheme = "accessdenied"
+}

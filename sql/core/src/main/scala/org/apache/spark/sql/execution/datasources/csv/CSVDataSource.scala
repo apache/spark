@@ -26,8 +26,10 @@ import scala.util.control.NonFatal
 import com.univocity.parsers.csv.CsvParser
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.hdfs.BlockMissingException
 import org.apache.hadoop.mapreduce.Job
 import org.apache.hadoop.mapreduce.lib.input.FileInputFormat
+import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.TaskContext
 import org.apache.spark.input.{PortableDataStream, StreamInputFormat}
@@ -245,6 +247,9 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
             finished = true
             null
           case e: FileNotFoundException => throw e
+          case e @ (_: AccessControlException | _: BlockMissingException) =>
+            throw QueryExecutionErrors.cannotReadFilesError(
+              e, SparkPath.fromPathString(inputPath).urlEncoded)
           case e @ (_: RuntimeException | _: IOException) if options.ignoreCorruptFiles =>
             logWarning(log"Skipped the corrupted input: ${MDC(PATH, inputPath)}", e)
             finished = true
