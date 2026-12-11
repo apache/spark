@@ -1538,7 +1538,7 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
         SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
         SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> "true") {
       // The scan evaluates i > 3. It reports j < -5 as pushed too, but returns it for Spark to
-      // evaluate, as a source does for a filter that it only uses to skip data.
+      // evaluate.
       val query = spark.read
         .format(classOf[OverlappingFilterDataSourceV2WithSparkPostPushdownAdjustments].getName)
         .load()
