@@ -630,8 +630,14 @@ class RelationResolution(
       ident: Identifier,
       table: Table,
       stateOptions: CaseInsensitiveStringMap): Option[DataSourceV2Relation] = {
-    CatalogV2Util.lookupCachedRelationWithStateOptions(
-      sharedRelationCache, catalog, ident, table, stateOptions)
+    // Tables managed by the active transaction's catalog must bypass the shared relation cache
+    // because reusing a cached relation would circumvent the transactional catalog.
+    if (catalogManager.transaction.exists(_.catalog.name == catalog.name)) {
+      None
+    } else {
+      CatalogV2Util.lookupCachedRelationWithStateOptions(
+        sharedRelationCache, catalog, ident, table, stateOptions)
+    }
   }
 
   private def adaptCachedRelation(cached: LogicalPlan, planId: Option[Long]): LogicalPlan = {
