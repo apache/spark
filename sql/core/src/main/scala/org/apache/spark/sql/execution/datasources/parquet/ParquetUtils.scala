@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.datasources.parquet
 import java.util
 
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 import scala.language.existentials
 
 import org.apache.hadoop.fs.{FileStatus, Path}
@@ -272,6 +273,14 @@ object ParquetUtils extends Logging {
       datetimeRebaseSpec: RebaseSpec): InternalRow = {
     val (primitiveTypes, values) = getPushedDownAggResult(
       footer, filePath, dataSchema, partitionSchema, aggregation)
+    aggregation.aggregateExpressions.zipWithIndex.foreach {
+      case (count: Count, i) =>
+        V2ColumnUtils.extractV2Column(count.column).flatMap(partitionSchema.getFieldIndex)
+          .foreach { index =>
+            if (partitionValues.isNullAt(index)) values(i) = 0L
+          }
+      case _ =>
+    }
 
     val builder = Types.buildMessage
     primitiveTypes.foreach(t => builder.addField(t))
@@ -293,6 +302,7 @@ object ParquetUtils extends Logging {
       NoopUpdater)
     val primitiveTypeNames = primitiveTypes.map(_.getPrimitiveTypeName)
     primitiveTypeNames.zipWithIndex.foreach {
+      case (_, i) if values(i) == null =>
       case (PrimitiveType.PrimitiveTypeName.BOOLEAN, i) =>
         val v = values(i).asInstanceOf[Boolean]
         converter.getConverter(i).asPrimitiveConverter.addBoolean(v)
@@ -343,7 +353,7 @@ object ParquetUtils extends Logging {
       aggregation: Aggregation)
   : (Array[PrimitiveType], Array[Any]) = {
     val footerFileMetaData = footer.getFileMetaData
-    val fields = footerFileMetaData.getSchema.getFields
+    val parquetSchema = footerFileMetaData.getSchema
     val blocks = footer.getBlocks
     val primitiveTypeBuilder = mutable.ArrayBuilder.make[PrimitiveType]
     val valuesBuilder = mutable.ArrayBuilder.make[Any]
@@ -359,18 +369,20 @@ object ParquetUtils extends Logging {
         agg match {
           case max: Max if V2ColumnUtils.extractV2Column(max.column).isDefined =>
             val colName = V2ColumnUtils.extractV2Column(max.column).get
-            index = dataSchema.getFieldIndex(colName).getOrElse(-1)
+            index = blockMetaData.asScala.indexWhere(_.getPath.toArray.sameElements(Array(colName)))
             schemaName = "max(" + colName + ")"
             val currentMax = getCurrentBlockMaxOrMin(filePath, blockMetaData, index, true)
-            if (value == None || currentMax.asInstanceOf[Comparable[Any]].compareTo(value) > 0) {
+            if (currentMax != null &&
+                (value == None || currentMax.asInstanceOf[Comparable[Any]].compareTo(value) > 0)) {
               value = currentMax
             }
           case min: Min if V2ColumnUtils.extractV2Column(min.column).isDefined =>
             val colName = V2ColumnUtils.extractV2Column(min.column).get
-            index = dataSchema.getFieldIndex(colName).getOrElse(-1)
+            index = blockMetaData.asScala.indexWhere(_.getPath.toArray.sameElements(Array(colName)))
             schemaName = "min(" + colName + ")"
             val currentMin = getCurrentBlockMaxOrMin(filePath, blockMetaData, index, false)
-            if (value == None || currentMin.asInstanceOf[Comparable[Any]].compareTo(value) < 0) {
+            if (currentMin != null &&
+                (value == None || currentMin.asInstanceOf[Comparable[Any]].compareTo(value) < 0)) {
               value = currentMin
             }
           case count: Count if V2ColumnUtils.extractV2Column(count.column).isDefined =>
@@ -383,7 +395,7 @@ object ParquetUtils extends Logging {
             }
             isCount = true
             if (!isPartitionCol) {
-              index = dataSchema.getFieldIndex(colName).getOrElse(-1)
+              index = blockMetaData.asScala.indexWhere(_.getPath.toArray.head == colName)
               // Count(*) includes the null values, but Count(colName) doesn't.
               rowCount -= getNumNulls(filePath, blockMetaData, index)
             }
@@ -398,8 +410,8 @@ object ParquetUtils extends Logging {
         valuesBuilder += rowCount
         primitiveTypeBuilder += Types.required(PrimitiveTypeName.INT64).named(schemaName);
       } else {
-        valuesBuilder += value
-        val field = fields.get(index)
+        valuesBuilder += (if (value == None) null else value)
+        val field = parquetSchema.getType(blocks.get(0).getColumns.get(index).getPath.toArray: _*)
         primitiveTypeBuilder += Types.required(field.asPrimitiveType.getPrimitiveTypeName)
           .as(field.getLogicalTypeAnnotation)
           .length(field.asPrimitiveType.getTypeLength)
@@ -420,7 +432,10 @@ object ParquetUtils extends Logging {
       i: Int,
       isMax: Boolean): Any = {
     val statistics = columnChunkMetaData.get(i).getStatistics
-    if (!statistics.hasNonNullValue) {
+    if (statistics.isNumNullsSet &&
+        statistics.getNumNulls == columnChunkMetaData.get(i).getValueCount) {
+      null
+    } else if (!statistics.hasNonNullValue) {
       throw new SparkUnsupportedOperationException(
         errorClass = "PARQUET_AGGREGATE_PUSH_DOWN_UNSUPPORTED.NO_MIN_MAX",
         messageParameters = Map(
