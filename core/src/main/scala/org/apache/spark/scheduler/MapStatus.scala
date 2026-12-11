@@ -67,8 +67,9 @@ private[spark] sealed trait MapStatus extends ShuffleOutputStatus {
   def checksumValue: Long = 0
 
   /**
-   * Integrity checksum over the metadata this status carries. 0 when the feature is disabled.
-   * See [[MapStatusChecksum]].
+   * Checksum over block-size metadata, map task ID and output checksum value; 0 when disabled.
+   * Excludes location because shuffle migration can change it after stamping.
+   * See [[MapStatusChecksum]] for the stamping and verification lifecycle.
    */
   def metadataChecksum: Int = 0
 
@@ -189,6 +190,7 @@ private[spark] class CompressedMapStatus(
     out.write(compressedSizes)
     out.writeLong(_mapTaskId)
     out.writeLong(_checksumVal)
+    // Always write the checksum, zero when disabled, so the layout is configuration-independent.
     out.writeInt(_metadataChecksum)
   }
 
@@ -288,8 +290,7 @@ private[spark] class HighlyCompressedMapStatus private (
     out.writeLong(avgSize)
     out.writeInt(emptyBlocks.serializedSizeInBytes())
     emptyBlocks.serialize(out)
-    // Both writeExternal and readExternal keep the ids in increasing order, so the encoding is
-    // already stable without sorting here.
+    // Serialization preserves increasing id order, so no sorting is needed here.
     require(hugeBlockIds.length == hugeBlockSizes.length, "Misaligned huge block arrays")
     out.writeInt(hugeBlockIds.length)
     var i = 0
@@ -304,8 +305,7 @@ private[spark] class HighlyCompressedMapStatus private (
       out.writeByte(size)
       i += 1
     }
-    // The skewed blocks all share one size, so only their membership is recorded; both decide
-    // what getSizeForBlock returns, so both are covered here.
+    // Cover both skewed-block membership and their shared size.
     require(skewedBlocks.isEmpty || skewedBlockSize != 0, "Skewed blocks have zero size")
     out.writeInt(skewedBlocks.serializedSizeInBytes())
     skewedBlocks.serialize(out)
@@ -327,6 +327,7 @@ private[spark] class HighlyCompressedMapStatus private (
     out.writeByte(skewedBlockSize)
     out.writeLong(_mapTaskId)
     out.writeLong(_checksumVal)
+    // Always write the checksum, zero when disabled, so the layout is configuration-independent.
     out.writeInt(_metadataChecksum)
   }
 

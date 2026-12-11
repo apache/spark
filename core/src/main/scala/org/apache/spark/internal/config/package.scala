@@ -2063,11 +2063,11 @@ package object config {
 
   private[spark] val SHUFFLE_MAP_STATUS_CHECKSUM_ENABLED =
     ConfigBuilder("spark.shuffle.mapStatus.checksum.enabled")
-      .doc("When true, the mapper computes an integrity checksum over the shuffle metadata " +
-        "each MapStatus carries. Every reducer verifies it once per shuffle, right after " +
-        "fetching the statuses from the driver; a mismatch raises a FetchFailedException that " +
-        "triggers stage retry via Spark's standard fetch-failure recovery path.")
-      .version("4.4.0")
+      .doc("When true, mappers compute checksums over MapStatus block-size metadata, map task " +
+        "IDs and output checksums, excluding mutable locations. Executors verify fetched " +
+        "statuses before caching; driver-side reads (including local-mode tasks and AQE) are " +
+        "not checked. Mismatches trigger stage retries.")
+      .version("4.5.0")
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -2075,15 +2075,15 @@ package object config {
 
   private[spark] val SHUFFLE_MAP_STATUS_CHECKSUM_ALGORITHM =
     ConfigBuilder("spark.shuffle.mapStatus.checksum.algorithm")
-      .doc("The algorithm used to compute the MapStatus checksum. Currently, ADLER32 and CRC32 " +
-        "are supported. The default is CRC32. Only meaningful when " +
+      .doc("The algorithm used to compute the MapStatus checksum. Currently, ADLER32, CRC32 and " +
+        "CRC32C are supported. The default is CRC32. Only meaningful when " +
         s"${SHUFFLE_MAP_STATUS_CHECKSUM_ENABLED.key} is true.")
-      .version("4.4.0")
+      .version("4.5.0")
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .stringConf
       .transform(_.toUpperCase(java.util.Locale.ROOT))
-      .checkValues(Set("ADLER32", "CRC32"))
+      .checkValues(Set("ADLER32", "CRC32", "CRC32C"))
       .createWithDefault("CRC32")
 
   private[spark] val SHUFFLE_USE_OLD_FETCH_PROTOCOL =
