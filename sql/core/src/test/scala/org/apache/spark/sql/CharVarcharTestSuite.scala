@@ -897,6 +897,19 @@ trait CharVarcharTestSuite extends QueryTest {
         sql("WITH k AS (SELECT 'US' AS v) SELECT id FROM t WHERE c NOT IN (SELECT v FROM k)"),
         Row(2))
 
+      // A constant read from a CTE column other than the first.
+      Seq(
+        "c = (SELECT cc FROM p)" -> Seq(Row(1), Row(3)),
+        "c IN ('XX', (SELECT cc FROM p))" -> Seq(Row(1), Row(3)),
+        "c IN (SELECT cc FROM p)" -> Seq(Row(1), Row(3)),
+        "c NOT IN (SELECT cc FROM p)" -> Seq(Row(2))).foreach { case (cond, expected) =>
+        withClue(cond) {
+          checkAnswer(
+            sql(s"WITH p AS (SELECT 1 AS n, 'US' AS cc) SELECT id FROM t WHERE $cond"),
+            expected)
+        }
+      }
+
       // A constant read through a view.
       Seq("spark_catalog.default.v_us", "tv_us").foreach { view =>
         Seq(

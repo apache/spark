@@ -87,6 +87,18 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
     val fromCte = ScalarSubquery(Project(Seq(refOutput), ref))
     assert(pad(WithCTE(where(EqualTo(c, fromCte)), Seq(cteDef))) ===
       WithCTE(where(EqualTo(c, rpad(fromCte, 5))), Seq(cteDef)))
+
+    // WITH p AS (SELECT 1 AS n, 'US' AS cc) ... (SELECT cc FROM p): the reference's column is
+    // mapped to the definition's by position.
+    val twoColumnDef = CTERelationDef(
+      Project(Seq(Alias(Literal(1), "n")(), Alias(Literal("US"), "cc")()), OneRowRelation()))
+    val refN = AttributeReference("n", IntegerType)()
+    val refCc = AttributeReference("cc", StringType)()
+    val twoColumnRef =
+      CTERelationRef(twoColumnDef.id, _resolved = true, Seq(refN, refCc), isStreaming = false)
+    val fromSecondColumn = ScalarSubquery(Project(Seq(refCc), twoColumnRef))
+    assert(pad(WithCTE(where(EqualTo(c, fromSecondColumn)), Seq(twoColumnDef))) ===
+      WithCTE(where(EqualTo(c, rpad(fromSecondColumn, 5))), Seq(twoColumnDef)))
   }
 
   test("constant read through operators that return a subset of their child's rows") {
