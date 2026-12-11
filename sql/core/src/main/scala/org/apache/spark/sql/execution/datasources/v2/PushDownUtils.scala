@@ -185,48 +185,52 @@ object PushDownUtils extends Logging {
         val returned = r.pushPredicates(offered.toArray).toImmutableArraySeq
         val firstPushed = r.pushedPredicates().toImmutableArraySeq
         val omitted = offered.diff(returned)
-        if (returned.diff(offered).nonEmpty || omitted.diff(firstPushed).nonEmpty) {
-          return (Right(firstPushed), filters)
-        }
-        val postScan = matchReturnedPredicates(translated, returned) match {
-          case Some(matches) => matches
-          // Don't claim a strict filter or retry pruning when the source's answer is ambiguous.
-          case None => return (Right(firstPushed), filters)
-        }
-        if (mayHaveRebuiltResidual(omitted, returned)) {
-          // Recheck all original conjuncts, without losing a conforming source's residual order.
-          val residuals = postScan.map(_._2)
-          val recheck = if (SQLConf.get.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER) ||
-              r.isInstanceOf[EvaluatesAllPushedPredicates]) {
-            filters
-          } else {
-            residuals ++ filters.diff(residuals)
-          }
-          return (Right(firstPushed), recheck)
+
+        def recheckAll(reason: String, ordered: Seq[Expression] = filters) = {
+          logDebug("Rechecking all filters after the scan and skipping iterative pushdown for " +
+            s"${r.getClass.getName}: $reason")
+          (Right(firstPushed), ordered)
         }
 
-        val (finalPostScanFilters, pushed) =
-          if (!partitionFields.exists(_.nonEmpty) || !r.supportsIterativePushdown) {
-            (postScan.map(_._2) ++ untranslatableExprs, firstPushed)
-          } else {
-            // Second pass: only filters that were not already pushed down (partially or fully)
-            // in the first pass (not in pushedPredicates) are eligible to be pushed down again.
-            // This avoids pushing the same filter down twice.
-            val pushedSet = firstPushed.toSet
-            val (partial, notPushed) = postScan.partition { case (p, _) => pushedSet.contains(p) }
-            val candidates = notPushed.map(_._2) ++ untranslatableExprs
-            val remaining = pushPartitionPredicates(r, partitionFields.get, candidates)
-            (remaining ++ partial.map(_._2), r.pushedPredicates().toImmutableArraySeq)
+        if (returned.diff(offered).nonEmpty) {
+          recheckAll("pushPredicates returned a new predicate or too many copies of one")
+        } else if (omitted.diff(firstPushed).nonEmpty) {
+          recheckAll("an offered predicate was neither returned nor reported as pushed")
+        } else {
+          matchReturnedPredicates(translated, returned) match {
+            case None =>
+              recheckAll("a returned predicate matches distinct original expressions")
+            case Some(postScan) if mayHaveRebuiltResidual(omitted, returned) =>
+              // Keep a conforming source's residual order when query order is not required.
+              val ordered = if (SQLConf.get.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER) ||
+                  r.isInstanceOf[EvaluatesAllPushedPredicates]) {
+                filters
+              } else {
+                val residuals = postScan.map(_._2)
+                residuals ++ filters.diff(residuals)
+              }
+              recheckAll("a residual may have been rebuilt from an omitted predicate", ordered)
+            case Some(postScan) =>
+              val (finalPostScanFilters, pushed) = partitionFields match {
+                case Some(fields) if fields.nonEmpty && r.supportsIterativePushdown =>
+                  // Do not re-offer a filter already pushed, even partially.
+                  val pushedSet = firstPushed.toSet
+                  val (partial, notPushed) = postScan.partition { case (p, _) => pushedSet(p) }
+                  val candidates = notPushed.map(_._2) ++ untranslatableExprs
+                  val remaining = pushPartitionPredicates(r, fields, candidates)
+                  (remaining ++ partial.map(_._2), r.pushedPredicates().toImmutableArraySeq)
+                case _ =>
+                  (postScan.map(_._2) ++ untranslatableExprs, firstPushed)
+              }
+              val ordered = r match {
+                // Spark evaluates every original filter after the scan in query order.
+                case _: EvaluatesAllPushedPredicates => filters
+                case _ => prioritizeFilters(finalPostScanFilters,
+                  ExpressionSet(untranslatableExprs)) ++ nonDeterministicFilters
+              }
+              (Right(pushed), ordered)
           }
-
-        val orderedPostScanFilters = r match {
-          // The builder returns all the predicates that it got, so Spark evaluates all the filters
-          // after the scan: they keep the order of the query.
-          case _: EvaluatesAllPushedPredicates => filters
-          case _ => prioritizeFilters(finalPostScanFilters,
-            ExpressionSet(untranslatableExprs)) ++ nonDeterministicFilters
         }
-        (Right(pushed), orderedPostScanFilters)
       case r: SupportsPushDownCatalystFilters =>
         val (pushedFilters, otherFilters) = filters.partition(getsCatalystFilter)
         val postScanFilters = r.pushFilters(pushedFilters) ++ otherFilters

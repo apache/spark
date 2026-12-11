@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.planmerging
 
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.{SparkNumberFormatException, SparkRuntimeException}
+import org.apache.spark.{SparkArithmeticException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.And
 import org.apache.spark.sql.catalyst.optimizer.PushDownPredicates
@@ -294,6 +294,37 @@ class DSv2PlanMergingSuite extends QueryTest with SharedSparkSession
           "AND p IS NOT NULL AND 1 DIV i > 0")
         checkAnswer(df, Row(1))
         assert(v2Scans(df).head.pushedFilters.exists(_.references.exists(_.name == "p")))
+      }
+    }
+  }
+
+  test("SPARK-62531: an independent partition filter cannot hide an ANSI error in a CHAR read") {
+    withTable(tbl) {
+      sql(s"CREATE TABLE $tbl (a INT, b INT, id INT, c CHAR(5)) USING $v2Source " +
+        "PARTITIONED BY (id)")
+      sql(s"INSERT INTO $tbl VALUES (1, 0, 2, 'Y'), (4, 2, 3, 'Y')")
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+            SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> "false") {
+          val query = s"SELECT id FROM $tbl WHERE a / b > 1 AND id = 3"
+          val df = sql(s"$query AND c = 'Y'")
+          val scan = v2Scans(df).head
+          assert(scan.pushedFilters.isEmpty, scan.pushedFilters)
+          val e = intercept[SparkArithmeticException](df.collect())
+          assert(e.getCondition == "DIVIDE_BY_ZERO")
+
+          // Without the CHAR predicate, id = 3 prunes the partition containing the zero divisor.
+          val control = sql(query)
+          val pushed = v2Scans(control).head.pushedFilters
+          assert(pushed.flatMap(_.references.map(_.name)) == Seq("id"), pushed)
+          checkAnswer(control, Row(3))
+        }
       }
     }
   }
