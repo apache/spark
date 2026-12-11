@@ -272,6 +272,51 @@ class ExecutorPodsLifecycleManagerSuite extends SparkFunSuite with BeforeAndAfte
     verify(namedExecutorPods(failedPod.getMetadata.getName), times(2)).delete()
   }
 
+  test("SPARK-62844: canceled executors do not count toward max executor failures") {
+    var exitCode = -1
+    val conf = eventHandlerUnderTest.conf.clone.set(MAX_EXECUTOR_FAILURES, 1)
+    snapshotsStore = new DeterministicExecutorPodsSnapshotsStore()
+    eventHandlerUnderTest = new ExecutorPodsLifecycleManager(
+      conf, kubernetesClient, snapshotsStore, snapshotsStore.clock) {
+      override private[k8s] def stopApplication(code: Int): Unit = {
+        exitCode = code
+      }
+    }
+    eventHandlerUnderTest.start(schedulerBackend)
+
+    eventHandlerUnderTest.markExecutorsCanceled(Seq(1L))
+    eventHandlerUnderTest.markExecutorCanceled("2")
+    val failedPod1 = failedExecutorWithoutDeletion(1)
+    val failedPod2 = failedExecutorWithoutDeletion(2)
+    // Mock PodResource so removeExecutorFromK8s can verify deletion of failed pods.
+    val podResource1 = mock(classOf[PodResource])
+    val podResource2 = mock(classOf[PodResource])
+    namedExecutorPods.put(failedPod1.getMetadata.getName, podResource1)
+    namedExecutorPods.put(failedPod2.getMetadata.getName, podResource2)
+    when(podResource1.get()).thenReturn(failedPod1)
+    when(podResource2.get()).thenReturn(failedPod2)
+
+    snapshotsStore.updatePod(failedPod1)
+    snapshotsStore.updatePod(failedPod2)
+    snapshotsStore.notifySubscribers()
+
+    assert(eventHandlerUnderTest.getNumExecutorsFailed === 0)
+    assert(exitCode === -1)
+    verify(podResource1).delete()
+    verify(podResource2).delete()
+    verify(schedulerBackend).doRemoveExecutor("1", ExecutorExited(1, exitCausedByApp = false,
+      "The executor with id 1 was deleted by a user or the framework."))
+    verify(schedulerBackend).doRemoveExecutor("2", ExecutorExited(1, exitCausedByApp = false,
+      "The executor with id 2 was deleted by a user or the framework."))
+
+    // Uncanceled failures still count and trigger shutdown when exceeding maxNumExecutorFailures.
+    snapshotsStore.updatePod(failedExecutorWithoutDeletion(3))
+    snapshotsStore.updatePod(failedExecutorWithoutDeletion(4))
+    snapshotsStore.notifySubscribers()
+    assert(eventHandlerUnderTest.getNumExecutorsFailed === 2)
+    assert(exitCode === SparkExitCode.EXCEED_MAX_EXECUTOR_FAILURES)
+  }
+
   private def exitReasonMessage(execId: Int, failedPod: Pod, exitCode: Int): String = {
     val reason = Option(failedPod.getStatus.getReason)
     val message = Option(failedPod.getStatus.getMessage)
