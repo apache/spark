@@ -25,7 +25,7 @@ import org.apache.arrow.vector.{BaseFixedWidthVector, BaseLargeVariableWidthVect
 import org.apache.arrow.vector.complex.{BaseRepeatedValueVector, ListVector}
 import org.apache.arrow.vector.ipc.ArrowStreamReader
 
-import org.apache.spark.{SparkEnv, TaskContext}
+import org.apache.spark.{SparkEnv, TaskContext, TaskKilledException}
 import org.apache.spark.api.python.{BasePythonRunner, PythonWorker, PythonWorkerHandle, SpecialLengths}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.vectorized.ReusedArrowColumnVector
@@ -33,6 +33,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+import org.apache.spark.util.{TaskInputThreads, Utils}
 
 /**
  * A trait that can be mixed-in with [[BasePythonRunner]]. It implements the logic from
@@ -79,15 +80,30 @@ private[python] trait PythonArrowOutput[OUT <: AnyRef] { self: BasePythonRunner[
       private var root: VectorSchemaRoot = _
       private var schema: StructType = _
       private var processor: ArrowOutputProcessor = _
+      private var closed = false
 
       context.addTaskCompletionListener[Unit] { _ =>
-        if (processor != null) {
-          processor.close()
+        // Input threads may still load a batch or consume values returned by it. Waiting only
+        // for read() would leave those borrowed values unprotected. Completion itself must not
+        // wait: other listeners stop the process that the input thread may be blocked writing to.
+        TaskInputThreads.runAfterInputThreads(context) {
+          closeReader()
         }
-        if (reader != null) {
-          reader.close(false)
+      }
+
+      private def closeReader(): Unit = synchronized {
+        if (!closed) {
+          closed = true
+          Utils.tryWithSafeFinally {
+            Utils.tryWithSafeFinally {
+              if (processor != null) processor.close()
+            } {
+              if (reader != null) reader.close(false)
+            }
+          } {
+            allocator.close()
+          }
         }
-        allocator.close()
       }
 
       private var batchLoaded = true
@@ -106,6 +122,9 @@ private[python] trait PythonArrowOutput[OUT <: AnyRef] { self: BasePythonRunner[
       }
 
       protected override def read(): OUT = {
+        if (context.isCompleted()) {
+          throw new TaskKilledException("Cannot read Python Arrow output after task completion")
+        }
         throwIfWriterFailed()
         try {
           if (reader != null && batchLoaded) {
@@ -115,9 +134,7 @@ private[python] trait PythonArrowOutput[OUT <: AnyRef] { self: BasePythonRunner[
               val batch = processor.produceBatch()
               deserializeColumnarBatch(batch, schema)
             } else {
-              processor.close()
-              reader.close(false)
-              allocator.close()
+              closeReader()
               // Reach end of stream. Call `read()` again to read control data.
               read()
             }
