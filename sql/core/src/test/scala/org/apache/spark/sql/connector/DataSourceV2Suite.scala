@@ -1480,6 +1480,41 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Spark post-pushdown adjustments are not evaluated after the scan") {
+    // Without constraint propagation, the plan filters only on the predicates of the query.
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      val df = spark.read.format(
+        classOf[AdvancedDataSourceV2WithSparkPostPushdownAdjustments].getName).load()
+      def execFilters(query: DataFrame): Seq[CatalystExpression] = {
+        query.queryExecution.executedPlan.collect { case filter: FilterExec => filter.condition }
+      }
+
+      // The scan guarantees i > 3. The logical plan keeps it for statistics, see the tests above.
+      val pushed = df.filter($"i" > 3)
+      checkAnswer(pushed, (4 until 10).map(i => Row(i, -i)))
+      assert(pushed.queryExecution.optimizedPlan.exists {
+        case filter: LogicalFilter => hasIGt3(filter.condition)
+        case _ => false
+      })
+      assert(execFilters(pushed).isEmpty,
+        s"i > 3 should not be evaluated after the scan:\n${pushed.queryExecution.executedPlan}")
+
+      // The scan does not guarantee j < -5, so Spark evaluates it, and only it, after the scan.
+      val mixed = df.filter($"i" > 3 && $"j" < -5)
+      checkAnswer(mixed, (6 until 10).map(i => Row(i, -i)))
+      val mixedFilters = execFilters(mixed)
+      assert(mixedFilters.size == 1 && hasJLtNeg5(mixedFilters.head) && !hasIGt3(mixedFilters.head),
+        s"only j < -5 should be evaluated after the scan:\n${mixed.queryExecution.executedPlan}")
+
+      withSQLConf(SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> "false") {
+        val evaluated = df.filter($"i" > 3)
+        checkAnswer(evaluated, (4 until 10).map(i => Row(i, -i)))
+        assert(execFilters(evaluated).exists(hasIGt3),
+          s"i > 3 should be evaluated after the scan:\n${evaluated.queryExecution.executedPlan}")
+      }
+    }
+  }
+
   test("pushedFilters are set for fully pushed filters") {
     val df = spark.read.format(classOf[AdvancedDataSourceV2].getName).load()
     // AdvancedDataSourceV2 only supports pushing GreaterThan on column "i".
@@ -1811,11 +1846,12 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     assert(filters.size == 1)
     val pushed = CatalystGreaterThan(scan.output.find(_.name == "i").get, CatalystLiteral(2))
     assert(filters.head.collect { case expr if expr.semanticEquals(pushed) => expr }.size == 1)
+    // The scan guarantees the fully pushed filter, so it is not evaluated again after the scan.
     val execFilters = query.queryExecution.executedPlan.collect {
       case filter: FilterExec => filter.condition
     }
-    assert(execFilters.size == 1)
-    assert(execFilters.head.collect { case expr if expr.semanticEquals(pushed) => expr }.size == 1)
+    assert(execFilters.isEmpty,
+      s"the fully pushed filter should not reach FilterExec:\n${query.queryExecution.executedPlan}")
   }
 
   test("inferred filters use separate estimates only when the scan opts in") {
@@ -1851,10 +1887,12 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
           val filters = plan.collect { case filter: LogicalFilter => filter.condition }
           assert(filters.nonEmpty == (keepResiduals || !estimateInferred))
           assert(filters.exists(containsFilter(_, "j < -7")) == !estimateInferred)
+          // The scan guarantees the inferred filter, so it is not evaluated after the scan even
+          // when it is a logical filter.
           val execFilters = query.queryExecution.executedPlan.collect {
             case filter: FilterExec => filter.condition
           }
-          assert(execFilters.exists(containsFilter(_, "j < -7")) == !estimateInferred)
+          assert(!execFilters.exists(containsFilter(_, "j < -7")))
         }
       }
     }

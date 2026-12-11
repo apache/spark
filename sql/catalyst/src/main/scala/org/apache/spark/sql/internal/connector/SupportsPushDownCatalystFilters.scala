@@ -45,12 +45,19 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    * (never `false` or `null`) for every row returned by the scan.
    *
    * When `SupportsReportStatistics.reflectsFullyPushedDownFilters` returns `false`, Spark adds
-   * inferred predicates as logical filters for statistics adjustment by default. Scans can opt
-   * into separate estimation with `SupportsReportStatistics.useInferredFilterEstimation`. For
-   * those scans, inferred filters remain metadata and are not evaluated by Spark. With CBO
-   * enabled, Spark estimates the original and inferred groups against the same scan statistics
-   * and takes the smaller estimate. Columns are not retained solely for statistics adjustment,
-   * and filters that reference pruned columns are dropped.
+   * inferred predicates as logical filters for statistics adjustment by default. Spark does not
+   * evaluate such a filter after the scan as long as it still matches the inferred filter. This
+   * is best effort: one that an optimizer rule rewrote, for example by combining it with another
+   * predicate, is evaluated. Query results then depend on the scan enforcing each inferred
+   * filter, including one that it infers from a query filter that it returns from
+   * [[pushFilters]] for Spark to evaluate.
+   *
+   * Scans can opt into separate estimation with
+   * `SupportsReportStatistics.useInferredFilterEstimation`. For those scans, inferred filters
+   * remain metadata and are not evaluated by Spark. With CBO enabled, Spark estimates the
+   * original and inferred groups against the same scan statistics and takes the smaller
+   * estimate. Columns are not retained solely for statistics adjustment, and filters that
+   * reference pruned columns are dropped.
    *
    * Spark discards inferred filters if a join, aggregate, or variant extraction replaces the scan
    * output.

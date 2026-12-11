@@ -79,6 +79,13 @@ public interface SupportsReportStatistics extends Scan {
    * Spark requests schema pruning through {@link SupportsPushDownRequiredColumns}, retain the
    * columns referenced only by that fully pushed filter; otherwise those columns are pruned and the
    * filter is dropped from the adjustment.
+   * <p>
+   * Spark re-applies a fully pushed filter only to adjust statistics. It relies on the data source
+   * to evaluate the filter, and does not evaluate it again after the scan as long as it still
+   * matches a filter that was fully pushed down to this scan. Leaving it out is best-effort too:
+   * when an optimizer rule rewrites a re-applied filter, for example by combining it with another
+   * predicate, Spark evaluates the rewritten predicate after the scan. The scan reads the columns
+   * it retains for such a filter either way.
    *
    * @since 4.3.0
    */
@@ -93,7 +100,8 @@ public interface SupportsReportStatistics extends Scan {
    * <p>
    * This option applies only when the source reports inferred filters and
    * {@link #reflectsFullyPushedDownFilters()} returns {@code false}. By default, Spark adds the
-   * inferred predicates as logical filters for its existing best-effort statistics adjustment.
+   * inferred predicates as logical filters for its existing best-effort statistics adjustment,
+   * and leaves them out of the filters it evaluates after the scan on the same best-effort basis.
    * <p>
    * When this returns {@code true}, inferred predicates remain scan metadata and are not added to
    * executable filters in Spark. The separate estimates require cost-based optimization; when it

@@ -27,7 +27,7 @@ import org.apache.spark.internal.LogKeys.EXPR
 import org.apache.spark.sql.catalyst.analysis.{NamedRelation, ResolvedIdentifier, ResolvedNamespace, ResolvedPartitionSpec, ResolvedPersistentView, ResolvedTable, ResolvedTempView}
 import org.apache.spark.sql.catalyst.catalog.CatalogUtils
 import org.apache.spark.sql.catalyst.expressions
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, ExpressionSet, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquery, UnwrapCastInBinaryComparison}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
@@ -155,8 +155,33 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       AttributeSet(dataColumns), _.isInstanceOf[BloomFilterMightContain])
   }
 
+  /**
+   * `filters` without the adjustment filters of `relation`: the filters that the scan already
+   * guarantees and that `V2ScanRelationPushDown` adds back above it so that statistics account
+   * for them, see `V2ScanRelationPushDown.postPushdownAdjustmentFilters`. The scan returns only
+   * rows for which such a filter is true, so evaluating it again cannot drop a row. The logical
+   * plan keeps these filters, and only the physical plan leaves them out.
+   *
+   * This is best effort. A conjunct is left out only if it is semantically equal to an
+   * adjustment filter. One that an optimizer rule rewrote after the pushdown, for example by
+   * factoring it with another predicate, is evaluated, and so is one that a rule added after
+   * the pushdown, even if an adjustment filter implies it.
+   */
+  private def removePostPushdownAdjustmentFilters(
+      relation: DataSourceV2ScanRelation,
+      filters: Seq[Expression]): Seq[Expression] = {
+    if (filters.isEmpty || !session.sessionState.conf.v2RemoveRedundantPostScanFiltersEnabled) {
+      return filters
+    }
+    val adjustmentFilters = V2ScanRelationPushDown.postPushdownAdjustmentFilters(relation)
+    if (adjustmentFilters.isEmpty) return filters
+    // `filters` are conjuncts, so compare them with the conjuncts of the adjustment filters.
+    val redundant = ExpressionSet(adjustmentFilters.flatMap(splitConjunctivePredicates))
+    filters.filterNot(f => f.deterministic && redundant.contains(f))
+  }
+
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-    case PhysicalOperation(project, filters, ExtractV2ScanInfo(
+    case PhysicalOperation(project, filters, relation @ ExtractV2ScanInfo(
       v2Relation, V1ScanWrapper(scan, pushed, pushedDownOperators), output)) =>
       val v1Relation = scan.toV1TableScan[BaseRelation with TableScan](session.sqlContext)
       if (v1Relation.schema != scan.readSchema()) {
@@ -179,14 +204,16 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         v1Relation,
         None,
         tableIdentifier)
-      DataSourceV2Strategy.withProjectAndFilter(
-        project, filters, dsScan, needsUnsafeConversion = false) :: Nil
+      DataSourceV2Strategy.withProjectAndFilter(project,
+        removePostPushdownAdjustmentFilters(relation, filters), dsScan,
+        needsUnsafeConversion = false) :: Nil
 
     case PhysicalOperation(project, filters,
-        ExtractV2ScanInfo(_, scan: LocalScan, output)) =>
+        relation @ ExtractV2ScanInfo(_, scan: LocalScan, output)) =>
       val localScanExec = LocalTableScanExec(output, scan.rows().toImmutableArraySeq, None)
-      DataSourceV2Strategy.withProjectAndFilter(
-        project, filters, localScanExec, needsUnsafeConversion = false) :: Nil
+      DataSourceV2Strategy.withProjectAndFilter(project,
+        removePostPushdownAdjustmentFilters(relation, filters), localScanExec,
+        needsUnsafeConversion = false) :: Nil
 
     case PhysicalOperation(project, filters, relation: DataSourceV2ScanRelation) =>
       // projection and filters were already pushed down in the optimizer.
@@ -196,10 +223,12 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       // it, see below.
       val placeholders = filters.collect { case p: PerPartitionRuntimeFilterSubquery => p }
       val scanFilters = filters.filterNot(_.isInstanceOf[PerPartitionRuntimeFilterSubquery])
-      val (dynamicFilters, postScanFilters) = scanFilters.partition {
+      val (dynamicFilters, staticFilters) = scanFilters.partition {
         case _: DynamicPruning => true
         case _ => false
       }
+      // The scan already guarantees the filters that Spark added above it for statistics.
+      val postScanFilters = removePostPushdownAdjustmentFilters(relation, staticFilters)
 
       // Extract scalar subquery filters on runtime-filterable columns for runtime pushdown. These
       // filters stay in postScanFilters for correctness (FilterExec above scan), but are also

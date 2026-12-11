@@ -249,7 +249,8 @@ object ExternalLookupRelations {
  *                      scan's filters when fusing two scans via a Spark-side scan merge
  *                      (`TableCapability.SCAN_MERGING`).
  * @param inferredFilters Source-guaranteed Catalyst expressions inferred from pushed query
- *                        filters. Spark may add matching logical Filters for statistics adjustment.
+ *                        filters. Spark may add matching logical Filters for statistics adjustment,
+ *                        which `DataSourceV2Strategy` does not evaluate after the scan.
  *                        Scans that opt into `useInferredFilterEstimation` keep them as metadata
  *                        and take the smaller estimate from the original and inferred predicates.
  *                        They are discarded by join, aggregate, or variant extraction pushdown,

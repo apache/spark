@@ -1111,6 +1111,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // (reflectsFullyPushedDownFilters() returns false), re-add fully pushed predicates that
       // survive pruning as adjustment Filters. These are logical Filter nodes above the scan
       // for predicates it already guarantees, so Spark can account for their effect on statistics.
+      // DataSourceV2Strategy does not evaluate the ones that are still above the scan, see
+      // postPushdownAdjustmentFilters.
       //
       // If the scan opts out of inferred filter estimation (useInferredFilterEstimation() returns
       // false), or no inferred filters survive pruning, re-add fully pushed predicates that survive
@@ -1406,6 +1408,24 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       case s: SupportsReportStatistics => !s.reflectsFullyPushedDownFilters()
       case _ => false
     })
+  }
+
+  /**
+   * The filters that `pruneColumns` adds above `scanRelation` as adjustment Filters: its fully
+   * pushed filters that survive pruning and its inferred filters, or none if Spark does not
+   * adjust the statistics of the scan with them. The scan guarantees each of them for every row
+   * it returns: the source did not return a fully pushed filter as a post-scan filter, and an
+   * inferred filter holds for every row of the scan by the contract of
+   * `SupportsPushDownCatalystFilters.inferredFilters`. So `DataSourceV2Strategy` does not
+   * evaluate the ones that are still above the scan.
+   */
+  private[v2] def postPushdownAdjustmentFilters(
+      scanRelation: DataSourceV2ScanRelation): Seq[Expression] = {
+    if (shouldAddPostPushdownAdjustmentFilters(scanRelation)) {
+      scanRelation.outputBoundPushedFilters ++ scanRelation.inferredFilters
+    } else {
+      Nil
+    }
   }
 
   private def getInferredFilters(sHolder: ScanBuilderHolder): Seq[Expression] = {
