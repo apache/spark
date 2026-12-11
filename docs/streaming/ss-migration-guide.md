@@ -209,14 +209,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     state stays bounded. For an input that the condition bounds only through another column, that
     eviction can miss matches, so the query logs a warning at its first micro-batch; start it
     from a new checkpoint to use the new eviction.
-  - State format version 4 orders the state of each input by the column that evicts it, and
-    records that order in the checkpoint. A restart that would order it differently, for example
-    after a change of the join condition, fails with
-    `STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE`; start the query from a new checkpoint.
-    The exception is an input whose state is not indexed after the restart, because it no longer
-    has an event time or a watermark in the join keys: when the join emits no unmatched rows of
-    that input, the restart only logs a warning, and the rows stored before it are never
-    evicted.
+  - State format version 4 still orders the state of each input by its watermarked join key or
+    its event time. It evicts an input by another column by a scan of that input's whole state
+    in each micro-batch, instead of through the index of its state.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

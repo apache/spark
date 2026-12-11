@@ -617,11 +617,10 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * only through a numeric column or a DATE column cast to TIMESTAMP, is not evicted, unless
    * `wholeInputFallback` keeps the earlier eviction by its event time for it.
    *
-   * State format version 4 orders its state by the result and records that order, see
-   * `StreamingSymmetricHashJoinHelper.JoinStateOrder`. Any change to which column this picks must
-   * ship with a legacy conf that the offset log records, so that restored checkpoints keep their
-   * order; the test "state order of state format version 4 for each query shape" in
-   * `StreamingSymmetricHashJoinHelperSuite` pins the current picks.
+   * State format version 4 orders its state by the watermarked key or the event time whatever
+   * this picks, and evicts an input by any other column by a scan of its whole state. Any change
+   * to which column this picks must ship with a legacy conf that the offset log records, so that
+   * restored checkpoints keep their eviction.
    *
    * @param inputAttributes the output of the input
    * @param otherInputAttributes the output of the other input

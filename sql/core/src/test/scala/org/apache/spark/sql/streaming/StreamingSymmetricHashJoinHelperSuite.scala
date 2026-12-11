@@ -19,17 +19,13 @@ package org.apache.spark.sql.streaming
 
 import java.time.Duration
 
-import org.json4s.jackson.JsonMethods.{compact, render}
-
-import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, StreamingJoinHelper}
+import org.apache.spark.sql.catalyst.analysis.JoinEvictionRules
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper
-import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateOrder, JoinStateValueWatermarkPredicate}
-import org.apache.spark.sql.execution.streaming.state.StreamingJoinOperatorProperties
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateValueWatermarkPredicate}
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
 
@@ -155,82 +151,6 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     // too, as earlier versions did.
     assert(stateWatermark(restoredRules) === Some(199999L))
     assert(stateWatermark(JoinEvictionRules.legacy) === Some(199999L))
-  }
-
-  // GUARD: the state order that state format version 4 records for each shape, under the rules of
-  // earlier versions and under the current default rules. A checkpoint stores its state in this
-  // order and fails to restart when a query orders it otherwise, so a change to this table means
-  // that the rule changed. A change under the legacy rules, or for a query that an existing
-  // checkpoint restores, breaks that checkpoint: it must ship with a legacy conf that the offset
-  // log records, so that restored checkpoints keep their order. Only the default column
-  // may change otherwise, for new checkpoints only, with a new legacy conf for the old behavior.
-  test("state order of state format version 4 for each query shape") {
-    val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
-    val lk = AttributeReference("lk", IntegerType)()
-    val lt = AttributeReference("lt", TimestampType, metadata = watermark)()
-    val le = AttributeReference("le", TimestampType)()
-    val ln = AttributeReference("ln", LongType)()
-    val ls = AttributeReference("ls", StringType)()
-    val rk = AttributeReference("rk", IntegerType)()
-    val rt = AttributeReference("rt", TimestampType, metadata = watermark)()
-    val left = Seq(lk, lt, le, ln, ls)
-    val right = Seq(rk, rt)
-    def minusSeconds(t: Expression, seconds: Long): Expression =
-      TimestampAddInterval(t, Literal(Duration.ofSeconds(-seconds)), Some("UTC"))
-    val byEventTime = """{"by":"eventTime","ordinal":1,"name":"lt"}"""
-    // (shape, input, condition, watermarked key ordinal, order under the legacy rules, order under
-    // the default rules)
-    val shapes = Seq[(String, Seq[AttributeReference], Expression, Option[Int], String, String)](
-      ("an event-time bound", left, lt >= minusSeconds(rt, 10), None, byEventTime, byEventTime),
-      ("a bound through another TIMESTAMP column", left, rt <= le, None, byEventTime,
-        """{"by":"column","ordinal":2,"name":"le"}"""),
-      ("both bounds", left, lt >= minusSeconds(rt, 10) && rt <= le, None, byEventTime,
-        byEventTime),
-      ("a watermarked join key", left, rt <= le, Some(0),
-        """{"by":"key","keyOrdinal":0,"name":"lk"}""",
-        """{"by":"key","keyOrdinal":0,"name":"lk"}"""),
-      ("no event time", Seq(lk, le), rt <= le, None, """{"by":"none"}""", """{"by":"none"}"""),
-      ("a bound through a number", left, rt.cast(LongType) <= ln, None, byEventTime,
-        byEventTime),
-      ("a bound through a cast that can fail", left, rt <= Cast(ls, TimestampType, Some("UTC")),
-        None, byEventTime, byEventTime),
-      ("a bound through arithmetic inside a cast", left,
-        rt <= Cast(ln + 60L, TimestampType, Some("UTC")), None, byEventTime, byEventTime),
-      ("no bound", left, rt >= lt, None, byEventTime, byEventTime))
-    val defaultRules = JoinEvictionRules.fromConf(new SQLConf)
-    shapes.foreach { case (shape, input, condition, keyOrdinal, legacyOrder, defaultOrder) =>
-      Seq(JoinEvictionRules.legacy -> legacyOrder, defaultRules -> defaultOrder).foreach {
-        case (rules, expected) =>
-          val order = JoinStateOrder(StreamingJoinHelper.stateEviction(
-            input, right, keyOrdinal, Some(lk === rk && condition), rules), input, Seq(lk))
-          assert(compact(render(order.json)) == expected, s"$shape under $rules")
-      }
-    }
-  }
-
-  test("operator properties record the state order of each input") {
-    import JoinStateOrder._
-    val orders = Seq(ByKey(0)("window"), ByEventTime(1)("leftTime"), ByColumn(2)("expiry"),
-      Unordered)
-    for (left <- orders; right <- orders) {
-      val properties = StreamingJoinOperatorProperties(true, Some(left), Some(right))
-      assert(StreamingJoinOperatorProperties.fromJson(properties.json) === properties)
-    }
-    // `==`: the expression DSL gives strings another `===`.
-    assert(StreamingJoinOperatorProperties(true, Some(ByColumn(2)("expiry"))).json ==
-      """{"useVirtualColumnFamilies":true,""" +
-        """"leftStateOrder":{"by":"column","ordinal":2,"name":"expiry"}}""")
-    // Earlier versions record no order. Two orders are equal when they have the same kind and
-    // ordinal; the name, which the JSON records too, is only used in messages.
-    assert(StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true}""") ===
-      StreamingJoinOperatorProperties(true))
-    assert(ByColumn(2)("expiry") === ByColumn(2)("deadline"))
-    assert(ByColumn(2)("expiry") !== ByEventTime(2)("expiry"))
-    // An order of a later version never equals one of this version.
-    val later = StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true,""" +
-      """"leftStateOrder":{"by":"cast","ordinal":2,"fromType":"date"}}""")
-    assert(later.leftStateOrder.get.isInstanceOf[Unrecognized])
-    assert(!orders.contains(later.leftStateOrder.get))
   }
 
   test("empty") {

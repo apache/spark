@@ -23,17 +23,14 @@ import java.nio.file.Files
 
 import org.apache.hadoop.fs.Path
 import org.apache.logging.log4j.Level
-import org.json4s.{DefaultFormats, Formats, JString}
-import org.json4s.jackson.JsonMethods.{compact, parse, render}
 
-import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
-import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinStateOrder, JoinStateValueWatermarkPredicate}
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.JoinStateValueWatermarkPredicate
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
-import org.apache.spark.sql.execution.streaming.state.{RocksDBStateStoreProvider, StreamingJoinOperatorProperties}
+import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.tags.SlowSQLTest
@@ -448,48 +445,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // The files of the operator metadata of the join, which state format version 4 writes.
-  private def operatorMetadataFiles(checkpoint: File): Seq[File] = {
-    val dir = new File(checkpoint, "state/0/_metadata/v2")
-    Option(dir.listFiles()).toSeq.flatten
-      .filter(f => f.isFile && f.getName.forall(_.isDigit)).sortBy(_.getName.toLong)
-  }
-
-  private def operatorProperties(file: File): StreamingJoinOperatorProperties = {
-    implicit val formats: Formats = DefaultFormats
-    val lines = new String(Files.readAllBytes(file.toPath), UTF_8).split("\n")
-    StreamingJoinOperatorProperties.fromJson(
-      (parse(lines(1)) \ "operatorPropertiesJson").extract[String])
-  }
-
-  // The order of the state of each input that the latest operator metadata records.
-  private def stateOrders(checkpoint: File): (Option[JoinStateOrder], Option[JoinStateOrder]) = {
-    val properties = operatorProperties(operatorMetadataFiles(checkpoint).last)
-    (properties.leftStateOrder, properties.rightStateOrder)
-  }
-
-  // Rewrites the recorded state orders in the operator metadata.
-  private def rewriteStateOrders(checkpoint: File)(
-      f: StreamingJoinOperatorProperties => StreamingJoinOperatorProperties): Unit = {
-    operatorMetadataFiles(checkpoint).foreach { file =>
-      val lines = new String(Files.readAllBytes(file.toPath), UTF_8).split("\n")
-      val updated = parse(lines(1)).transformField {
-        case ("operatorPropertiesJson", _) =>
-          ("operatorPropertiesJson", JString(f(operatorProperties(file)).json))
-      }
-      Files.write(file.toPath, s"${lines(0)}\n${compact(render(updated))}".getBytes(UTF_8))
-      new File(file.getParentFile, s".${file.getName}.crc").delete()
-    }
-  }
-
-  // Removes the recorded state orders from the operator metadata, as earlier versions wrote it.
-  private def removeStateOrders(checkpoint: File): Unit =
-    rewriteStateOrders(checkpoint)(_.copy(leftStateOrder = None, rightStateOrder = None))
-
   private val legacyEvictionKey = SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key
-
-  private val byLeftTime = Some(JoinStateOrder.ByEventTime(1)("leftTime"))
-  private val byExpiry = Some(JoinStateOrder.ByColumn(2)("expiry"))
 
   // Removes confs from the latest offset log entry, as versions without them wrote it.
   private def removeConfs(checkpoint: File, keys: String*): Unit = {
@@ -524,73 +480,89 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
       }
   }
 
-  test("V4 restart from a checkpoint without the recorded state order keeps evicting by the " +
-      "event time") {
-    withJoinConf(4) {
-      withTempDir { checkpoint =>
-        val (leftInput, rightInput, result) = joinWithExpiry(
-          "rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES", "left_outer")
-        testStream(result)(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          StreamProgressLockedActions(Seq(
-            AddData(leftInput, (1, 100L, 700L), (2, 100L, 700L)), AddData(rightInput, (9, 100L)))),
-          CheckNewAnswer(),
-          StopStream)
-        assert(stateOrders(checkpoint)._1 === byLeftTime)
-        removeStateOrders(checkpoint)
-        assert(stateOrders(checkpoint)._1 === None)
-        testStream(result)(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(rightInput, (1, 160L)),
-          CheckNewAnswer(Row(1, 160L, 100L)),
-          StreamProgressLockedActions(Seq(
-            AddData(leftInput, (8, 1000L, 1600L)), AddData(rightInput, (9, 1000L)))),
-          CheckNewAnswer(),
-          // The cutoff on leftTime is 340 s.
-          AddData(rightInput, (9, 1000L)),
-          CheckNewAnswer(Row(2, null, 100L)),
-          StopStream)
-        // The restart records the order.
-        assert(stateOrders(checkpoint)._1 === byLeftTime)
-      }
-    }
-  }
-
-  // The legacy mode orders the state by the event time.
-  for (legacyFirst <- Seq(true, false)) {
-    test("V4 restart fails when the legacy mode changes and the condition bounds another " +
-        s"column, legacy first=$legacyFirst") {
+  // State format version 4 orders the state by the event time in either mode, and evicts an input
+  // by expiry by a scan of its state, so a change of the mode keeps the state and its matches. The
+  // right outer join evicts its right input, the left DataFrame, by expiry too.
+  for (joinType <- Seq("left_outer", "right_outer"); legacyFirst <- Seq(true, false)) {
+    test("V4 restart keeps the state of an input evicted by another column when the legacy mode " +
+        s"changes, $joinType, legacy first=$legacyFirst") {
       withJoinConf(4) {
         withTempDir { checkpoint =>
           val (leftInput, rightInput, result) =
-            joinWithExpiry("rightTime BETWEEN leftTime AND expiry", "left_outer")
+            joinWithExpiry("rightTime BETWEEN leftTime AND expiry", joinType)
           withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> (!legacyFirst).toString) {
             testStream(result)(
               StartStream(checkpointLocation = checkpoint.getCanonicalPath),
               StreamProgressLockedActions(Seq(
-                AddData(leftInput, (1, 100L, 700L)), AddData(rightInput, (9, 100L)))),
+                AddData(leftInput, (1, 100L, 700L), (2, 100L, 700L)),
+                AddData(rightInput, (9, 100L)))),
               CheckNewAnswer(),
               StopStream)
           }
-          val (checkpointOrder, queryOrder) =
-            if (legacyFirst) (byLeftTime, byExpiry) else (byExpiry, byLeftTime)
-          assert(stateOrders(checkpoint)._1 === checkpointOrder)
           withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> legacyFirst.toString) {
             testStream(result)(
               StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-              AddData(rightInput, (9, 400L)),
-              ExpectFailure[AnalysisException] { e =>
-                checkError(
-                  e.asInstanceOf[AnalysisException],
-                  condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-                  parameters = Map("side" -> "left",
-                    "checkpointOrder" -> checkpointOrder.get.sql,
-                    "queryOrder" -> queryOrder.get.sql))
-              })
+              AddData(rightInput, (1, 160L)),
+              CheckNewAnswer(Row(1, 160L, 100L)),
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (8, 1000L, 1600L)), AddData(rightInput, (9, 1000L)))),
+              CheckNewAnswer(),
+              // Both modes evict the left rows at the watermark 940 s.
+              AddData(rightInput, (9, 1000L)),
+              CheckNewAnswer(Row(2, null, 100L)))
           }
-          // The failed restart keeps the recorded order.
-          assert(stateOrders(checkpoint)._1 === checkpointOrder)
         }
+      }
+    }
+  }
+
+  // State format 4 indexes the auctions by aTime and evicts them by expires, by a scan of their
+  // state. The watermark 190 s evicts (1, 100 s, 150 s) but keeps (1, 100 s, 300 s), of the same
+  // key and event time, so the bid at 250 s still matches it. It keeps (4, 100 s, 300 s) the same
+  // way, with its matched flag, so the left outer join never emits it with NULLs, although no
+  // later bid matches it. The result is the batch answer.
+  for (version <- Seq(2, 4); joinType <- Seq("inner", "left_outer")) {
+    test("eviction by another column keeps the other rows of a key and event time, " +
+        s"V$version $joinType") {
+      withJoinConf(version) {
+        val auctionInput = MemoryStream[(Int, Long, Option[Long])]
+        val bidInput = MemoryStream[(Int, Long)]
+        val auctions = auctionInput.toDF().toDF("id", "start", "end")
+          .select($"id", timestamp_seconds($"start").as("aTime"),
+            timestamp_seconds($"end").as("expires"))
+          .withWatermark("aTime", "10 seconds")
+        val bids = bidInput.toDF().toDF("auction", "time")
+          .select($"auction", timestamp_seconds($"time").as("bTime"))
+          .withWatermark("bTime", "10 seconds")
+        val result = auctions
+          .join(bids, expr("id = auction AND bTime BETWEEN aTime AND expires"), joinType)
+          .select($"id", $"expires".cast("long"), $"bTime".cast("long"))
+        def batch(auctionRows: Seq[(Int, Long, Option[Long])], bids: (Int, Long)*): StreamAction =
+          StreamProgressLockedActions(
+            (if (auctionRows.isEmpty) Nil else Seq(AddData(auctionInput, auctionRows: _*))) :+
+              AddData(bidInput, bids: _*))
+        val matches = Seq(Row(1, 150L, 105L), Row(1, 300L, 105L), Row(1, 300L, 250L),
+          Row(4, 150L, 105L), Row(4, 300L, 105L), Row(7, 1000L, 1000L), Row(6, 2000L, 2000L))
+        val unmatched = if (joinType == "left_outer") {
+          Seq(Row(2, 120L, null), Row(3, null, null), Row(5, 196L, null), Row(8, 210L, null))
+        } else {
+          Nil
+        }
+        testStream(result)(
+          batch(Seq((1, 100L, Some(150L)), (1, 100L, Some(300L)), (2, 100L, Some(120L)),
+            (3, 100L, None), (4, 100L, Some(150L)), (4, 100L, Some(300L))), (1, 105L), (4, 105L)),
+          ProcessAllAvailable(),
+          batch(Seq((8, 200L, Some(210L))), (9, 200L)),
+          ProcessAllAvailable(),
+          batch(Seq((5, 195L, Some(196L))), (9, 199L)),
+          ProcessAllAvailable(),
+          // The watermark is 190 s.
+          batch(Nil, (1, 250L)),
+          ProcessAllAvailable(),
+          batch(Seq((7, 1000L, Some(1000L))), (7, 1000L)),
+          ProcessAllAvailable(),
+          batch(Seq((6, 2000L, Some(2000L))), (6, 2000L)),
+          CheckAnswer(matches ++ unmatched: _*))
       }
     }
   }
@@ -670,7 +642,6 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
             AddData(leftInput, (1, 100L, 700L), (2, 100L, 700L)), AddData(rightInput, (9, 100L)))),
           CheckNewAnswer(),
           StopStream)
-        assert(stateOrders(checkpoint)._1 === byLeftTime)
         withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
           testStream(result)(
             StartStream(checkpointLocation = checkpoint.getCanonicalPath),
@@ -686,37 +657,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  test("V4 restart in the legacy mode fails for the right input that is evicted by another " +
-      "column") {
-    withJoinConf(4) {
-      withTempDir { checkpoint =>
-        val (leftInput, rightInput, result) =
-          joinWithExpiry("rightTime BETWEEN leftTime AND expiry", "right_outer")
-        testStream(result)(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          StreamProgressLockedActions(Seq(
-            AddData(leftInput, (1, 100L, 700L)), AddData(rightInput, (9, 100L)))),
-          CheckNewAnswer(),
-          StopStream)
-        withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
-          testStream(result)(
-            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-            AddData(rightInput, (9, 400L)),
-            ExpectFailure[AnalysisException] { e =>
-              checkError(
-                e.asInstanceOf[AnalysisException],
-                condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-                parameters = Map("side" -> "right",
-                  "checkpointOrder" -> "the column `expiry`",
-                  "queryOrder" -> "the event time `leftTime`"))
-            })
-        }
-      }
-    }
-  }
-
   // A checkpoint that restores the earlier eviction keeps evicting by the event time with state
-  // format version 4, and orders the state by it, as the legacy mode does.
+  // format version 4, as the legacy mode does.
   for (joinType <- Seq("left_outer", "right_outer")) {
     test(s"V4 restart in the legacy mode of a checkpoint with the earlier eviction, $joinType") {
       withJoinConf(4) {
@@ -732,8 +674,6 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               CheckNewAnswer(),
               StopStream)
           }
-          val orders = stateOrders(checkpoint)
-          assert((if (joinType == "left_outer") orders._1 else orders._2) === byLeftTime)
           withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
             testStream(result)(
               StartStream(checkpointLocation = checkpoint.getCanonicalPath),
@@ -778,9 +718,11 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // Only state format 4 orders the state by the column, and the check covers both inputs.
-  for ((version, joinType) <- Seq((2, "left_outer"), (4, "right_outer"))) {
-    test(s"restart from a checkpoint without the recorded state order, V$version $joinType") {
+  // State format 4 indexes the input that expiry evicts by its event time, and evicts it by a scan
+  // of its state, also after a restart. The right outer join evicts its right input by expiry.
+  for ((version, joinType) <- Seq((2, "left_outer"), (4, "left_outer"), (4, "right_outer"))) {
+    test(s"restart of a join that evicts an input by another column keeps its matches, " +
+        s"V$version $joinType") {
       withJoinConf(version) {
         withTempDir { checkpoint =>
           val (leftInput, rightInput, result) =
@@ -791,23 +733,10 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               AddData(leftInput, (1, 100L, 700L)), AddData(rightInput, (9, 100L)))),
             CheckNewAnswer(),
             StopStream)
-          // Such a checkpoint orders the state as the earlier rules do, by the event time.
-          removeStateOrders(checkpoint)
           testStream(result)(
             StartStream(checkpointLocation = checkpoint.getCanonicalPath),
             AddData(rightInput, (1, 460L)),
-            if (version == 4) {
-              ExpectFailure[AnalysisException] { e =>
-                checkError(
-                  e.asInstanceOf[AnalysisException],
-                  condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-                  parameters = Map("side" -> "right",
-                    "checkpointOrder" -> "the event time `leftTime`",
-                    "queryOrder" -> "the column `expiry`"))
-              }
-            } else {
-              CheckNewAnswer(Row(1, 460L, 100L))
-            })
+            CheckNewAnswer(Row(1, 460L, 100L)))
         }
       }
     }
@@ -843,8 +772,6 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
         val earlierEviction = warnings(logAppender, earlierEvictionWarning)
         assert(earlierEviction.nonEmpty &&
           !earlierEviction.exists(_.contains(unevaluableBoundRemedy)))
-        assert(stateOrders(checkpoint) ===
-          (byLeftTime, Some(JoinStateOrder.ByEventTime(1)("rightTime"))))
       }
     }
   }
@@ -866,10 +793,10 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
         $"expiry".cast("long"))
   }
 
-  // State format 4 indexed the left row by leftTime, which the new condition no longer bounds, so
-  // evicting it by expiry through that index would lose the match at 460 s.
+  // State format 4 indexes the left row by leftTime, which the new condition no longer bounds. It
+  // evicts that row by expiry by a scan of its state, so it keeps the match at 460 s.
   for (version <- Seq(2, 4)) {
-    test(s"restart after a condition change that orders the state by another column, V$version") {
+    test(s"restart after a condition change that evicts an input by another column, V$version") {
       withJoinConf(version) {
         withTempDir { checkpoint =>
           val leftInput = MemoryStream[(Int, Long, Long)]
@@ -885,26 +812,12 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
             StartStream(checkpointLocation = checkpoint.getCanonicalPath),
             StreamProgressLockedActions(Seq(
               AddData(leftInput, (8, 400L, 3000L)), AddData(rightInput, (9, 400L)))))
-          val afterRestart = if (version == 4) {
-            Seq(ExpectFailure[AnalysisException] { e =>
-              checkError(
-                e.asInstanceOf[AnalysisException],
-                condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-                parameters = Map("side" -> "left",
-                  "checkpointOrder" -> "the event time `leftTime`",
-                  "queryOrder" -> "the column `expiry`"))
-            })
-          } else {
-            // The watermark is 340 s, below expiry.
-            Seq(CheckNewAnswer(),
-              AddData(rightInput, (9, 400L)), CheckNewAnswer(),
-              AddData(rightInput, (1, 460L)), CheckNewAnswer(Row(1, 460L, 100L, 2000L)))
-          }
+          // The watermark is 340 s, below expiry.
+          val afterRestart = Seq(CheckNewAnswer(),
+            AddData(rightInput, (9, 400L)), CheckNewAnswer(),
+            AddData(rightInput, (1, 460L)), CheckNewAnswer(Row(1, 460L, 100L, 2000L)))
           testStream(joinKeepingExpiry(leftInput, rightInput,
             "rightTime BETWEEN leftTime AND expiry"))(restart ++ afterRestart: _*)
-          if (version == 4) {
-            assert(stateOrders(checkpoint)._1 === byLeftTime)
-          }
         }
       }
     }
@@ -982,108 +895,6 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
           CheckNewAnswer(Row(1, null, 100L), Row(2, null, 100L)),
           AddData(rightInput, (1, 460L)),
           CheckNewAnswer())
-      }
-    }
-  }
-
-  // An inner join whose inputs have no watermark in the first run, so state format 4 stores their
-  // rows in random buckets. The second run adds watermarks.
-  private def joinAddingWatermarks(
-      leftInput: MemoryStream[(Int, Long)],
-      rightInput: MemoryStream[(Int, Long)],
-      condition: String,
-      leftWatermark: Boolean,
-      rightWatermark: Boolean,
-      joinType: String = "inner",
-      failWhileSet: Boolean = false): DataFrame = {
-    val leftRows = leftInput.toDF().toDF("leftKey", "time")
-      .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
-    val left = if (failWhileSet) leftRows.where(failWhileSetFilter($"leftKey")) else leftRows
-    val right = rightInput.toDF().toDF("rightKey", "time")
-      .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
-    (if (leftWatermark) left.withWatermark("leftTime", "0 seconds") else left)
-      .join(if (rightWatermark) right.withWatermark("rightTime", "0 seconds") else right,
-        expr(s"leftKey = rightKey AND $condition"), joinType)
-      .select($"leftKey", $"leftTime".cast("long"), $"rightTime".cast("long"))
-  }
-
-  // The other input's range scan reads the left state only near each right row's time, so it
-  // would never match the left row stored in a random bucket.
-  test("V4 restart fails when a range scan would read the state that random buckets hold") {
-    withJoinConf(4) {
-      withTempDir { checkpoint =>
-        val leftInput = MemoryStream[(Int, Long)]
-        val rightInput = MemoryStream[(Int, Long)]
-        val range = "leftTime BETWEEN rightTime - INTERVAL 10 MINUTES AND " +
-          "rightTime + INTERVAL 10 MINUTES"
-        testStream(joinAddingWatermarks(leftInput, rightInput, range, false, false))(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(leftInput, (1, 1000L)),
-          CheckNewAnswer(),
-          StopStream)
-        testStream(joinAddingWatermarks(leftInput, rightInput, range, true, true))(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(rightInput, (1, 1100L)),
-          ExpectFailure[AnalysisException] { e =>
-            checkError(
-              e.asInstanceOf[AnalysisException],
-              condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-              parameters = Map("side" -> "left",
-                "checkpointOrder" -> "random buckets",
-                "queryOrder" -> "the event time `leftTime`"))
-          })
-      }
-    }
-  }
-
-  // Even without a range, the left row stored in a random bucket sits at a bucket timestamp, which
-  // the restarted query, ordering the left state by its event time, never reads.
-  test("V4 restart from random buckets to an event-time order fails for a key-only join") {
-    withJoinConf(4) {
-      withTempDir { checkpoint =>
-        val leftInput = MemoryStream[(Int, Long)]
-        val rightInput = MemoryStream[(Int, Long)]
-        testStream(joinAddingWatermarks(leftInput, rightInput, "true", false, false))(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(leftInput, (1, 1000L)),
-          CheckNewAnswer(),
-          StopStream)
-        testStream(joinAddingWatermarks(leftInput, rightInput, "true", true, false))(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(rightInput, (1, 1100L)),
-          ExpectFailure[AnalysisException] { e =>
-            checkError(
-              e.asInstanceOf[AnalysisException],
-              condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-              parameters = Map("side" -> "left",
-                "checkpointOrder" -> "random buckets",
-                "queryOrder" -> "the event time `leftTime`"))
-          })
-      }
-    }
-  }
-
-  // The other way, the restarted query reads every stored left row of a key, so it keeps the
-  // match of the left row that the first run stored by its event time, which is never evicted.
-  test("V4 restart from an event-time order to random buckets keeps the stored rows' matches") {
-    withJoinConf(4) {
-      withTempDir { checkpoint =>
-        val leftInput = MemoryStream[(Int, Long)]
-        val rightInput = MemoryStream[(Int, Long)]
-        testStream(joinAddingWatermarks(leftInput, rightInput, "true", true, false))(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(leftInput, (1, 1000L)),
-          CheckNewAnswer(),
-          StopStream)
-        val logAppender = new LogAppender("restart to random buckets")
-        withLogAppender(logAppender, level = Some(Level.WARN)) {
-          testStream(joinAddingWatermarks(leftInput, rightInput, "true", false, false))(
-            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-            AddData(rightInput, (1, 1100L)),
-            CheckNewAnswer(Row(1, 1000L, 1100L)))
-        }
-        assert(logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
-          "orders the state of the left input of a stream-stream join by the event time")))
       }
     }
   }
@@ -1221,129 +1032,6 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
             earlierEviction.forall(_.contains(unevaluableBoundRemedy)))
           assert(warnings(logAppender, neverEvictedWarning).isEmpty)
         }
-      }
-    }
-  }
-
-  private val failWhileSetFilter = udf { (_: Int) =>
-    if (StreamingJoinRangeEvictionSuite.failRows) {
-      throw new IllegalStateException("injected failure")
-    }
-    true
-  }.asNondeterministic()
-
-  // Stops the run with the injected failure while StreamingJoinRangeEvictionSuite.failRows is
-  // set, so that its first micro-batch is planned but never commits.
-  private def runFailingBeforeFirstCommit(checkpoint: File, query: DataFrame)(
-      actions: StreamAction*): Unit = {
-    StreamingJoinRangeEvictionSuite.failRows = true
-    try {
-      testStream(query)(Seq[StreamAction](
-        StartStream(checkpointLocation = checkpoint.getCanonicalPath)) ++ actions ++ Seq(
-        ExpectFailure[SparkException](
-          e => assert(Utils.exceptionString(e).contains("injected failure")),
-          typeIsSuperClass = true)): _*)
-    } finally {
-      StreamingJoinRangeEvictionSuite.failRows = false
-    }
-    assert(!new File(checkpoint, "commits/0").exists())
-  }
-
-  test("V4 restart replaces the state order that a first micro-batch that never committed " +
-      "recorded") {
-    withJoinConf(4) {
-      withTempDir { checkpoint =>
-        val leftInput = MemoryStream[(Int, Long, Long)]
-        val rightInput = MemoryStream[(Int, Long)]
-        def query(range: String): DataFrame = {
-          val left = leftInput.toDF().toDF("leftKey", "start", "end")
-            .select($"leftKey", timestamp_seconds($"start").as("leftTime"),
-              timestamp_seconds($"end").as("expiry"))
-            .withWatermark("leftTime", "60 seconds")
-            .where(failWhileSetFilter($"leftKey"))
-          val right = rightInput.toDF().toDF("rightKey", "time")
-            .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
-            .withWatermark("rightTime", "60 seconds")
-          left.join(right, expr(s"leftKey = rightKey AND $range"), "left_outer")
-            .select($"leftKey", $"expiry".cast("long"), $"rightTime".cast("long"))
-        }
-        runFailingBeforeFirstCommit(checkpoint,
-            query("rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES"))(
-          AddData(leftInput, (1, 100L, 700L)))
-        assert(stateOrders(checkpoint)._1 === byLeftTime)
-        // The next run runs the batch again, ordering the left state by expiry.
-        val byExpiryQuery = query("rightTime BETWEEN leftTime AND expiry")
-        testStream(byExpiryQuery)(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(rightInput, (1, 200L)),
-          CheckNewAnswer(Row(1, 700L, 200L)),
-          StopStream)
-        assert(stateOrders(checkpoint)._1 === byExpiry)
-        testStream(byExpiryQuery)(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(rightInput, (1, 300L)),
-          CheckNewAnswer(Row(1, 700L, 300L)))
-      }
-    }
-  }
-
-  test("V4 restart checks the order of the committed state, not of a first micro-batch that " +
-      "never committed") {
-    withJoinConf(4) {
-      withTempDir { checkpoint =>
-        val leftInput = MemoryStream[(Int, Long)]
-        val rightInput = MemoryStream[(Int, Long)]
-        def query(watermarks: Boolean): DataFrame = joinAddingWatermarks(
-          leftInput, rightInput, "true", watermarks, watermarks, failWhileSet = true)
-        runFailingBeforeFirstCommit(checkpoint, query(watermarks = true))(
-          AddData(leftInput, (1, 1000L)))
-        // The next run stores the left row in random buckets.
-        testStream(query(watermarks = false))(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(rightInput, (2, 1100L)),
-          CheckNewAnswer(),
-          StopStream)
-        assert(stateOrders(checkpoint)._1 === Some(JoinStateOrder.Unordered))
-        testStream(query(watermarks = true))(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(rightInput, (1, 1200L)),
-          ExpectFailure[AnalysisException] { e =>
-            checkError(
-              e.asInstanceOf[AnalysisException],
-              condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-              parameters = Map("side" -> "left",
-                "checkpointOrder" -> "random buckets",
-                "queryOrder" -> "the event time `leftTime`"))
-          })
-      }
-    }
-  }
-
-  // The left outer join emits the unmatched left rows, which a query that orders them by random
-  // buckets would never evict, so the move to random buckets fails instead of warning.
-  test("V4 restart from an event-time order to random buckets fails for an outer input") {
-    withJoinConf(4) {
-      withTempDir { checkpoint =>
-        val leftInput = MemoryStream[(Int, Long)]
-        val rightInput = MemoryStream[(Int, Long)]
-        val range =
-          "leftTime BETWEEN rightTime - INTERVAL 10 MINUTES AND rightTime + INTERVAL 10 MINUTES"
-        testStream(joinAddingWatermarks(leftInput, rightInput, range, true, true, "left_outer"))(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(leftInput, (1, 1000L)),
-          CheckNewAnswer(),
-          StopStream)
-        testStream(joinAddingWatermarks(leftInput, rightInput, range, false, true, "left_outer"))(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(rightInput, (1, 1100L)),
-          ExpectFailure[AnalysisException] { e =>
-            checkError(
-              e.asInstanceOf[AnalysisException],
-              condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-              parameters = Map("side" -> "left",
-                "checkpointOrder" -> "the event time `leftTime`",
-                "queryOrder" -> "random buckets"))
-          })
       }
     }
   }
@@ -1520,8 +1208,6 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
 }
 
 object StreamingJoinRangeEvictionSuite {
-  // Fails every left row that reaches failWhileSetFilter while set.
-  @volatile var failRows = false
   // The rows that the idempotent sink of the re-run tests keeps.
   val keptRows = new java.util.concurrent.ConcurrentLinkedQueue[Row]()
 }

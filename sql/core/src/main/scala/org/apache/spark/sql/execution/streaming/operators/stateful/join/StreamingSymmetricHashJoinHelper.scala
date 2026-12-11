@@ -19,17 +19,13 @@ package org.apache.spark.sql.execution.streaming.operators.stateful.join
 
 import scala.reflect.ClassTag
 
-import org.json4s.{DefaultFormats, Formats, JInt, JObject, JString, JValue}
-import org.json4s.jackson.JsonMethods.{compact, render}
-
 import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ZippedPartitionsBaseRDD, ZippedPartitionsPartition}
 import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, NamedExpression, PredicateHelper, TimestampAddInterval}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, PredicateHelper, TimestampAddInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_MILLIS
-import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLId
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.operators.stateful.WatermarkSupport.watermarkExpression
@@ -423,103 +419,6 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     } yield expr
 
     (keyCutoff, valueCutoff)
-  }
-
-  /**
-   * What state format version 4 orders the state of an input by. It follows from how the input is
-   * evicted, see [[JoinStateOrder.apply]], so it depends on the plan only. The operator metadata
-   * records it for each input, and a restart whose query orders the state otherwise fails, see
-   * [[StreamingSymmetricHashJoinExec.validateNewMetadata]]. The one exception is a change to random
-   * buckets, which index nothing, on an input whose unmatched rows the join does not emit: the
-   * restarted query still reads every stored row of a key, so it only logs a warning, since those
-   * rows only stay in state. The order does not depend on the session time zone: the zone changes
-   * the value of a cutoff, never whether a column has one. Two orders are equal when they order the
-   * state the same way: `name` only appears in error messages.
-   *
-   * A checkpoint's state is stored in this order, so any change to how the order or the eviction
-   * column is picked must ship with a legacy conf that the offset log records, so that restored
-   * checkpoints keep their order. The test "state order of state format version 4 for each query
-   * shape" in `StreamingSymmetricHashJoinHelperSuite` pins the order of each shape.
-   */
-  sealed trait JoinStateOrder {
-    /** The ordinal of the input column whose value orders the state, if a column does. */
-    def valueOrdinal: Option[Int] = None
-    def json: JValue
-    /** Describes the order in an error message. */
-    def sql: String
-  }
-
-  object JoinStateOrder {
-    /** By the watermarked join key at `keyOrdinal`. */
-    case class ByKey(keyOrdinal: Int)(val name: String) extends JoinStateOrder {
-      override def json: JValue = JObject(
-        "by" -> JString("key"), "keyOrdinal" -> JInt(keyOrdinal), "name" -> JString(name))
-      override def sql: String = s"the watermarked join key ${toSQLId(Seq(name))}"
-    }
-
-    /** By the event time, at `ordinal` of the input. */
-    case class ByEventTime(ordinal: Int)(val name: String) extends JoinStateOrder {
-      override def valueOrdinal: Option[Int] = Some(ordinal)
-      override def json: JValue = JObject(
-        "by" -> JString("eventTime"), "ordinal" -> JInt(ordinal), "name" -> JString(name))
-      override def sql: String = s"the event time ${toSQLId(Seq(name))}"
-    }
-
-    /** By another column of the input, at `ordinal`. */
-    case class ByColumn(ordinal: Int)(val name: String) extends JoinStateOrder {
-      override def valueOrdinal: Option[Int] = Some(ordinal)
-      override def json: JValue = JObject(
-        "by" -> JString("column"), "ordinal" -> JInt(ordinal), "name" -> JString(name))
-      override def sql: String = s"the column ${toSQLId(Seq(name))}"
-    }
-
-    /** By a random bucket, for an input with neither an event time nor a watermarked key. */
-    case object Unordered extends JoinStateOrder {
-      override def json: JValue = JObject("by" -> JString("none"))
-      override def sql: String = "random buckets"
-    }
-
-    /** An order that this version does not know, which it never uses. */
-    case class Unrecognized(override val json: JValue) extends JoinStateOrder {
-      override def sql: String = compact(render(json))
-    }
-
-    /**
-     * The order of the state of an input that `eviction` evicts. The state of an input that is
-     * not evicted is still ordered by its event time.
-     */
-    def apply(
-        eviction: JoinStateEviction,
-        inputAttributes: Seq[Attribute],
-        joinKeys: Seq[Expression]): JoinStateOrder = {
-      val eventTime = inputAttributes.indexWhere(_.metadata.contains(delayKey))
-      eviction match {
-        case JoinStateEviction.ByKey(keyOrdinal) =>
-          ByKey(keyOrdinal)(joinKeys(keyOrdinal) match {
-            case e: NamedExpression => e.name
-            case e => e.sql
-          })
-        case JoinStateEviction.ByValue(column, _) if column.metadata.contains(delayKey) =>
-          ByEventTime(eventTime)(column.name)
-        case JoinStateEviction.ByValue(column, _) =>
-          ByColumn(inputAttributes.indexWhere(_.semanticEquals(column)))(column.name)
-        case JoinStateEviction.NotEvicted if eventTime >= 0 =>
-          ByEventTime(eventTime)(inputAttributes(eventTime).name)
-        case JoinStateEviction.NotEvicted => Unordered
-      }
-    }
-
-    def fromJson(json: JValue): JoinStateOrder = {
-      implicit val formats: Formats = DefaultFormats
-      def name: String = (json \ "name").extractOrElse[String]("")
-      json \ "by" match {
-        case JString("key") => ByKey((json \ "keyOrdinal").extract[Int])(name)
-        case JString("eventTime") => ByEventTime((json \ "ordinal").extract[Int])(name)
-        case JString("column") => ByColumn((json \ "ordinal").extract[Int])(name)
-        case JString("none") => Unordered
-        case _ => Unrecognized(json)
-      }
-    }
   }
 
   private[join] def findJoinKeyOrdinalForWatermark(

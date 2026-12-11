@@ -110,33 +110,6 @@ class OperatorStateMetadataSuite extends StreamTest with WriteProtectedCheckpoin
     }
   }
 
-  test("V2 metadata writer keeps an existing record unless it replaces it") {
-    withTempDir { checkpointDir =>
-      val statePath = new Path(checkpointDir.toString, "state/0")
-      def metadata(name: String): OperatorStateMetadataV2 = OperatorStateMetadataV2(
-        OperatorInfoV1(0, name), Array(StateStoreMetadataV2("default", 0, 5, List("schema"))), "{}")
-      def recordedName(): String = {
-        val fm = CheckpointFileManager.create(statePath, hadoopConf)
-        val in = fm.open(OperatorStateMetadataV2.metadataFilePath(statePath, 0))
-        try {
-          OperatorStateMetadataUtils.readMetadata(in, 2).get.operatorInfo.operatorName
-        } finally {
-          in.close()
-        }
-      }
-      withWritableCheckpoint {
-        new OperatorStateMetadataV2Writer(statePath, hadoopConf, 0).write(metadata("first"))
-        new OperatorStateMetadataV2Writer(statePath, hadoopConf, 0).write(metadata("second"))
-      }
-      assert(recordedName() === "first")
-      withWritableCheckpoint {
-        new OperatorStateMetadataV2Writer(statePath, hadoopConf, 0, replaceExisting = true)
-          .write(metadata("third"))
-      }
-      assert(recordedName() === "third")
-    }
-  }
-
   test("Stateful operator metadata for streaming aggregation") {
     withTempDir { checkpointDir =>
       val inputData = MemoryStream[Int]
