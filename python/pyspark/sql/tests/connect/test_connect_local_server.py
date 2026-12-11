@@ -137,22 +137,20 @@ class LocalConnectServerReuseTests(unittest.TestCase):
     def test_startup_seed_conf(self) -> None:
         from unittest import mock
 
-        # spark-submit hands its confs over in groups of ten (see PythonRunner); the seed must
-        # include every group, not only the last one.
         initial = {
             "spark.sql.shuffle.partitions": "8",
             "spark.master": "local[1]",
         }
-        initial_second_group = {"spark.jars": "/tmp/a.jar"}
         opts = {
             "spark.sql.warehouse.dir": os.path.join(self._tmpdir, "warehouse"),
             "spark.local.connect.reuse": "true",
             "spark.connect.grpc.binding.port": "0",
         }
+        # SPARK-62027: spark-submit passes the configurations in groups of ten.
         env = {
             "PYSPARK_REMOTE_INIT_CONF_LEN": "2",
             "PYSPARK_REMOTE_INIT_CONF_0": json.dumps(initial),
-            "PYSPARK_REMOTE_INIT_CONF_1": json.dumps(initial_second_group),
+            "PYSPARK_REMOTE_INIT_CONF_1": json.dumps({"spark.jars": "/tmp/a.jar"}),
         }
         with mock.patch.dict(os.environ, env):
             self.assertEqual(
@@ -163,6 +161,22 @@ class LocalConnectServerReuseTests(unittest.TestCase):
                     "spark.sql.warehouse.dir": opts["spark.sql.warehouse.dir"],
                 },
             )
+
+    def test_remote_init_conf_from_env(self) -> None:
+        # SPARK-62027: every group of configurations that spark-submit passes is kept.
+        from unittest import mock
+
+        from pyspark.sql.connect.utils import remote_init_conf_from_env
+
+        groups = [{f"spark.test.conf{i}": str(i) for i in range(j, j + 10)} for j in (0, 10, 20)]
+        env = {"PYSPARK_REMOTE_INIT_CONF_LEN": str(len(groups))}
+        env.update({f"PYSPARK_REMOTE_INIT_CONF_{i}": json.dumps(g) for i, g in enumerate(groups)})
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(
+                remote_init_conf_from_env(), {f"spark.test.conf{i}": str(i) for i in range(30)}
+            )
+        with mock.patch.dict(os.environ, {"PYSPARK_REMOTE_INIT_CONF_LEN": "0"}):
+            self.assertEqual(remote_init_conf_from_env(), {})
 
     def test_start_delegates_launch_options(self) -> None:
         from unittest import mock
@@ -432,6 +446,27 @@ class LocalConnectServerReuseTests(unittest.TestCase):
         self.assertEqual(self._discovered_server().pid, 12345)
         with Discovery() as discovery:
             discovery.clear()
+
+    def test_failed_ps_keeps_a_live_process_unverified(self) -> None:
+        from unittest import mock
+
+        failed = subprocess.CompletedProcess([], 1, stdout="")
+        with mock.patch.object(subprocess, "run", return_value=failed):
+            with mock.patch.object(local_server, "_pid_alive", return_value=True):
+                self.assertIsNone(local_server._process_command(12345))
+            with mock.patch.object(local_server, "_pid_alive", return_value=False):
+                self.assertEqual(local_server._process_command(12345), "")
+
+    def test_non_linux_liveness_does_not_run_ps(self) -> None:
+        from unittest import mock
+
+        with (
+            mock.patch.object(local_server.sys, "platform", "darwin"),
+            mock.patch.object(local_server.os, "kill"),
+            mock.patch.object(subprocess, "run") as ps,
+        ):
+            self.assertTrue(local_server._pid_alive(12345))
+        ps.assert_not_called()
 
     def test_server_launcher_binds_to_loopback(self) -> None:
         from unittest import mock

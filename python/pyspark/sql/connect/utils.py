@@ -24,21 +24,6 @@ from pyspark.loose_version import LooseVersion
 from pyspark.sql.pandas.utils import require_minimum_pandas_version, require_minimum_pyarrow_version
 
 
-def get_init_conf_from_env() -> Dict[str, Any]:
-    """
-    Return the Spark configurations that ``spark-submit`` passes to a Spark Connect client.
-
-    ``PythonRunner`` exports them to the Python process in groups of ten entries:
-    ``PYSPARK_REMOTE_INIT_CONF_LEN`` holds the number of groups and
-    ``PYSPARK_REMOTE_INIT_CONF_<i>`` holds the i-th group as a JSON object. The groups
-    are merged into a single dictionary.
-    """
-    conf: Dict[str, Any] = {}
-    for i in range(int(os.environ.get("PYSPARK_REMOTE_INIT_CONF_LEN", "0"))):
-        conf.update(json.loads(os.environ[f"PYSPARK_REMOTE_INIT_CONF_{i}"]))
-    return conf
-
-
 def check_dependencies() -> None:
     main_module = sys.modules["__main__"]
     if (
@@ -139,3 +124,16 @@ def require_minimum_zstandard_version() -> None:
 
 def get_python_ver() -> str:
     return "%d.%d" % sys.version_info[:2]
+
+
+def remote_init_conf_from_env() -> Dict[str, Any]:
+    """
+    Return the configurations that spark-submit passes to a Spark Connect Python application.
+
+    PythonRunner splits them into groups of ten, one per ``PYSPARK_REMOTE_INIT_CONF_<i>``
+    environment variable, so merge every group.
+    """
+    conf: Dict[str, Any] = {}
+    for i in range(int(os.environ.get("PYSPARK_REMOTE_INIT_CONF_LEN", "0"))):
+        conf.update(json.loads(os.environ[f"PYSPARK_REMOTE_INIT_CONF_{i}"]))
+    return conf

@@ -23,9 +23,10 @@ import java.time.{Instant, LocalDateTime, ZoneId}
 import java.util.{Locale, TimeZone}
 import java.util.concurrent.TimeUnit
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkConf, SparkRuntimeException, SparkUpgradeException}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException, SparkUpgradeException}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{CEST, LA}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -55,11 +56,12 @@ class DateFunctionsSuite extends SharedSparkSession {
         sql("SELECT CURDATE(1)")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`curdate`",
         "expectedNum" -> "0",
         "actualNum" -> "1",
-        "docroot" -> SPARK_DOC_ROOT
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
       ),
       context = ExpectedContext("", "", 7, 16, "CURDATE(1)")
     )
@@ -473,6 +475,73 @@ class DateFunctionsSuite extends SharedSparkSession {
           parameters = Map("functionName" -> function),
           sqlState = "22023")
       }
+    }
+  }
+
+  gridTest("SPARK-59859: DATETIME_OVERFLOW of date arithmetic has the query context")(
+      Seq(false, true)) { ansiEnabled =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT date_add(d, 1), date_add(d, 2147483647) " +
+            "FROM VALUES (DATE'2020-01-01') AS t(d)").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 2147483647 days to DATE '2020-01-01'"),
+        context = ExpectedContext(fragment = "date_add(d, 2147483647)", start = 23, stop = 45))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT d - 1, date_sub(d, 1) FROM VALUES (DATE'-5877641-06-23') AS t(d)")
+            .collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract 1 days from DATE '-5877641-06-23'"),
+        context = ExpectedContext(fragment = "d - 1", start = 7, stop = 11))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT d + INTERVAL '1' DAY FROM VALUES (DATE'+5881580-07-11') AS t(d)")
+            .collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 1 days to DATE '+5881580-07-11'"),
+        context = ExpectedContext(fragment = "d + INTERVAL '1' DAY", start = 7, stop = 26))
+      val df = Seq(Date.valueOf("2020-01-01")).toDF("d")
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          df.select(date_add(col("d"), lit(2147483647))).collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 2147483647 days to DATE '2020-01-01'"),
+        context = ExpectedContext(
+          fragment = "date_add", callSitePattern = getCurrentClassCallSitePattern))
+      // Constant folding evaluates these literal-only queries without generated code.
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT date_add(DATE'2020-01-01', 2147483647)").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 2147483647 days to DATE '2020-01-01'"),
+        context = ExpectedContext(
+          fragment = "date_add(DATE'2020-01-01', 2147483647)", start = 7, stop = 44))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT date_sub(DATE'1900-01-01', 2147483647)").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract 2147483647 days from DATE '1900-01-01'"),
+        context = ExpectedContext(
+          fragment = "date_sub(DATE'1900-01-01', 2147483647)", start = 7, stop = 44))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT DATE'+5881580-07-11' + 1").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "add 1 days to DATE '+5881580-07-11'"),
+        context = ExpectedContext(fragment = "DATE'+5881580-07-11' + 1", start = 7, stop = 30))
+      checkAnswer(
+        sql("SELECT try_add(hi, 1), try_subtract(lo, INTERVAL '1' DAY) " +
+          "FROM VALUES (DATE'+5881580-07-11', DATE'-5877641-06-23') AS t(hi, lo)"),
+        Row(null, null))
     }
   }
 
@@ -1065,6 +1134,48 @@ class DateFunctionsSuite extends SharedSparkSession {
     checkAnswer(df.select(date_diff(col("d"), col("b"))), Seq(Row(-1), Row(-1)))
     checkAnswer(df.selectExpr("datediff(a, d)"), Seq(Row(1), Row(1)))
     checkAnswer(df.selectExpr("date_diff(a, d)"), Seq(Row(1), Row(1)))
+  }
+
+  gridTest("SPARK-60910: DATETIME_OVERFLOW of date subtraction has the query context")(
+      Seq(false, true)) { ansiEnabled =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+      val dates = "VALUES (date_from_unix_date(2147483647), date_from_unix_date(-1)) AS t(e, s)"
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql(s"SELECT datediff(s, e), datediff(e, s) FROM $dates").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract DATE '1969-12-31' from DATE '+5881580-07-11'"),
+        context = ExpectedContext(fragment = "datediff(e, s)", start = 23, stop = 36))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT e - s FROM VALUES (DATE'+500000-01-01', DATE'1970-01-01') AS t(e, s)")
+            .collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract DATE '1970-01-01' from DATE '+500000-01-01'"),
+        context = ExpectedContext(fragment = "e - s", start = 7, stop = 11))
+      val df = spark.range(1).select(
+        date_from_unix_date(lit(2147483647)).as("e"), date_from_unix_date(lit(-1)).as("s"))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          df.select(datediff(col("e"), col("s"))).collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract DATE '1969-12-31' from DATE '+5881580-07-11'"),
+        context = ExpectedContext(
+          fragment = "datediff", callSitePattern = getCurrentClassCallSitePattern))
+      // The replacements that the migration guide suggests for the previous behavior.
+      checkAnswer(
+        sql(s"SELECT try_subtract(unix_date(e), unix_date(s)), try_subtract(e, s) FROM $dates"),
+        Row(null, null))
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      checkAnswer(
+        sql("SELECT unix_date(e) - unix_date(s) " +
+          "FROM VALUES (date_from_unix_date(2147483647), date_from_unix_date(-1)) AS t(e, s)"),
+        Row(Int.MinValue))
+    }
   }
 
   test("date_from_unix_date") {
