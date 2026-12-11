@@ -51,7 +51,7 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    * predicate, is evaluated. Spark cannot tell such a filter from a query filter that matches
    * it, so it does not evaluate that query filter either. A scan must therefore not report as
    * inferred a filter that it returns from [[pushFilters]] for Spark to evaluate, unless it
-   * enforces that filter itself.
+   * guarantees that filter for every row it returns.
    *
    * Scans can opt into separate estimation with
    * `SupportsReportStatistics.useInferredFilterEstimation`. For those scans, inferred filters

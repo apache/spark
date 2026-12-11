@@ -85,7 +85,8 @@ public interface SupportsReportStatistics extends Scan {
    * matches a filter that was fully pushed down to this scan. Leaving it out is best-effort too:
    * when an optimizer rule rewrites a re-applied filter into another predicate, for example by
    * factoring out what it has in common with another filter, Spark evaluates the rewritten
-   * predicate after the scan. The scan reads the columns it retains for such a filter either way.
+   * predicate after the scan. The scan still reads the columns that it retains for such a filter
+   * when Spark does not evaluate the filter.
    *
    * @since 4.3.0
    */
