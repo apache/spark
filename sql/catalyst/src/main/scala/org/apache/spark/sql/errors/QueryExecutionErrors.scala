@@ -1058,6 +1058,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("entry" -> entry, "path" -> path))
   }
 
+  def archiveEntrySizeMismatchError(status: FileStatus): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "ARCHIVE_ENTRY_SIZE_MISMATCH",
+      messageParameters = Map("path" -> status.getPath.toString, "size" -> status.getLen.toString))
+  }
+
   def cannotCreateColumnarReaderError(): Throwable = {
     new SparkException(
       errorClass = "_LEGACY_ERROR_TEMP_2065",
@@ -2991,6 +2997,31 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     val formatter = new DefaultDateFormatter(
       DateFormatter.defaultLocale, LegacyDateFormats.LENIENT_SIMPLE_DATE_FORMAT, isParsing = false)
     s"DATE '${formatter.format(days)}'"
+  }
+
+  def dateAddDaysOverflowError(
+      days: Int,
+      numDays: Int,
+      context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" -> s"add ${toSQLValue(numDays, IntegerType)} days to ${toSQLDate(days)}"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
+  def dateSubtractDaysOverflowError(
+      days: Int,
+      numDays: Int,
+      context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" ->
+          s"subtract ${toSQLValue(numDays, IntegerType)} days from ${toSQLDate(days)}"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
   }
 
   def nextDayOverflowError(days: Int, dayOfWeek: String): SparkArithmeticException = {
