@@ -167,10 +167,9 @@ object UnsupportedOperationChecker extends Logging {
    * It runs in every output mode: aggregations drop late rows in update mode too, and a
    * stream-stream join fails analysis in complete mode. It takes the optimized plan, whose join
    * conditions eviction uses, and in which the optimizer has replaced every CTE reference,
-   * MATERIALIZED ones included. It
-   * only logs a warning with `STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN`, which a
-   * checkpoint written before it existed restores, or, as for the check of chained stateful
-   * operators, with `STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED` false. It does not decide an
+   * MATERIALIZED ones included. It only logs a warning with
+   * `STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN`, which a checkpoint written before it
+   * existed restores. It does not decide an
    * input evicted by a watermarked join key: when that key is the input's event time plus one
    * constant that moves it forward, the join's output watermark accounts for the shift
    * (SPARK-62839), and other keys are not checked yet (SPARK-62766). For a query restarted from a
@@ -187,7 +186,7 @@ object UnsupportedOperationChecker extends Logging {
         streamStreamJoins.exists(ExtractEquiJoinKeys.unapply(_).isEmpty)) {
       return
     }
-    val failWhenDetected = SQLConf.get.statefulOperatorCorrectnessCheckEnabled &&
+    val failWhenDetected =
       !SQLConf.get.getConf(SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN)
     // The first input without a cutoff, which the check reports after the walk, and one warning
     // for each input evicted by a shifted key whose shift the restored checkpoint ignores.
@@ -225,15 +224,9 @@ object UnsupportedOperationChecker extends Logging {
       }
     } catch {
       case e: AnalysisException if !failWhenDetected =>
-        val keepsRunning =
-          if (SQLConf.get.getConf(SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN)) {
-            "The query keeps running, as it restarted from a checkpoint written before Spark " +
-              "checked for this. To fix it, change the query as described and start it from a " +
-              "new checkpoint location."
-          } else {
-            "The query keeps running, as the correctness checks of stateful operators are " +
-              "turned off. To fix it, change the query as described."
-          }
+        val keepsRunning = "The query keeps running, as it restarted from a checkpoint written " +
+          "before Spark checked for this. To fix it, change the query as described and start it " +
+          "from a new checkpoint location."
         logWarning(log"${MDC(ANALYSIS_ERROR, e.message)} ${MDC(MESSAGE, keepsRunning)};\n" +
           log"${MDC(QUERY_PLAN, plan)}", e)
     }

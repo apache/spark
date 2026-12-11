@@ -1781,25 +1781,28 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     logAppender.loggingEvents.map(_.getMessage.getFormattedMessage).toSeq
   }
 
-  // As the check of chained stateful operators does, the check only logs its rejection as a
-  // warning with `checkCorrectness.enabled` false, and so it does with the conf that a
-  // checkpoint written before this check existed restores.
-  // The warning says why the query keeps running and how to fix it.
-  Seq((SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key, "false",
-      "The query keeps running, as the correctness checks of stateful operators are turned off. " +
-        "To fix it, change the query as described."),
-    (SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN.key, "true",
-      "The query keeps running, as it restarted from a checkpoint written before Spark checked " +
-        "for this. To fix it, change the query as described and start it from a new checkpoint " +
-        "location.")
-  ).foreach { case (key, value, keepsRunning) =>
-    test(s"join output watermark: only a warning with $key set to $value") {
-      val warnings = withSQLConf(key -> value) {
-        joinOutputWatermarkWarnings(Aggregate(Seq(leftTime), Seq(leftTime), keyOnlyJoin))
-      }
-      assert(warnings.exists(w => w.contains(
-        "the state of the left input of a stream-stream join has no cutoff") &&
-        w.contains(keepsRunning)), warnings)
+  // The check only logs its rejection as a warning with the conf that a checkpoint written before
+  // this check existed restores. The warning says why the query keeps running and how to fix it.
+  test("join output watermark: only a warning with the restored legacy conf") {
+    val warnings = withSQLConf(
+        SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN.key -> "true") {
+      joinOutputWatermarkWarnings(Aggregate(Seq(leftTime), Seq(leftTime), keyOnlyJoin))
+    }
+    assert(warnings.exists(w => w.contains(
+      "the state of the left input of a stream-stream join has no cutoff") &&
+      w.contains("The query keeps running, as it restarted from a checkpoint written before " +
+        "Spark checked for this. To fix it, change the query as described and start it from a " +
+        "new checkpoint location.")), warnings)
+  }
+
+  // Unlike the check of chained stateful operators, and as the watermark direction check of
+  // stream-stream joins does, the check does not depend on the conf that turns off the
+  // correctness checks of stateful operators: with it false, the query still fails.
+  test("join output watermark: the correctness check conf does not turn the rejection off") {
+    withSQLConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled" -> "false") {
+      val e = intercept[AnalysisException](UnsupportedOperationChecker
+        .checkStreamStreamJoinOutputWatermark(Aggregate(Seq(leftTime), Seq(leftTime), keyOnlyJoin)))
+      assertNoCutoff(e, "left")
     }
   }
 
