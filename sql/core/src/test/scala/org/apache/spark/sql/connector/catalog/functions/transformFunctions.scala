@@ -253,6 +253,38 @@ object UnboundDirectionalBucketFunction extends UnboundFunction {
   override def name(): String = "bucket"
 }
 
+/**
+ * The `UnsupportedOperationException` twin of [[DirectionalBucketFunction]]: it reduces from the
+ * finer side by gcd and implements no reducer from the coarser one. A gcd reducer is two-sided, so
+ * the pair must not reduce.
+ */
+object UnimplementedDirectionBucketFunction extends ScalarFunction[Int]
+    with ReducibleFunction[Int, Int] {
+  override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+  override def resultType(): DataType = IntegerType
+  override def name(): String = "bucket"
+  override def canonicalName(): String = name()
+  override def toString: String = name()
+  override def produceResult(input: InternalRow): Int = {
+    Math.floorMod(input.getLong(1), input.getInt(0))
+  }
+  override def reducer(
+      thisNumBuckets: Int,
+      otherFunc: ReducibleFunction[_, _],
+      otherNumBuckets: Int): Reducer[Int, Int] = {
+    if (thisNumBuckets < otherNumBuckets) {
+      throw new UnsupportedOperationException("asked from the coarser side")
+    }
+    BucketFunction.gcdReducer(thisNumBuckets, otherNumBuckets)
+  }
+}
+
+object UnboundUnimplementedDirectionBucketFunction extends UnboundFunction {
+  override def bind(inputType: StructType): BoundFunction = UnimplementedDirectionBucketFunction
+  override def description(): String = name()
+  override def name(): String = "bucket"
+}
+
 // the result should be consistent with BucketTransform defined at InMemoryBaseTable.scala
 object BucketFunction extends ScalarFunction[Int] with ReducibleFunction[Int, Int] {
   override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)

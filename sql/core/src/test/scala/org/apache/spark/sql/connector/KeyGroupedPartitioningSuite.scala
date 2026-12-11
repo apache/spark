@@ -7013,8 +7013,8 @@ class KeyGroupedPartitioningSuite
 
   test("SPARK-62742: a bucket transform does not reduce onto a days transform") {
     // One position on each side, over the same join key: `bucket(4, ts)` against `days(ts)`. A
-    // bucket function implements only the bucket overload of `ReducibleFunction`, so there is no
-    // reducer: the pair cannot be planned as a storage-partitioned join, and the join shuffles.
+    // literal faces a column at the first argument, so the arguments do not line up and Spark
+    // asks neither function for a reducer: the pair is not reducible, and the join shuffles.
     withTable("testcat.ns.l", "testcat.ns.r") {
       createTable("l", Array(Column.create("ts", TimestampType), Column.create("v", LongType)),
         Array(bucket(4, "ts")))
@@ -10432,6 +10432,38 @@ class KeyGroupedPartitioningSuite
         assert(collectShuffles(df.queryExecution.executedPlan).isEmpty,
           s"${unbound.bind(null)} ($b1, $b2)")
         checkAnswer(df, (0 until 8).map(i => Row(i, s"x$i", s"x$i")))
+      }
+    }
+  }
+
+  test("SPARK-50593: a direction that implements no reducer leaves the pair unreduced") {
+    // UnimplementedDirectionBucketFunction reduces bucket(12) onto bucket(8) by gcd 4 from the
+    // finer side, and the coarser side does not implement a reducer. A gcd reducer is two-sided,
+    // so reading it as a one-side reduce would join bucket(12) reduced by % 4 against bucket(8)'s
+    // raw keys and return 24 of 48 rows. Without an answer from the coarser side the pair is not
+    // reducible, and the join shuffles.
+    withFunction(UnboundUnimplementedDirectionBucketFunction) {
+      val ids = (0 until 48).map(i => s"($i, 'v$i', CAST('2022-01-01' AS timestamp))")
+      createTable("dir12", columns, Array(bucket(12, "id")))
+      sql(s"INSERT INTO testcat.ns.dir12 VALUES ${ids.mkString(", ")}")
+      createTable("dir8", columns, Array(bucket(8, "id")))
+      sql(s"INSERT INTO testcat.ns.dir8 VALUES ${ids.mkString(", ")}")
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          withReducingJoinConfs {
+            // Both orders, so that each side of the veto in `pairReducers` is the one asked.
+            Seq(("dir12", "dir8"), ("dir8", "dir12")).foreach { case (left, right) =>
+              val df = sql(
+                s"""
+                   |${selectWithMergeJoinHint(left, right)}
+                   |$left.id FROM testcat.ns.$left JOIN testcat.ns.$right ON $left.id = $right.id
+                   |""".stripMargin)
+              checkAnswer(df, (0 until 48).map(i => Row(i)))
+              assert(collectAllShuffles(df.queryExecution.executedPlan).size == 2,
+                s"AQE $aqe, $left JOIN $right")
+            }
+          }
+        }
       }
     }
   }

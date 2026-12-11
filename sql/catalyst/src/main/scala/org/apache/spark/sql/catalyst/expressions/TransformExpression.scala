@@ -258,9 +258,10 @@ case class TransformExpression(
    *
    * This is true if both are the same function, or if [[pairReducers]] finds a reducer in either
    * direction: both are instances of [[ReducibleFunction]], their arguments line up, both sides
-   * have an identity, and a reducer in one direction comes with an answer from the other. So it is
-   * false for a pair the connector could reduce but Spark does not trust. An exception from the
-   * connector other than `UnsupportedOperationException` fails the query.
+   * have an identity, no literal parameter is null or of a complex type, and a reducer in one
+   * direction comes with an answer from the other. So it is false for a pair the connector could
+   * reduce but Spark does not trust. An exception from the connector other than
+   * `UnsupportedOperationException` fails the query.
    *
    * @param other the transform expression to compare to
    * @return true if compatible, false if not
@@ -502,14 +503,13 @@ case class TransformExpression(
 
   /**
    * The scalar function call this transform stands for, over its arguments as they are, the
-   * literal parameters included. `None`
-   * when the bound function is not a [[ScalarFunction]], and also when a join reduced this
-   * expression's keys, since then the call no longer computes them. Evaluating it to place a row
-   * would send the row to a partition it does not belong to. That second arm is a local gate. No
-   * caller reaches it today, because every consumer of a reduced partitioning refuses it first,
-   * and the write path never sees one. The write path (`DistributionAndOrderingUtils`) casts the
-   * arguments to the function's input types itself. `eval` and `doGenCode` use
-   * [[evaluableFunction]] instead.
+   * literal parameters included. `None` when the bound function is not a [[ScalarFunction]], and
+   * also when a join reduced this expression's keys, since then the call no longer computes them.
+   * Evaluating it to place a row would send the row to a partition it does not belong to. That
+   * second arm is a local gate. No caller reaches it today, because every consumer of a reduced
+   * partitioning refuses it first, and the write path never sees one. The write path
+   * (`DistributionAndOrderingUtils`) casts the arguments to the function's input types itself.
+   * `eval` and `doGenCode` use [[evaluableFunction]] instead.
    */
   lazy val resolvedFunction: Option[Expression] =
     scalarFunction.map(V2ExpressionUtils.resolveScalarFunction(_, children))

@@ -103,8 +103,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val a = $"a".long
     val bucket = bucketTransform(new FakeBucket, 4, a)
     val days = TransformExpression(new FakeDays, Seq(a))
-    // One side carries a bucket count and the other does not, so the dispatch asks the
-    // one-argument overload of the bucket function, which its contract leaves unimplemented.
+    // One side carries a bucket count and the other does not, so the arguments do not line up
+    // and the dispatch asks neither function; neither direction finds a reducer.
     assert(!bucket.isCompatible(days))
     assert(!days.isCompatible(bucket))
     assert(bucket.reducers(days).isEmpty)
