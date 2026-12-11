@@ -122,9 +122,10 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
           } else if (g.requiredChildOutput.isEmpty && g.generator.mayProduceRowsOnTerminate) {
             // A GenerateExec that passes no input column through runs the branch that emits
             // generator rows without pairing them with an input row. Widening requiredChildOutput
-            // would move it onto the joined branch, which pairs each output row with the last input
-            // row; on an empty partition that row is null, so a generator whose terminate() emits
-            // rows (a Hive UDTF) would throw a NullPointerException. Keep the base plan for it.
+            // would move it onto the joined branch, which pairs each terminate() row with the last
+            // input row; on an empty partition that row is null, so a generator whose
+            // terminate() emits rows (a Hive UDTF) would throw a NullPointerException. Keep the
+            // base plan for it.
             // TODO: preserve ordering for these too, which needs nullable pass-through columns on
             // GenerateExec's joined branch so terminate() rows survive an empty partition.
             None

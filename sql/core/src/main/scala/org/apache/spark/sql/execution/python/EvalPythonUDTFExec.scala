@@ -111,8 +111,9 @@ trait EvalPythonUDTFExec extends UnaryExecNode {
       val outputRowIterator = evaluate(argMetas, projectedRowIter, schema, context)
 
       val pruneChildForResult: InternalRow => InternalRow =
-        // Compare in order: a pass-through list can be a reordering of the child's output.
-        if (child.output == requiredChildOutput) {
+        // Compare exprIds by position: a reordered pass-through list must be projected, while
+        // differences in nullability or qualifier do not change the row layout.
+        if (child.output.map(_.exprId) == requiredChildOutput.map(_.exprId)) {
           identity
         } else {
           UnsafeProjection.create(requiredChildOutput, child.output)
