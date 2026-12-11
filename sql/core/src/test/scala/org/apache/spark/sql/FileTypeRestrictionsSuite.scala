@@ -29,10 +29,10 @@ import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemo
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.execution.python.{UserDefinedPythonFunction, UserDefinedPythonTableFunction}
 import org.apache.spark.sql.expressions.{MutableAggregationBuffer, UserDefinedAggregateFunction}
-import org.apache.spark.sql.functions.{col, udf}
+import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, DataType, FileType, IntegerType, LongType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, FileType, IntegerType, LongType, MapType, StringType, StructField, StructType}
 
 /**
  * Tests the rules on where the FILE type can be used: table columns must be FILE EXTERNAL,
@@ -566,6 +566,165 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
       condition = "DATATYPE_MISMATCH.HASH_FILE_TYPE",
       parameters = Map("sqlExpr" -> "\"hash(array(f))\"", "functionName" -> "`hash`"),
       context = ExpectedContext(fragment = "hash(array(f))", start = 7, stop = 20))
+  }
+
+  // Both analyzers must reject these, so each check runs with the single-pass analyzer on and off.
+  private def withBothAnalyzers(body: => Unit): Unit =
+    Seq("false", "true").foreach { singlePass =>
+      withClue(s"single-pass analyzer $singlePass: ") {
+        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          body
+        }
+      }
+    }
+
+  private def checkDeduplicationRejected(
+      aggregate: String,
+      function: String,
+      dataType: DataType,
+      source: String = externalFile,
+      sqlExpr: String = null): Unit = {
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql(s"SELECT $aggregate FROM ($source)")
+      },
+      condition = "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE",
+      sqlState = "42K09",
+      parameters = Map(
+        "sqlExpr" -> org.apache.spark.sql.errors.DataTypeErrors.quoteByDefault(
+          Option(sqlExpr).getOrElse(aggregate)),
+        "functionName" -> org.apache.spark.sql.errors.DataTypeErrors.toSQLId(function),
+        "dataType" -> org.apache.spark.sql.errors.DataTypeErrors.toSQLType(dataType)),
+      context = ExpectedContext(fragment = aggregate, start = 7, stop = 6 + aggregate.length))
+  }
+
+  test("collect_set, collect_union, mode and approx_count_distinct reject a FILE") {
+    val arrayOfFile = ArrayType(FileType.external)
+    withBothAnalyzers {
+      checkDeduplicationRejected("collect_set(f)", "collect_set", FileType.external)
+      checkDeduplicationRejected("collect_set(array(f))", "collect_set", arrayOfFile)
+      checkDeduplicationRejected("collect_union(array(f))", "collect_union", arrayOfFile)
+      checkDeduplicationRejected("mode(f)", "mode", FileType.external)
+      checkDeduplicationRejected(
+        "approx_count_distinct(f)", "approx_count_distinct", FileType.external)
+      // A FILE nested in a struct is rejected as well.
+      val structOfFile = StructType(Seq(
+        StructField("a", IntegerType, nullable = false), StructField("f", FileType.external)))
+      val structSource = s"SELECT named_struct('a', 1, 'f', f) AS s FROM ($externalFile)"
+      checkDeduplicationRejected("collect_set(s)", "collect_set", structOfFile, structSource)
+      checkDeduplicationRejected("mode(s)", "mode", structOfFile, structSource)
+      checkDeduplicationRejected(
+        "approx_count_distinct(s)", "approx_count_distinct", structOfFile, structSource)
+    }
+  }
+
+  test("the DataFrame API rejects a FILE in approx_count_distinct and countDistinct") {
+    withBothAnalyzers {
+      Seq(functions.approx_count_distinct(col("f")), functions.count_distinct(col("f")))
+        .foreach { agg =>
+          val e = intercept[AnalysisException] {
+            spark.sql(externalFile).select(agg).queryExecution.assertAnalyzed()
+          }
+          assert(e.getCondition === "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE", e)
+        }
+    }
+  }
+
+  test("DataFrame stat.freqItems rejects a FILE at any depth") {
+    val structOfFile = StructType(Seq(
+      StructField("a", IntegerType, nullable = false), StructField("f", FileType.external)))
+    withBothAnalyzers {
+      Seq(
+        ("f", externalFile, FileType.external),
+        ("s", s"SELECT named_struct('a', 1, 'f', f) AS s FROM ($externalFile)", structOfFile)
+      ).foreach { case (column, source, dataType) =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.sql(source).stat.freqItems(Seq(column)).queryExecution.assertAnalyzed()
+          },
+          condition = "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE",
+          sqlState = Some("42K09"),
+          parameters = Map(
+            "sqlExpr" -> s""""collect_frequent_items($column)"""",
+            "functionName" -> "`collect_frequent_items`",
+            "dataType" -> org.apache.spark.sql.errors.DataTypeErrors.toSQLType(dataType)),
+          queryContext = Array(ExpectedContext(
+            fragment = "freqItems", callSitePattern = getCurrentClassCallSitePattern)))
+      }
+      // A column that holds no FILE is accepted.
+      spark.sql(s"SELECT f.uri AS uri FROM ($externalFile)").stat.freqItems(Seq("uri"))
+        .queryExecution.assertAnalyzed()
+    }
+  }
+
+  test("pandas_mode rejects a FILE") {
+    withBothAnalyzers {
+      checkError(
+        exception = intercept[AnalysisException] {
+          analyze(
+            spark.sql(externalFile).select(Column.internalFn("pandas_mode", col("f"), lit(true)))
+              .queryExecution.logical)
+        },
+        condition = "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE",
+        sqlState = Some("42K09"),
+        parameters = Map(
+          "sqlExpr" -> "\"pandas_mode(f)\"",
+          "functionName" -> "`pandas_mode`",
+          "dataType" -> org.apache.spark.sql.errors.DataTypeErrors.toSQLType(FileType.external)),
+        queryContext = Array(ExpectedContext(
+          fragment = "internalFn", callSitePattern = getCurrentClassCallSitePattern)))
+    }
+  }
+
+  test("DISTINCT aggregates reject a FILE") {
+    val source = s"SELECT 1 AS id, f FROM ($externalFile)"
+    withBothAnalyzers {
+      checkDeduplicationRejected("count(DISTINCT f)", "count", FileType.external, source)
+      checkDeduplicationRejected("count(DISTINCT id, f)", "count", FileType.external, source)
+      checkDeduplicationRejected(
+        "collect_list(DISTINCT array(f))", "collect_list", ArrayType(FileType.external), source)
+      checkDeduplicationRejected(
+        "count(DISTINCT f) FILTER (WHERE id > 0)", "count", FileType.external, source,
+        sqlExpr = "count(DISTINCT f) FILTER (WHERE (id > 0))")
+      checkDeduplicationRejected(
+        "count(DISTINCT struct(id, f))", "count",
+        StructType(Seq(
+          StructField("id", IntegerType, nullable = false), StructField("f", FileType.external))),
+        source)
+    }
+  }
+
+  test("DISTINCT in a window over a FILE is rejected") {
+    withBothAnalyzers {
+      val query = s"SELECT count(DISTINCT f) OVER () FROM ($externalFile)"
+      val e = intercept[AnalysisException](sql(query))
+      assert(e.getCondition === "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE", e)
+    }
+  }
+
+  test("aggregates that do not deduplicate or hash their input accept a FILE") {
+    val source = s"SELECT 1 AS id, f FROM ($externalFile)"
+    withBothAnalyzers {
+      Seq(
+        "count(f)",
+        "collect_list(f)",
+        "collect_list(array(f))",
+        "first(f)",
+        "last(f)",
+        "any_value(f)",
+        "max_by(f, id)",
+        "min_by(f, id)",
+        "count(f) FILTER (WHERE id > 0)",
+        "count(DISTINCT f.uri)",
+        "count(DISTINCT id)",
+        "collect_set(f.uri)",
+        "approx_count_distinct(f.uri)",
+        "mode(f.uri)").foreach { aggregate =>
+        withClue(aggregate) {
+          analyze(s"SELECT $aggregate FROM ($source)")
+        }
+      }
+    }
   }
 
   test("a FILE cannot be sorted or be a window partition") {

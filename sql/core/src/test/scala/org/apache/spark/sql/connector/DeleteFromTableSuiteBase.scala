@@ -18,7 +18,7 @@
 package org.apache.spark.sql.connector
 
 import org.apache.spark.internal.config
-import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.expressions.CheckInvariant
 import org.apache.spark.sql.catalyst.plans.logical.Filter
@@ -28,6 +28,7 @@ import org.apache.spark.sql.connector.write.DeleteSummary
 import org.apache.spark.sql.execution.datasources.v2.{DeleteFromTableExec, ReplaceDataExec, TruncateTableExec, WriteDeltaExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources
+import org.apache.spark.sql.types.{LongType, StructField, StructType}
 
 abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
 
@@ -35,22 +36,34 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
 
   protected def enforceCheckConstraintOnDelete: Boolean = true
 
-  protected def deltaDelete: Boolean = false
+  protected def deltaBasedDelete: Boolean = false
 
   protected def getDeleteSummary(): DeleteSummary = {
     val t = catalog.loadTable(ident).asInstanceOf[InMemoryTable]
     t.commits.last.writeSummary.get.asInstanceOf[DeleteSummary]
   }
 
-  protected def checkDeleteMetrics(
+  private def checkDeleteMetrics(
       numDeletedRows: Long,
       numCopiedRows: Long): Unit = {
     val summary = getDeleteSummary()
     assert(summary.numDeletedRows() === numDeletedRows,
       s"Expected numDeletedRows=$numDeletedRows, got ${summary.numDeletedRows()}")
-    val expectedCopied = if (deltaDelete) 0L else numCopiedRows
+    val expectedCopied = if (deltaBasedDelete) 0L else numCopiedRows
     assert(summary.numCopiedRows() === expectedCopied,
       s"Expected numCopiedRows=$expectedCopied, got ${summary.numCopiedRows()}")
+  }
+
+  protected def validateDelete(
+      result: DataFrame,
+      numDeletedRows: Long,
+      numCopiedRows: Long): DataFrame = {
+    assert(result.schema === StructType(Seq(
+      StructField("num_affected_rows", LongType, nullable = false))))
+    val outputRows = result.collect().toSeq
+    assert(outputRows === Seq(Row(getDeleteSummary().numDeletedRows())))
+    checkDeleteMetrics(numDeletedRows, numCopiedRows)
+    result
   }
 
   test("delete from table containing added column with default value") {
@@ -81,7 +94,10 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         Row(5, "hr", "new-text"),
         Row(6, "hr", "new-text")))
 
-    sql(s"DELETE FROM $tableNameAsString WHERE pk IN (2, 5)")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE pk IN (2, 5)"),
+      numDeletedRows = 2,
+      numCopiedRows = 3)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
@@ -90,7 +106,6 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         Row(3, "software", "initial-text"),
         Row(4, "hr", "initial-text"),
         Row(6, "hr", "new-text")))
-    checkDeleteMetrics(numDeletedRows = 2, numCopiedRows = 3)
   }
 
   test("delete from table with table constraints") {
@@ -101,7 +116,10 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": 6, "dep": "eng" }
         |""".stripMargin)
     sql(s"ALTER TABLE $tableNameAsString ADD CONSTRAINT positive_pk CHECK (pk > 0)")
-    val df = sql(s"DELETE FROM $tableNameAsString WHERE pk < 2")
+    val df = validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE pk < 2"),
+      numDeletedRows = 1,
+      numCopiedRows = 0)
     val checkInvariant = df.queryExecution.analyzed.collectFirst {
       case f: Filter =>
         f.condition.collectFirst {
@@ -116,13 +134,14 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Seq(Row(2, 4, "eng"), Row(3, 6, "eng")))
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE pk >=3")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE pk >=3"),
+      numDeletedRows = 1,
+      numCopiedRows = 1)
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Seq(Row(2, 4, "eng")))
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
   }
 
   test("delete from table containing struct column with default value") {
@@ -177,11 +196,12 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
   test("delete from empty tables") {
     createTable("pk INT NOT NULL, id INT, dep STRING")
 
-    sql(s"DELETE FROM $tableNameAsString WHERE id <= 1")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE id <= 1"),
+      numDeletedRows = 0,
+      numCopiedRows = 0)
 
     checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Nil)
-
-    checkDeleteMetrics(numDeletedRows = 0, numCopiedRows = 0)
   }
 
   test("delete with literal false condition") {
@@ -191,13 +211,14 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": 3, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE false")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE false"),
+      numDeletedRows = 0,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 1, "hr") :: Row(2, 2, "software") :: Row(3, 3, "hr") :: Nil)
-
-    checkDeleteMetrics(numDeletedRows = 0, numCopiedRows = 0)
   }
 
   test("delete with literal true condition") {
@@ -219,13 +240,14 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "v": null, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE v = NULL")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE v = NULL"),
+      numDeletedRows = 0,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT pk, dep FROM $tableNameAsString"),
       Row(1, "hr") :: Row(2, "software") :: Row(3, "hr") :: Nil)
-
-    checkDeleteMetrics(numDeletedRows = 0, numCopiedRows = 0)
   }
 
   test("delete with NULL condition on non-null column") {
@@ -235,13 +257,14 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": 3, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE pk = NULL")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE pk = NULL"),
+      numDeletedRows = 0,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 1, "hr") :: Row(2, 2, "software") :: Row(3, 3, "hr") :: Nil)
-
-    checkDeleteMetrics(numDeletedRows = 0, numCopiedRows = 0)
   }
 
   test("delete with basic filters") {
@@ -251,13 +274,14 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": 3, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE id <= 1")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE id <= 1"),
+      numDeletedRows = 1,
+      numCopiedRows = 1)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(2, 2, "software") :: Row(3, 3, "hr") :: Nil)
-
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
   }
 
   test("SPARK-59962: delete with a condition reading a computed value twice") {
@@ -271,22 +295,23 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 4, "id": 10, "dep": "finance" }
         |""".stripMargin)
 
+    var result: DataFrame = null
     val (cond, groupFilterCond) = executeAndKeepConditions {
-      sql(s"DELETE FROM $tableNameAsString WHERE (id + pk) BETWEEN 2 AND 4")
+      result = sql(s"DELETE FROM $tableNameAsString WHERE (id + pk) BETWEEN 2 AND 4")
     }
+    validateDelete(result, numDeletedRows = 2, numCopiedRows = 1)
     // The condition reaches the source inlined. A group-based write also has a group filter
     // condition, only evaluated in the runtime group filter, which keeps the `With` for that
     // filter to memoize.
     assert(!cond.containsPattern(WITH_EXPRESSION), s"condition: $cond")
-    assert(groupFilterCond.isDefined == !deltaDelete, s"group filter condition: $groupFilterCond")
+    assert(groupFilterCond.isDefined == !deltaBasedDelete,
+      s"group filter condition: $groupFilterCond")
     assert(groupFilterCond.forall(_.containsPattern(WITH_EXPRESSION)),
       s"group filter condition: $groupFilterCond")
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(3, 3, "hr") :: Row(4, 10, "finance") :: Nil)
-
-    checkDeleteMetrics(numDeletedRows = 2, numCopiedRows = 1)
   }
 
   test("delete with aliases") {
@@ -296,11 +321,12 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": 3, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"DELETE FROM $tableNameAsString AS t WHERE t.id <= 1 OR t.dep = 'hr'")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString AS t WHERE t.id <= 1 OR t.dep = 'hr'"),
+      numDeletedRows = 2,
+      numCopiedRows = 0)
 
     checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(2, 2, "software") :: Nil)
-
-    checkDeleteMetrics(numDeletedRows = 2, numCopiedRows = 0)
   }
 
   test("SPARK-60978: delete keeps columns whose names differ only by case") {
@@ -327,13 +353,14 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": null, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE id IN (1, null)")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE id IN (1, null)"),
+      numDeletedRows = 1,
+      numCopiedRows = 1)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(2, 2, "software") :: Row(3, null, "hr") :: Nil)
-
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
   }
 
   test("delete with NOT IN predicates") {
@@ -343,19 +370,23 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": null, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE id NOT IN (null, 1)")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE id NOT IN (null, 1)"),
+      numDeletedRows = 0,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 1, "hr") :: Row(2, 2, "software") :: Row(3, null, "hr") :: Nil)
-    checkDeleteMetrics(numDeletedRows = 0, numCopiedRows = 0)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE id NOT IN (1, 10)")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE id NOT IN (1, 10)"),
+      numDeletedRows = 1,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(1, 1, "hr") :: Row(3, null, "hr") :: Nil)
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
   }
 
   test("delete with conditions on nested columns") {
@@ -364,17 +395,21 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 2, "id": 2, "complex": { "c1": 2, "c2": "v2" }, "dep": "software" }
         |""".stripMargin)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE complex.c1 = id + 2")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE complex.c1 = id + 2"),
+      numDeletedRows = 1,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(2, 2, Row(2, "v2"), "software") :: Nil)
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
 
-    sql(s"DELETE FROM $tableNameAsString t WHERE t.complex.c1 = id")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString t WHERE t.complex.c1 = id"),
+      numDeletedRows = 1,
+      numCopiedRows = 0)
 
     checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Nil)
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
   }
 
   test("SPARK-61462: delete with a condition on a CHAR column stored with and without padding") {
@@ -389,10 +424,12 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
 
     // the data source cannot delete these rows with filters that compare the padded literal with
     // the stored values, so this delete must be executed as a row-level operation
-    sql(s"DELETE FROM $tableNameAsString WHERE dep = 'hr'")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE dep = 'hr'"),
+      numDeletedRows = 2,
+      numCopiedRows = 0)
 
     checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(2, 2, "software") :: Nil)
-    checkDeleteMetrics(numDeletedRows = 2, numCopiedRows = 0)
   }
 
   test("SPARK-61462: delete with a CHAR condition in an OR with a partition condition") {
@@ -424,12 +461,14 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
 
       Seq("a  ", "z  ").toDF("v").createOrReplaceTempView("deleted")
 
-      sql(s"DELETE FROM $tableNameAsString t WHERE EXISTS (SELECT 1 FROM deleted WHERE v = t.c)")
+      validateDelete(
+        sql(s"DELETE FROM $tableNameAsString t WHERE EXISTS (SELECT 1 FROM deleted WHERE v = t.c)"),
+        numDeletedRows = 1,
+        numCopiedRows = 1)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(2, "b  ", "software") :: Row(3, "x  ", "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
     }
   }
 
@@ -441,17 +480,21 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": 1, "dep": "software" }
         |""".stripMargin)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE _partition = 'hr' AND id < 2")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE _partition = 'hr' AND id < 2"),
+      numDeletedRows = 1,
+      numCopiedRows = 1)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(2, 2, "hr") :: Row(3, 1, "software") :: Nil)
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
 
-    sql(s"DELETE FROM $tableNameAsString t WHERE t.index = 0 AND t.id > 1")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString t WHERE t.index = 0 AND t.id > 1"),
+      numDeletedRows = 1,
+      numCopiedRows = 0)
 
     checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(3, 1, "software") :: Nil)
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
   }
 
   test("delete with IN subqueries") {
@@ -468,18 +511,19 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       val deletedDepDF = Seq("software", "hr").toDF()
       deletedDepDF.createOrReplaceTempView("deleted_dep")
 
-      sql(
-        s"""DELETE FROM $tableNameAsString
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString
            |WHERE
            | id IN (SELECT * FROM deleted_id)
            | AND
            | dep IN (SELECT * FROM deleted_dep)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 1,
+        numCopiedRows = 1)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
 
       append("pk INT NOT NULL, id INT, dep STRING",
         """{ "pk": 4, "id": 1, "dep": "hr" }
@@ -490,18 +534,19 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(5, -1, "hr") :: Row(4, 1, "hr") :: Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
 
-      sql(
-        s"""DELETE FROM $tableNameAsString
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString
            |WHERE
            | id IS NULL
            | OR
            | id IN (SELECT value + 2 FROM deleted_id)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 2,
+        numCopiedRows = 2)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(5, -1, "hr") :: Row(4, 1, "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 2, numCopiedRows = 2)
 
       append("pk INT NOT NULL, id INT, dep STRING",
         """{ "pk": 6, "id": null, "dep": "hr" }
@@ -512,18 +557,19 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(5, -1, "hr") :: Row(4, 1, "hr") :: Row(7, 2, "hr") :: Row(6, null, "hr") :: Nil)
 
-      sql(
-        s"""DELETE FROM $tableNameAsString
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString
            |WHERE
            | id IN (SELECT value + 2 FROM deleted_id)
            | AND
            | dep = 'hr'
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 1,
+        numCopiedRows = 3)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(5, -1, "hr") :: Row(4, 1, "hr") :: Row(6, null, "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 3)
     }
   }
 
@@ -538,16 +584,17 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       val deletedEmployeeDF = Seq((None, "hr"), (Some(1), "hr")).toDF()
       deletedEmployeeDF.createOrReplaceTempView("deleted_employee")
 
-      sql(
-        s"""DELETE FROM $tableNameAsString
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString
            |WHERE
            | (id, dep) IN (SELECT * FROM deleted_employee)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 1,
+        numCopiedRows = 1)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
     }
   }
 
@@ -574,13 +621,13 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
 
         withSparkContextConf(
             config.Tests.INJECT_SHUFFLE_FETCH_FAILURES.key -> "true") {
-          sql(
-            s"""DELETE FROM $tableNameAsString
+          validateDelete(
+            sql(s"""DELETE FROM $tableNameAsString
                |WHERE pk IN (SELECT pk FROM source)
-               |""".stripMargin)
+               |""".stripMargin),
+            numDeletedRows = 2,
+            numCopiedRows = 2)
         }
-
-        checkDeleteMetrics(numDeletedRows = 2, numCopiedRows = 2)
 
         checkAnswer(
           sql(s"SELECT * FROM $tableNameAsString"),
@@ -605,25 +652,27 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       val deletedDepDF = Seq("software", "hr").toDF()
       deletedDepDF.createOrReplaceTempView("deleted_dep")
 
-      sql(
-        s"""DELETE FROM $tableNameAsString
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString
            |WHERE
            | id NOT IN (SELECT * FROM deleted_id)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 0,
+        numCopiedRows = 0)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "hr") :: Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 0, numCopiedRows = 0)
 
-      sql(
-        s"""DELETE FROM $tableNameAsString
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString
            |WHERE
            | id NOT IN (SELECT * FROM deleted_id WHERE value IS NOT NULL)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 2,
+        numCopiedRows = 1)
 
       checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(3, null, "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 2, numCopiedRows = 1)
 
       append("pk INT NOT NULL, id INT, dep STRING",
         """{ "pk": 4, "id": 1, "dep": "hr" }
@@ -635,16 +684,17 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(4, 1, "hr") :: Row(5, 2, "hardware") :: Row(3, null, "hr") :: Row(6, null, "hr") :: Nil)
 
-      sql(
-        s"""DELETE FROM $tableNameAsString
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString
            |WHERE
            | id NOT IN (SELECT * FROM deleted_id)
            | OR
            | dep IN ('software', 'hr')
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 3,
+        numCopiedRows = 0)
 
       checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(5, 2, "hardware") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 3, numCopiedRows = 0)
 
       sql(
         s"""DELETE FROM $tableNameAsString
@@ -682,51 +732,55 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       val deletedDepDF = Seq("software", "hr").toDF()
       deletedDepDF.createOrReplaceTempView("deleted_dep")
 
-      sql(
-        s"""DELETE FROM $tableNameAsString t
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString t
            |WHERE
            | EXISTS (SELECT 1 FROM deleted_id d WHERE t.id = d.value)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 0,
+        numCopiedRows = 0)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "hr") :: Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 0, numCopiedRows = 0)
 
-      sql(
-        s"""DELETE FROM $tableNameAsString t
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString t
            |WHERE
            | EXISTS (SELECT 1 FROM deleted_id d WHERE t.id = d.value + 2)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 1,
+        numCopiedRows = 1)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
 
-      sql(
-        s"""DELETE FROM $tableNameAsString t
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString t
            |WHERE
            | EXISTS (SELECT 1 FROM deleted_id d WHERE t.id = d.value) OR t.id IS NULL
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 1,
+        numCopiedRows = 0)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(2, 2, "hardware") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
 
-      sql(
-        s"""DELETE FROM $tableNameAsString t
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString t
            |WHERE
            | EXISTS (SELECT 1 FROM deleted_id di WHERE t.id = di.value)
            | AND
            | EXISTS (SELECT 1 FROM deleted_dep dd WHERE t.dep = dd.value)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 0,
+        numCopiedRows = 0)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(2, 2, "hardware") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 0, numCopiedRows = 0)
     }
   }
 
@@ -744,38 +798,41 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       val deletedDepDF = Seq("software", "hr").toDF()
       deletedDepDF.createOrReplaceTempView("deleted_dep")
 
-      sql(
-        s"""DELETE FROM $tableNameAsString t
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString t
            |WHERE
            | NOT EXISTS (SELECT 1 FROM deleted_id di WHERE t.id = di.value + 2)
            | AND
            | NOT EXISTS (SELECT 1 FROM deleted_dep dd WHERE t.dep = dd.value)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 1,
+        numCopiedRows = 0)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 1, "hr") :: Row(3, null, "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
 
-      sql(
-        s"""DELETE FROM $tableNameAsString t
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString t
            |WHERE
            | NOT EXISTS (SELECT 1 FROM deleted_id d WHERE t.id = d.value + 2)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 1,
+        numCopiedRows = 1)
 
       checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 1, "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
 
-      sql(
-        s"""DELETE FROM $tableNameAsString t
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString t
            |WHERE
            | NOT EXISTS (SELECT 1 FROM deleted_id d WHERE t.id = d.value + 2)
            | OR
            | t.id = 1
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 1,
+        numCopiedRows = 0)
 
       checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Nil)
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 0)
     }
   }
 
@@ -790,16 +847,17 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       val deletedIdDF = Seq(Some(1), Some(100), None).toDF()
       deletedIdDF.createOrReplaceTempView("deleted_id")
 
-      sql(
-        s"""DELETE FROM $tableNameAsString t
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString t
            |WHERE
            | id <= (SELECT min(value) FROM deleted_id)
-           |""".stripMargin)
+           |""".stripMargin),
+        numDeletedRows = 1,
+        numCopiedRows = 1)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(2, 2, "hardware") :: Row(3, null, "hr") :: Nil)
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
     }
   }
 
@@ -826,13 +884,15 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
           Row(1, 1, "hr") :: Row(2, 1, "hardware") :: Nil)
 
         // delete some records from the table
-        sql(s"DELETE FROM $tableNameAsString WHERE id <= 1")
+        validateDelete(
+          sql(s"DELETE FROM $tableNameAsString WHERE id <= 1"),
+          numDeletedRows = 2,
+          numCopiedRows = 2)
 
         // verify the delete was successful
         checkAnswer(
           sql(s"SELECT * FROM $tableNameAsString"),
           Row(3, 2, "hardware") :: Row(4, 3, "hr") :: Nil)
-        checkDeleteMetrics(numDeletedRows = 2, numCopiedRows = 2)
 
         // verify the view reflects the changes in the table
         checkAnswer(sql("SELECT * FROM temp"), Nil)
@@ -873,12 +933,14 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         |{ "pk": 3, "id": 3, "dep": 100 }
         |""".stripMargin)
 
-    executeDeleteWithRewrite(s"DELETE FROM $tableNameAsString WHERE dep = 100 OR dep < 200")
+    executeDeleteWithRewrite(
+      s"DELETE FROM $tableNameAsString WHERE dep = 100 OR dep < 200",
+      numDeletedRows = 2,
+      numCopiedRows = 0)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(2, 2, 200) :: Nil)
-    checkDeleteMetrics(numDeletedRows = 2, numCopiedRows = 0)
   }
 
   test("delete with subquery cannot be converted into delete with filters") {
@@ -893,12 +955,11 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       deletedIdDF.createOrReplaceTempView("deleted_id")
 
       val q = s"DELETE FROM $tableNameAsString WHERE dep = 100 AND id IN (SELECT * FROM deleted_id)"
-      executeDeleteWithRewrite(q)
+      executeDeleteWithRewrite(q, numDeletedRows = 1, numCopiedRows = 1)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(2, 2, 200) :: Row(3, 3, 100) :: Nil)
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
     }
   }
 
@@ -1000,7 +1061,7 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
     assert(table.version() == "2")
 
     val sourceTxnTable = txnTables(sourceNameAsString)
-    val expectedNumSourceScans = if (deltaDelete) 1 else 2
+    val expectedNumSourceScans = if (deltaBasedDelete) 1 else 2
     assert(sourceTxnTable.scanEvents.size == expectedNumSourceScans)
 
     val numSubquerySourceScans = sourceTxnTable.scanEvents.flatten.count {
@@ -1010,7 +1071,7 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
     assert(numSubquerySourceScans == expectedNumSourceScans)
 
     val targetTxnTable = txnTables(tableNameAsString)
-    val expectedNumTargetScans = if (deltaDelete) 1 else 2
+    val expectedNumTargetScans = if (deltaBasedDelete) 1 else 2
     assert(targetTxnTable.scanEvents.size == expectedNumTargetScans)
 
     checkAnswer(
@@ -1046,11 +1107,11 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
     assert(table.version() == "2")
 
     val targetTxnTable = txnTables(tableNameAsString)
-    val expectedNumTargetScans = if (deltaDelete) 1 else 2
+    val expectedNumTargetScans = if (deltaBasedDelete) 1 else 2
     assert(targetTxnTable.scanEvents.size == expectedNumTargetScans)
 
     val sourceTxnTable = txnTables(sourceNameAsString)
-    val expectedNumSourceScans = if (deltaDelete) 1 else 2
+    val expectedNumSourceScans = if (deltaBasedDelete) 1 else 2
     assert(sourceTxnTable.scanEvents.size == expectedNumSourceScans)
 
     val numCteSourceScans = sourceTxnTable.scanEvents.flatten.count {
@@ -1092,11 +1153,11 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       assert(table.version() == "2")
 
       val targetTxnTable = txnTables(tableNameAsString)
-      val expectedNumTargetScans = if (deltaDelete) 1 else 2
+      val expectedNumTargetScans = if (deltaBasedDelete) 1 else 2
       assert(targetTxnTable.scanEvents.size == expectedNumTargetScans)
 
       val sourceTxnTable = txnTables(sourceNameAsString)
-      val expectedNumSourceScans = if (deltaDelete) 1 else 2
+      val expectedNumSourceScans = if (deltaBasedDelete) 1 else 2
       assert(sourceTxnTable.scanEvents.size == expectedNumSourceScans)
 
       checkAnswer(
@@ -1135,16 +1196,17 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
 
       Seq.empty[Int].toDF("v").createOrReplaceTempView("empty_subq")
 
-      sql(
-        s"""DELETE FROM $tableNameAsString
-           |WHERE id NOT IN (SELECT v FROM empty_subq)
-           |""".stripMargin)
-
-      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Nil)
       // The filter gets replaced by an EmptyRelation in the ReplaceData executed plan, which hides
       // the executed BatchScan and prevents computing numDeletedRows using numOutputRows of the
       // scan node.
-      checkDeleteMetrics(numDeletedRows = if (deltaDelete) 3 else -1, numCopiedRows = 0)
+      validateDelete(
+        sql(s"""DELETE FROM $tableNameAsString
+           |WHERE id NOT IN (SELECT v FROM empty_subq)
+           |""".stripMargin),
+        numDeletedRows = if (deltaBasedDelete) 3 else -1,
+        numCopiedRows = 0)
+
+      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Nil)
     }
   }
 
@@ -1285,10 +1347,15 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
           .catalog("trunccat").asInstanceOf[InMemoryTruncatableOnlyTableCatalog]
         truncCatalog.resetLoadTableCalls()
 
+        var result: DataFrame = null
         val Seq(qe) = withQueryExecutionsCaptured(spark) {
-          sql("DELETE FROM trunccat.ns.tbl WITH " +
+          result = sql("DELETE FROM trunccat.ns.tbl WITH " +
             "(`load-option` = 'load-value', `write-option` = 'write-value')")
         }
+        assert(result.schema === StructType(Seq(
+          StructField("num_affected_rows", LongType, nullable = false))))
+        checkAnswer(result.select("num_affected_rows"), Row(-1L))
+
         val exec = qe.executedPlan.collectFirst {
           case e: TruncateTableExec => e
         }.getOrElse(fail("expected TruncateTableExec for the truncate path"))
@@ -1316,9 +1383,13 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
     }
   }
 
-  private def executeDeleteWithRewrite(query: String): Unit = {
+  private def executeDeleteWithRewrite(
+      query: String,
+      numDeletedRows: Long,
+      numCopiedRows: Long): Unit = {
+    var result: DataFrame = null
     val executedPlan = executeAndKeepPlan {
-      sql(query)
+      result = sql(query)
     }
 
     executedPlan match {
@@ -1329,5 +1400,7 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       case other =>
         fail("unexpected executed plan: " + other)
     }
+
+    validateDelete(result, numDeletedRows, numCopiedRows)
   }
 }

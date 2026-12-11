@@ -18,9 +18,20 @@
 package org.apache.spark.shuffle.streaming
 
 import java.util.Properties
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.{CountDownLatch, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
+
+import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration._
+import scala.reflect.ClassTag
 
 import io.netty.buffer.Unpooled
+import org.apache.logging.log4j.Level
+import org.apache.logging.log4j.core.LogEvent
+import org.apache.logging.log4j.core.appender.AbstractAppender
+import org.apache.logging.log4j.core.config.Property
+import org.mockito.Mockito.when
+import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
 import org.scalatest.matchers.should.Matchers
 import org.scalatestplus.mockito.MockitoSugar
 
@@ -29,7 +40,9 @@ import org.apache.spark.LocalSparkContext.withSpark
 import org.apache.spark.internal.config.SHUFFLE_MANAGER_INCREMENTAL
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
+import org.apache.spark.network.client.TransportClient
 import org.apache.spark.network.shuffle.streaming.{DataMessage, StreamingShuffleMessage, TerminationControlMessage}
+import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcTimeout}
 import org.apache.spark.shuffle.ShuffleHandle
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager.QUERY_ID_PROPERTY_KEY
 
@@ -74,6 +87,44 @@ class StreamingShuffleReaderSuite
   // The iterator factory drives four collaborators; these tests supply in-memory fakes for all of
   // them so the reader's consumer-loop control flow can be verified without Netty or a SparkEnv.
   private val factory = new StreamingShuffleReaderIteratorFactory()
+
+  // Counts the log events at `level` whose message contains `substring`. Unlike LogAppender it
+  // keeps no events and has no cap, so it can count a high-rate stream of identical messages.
+  private class CountingAppender(substring: String, level: Level)
+      extends AbstractAppender("countingAppender", null, null, true, Property.EMPTY_ARRAY) {
+    val count = new AtomicInteger(0)
+    override def append(event: LogEvent): Unit = {
+      if (event.getLevel == level && event.getMessage.getFormattedMessage.contains(substring)) {
+        count.incrementAndGet()
+      }
+    }
+  }
+
+  // Constructs a reader for `shuffleId` (its task-discovery thread starts polling the tracker
+  // right away), runs `f`, then completes the task so the discovery thread is shut down.
+  private def withReader(sc: SparkContext, shuffleId: Int)(f: => Unit): Unit = {
+    val rdd = sc.parallelize(1 to 4).map(x => (x, x))
+    val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(2))
+    val handle = new StreamingShuffleHandle(shuffleId, dep)
+    val context = createTaskContext(sc.conf, 0)
+    try {
+      new StreamingShuffleManager().getReader[Int, Int](handle, 0, 1, 0, 1, context, null)
+      f
+    } finally {
+      context.markTaskCompleted(None)
+    }
+  }
+
+  // Waits for the first event counted by `appender`, then returns how many more it counts
+  // within `window`. Used to check that a periodic log is not emitted on every poll.
+  private def countAfterFirst(appender: CountingAppender, window: FiniteDuration): Int = {
+    eventually(timeout(10.seconds), interval(10.milliseconds)) {
+      assert(appender.count.get() > 0)
+    }
+    val start = appender.count.get()
+    Thread.sleep(window.toMillis)
+    appender.count.get() - start
+  }
 
   test("iterator emits all rows from data messages then stops on termination") {
     val queue = new LinkedBlockingQueue[StreamingShuffleMessage]()
@@ -184,5 +235,172 @@ class StreamingShuffleReaderSuite
       condition = "INTERNAL_ERROR",
       parameters = Map("message" -> ("Streaming shuffle 0 must be read one reduce partition at a " +
         "time, but got reduce partitions [0, 2)")))
+  }
+
+  test("task discovery backs off while the shuffle is unknown to the tracker") {
+    // The tracker returns None for a shuffle it does not know, e.g. one that was unregistered
+    // (ContextCleaner / RDD.cleanShuffleDependencies) while a reader task of a cancelled job is
+    // still running. Task discovery must not re-poll the tracker in a tight loop then: on an
+    // executor every poll is an RPC to the driver, and the driver logs a warning per poll.
+    withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
+      val trackerWarnings = new CountingAppender("that hasn't been registered", Level.WARN)
+      val readerWarnings = new CountingAppender(
+        "is not registered with the streaming shuffle output tracker", Level.WARN)
+      withLogAppender(trackerWarnings,
+          loggerNames = Seq(classOf[StreamingShuffleOutputTrackerMaster].getName),
+          level = Some(Level.WARN)) {
+        withLogAppender(readerWarnings,
+            loggerNames = Seq(classOf[StreamingShuffleReader[_, _]].getName),
+            level = Some(Level.WARN)) {
+          withReader(sc, shuffleId = 42) {
+            // Each tracker poll logs one warning on the driver. With a 10 ms back-off there are
+            // about 50 polls in 500 ms; the bounds allow for scheduling jitter. A tight loop polls
+            // over a million times here, and a reader that stopped polling would poll 0 times.
+            val polls = countAfterFirst(trackerWarnings, 500.milliseconds)
+            assert(polls >= 10 && polls <= 100, s"$polls tracker polls in 500 ms")
+            // The reader warns once every 100 polls, i.e. about once a second.
+            val warnings = countAfterFirst(readerWarnings, 1500.milliseconds)
+            assert(warnings <= 3, s"$warnings reader warnings in 1.5 s")
+          }
+        }
+      }
+    }
+  }
+
+  test("task discovery logs progress while waiting for shuffle writers") {
+    // The shuffle is registered with one writer that never shows up, so discovery keeps
+    // waiting and must periodically report that it is still doing so, once every 100 polls
+    // (about once a second) rather than on every poll.
+    withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
+      SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+        .registerShuffle(shuffleId = 0, numMaps = 1, numReduces = 1, jobId = 0)
+      val progress = new CountingAppender("Got the location of", Level.INFO)
+      withLogAppender(progress, loggerNames = Seq(classOf[StreamingShuffleReader[_, _]].getName)) {
+        withReader(sc, shuffleId = 0) {
+          val logs = countAfterFirst(progress, 1500.milliseconds)
+          assert(logs <= 3, s"$logs progress logs in 1.5 s")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62724: task discovery stopped while waiting for a shuffle writer does not report " +
+      "an error") {
+    withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
+      // The only shuffle writer never registers, so task discovery keeps waiting for it.
+      SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+        .registerShuffle(shuffleId = 0, numMaps = 1, numReduces = 1, jobId = 0)
+      val rdd = sc.parallelize(1 to 4).map(x => (x, x))
+      val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+      val context = createTaskContext(sc.conf, 0)
+      val appender = new LogAppender("task discovery")
+      withLogAppender(appender, loggerNames = Seq(classOf[StreamingShuffleReader[_, _]].getName)) {
+        val reader = new StreamingShuffleReader[Int, Int](
+          new StreamingShuffleHandle(0, dep), context, reducePartitionId = 0)
+        try {
+          // Discovery reserves the reader's memory once it learns the number of writers, right
+          // before it starts waiting for the missing one.
+          eventually(timeout(10.seconds), interval(10.milliseconds)) {
+            assert(context.taskMemoryManager.getMemoryConsumptionForThisTask > 0)
+          }
+        } finally {
+          // Completing the task stops discovery, which interrupts it while it waits.
+          context.markTaskCompleted(None)
+        }
+        assert(reader.taskDiscoveryExecutor.isTerminated)
+        assert(!appender.loggingEvents.exists(
+          _.getMessage.getFormattedMessage.contains("Task discovery thread failed.")))
+        assert(reader.errorNotifier.getError().isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62724: task discovery stopped while waiting for the tracker on an executor does " +
+      "not report an error") {
+    val conf = newConf()
+    // On an executor, task discovery asks the driver's tracker over RPC. This fake driver
+    // endpoint never replies, so discovery keeps waiting in the RPC.
+    val asked = new CountDownLatch(1)
+    val tracker = new StreamingShuffleOutputTrackerWorker(conf)
+    tracker.trackerEndpoint = new RpcEndpointRef(conf) {
+      override def address: RpcAddress = null
+      override def name: String = StreamingShuffleOutputTracker.ENDPOINT_NAME
+      override def send(message: Any): Unit = {}
+      override def ask[T: ClassTag](message: Any, timeout: RpcTimeout): Future[T] = {
+        asked.countDown()
+        Promise[T]().future
+      }
+    }
+    // The reader takes only its conf and tracker from SparkEnv, so a mock with those two stands
+    // in for an executor's SparkEnv. The shuffle dependency is a mock because the reader does not
+    // use it until it reads.
+    val env = mock[SparkEnv]
+    when(env.conf).thenReturn(conf)
+    when(env.streamingShuffleOutputTracker).thenReturn(Some(tracker))
+    val handle = new StreamingShuffleHandle(0, mock[ShuffleDependency[Int, Int, Int]])
+    val context = createTaskContext(conf, 0)
+    val appender = new LogAppender("task discovery")
+    withLogAppender(appender, loggerNames = Seq(classOf[StreamingShuffleReader[_, _]].getName)) {
+      SparkEnv.set(env)
+      val reader = try {
+        new StreamingShuffleReader[Int, Int](handle, context, reducePartitionId = 0)
+      } finally {
+        SparkEnv.set(null)
+      }
+      try {
+        assert(asked.await(10, TimeUnit.SECONDS))
+      } finally {
+        // Completing the task stops discovery, which interrupts the RPC. The tracker wraps the
+        // InterruptedException in a SparkException.
+        context.markTaskCompleted(None)
+      }
+      assert(reader.taskDiscoveryExecutor.isTerminated)
+      assert(!appender.loggingEvents.exists(
+        _.getMessage.getFormattedMessage.contains("Task discovery thread failed.")))
+      assert(reader.errorNotifier.getError().isEmpty)
+    }
+  }
+
+  test("SPARK-62724: client creation stopped while connecting to a shuffle writer does not " +
+      "report an error") {
+    withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
+      // The only shuffle writer has registered, so task discovery creates a client for it.
+      val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+      tracker.registerShuffle(shuffleId = 0, numMaps = 1, numReduces = 1, jobId = 0)
+      val location = StreamingShuffleTaskLocation("exec-1", "localhost", 1)
+      tracker.registerShuffleWriterTask(shuffleId = 0, mapId = 0, location = location)
+      val rdd = sc.parallelize(1 to 4).map(x => (x, x))
+      val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+      val context = createTaskContext(sc.conf, 0)
+      val connecting = new CountDownLatch(1)
+      val appender = new LogAppender("client creation")
+      withLogAppender(appender) {
+        val reader = new StreamingShuffleReader[Int, Int](
+            new StreamingShuffleHandle(0, dep), context, reducePartitionId = 0) {
+          // Stands in for a connection to the shuffle writer that is still being set up.
+          override protected def createClient(
+              mapId: Int,
+              remoteHost: String,
+              remotePort: Int): TransportClient = {
+            connecting.countDown()
+            Thread.sleep(60000)
+            throw new IllegalStateException("The client creation was not interrupted.")
+          }
+        }
+        try {
+          assert(connecting.await(10, TimeUnit.SECONDS))
+        } finally {
+          // Completing the task stops discovery and then interrupts the client creation.
+          context.markTaskCompleted(None)
+        }
+        assert(reader.clientCreationExecutor.isTerminated)
+        assert(!appender.loggingEvents.exists(
+          _.getMessage.getFormattedMessage.contains("Error creating transport client")))
+        assert(reader.errorNotifier.getError().isEmpty)
+      }
+    }
   }
 }

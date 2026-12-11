@@ -328,6 +328,9 @@ abstract class BaseSessionStateBuilder(
    */
   protected def optimizer: Optimizer = {
     new SparkOptimizer(catalogManager, catalog, experimentalMethods) {
+      override protected def hasOptimizerOrPlannerExtensions: Boolean =
+        extensions.hasOptimizerOrPlannerExtensions
+
       override def earlyScanPushDownRules: Seq[Rule[LogicalPlan]] =
         super.earlyScanPushDownRules ++ customEarlyScanPushDownRules
 

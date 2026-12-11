@@ -18,8 +18,8 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, Cast,
-  EqualTo, EvalMode, Expression, In, InSubquery, LessThan, ListQuery, Literal, ScalarSubquery,
-  SortOrder}
+  EqualTo, EvalMode, Expression, In, InSubquery, LessThan, ListQuery, Literal, Or,
+  ScalarSubquery, SortOrder}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Distinct,
   Filter, Limit, LocalRelation, LogicalPlan, OneRowRelation, Project, Sort, SubqueryAlias,
@@ -114,6 +114,9 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
       where(In(c, Seq(rpad(Literal("US"), 5), nullSub))))
     assert(pad(where(In(c, Seq(Literal("US"), sub))), padCharCol = true) ===
       where(In(rpad(c, 5), Seq(rpad(Literal("US"), 5), rpad(sub, 5)))))
+    // A list that also has a STRING column pads the constant subquery with the literals only.
+    assert(pad(where(In(c, Seq(s, sub)))) ===
+      where(Or(In(c, Seq(s)), In(c, Seq(rpad(sub, 5))))))
   }
 
   test("IN subquery that returns a constant string pads its output") {
@@ -147,7 +150,10 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
     // A subquery that returns a column is compared like the column.
     val column = Project(Seq(s), relation)
     assertUnchanged(where(EqualTo(c, ScalarSubquery(column))))
-    assertUnchanged(where(In(c, Seq(Literal("DE"), ScalarSubquery(column)))))
+    // Only the literal is padded, as in `c = 'DE' OR c = (SELECT s ...)`.
+    val columnSub = ScalarSubquery(column)
+    assert(pad(where(In(c, Seq(Literal("DE"), columnSub)))) ===
+      where(Or(In(c, Seq(rpad(Literal("DE"), 5))), In(c, Seq(columnSub)))))
     assertUnchanged(where(InSubquery(Seq(c), ListQuery(column, numCols = 1))))
     assertUnchanged(where(EqualTo(c, s)))
     // A constant over a relation that may return any number of rows.
@@ -162,7 +168,10 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
     val failing = Project(Seq(Alias(Cast(Cast(Literal("x"), IntegerType, evalMode = EvalMode.ANSI),
       StringType), "v")()), OneRowRelation())
     assertUnchanged(where(EqualTo(c, ScalarSubquery(failing))))
-    assertUnchanged(where(In(c, Seq(Literal("US"), ScalarSubquery(failing)))))
+    // The subquery is left unpadded, and the literal is padded as in `c = 'US'`.
+    val failingSub = ScalarSubquery(failing)
+    assert(pad(where(In(c, Seq(Literal("US"), failingSub)))) ===
+      where(Or(In(c, Seq(rpad(Literal("US"), 5))), In(c, Seq(failingSub)))))
     assertUnchanged(where(InSubquery(Seq(c), ListQuery(failing, numCols = 1))))
     // A string column that is not a char type column.
     assertUnchanged(where(EqualTo(s, ScalarSubquery(constantQuery("US")))))

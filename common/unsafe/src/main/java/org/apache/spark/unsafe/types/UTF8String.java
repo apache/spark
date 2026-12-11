@@ -62,6 +62,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   private int numBytes;
   private volatile int numChars = -1;
 
+  // Cache the hash code, like java.lang.String. 0 means not computed yet, so a string whose hash
+  // is 0 computes it on every call. Non-volatile: the benign race only ever recomputes the same
+  // value.
+  private int hash;
+
   /**
    * The validity of the UTF8Strings can be cached to avoid repeated validation checks, because
    * that operation requires full string scan. Valid strings have no illegal UTF-8 byte sequences.
@@ -200,6 +205,16 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    */
   public static boolean isWhitespaceOrISOControl(int codePoint) {
     return Character.isWhitespace(codePoint) || Character.isISOControl(codePoint);
+  }
+
+  /**
+   * Determines if the specified character (Unicode code point) is a C0 control character
+   * (U+0000 to U+001F) or the space (U+0020), the characters that {@link String#trim()}
+   * removes. DEL (U+007F) is not one of them. A signed byte of a UTF-8 string can be passed as
+   * well: the bytes of non-ASCII characters are negative, so they never match.
+   */
+  public static boolean isC0ControlOrSpace(int codePoint) {
+    return codePoint >= 0 && codePoint <= ' ';
   }
 
   private UTF8String(Object base, long offset, int numBytes) {
@@ -1012,7 +1027,8 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   /**
-   * Trims whitespace ASCII characters from both ends of this string.
+   * Trims the characters that {@link String#trim()} removes, the C0 control characters
+   * (U+0000 to U+001F) and the space (U+0020), from both ends of this string.
    *
    * Note that, this method is different from {@link UTF8String#trim()} which removes
    * only spaces(= ASCII 32) from both ends.
@@ -1024,14 +1040,14 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   public UTF8String trimAll() {
     int s = 0;
     // skip all of the whitespaces in the left side
-    while (s < this.numBytes && isWhitespaceOrISOControl(getByte(s))) s++;
+    while (s < this.numBytes && isC0ControlOrSpace(getByte(s))) s++;
     if (s == this.numBytes) {
       // Everything trimmed
       return EMPTY_UTF8;
     }
     // skip all of the whitespaces in the right side
     int e = this.numBytes - 1;
-    while (e > s && isWhitespaceOrISOControl(getByte(e))) e--;
+    while (e > s && isC0ControlOrSpace(getByte(e))) e--;
     if (s == 0 && e == numBytes - 1) {
       // Nothing trimmed
       return this;
@@ -1824,11 +1840,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
 
   private boolean toLong(LongWrapper toLongResult, boolean allowDecimal) {
     int offset = 0;
-    while (offset < this.numBytes && isWhitespaceOrISOControl(getByte(offset))) offset++;
+    while (offset < this.numBytes && isC0ControlOrSpace(getByte(offset))) offset++;
     if (offset == this.numBytes) return false;
 
     int end = this.numBytes - 1;
-    while (end > offset && isWhitespaceOrISOControl(getByte(end))) end--;
+    while (end > offset && isC0ControlOrSpace(getByte(end))) end--;
 
     byte b = getByte(offset);
     final boolean negative = b == '-';
@@ -1921,11 +1937,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
 
   private boolean toInt(IntWrapper intWrapper, boolean allowDecimal) {
     int offset = 0;
-    while (offset < this.numBytes && isWhitespaceOrISOControl(getByte(offset))) offset++;
+    while (offset < this.numBytes && isC0ControlOrSpace(getByte(offset))) offset++;
     if (offset == this.numBytes) return false;
 
     int end = this.numBytes - 1;
-    while (end > offset && isWhitespaceOrISOControl(getByte(end))) end--;
+    while (end > offset && isC0ControlOrSpace(getByte(end))) end--;
 
     byte b = getByte(offset);
     final boolean negative = b == '-';
@@ -2317,7 +2333,12 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
 
   @Override
   public int hashCode() {
-    return Murmur3_x86_32.hashUnsafeBytes(base, offset, numBytes, 42);
+    int h = hash;
+    if (h == 0) {
+      h = Murmur3_x86_32.hashUnsafeBytes(base, offset, numBytes, 42);
+      hash = h;
+    }
+    return h;
   }
 
   /**
@@ -2386,6 +2407,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     numBytes = in.readInt();
     base = new byte[numBytes];
     in.readFully((byte[]) base);
+    hash = 0;
   }
 
   @Override
@@ -2401,6 +2423,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     this.numBytes = in.readInt();
     this.base = new byte[numBytes];
     in.read((byte[]) base);
+    this.hash = 0;
   }
 
   /**
