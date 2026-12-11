@@ -4250,6 +4250,34 @@ class DataFrameAggregateSuite extends SharedSparkSession
     checkAnswer(df, Seq(Row(1, 1)))
   }
 
+  test("SPARK-62606: inner DISTINCT on collated keys is kept if the outer aggregate tells " +
+      "equal keys apart") {
+    // The inner DISTINCT keeps one row per key, and 'EU' = 'eu' under UTF8_LCASE ('a' = 'a ' under
+    // UTF8_BINARY_RTRIM). It is not redundant when the outer aggregate reads the key under a
+    // collation that tells such keys apart.
+    val lcase = "(SELECT r0 COLLATE UTF8_LCASE AS r FROM VALUES ('EU'), ('eu'), ('US') AS t(r0))"
+    val rtrim =
+      "(SELECT r0 COLLATE UTF8_BINARY_RTRIM AS r FROM VALUES ('a'), ('a '), ('b') AS t(r0))"
+    Seq(
+      s"SELECT count(*) FROM (SELECT DISTINCT r COLLATE UTF8_BINARY FROM " +
+        s"(SELECT DISTINCT r FROM $lcase))",
+      s"SELECT count(*) FROM (SELECT DISTINCT b FROM " +
+        s"(SELECT r COLLATE UTF8_BINARY AS b FROM $lcase GROUP BY r))",
+      s"SELECT count(*) FROM (SELECT DISTINCT CAST(s AS STRUCT<r: STRING>) FROM " +
+        s"(SELECT DISTINCT named_struct('r', r) AS s FROM $lcase))",
+      s"SELECT count(DISTINCT r COLLATE UTF8_BINARY) FROM (SELECT DISTINCT r FROM $lcase)",
+      s"SELECT count(*) FROM (SELECT DISTINCT r COLLATE UTF8_BINARY FROM " +
+        s"(SELECT DISTINCT r FROM $rtrim))"
+    ).foreach { query =>
+      checkAnswer(sql(query), Row(2))
+    }
+    // The outer DISTINCT groups on the key itself, with the same collation: the inner one is
+    // still removed.
+    val df = sql(s"SELECT count(*) FROM (SELECT DISTINCT r FROM (SELECT DISTINCT r FROM $lcase))")
+    checkAnswer(df, Row(2))
+    assert(df.queryExecution.optimizedPlan.collect { case a: Aggregate => a }.size == 2)
+  }
+
   test("kll_sketch_agg_bigint basic functionality") {
     val df = Seq(1, 2, 3, 4, 5).toDF("value")
 
