@@ -4147,6 +4147,43 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val PUSH_DOWN_KEYED_SHUFFLE_ENABLED =
+    buildConf("spark.sql.execution.pushDownKeyedShuffle.enabled")
+      .internal()
+      .doc("When true, a keyed shuffle that the one-side shuffle of " +
+        s"${V2_BUCKETING_SHUFFLE_ENABLED.key} puts above an operator clustered on the same " +
+        "keys, such as an aggregate or a window, replaces the hash shuffle that feeds that " +
+        "operator during physical preparation, so one shuffle serves both. The operator then " +
+        "runs on the keyed shuffle at its partition count. Its input is then written at that " +
+        "count by every map task and read in a stage AQE does not coalesce, and the keyed " +
+        "partitioner evaluates the layout's expressions per row, so many map tasks, a wide " +
+        "layout or partial aggregation that leaves each key in many tasks can cost more than " +
+        "the removed shuffle. A hash shuffle that the plan reuses elsewhere is kept. In an " +
+        "adaptive plan, removing the stage above the operator, which reports the operator's " +
+        "output size, can cost the join AQE's adaptive broadcast or shuffled hash join " +
+        "conversion, or its empty-output pruning. Requires " +
+        s"${V2_BUCKETING_SHUFFLE_ENABLED.key} to be enabled and " +
+        s"${V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key} to be disabled.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val PUSH_DOWN_KEYED_SHUFFLE_ALLOW_WITH_SUBQUERIES_ENABLED =
+    buildConf("spark.sql.execution.pushDownKeyedShuffle.allowWithSubqueries.enabled")
+      .internal()
+      .doc("When true, allows keyed shuffle push-down in queries containing scalar, IN or " +
+        "dynamic pruning subqueries, including builds injected by runtime Bloom filters. " +
+        "Independent plans can differ, so a rewrite that changes a subquery's exchanges can " +
+        "cost the query the exchange or broadcast reuse it was planned with, and a failed " +
+        "broadcast reuse can remove a pruning filter and scan all partitions. When false, a " +
+        "plan that contains subqueries is left unchanged, as are the plans prepared as its " +
+        "subqueries.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val REPLACE_HASH_WITH_SORT_AGG_ENABLED = buildConf("spark.sql.execution.replaceHashWithSortAgg")
     .internal()
     .doc("Whether to replace hash aggregate node with sort aggregate based on children's ordering")
