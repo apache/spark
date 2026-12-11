@@ -39,3 +39,13 @@ LongAdder), which was released with the following comments:
     Written by Doug Lea with assistance from members of JCP JSR-166
     Expert Group and released to the public domain, as explained at
     http://creativecommons.org/publicdomain/zero/1.0/
+
+
+LDBC Graphalytics
+Copyright 2015 - 2017 Atlarge Research Team,
+operating at Technische Universiteit Delft
+and Vrije Universiteit Amsterdam, the Netherlands.
+
+This product includes test graphs and their expected results from the LDBC Graphalytics
+datasets (https://datasets.ldbcouncil.org/graphalytics/), which are distributed under the
+Apache License, Version 2.0.
