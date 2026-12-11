@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
-import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, FilterExec, InputAdapter, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, FilterExec, InputAdapter, RowDataSourceScanExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
@@ -2086,7 +2086,7 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
-  test("a V1 relation that is not a file source keeps the padding projection under the flag") {
+  test("a V1 TableScan relation is normalized by its scan under the flag, not by a projection") {
     withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
       withTempView("nf") {
         // The schema that TableScanSuite gives the source, whose rows have all these columns.
@@ -2128,11 +2128,14 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
         val relation = analyzed.collectFirst { case r: LogicalRelation => r }
           .getOrElse(fail(s"no relation in:\n$analyzed"))
         assert(!relation.relation.isInstanceOf[HadoopFsRelation], relation)
-        assert(relation.charVarcharReadMode.isEmpty, relation)
-        assert(analyzed.exists {
+        assert(relation.charVarcharReadMode.contains(CharVarcharReadMode.Padding), relation)
+        assert(!analyzed.exists {
           case p: Project => p.projectList.exists(_.exists(_.isInstanceOf[StaticInvoke]))
           case _ => false
         }, analyzed)
+        val scan = df.queryExecution.sparkPlan.collectFirst { case s: RowDataSourceScanExec => s }
+          .getOrElse(fail(s"no row scan in:\n${df.queryExecution.sparkPlan}"))
+        assert(scan.normalization.isDefined, scan)
         checkAnswer(df, Seq(Row("char_1".padTo(18, ' ')), Row("char_2".padTo(18, ' '))))
       }
     }

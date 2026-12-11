@@ -28,9 +28,8 @@ import org.apache.spark.sql.execution.exchange.Exchange
  * NOTE: this rule is designed to be applied right after [[EnsureRequirements]],
  * where all [[ShuffleExchangeExec]] and [[SortExec]] have been added to plan properly.
  *
- * When BUCKETING_ENABLED and AUTO_BUCKETED_SCAN_ENABLED are set to true, go through
- * query plan to check where bucketed table scan is unnecessary, and disable bucketed table
- * scan if:
+ * When AUTO_BUCKETED_SCAN_ENABLED is true, go through the query plan to check where a bucketed
+ * table scan is unnecessary, and disable bucketed table scan if:
  *
  * 1. The sub-plan from root to bucketed table scan, does not contain
  *    [[hasInterestingPartition]] operator.
@@ -146,7 +145,11 @@ object DisableUnnecessaryBucketedScan extends Rule[SparkPlan] {
       case _ => false
     }
 
-    if (!conf.bucketingEnabled || !conf.autoBucketedScanEnabled || !hasBucketedScan) {
+    // `hasBucketedScan` already reflects each scan's own bucketing decision, frozen at planning
+    // (SPARK-60610), so it does not need a separate gate on the live `conf.bucketingEnabled`. A
+    // scan planned with bucketing on and prepared with it off is still bucketed, so the rule runs
+    // on it and can disable it where no operator needs the bucketed layout.
+    if (!conf.autoBucketedScanEnabled || !hasBucketedScan) {
       plan
     } else {
       disableBucketWithInterestingPartition(plan, false, false, true)

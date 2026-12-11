@@ -18,10 +18,14 @@
 package org.apache.spark.sql.graph
 
 import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
 
 object CacheTestUtils {
 
   def numCachedEntries(spark: SparkSession): Int = {
     spark.sharedState.cacheManager.numCachedEntries
   }
+
+  /** The action of a Dataset execution, such as "checkpoint", if the event has one. */
+  def executionName(event: SparkListenerSQLExecutionEnd): Option[String] = event.executionName
 }
