@@ -3324,8 +3324,8 @@ object SQLConf {
       .doc("When true, decide whether to do bucketed scan on input tables based on query plan " +
         "automatically. Do not use bucketed scan if 1. query does not have operators to utilize " +
         "bucketing (e.g. join, group-by, etc), or 2. there's an exchange operator between these " +
-        s"operators and table scan. Note when '${BUCKETING_ENABLED.key}' is set to " +
-        "false, this configuration does not take any effect.")
+        s"operators and table scan. Note this takes effect only where a scan is bucketed, which " +
+        s"requires '${BUCKETING_ENABLED.key}' to be true when the query is planned.")
       .version("3.1.0")
       .booleanConf
       .createWithDefault(true)
