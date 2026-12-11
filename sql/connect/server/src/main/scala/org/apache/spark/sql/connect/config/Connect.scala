@@ -106,6 +106,7 @@ object Connect {
           "requests will be removed.")
       .version("4.0.0")
       .intConf
+      .checkValue(_ >= 0, "The closed sessions tombstones size must be non-negative.")
       .createWithDefaultString("1000")
 
   val CONNECT_SESSION_MANAGER_MAINTENANCE_INTERVAL =
@@ -138,6 +139,7 @@ object Connect {
       .doc("Maximum size of the cache of abandoned executions.")
       .version("3.5.0")
       .intConf
+      .checkValue(_ >= 0, "The abandoned tombstones size must be non-negative.")
       .createWithDefaultString("10000")
 
   val CONNECT_EXECUTE_REATTACHABLE_ENABLED =
@@ -389,6 +391,7 @@ object Connect {
       .version("4.1.0")
       .internal()
       .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "The max in-memory size must be non-negative.")
       // By default, 1/4 of total designated memory (the configured -Xmx).
       .createWithDefault(Runtime.getRuntime.maxMemory() / 4)
 
