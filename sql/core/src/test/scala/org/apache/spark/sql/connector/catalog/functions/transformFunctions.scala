@@ -238,7 +238,8 @@ case class BucketReducer(divisor: Int) extends Reducer[Int, Int] {
 /**
  * A bucket function that reduces from the finer side, by the greatest common divisor of the two
  * bucket counts as `BucketFunction` does, and implements no reducer from the coarser side. A gcd
- * reducer is two-sided: `bucket(12)` and `bucket(8)` both reduce onto `bucket(4)`.
+ * reducer is two-sided when neither count divides the other: `bucket(12)` and `bucket(8)` both
+ * reduce onto `bucket(4)`.
  */
 object UnimplementedDirectionBucketFunction extends ScalarFunction[Int]
     with ReducibleFunction[Int, Int] {

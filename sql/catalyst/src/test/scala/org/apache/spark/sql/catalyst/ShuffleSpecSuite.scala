@@ -118,8 +118,9 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
 
   /**
    * A bucket-like reducible function that reduces from the finer side onto the greatest common
-   * divisor of the two bucket counts, which is a two-sided reduce, and implements no reducer from
-   * the coarser side. Local to the suite for the same reason as `FakeBucket`.
+   * divisor of the two bucket counts, and implements no reducer from the coarser side. That reduce
+   * is two-sided when neither count divides the other, as for 12 and 8. Local to the suite for the
+   * same reason as `FakeBucket`.
    */
   private class FinerSideBucket extends ScalarFunction[java.lang.Long]
       with ReducibleFunction[java.lang.Long, java.lang.Long] {
@@ -201,13 +202,13 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         assert(!spec(left).areKeysCompatible(spec(right), allowReduce = true), s"$left vs $right")
         assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
       }
-      // A one-argument reducer with `null` from the other direction is a one-side reduce.
+      // Positive control for the one-argument overload: `FakeDays` returns `null`.
       val days = TransformExpression(new FakeDays, Seq(a))
       assert(hours.isCompatible(days))
       val (hoursReducer, daysReducer) = hours.pairReducers(days)
       assert(hoursReducer.isDefined && daysReducer.isEmpty)
 
-      // Positive control: a reducer with `null` from the other direction is a one-side reduce.
+      // Positive control for the bucket overload: `FakeBucket(4)` returns `null` onto 8.
       val bucket8Fake = TransformExpression(new FakeBucket, Seq(a), Some(8))
       val bucket4Fake = TransformExpression(new FakeBucket, Seq(a), Some(4))
       assert(bucket8Fake.isCompatible(bucket4Fake))
@@ -215,6 +216,49 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       val (finer, coarser) = bucket8Fake.pairReducers(bucket4Fake)
       assert(finer.isDefined && coarser.isEmpty)
       assert(spec(bucket8Fake).reducersBothWays(spec(bucket4Fake))._1.isDefined)
+    }
+  }
+
+  /**
+   * Two bucket-like functions that share a canonical name, so a pair of them with one bucket count
+   * is the same function to Spark. `HalvingBucket` reduces onto any other function by % 2, which
+   * is two-sided, and `SilentBucket` implements neither `reducer` overload.
+   */
+  private class HalvingBucket extends FakeBucket {
+    override def name(): String = "test.sameBucket"
+    override def reducer(
+        thisNumBuckets: Int,
+        other: ReducibleFunction[_, _],
+        otherNumBuckets: Int): Reducer[java.lang.Long, java.lang.Long] =
+      new Reducer[java.lang.Long, java.lang.Long] {
+        override def reduce(v: java.lang.Long): java.lang.Long = v % 2
+        override def resultType(): DataType = LongType
+      }
+  }
+
+  private class SilentBucket extends FakeNoReducer {
+    override def name(): String = "test.sameBucket"
+  }
+
+  test("SPARK-62858: a same-function pair keeps its keys when one direction implements none") {
+    // `isSameFunction` admits the pair as it stands, and `reducersBothWays` still asks for
+    // reducers. A one-side reduce would pair keys reduced by % 2 with raw keys.
+    val a = $"a".long
+    val halving = TransformExpression(new HalvingBucket, Seq(a), Some(4))
+    val silent = TransformExpression(new SilentBucket, Seq(a), Some(4))
+    def spec(expression: Expression): KeyedShuffleSpec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(expression), Seq(InternalRow(0L), InternalRow(1L))),
+      ClusteredDistribution(Seq(a)))
+    assert(halving.isSameFunction(silent), "test setup: one function to Spark")
+    assert(halving.reducers(silent).isDefined, "test setup: one direction has a reducer")
+    withSQLConf(
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+      Seq((halving, silent), (silent, halving)).foreach { case (left, right) =>
+        assert(left.pairReducers(right) == ((None, None)), s"$left vs $right")
+        assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
+      }
     }
   }
 

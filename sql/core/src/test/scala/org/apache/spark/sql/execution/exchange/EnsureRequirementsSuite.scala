@@ -3616,6 +3616,66 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62858: a same-function pair of two key types fails when its reducer is not used") {
+    // Two functions that share a canonical name and a bucket count, which `isSameFunction` admits
+    // as they stand, with keys of two types. The `BIGINT` side has a reducer that casts its keys
+    // onto the `INT` side's, and the `INT` side implements none back. Spark cannot tell that
+    // reducer from a two-sided one, so it does not reduce, and the key types do not match. This
+    // pins the outcome. Refusing the pair in `isCompatible` instead would let it shuffle, but it
+    // would ask the connector for every same-function pair, which nothing else needs.
+    val castingBucket = new ScalarFunction[Long] with ReducibleFunction[Long, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+      override def resultType(): DataType = LongType
+      override def name(): String = "test.sameNameBucket"
+      override def canonicalName(): String = name()
+      override def produceResult(input: InternalRow): Long =
+        Math.floorMod(input.getLong(1), input.getInt(0).toLong)
+      override def reducer(
+          thisNumBuckets: Int,
+          other: ReducibleFunction[_, _],
+          otherNumBuckets: Int): Reducer[Long, Int] = new Reducer[Long, Int] {
+        override def reduce(bucket: Long): Int = bucket.toInt
+        override def resultType(): DataType = IntegerType
+      }
+    }
+    val silentBucket = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "test.sameNameBucket"
+      override def canonicalName(): String = name()
+      override def produceResult(input: InternalRow): Int =
+        Math.floorMod(input.getLong(1), input.getInt(0))
+    }
+    val a = AttributeReference("a", LongType)()
+    val b = AttributeReference("b", LongType)()
+    val longSide = new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(castingBucket, Seq(a), Some(4))),
+      Seq(InternalRow(0L), InternalRow(1L), InternalRow(2L))))
+    val intSide = new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(silentBucket, Seq(b), Some(4))),
+      Seq(InternalRow(0), InternalRow(1))))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      Seq((longSide, a, "[\"BIGINT\"]", intSide, b, "[\"INT\"]"),
+          (intSide, b, "[\"INT\"]", longSide, a, "[\"BIGINT\"]")).foreach {
+        case (left, leftKey, leftTypes, right, rightKey, rightTypes) =>
+          val smj = SortMergeJoinExec(Seq(leftKey), Seq(rightKey), Inner, None, left, right)
+          checkError(
+            exception = intercept[SparkException](EnsureRequirements.apply(smj)),
+            condition = "STORAGE_PARTITION_JOIN_INCOMPATIBLE_REDUCED_TYPES",
+            parameters = Map(
+              "leftReducers" -> "[]",
+              "leftReducedDataTypes" -> leftTypes,
+              "rightReducers" -> "[]",
+              "rightReducedDataTypes" -> rightTypes))
+      }
+    }
+  }
+
   test("SPARK-59289: a second pass leaves a pairing this rule already made alone") {
     val aL = AttributeReference("aL", IntegerType)()
     val bL = AttributeReference("bL", IntegerType)()

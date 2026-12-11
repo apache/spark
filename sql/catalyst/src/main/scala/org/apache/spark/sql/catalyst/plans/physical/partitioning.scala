@@ -2606,7 +2606,9 @@ case class KeyedShuffleSpec(
    * single pass over the two sides' partition expressions. A pair's reducer lookups
    * (`TransformExpression.pairReducers`) are shared between the two directions: the reverse lookup
    * a direction needs to detect a single-side reduce is exactly the other direction's reducer, so
-   * this materializes each catalog `Reducer` once per direction.
+   * this materializes each catalog `Reducer` once per direction. How the other direction answered
+   * also decides whether there is a reduce at all: a reducer counts only if the other direction
+   * returned a reducer or `null`, not if it implements none.
    * <p>
    * A [[Reducer]] exists for a partition expression of one side if it is 'reducible' on the
    * corresponding partition expression of the other side. If a side's value is returned, there

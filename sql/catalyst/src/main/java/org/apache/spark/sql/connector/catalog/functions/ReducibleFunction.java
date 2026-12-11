@@ -63,7 +63,9 @@ import org.apache.spark.annotation.Evolving;
  * side is reduced. A pair that needs a reducer on each side, such as two bucket counts that
  * reduce onto their greatest common divisor, returns one from each function. A reducer is not
  * used when the other function implements no reducer for the pair, since Spark then cannot tell
- * whether that reducer is one-sided.
+ * whether that reducer is one-sided. So a function and a bucket function that implements only the
+ * bucket overload are never reduced onto each other: such a pair is asked the one-argument
+ * overload, which the bucket function does not implement.
  *
  * @param <I> reducer function input type
  * @param <O> reducer function output type
