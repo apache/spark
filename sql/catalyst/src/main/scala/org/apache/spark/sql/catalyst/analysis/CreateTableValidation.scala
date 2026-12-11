@@ -63,7 +63,7 @@ private[sql] object CreateTableValidation {
     }
 
     create.tableSchema.foreach(f => TypeUtils.failWithIntervalType(f.dataType))
-    TypeUtils.failUnsupportedDataType(create.tableSchema, conf, create.origin)
+    TypeUtils.failUnsupportedDataType(create.tableSchema, conf)
     SchemaUtils.checkIndeterminateCollationInSchema(create.tableSchema)
     create match {
       // The columns of CREATE TABLE AS SELECT come from its query, not from DDL.

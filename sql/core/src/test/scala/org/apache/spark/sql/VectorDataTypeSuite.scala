@@ -33,7 +33,7 @@ import org.apache.spark.sql.types.{ArrayType, FloatType, IntegerType, StructType
 class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryErrorsBase {
   import testImplicits._
 
-  private def checkVectorDisabled(f: => Any, context: ExpectedContext*): Unit = {
+  private def checkVectorDisabled(f: => Any): Unit = {
     checkError(
       exception = intercept[SparkException](f),
       condition = "FEATURE_NOT_ENABLED",
@@ -41,17 +41,14 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
       parameters = Map(
         "featureName" -> "VECTOR data type",
         "configKey" -> SQLConf.VECTOR_TYPE_ENABLED.key,
-        "configValue" -> "true"),
-      queryContext = context.toArray)
+        "configValue" -> "true"))
   }
 
   test("a cast checks a previously constructed VECTOR target, including inside a struct") {
     val vector = VectorDataType(FloatType, 3)
-    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
-        SQLConf.DATA_FRAME_QUERY_CONTEXT_ENABLED.key -> "true") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
       Seq(vector, new StructType().add("v", ArrayType(vector))).foreach { target =>
-        checkVectorDisabled(spark.range(1).select(lit(null).cast(target)).queryExecution.analyzed,
-          ExpectedContext(fragment = "cast", callSitePattern = getCurrentClassCallSitePattern))
+        checkVectorDisabled(spark.range(1).select(lit(null).cast(target)).queryExecution.analyzed)
       }
     }
   }
@@ -92,11 +89,9 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
     }
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
       checkVectorDisabled(CreateTableValidation.validateV2CreateTablePlan(create,
-        spark.sessionState.conf), ExpectedContext(fragment = createSql))
-      checkVectorDisabled(AddColumns(add.table, add.columnsToAdd),
-        ExpectedContext(fragment = column))
-      checkVectorDisabled(ReplaceColumns(replace.table, replace.columnsToAdd),
-        ExpectedContext(fragment = replaceSql))
+        spark.sessionState.conf))
+      checkVectorDisabled(AddColumns(add.table, add.columnsToAdd))
+      checkVectorDisabled(ReplaceColumns(replace.table, replace.columnsToAdd))
     }
   }
 

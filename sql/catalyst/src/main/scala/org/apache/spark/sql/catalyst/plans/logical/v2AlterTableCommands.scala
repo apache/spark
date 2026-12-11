@@ -112,7 +112,7 @@ case class AddColumns(
     columnsToAdd: Seq[QualifiedColType]) extends AlterTableCommand {
   columnsToAdd.foreach { c =>
     TypeUtils.failWithIntervalType(c.dataType)
-    TypeUtils.failUnsupportedDataType(c.dataType, conf, c.origin)
+    TypeUtils.failUnsupportedDataType(c.dataType, conf)
     TypeUtils.checkFileTypeHasQualifier(Seq(c.name -> c.dataType))
   }
 
@@ -146,7 +146,7 @@ case class ReplaceColumns(
     columnsToAdd: Seq[QualifiedColType]) extends AlterTableCommand {
   columnsToAdd.foreach { c =>
     TypeUtils.failWithIntervalType(c.dataType)
-    TypeUtils.failUnsupportedDataType(c.dataType, conf, c.origin)
+    TypeUtils.failUnsupportedDataType(c.dataType, conf)
     TypeUtils.checkFileTypeHasQualifier(Seq(c.name -> c.dataType))
   }
 

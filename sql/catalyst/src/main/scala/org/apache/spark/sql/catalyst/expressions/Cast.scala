@@ -1050,7 +1050,7 @@ case class Cast(
   }
 
   override def checkInputDataTypes(): TypeCheckResult = {
-    TypeUtils.failUnsupportedDataType(dataType, SQLConf.get, origin)
+    TypeUtils.failUnsupportedDataType(dataType, SQLConf.get)
     val canCastFn: (DataType, DataType) => Boolean = evalMode match {
       case EvalMode.LEGACY => Cast.canCast
       case EvalMode.ANSI => Cast.canAnsiCast
