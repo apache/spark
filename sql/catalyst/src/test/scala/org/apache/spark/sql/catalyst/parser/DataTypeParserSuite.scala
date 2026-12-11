@@ -709,13 +709,18 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
   test("VECTOR DDL with a zero or an out-of-range dimension fails with DIMENSION") {
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
       Seq("0", "16385", "99999999999").foreach { dimension =>
+        val declaration = s"VECTOR($dimension, FLOAT)"
+        val ddl = s"STRUCT<first: VECTOR(1, DOUBLE), second: ARRAY<$declaration>>"
+        val start = ddl.indexOf(declaration)
         checkError(
           exception = intercept[SparkIllegalArgumentException] {
-            CatalystSqlParser.parseDataType(s"VECTOR($dimension, FLOAT)")
+            CatalystSqlParser.parseDataType(ddl)
           },
           condition = "INVALID_VECTOR_TYPE.DIMENSION",
           sqlState = "22023",
-          parameters = Map("dimension" -> dimension, "maxDimension" -> "16384"))
+          parameters = Map("dimension" -> dimension, "maxDimension" -> "16384"),
+          context = ExpectedContext(fragment = declaration, start = start,
+            stop = start + declaration.length - 1))
       }
     }
   }
@@ -767,18 +772,16 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("VECTOR DDL reports the feature flag when disabled") {
+  test("the grammar rejects VECTOR declarations when disabled, before checking dimensions") {
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
-      Seq("VECTOR(3, FLOAT)", "ARRAY<VECTOR(3, FLOAT)>", "STRUCT<v: VECTOR(3, FLOAT)>").foreach {
-        ddl =>
-          checkError(
-            exception = intercept[SparkException](DataType.fromDDL(ddl)),
-            condition = "FEATURE_NOT_ENABLED",
-            sqlState = "56038",
-            parameters = Map(
-              "featureName" -> "VECTOR data type",
-              "configKey" -> SQLConf.VECTOR_TYPE_ENABLED.key,
-              "configValue" -> "true"))
+      val declarations = Seq("VECTOR(3, FLOAT)", "VECTOR(0, DOUBLE)", "VECTOR(16385, FLOAT)",
+        "VECTOR(99999999999, FLOAT)", "ARRAY<VECTOR(3, FLOAT)>", "STRUCT<v: VECTOR(3, FLOAT)>")
+      declarations.foreach { ddl =>
+        checkError(
+          exception = intercept[ParseException](DataType.fromDDL(ddl)),
+          condition = "PARSE_SYNTAX_ERROR",
+          sqlState = "42601",
+          parameters = Map("error" -> "'VECTOR'", "hint" -> ""))
       }
     }
   }
@@ -798,7 +801,7 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
           StructType(Seq(
             StructField("vector", IntegerType),
             StructField("v2", ArrayType(FloatType)))))
-        CatalystSqlParser.parsePlan("SELECT vector FROM vector")
+        CatalystSqlParser.parsePlan("SELECT vector, vector(1, col) FROM vector")
       }
     }
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {

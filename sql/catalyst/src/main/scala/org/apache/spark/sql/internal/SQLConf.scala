@@ -899,8 +899,8 @@ object SQLConf {
   val VECTOR_TYPE_ENABLED =
     buildConf("spark.sql.vectorType.enabled")
       .internal()
-      .doc("Enables VECTOR in SQL type declarations, casts, and data source and table schemas. " +
-        "Catalog metadata can be read regardless of this setting.")
+      .doc("Enables VECTOR in SQL type declarations, casts, type conversions, and data source " +
+        "and table schemas. This setting does not affect reading a valid schema from JSON.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

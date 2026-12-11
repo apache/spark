@@ -18,10 +18,14 @@
 package org.apache.spark.sql
 
 import org.apache.spark.SparkException
+import org.apache.spark.sql.api.java.UDF1
+import org.apache.spark.sql.catalyst.analysis.CreateTableValidation
+import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, CreateTable, ReplaceColumns}
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
-import org.apache.spark.sql.functions.lit
+import org.apache.spark.sql.functions.{lit, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ArrayType, FloatType, IntegerType, StructType, VectorDataType}
@@ -29,24 +33,25 @@ import org.apache.spark.sql.types.{ArrayType, FloatType, IntegerType, StructType
 class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryErrorsBase {
   import testImplicits._
 
-  private def checkVectorDisabled(f: => Any): Unit = {
+  private def checkVectorDisabled(f: => Any, context: ExpectedContext*): Unit = {
     checkError(
       exception = intercept[SparkException](f),
       condition = "FEATURE_NOT_ENABLED",
-      sqlState = "56038",
+      sqlState = Some("56038"),
       parameters = Map(
         "featureName" -> "VECTOR data type",
         "configKey" -> SQLConf.VECTOR_TYPE_ENABLED.key,
-        "configValue" -> "true"))
+        "configValue" -> "true"),
+      queryContext = context.toArray)
   }
 
   test("a cast checks a previously constructed VECTOR target, including inside a struct") {
-    val vector = withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
-      VectorDataType(FloatType, 3)
-    }
-    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+    val vector = VectorDataType(FloatType, 3)
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
+        SQLConf.DATA_FRAME_QUERY_CONTEXT_ENABLED.key -> "true") {
       Seq(vector, new StructType().add("v", ArrayType(vector))).foreach { target =>
-        checkVectorDisabled(spark.range(1).select(lit(null).cast(target)).queryExecution.analyzed)
+        checkVectorDisabled(spark.range(1).select(lit(null).cast(target)).queryExecution.analyzed,
+          ExpectedContext(fragment = "cast", callSitePattern = getCurrentClassCallSitePattern))
       }
     }
   }
@@ -59,6 +64,39 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
       withTempDir { path =>
         checkVectorDisabled(spark.read.schema(schema).json(path.getPath).queryExecution.analyzed)
       }
+    }
+  }
+
+  test("an untyped UDF validates its declared VECTOR result when building the converter") {
+    val asVector = udf(new UDF1[java.lang.Long, AnyRef] {
+      override def call(value: java.lang.Long): AnyRef = null
+    }, VectorDataType(FloatType, 4))
+    def projection: DataFrame = spark.range(1).select(asVector($"id"))
+    val analyzed = withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") { projection }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
+        SQLConf.DATA_FRAME_QUERY_CONTEXT_ENABLED.key -> "false") {
+      checkVectorDisabled(projection.queryExecution.analyzed)
+      checkVectorDisabled(analyzed.semanticHash())
+    }
+  }
+
+  test("typed CREATE and ALTER plans validate a nested VECTOR without reparsing the SQL") {
+    val column = "embedding ARRAY<VECTOR(4, DOUBLE)>"
+    val createSql = s"CREATE TABLE points ($column) USING parquet"
+    val replaceSql = s"ALTER TABLE points REPLACE COLUMNS ($column)"
+    val parser = spark.sessionState.sqlParser
+    val (create, add, replace) = withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      (parser.parsePlan(createSql).asInstanceOf[CreateTable],
+        parser.parsePlan(s"ALTER TABLE points ADD COLUMNS ($column)").asInstanceOf[AddColumns],
+        parser.parsePlan(replaceSql).asInstanceOf[ReplaceColumns])
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      checkVectorDisabled(CreateTableValidation.validateV2CreateTablePlan(create,
+        spark.sessionState.conf), ExpectedContext(fragment = createSql))
+      checkVectorDisabled(AddColumns(add.table, add.columnsToAdd),
+        ExpectedContext(fragment = column))
+      checkVectorDisabled(ReplaceColumns(replace.table, replace.columnsToAdd),
+        ExpectedContext(fragment = replaceSql))
     }
   }
 
@@ -114,11 +152,13 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
       }
     }
 
-    test(s"a $shape streaming SQL CAST to VECTOR reports the feature flag while disabled") {
+    test(s"a $shape streaming SQL CAST to VECTOR is a syntax error while disabled") {
       withTempView("stream_input") {
         MemoryStream[Int](spark).toDF().createOrReplaceTempView("stream_input")
         withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
-          checkVectorDisabled(sql(query))
+          val error = intercept[ParseException](sql(query))
+          assert(error.getCondition == "PARSE_SYNTAX_ERROR")
+          assert(error.getSqlState == "42601")
         }
       }
     }

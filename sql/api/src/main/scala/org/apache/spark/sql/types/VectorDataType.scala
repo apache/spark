@@ -39,7 +39,7 @@ case class VectorDataType(elementType: DataType, dimension: Int) extends DataTyp
   if (elementType == null) {
     throw DataTypeErrors.missingVectorCoordinateTypeError()
   }
-  if (dimension < 1 || dimension > VectorDataType.MAX_DIMENSION) {
+  if (!VectorDataType.isValidDimension(dimension)) {
     throw DataTypeErrors.invalidVectorDimensionError(dimension.toString)
   }
   if (!VectorDataType.isSupportedElementType(elementType)) {
@@ -70,6 +70,9 @@ case class VectorDataType(elementType: DataType, dimension: Int) extends DataTyp
 object VectorDataType {
   val MAX_DIMENSION: Int = 16384
   val SUPPORTED_ELEMENT_TYPES: Seq[DataType] = Seq(FloatType, DoubleType)
+
+  private[sql] def isValidDimension(dimension: Int): Boolean =
+    dimension >= 1 && dimension <= MAX_DIMENSION
 
   def isSupportedElementType(elementType: DataType): Boolean =
     SUPPORTED_ELEMENT_TYPES.contains(elementType)

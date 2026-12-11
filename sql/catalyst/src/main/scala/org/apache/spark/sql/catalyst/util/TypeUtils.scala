@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
 import org.apache.spark.sql.catalyst.expressions.{Expression, RowOrdering}
 import org.apache.spark.sql.catalyst.expressions.st.STExpressionUtils.isGeoSpatialType
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.types.{PhysicalDataType, PhysicalNumericType}
 import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
@@ -158,7 +159,13 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
-  def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit = {
+  def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit =
+    failUnsupportedDataType(dataType, conf, CurrentOrigin.get)
+
+  private[sql] def failUnsupportedDataType(
+      dataType: DataType,
+      conf: SQLConf,
+      origin: Origin): Unit = {
     if (!conf.isTimeTypeEnabled && dataType.existsRecursively(_.isInstanceOf[TimeType])) {
       throw QueryCompilationErrors.unsupportedTimeTypeError()
     }
@@ -169,7 +176,7 @@ object TypeUtils extends QueryErrorsBase {
       throw QueryCompilationErrors.unsupportedFileTypeError()
     }
     if (!conf.isVectorTypeEnabled && dataType.existsRecursively(_.isInstanceOf[VectorDataType])) {
-      throw DataTypeErrors.vectorTypeNotEnabledError()
+      throw DataTypeErrors.vectorTypeNotEnabledError(origin)
     }
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
       throw new org.apache.spark.sql.AnalysisException(

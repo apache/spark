@@ -18,7 +18,7 @@ package org.apache.spark.sql.errors
 
 import org.apache.spark.{QueryContext, SparkArithmeticException, SparkException, SparkIllegalArgumentException, SparkNumberFormatException, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.trees.Origin
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.util.QuotingUtils
 import org.apache.spark.sql.catalyst.util.QuotingUtils.toSQLSchema
 import org.apache.spark.sql.internal.SqlApiConf
@@ -325,21 +325,28 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
       cause = null)
   }
 
-  def vectorTypeNotEnabledError(): SparkException = {
+  def vectorTypeNotEnabledError(origin: Origin): SparkException = {
+    val context = origin.getQueryContext
     new SparkException(
       errorClass = "FEATURE_NOT_ENABLED",
       messageParameters = Map(
         "featureName" -> "VECTOR data type",
         "configKey" -> "spark.sql.vectorType.enabled",
         "configValue" -> "true"),
-      cause = null)
+      cause = null,
+      context = context,
+      summary = context.headOption.fold("")(_.summary))
   }
 
   def invalidVectorDimensionError(dimension: String): SparkIllegalArgumentException = {
+    val context = CurrentOrigin.get.getQueryContext
     new SparkIllegalArgumentException(
       errorClass = "INVALID_VECTOR_TYPE.DIMENSION",
       messageParameters =
-        Map("dimension" -> dimension, "maxDimension" -> VectorDataType.MAX_DIMENSION.toString))
+        Map("dimension" -> dimension, "maxDimension" -> VectorDataType.MAX_DIMENSION.toString),
+      context = context,
+      summary = context.headOption.fold("")(_.summary),
+      cause = null)
   }
 
   def missingVectorCoordinateTypeError(): SparkIllegalArgumentException = {

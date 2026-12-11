@@ -26,7 +26,7 @@ import org.antlr.v4.runtime.tree.ParseTree
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
 import org.apache.spark.sql.catalyst.util.CollationFactory
-import org.apache.spark.sql.catalyst.util.SparkParserUtils.{string, withOrigin}
+import org.apache.spark.sql.catalyst.util.SparkParserUtils.{command, string, withOrigin}
 import org.apache.spark.sql.connector.catalog.IdentityColumnSpec
 import org.apache.spark.sql.errors.{DataTypeErrors, DataTypeErrorsBase, QueryParsingErrors}
 import org.apache.spark.sql.internal.SqlApiConf
@@ -571,10 +571,10 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
   }
 
   /**
-   * Create an array, map, struct or vector type.
+   * Create a complex DataType. Arrays, Maps and Structures are supported.
    */
   override def visitComplexDataType(ctx: ComplexDataTypeContext): DataType = withOrigin(ctx) {
-    if (ctx.getChildCount == 1) {
+    if (ctx.LT() == null && ctx.NEQ() == null) {
       throw QueryParsingErrors.nestedTypeMissingElementTypeError(ctx.getText, ctx)
     }
     ctx.complex.getType match {
@@ -584,19 +584,22 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
         MapType(typedVisit(ctx.dataType(0)), typedVisit(ctx.dataType(1)))
       case SqlBaseParser.STRUCT =>
         StructType(Option(ctx.complexColTypeList).toArray.flatMap(visitComplexColTypeList))
-      case SqlBaseParser.VECTOR =>
-        val dimension =
-          try getIntegerValue(ctx.dimension)
-          catch {
-            case _: NumberFormatException =>
-              throw DataTypeErrors.invalidVectorDimensionError(ctx.dimension.getText)
-          }
-        val vector = VectorDataType(typedVisit[DataType](ctx.dataType(0)), dimension)
-        if (!SqlApiConf.get.isVectorTypeEnabled) {
-          throw DataTypeErrors.vectorTypeNotEnabledError()
-        }
-        vector
     }
+  }
+
+  override def visitVectorDataType(ctx: VectorDataTypeContext): DataType = withOrigin(ctx) {
+    def rejectDimension(value: String): Nothing = withOrigin(ctx, Some(command(ctx))) {
+      throw DataTypeErrors.invalidVectorDimensionError(value)
+    }
+
+    val dimension =
+      try getIntegerValue(ctx.dimension)
+      catch {
+        case _: NumberFormatException => rejectDimension(ctx.dimension.getText)
+      }
+    val elementType = typedVisit[DataType](ctx.elementType)
+    if (!VectorDataType.isValidDimension(dimension)) rejectDimension(dimension.toString)
+    VectorDataType(elementType, dimension)
   }
 
   /**
