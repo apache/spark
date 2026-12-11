@@ -342,10 +342,6 @@ class CatalystTranspiler(AbstractTranspiler):
         self._nonnull_params: frozenset = frozenset()
         self._null_guard_emitted: bool = False
 
-    # TODO (SPARK-55218): handle implicit-None return bodies like
-    # ``def f(x): x + x`` -- no return statement means return None;
-    # we should lower to lit(None) and optionally warn since it's
-    # likely a mistake.
     def _convert_branch(self, params: List[str], statements: List[ast.stmt], slot: str) -> Column:
         """Lower a single-statement if-body / if-else block.
 
@@ -1108,6 +1104,18 @@ class CatalystTranspiler(AbstractTranspiler):
                 "functions with more than one top-level statement are not "
                 "supported by the transpiler"
             )
+        # An implicit-None body that cannot raise (`pass`, a docstring, or a bare
+        # constant) returns None in Python, so lower it to a NULL literal. Any other
+        # expression statement (`x + x`, `1 / x`, a call, a name) can raise at runtime,
+        # and lowering it to NULL would swallow that error, so it stays on the Python path.
+        match function_body[0]:
+            case ast.Pass() | ast.Expr(value=ast.Constant()):
+                function_body = [ast.Return(value=None)]
+            case ast.Expr():
+                raise UnsupportedOperationException(
+                    "an expression statement with no `return` can raise at runtime, "
+                    "so the transpiler falls back to interpreted Python"
+                )
         # Refuse variants whose body category does not MATCH the declared
         # return type's category. Two distinct failure modes hide here:
         #

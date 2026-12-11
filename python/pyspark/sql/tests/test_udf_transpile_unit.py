@@ -3094,6 +3094,51 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                         name,
                     )
 
+    def test_udf_transpile_implicit_none_body(self):
+        def pass_body(x):
+            pass
+
+        def doc_body(x):
+            """Does nothing."""
+
+        def const_body(x):
+            1
+
+        with self.sql_conf(_TRANSPILE_ON):
+            for name, func in [("pass", pass_body), ("doc", doc_body), ("const", const_body)]:
+                for rtype in [LongType(), StringType(), BooleanType()]:
+                    with self.subTest(func=name, rtype=rtype):
+                        u = self._transpiled_udf(func, rtype)
+                        df = self.spark.createDataFrame([(1,), (None,)], "a long")
+                        projected = df.select(u("a"))
+                        self.assertEqual(0, self._eval_python_count(projected))
+                        self.assertEqual([None, None], [r[0] for r in projected.collect()])
+
+    def test_udf_transpile_implicit_none_expression_body_falls_back(self):
+        # An expression statement can raise in Python, so lowering it to NULL would
+        # swallow the error. It must stay on the Python path and raise the same error.
+        def add_body(x):
+            x + x
+
+        def div_body(x):
+            1 / x
+
+        with self.sql_conf(_TRANSPILE_ON):
+            for name, func, rows, error in [
+                ("add", add_body, [(None,)], "TypeError"),
+                ("div", div_body, [(0,)], "ZeroDivisionError"),
+            ]:
+                with self.subTest(func=name):
+                    u, reasons = self._fallback_reason(func)
+                    self.assertIn("can raise at runtime", reasons)
+                    with self.assertRaises(Exception) as plain:
+                        func(rows[0][0])
+                    self.assertEqual(error, type(plain.exception).__name__)
+                    df = self.spark.createDataFrame(rows, "a long")
+                    with self.assertRaises(Exception) as ctx:
+                        df.select(u("a")).collect()
+                    self.assertIn(error, str(ctx.exception))
+
 
 if __name__ == "__main__":
     from pyspark.testing import main
