@@ -19,6 +19,7 @@ import io
 import json
 import logging
 import os
+import pickle
 import tempfile
 import unittest
 from dataclasses import dataclass
@@ -63,7 +64,16 @@ from pyspark.sql.datasource import (
 )
 from pyspark.sql.functions import spark_partition_id
 from pyspark.sql.session import SparkSession
-from pyspark.sql.types import DecimalType, IntegerType, Row, StructField, StructType, VariantVal
+from pyspark.sql.types import (
+    DecimalType,
+    FileRef,
+    FileType,
+    IntegerType,
+    Row,
+    StructField,
+    StructType,
+    VariantVal,
+)
 from pyspark.testing import assertDataFrameEqual
 from pyspark.testing.sqlutils import (
     SPARK_HOME,
@@ -78,6 +88,20 @@ from pyspark.util import is_remote_only
 
 
 class PythonDataSourceWorkerUtilsTests(unittest.TestCase):
+    @unittest.skipUnless(have_pyarrow, pyarrow_requirement_message)
+    def test_file_ref_arrow_conversion(self):
+        from pyspark.sql.conversion import ArrowTableToRowsConversion
+        from pyspark.sql.pandas.types import from_arrow_schema
+        from pyspark.sql.worker.plan_data_source_read import RowsToArrowConverter
+
+        ref = FileRef("file:///example.pdf", 2, 4, "application/pdf", "etag")
+        schema = StructType([StructField("file", FileType.external())])
+        converter = RowsToArrowConverter(schema, lambda: "file_ref")
+        batch = converter.convert([(ref,), (None,)])
+        self.assertEqual(from_arrow_schema(batch.schema), schema)
+        to_rows = ArrowTableToRowsConversion._create_converter(schema["file"].dataType)
+        self.assertEqual([to_rows(value) for value in batch.column(0).to_pylist()], [ref, None])
+
     def test_profiler_accumulators_are_created_only_when_profiling_is_enabled(self):
         from pyspark.accumulators import (
             INT_ACCUMULATOR_PARAM,
@@ -1868,6 +1892,59 @@ class BasePythonDataSourceTestsMixin:
                 return TestJsonWriter(self.options)
 
         return TestJsonDataSource
+
+    def test_file_ref_source_and_sink(self):
+        refs = {
+            "external": FileRef("file:///example.pdf", 2, 4, "application/pdf", "etag"),
+            "inline": FileRef(None, None, 4, None, None, b"data"),
+        }
+        file_types = {"external": FileType.external(), "inline": FileType()}
+
+        class FileRefReader(DataSourceReader):
+            def __init__(self, ref):
+                self.ref = ref
+
+            def read(self, partition):
+                yield (self.ref,)
+                yield (None,)
+
+        class FileRefWriter(DataSourceWriter):
+            def __init__(self, path):
+                self.path = path
+
+            def write(self, iterator):
+                from pyspark import TaskContext
+
+                partition_id = TaskContext.get().partitionId()
+                with open(os.path.join(self.path, f"{partition_id}.pkl"), "wb") as output:
+                    pickle.dump(list(iterator), output)
+                return WriterCommitMessage()
+
+        class FileRefSource(DataSource):
+            @classmethod
+            def name(cls):
+                return "file_ref_source"
+
+            def schema(self):
+                return StructType([StructField("file", file_types[self.options["kind"]])])
+
+            def reader(self, schema):
+                return FileRefReader(refs[self.options["kind"]])
+
+            def writer(self, schema, overwrite):
+                return FileRefWriter(self.options["path"])
+
+        self.spark.dataSource.register(FileRefSource)
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+            for kind, ref in refs.items():
+                with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                    frame = self.spark.read.format("file_ref_source").option("kind", kind).load()
+                    expected = [Row(file=ref), Row(file=None)]
+                    self.assertEqual(frame.schema["file"].dataType, file_types[kind])
+                    self.assertEqual(frame.collect(), expected)
+                    frame.coalesce(1).write.format("file_ref_source").mode("append").save(directory)
+                    with open(os.path.join(directory, "0.pkl"), "rb") as output:
+                        self.assertEqual(pickle.load(output), expected)
 
     def test_custom_json_data_source_read(self):
         data_source = self._get_test_json_data_source()
