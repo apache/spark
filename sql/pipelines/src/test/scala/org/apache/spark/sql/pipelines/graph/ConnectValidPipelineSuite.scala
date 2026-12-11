@@ -71,7 +71,7 @@ class ConnectValidPipelineSuite extends PipelineTest with SharedSparkSession {
     )
   }
 
-  test("Materialized view reading a streaming table with a batch read is valid") {
+  test("SPARK-62025: Materialized view reading a streaming table with a batch read is valid") {
     val session = spark
     import session.implicits._
 

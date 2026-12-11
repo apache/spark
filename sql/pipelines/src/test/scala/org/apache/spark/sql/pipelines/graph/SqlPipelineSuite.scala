@@ -306,7 +306,7 @@ class SqlPipelineSuite extends PipelineTest with SharedSparkSession {
     }
   }
 
-  test("Streaming read of a materialized view in the same pipeline fails validation") {
+  test("SPARK-62025: STREAM of a materialized view in the same pipeline fails validation") {
     val unresolvedDataflowGraph = unresolvedDataflowGraphFromSql(
       sqlText =
         """
