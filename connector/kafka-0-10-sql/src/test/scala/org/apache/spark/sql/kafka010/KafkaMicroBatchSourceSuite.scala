@@ -2953,4 +2953,43 @@ class KafkaSourceStressSuite extends KafkaSourceTest {
       },
       iterations = 50)
   }
+
+  test("SPARK-62681:trigger.AvailableNow should process remaining " +
+    "offsets below minOffsetsPerTrigger") {
+    val topic = newTopic()
+    testUtils.createTopic(topic, partitions = 1)
+
+    // 13 records: the final batch will contain only 1 record.
+    testUtils.sendMessages(topic, (0 until 13).map(_.toString).toArray, Some(0))
+
+    val reader = spark
+      .readStream
+      .format("kafka")
+      .option("kafka.bootstrap.servers", testUtils.brokerAddress)
+      .option("kafka.metadata.max.age.ms", "1")
+      .option("subscribe", topic)
+      .option("startingOffsets", "earliest")
+      .option("minOffsetsPerTrigger", 2)
+      .option("maxOffsetsPerTrigger", 4)
+      .load()
+
+    val batchSizes = scala.collection.mutable.ArrayBuffer.empty[Long]
+
+    val query = reader.writeStream
+      .foreachBatch { (batch: Dataset[Row], _: Long) =>
+        batchSizes += batch.count()
+        ()
+      }
+      .trigger(Trigger.AvailableNow)
+      .start()
+
+    try {
+      assert(query.awaitTermination(streamingTimeout.toMillis))
+    } finally {
+      query.stop()
+    }
+
+    assert(batchSizes.toSeq === Seq(4L, 4L, 4L, 1L))
+    assert(batchSizes.sum === 13L)
+  }
 }
