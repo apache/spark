@@ -161,8 +161,9 @@ class SparkConnectSessionManagerSuite extends SharedSparkSession with BeforeAndA
       val e = intercept[IllegalArgumentException] {
         new SparkConnectSessionManager()
       }
-      assert(e.getMessage ===
-        s"'-1' in $key is invalid. The closed sessions tombstones size must be non-negative.")
+      assert(
+        e.getMessage ===
+          s"'-1' in $key is invalid. The closed sessions tombstones size must be non-negative.")
       // Zero, which keeps no tombstones, is still allowed.
       SparkEnv.get.conf.set(key, "0")
       assert(new SparkConnectSessionManager().listClosedSessions.isEmpty)

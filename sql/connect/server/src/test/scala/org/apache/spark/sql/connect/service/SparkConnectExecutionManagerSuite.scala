@@ -32,8 +32,9 @@ class SparkConnectExecutionManagerSuite extends SharedSparkSession {
       val e = intercept[IllegalArgumentException] {
         new SparkConnectExecutionManager()
       }
-      assert(e.getMessage ===
-        s"'-1' in $key is invalid. The abandoned tombstones size must be non-negative.")
+      assert(
+        e.getMessage ===
+          s"'-1' in $key is invalid. The abandoned tombstones size must be non-negative.")
       // Zero, which keeps no tombstones, is still allowed.
       SparkEnv.get.conf.set(key, "0")
       assert(new SparkConnectExecutionManager().listAbandonedExecutions.isEmpty)
