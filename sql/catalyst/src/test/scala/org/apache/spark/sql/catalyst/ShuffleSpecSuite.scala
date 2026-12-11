@@ -221,8 +221,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
 
   /**
    * Two bucket-like functions that share a canonical name, so a pair of them with one bucket count
-   * is the same function to Spark. `HalvingBucket` reduces onto any other function by % 2, which
-   * is two-sided, and `SilentBucket` implements neither `reducer` overload.
+   * is the same function to Spark. `HalvingBucket` reduces onto any other bucket function by % 2,
+   * which is two-sided, and `SilentBucket` implements neither `reducer` overload.
    */
   private class HalvingBucket extends FakeBucket {
     override def name(): String = "test.sameBucket"
