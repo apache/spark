@@ -164,13 +164,13 @@ case class UnionLoopExec(
         } else {
           (df, 1.toLong)
         }
-      // Convert a level when `With` is the only blocker and its projection can run locally. A
-      // `With` in a conditional branch stays in the plan even outside any higher-order function,
-      // so a level holding one converts only within the row limit, as `case _` would collect it.
+      // Fold an already-local projection when `With` is the only blocker and the projection can
+      // run on the driver. A `With` in a conditional branch stays in the plan even outside a
+      // higher-order function, so keep the row limit for those projections.
       case Project(projectList, l: LocalRelation)
-          if localRelationLimit != 0 && projectList.exists(hasUnevaluableExpr) &&
+          if projectList.exists(hasUnevaluableExpr) &&
             !projectList.exists(e => hasUnevaluableExprBesidesWith(e) || requiresTaskContext(e)) &&
-            (l.data.length <= localRelationLimit ||
+            ((localRelationLimit > 0 && l.data.length <= localRelationLimit) ||
               !projectList.exists(hasWithInConditionalBranch)) =>
         val freshProjectList = projectList.map(
           _.freshCopyIfContainsStatefulExpression().asInstanceOf[NamedExpression])
@@ -178,6 +178,15 @@ case class UnionLoopExec(
         projection.initialize(0)
         val local = l.copy(output = freshProjectList.map(_.toAttribute),
           data = l.data.map(projection(_).copy()))
+        (Dataset.ofRows(session, local), local.data.length.toLong)
+      case Project(projectList, l: LocalRelation)
+          if localRelationLimit != 0 && l.data.length <= localRelationLimit &&
+            projectList.exists(hasUnevaluableExpr) &&
+            !projectList.exists(hasUnevaluableExprBesidesWith) &&
+            projectList.exists(requiresTaskContext) =>
+        // The projection preserves the row count. Collect its task results in one action.
+        val local = LocalRelation.fromExternalRows(df.logicalPlan.output,
+          df.collect().toIndexedSeq)
         (Dataset.ofRows(session, local), local.data.length.toLong)
       case _ =>
         val materializedDF = df.repartition()

@@ -387,13 +387,15 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
    * through its magic method, is not `expensive`. A kept definition is `Unevaluable`, which stops
    * `EliminateOuterJoin`, `canEvaluateWithinJoin` and `ConvertToLocalRelation` from rewriting plans
    * that hold one. A substituted one is evaluated at each reference reached, and the copies
-   * compound where `With`s nest. Purity is asked only through `deterministic`, as in
-   * `canSubstitute`, so an `aes_encrypt` with no IV is duplicated too.
+   * compound where `With`s nest. Keep AES encryption memoized because it can generate a random
+   * IV despite being marked deterministic.
    */
   private def isCheapToDuplicate(e: Expression): Boolean =
     e.deterministic && !e.expensive && !e.exists {
       case _: UserDefinedExpression => true
-      case i: StaticInvoke => i.scalarFunction.isDefined
+      case i: StaticInvoke =>
+        i.scalarFunction.isDefined ||
+          (i.staticObject == classOf[ExpressionImplUtils] && i.functionName == "aesEncrypt")
       case Invoke(Literal(_: ScalarFunction[_], _), _, _, _, _, _, _, _) => true
       case _ => false
     }

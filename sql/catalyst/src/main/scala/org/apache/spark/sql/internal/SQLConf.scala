@@ -7995,8 +7995,9 @@ object SQLConf {
   val CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION =
     buildConf("spark.sql.cteRecursionAnchorRowsLimitToConvertToLocalRelation")
       .internal()
-      .doc("Maximum number of rows that the anchor in a recursive CTE can return for it to be" +
-        "converted to a localRelation.")
+      .doc("Maximum number of rows to collect into a local relation for a recursive CTE level. " +
+        "A value of 0 disables collection of nonempty levels. Eligible projections over an " +
+        "existing local relation can still be folded.")
       .version("4.1.0")
       .intConf
       .createWithDefault(100)

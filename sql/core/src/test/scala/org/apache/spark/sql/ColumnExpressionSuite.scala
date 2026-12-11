@@ -1161,6 +1161,14 @@ class ColumnExpressionSuite extends SharedSparkSession {
           spark.sql("SELECT size(filter(transform(sequence(1, 200), " +
             "x -> nullif(rand(5) > 0.5, true)), v -> v)) FROM range(1)"),
           Row(0))
+        // GCM generates an IV on each call. NULLIF must compare and return the same bit.
+        val firstByte = "substring(hex(aes_encrypt(cast(id as string), 'abcdefghijklmnop')), 1, 2)"
+        val bit = s"getbit(cast(conv($firstByte, 16, 10) as int), 0)"
+        checkAnswer(
+          spark.sql(
+            s"""SELECT size(filter(transform(sequence(1, 200), x -> nullif($bit, 0)), v -> v = 0))
+               |FROM range(3)""".stripMargin),
+          Seq.fill(3)(Row(0)))
         withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
           val df = Seq((Seq.empty[Int], 4, 0), (Seq(1, 2), 4, 2)).toDF("arr", "a", "b")
           checkAnswer(
@@ -1256,9 +1264,7 @@ class ColumnExpressionSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62323: a recursive CTE level that holds a With converts to a local relation") {
-    // `ConvertToLocalRelation` refuses a level's projection that holds a `With`, and
-    // `UnionLoopExec` converts it instead, so the query runs as many jobs as without NULLIF.
+  test("SPARK-62323: job counts for recursive CTE levels with a retained With") {
     def jobsAndRows(
         step: String,
         anchor: String = "SELECT 1, array(1, 2, 3)"): (Int, Seq[Row]) = {
@@ -1294,8 +1300,21 @@ class ColumnExpressionSuite extends SharedSparkSession {
       assert(rows.last == Row(5, Seq(5, 6, 7)))
       assert(jobs == plainJobs, s"$jobs jobs with NULLIF, $plainJobs without")
 
-      // Three rows exceed a limit of 2, and each level of the lambda step still converts, as a
-      // plain projection does. A limit of 0 turns the conversion off.
+      withUserDefinedFunction("counted_task_inc" -> true) {
+        val calls = sparkContext.longAccumulator("recursive UDF calls")
+        spark.udf.register("counted_task_inc", (i: Int) => {
+          require(TaskContext.get() != null)
+          calls.add(1L)
+          i + 1
+        })
+        val (udfJobs, udfRows) = jobsAndRows("nullif(counted_task_inc(x), 0)")
+        assert(udfRows == plainRows)
+        // Four recursive levels each evaluate the UDF once for each of the three elements.
+        assert(calls.value == 12L, s"$udfJobs jobs with the UDF")
+        assert(udfJobs <= plainJobs + 4, s"$udfJobs jobs with the UDF, $plainJobs for x + 1")
+      }
+
+      // An eligible projection over an existing local relation folds even above the row limit.
       val anchor = "SELECT * FROM VALUES (1, array(1, 2)), (1, array(2, 3)), (1, array(3, 4))"
       val limit = SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key
       val (anchorPlainJobs, anchorPlainRows) = jobsAndRows("x + 1", anchor)
@@ -1307,29 +1326,49 @@ class ColumnExpressionSuite extends SharedSparkSession {
       assert(aboveRows.length == anchorPlainRows.length)
       assert(aboveJobs == anchorPlainJobs,
         s"$aboveJobs jobs above the row limit, $anchorPlainJobs for a plain step")
-      val (offJobs, offRows) = withSQLConf(limit -> "0") {
+      val (zeroJobs, zeroRows) = withSQLConf(limit -> "0") {
         jobsAndRows(step, anchor)
       }
-      assert(offRows.toSet == anchorPlainRows.toSet)
-      assert(offRows.length == anchorPlainRows.length)
-      assert(offJobs > anchorPlainJobs,
-        s"$offJobs jobs with the limit 0, $anchorPlainJobs for a plain step")
+      assert(zeroRows.toSet == anchorPlainRows.toSet)
+      assert(zeroRows.length == anchorPlainRows.length)
+      assert(zeroJobs == anchorPlainJobs,
+        s"$zeroJobs jobs with the limit 0, $anchorPlainJobs for a plain step")
+
+      // A retained With in an always-evaluated IF predicate can fold above the row limit.
+      val (predicateJobs, predicateRows) = withSQLConf(limit -> "2") {
+        jobsAndRows(s"IF($step > 0, x + 1, x)", anchor)
+      }
+      assert(predicateRows.toSet == anchorPlainRows.toSet)
+      assert(predicateRows.length == anchorPlainRows.length)
+      assert(predicateJobs == anchorPlainJobs,
+        s"$predicateJobs jobs with a With in the predicate, $anchorPlainJobs for a plain step")
+
+      // A partition-dependent definition still runs in a task, even within the row limit.
+      val (partitionJobs, partitionRows) =
+        jobsAndRows("nullif(x + spark_partition_id(), 0)", anchor)
+      assert(partitionRows.length == anchorPlainRows.length)
+      assert(partitionJobs > anchorPlainJobs,
+        s"$partitionJobs jobs for spark_partition_id, $anchorPlainJobs for a plain step")
 
       // A `With` in a conditional branch stays in the plan even outside any higher-order
       // function, so a level holding one, here in a lambda, converts only within the row limit.
       val conditionalStep = s"CASE WHEN x > 0 THEN $step END"
-      val (withinJobs, withinRows) = jobsAndRows(conditionalStep, anchor)
-      assert(withinRows.toSet == anchorPlainRows.toSet)
-      assert(withinRows.length == anchorPlainRows.length)
-      assert(withinJobs == anchorPlainJobs,
-        s"$withinJobs jobs within the row limit, $anchorPlainJobs for a plain step")
-      val (beyondJobs, beyondRows) = withSQLConf(limit -> "2") {
+      val (atLimitJobs, atLimitRows) = withSQLConf(limit -> "3") {
         jobsAndRows(conditionalStep, anchor)
       }
-      assert(beyondRows.toSet == anchorPlainRows.toSet)
-      assert(beyondRows.length == anchorPlainRows.length)
-      assert(beyondJobs > anchorPlainJobs,
-        s"$beyondJobs jobs above the row limit, $anchorPlainJobs for a plain step")
+      assert(atLimitRows.toSet == anchorPlainRows.toSet)
+      assert(atLimitRows.length == anchorPlainRows.length)
+      assert(atLimitJobs == anchorPlainJobs,
+        s"$atLimitJobs jobs at the row limit, $anchorPlainJobs for a plain step")
+      Seq("2", "0").foreach { rowLimit =>
+        val (beyondJobs, beyondRows) = withSQLConf(limit -> rowLimit) {
+          jobsAndRows(conditionalStep, anchor)
+        }
+        assert(beyondRows.toSet == anchorPlainRows.toSet)
+        assert(beyondRows.length == anchorPlainRows.length)
+        assert(beyondJobs > anchorPlainJobs,
+          s"$beyondJobs jobs at limit $rowLimit, $anchorPlainJobs for a plain step")
+      }
     }
   }
 
