@@ -92,14 +92,16 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       }
   }
 
-  test("the correctness check conf does not turn the rejection into a warning") {
+  test("the removed correctness check conf cannot turn the rejection into a warning") {
     val (leftInput, _, joined) = joinWithoutRightWatermark()
-    withSQLConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled" -> "false") {
-      testStream(joined)(
-        AddData(leftInput, (1, 5)),
-        StartStream(),
-        expectRejection(leftStateUnbounded))
+    // Spark 5.0 removed the conf (SPARK-62617), so it can no longer be set to false.
+    intercept[AnalysisException] {
+      withSQLConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled" -> "false") {}
     }
+    testStream(joined)(
+      AddData(leftInput, (1, 5)),
+      StartStream(),
+      expectRejection(leftStateUnbounded))
   }
 
   private val legacyConf = SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key

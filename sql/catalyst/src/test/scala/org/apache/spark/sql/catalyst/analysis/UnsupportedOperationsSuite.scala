@@ -22,8 +22,6 @@ import java.util.Locale
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.logging.log4j.Level
-
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.dsl.expressions._
@@ -1085,14 +1083,16 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       }
     }
 
-    test("watermark direction check fails with the correctness check disabled") {
+    test("watermark direction check cannot be turned off by the removed correctness conf") {
       val plan = new TestStreamingRelation(Seq(leftKey, lt)).join(
         new TestStreamingRelation(Seq(rightKey, rightTime)), joinType = LeftOuter,
         condition = Some(leftKey === rightKey && lt === rightTime))
-      withSQLConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled" -> "false") {
-        intercept[AnalysisException] {
-          UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(plan)
-        }
+      // Spark 5.0 removed the conf (SPARK-62617), so it can no longer be set to false.
+      intercept[AnalysisException] {
+        withSQLConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled" -> "false") {}
+      }
+      intercept[AnalysisException] {
+        UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(plan)
       }
     }
 
@@ -1197,25 +1197,30 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     outputMode = Update,
     expectedMsgs = Seq("flatMapGroupsWithState in append mode is not supported with Update"))
 
-  test("Global watermark limit - the retired config does not skip the check") {
+  test("Global watermark limit - the removed config cannot skip the check") {
     val key = "spark.sql.streaming.statefulOperator.checkCorrectness.enabled"
-    val plan = Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation))
-    val logAppender = new LogAppender("retired config")
-    withLogAppender(logAppender) {
-      withSQLConf(key -> "false") {
-        val e = intercept[AnalysisException] {
-          UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit(
-            wrapInStreaming(plan), Update)
-        }
-        assert(e.message.contains("Detected chained stateful operators that can return wrong"))
-      }
+    val conf = new SQLConf
+    // The old default is accepted and has no effect.
+    conf.setConfString(key, "true")
+    val e = intercept[AnalysisException] {
+      conf.setConfString(key, "false")
     }
-    assert(logAppender.loggingEvents.exists { event =>
-      event.getLevel == Level.WARN &&
-        event.getMessage.getFormattedMessage.contains(s"The SQL config '$key' has been " +
-          "deprecated in Spark v4.5") &&
-        event.getMessage.getFormattedMessage.contains("setting it to false no longer skips")
-    })
+    checkError(
+      exception = e,
+      condition = "_LEGACY_ERROR_TEMP_1226",
+      parameters = Map(
+        "configName" -> key,
+        "version" -> "5.0.0",
+        "comment" -> SQLConf.removedSQLConfigs(key).comment))
+    val plan = Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation))
+    withSQLConf(key -> "true") {
+      val rejection = intercept[AnalysisException] {
+        UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit(
+          wrapInStreaming(plan), Update)
+      }
+      assert(rejection.message.contains(
+        "Detected chained stateful operators that can return wrong"))
+    }
   }
 
   assertPassOnGlobalWatermarkLimit(

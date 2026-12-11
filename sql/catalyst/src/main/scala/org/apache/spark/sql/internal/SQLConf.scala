@@ -10541,13 +10541,7 @@ object SQLConf {
       DeprecatedConfig(SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key, "4.1",
         s"Use '${CONNECT_SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key}' instead."),
       DeprecatedConfig(XML_VARIANT_RESPECT_INFER_SCHEMA.key, "4.4",
-        "Use the 'variantPrimitivesAsString' XML option instead."),
-      DeprecatedConfig("spark.sql.streaming.statefulOperator.checkCorrectness.enabled", "4.5",
-        "It is retired (SPARK-62617) and is ignored: setting it to false no longer skips the " +
-          "correctness check for chained stateful operators. Spark always fails a streaming " +
-          "query that the check rejects, because such a query can return wrong results, " +
-          "unless all streaming unsupported-operation checks are turned off with " +
-          s"${UNSUPPORTED_OPERATION_CHECK_ENABLED.key}.")
+        "Use the 'variantPrimitivesAsString' XML option instead.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)
@@ -10621,7 +10615,14 @@ object SQLConf {
         s"Use '${AVRO_REBASE_MODE_IN_WRITE.key}' instead."),
       RemovedConfig("spark.sql.legacy.avro.datetimeRebaseModeInRead", "4.0.0",
         LegacyBehaviorPolicy.CORRECTED.toString,
-        s"Use '${AVRO_REBASE_MODE_IN_READ.key}' instead.")
+        s"Use '${AVRO_REBASE_MODE_IN_READ.key}' instead."),
+      RemovedConfig("spark.sql.streaming.statefulOperator.checkCorrectness.enabled", "5.0.0",
+        "true",
+        "It was deprecated in Spark 4.5 (SPARK-62866). Spark always fails a streaming query " +
+          "that the correctness check for chained stateful operators rejects, because such a " +
+          "query can return wrong results, unless all streaming unsupported-operation checks " +
+          s"are turned off with ${UNSUPPORTED_OPERATION_CHECK_ENABLED.key}. See the Structured " +
+          "Streaming migration guide for how to change such a query.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)

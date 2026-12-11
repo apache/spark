@@ -162,8 +162,9 @@ object UnsupportedOperationChecker extends Logging {
    * mode. Such a query always fails, unless all streaming unsupported-operation checks are
    * turned off with `spark.sql.streaming.unsupportedOperationCheck`.
    *
-   * The retired config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` used to
-   * turn this check into a warning. Do not reintroduce a way to skip this check.
+   * The config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled`, deprecated in
+   * Spark 4.5 and removed in Spark 5.0, used to turn this check into a warning. Do not
+   * reintroduce a way to skip this check.
    */
   def checkStreamingQueryGlobalWatermarkLimit(plan: LogicalPlan, outputMode: OutputMode): Unit = {
     plan.foreach { subPlan =>
