@@ -2100,6 +2100,82 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
     }
   }
 
+  for {
+    adaptiveEnabled <- Seq(false, true)
+    cachedLogicalPlan <- Seq(false, true)
+  } {
+    test(s"all nested cache branches register scans: adaptive=$adaptiveEnabled, " +
+        s"cachedLogicalPlan=$cachedLogicalPlan") {
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptiveEnabled.toString) {
+        val otherTable = "cat.ns.other"
+        withTable(otherTable) {
+          createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+            """{ "pk": 1, "salary": 100, "dep": "hr" }
+              |{ "pk": 2, "salary": 200, "dep": "software" }
+              |""".stripMargin)
+          sql(s"CREATE TABLE $otherTable (pk INT, salary INT, dep STRING) USING foo")
+          sql(s"INSERT INTO $otherTable VALUES (3, 300, 'hr'), (4, 400, 'software')")
+
+          val cacheManager = spark.sharedState.cacheManager
+          val bases = Seq(
+            spark.table(tableNameAsString).where("salary < 250").cache(),
+            spark.table(otherTable).where("salary < 450").cache())
+          try {
+            bases.foreach(_.count())
+            val expectedScans = bases.flatMap { base =>
+              val entry = cacheManager.lookupCachedData(base).get
+              collectWithSubqueries(entry.cachedRepresentation.cachedPlan) {
+                case scan: BatchScanExec => scan.scan
+              }
+            }
+            assert(expectedScans.size == 2)
+            assert(!(expectedScans.head eq expectedScans.last))
+
+            val branches = bases.map { base =>
+              val input = if (cachedLogicalPlan) {
+                Dataset.ofRows(spark, base.queryExecution.withCachedData)
+              } else {
+                base
+              }
+              val middle = input.selectExpr("pk", "salary + 10 AS salary", "dep")
+                .repartition(2).cache()
+              middle.count()
+              val middlePlan = cacheManager.lookupCachedData(middle).get
+                .cachedRepresentation.cachedPlan
+              assert(middlePlan.isInstanceOf[AdaptiveSparkPlanExec] == adaptiveEnabled)
+              middle
+            }
+            val source = branches.head.where("pk = 1")
+              .union(branches.last.where("pk = 3")).cache()
+            checkAnswer(source, Seq(Row(1, 110, "hr"), Row(3, 310, "hr")))
+            val sourceEntry = cacheManager.lookupCachedData(source).get
+            val nestedScans = collectWithSubqueries(sourceEntry.cachedRepresentation.cachedPlan) {
+              case scan: InMemoryTableScanExec => scan
+            }
+            assert(nestedScans.size == 2)
+            assert(!(nestedScans.head.relation.cachedPlan eq nestedScans.last.relation.cachedPlan))
+
+            val info = TransactionInfoImpl(s"cache-branches-$adaptiveEnabled-$cachedLogicalPlan")
+            val txn = catalog.beginTransaction(info).asInstanceOf[Txn]
+            try {
+              txn.catalog.loadTable(ident)
+              txn.catalog.loadTable(Identifier.of(Array("ns"), "other"))
+              val substituted = cacheManager.useCachedData(sourceEntry.plan, txn)
+              val cached = substituted.collectFirst { case relation: InMemoryRelation => relation }
+              assert(cached.exists(_.cacheBuilder eq sourceEntry.cachedRepresentation.cacheBuilder))
+              assert(txn.registeredScans.toSeq == Seq(expectedScans))
+            } finally {
+              txn.abort()
+              txn.close()
+            }
+          } finally {
+            spark.catalog.clearCache()
+          }
+        }
+      }
+    }
+  }
+
   test("registerScans receives only scans for the transaction's catalog") {
     withSQLConf("spark.sql.catalog.cat2" ->
         classOf[InMemoryRowLevelOperationTableCatalog].getName) {
