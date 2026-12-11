@@ -3521,6 +3521,12 @@
     ],
     "sqlState" : "42711"
   },
+  "GRAPH_RESERVED_NEW_COLUMN_NAME" : {
+    "message" : [
+      "<operation> cannot add the column <columnName>, because it uses this name for an internal column. Rename the column. Reserved names: <reservedNames>."
+    ],
+    "sqlState" : "42711"
+  },
   "GRAPH_UNSUPPORTED_ID_TYPE" : {
     "message" : [
       "The column <columnName> of the <dataFrameKind> DataFrame has the unsupported type <columnType>. Vertex IDs must have one of the types: <supportedTypes>."
@@ -9026,6 +9032,29 @@
       "Revert the changes to the join or start the query with a new checkpoint."
     ],
     "sqlState" : "XXKST"
+  },
+  "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE" : {
+    "message" : [
+      "Stream-stream <joinType> join between two streaming DataFrame/Datasets is not supported without a watermark on the <otherSide> input that bounds the state of the <stateSide> input."
+    ],
+    "subClass" : {
+      "EQUALITY_KEY" : {
+        "message" : [
+          "The join evicts the state by the equality <equality>, whose <otherSide> side shifts the <otherSide> input's event-time column backward. A later row of the <otherSide> input that is not late can then match a <stateSide> row that the join already evicted. To fix the query, move the shift to the <stateSide> side of the equality, for example `a + INTERVAL 10 SECONDS = b` instead of `a = b - INTERVAL 10 SECONDS`."
+        ]
+      },
+      "NO_EVICTION" : {
+        "message" : [
+          "No range condition bounds the <stateSide> input by the <otherSide> input's watermark, so the join never evicts the <stateSide> input's state, and its unmatched rows are never output. To fix the query, add a range condition that bounds the <stateSide> input's event-time column from below by the <otherSide> input's event-time column, or an equality on the <otherSide> input's event-time column."
+        ]
+      },
+      "OTHER_INPUT_WITHOUT_WATERMARK" : {
+        "message" : [
+          "The <otherSide> input has no watermark, so its later rows are never late. With an equality on a watermarked column, such a row can match a <stateSide> row that the join already evicted; without one, the join never evicts the <stateSide> input's state, and its unmatched rows are never output. To fix the query, define a watermark on the <otherSide> input's event-time column, and add an equality on that column or a range condition that bounds the <stateSide> input by it."
+        ]
+      }
+    },
+    "sqlState" : "0A000"
   },
   "STRUCT_ARRAY_LENGTH_MISMATCH" : {
     "message" : [

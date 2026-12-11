@@ -41,7 +41,7 @@ import org.apache.spark.sql.errors.DataTypeErrors.toSQLType
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, MapType, MetadataBuilder, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -199,7 +199,9 @@ case class AppendData(
     isByName: Boolean,
     withSchemaEvolution: Boolean,
     write: Option[Write] = None,
-    analyzedQuery: Option[LogicalPlan] = None) extends V2WriteCommand with TransactionalWrite {
+    analyzedQuery: Option[LogicalPlan] = None,
+    override val output: Seq[Attribute] = V2CommandOutputs.insertOutput)
+  extends V2WriteCommand with TransactionalWrite {
   override val writePrivileges: Set[TableWritePrivilege] = Set(TableWritePrivilege.INSERT)
   override def withNewQuery(newQuery: LogicalPlan): AppendData = copy(query = newQuery)
   override def withNewTable(newTable: NamedRelation): AppendData = copy(table = newTable)
@@ -244,8 +246,10 @@ object AppendData {
 case class InsertOnlyMerge(
     table: NamedRelation,
     query: LogicalPlan,
+    override val output: Seq[Attribute],
     write: Option[Write] = None,
-    analyzedQuery: Option[LogicalPlan] = None) extends V2WriteCommand with TransactionalWrite {
+    analyzedQuery: Option[LogicalPlan] = None)
+  extends V2WriteCommand with TransactionalWrite {
   override val isByName: Boolean = false
   override val withSchemaEvolution: Boolean = false
   override val writePrivileges: Set[TableWritePrivilege] = Set(TableWritePrivilege.INSERT)
@@ -267,7 +271,9 @@ case class OverwriteByExpression(
     isByName: Boolean,
     withSchemaEvolution: Boolean,
     write: Option[Write] = None,
-    analyzedQuery: Option[LogicalPlan] = None) extends V2WriteCommand with TransactionalWrite {
+    analyzedQuery: Option[LogicalPlan] = None,
+    override val output: Seq[Attribute] = V2CommandOutputs.insertOutput)
+  extends V2WriteCommand with TransactionalWrite {
   override val writePrivileges: Set[TableWritePrivilege] =
     Set(TableWritePrivilege.INSERT, TableWritePrivilege.DELETE)
   override lazy val resolved: Boolean = {
@@ -327,7 +333,9 @@ case class OverwritePartitionsDynamic(
     writeOptions: Map[String, String],
     isByName: Boolean,
     withSchemaEvolution: Boolean,
-    write: Option[Write] = None) extends V2WriteCommand with TransactionalWrite {
+    write: Option[Write] = None,
+    override val output: Seq[Attribute] = V2CommandOutputs.insertOutput)
+  extends V2WriteCommand with TransactionalWrite {
   override val writePrivileges: Set[TableWritePrivilege] =
     Set(TableWritePrivilege.INSERT, TableWritePrivilege.DELETE)
   override def withNewQuery(newQuery: LogicalPlan): OverwritePartitionsDynamic = {
@@ -459,6 +467,7 @@ object RowLevelWrite {
  * @param condition a condition that defines matching groups
  * @param query a query with records that should replace the records that were read
  * @param originalTable a plan for the original table for which the row-level command was triggered
+ * @param output the output attributes inherited from the original row-level command
  * @param groupFilterCondition a condition that can be used to filter groups at runtime
  * @param write a logical write, if already constructed
  */
@@ -468,6 +477,7 @@ case class ReplaceData(
     query: LogicalPlan,
     originalTable: NamedRelation,
     projections: ReplaceDataProjections,
+    override val output: Seq[Attribute],
     groupFilterCondition: Option[Expression] = None,
     write: Option[Write] = None) extends RowLevelWrite {
 
@@ -553,6 +563,7 @@ case class ReplaceData(
  * @param query a query with a delta of records that should written
  * @param originalTable a plan for the original table for which the row-level command was triggered
  * @param projections projections for row ID, row, metadata attributes
+ * @param output the output attributes inherited from the original row-level command
  * @param groupFilterCondition a condition that can be used to filter groups at runtime
  * @param write a logical write, if already constructed
  */
@@ -562,6 +573,7 @@ case class WriteDelta(
     query: LogicalPlan,
     originalTable: NamedRelation,
     projections: WriteDeltaProjections,
+    override val output: Seq[Attribute],
     groupFilterCondition: Option[Expression] = None,
     write: Option[DeltaWrite] = None) extends RowLevelWrite {
 
@@ -815,7 +827,8 @@ case class CreateTableAsSelect(
     isAnalyzed: Boolean = false,
     // Null writeDistributionMode means the statement did not request one.
     writeDistributionMode: WriteDistributionMode = null,
-    writeOrdering: Seq[V2SortOrder] = Seq.empty)
+    writeOrdering: Seq[V2SortOrder] = Seq.empty,
+    override val output: Seq[Attribute] = V2CommandOutputs.insertOutput)
   extends V2CreateTableAsSelectPlan {
 
   override def markAsAnalyzed(ac: AnalysisContext): LogicalPlan = copy(isAnalyzed = true)
@@ -1065,7 +1078,8 @@ case class ReplaceTableAsSelect(
     isAnalyzed: Boolean = false,
     // Null writeDistributionMode means the statement did not request one.
     writeDistributionMode: WriteDistributionMode = null,
-    writeOrdering: Seq[V2SortOrder] = Seq.empty)
+    writeOrdering: Seq[V2SortOrder] = Seq.empty,
+    override val output: Seq[Attribute] = V2CommandOutputs.insertOutput)
   extends V2CreateTableAsSelectPlan {
 
   override def markAsAnalyzed(ac: AnalysisContext): LogicalPlan = {
@@ -1235,7 +1249,8 @@ object DescribeColumn {
  */
 case class DeleteFromTable(
     table: LogicalPlan,
-    condition: Expression)
+    condition: Expression,
+    override val output: Seq[Attribute] = V2CommandOutputs.deleteOutput)
   extends UnaryCommand with TransactionalWrite with SupportsSubquery {
   override def child: LogicalPlan = table
   override protected def withNewChildInternal(newChild: LogicalPlan): DeleteFromTable =
@@ -1253,6 +1268,7 @@ case class DeleteFromTable(
 case class DeleteFromTableWithFilters(
     table: LogicalPlan,
     condition: Seq[Predicate],
+    override val output: Seq[Attribute],
     options: CaseInsensitiveStringMap = CaseInsensitiveStringMap.empty()) extends LeafCommand
 
 /**
@@ -1261,7 +1277,8 @@ case class DeleteFromTableWithFilters(
 case class UpdateTable(
     table: LogicalPlan,
     assignments: Seq[Assignment],
-    condition: Option[Expression])
+    condition: Option[Expression],
+    override val output: Seq[Attribute] = V2CommandOutputs.updateOutput)
   extends UnaryCommand with TransactionalWrite with SupportsSubquery {
 
   lazy val aligned: Boolean = AssignmentUtils.aligned(table.output, assignments)
@@ -1296,7 +1313,8 @@ case class MergeIntoTable(
     matchedActions: Seq[MergeAction],
     notMatchedActions: Seq[MergeAction],
     notMatchedBySourceActions: Seq[MergeAction],
-    withSchemaEvolution: Boolean)
+    withSchemaEvolution: Boolean,
+    override val output: Seq[Attribute] = V2CommandOutputs.mergeOutput)
     extends BinaryCommand
     with WriteWithSchemaEvolution
     with SupportsSubquery
@@ -1561,6 +1579,37 @@ case class Assignment(key: Expression, value: Expression) extends Expression
   override def sql: String = s"${key.sql} = ${value.sql}"
   override protected def withNewChildrenInternal(
     newLeft: Expression, newRight: Expression): Assignment = copy(key = newLeft, value = newRight)
+}
+
+/**
+ * The output attributes of DSv2 write commands, which return the number of rows they affected.
+ * Counts that Spark doesn't know are -1. Each call creates new attributes, or none if
+ * `spark.sql.legacy.emptyV2WriteCommandOutput` is true.
+ */
+object V2CommandOutputs {
+  private def commandOutput(output: => Seq[Attribute]): Seq[Attribute] = {
+    if (SQLConf.get.getConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT)) {
+      Nil
+    } else {
+      output
+    }
+  }
+
+  def insertOutput: Seq[Attribute] = commandOutput(Seq(
+    AttributeReference("num_affected_rows", LongType, nullable = false)(),
+    AttributeReference("num_inserted_rows", LongType, nullable = false)()))
+
+  def deleteOutput: Seq[Attribute] = commandOutput(Seq(
+    AttributeReference("num_affected_rows", LongType, nullable = false)()))
+
+  def updateOutput: Seq[Attribute] = commandOutput(Seq(
+    AttributeReference("num_affected_rows", LongType, nullable = false)()))
+
+  def mergeOutput: Seq[Attribute] = commandOutput(Seq(
+    AttributeReference("num_affected_rows", LongType, nullable = false)(),
+    AttributeReference("num_updated_rows", LongType, nullable = false)(),
+    AttributeReference("num_deleted_rows", LongType, nullable = false)(),
+    AttributeReference("num_inserted_rows", LongType, nullable = false)()))
 }
 
 /**
