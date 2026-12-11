@@ -724,6 +724,20 @@ spark.executorEnv.SPARK_EXECUTOR_ATTRIBUTE_YOUR_VAR='$(EXISTING_EXECUTOR_ENV_VAR
 {% raw %}spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}&your_var={{YOUR_VAR}}'{% endraw %}
 ```
 
+Kubernetes replaces `$(EXISTING_EXECUTOR_ENV_VAR)` only with a variable defined earlier in the executor container,
+and keeps the reference as it is otherwise. So, the reference works with the following variables.
+
+* The `env` and `envFrom` variables of the executor container in the [pod template](#pod-template)
+* `SPARK_USER`, `SPARK_DRIVER_URL`, `SPARK_EXECUTOR_CORES`, `SPARK_EXECUTOR_MEMORY`, `SPARK_APPLICATION_ID`,
+  `SPARK_CONF_DIR`, `SPARK_EXECUTOR_ID`, `SPARK_RESOURCE_PROFILE_ID`, `SPARK_EXECUTOR_ATTRIBUTE_APP_ID`,
+  and `SPARK_EXECUTOR_ATTRIBUTE_EXECUTOR_ID`
+* The other `spark.executorEnv.[EnvironmentVariableName]` variables without `$(` in their values,
+  because Spark adds them before the ones with `$(`
+
+It does not work with `SPARK_EXECUTOR_POD_IP` and `SPARK_EXECUTOR_POD_NAME` because Spark adds them later.
+Instead, define a variable with `valueFrom.fieldRef` in the pod template, for example, `fieldPath: metadata.name`
+for the pod name.
+
 {% raw %}
 The driver log link works the same way with `spark.ui.custom.driver.log.url`. For example,
 
@@ -743,7 +757,8 @@ Notes on the driver log URL:
 - `SPARK_DRIVER_ATTRIBUTE_<NAME>` takes precedence over the built-in attribute of the same name. The `{{FILE_NAME}}`
   pattern is the exception: it is set via `SPARK_DRIVER_ATTRIBUTE_LOG_FILES` (see the table below).
 - Kubernetes expands a `$(VAR)` reference only if `VAR` is defined earlier in the container's env list, for example
-  via a pod template. Otherwise, Kubernetes leaves the reference as is, which gives a broken link.
+  via a pod template or another `spark.kubernetes.driverEnv.[EnvironmentVariableName]` variable without `$(` in its
+  value. Otherwise, Kubernetes leaves the reference as is, which gives a broken link.
 - In client mode, `spark.kubernetes.driverEnv.*` has no effect; set `SPARK_DRIVER_ATTRIBUTE_<NAME>` in the
   environment of the driver process instead.
 - In client mode, the driver may run outside any pod. Then `{{KUBERNETES_NAMESPACE}}` is the namespace of the
@@ -1483,6 +1498,10 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     Add the environment variable specified by <code>EnvironmentVariableName</code> to
     the Driver process. The user can specify multiple of these to set multiple environment variables.
+    A <code>$(VAR)</code> reference in the value works with the <code>env</code> and <code>envFrom</code>
+    variables of the driver container in the pod template, <code>SPARK_USER</code>, <code>SPARK_APPLICATION_ID</code>,
+    and the other <code>spark.kubernetes.driverEnv.[EnvironmentVariableName]</code> variables without
+    <code>$(</code> in their values.
   </td>
   <td>2.3.0</td>
 </tr>
