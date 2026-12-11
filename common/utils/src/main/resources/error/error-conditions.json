@@ -300,6 +300,12 @@
     ],
     "sqlState" : "22023"
   },
+  "AUTOCDC_IGNORE_NULL_EMPTY_STRUCT" : {
+    "message" : [
+      "AutoCDC target table <tableName> has an empty struct at <fieldPath>. Ignore-null updates track authorship per nested field, so they do not support empty structs. Remove the empty struct, or disable ignore-null updates."
+    ],
+    "sqlState" : "0A000"
+  },
   "AUTOCDC_IGNORE_NULL_SELECTION_CONTAINS_KEY_COLUMN" : {
     "message" : [
       "In AutoCDC flow <flowName>, the ignore-null selection names key column `<columnName>` (<caseSensitivity>). Key columns identify rows and may not appear in an ignore-null selection. Key columns: <keyColumnNames>."
