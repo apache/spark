@@ -2133,6 +2133,33 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertDataStructuresEmpty()
   }
 
+  test("SPARK-XXXXX: a pipelined group's fetch failure from the fallback storage unregisters " +
+    "only the failed map output") {
+    val fallbackBmId = FallbackStorage.FALLBACK_BLOCK_MANAGER_ID
+    val prefixDep = new ShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(3))
+    val prefixShuffleId = prefixDep.shuffleId
+    submit(new MyRDD(sc, 1, List(prefixDep), tracker = mapOutputTracker), Array(0))
+    complete(taskSets(0), Seq(
+      (Success, makeMapStatus("hostA", 3, mapTaskId = 0)),
+      (Success, makeMapStatus("hostA", 3, mapTaskId = 1))))
+    complete(taskSets(1), Seq((Success, 1)))
+    Seq(0L, 1L).foreach(mapOutputTracker.updateMapOutput(prefixShuffleId, _, fallbackBmId))
+    val taskSetsBefore = taskSets.size
+
+    val producerRdd = new MyRDD(sc, 3, List(prefixDep), tracker = mapOutputTracker)
+    val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+    submit(new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker), Array(0, 1))
+    assert(taskSets.size === taskSetsBefore + 2, "producer and consumer gang-submitted")
+
+    runEvent(makeCompletionEvent(taskSets(taskSetsBefore).tasks(0),
+      FetchFailed(fallbackBmId, prefixShuffleId, 0L, 0, 0, "ignored"), null))
+    assert(failure != null)
+    val locations = mapOutputTracker.shuffleStatuses(prefixShuffleId).mapStatuses.toSeq
+      .map(Option(_).map(_.location))
+    assert(locations === Seq(None, Some(fallbackBmId)))
+    verify(blockManagerMaster, never()).removeExecutorAsync(fallbackBmId.executorId)
+  }
+
   test("Retry all the tasks on a resubmitted attempt of a barrier stage caused by FetchFailure") {
     val shuffleMapRdd = new MyRDD(sc, 2, Nil).barrier().mapPartitions(iter => iter)
     val shuffleDep = new ShuffleDependency(shuffleMapRdd, new HashPartitioner(2))
