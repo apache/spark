@@ -121,6 +121,8 @@ abstract class HistoryServerSuite extends SparkFunSuite with BeforeAndAfter with
 
   before {
     if (server == null) {
+      // The provider of a test that failed before it set `server` keeps its store open.
+      // Stop it so that `init()` can open a store at the same path.
       if (provider != null) {
         provider.stop()
       }
