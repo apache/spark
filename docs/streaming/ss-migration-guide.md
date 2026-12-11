@@ -157,6 +157,16 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   warning. To fix such a query by changing its join condition, start the fixed query from a new
   checkpoint, because the join's state stores its rows by the values of the equality's keys.
 
+- Since Spark 4.5, `array_agg`, `collect_list` and `collect_set` with `RESPECT NULLS`, `any_value`
+  without `IGNORE NULLS`, and user-defined and DataSource V2 aggregate functions see only the rows
+  of their pivot value in a `PIVOT` clause where some aggregate returns a value that is not
+  numeric or boolean. A streaming aggregation restarted from a checkpoint written by an earlier
+  version keeps the `NULL`s of other pivot values that its state already holds and stops adding
+  new ones, so for groups already in its state its results match neither the previous nor the new
+  behavior. To keep the previous behavior, set `spark.sql.legacy.pivot.keepNullsOfOtherPivotValues`
+  to `true` before analyzing the query on each restart; to drop the old `NULL`s, use a new
+  checkpoint location.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a watermark defined on a window column, such as

@@ -73,28 +73,29 @@ select max(min(unique1)) from tenk1;
 -- drop table t2;
 -- drop table t3;
 
--- [SPARK-28664] ORDER BY in aggregate function
 --
 -- Test combinations of DISTINCT and/or ORDER BY
 --
 
--- select array_agg(a order by b)
---   from (values (1,4),(2,3),(3,1),(4,2)) v(a,b);
--- select array_agg(a order by a)
---   from (values (1,4),(2,3),(3,1),(4,2)) v(a,b);
--- select array_agg(a order by a desc)
---   from (values (1,4),(2,3),(3,1),(4,2)) v(a,b);
--- select array_agg(b order by a desc)
---   from (values (1,4),(2,3),(3,1),(4,2)) v(a,b);
+select array_agg(a order by b)
+  from (values (1,4),(2,3),(3,1),(4,2)) v(a,b);
+select array_agg(a order by a)
+  from (values (1,4),(2,3),(3,1),(4,2)) v(a,b);
+select array_agg(a order by a desc)
+  from (values (1,4),(2,3),(3,1),(4,2)) v(a,b);
+select array_agg(b order by a desc)
+  from (values (1,4),(2,3),(3,1),(4,2)) v(a,b);
 
+-- Spark does not keep NULLs and the order of array_agg(distinct a) without ORDER BY
+-- is not deterministic.
 -- select array_agg(distinct a)
 --   from (values (1),(2),(1),(3),(null),(2)) v(a);
--- select array_agg(distinct a order by a)
---   from (values (1),(2),(1),(3),(null),(2)) v(a);
--- select array_agg(distinct a order by a desc)
---   from (values (1),(2),(1),(3),(null),(2)) v(a);
--- select array_agg(distinct a order by a desc nulls last)
---   from (values (1),(2),(1),(3),(null),(2)) v(a);
+select array_agg(distinct a order by a)
+  from (values (1),(2),(1),(3),(null),(2)) v(a);
+select array_agg(distinct a order by a desc)
+  from (values (1),(2),(1),(3),(null),(2)) v(a);
+select array_agg(distinct a order by a desc nulls last)
+  from (values (1),(2),(1),(3),(null),(2)) v(a);
 
 -- Skip the test below because it requires 4 UDAFs: aggf_trans, aggfns_trans, aggfstr, and aggfns
 -- multi-arg aggs, strict/nonstrict, distinct/order by

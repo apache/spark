@@ -6079,6 +6079,11 @@
           "option or property key <key> is invalid; only <supported> are supported"
         ]
       },
+      "ORDER_BY_IN_ARGUMENTS_AND_WITHIN_GROUP" : {
+        "message" : [
+          "The function <funcName> cannot have both an ORDER BY in its argument list and WITHIN GROUP (ORDER BY ...). Use one of them."
+        ]
+      },
       "REPETITIVE_WINDOW_DEFINITION" : {
         "message" : [
           "The definition of window <windowName> is repetitive."
@@ -6407,7 +6412,7 @@
   },
   "INVALID_WITHIN_GROUP_EXPRESSION" : {
     "message" : [
-      "Invalid function <funcName> with WITHIN GROUP."
+      "Invalid ordering for the function <funcName>."
     ],
     "subClass" : {
       "DISTINCT_UNSUPPORTED" : {
@@ -6417,12 +6422,12 @@
       },
       "MISMATCH_WITH_DISTINCT_INPUT" : {
         "message" : [
-          "The function is invoked with DISTINCT and WITHIN GROUP but expressions <funcArg> and <orderingExpr> do not match. The WITHIN GROUP ordering expression must be picked from the function inputs."
+          "The function is invoked with DISTINCT and ORDER BY but expressions <funcArg> and <orderingExpr> do not match. The ORDER BY expression must be picked from the function inputs."
         ]
       },
       "MISMATCH_WITH_DISTINCT_INPUT_UNSAFE_CAST" : {
         "message" : [
-          "The function <funcName> with DISTINCT and WITHIN GROUP (ORDER BY) is not supported for <inputType> input. Explicitly cast the input to <castType> before passing it to both the function argument and ORDER BY expression."
+          "The function <funcName> with DISTINCT and ORDER BY is not supported for <inputType> input. Explicitly cast the input to <castType> before passing it to both the function argument and ORDER BY expression."
         ]
       },
       "WITHIN_GROUP_MISSING" : {

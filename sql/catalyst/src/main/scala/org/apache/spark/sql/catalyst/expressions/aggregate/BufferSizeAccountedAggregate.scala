@@ -75,10 +75,18 @@ private[sql] trait BufferSizeAccountedAggregate {
    */
   protected def accountedValuesMayBeShared: Boolean
 
+  /**
+   * For buffers whose values are rows that `update` builds from the values of several
+   * expressions, the setting of [[accountedValuesMayBeShared]] for each of the row's fields, which
+   * `update` then applies in place of it; null when one setting holds for the whole value.
+   */
+  protected def accountedFieldsMayBeShared: Array[Boolean] = null
+
   /** Starts adding the bytes the buffers grow by to `size`. */
   final def startBufferAccounting(size: AccountedSize): Unit = {
     try {
-      sizer = new BufferElementSizer(accountedValueType, accountedValuesMayBeShared)
+      sizer = new BufferElementSizer(
+        accountedValueType, accountedValuesMayBeShared, accountedFieldsMayBeShared)
       this.size = size
     } catch {
       case NonFatal(e) => BufferElementSizer.logSizingFailure(e)

@@ -191,11 +191,13 @@ abstract class AggregationIterator(
         case (ae: ImperativeAggregate, i) =>
           expressions(i).mode match {
             case Partial | Complete =>
-              if (predicateOptions(i).isDefined) {
-                (buffer: InternalRow, row: InternalRow) =>
-                  if (predicateOptions(i).get.eval(row)) { ae.update(buffer, row) }
-              } else {
-                (buffer: InternalRow, row: InternalRow) => ae.update(buffer, row)
+              // Look up the predicate here, not on each row: `predicateOptions` can be a List.
+              predicateOptions(i) match {
+                case Some(predicate) =>
+                  (buffer: InternalRow, row: InternalRow) =>
+                    if (predicate.eval(row)) { ae.update(buffer, row) }
+                case None =>
+                  (buffer: InternalRow, row: InternalRow) => ae.update(buffer, row)
               }
             case PartialMerge | Final =>
               (buffer: InternalRow, row: InternalRow) => ae.merge(buffer, row)

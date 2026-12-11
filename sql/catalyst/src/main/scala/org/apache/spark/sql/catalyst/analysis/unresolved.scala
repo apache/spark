@@ -413,6 +413,9 @@ case class UnresolvedGenerator(name: FunctionIdentifier, children: Seq[Expressio
  * call's owner (a relative persistent-catalog candidate stays relative until later resolution
  * qualifies it); later resolution binds to exactly it instead of re-walking the SQL PATH
  * (see [[FunctionResolution.selectRoutedSqlJsonDirectStarOwner]]).
+ *
+ * `isOrderingInArguments` is true if `orderingWithinGroup` comes from an ORDER BY in the argument
+ * list, as in `array_agg(x ORDER BY y)`, instead of from WITHIN GROUP (ORDER BY ...).
  */
 case class UnresolvedFunction(
     nameParts: Seq[String],
@@ -422,7 +425,8 @@ case class UnresolvedFunction(
     ignoreNulls: Option[Boolean] = None,
     orderingWithinGroup: Seq[SortOrder] = Seq.empty,
     isInternal: Boolean = false,
-    boundOwner: Option[Seq[String]] = None)
+    boundOwner: Option[Seq[String]] = None,
+    isOrderingInArguments: Boolean = false)
   extends Expression with Unevaluable {
   import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 

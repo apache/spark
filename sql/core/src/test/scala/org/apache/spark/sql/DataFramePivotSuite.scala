@@ -20,7 +20,9 @@ package org.apache.spark.sql
 import java.time.LocalDateTime
 import java.util.Locale
 
-import org.apache.spark.sql.catalyst.expressions.aggregate.PivotFirst
+import org.apache.spark.sql.catalyst.expressions.If
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, PivotFirst}
+import org.apache.spark.sql.expressions.Aggregator
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -32,6 +34,11 @@ class DataFramePivotSuite extends SharedSparkSession {
   private def usesPivotFirst(df: DataFrame): Boolean = {
     df.queryExecution.analyzed.exists(_.expressions.exists(_.exists(_.isInstanceOf[PivotFirst])))
   }
+
+  private def pivotAggregates(df: DataFrame): Seq[AggregateExpression] =
+    df.queryExecution.analyzed.flatMap(_.expressions.flatMap(_.collect {
+      case aggregate: AggregateExpression => aggregate
+    }))
 
   test("pivot courses") {
     val expected = Row(2012, 15000.0, 20000.0) :: Row(2013, 48000.0, 30000.0) :: Nil
@@ -257,6 +264,62 @@ class DataFramePivotSuite extends SharedSparkSession {
         .withColumn("b", expr("array(a, 7)"))
         .groupBy($"a").pivot("a").agg(min($"b")),
       Row(null, Seq(null, 7), null) :: Row(1, null, Seq(1, 7)) :: Nil)
+  }
+
+  test("SPARK-62803: any_value respecting NULLs sees only the rows of its pivot value") {
+    // One partition, so that any_value returns its value for the first row (1, "a").
+    withSQLConf(SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key -> "1") {
+      def pivoted(aggregate: String): DataFrame =
+        Seq((1, "a"), (2, "b")).toDF("k", "v").groupBy().pivot("k", Seq(1, 2))
+          .agg(expr(aggregate))
+      checkAnswer(pivoted("any_value(v)"), Row("a", "b"))
+      checkAnswer(pivoted("any_value(v, true)"), Row("a", "b"))
+      withSQLConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "true") {
+        // Pivot value 2 gets the NULL of the first row, whose pivot value is 1.
+        checkAnswer(pivoted("any_value(v)"), Row("a", null))
+        checkAnswer(pivoted("any_value(v, true)"), Row("a", "b"))
+      }
+    }
+  }
+
+  test("SPARK-62803: an aggregate with a constant argument works in a PIVOT that wraps inputs") {
+    val pivoted = Seq((1, 1.0), (1, 2.0), (2, 3.0)).toDF("k", "v").groupBy()
+      .pivot("k", Seq(1, 2)).agg(expr("histogram_numeric(v, 2)"))
+    // histogram_numeric returns an array, so that PIVOT does not take the PivotFirst path.
+    assert(!usesPivotFirst(pivoted))
+    checkAnswer(pivoted, Row(Seq(Row(1.0, 1.0), Row(2.0, 1.0)), Seq(Row(3.0, 1.0))))
+    assert(pivotAggregates(pivoted).map(_.filter.isDefined) == Seq(true, true))
+  }
+
+  test("SPARK-62803: a user-defined aggregate sees only the rows of its pivot value") {
+    val countInputs = udaf(CountInputsAggregator, Encoders.STRING)
+    def pivoted(): DataFrame = Seq((1, "a"), (1, "b"), (2, "c")).toDF("k", "v").groupBy()
+      .pivot("k", Seq(1, 2)).agg(countInputs($"v"))
+    // The aggregate returns a string, so that PIVOT does not take the PivotFirst path.
+    assert(!usesPivotFirst(pivoted()))
+    checkAnswer(pivoted(), Row("2", "1"))
+    assert(pivotAggregates(pivoted()).map(_.filter.isDefined) == Seq(true, true))
+    withSQLConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "true") {
+      // Each pivot value also counts the NULL input of each row of the other one.
+      checkAnswer(pivoted(), Row("3", "3"))
+      assert(pivotAggregates(pivoted()).map(_.filter.isDefined) == Seq(false, false))
+    }
+  }
+
+  test("SPARK-62803: aggregates without a constant beside their input keep the IF in a PIVOT") {
+    val pivoted = Seq((1, 1.0), (2, 2.0)).toDF("k", "v").groupBy().pivot("k", Seq(1, 2)).agg(
+      expr("collect_list(v)"), expr("approx_percentile(v, 0.5)"), expr("first(v)"),
+      expr("last(v)"), expr("count(*)"), expr("count(1)"), expr("sum(v)"))
+    // collect_list returns an array, so that PIVOT does not take the PivotFirst path.
+    assert(!usesPivotFirst(pivoted))
+    val aggregates = pivotAggregates(pivoted)
+    assert(aggregates.size == 14)
+    aggregates.foreach { aggregate =>
+      assert(aggregate.filter.isEmpty, aggregate)
+      assert(aggregate.aggregateFunction.exists(_.isInstanceOf[If]), aggregate)
+    }
+    checkAnswer(pivoted, Row(Seq(1.0), 1.0, 1.0, 1.0, 1L, 1L, 1.0, Seq(2.0), 2.0, 2.0, 2.0, 1L,
+      1L, 2.0))
   }
 
   test("pivot with timestamp and count should not print internal representation") {
@@ -654,4 +717,14 @@ class DataFramePivotSuite extends SharedSparkSession {
       checkAnswer(nanDf, Row(null, null, 20L))
     }
   }
+}
+
+/** Counts every input, NULLs included, and returns the count as a string. */
+private object CountInputsAggregator extends Aggregator[String, Long, String] {
+  override def zero: Long = 0L
+  override def reduce(count: Long, input: String): Long = count + 1
+  override def merge(count1: Long, count2: Long): Long = count1 + count2
+  override def finish(count: Long): String = count.toString
+  override def bufferEncoder: Encoder[Long] = Encoders.scalaLong
+  override def outputEncoder: Encoder[String] = Encoders.STRING
 }

@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
-  ListAgg,
+  CollectWithOrdering,
   Median,
   PercentileCont,
   PercentileDisc
@@ -122,8 +122,9 @@ object WindowResolution {
    *   one with a frame which is defined as something other than an offset frame (e.g.
    *   `ROWS BETWEEN` is logically incompatible with offset functions).
    * - Disallows distinct aggregate expressions in window functions.
-   * - Disallows use of certain aggregate functions - [[ListAgg]], [[PercentileCont]],
-   *   [[PercentileDisc]], [[Median]]
+   * - Disallows a window ORDER BY or frame for certain aggregate functions -
+   *   [[CollectWithOrdering]] functions with WITHIN GROUP (e.g. [[ListAgg]]),
+   *   [[PercentileCont]], [[PercentileDisc]], [[Median]]
    * - Allows only window functions of following types:
    *   - [[AggregateExpression]] (non-distinct)
    *   - [[FrameLessOffsetWindowFunction]]
@@ -159,7 +160,8 @@ object WindowResolution {
           errorClass = "DISTINCT_WINDOW_FUNCTION_UNSUPPORTED",
           messageParameters = Map("windowExpr" -> toSQLExpr(windowExpression))
         )
-      case agg @ AggregateExpression(fun: ListAgg, _, _, _, _)
+      case agg @ AggregateExpression(fun: CollectWithOrdering, _, _, _, _)
+        // An ordered listagg or collect_list cannot have a window ORDER BY or frame, e.g.
         // listagg(...) WITHIN GROUP (ORDER BY ...) OVER (ORDER BY ...) is unsupported
         if fun.orderingFilled && (windowExpression.windowSpec.orderSpec.nonEmpty ||
           windowExpression.windowSpec.frameSpecification !=
