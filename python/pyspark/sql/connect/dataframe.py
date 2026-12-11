@@ -327,8 +327,7 @@ class DataFrame(ParentDataFrame):
             )
 
         if len(exprs) == 1 and isinstance(exprs[0], dict):
-            measures = [F._invoke_function(f, F.col(e)) for e, f in exprs[0].items()]
-            return self.groupBy().agg(*measures)
+            return self.groupBy().agg(exprs[0])
         else:
             # other expressions
             assert all(isinstance(c, Column) for c in exprs), "all exprs should be Expression"
