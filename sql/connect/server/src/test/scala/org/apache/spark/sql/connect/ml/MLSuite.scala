@@ -487,8 +487,9 @@ class MLSuite extends MLHelper {
         "confRequirement" -> "The max in-memory size must be non-negative."))
     // Zero, which keeps no model in memory, is still allowed.
     sessionHolder.session.conf.set(key, "0")
-    assert(sessionHolder.session.conf.get(
-      Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_IN_MEMORY_SIZE) === 0)
+    assert(
+      sessionHolder.session.conf.get(
+        Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_IN_MEMORY_SIZE) === 0)
   }
 
   def trainTreeModel(
