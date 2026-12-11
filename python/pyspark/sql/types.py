@@ -4331,7 +4331,7 @@ class DayTimeIntervalTypeConverter:
 
 class NumpyScalarConverter:
     def can_convert(self, obj: Any) -> bool:
-        from pyspark.testing.utils import have_numpy
+        from pyspark.sql.utils import have_numpy
 
         if have_numpy:
             import numpy as np
@@ -4370,7 +4370,7 @@ class NumpyArrayConverter:
         return None
 
     def can_convert(self, obj: Any) -> bool:
-        from pyspark.testing.utils import have_numpy
+        from pyspark.sql.utils import have_numpy
 
         if have_numpy:
             import numpy as np
