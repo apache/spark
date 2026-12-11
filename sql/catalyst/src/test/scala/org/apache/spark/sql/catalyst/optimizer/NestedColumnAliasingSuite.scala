@@ -27,8 +27,9 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.Cross
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.{ArrayType, BinaryType, FileType, IntegerType, StringType,
-  StructField, StructType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{ArrayType, BinaryType, FileType, IntegerType, MapType,
+  StringType, StructField, StructType}
 
 class NestedColumnAliasingSuite extends SchemaPruningTest {
 
@@ -208,28 +209,30 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
       selects: Seq[(String, Seq[String])]): Unit = {
     val docs = AttributeReference("docs", ArrayType(elementType))()
     val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
-    Seq(
-      (Explode(docs), Seq("d")),
-      (PosExplode(docs), Seq("pos", "d"))).foreach { case (generator, names) =>
-      selects.foreach { case (label, paths) =>
-        val projections = paths.map { path =>
-          path.split('.').foldLeft($"d": Expression) { (e, n) =>
-            UnresolvedExtractValue(e, Literal(n))
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      Seq(
+        (Explode(docs), Seq("d")),
+        (PosExplode(docs), Seq("pos", "d"))).foreach { case (generator, names) =>
+        selects.foreach { case (label, paths) =>
+          val projections = paths.map { path =>
+            path.split('.').foldLeft($"d": Expression) { (e, n) =>
+              UnresolvedExtractValue(e, Literal(n))
+            }
           }
-        }
-        // The position is read too, as ColumnPruning handles a Generate whose output is not
-        // all read before the rule gets to it.
-        val withPos = if (names.contains("pos")) $"pos" +: projections else projections
-        val query = relation.generate(generator, outputNames = names)
-          .select(withPos: _*).analyze
-        val optimized = Optimize.execute(query)
-        withClue(s"$label, ${generator.prettyName}: ") {
-          assert(optimized.resolved)
-          // Exactly one field is pushed into the generator.
-          assert(optimized.flatMap(_.expressions.flatMap(_.collect {
-            case a @ Alias(_: GetArrayStructFields, _) => a
-          })).size == 1)
-          assertReferencesMatchChildren(optimized)
+          // The position is read too, as ColumnPruning handles a Generate whose output is not
+          // all read before the rule gets to it.
+          val withPos = if (names.contains("pos")) $"pos" +: projections else projections
+          val query = relation.generate(generator, outputNames = names)
+            .select(withPos: _*).analyze
+          val optimized = Optimize.execute(query)
+          withClue(s"$label, ${generator.prettyName}: ") {
+            assert(optimized.resolved)
+            // Exactly one field is pushed into the generator.
+            assert(optimized.flatMap(_.expressions.flatMap(_.collect {
+              case a @ Alias(_: GetArrayStructFields, _) => a
+            })).size == 1)
+            assertReferencesMatchChildren(optimized)
+          }
         }
       }
     }
@@ -258,6 +261,54 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
         StructField("x", IntegerType), StructField("y", IntegerType)))),
       StructField("payload", BinaryType)))
     testCaseVariantReads(plain, Seq("d.s with d.S.x" -> Seq("s", "S.x")))
+  }
+
+  private def get(e: Expression, names: String*): Expression =
+    names.foldLeft(e) { (c, n) => UnresolvedExtractValue(c, Literal(n)) }
+
+  test("A lookup keyed by the pushed field of an exploded struct keeps the generator input") {
+    val xy = StructType(Seq(StructField("x", IntegerType), StructField("y", IntegerType)))
+    val fileElement = StructType(Seq(
+      StructField("f", FileType.external),
+      StructField("m", MapType(StringType, xy)),
+      StructField("a", ArrayType(xy)),
+      StructField("n", IntegerType)))
+    val plainElement = StructType(Seq(
+      StructField("k", IntegerType),
+      StructField("m", MapType(IntegerType, xy)),
+      StructField("n", IntegerType)))
+    // (element type, label, projections over d)
+    val cases = Seq[(StructType, String, Expression => Seq[Expression])](
+      (fileElement, "map keyed by d.f.uri", d =>
+        Seq(get(d, "f", "uri"),
+          get(UnresolvedExtractValue(get(d, "m"), get(d, "f", "uri")), "x"))),
+      (fileElement, "array indexed by d.f.size", d =>
+        Seq(get(d, "f", "size"),
+          get(UnresolvedExtractValue(get(d, "a"), get(d, "f", "size")), "x"))),
+      (plainElement, "map keyed by d.k", d =>
+        Seq(get(d, "k"), get(UnresolvedExtractValue(get(d, "m"), get(d, "k")), "x"))))
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      cases.foreach { case (elementType, label, projections) =>
+        val docs = AttributeReference("docs", ArrayType(elementType))()
+        val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+        Seq((Explode(docs), Seq("d")), (PosExplode(docs), Seq("pos", "d")))
+          .foreach { case (generator, names) =>
+            val reads = projections($"d")
+            val withPos = if (names.contains("pos")) $"pos" +: reads else reads
+            val query = relation.generate(generator, outputNames = names)
+              .select(withPos: _*).analyze
+            val optimized = Optimize.execute(query)
+            withClue(s"$label, ${generator.prettyName}: ") {
+              assert(optimized.resolved)
+              // The generator input is not rewritten and no field is pushed into it.
+              val generators = optimized.collect { case g: Generate => g }
+              assert(generators.size == 1)
+              assert(generators.head.generator.children.head.semanticEquals(docs))
+              assertReferencesMatchChildren(optimized)
+            }
+          }
+      }
+    }
   }
 
   test("Pushing multiple nested field projection") {

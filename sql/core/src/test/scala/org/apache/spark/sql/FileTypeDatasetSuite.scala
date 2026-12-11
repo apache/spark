@@ -444,21 +444,23 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
           "s3://bucket/a.txt",
         "SELECT d.F, d.f.uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
           "s3://bucket/a.txt",
-        "SELECT d.f, d.F.uri FROM testcat.docs LATERAL VIEW posexplode(docs) e AS p, d" ->
+        "SELECT p, d.f, d.F.uri FROM testcat.docs LATERAL VIEW posexplode(docs) e AS p, d" ->
           "s3://bucket/a.txt",
         "SELECT d.s.f, d.S.f.uri FROM testcat.docs LATERAL VIEW explode(nested) e AS d" ->
           "s3://bucket/a.txt",
         "SELECT d.s, d.S.f.uri FROM testcat.docs LATERAL VIEW explode(nested) e AS d" ->
           "s3://bucket/a.txt")
-      cases.foreach { case (query, uri) =>
-        val expected = withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false",
-            SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "false") {
-          sql(query).collect().toSeq
-        }
-        // The explicit rows hold the URI, and an unpushed plan agrees with them.
-        assert(expected.map(_.toSeq.last) == Seq(uri), query)
-        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
-          checkAnswer(sql(query), expected)
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        cases.foreach { case (query, uri) =>
+          val expected = withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false",
+              SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "false") {
+            sql(query).collect().toSeq
+          }
+          // The explicit rows hold the URI, and an unpushed plan agrees with them.
+          assert(expected.map(_.toSeq.last) == Seq(uri), query)
+          withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+            checkAnswer(sql(query), expected)
+          }
         }
       }
       // A plain struct field read whole and through a differently cased path.
@@ -471,6 +473,42 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
           checkAnswer(
             sql("SELECT d.s, d.S.x FROM testcat.plain LATERAL VIEW explode(docs) e AS d"),
             Row(Row(3, 4), 3))
+        }
+      }
+    }
+  }
+
+  test("a lookup keyed by the pushed field of an exploded struct returns the looked up value") {
+    withTable("testcat.docs") {
+      sql("CREATE TABLE testcat.docs (docs ARRAY<STRUCT<f: FILE EXTERNAL, " +
+        "m: MAP<STRING, STRUCT<x: INT, y: INT>>, a: ARRAY<STRUCT<x: INT, y: INT>>, " +
+        "k: INT, n: INT>>)")
+      // The offset is NULL, so that a read of the FILE in place of the map shows as NULL.
+      val file = "CAST(named_struct('uri', 's3://bucket/a.txt', 'offset', CAST(NULL AS BIGINT), " +
+        "'size', 1L, 'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) " +
+        "AS FILE)"
+      sql("INSERT INTO testcat.docs SELECT array(named_struct('f', " + file + ", " +
+        "'m', map('s3://bucket/a.txt', named_struct('x', 11, 'y', 12)), " +
+        "'a', array(named_struct('x', 21, 'y', 22), named_struct('x', 23, 'y', 24)), " +
+        "'k', 1, 'n', 5))")
+      val cases = Seq(
+        "SELECT d.f.uri, d.m[d.f.uri].x FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          Row("s3://bucket/a.txt", 11),
+        "SELECT p, d.f.uri, d.m[d.f.uri].x FROM testcat.docs " +
+          "LATERAL VIEW posexplode(docs) e AS p, d" -> Row(0, "s3://bucket/a.txt", 11),
+        "SELECT d.f.size, d.a[d.f.size].x FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          Row(1L, 23),
+        // No FILE: the same mismatch existed for any pushed field.
+        "SELECT d.k, d.m['s3://bucket/a.txt'].x, d.a[d.k].y FROM testcat.docs " +
+          "LATERAL VIEW explode(docs) e AS d" -> Row(1, 11, 24))
+      cases.foreach { case (query, row) =>
+        val baseline = withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false",
+            SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        assert(baseline == Seq(row), query)
+        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+          checkAnswer(sql(query), Seq(row))
         }
       }
     }

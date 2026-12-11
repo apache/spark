@@ -474,7 +474,19 @@ object GeneratorNestedColumnAliasing {
                   .find(a => attrExprIdsOnGenerator.contains(a.exprId))
                   .getOrElse(f)
             }
-            Some(updatedProject)
+            // A read that the de-duplication dropped before the pushed field was chosen, such as
+            // `d.m[d.k].x` beside `d.k`, is not rewritten and still reads the old element type.
+            // Keep the generator input whole when any read of the retyped generator output
+            // has a type other than the one the updated generator produces.
+            val updatedOutputTypes = updatedGenerate.output
+              .filter(a => attrExprIdsOnGenerator.contains(a.exprId))
+              .map(a => a.exprId -> a.dataType).toMap
+            val hasStaleRead = updatedProject.expressions.exists(_.exists {
+              case a: Attribute =>
+                updatedOutputTypes.get(a.exprId).exists(_ != a.dataType)
+              case _ => false
+            })
+            if (hasStaleRead) Some(pushedThrough) else Some(updatedProject)
 
           case other =>
             // We should not reach here.
