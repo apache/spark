@@ -4204,6 +4204,11 @@ private[spark] class DAGScheduler(
           // proactive channel). Safe for the pipelined shuffle itself: it registers no map outputs
           // in the tracker, so this can only strip regular/durable outputs.
           unregisterOutputsOnFetchFailedExecutor(bmAddress, task, shuffleId, mapIndex)
+          if (bmAddress == FallbackStorage.FALLBACK_BLOCK_MANAGER_ID && !mapStage.isPipelined) {
+            // The fallback storage is not an executor, so the call above keeps its map outputs.
+            // Only the map output whose fetch failed is known to be broken.
+            mapOutputTracker.unregisterMapOutput(shuffleId, mapIndex, bmAddress)
+          }
           abortStage(failedStage,
             s"A pipelined group member failed with a fetch failure: $failureMessage", None)
         } else {
