@@ -22,9 +22,11 @@ import java.sql.Timestamp
 import java.util.UUID
 
 import org.apache.hadoop.conf.Configuration
+import org.rocksdb.{ReadOptions, RocksDB => NativeRocksDB, RocksIterator}
 import org.scalatest.BeforeAndAfter
+import org.scalatest.PrivateMethodTester
 
-import org.apache.spark.{SparkRuntimeException, SparkThrowable}
+import org.apache.spark.{SparkRuntimeException, SparkThrowable, TaskContext}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, BoundReference, Expression, GenericInternalRow, JoinedRow, LessThanOrEqual, Literal, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.GeneratePredicate
@@ -794,7 +796,7 @@ class SymmetricHashJoinStateManagerEventTimeInKeySuite
 }
 
 class SymmetricHashJoinStateManagerEventTimeInValueSuite
-  extends SymmetricHashJoinStateManagerBaseSuite {
+  extends SymmetricHashJoinStateManagerBaseSuite with PrivateMethodTester {
 
   test("SPARK-62479: V4 keeps a value with a null window end") {
     val window = StructType(Seq(
@@ -1165,6 +1167,150 @@ class SymmetricHashJoinStateManagerEventTimeInValueSuite
       _ => true,
       timestampRange = range
     ).map(_.getInt(1)).toSeq.sorted
+  }
+
+  /**
+   * Runs `f` in a task, with the RocksDB of the V4 `manager` counting the native iterators it
+   * creates; `f` gets a function returning the count so far.
+   */
+  private def withIteratorCount[T](manager: SymmetricHashJoinStateManager)(
+      f: (() => Int) => T): T = {
+    val store = manager.invokePrivate(PrivateMethod[StateStore](Symbol("stateStore"))())
+      .asInstanceOf[RocksDBStateStoreProvider#RocksDBStateStore]
+    val db = store.dbInstance()
+    // RocksDB has no hook to replace its native db, so swap the field.
+    val nativeDBField = classOf[RocksDB].getDeclaredFields
+      .find(f => f.getName == "db" || f.getName.endsWith("$$db"))
+      .getOrElse(fail("RocksDB has no native db field"))
+    nativeDBField.setAccessible(true)
+    val nativeDB = nativeDBField.get(db).asInstanceOf[NativeRocksDB]
+    var creations = 0
+    val trackingDB = new NativeRocksDB(nativeDB.getNativeHandle) {
+      override def newIterator(options: ReadOptions): RocksIterator = {
+        creations += 1
+        nativeDB.newIterator(options)
+      }
+      override def close(): Unit = disOwnNativeHandle()
+    }
+    val context = TaskContext.empty()
+    nativeDBField.set(db, trackingDB)
+    try {
+      TaskContext.withTaskContext(context)(f(() => creations))
+    } finally {
+      context.markTaskCompleted(None)
+      nativeDBField.set(db, nativeDB)
+      trackingDB.close()
+    }
+  }
+
+  private val reuseProbeIteratorsKey =
+    SQLConf.STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS.key
+
+  gridTest("V4 probe iterator reuse seeks backward with fresh merged values")(Seq(false, true)) {
+    reuse =>
+      withSQLConf(reuseProbeIteratorsKey -> reuse.toString) {
+        withJoinStateManager(
+          inputValueAttributes, joinKeyExpressions, stateFormatVersion = 4) { manager =>
+          implicit val mgr = manager
+          Seq(10, 40).foreach { key =>
+            Seq(10, 20, 30).foreach(append(key, _))
+          }
+          withIteratorCount(manager) { creations =>
+            assert(getJoinedRowTimestamps(40, Some((20L, 30L))) === Seq(20, 30))
+            append(10, 10)
+            assert(getJoinedRowTimestamps(10, Some((10L, 10L))) === Seq(10, 10))
+            append(40, 20)
+            assert(getJoinedRowTimestamps(40, Some((10L, 20L))) === Seq(10, 20, 20))
+            assert(creations() === (if (reuse) 1 else 3))
+            assert(get(10) === Seq(10, 10, 20, 30))
+            assert(getJoinedRowTimestamps(40, Some((100L, 200L))) === Seq.empty)
+            assert(getJoinedRowTimestamps(10, Some((20L, Long.MaxValue))) === Seq(20, 30))
+            assert(creations() === (if (reuse) 1 else 6))
+            assert(get(40) === Seq(10, 20, 20, 30))
+            append(10, 30)
+            assert(get(10) === Seq(10, 10, 20, 30, 30))
+            assert(get(40) === Seq(10, 20, 20, 30))
+            assert(creations() === (if (reuse) 1 else 9))
+          }
+        }
+      }
+  }
+
+  gridTest("an overlapping V4 probe reads its own iterator and leaves the live probe " +
+      "unaffected")(Seq(false, true)) { reuse =>
+    withSQLConf(reuseProbeIteratorsKey -> reuse.toString) {
+      withJoinStateManager(
+        inputValueAttributes, joinKeyExpressions, stateFormatVersion = 4) { manager =>
+        implicit val mgr = manager
+        Seq(10, 40).foreach { key =>
+          Seq(10, 20, 30).foreach(append(key, _))
+        }
+        append(40, 20)
+        withIteratorCount(manager) { creations =>
+          val dummyRow = new GenericInternalRow(0)
+          val live = manager.getJoinedRows(
+            toJoinKeyRow(40), row => new JoinedRow(row, dummyRow), _ => true,
+            timestampRange = Some((10L, 30L)), skipUpdatingMatchedFlag = true)
+          assert(live.hasNext)
+          val beforeOverlap = creations()
+          assert(getJoinedRowTimestamps(10, Some((10L, 20L))) === Seq(10, 20))
+          assert(creations() === beforeOverlap + 1)
+          assert(live.map(_.getInt(1)).toSeq.sorted === Seq(10, 20, 20, 30))
+          // Once the live probe is done, the pooled iterator serves the next probe.
+          val beforeReuse = creations()
+          assert(getJoinedRowTimestamps(40, Some((30L, 30L))) === Seq(30))
+          assert(creations() === beforeReuse + (if (reuse) 0 else 1))
+        }
+      }
+    }
+  }
+
+  gridTest("V4 probe iterator reuse removes the matched rows of a probed key")(
+    Seq(false, true)) { reuse =>
+    withSQLConf(reuseProbeIteratorsKey -> reuse.toString) {
+      withJoinStateManager(
+        inputValueAttributes, joinKeyExpressions, stateFormatVersion = 4) { manager =>
+        implicit val mgr = manager
+        Seq(10, 40).foreach { key =>
+          Seq(10, 20, 30).foreach(append(key, _))
+        }
+        withIteratorCount(manager) { _ =>
+          assert(getJoinedRowTimestamps(40, Some((10L, 30L))) === Seq(10, 20, 30))
+          val dummyRow = new GenericInternalRow(0)
+          val removed = manager.getJoinedRowsAndRemoveMatched(
+            toJoinKeyRow(40), row => new JoinedRow(row, dummyRow), _ => true).toList
+          assert(removed.isEmpty)
+          assert(get(40) === Seq.empty)
+          assert(get(10) === Seq(10, 20, 30))
+        }
+      }
+    }
+  }
+
+  gridTest("V4 probe iterator reuse survives enable and disable across checkpoint reload")(
+    Seq(false, true)) { changelog =>
+    withTempDir { checkpointDir =>
+      Seq(false, true, false).zipWithIndex.foreach { case (reuse, version) =>
+        withSQLConf(reuseProbeIteratorsKey -> reuse.toString) {
+          withJoinStateManagerWithCheckpointDir(
+            inputValueAttributes, joinKeyExpressions, stateFormatVersion = 4,
+            checkpointDir, storeVersion = version, changelogCheckpoint = changelog) { manager =>
+            implicit val mgr = manager
+            val previous = (1 to version).map(_ * 10)
+            withIteratorCount(manager) { creations =>
+              // Probes of the state loaded from the checkpoint, before and after a write.
+              assert(getJoinedRowTimestamps(40, Some((0L, 100L))) === previous)
+              append(40, (version + 1) * 10)
+              assert(getJoinedRowTimestamps(40, Some((0L, 100L))) ===
+                previous :+ ((version + 1) * 10))
+              assert(creations() === (if (reuse) 1 else 2))
+            }
+            assert(get(40) === previous :+ ((version + 1) * 10))
+            manager.commit()
+          }
+        }
+      }
+    }
   }
 
   test("StreamingJoinStateManager V4 - getJoinedRows with timestampRange") {

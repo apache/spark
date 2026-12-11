@@ -373,6 +373,28 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val PREFER_GENERATOR_ALIAS_OVER_OUTER_REFERENCE_AND_VARIABLE =
+    buildConf("spark.sql.analyzer.preferGeneratorAliasOverOuterReferenceAndVariable")
+      .internal()
+      .version("4.4.0")
+      .doc(
+        "When true, a column in a SELECT list, including the list of the `|> SELECT` and " +
+        "`|> EXTEND` pipe operators, that references the output of a preceding generator in the " +
+        "same list, such as `tag` in `SELECT explode(tags) AS tag, upper(tag)`, or `col`, the " +
+        "default output name of `explode` without an alias, in " +
+        "`SELECT explode(tags), upper(col)`, is resolved to the generator output, even if an " +
+        "outer query column, a SQL function parameter, or a SQL variable has the same name. " +
+        "A SELECT list with aggregation is not affected, as it can not reference the generator " +
+        "output. A generator call that cannot be recognized before it is resolved, such as " +
+        "`builtin.explode` or a call to a temporary or persistent generator function, is " +
+        "covered only when it has a multi-alias, or a single alias while " +
+        "spark.sql.lateralColumnAlias.enableImplicitResolution is true. " +
+        "When false, it is resolved to the outer query column, the SQL function parameter, or " +
+        "the SQL variable.")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
   val DONT_DEDUPLICATE_EXPRESSION_IF_EXPR_ID_IN_OUTPUT =
     buildConf("spark.sql.analyzer.dontDeduplicateExpressionIfExprIdInOutput")
       .internal()
@@ -4688,6 +4710,27 @@ object SQLConf {
       .intConf
       .checkValue(v => v == 1 || v == 2, "Must be 1 or 2")
       .createWithDefault(2)
+
+  val STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS =
+    buildConf("spark.sql.streaming.stateStore.rocksdb.reuseJoinProbeIterators.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("When true, the probes of stream-stream joins with state format version 4 reuse one " +
+        "RocksDB iterator per task and column family instead of creating one per probe: each " +
+        "probe resets the iterator's upper bound, refreshes it to see the latest writes and " +
+        "seeks it. A range probe on a reused iterator also compares each key it reads with its " +
+        "upper bound and ends at the first key at or past it, one unsigned byte-array " +
+        "comparison per key, because RocksDB does not document whether it honors a bound " +
+        "rewritten in place. A probe that overlaps an unfinished one uses a separate iterator, " +
+        "so a probe that is neither fully consumed nor closed makes the later probes of its " +
+        "task on the same column family use separate iterators until it is consumed or closed. " +
+        "Between probes, and from the task's last probe until the task ends, the reused " +
+        "iterator keeps the RocksDB version it last refreshed to, so a memtable flushed by the " +
+        "commit stays in memory and SST files removed by compaction stay on disk until the " +
+        "task ends or the RocksDB instance is closed or loads another version.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(false)
 
   val STREAMING_AGGREGATION_STATE_FORMAT_VERSION =
     buildConf("spark.sql.streaming.aggregation.stateFormatVersion")
@@ -10913,6 +10956,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def stateStoreSkipNullsForStreamStreamJoins: Boolean =
     getConf(STATE_STORE_SKIP_NULLS_FOR_STREAM_STREAM_JOINS)
+
+  def stateStoreRocksDBReuseJoinProbeIterators: Boolean =
+    getConf(STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS)
 
   def stateStoreCoordinatorMultiplierForMinVersionDiffToLog: Long =
     getConf(STATE_STORE_COORDINATOR_MULTIPLIER_FOR_MIN_VERSION_DIFF_TO_LOG)
