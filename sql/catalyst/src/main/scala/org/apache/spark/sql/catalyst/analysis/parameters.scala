@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Expression, LeafExpression, Literal, SubqueryExpression, Unevaluable}
+import org.apache.spark.sql.catalyst.expressions.{CursorDefinition, Expression, LeafExpression, Literal, SubqueryExpression, Unevaluable}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SupervisingCommand, V2WriteCommand}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
@@ -211,7 +211,9 @@ object BindParameters extends Rule[LogicalPlan] with QueryErrorsBase {
     // A cursor body has its own source text. Attribute a bound literal to this occurrence of
     // the marker, not to the USING argument in the enclosing statement.
     def atMarker(value: Expression): Expression = value match {
-      case lit: Literal if CurrentOrigin.get.objectType.contains("CURSOR") => lit.copy()
+      case lit: Literal
+          if CurrentOrigin.get.objectType.contains(CursorDefinition.OriginObjectType) =>
+        lit.copy()
       case other => other
     }
     val replace = f.andThen((value: Expression) => atMarker(value))

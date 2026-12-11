@@ -126,7 +126,9 @@ import org.apache.spark.unsafe.types.UTF8String
         and the body of a view or SQL function still reads the real variable.
       * relations - Optional constant array of `named_struct('name', ..., 'schema', ...)`
         entries. Each name is a relation that `ANALYZE` treats as existing with the DDL
-        schema; nothing is created. Query sources and the targets of INSERT, UPDATE,
+        schema; nothing is created. An unqualified entry `v` uses the call's catalog and
+        schema. Use `session.v` or `system.session.v` for a local temp view.
+        Query sources and the targets of INSERT, UPDATE,
         DELETE, and MERGE resolve to the entry. DDL and other commands that name a table
         act on the catalog's own objects, and the body of a view or SQL function, or the
         definition of a metric view, still reads the real relation. A time-travel read

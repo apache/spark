@@ -17,8 +17,7 @@
 
 package org.apache.spark.sql.catalyst.parser
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, Literal}
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.catalyst.expressions.Expression
 
 /**
  * Context for passing parameter values to the SQL parser.
@@ -26,9 +25,6 @@ import org.apache.spark.sql.types.DataType
  * rather than during analysis.
  */
 sealed trait ParameterContext
-
-/** ANALYZE knows this argument's type. Bind it as a typed NULL without replacing its SQL text. */
-private[sql] final class DeferredParameter(dataType: DataType) extends Literal(null, dataType)
 
 /**
  * Context for named parameters (e.g., :paramName).
@@ -55,17 +51,29 @@ case class HybridParameterContext(
     args: Seq[Expression],
     paramNames: Seq[String]) extends ParameterContext
 
+/** ANALYZE binds the arguments at these normalized positions without replacing their SQL text. */
+private[sql] case class AnalyzeParameterContext(
+    params: HybridParameterContext,
+    deferredPositions: Set[Int]) extends ParameterContext
+
 object HybridParameterContext {
-  /**
-   * Resolve arguments by name, then read them back in USING order. Repeated names use the last
-   * value even if the statement being parsed uses positional markers.
-   */
   private[sql] def prepare[A <: Expression](
       args: Seq[A],
       names: Seq[String])(
       resolve: Map[String, A] => Map[String, Expression]): HybridParameterContext = {
+    HybridParameterContext(normalize(args, names)(resolve), names)
+  }
+
+  /**
+   * Resolve arguments by name, then read them back in USING order. Repeated names use the last
+   * value even if the statement being parsed uses positional markers.
+   */
+  private[sql] def normalize[A, B](
+      args: Seq[A],
+      names: Seq[String])(
+      resolve: Map[String, A] => Map[String, B]): Seq[B] = {
     val keys = args.indices.map(i => names.lift(i).filter(_.nonEmpty).getOrElse(s"_pos_$i"))
     val resolved = resolve(keys.zip(args).toMap)
-    HybridParameterContext(keys.map(resolved), names)
+    keys.map(resolved)
   }
 }

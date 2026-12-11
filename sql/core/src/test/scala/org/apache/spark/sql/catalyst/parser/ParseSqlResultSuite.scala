@@ -94,6 +94,22 @@ class ParseSqlResultSuite extends SparkFunSuite {
     }
   }
 
+  test("cursor declaration metadata uses the current call's parser settings") {
+    val script = """BEGIN DECLARE c CURSOR FOR SELECT "col"; END"""
+    SQLConf.withExistingConf(new SQLConf) {
+      SQLConf.get.setConf(SQLConf.SQL_SCRIPTING_ENABLED, true)
+      SQLConf.get.setConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED, true)
+      SQLConf.get.setConf(SQLConf.ANSI_ENABLED, true)
+      def columnName(quotedIdentifiers: Boolean): JValue = {
+        SQLConf.get.setConf(SQLConf.DOUBLE_QUOTED_IDENTIFIERS, quotedIdentifiers)
+        val declaration = (obj(script) \ "statements").children.head
+        (declaration \ "select_list").children.head \ "name"
+      }
+      assert(columnName(false) === JArray(Nil))
+      assert(columnName(true) === JArray(List(JString("col"))))
+    }
+  }
+
   test("batches return one statement object per statement with source spans") {
     Seq("select 1; select 2", "select 1; select 2;").foreach { sql =>
       val statements = objs(sql)
