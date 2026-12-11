@@ -174,17 +174,21 @@ private[spark] class TaskSchedulerImpl(
    *
    * Computed from the TaskSetManagers so it is resource-profile-scoped, skips zombie (superseded)
    * attempts so a retried stage is not double-counted, and is taken under a single lock so the
-   * count is one consistent snapshot (both the per-profile total and the excluded members are read
-   * together).
+   * count is one consistent snapshot (the per-profile total, the excluded members and the set of
+   * decommissioning executors are read together).
    *
    * A task that is running on a decommissioning executor is not counted. That executor no longer
    * accepts tasks, so the scheduler backend leaves its slots out of the capacity that this count
    * is compared against, and the task holds none of the counted slots. The task is counted again
-   * if it fails or is killed there, or once this scheduler learns that the executor is lost,
-   * because it then needs a slot on another executor. A pipelined group that was admitted while
-   * the task was left out then competes with it for that slot; this is accepted. This assumes
-   * that no task has a second running copy within its task set, which holds because a pipelined
-   * job is rejected while speculation is enabled.
+   * as soon as it no longer runs there while its work still has to be done: when it fails or is
+   * killed there, or when this scheduler learns that the executor is lost. When its stage is
+   * retried, its work is counted again as a task of the new attempt. The work then needs a slot
+   * on another executor, and a pipelined group that was admitted while the task was left out
+   * competes with it for that slot; this is accepted. A task that finishes there is also counted
+   * again until its result has been handled, which errs toward a rejection. This assumes that no
+   * task has a second running copy within its task set. That holds because this count is used
+   * only by the pipelined-group admission, which runs only while speculation, an application-wide
+   * setting, is off.
    */
   private[scheduler] def outstandingTasksForOtherWorkInProfile(
       resourceProfileId: Int, excludeStageIds: Set[Int]): Int = synchronized {

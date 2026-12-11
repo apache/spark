@@ -2918,21 +2918,30 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     val launched = taskScheduler.resourceOffers(workerOffers).flatten
     assert(launched.count(_.executorId == "executor0") === 2)
     assert(launched.count(_.executorId == "executor1") === 1)
+    // No executor is decommissioning, so all 4 tasks are charged: 3 running and 1 enqueued.
     assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 4)
 
-    // executor0 starts decommissioning. Only the task on executor1 and the enqueued task are
-    // charged from now on.
+    // executor0 starts decommissioning. Its two tasks are left out, so only the task on executor1
+    // and the enqueued task are charged: 4 - 2 = 2.
     taskScheduler.executorDecommission("executor0", ExecutorDecommissionInfo("test", None))
     assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 2)
 
-    // The loss of executor0 is reported before its reason is known. Its two tasks will be
-    // enqueued again when the reason arrives, so they are charged again from now on.
-    taskScheduler.executorLost("executor0", LossReasonPending)
-    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 4)
+    // executor1 starts decommissioning too, while executor0 still is. The tasks on both are left
+    // out, so only the enqueued task is charged: 4 - 2 - 1 = 1. A count that leaves out the tasks
+    // of only one decommissioning executor would give 2 or 3.
+    taskScheduler.executorDecommission("executor1", ExecutorDecommissionInfo("test", None))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
 
-    // The reason arrives, and the two tasks are enqueued again.
+    // The loss of executor0 is reported before its reason is known. Its two tasks will be
+    // enqueued again when the reason arrives, so they are charged again from now on. executor1
+    // is still decommissioning, so its task stays left out: 4 - 1 = 3.
+    taskScheduler.executorLost("executor0", LossReasonPending)
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 3)
+
+    // The reason arrives, and the two tasks are enqueued again. Three tasks are now enqueued, and
+    // the task on executor1 stays left out: 4 - 1 = 3.
     taskScheduler.executorLost("executor0", ExecutorProcessLost("test"))
-    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 4)
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 3)
   }
 
   test("SPARK-62875: outstandingTasksForOtherWorkInProfile leaves out only the tasks it would " +

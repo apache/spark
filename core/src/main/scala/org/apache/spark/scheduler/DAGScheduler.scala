@@ -2382,10 +2382,11 @@ private[spark] class DAGScheduler(
    * tasks charges a busy neighbor's queued backlog against capacity too, so a group is not admitted
    * against slots other work is already committed to. A task that is running on a decommissioning
    * executor is not charged, because that executor's slots are no longer part of the capacity. If
-   * such a task does not finish there, it is enqueued again and competes with a group admitted in
-   * between (see `TaskSchedulerImpl.outstandingTasksForOtherWorkInProfile`). Fails the job via
-   * `listener` with no retry -- a transient shortfall is the caller's to retry. Returns true (job
-   * failed) if it does not fit.
+   * its work has to run on another executor instead, it is charged again and competes with a group
+   * admitted in between (see `TaskSchedulerImpl.outstandingTasksForOtherWorkInProfile`).
+   * Fails the job via `listener` with no retry --
+   * a transient shortfall is the caller's to retry (e.g. the streaming batch loop reruns it).
+   * Returns true (job failed) if it does not fit.
    *
    * The likeness to barrier's slot check is only that both reject before any stage is created
    * (leaving no partial state) and compute demand from the RDD graph. Retry behavior differs
