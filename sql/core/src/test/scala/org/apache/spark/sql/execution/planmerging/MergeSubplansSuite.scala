@@ -2714,39 +2714,48 @@ class MergeSubplansSuite extends PlanTest {
     ScalarSubquery(pushed.groupBy()(sum(attr).as(s"sum_$column")))
   }
 
-  test("merge scans of a source that returns its filters as one conjunction") {
-    val table = new TestConjunctionReturningTable
-    val subqueries = Seq("a", "b").map(conjunctionSubquery(table, _, 0, 9))
-    // The source evaluates neither filter, so neither is a strict filter of its scan.
-    subqueries.foreach { subquery =>
-      assert(v2Scans(subquery.plan).head.pushedFilters.isEmpty)
-    }
+  // The filters that a scan enforces do not depend on whether Spark leaves filters out after
+  // the scan, so the two tests below run with and without that.
+  gridTest("merge scans of a source that returns its filters as one conjunction")(
+      Seq(true, false)) { removeFilters =>
+    withSQLConf(
+        SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> removeFilters.toString) {
+      val table = new TestConjunctionReturningTable
+      val subqueries = Seq("a", "b").map(conjunctionSubquery(table, _, 0, 9))
+      // The source evaluates neither filter, so neither is a strict filter of its scan.
+      subqueries.foreach { subquery =>
+        assert(v2Scans(subquery.plan).head.pushedFilters.isEmpty)
+      }
 
-    val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
-    val scans = v2Scans(optimized)
-    assert(scans.size == 1, s"expected the scans to merge:\n$optimized")
-    val scan = scans.head
-    assert(scan.output.map(_.name).toSet == Set("id", "a", "b"))
-    assert(scan.pushedFilters.isEmpty)
-    // The merged plan still evaluates the returned conjunction above the scan.
-    val id = scan.output.find(_.name == "id").get
-    val conditions = optimized.collectWithSubqueries {
-      case Filter(condition, _: DataSourceV2ScanRelation) => condition
+      val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
+      val scans = v2Scans(optimized)
+      assert(scans.size == 1, s"expected the scans to merge:\n$optimized")
+      val scan = scans.head
+      assert(scan.output.map(_.name).toSet == Set("id", "a", "b"))
+      assert(scan.pushedFilters.isEmpty)
+      // The merged plan still evaluates the returned conjunction above the scan.
+      val id = scan.output.find(_.name == "id").get
+      val conditions = optimized.collectWithSubqueries {
+        case Filter(condition, _: DataSourceV2ScanRelation) => condition
+      }
+      assert(conditions.nonEmpty && conditions.forall { condition =>
+        ExpressionSet(splitConjunctivePredicates(condition)) ==
+          ExpressionSet(Seq(id > 0, id < 9))
+      }, s"expected the filters above the merged scan:\n$optimized")
     }
-    assert(conditions.nonEmpty && conditions.forall { condition =>
-      ExpressionSet(splitConjunctivePredicates(condition)) == ExpressionSet(Seq(id > 0, id < 9))
-    }, s"expected the filters above the merged scan:\n$optimized")
   }
 
-  test("merge scans of a source that returns different filters as one conjunction each") {
-    val table = new TestConjunctionReturningTable
-    val subqueries =
-      Seq(conjunctionSubquery(table, "a", 0, 9), conjunctionSubquery(table, "b", 2, 5))
+  gridTest("merge scans of a source that returns different filters as one conjunction each")(
+      Seq(true, false)) { removeFilters =>
     // The source evaluates no filter, so the scans have no strict filter and differ only in the
     // filters that Spark evaluates above them. They merge as other such scans do.
     withSQLConf(
+        SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> removeFilters.toString,
         SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_ENABLED.key -> "true",
         SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED.key -> "true") {
+      val table = new TestConjunctionReturningTable
+      val subqueries =
+        Seq(conjunctionSubquery(table, "a", 0, 9), conjunctionSubquery(table, "b", 2, 5))
       val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
       val scans = v2Scans(optimized)
       assert(scans.size == 1, s"expected the scans to merge:\n$optimized")

@@ -1421,10 +1421,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
    * The filters that `pruneColumns` adds above `scanRelation` as adjustment Filters: its fully
    * pushed filters that survive pruning and its inferred filters, or none if Spark does not
    * adjust the statistics of the scan with them. The scan guarantees each of them for every row
-   * it returns: the source did not return a fully pushed filter as a post-scan filter, and an
-   * inferred filter holds for every row of the scan by the contract of
-   * `SupportsPushDownCatalystFilters.inferredFilters`. So by default `DataSourceV2Strategy`
-   * does not evaluate the ones that are still above the scan.
+   * it returns: the source evaluates each filter that it is passed and does not return as a
+   * post-scan filter, as the pushdown contract requires, and an inferred filter holds for every
+   * row of the scan by the contract of `SupportsPushDownCatalystFilters.inferredFilters`. So by
+   * default `DataSourceV2Strategy` does not evaluate the ones that are still above the scan.
    *
    * An inferred filter can match a filter that the source returned as a post-scan filter. The
    * rebuild of a merged scan is such a case: it offers the filters above the scan to the
