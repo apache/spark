@@ -255,6 +255,33 @@ class ExternalSorterSuite extends SparkFunSuite with LocalSparkContext {
     }
   }
 
+  test("disk spill write time accumulates across spill files") {
+    val conf = new SparkConf(false)
+      .set(SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD, 10)
+      .set(SHUFFLE_SPILL_INITIAL_MEM_THRESHOLD, Long.MaxValue)
+      .set(SHUFFLE_SPILL_BATCH_SIZE, 2L)
+      .set(SHUFFLE_COMPRESS, false)
+    sc = new SparkContext("local", "test", conf)
+    val context = MemoryTestingUtils.fakeTaskContext(sc.env)
+    val sorter = new ExternalSorter[Int, Int, Int](context, None, None, Some(Ordering.Int))
+    try {
+      assert(context.taskMetrics().diskSpillWriteTime == 0L)
+      sorter.insertAll((1 to 30).iterator.map(i => (i, i)))
+      // The spill writes through a DiskBlockObjectWriter, whose close flushes at least once to
+      // the time tracking stream, so a real write is always observed for a non-empty spill.
+      assert(sorter.diskBytesSpilled > 0L)
+      val firstWriteTime = context.taskMetrics().diskSpillWriteTime
+      assert(firstWriteTime > 0L)
+      sorter.insertAll((31 to 60).iterator.map(i => (i, i)))
+      val finalWriteTime = context.taskMetrics().diskSpillWriteTime
+      assert(finalWriteTime > firstWriteTime)
+      assert(sorter.iterator.toList == (1 to 60).map(i => (i, i)).toList)
+      assert(context.taskMetrics().diskSpillWriteTime == finalWriteTime)
+    } finally {
+      sorter.stop()
+    }
+  }
+
   /* ============================= *
    |  Helper test utility methods  |
    * ============================= */
