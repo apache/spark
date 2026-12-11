@@ -154,8 +154,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // future use in constraint propagation, and are read by a Spark-side scan merge (see
       // TableCapability.SCAN_MERGING) to compare and re-enforce a scan's filters. A source can
       // return several filters as one conjunction. A filter that is a conjunct of a post-scan
-      // filter is not fully pushed either: DataSourceV2Strategy does not evaluate a fully pushed
-      // filter after the scan, and would then leave out the conjuncts of that post-scan filter.
+      // filter is not fully pushed either: DataSourceV2Strategy can leave a fully pushed filter
+      // out after the scan, and would then leave out the conjuncts of that post-scan filter.
       // This does not depend on whether the strategy leaves filters out, since that config can
       // change between this rule and the planning of the scan.
       val postScanFilterSet =
@@ -1117,8 +1117,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // (reflectsFullyPushedDownFilters() returns false), re-add fully pushed predicates that
       // survive pruning as adjustment Filters. These are logical Filter nodes above the scan
       // for predicates it already guarantees, so Spark can account for their effect on statistics.
-      // DataSourceV2Strategy does not evaluate the ones that are still above the scan, see
-      // postPushdownAdjustmentFilters.
+      // By default, DataSourceV2Strategy does not evaluate the ones that are still above the
+      // scan, see postPushdownAdjustmentFilters.
       //
       // If the scan opts out of inferred filter estimation (useInferredFilterEstimation() returns
       // false), or no inferred filters survive pruning, re-add fully pushed predicates that survive
@@ -1422,8 +1422,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
    * adjust the statistics of the scan with them. The scan guarantees each of them for every row
    * it returns: the source did not return a fully pushed filter as a post-scan filter, and an
    * inferred filter holds for every row of the scan by the contract of
-   * `SupportsPushDownCatalystFilters.inferredFilters`. So `DataSourceV2Strategy` does not
-   * evaluate the ones that are still above the scan.
+   * `SupportsPushDownCatalystFilters.inferredFilters`. So by default `DataSourceV2Strategy`
+   * does not evaluate the ones that are still above the scan.
    *
    * An inferred filter can match a filter that the source returned as a post-scan filter. The
    * rebuild of a merged scan is such a case: it offers the filters above the scan to the
