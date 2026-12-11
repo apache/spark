@@ -402,6 +402,34 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
     sourceDF.cache()
     checkResult()
   }
+
+  test("SPARK-62685: extract from a map or a struct built over a nondeterministic input") {
+    // Simplifying the lookup into a map built in the query read the key once per map key, and
+    // simplifying the field of a nullable struct after `withField` read the struct for the null
+    // check and again for the field. Two reads of a seeded generator draw two values, so a row
+    // could match no map key, or lose the field of a struct that is not null. A single partition
+    // makes the reference queries draw the same values.
+    val df = spark.range(0, 100, 1, 1)
+    val key = "CAST(floor(rand(0) * 3) AS INT)"
+    val expectedValues = df.selectExpr("id", key).collect().map { r =>
+      Row(r.getLong(0), Seq("a", "b", "c")(r.getInt(1)) + r.getLong(0))
+    }.toSeq
+    val struct = expr("IF(rand(1) < 0.5, NULL, named_struct('a', id))")
+    val expectedFields = df.select($"id", struct.isNull).collect().map { r =>
+      Row(r.getLong(0), if (r.getBoolean(1)) null else r.getLong(0))
+    }.toSeq
+    Seq(CodegenObjectFactoryMode.NO_CODEGEN, CodegenObjectFactoryMode.CODEGEN_ONLY).foreach {
+      codegenMode =>
+        withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> codegenMode.toString) {
+          checkAnswer(
+            df.selectExpr("id", s"map(0, 'a' || id, 1, 'b' || id, 2, 'c' || id)[$key]"),
+            expectedValues)
+          checkAnswer(
+            df.select($"id", struct.withField("b", lit(2)).getField("a")),
+            expectedFields)
+        }
+    }
+  }
 }
 
 class S100(

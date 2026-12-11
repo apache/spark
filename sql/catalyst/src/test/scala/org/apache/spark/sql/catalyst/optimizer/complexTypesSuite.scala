@@ -427,6 +427,30 @@ class ComplexTypesSuite extends PlanTest with ExpressionEvalHelper {
     checkRule(nonAnsiQuery, relation.select(Literal.create(null, LongType) as "a1"))
   }
 
+  test("SPARK-62685: don't simplify an extraction that would read a nondeterministic input twice") {
+    // The simplified map lookup compares the key with each map key, and the simplified field of
+    // a nullable struct checks the struct for null before extracting the field.
+    val key = Floor(Rand(Literal(0L)) * 2.0)
+    val mapLookup = relation.select(
+      GetMapValue(CreateMap(Seq(Literal(0L), $"id", Literal(1L), $"id" + 1L)), key) as "a")
+    checkRule(mapLookup, mapLookup)
+
+    val struct = If(
+      Rand(Literal(0L)) < 0.5,
+      Literal(null, nullableStructAttr.dataType),
+      CreateNamedStruct(Seq(Literal("a"), $"id".cast(IntegerType), Literal("b"), Literal(2))))
+    val fieldOfUpdated = relation.select(
+      GetStructField(UpdateFields(struct, WithField("c", Literal(3)) :: Nil), 0) as "a")
+    checkRule(fieldOfUpdated, fieldOfUpdated)
+
+    // A nondeterministic struct that is not nullable is read once, so it is still simplified.
+    val nonNullStruct = CreateNamedStruct(Seq(Literal("a"), Rand(Literal(0L))))
+    checkRule(
+      relation.select(
+        GetStructField(UpdateFields(nonNullStruct, WithField("c", Literal(3)) :: Nil), 0) as "a"),
+      relation.select(Rand(Literal(0L)) as "a"))
+  }
+
   test("SPARK-23500: Ensure that aggregation expressions are not simplified") {
     // Make sure that aggregation exprs are correctly ignored. Maps can't be used in
     // grouping exprs so aren't tested here.
