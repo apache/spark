@@ -2359,6 +2359,17 @@ case class OptionList(options: Seq[(String, Expression)])
   override def children: Seq[Expression] = options.map(_._2)
   override lazy val resolved: Boolean = options.map(_._2).forall(_.resolved)
 
+  override protected def flatArguments: Iterator[Any] = options.iterator.map {
+    case (key, value) =>
+      val valueString = value.toString
+      val redactedValue = SQLConf.get.redactOptions(Seq(key -> valueString)).head._2
+      if (redactedValue == valueString) {
+        key -> value
+      } else {
+        key -> Literal(redactedValue)
+      }
+  }
+
   override protected def withNewChildrenInternal(
     newChildren: IndexedSeq[Expression]): Expression = {
     assert(options.length == newChildren.length)
