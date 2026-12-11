@@ -10436,6 +10436,23 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-50593: reporting a scan's partitioning does not ask for the canonical name") {
+    // Only comparing two transforms needs their identity. An aggregate over one scan compares
+    // nothing, so a function whose canonicalName() fails does not fail it, as on master.
+    withFunction(UnboundThrowingNameBucketFunction) {
+      createTable("cn", columns, Array(bucket(4, "id")))
+      sql("INSERT INTO testcat.ns.cn VALUES (1, 'a', CAST('2022-01-01' AS timestamp)), " +
+        "(5, 'b', CAST('2022-01-01' AS timestamp))")
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          val df = sql("SELECT id, count(*) FROM testcat.ns.cn GROUP BY id")
+          checkAnswer(df, Seq(Row(1, 1L), Row(5, 1L)))
+          assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty, s"AQE $aqe")
+        }
+      }
+    }
+  }
+
   test("SPARK-50593: a direction that implements no reducer leaves the pair unreduced") {
     // UnimplementedDirectionBucketFunction reduces bucket(12) onto bucket(8) by gcd 4 from the
     // finer side, and the coarser side does not implement a reducer. A gcd reducer is two-sided,

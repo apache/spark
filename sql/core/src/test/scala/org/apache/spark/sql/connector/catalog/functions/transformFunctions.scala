@@ -285,6 +285,23 @@ object UnboundUnimplementedDirectionBucketFunction extends UnboundFunction {
   override def name(): String = "bucket"
 }
 
+/** A bucket function whose `canonicalName()` fails, e.g. on a missing dependency. */
+object ThrowingNameBucketFunction extends ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+  override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+  override def resultType(): DataType = IntegerType
+  override def name(): String = "bucket"
+  override def canonicalName(): String = throw new IllegalStateException("canonicalName")
+  override def toString: String = name()
+  override def produceResult(input: InternalRow): Int =
+    Math.floorMod(input.getLong(1), input.getInt(0))
+}
+
+object UnboundThrowingNameBucketFunction extends UnboundFunction {
+  override def bind(inputType: StructType): BoundFunction = ThrowingNameBucketFunction
+  override def description(): String = name()
+  override def name(): String = "bucket"
+}
+
 // the result should be consistent with BucketTransform defined at InMemoryBaseTable.scala
 object BucketFunction extends ScalarFunction[Int] with ReducibleFunction[Int, Int] {
   override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)

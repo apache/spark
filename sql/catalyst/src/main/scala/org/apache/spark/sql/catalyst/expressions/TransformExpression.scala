@@ -142,12 +142,21 @@ case class TransformExpression(
   /**
    * Extract literal children (constant parameters) from this transform. These are constant
    * arguments like the bucket count in `bucket(n, col)` or the width in `truncate(col, width)`.
-   * Positions are dropped, so this is for handing parameters to a connector reducer or naming
-   * them in a message, NOT for identity -- see [[functionId]] and
-   * [[TransformFunctionId.argumentShapes]].
+   * Positions are dropped, so this is for handing parameters to a connector reducer, naming them
+   * in a message, or checking their types ([[literalsCompareExactly]]), NOT for comparing two
+   * transforms -- see [[functionId]] and [[TransformFunctionId.argumentShapes]].
    */
   private[sql] lazy val literalChildren: Seq[Literal] =
     children.collect { case l: Literal => l }
+
+  /**
+   * Whether every literal parameter has a type that `Literal` equality compares exactly. The one
+   * rule for floating point parameters: [[functionId]] is None without it, and a scan asks it
+   * directly (`KeyedPartitioning.supportsExpressions`), without calling the connector's
+   * `canonicalName()`.
+   */
+  private[sql] lazy val literalsCompareExactly: Boolean =
+    literalChildren.forall(l => TransformExpression.comparesExactly(l.dataType))
 
   /**
    * The bucket count of a transform resolved from a V2 `bucket(numBuckets, col)`
@@ -199,11 +208,10 @@ case class TransformExpression(
    * other, and a scan partitioned by it reports no partitioning
    * (`KeyedPartitioning.supportsExpressions`).
    */
-  lazy val functionId: Option[TransformFunctionId] = {
+  lazy val functionId: Option[TransformFunctionId] = if (!literalsCompareExactly) None else {
     import TransformFunctionId.ArgumentShape
     val shapes = children.map {
-      case l: Literal =>
-        Option.when(TransformExpression.comparesExactly(l.dataType))(ArgumentShape.Param(l))
+      case l: Literal => Some(ArgumentShape.Param(l))
       case t: TransformExpression => t.functionId.map(ArgumentShape.Nested(_))
       case e => TransformExpression.columnShape(e)
     }

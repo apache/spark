@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCoercion}
 import org.apache.spark.sql.catalyst.encoders.{ExamplePoint, ExamplePointUDT}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
+import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData, IntervalUtils}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, Reducer, ReducibleFunction, ScalarFunction}
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -142,6 +143,33 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val point = new ExamplePointUDT
     val udtParam = Literal.create(point.serialize(new ExamplePoint(0.0, 1.0)), point)
     assert(TransformExpression(fn, Seq(a, udtParam)).functionId.isEmpty)
+    // A scan asks the same of its transform without the identity, which calls the connector's
+    // canonicalName(), so both refuse each of these. A floating point column is not a
+    // parameter, so a transform over one still reports its partitioning.
+    val mapParam = Literal.create(Map(1 -> 0.0), MapType(IntegerType, DoubleType))
+    val mapKeyParam = Literal.create(Map(0.0 -> 1), MapType(DoubleType, IntegerType))
+    val structParam = Literal.create(InternalRow(0.0),
+      StructType(Seq(StructField("d", DoubleType))))
+    Seq(t(0.0, DoubleType), t(0.0f, FloatType), TransformExpression(fn, Seq(a, nested)),
+        TransformExpression(fn, Seq(a, udtParam)), TransformExpression(fn, Seq(a, mapParam)),
+        TransformExpression(fn, Seq(a, mapKeyParam)), TransformExpression(fn, Seq(a, structParam)),
+        TransformExpression(fn, Seq(a, Literal(2), Literal(0.0)))).foreach { p =>
+      assert(p.functionId.isEmpty, p)
+      assert(!KeyedPartitioning.supportsExpressions(Seq(p)), p)
+    }
+    // So is a nested transform's own parameter, and a transform with no column or two, which no
+    // scan reports.
+    val twoColumns = TransformExpression(fn, Seq(a, b, Literal(0.0)))
+    Seq(TransformExpression(fn, Seq(Literal(4), t(0.0, DoubleType))),
+        TransformExpression(fn, Seq(Literal(0.0))), twoColumns).foreach { p =>
+      assert(p.functionId.isEmpty, p)
+    }
+    val d = AttributeReference("d", DoubleType)()
+    val overDouble = TransformExpression(fn, Seq(d, Literal(2)))
+    assert(KeyedPartitioning.supportsExpressions(Seq(overDouble)), overDouble)
+    // An exact fractional type is a parameter like any other.
+    val decimal = t(Decimal(BigDecimal("1.50"), 10, 2), DecimalType(10, 2))
+    assert(decimal.functionId.isDefined && KeyedPartitioning.supportsExpressions(Seq(decimal)))
     assert(!t(0.0, DoubleType).isSameFunction(t(-0.0, DoubleType)))
     assert(!t(1.5, DoubleType).isSameFunction(t(1.5, DoubleType)))
     assert(t(2, IntegerType).isSameFunction(t(2, IntegerType)), "other types keep their identity")

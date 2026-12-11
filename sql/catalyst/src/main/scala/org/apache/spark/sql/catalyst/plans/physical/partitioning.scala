@@ -1342,11 +1342,13 @@ object KeyedPartitioning {
   }
 
   def supportsExpressions(expressions: Seq[Expression]): Boolean = {
-    // Exactly one column argument, a plain column reference, and an identity
+    // Exactly one column argument, a plain column reference, and literal parameters that `Literal`
+    // equality compares exactly, which is what gives such a transform an identity
     // (`TransformExpression.functionId`): a partitioning by a transform that cannot be told apart
-    // from another could be merged with one's, e.g. by a union.
+    // from another could be merged with one's, e.g. by a union. Asked without the connector's
+    // `canonicalName()`, which only comparing two transforms needs.
     def isSupportedTransform(transform: TransformExpression): Boolean =
-      transform.functionId.isDefined && (transform.columnSlots match {
+      transform.literalsCompareExactly && (transform.columnSlots match {
         case Seq(col) => isReference(col)
         case _ => false
       })
