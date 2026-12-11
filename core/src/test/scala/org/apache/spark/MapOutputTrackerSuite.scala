@@ -37,7 +37,7 @@ import org.apache.spark.network.shuffle.ExternalBlockStoreClient
 import org.apache.spark.rpc.{RpcAddress, RpcCallContext, RpcEndpoint, RpcEndpointRef, RpcEnv}
 import org.apache.spark.scheduler.{CompressedMapStatus, HighlyCompressedMapStatus, MapStatus, MergeStatus}
 import org.apache.spark.shuffle.{FetchFailedException, MetadataFetchFailedException}
-import org.apache.spark.storage.{BlockManagerId, BlockManagerMasterEndpoint, ShuffleBlockId, ShuffleMergedBlockId}
+import org.apache.spark.storage.{BlockId, BlockManagerId, BlockManagerMasterEndpoint, ShuffleBlockId, ShuffleMergedBlockId}
 import org.apache.spark.util.collection.Utils.createArray
 
 class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
@@ -53,13 +53,13 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
     RpcEnv.create(name, host, port, conf, securityManager)
   }
 
-  /** Build a MapStatus the way a mapper running with `sparkConf` would, checksum included. */
   private def stampedMapStatus(
       loc: BlockManagerId,
       uncompressedSizes: Array[Long],
       mapTaskId: Long,
       sparkConf: SparkConf): MapStatus = {
     val prevEnv = SparkEnv.get
+    // Supply only the conf read by mapper-side stamping without starting a SparkContext.
     val env = mock(classOf[SparkEnv])
     when(env.conf).thenReturn(sparkConf)
     SparkEnv.set(env)
@@ -597,9 +597,14 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
     }
   }
 
-  test("MapStatus checksum is verified on the reducer's fetch, once per shuffle") {
-    val newConf = new SparkConf
-    newConf.set(SHUFFLE_MAP_STATUS_CHECKSUM_ENABLED, true)
+  gridTest("MapStatus checksum is verified before caching on executor fetch")(
+      Seq(false, true)) { pushBased =>
+    val newConf = new SparkConf(loadDefaults = false)
+      .set(SHUFFLE_MAP_STATUS_CHECKSUM_ENABLED, true)
+      .set(SHUFFLE_MAP_STATUS_CHECKSUM_ALGORITHM, "CRC32")
+      .set(PUSH_BASED_SHUFFLE_ENABLED, pushBased)
+      .set(IS_TESTING, true)
+      .set(SERIALIZER, "org.apache.spark.serializer.KryoSerializer")
 
     val rpcEnv = createRpcEnv("spark")
     val masterTracker = newTrackerMaster(newConf)
@@ -611,26 +616,55 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
     workerTracker.trackerEndpoint =
       workerRpcEnv.setupEndpointRef(rpcEnv.address, MapOutputTracker.ENDPOINT_NAME)
 
-    try {
-      // A healthy shuffle must still verify.
-      masterTracker.registerShuffle(30, 2, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES)
-      masterTracker.registerMapOutput(30, 0,
-        stampedMapStatus(BlockManagerId("a", "hostA", 1000), Array(1000L), 5, newConf))
-      masterTracker.registerMapOutput(30, 1,
-        stampedMapStatus(BlockManagerId("b", "hostB", 1000), Array(2000L), 6, newConf))
-      workerTracker.updateEpoch(masterTracker.getEpoch)
-      assert(workerTracker.getMapSizesByExecutorId(30, 0).length === 2)
-
-      // An unstamped status carries a zero, which fails as a corrupted value would.
-      masterTracker.registerShuffle(31, 1, MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES)
-      masterTracker.registerMapOutput(31, 0,
-        MapStatus(BlockManagerId("c", "hostC", 1000), Array(1000L), 7))
-      workerTracker.updateEpoch(masterTracker.getEpoch)
-      val e = intercept[MetadataFetchFailedException] {
-        workerTracker.getMapSizesByExecutorId(31, 0)
+    def fetch(shuffleId: Int)
+        : Iterator[(BlockManagerId, collection.Seq[(BlockId, Long, Int)])] = {
+      if (pushBased) {
+        workerTracker.getPushBasedShuffleMapSizesByExecutorId(shuffleId, 0).iter
+      } else {
+        workerTracker.getMapSizesByExecutorId(shuffleId, 0)
       }
-      assert(e.getMessage.contains("MapStatus checksum verification failed"))
-      assert(e.getMessage.contains("mapId=7"))
+    }
+
+    try {
+      val numReduces = if (pushBased) 1 else MergeStatus.SHUFFLE_PUSH_DUMMY_NUM_REDUCES
+      val statuses = Seq(
+        stampedMapStatus(BlockManagerId("a", "hostA", 1000), Array(1000L), 5, newConf),
+        stampedMapStatus(BlockManagerId("b", "hostB", 1000), Array(2000L), 6, newConf))
+      masterTracker.registerShuffle(30, statuses.size, numReduces)
+      statuses.zipWithIndex.foreach { case (status, index) =>
+        masterTracker.registerMapOutput(30, index, status)
+      }
+      workerTracker.updateEpoch(masterTracker.getEpoch)
+      val expected = statuses.zipWithIndex.map { case (status, index) =>
+        val block = (ShuffleBlockId(30, status.mapId, 0), status.getSizeForBlock(0), index)
+        status.location -> Seq(block)
+      }.toMap
+      assert(fetch(30).toMap === expected)
+
+      masterTracker.registerShuffle(31, 1, numReduces)
+      val unstamped = stampedMapStatus(BlockManagerId("c", "hostC", 1000), Array(1000L), 7,
+        newConf.clone().set(SHUFFLE_MAP_STATUS_CHECKSUM_ENABLED, false))
+      assert(unstamped.metadataChecksum === 0)
+      masterTracker.registerMapOutput(31, 0, unstamped)
+      workerTracker.updateEpoch(masterTracker.getEpoch)
+      // Do not invalidate the cache between fetches: rejected statuses must never be cached.
+      (1 to 2).foreach { attempt =>
+        withClue(s"fetch attempt $attempt, pushBased=$pushBased: ") {
+          val e = intercept[MetadataFetchFailedException] {
+            fetch(31).toList
+          }
+          assert(e.getMessage.contains("MapStatus checksum verification failed"))
+          assert(e.getMessage.contains("mapId=7"))
+        }
+      }
+      if (pushBased) {
+        // The plain path must not reuse rejected map statuses even if merge statuses are absent.
+        val e = intercept[MetadataFetchFailedException] {
+          workerTracker.getMapSizesByExecutorId(31, 0).toList
+        }
+        assert(e.getMessage.contains("MapStatus checksum verification failed"))
+        assert(e.getMessage.contains("mapId=7"))
+      }
     } finally {
       masterTracker.stop()
       workerTracker.stop()

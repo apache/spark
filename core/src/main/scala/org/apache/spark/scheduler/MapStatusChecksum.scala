@@ -18,8 +18,6 @@
 package org.apache.spark.scheduler
 
 import java.io.{BufferedOutputStream, DataOutputStream, OutputStream}
-import java.util.Locale
-import java.util.zip.{Adler32, Checksum, CRC32}
 
 import scala.util.control.NonFatal
 
@@ -27,30 +25,16 @@ import org.apache.spark.{SparkConf, SparkEnv}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.internal.config.{SHUFFLE_MAP_STATUS_CHECKSUM_ALGORITHM, SHUFFLE_MAP_STATUS_CHECKSUM_ENABLED}
+import org.apache.spark.network.shuffle.checksum.ShuffleChecksumHelper
 import org.apache.spark.shuffle.MetadataFetchFailedException
 
 /**
- * Integrity checksums over the shuffle metadata a [[MapStatus]] carries from the mapper that
- * produced it to the reducers that consume it. Corruption on that path would otherwise let
- * reducers act on wrong block sizes, and a non-empty partition flipped to size zero is
- * silently skipped rather than fetched.
- *
- * The mapper stamps a status in its own constructor and the value then crosses the wire
- * verbatim; a reducer recomputes it once per shuffle. A mismatch raises a
- * [[MetadataFetchFailedException]], which Spark's fetch-failure path turns into a stage retry.
+ * Stamps [[MapStatus.metadataChecksum]] in the map task's status constructor and preserves it
+ * verbatim across serialization. Executors verify statuses fetched from the driver before
+ * caching them. Driver-side reads, including local-mode reduce tasks and adaptive-execution
+ * statistics, are not verified. A mismatch raises a [[MetadataFetchFailedException]].
  */
 private[spark] object MapStatusChecksum extends Logging {
-
-  val ADLER32 = "ADLER32"
-  val CRC32_ALG = "CRC32"
-
-  /** Return a fresh Checksum instance for the given algorithm name. */
-  def newChecksum(algorithm: String): Checksum = algorithm.toUpperCase(Locale.ROOT) match {
-    case ADLER32 => new Adler32
-    case CRC32_ALG => new CRC32
-    case other =>
-      throw new IllegalArgumentException(s"Unsupported MapStatus checksum algorithm: $other")
-  }
 
   /** The mapper's stamp, called from a status's constructor. Returns 0 when the feature is off. */
   def compute(status: MapStatus): Int = {
@@ -63,7 +47,7 @@ private[spark] object MapStatusChecksum extends Logging {
   }
 
   def compute(status: MapStatus, algorithm: String): Int = {
-    val checksum = newChecksum(algorithm)
+    val checksum = ShuffleChecksumHelper.getChecksumByAlgorithm(algorithm)
     val out = new DataOutputStream(new BufferedOutputStream(new OutputStream {
       override def write(b: Int): Unit = checksum.update(b)
       override def write(b: Array[Byte], off: Int, len: Int): Unit = checksum.update(b, off, len)
@@ -74,7 +58,7 @@ private[spark] object MapStatusChecksum extends Logging {
   }
 
   /**
-   * Verify a freshly deserialized array of map statuses, once per executor per shuffle. Null
+   * Verify a freshly deserialized array of map statuses before caching it on an executor. Null
    * entries are mappers whose output is not registered yet; `convertMapStatuses` still fails
    * those for any reduce task that needs them.
    */
@@ -96,9 +80,7 @@ private[spark] object MapStatusChecksum extends Logging {
               logError(errorMessage)
               throw new MetadataFetchFailedException(shuffleId, -1, errorMessage.message)
           }
-          // An unstamped status carries a zero, and fails here as a corrupted value would: a
-          // MapStatus never crosses an application boundary, so every status was stamped by a
-          // mapper running with this same configuration.
+          // Map statuses use the same application-level checksum configuration.
           if (actual != status.metadataChecksum) {
             val errorMessage = log"MapStatus checksum verification failed:" +
               log" shuffleId=${MDC(SHUFFLE_ID, shuffleId)}" +

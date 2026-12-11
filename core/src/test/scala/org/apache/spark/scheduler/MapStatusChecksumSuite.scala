@@ -32,8 +32,9 @@ import org.apache.spark.storage.BlockManagerId
 class MapStatusChecksumSuite extends SparkFunSuite {
 
   private val loc = BlockManagerId("exec-1", "host-1", 7337)
-  private val CRC32Alg = MapStatusChecksum.CRC32_ALG
-  private val ADLER32Alg = MapStatusChecksum.ADLER32
+  private val CRC32Alg = "CRC32"
+  private val ADLER32Alg = "ADLER32"
+  private val CRC32CAlg = "CRC32C"
   private val failureMarker = "MapStatus checksum verification failed"
 
   test("the compressed metadata is the ids, a length prefix, and the compressed sizes") {
@@ -74,10 +75,7 @@ class MapStatusChecksumSuite extends SparkFunSuite {
       reference.update(bytes)
       assert(reference.getValue.toInt === status.metadataChecksum)
 
-      // The cost of a verification: three longs, three length prefixes, the skew size byte, the
-      // two bitmaps and five bytes per accurately-recorded block. The partition count does not
-      // appear, which is the whole point -- 100,000 partitions cost a few dozen bytes unless a
-      // bitmap is genuinely dense.
+      // The fixed fields take 37 bytes, plus the two bitmaps and five bytes per huge block.
       assert(bytes.length === 37
         + getField[RoaringBitmap](status, "emptyBlocks").serializedSizeInBytes()
         + getField[RoaringBitmap](status, "skewedBlocks").serializedSizeInBytes()
@@ -91,8 +89,6 @@ class MapStatusChecksumSuite extends SparkFunSuite {
     assert(ids.length > 1)
     assert(ids.toSeq === ids.sorted.toSeq, "the production path must emit sorted ids")
 
-    // Reversed ids are metadata writeForChecksum refuses to encode, rather than hash into a
-    // value that would depend on the order a reducer happened to rebuild them in.
     // Keep the mapper's original checksum so verification handles the corrupted metadata.
     setField(status, "hugeBlockIds", ids.reverse)
     val e = intercept[MetadataFetchFailedException] {
@@ -102,15 +98,18 @@ class MapStatusChecksumSuite extends SparkFunSuite {
     assert(e.getMessage.contains("Huge block ids are not in increasing order"))
   }
 
-  test("newChecksum rejects unsupported algorithm names") {
+  test("checksum configuration accepts supported algorithms and rejects unsupported names") {
+    Seq(CRC32Alg, ADLER32Alg, CRC32CAlg).foreach { algorithm =>
+      assert(checksumConf(algorithm).get(config.SHUFFLE_MAP_STATUS_CHECKSUM_ALGORITHM) ===
+        algorithm)
+    }
+    assert(checksumConf("crc32c").get(config.SHUFFLE_MAP_STATUS_CHECKSUM_ALGORITHM) === CRC32CAlg)
     intercept[IllegalArgumentException] {
-      MapStatusChecksum.newChecksum("SHA256")
+      checksumConf("SHA256").get(config.SHUFFLE_MAP_STATUS_CHECKSUM_ALGORITHM)
     }
   }
 
   test("verification never walks the partition space") {
-    // Recomputing from `getSizeForBlock` for every partition -- a math.pow each on the
-    // compressed path -- and once per reduce task, cost minutes per task at 50,000 x 100,000.
     val originals = Seq[MapStatus](
       stamped(Array.tabulate[Long](2000)(i => if (i % 3 == 0) 1024L else 0L), mapTaskId = 1L),
       compactStatus(Array.fill[Long](100000)(1024)))
@@ -139,7 +138,7 @@ class MapStatusChecksumSuite extends SparkFunSuite {
     assert(compact.metadataChecksum === MapStatusChecksum.compute(compact, CRC32Alg))
     assert(compact.metadataChecksum !== 0)
 
-    // An all-empty stage is stamped too: a zero has to mean "feature off", never "no output".
+    // All-empty output is stamped too.
     val allEmpty = Array.fill[Long](64)(0L)
     assert(withSparkEnv(checksumConf()) { MapStatus(loc, allEmpty, 5L) }.metadataChecksum ===
       checksumOf(allEmpty, CRC32Alg, mapTaskId = 5L))
@@ -149,7 +148,7 @@ class MapStatusChecksumSuite extends SparkFunSuite {
   }
 
   test("the checksum crosses the wire unchanged") {
-    for (algorithm <- Seq(CRC32Alg, ADLER32Alg)) {
+    for (algorithm <- Seq(CRC32Alg, ADLER32Alg, CRC32CAlg)) {
       val statuses = Seq[MapStatus](
         stamped(Array[Long](0, 100, 0, 200, 0, 300), mapTaskId = 11L, algorithm),
         compactStatus(Array.tabulate[Long](100001)(i =>
@@ -163,6 +162,11 @@ class MapStatusChecksumSuite extends SparkFunSuite {
           copy.updateLocation(BlockManagerId("moved", "host-2", 7338))
           assert(copy.metadataChecksum === expected)
           verifyChecksum(copy, checksumConf(algorithm))
+          if (algorithm != CRC32Alg) {
+            intercept[MetadataFetchFailedException] {
+              verifyChecksum(copy, checksumConf(CRC32Alg))
+            }
+          }
         }
       }
     }
@@ -236,7 +240,6 @@ class MapStatusChecksumSuite extends SparkFunSuite {
   }
 
   test("metadata too inconsistent to encode fails verification") {
-    // writeForChecksum refuses these rather than hashing nonsense.
     val invalid: Seq[(String, HighlyCompressedMapStatus => Unit)] = Seq(
       "zero-sized huge block" -> (st =>
         setField(st, "hugeBlockSizes",
@@ -272,6 +275,7 @@ class MapStatusChecksumSuite extends SparkFunSuite {
 
   private def withSparkEnv[T](conf: SparkConf)(body: => T): T = {
     val prev = SparkEnv.get
+    // Supply only the conf read by mapper-side stamping without starting a SparkContext.
     val env = mock(classOf[SparkEnv])
     when(env.conf).thenReturn(conf)
     SparkEnv.set(env)
@@ -298,7 +302,6 @@ class MapStatusChecksumSuite extends SparkFunSuite {
     MapStatusChecksum.verify(shuffleId, Array(status), conf)
   }
 
-  /** A status built the way a mapper with the feature on would build it. */
   private def stamped(
       sizes: Array[Long],
       mapTaskId: Long,
@@ -308,7 +311,6 @@ class MapStatusChecksumSuite extends SparkFunSuite {
     }
   }
 
-  /** A compact status that really carries accurately-recorded (huge) blocks. */
   private def hugeStatus(): HighlyCompressedMapStatus =
     compactStatus(Array.tabulate[Long](100000)(i => if (i < 4) 1L << 30 else 1024L))
 
