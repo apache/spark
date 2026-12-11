@@ -1481,10 +1481,13 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
   }
 
   gridTest("Spark post-pushdown adjustments are not evaluated after the scan")(
-      Seq("batch", "V1", "local")) { scanKind =>
+      Seq("batch", "batch with V2 predicates", "V1", "local")) { scanKind =>
     val (source, isScanNode): (String, SparkPlan => Boolean) = scanKind match {
       case "batch" =>
         (classOf[AdvancedDataSourceV2WithSparkPostPushdownAdjustments].getName,
+          _.isInstanceOf[BatchScanExec])
+      case "batch with V2 predicates" =>
+        (classOf[V2FilterDataSourceV2WithSparkPostPushdownAdjustments].getName,
           _.isInstanceOf[BatchScanExec])
       case "V1" =>
         (classOf[V1DataSourceV2WithSparkPostPushdownAdjustments].getName,
@@ -2991,6 +2994,26 @@ class AdvancedScanBuilderWithV2Filter extends ScanBuilder
   override def build(): Scan = this
 
   override def toBatch: Batch = new AdvancedBatchWithV2Filter(predicates, requiredSchema)
+}
+
+/**
+ * [[AdvancedDataSourceV2WithV2Filter]] with a scan whose statistics do not reflect its fully
+ * pushed predicates.
+ */
+class V2FilterDataSourceV2WithSparkPostPushdownAdjustments extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      new AdvancedScanBuilderWithV2Filter with SupportsReportStatistics {
+        override def reflectsFullyPushedDownFilters(): Boolean = false
+
+        override def estimateStatistics(): Statistics = new Statistics {
+          override def sizeInBytes(): OptionalLong = OptionalLong.empty()
+          override def numRows(): OptionalLong = OptionalLong.of(10L)
+        }
+      }
+    }
+  }
 }
 
 class AdvancedBatchWithV2Filter(

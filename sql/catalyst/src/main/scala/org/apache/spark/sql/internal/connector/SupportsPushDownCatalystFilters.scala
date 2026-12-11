@@ -34,7 +34,7 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    *
    * Spark takes a filter that is neither one of the returned filters nor a conjunct of one of
    * them as fully evaluated by the scan, and may leave it out of the filters that it evaluates
-   * after scanning. So the scan and the returned filters together must enforce every filter
+   * in a batch query. So the scan and the returned filters together must enforce every filter
    * that was passed in, also when the scan returns a filter in a form other than the one it was
    * passed in.
    */
