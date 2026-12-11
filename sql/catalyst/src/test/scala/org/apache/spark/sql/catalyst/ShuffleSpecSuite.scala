@@ -143,6 +143,29 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  /**
+   * A non-bucket reducible function with a reducer onto any other function, through the
+   * one-argument overload. Local to the suite for the same reason as `FakeBucket`.
+   */
+  private class FakeHours extends FakeDays {
+    override def name(): String = "test.fakeHours"
+    override def reducer(other: ReducibleFunction[_, _]): Reducer[java.lang.Long, java.lang.Long] =
+      new Reducer[java.lang.Long, java.lang.Long] {
+        override def reduce(v: java.lang.Long): java.lang.Long = v / 24
+        override def resultType(): DataType = LongType
+      }
+  }
+
+  /** A reducible function that implements neither `reducer` overload. */
+  private class FakeNoReducer extends ScalarFunction[java.lang.Long]
+      with ReducibleFunction[java.lang.Long, java.lang.Long] {
+    override def inputTypes(): Array[DataType] = Array(LongType)
+    override def resultType(): DataType = LongType
+    override def name(): String = "test.fakeNoReducer"
+    override def canonicalName(): String = name()
+    override def produceResult(input: InternalRow): java.lang.Long = input.getLong(0)
+  }
+
   test("SPARK-62858: a reducer from one direction does not pair with one that implements none") {
     val a = $"a".long
     val fn = new FinerSideBucket
@@ -167,6 +190,22 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         assert(!spec(left).areKeysCompatible(spec(right), allowReduce = true), s"$left vs $right")
         assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
       }
+
+      // The same through the one-argument overload, for functions without a bucket count.
+      val hours = TransformExpression(new FakeHours, Seq(a))
+      val noReducer = TransformExpression(new FakeNoReducer, Seq(a))
+      assert(hours.reducers(noReducer).isDefined, "test setup: the hours side has a reducer")
+      Seq((hours, noReducer), (noReducer, hours)).foreach { case (left, right) =>
+        assert(!left.isCompatible(right), s"$left vs $right")
+        assert(left.pairReducers(right) == ((None, None)), s"$left vs $right")
+        assert(!spec(left).areKeysCompatible(spec(right), allowReduce = true), s"$left vs $right")
+        assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
+      }
+      // A one-argument reducer with `null` from the other direction is a one-side reduce.
+      val days = TransformExpression(new FakeDays, Seq(a))
+      assert(hours.isCompatible(days))
+      val (hoursReducer, daysReducer) = hours.pairReducers(days)
+      assert(hoursReducer.isDefined && daysReducer.isEmpty)
 
       // Positive control: a reducer with `null` from the other direction is a one-side reduce.
       val bucket8Fake = TransformExpression(new FakeBucket, Seq(a), Some(8))

@@ -109,7 +109,8 @@ case class TransformExpression(
    * Whether this [[TransformExpression]]'s function is compatible with the `other`
    * [[TransformExpression]]'s function.
    *
-   * This is true if both are instances of [[ReducibleFunction]] and there exists a [[Reducer]] r(x)
+   * This is true if both are the same function ([[isSameFunction]]). Otherwise it is true if both
+   * are instances of [[ReducibleFunction]] and there exists a [[Reducer]] r(x)
    * such that r(t1(x)) = t2(x), or r(t2(x)) = t1(x), for all input x, or reducers r1(x) and r2(x)
    * such that r1(t1(x)) = r2(t2(x)). It asks [[pairReducers]], so a reducer from one direction does
    * not count when the other direction implements none.
@@ -492,7 +493,10 @@ object TransformExpression extends Logging {
   }
   /** The connector returned a reducer. */
   private case class Reducible(r: Reducer[_, _]) extends ReducerAnswer
-  /** The connector returned `null`: there is no reducer in this direction. */
+  /**
+   * No reducer in this direction: the connector returned `null`, or one of the two functions is
+   * not a [[ReducibleFunction]], so no connector was asked.
+   */
   private case object NotReducible extends ReducerAnswer
   /** The connector threw `UnsupportedOperationException`: it implements no reducer here. */
   private case object Unimplemented extends ReducerAnswer

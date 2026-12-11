@@ -2604,8 +2604,8 @@ case class KeyedShuffleSpec(
   /**
    * Compute the reducers for both sides of a join between this shuffle spec and `other`, in a
    * single pass over the two sides' partition expressions. A pair's reducer lookups
-   * (`TransformExpression.reducers`) are shared between the two directions: the reverse lookup a
-   * direction needs to detect a single-side reduce is exactly the other direction's reducer, so
+   * (`TransformExpression.pairReducers`) are shared between the two directions: the reverse lookup
+   * a direction needs to detect a single-side reduce is exactly the other direction's reducer, so
    * this materializes each catalog `Reducer` once per direction.
    * <p>
    * A [[Reducer]] exists for a partition expression of one side if it is 'reducible' on the
