@@ -21,13 +21,14 @@ import org.scalatest.BeforeAndAfter
 
 import org.apache.spark.{SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.expressions.And
 import org.apache.spark.sql.catalyst.optimizer.PushDownPredicates
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.ReadSidePadding
 import org.apache.spark.sql.connector.FakeV2ProviderWithCustomSchema
 import org.apache.spark.sql.connector.catalog.{InMemoryScanMergingPartitionFilterCatalog, InMemoryScanMergingReportingCatalog}
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.tags.DataSourceV2Test
@@ -146,7 +147,7 @@ class DSv2PlanMergingSuite extends QueryTest with SharedSparkSession
         sql(s"CREATE TABLE $tbl (c CHAR(5), i INT, j BIGINT, q INT, p INT) USING $v2Source " +
           "PARTITIONED BY (p)")
         sql(s"INSERT INTO $tbl VALUES ('a', 1, 5, 1, 0), ('b', 2, 5, 1, 0), " +
-          "('b', 3, 3, 0, 0), ('a', 4, 5, 0, 0)")
+          "('b', 3, 3, 0, 101), ('a', 4, 5, 0, 0)")
       }
       withSQLConf(
           SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
@@ -163,30 +164,40 @@ class DSv2PlanMergingSuite extends QueryTest with SharedSparkSession
         val scan = v2Scans(df).head
         assert(scan.pushedFilters.isEmpty, scan.pushedFilters)
 
-        // Even whole conjuncts can have identical V2 translations. The iterative pass
-        // cannot enforce either one on the unrelated partition key.
+        // The rejected casts translate alike. Neither is strict, but they must not prevent
+        // the iterative pass from pruning on the independent partition key.
         val same = sql(s"SELECT i, c FROM $tbl WHERE CAST(i AS BIGINT) = j " +
-          "AND TRY_CAST(i AS BIGINT) = j")
+          "AND TRY_CAST(i AS BIGINT) = j AND p > 100")
         checkAnswer(same, Row(3, "b    "))
         val sameScan = v2Scans(same).head
-        assert(sameScan.pushedFilters.isEmpty, sameScan.pushedFilters)
+        assert(sameScan.pushedFilters.flatMap(_.references.map(_.name)).toSet == Set("p"))
       }
     }
   }
 
-  // With ordinary predicate pushdown, COALESCE keeps the two conjuncts together as they cross
-  // the read projection. With pushdown excluded, exercise the original filter on the projection.
+  // In the baseline the read projection separates the filter from the scan when V2 offers
+  // predicates. Column pruning can still inline that projection later. With pushdown enabled,
+  // move the whole AND through the projection so V2 can offer its partition conjunct alone.
+  private def withReadFilterPushdown(enabled: Boolean)(f: => Unit): Unit = {
+    withSQLConf(
+        SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> (if (enabled) "" else PushDownPredicates.ruleName),
+        SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> (!enabled).toString)(f)
+  }
+
   private def checkResidualReadFilter(column: String, condition: String)(
       check: DataFrame => Unit): Unit = {
-    for (excluded <- Seq(PushDownPredicates.ruleName, "")) {
-      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excluded) {
-        val predicate = if (excluded.isEmpty) s"coalesce($condition, false)" else condition
-        val df = sql(s"SELECT $column FROM $tbl WHERE $predicate")
+    for (enabled <- Seq(false, true)) {
+      withReadFilterPushdown(enabled) {
+        val df = sql(s"SELECT $column FROM $tbl WHERE $condition")
         val plan = df.queryExecution.optimizedPlan
-        assert(v2Scans(df).head.pushedFilters.isEmpty, plan)
-        if (excluded.isEmpty) {
+        val scan = v2Scans(df).head
+        assert(scan.pushedFilters.isEmpty, s"$condition: pushed ${scan.pushedFilters}\n$plan")
+        // Each fixture has one good and one bad partition. Neither may be pruned.
+        assert(scan.scan.toBatch.planInputPartitions().length == 2, plan)
+        if (enabled) {
           assert(plan.exists {
-            case Filter(cond, _) => cond.exists(ReadSidePadding.unapply(_).isDefined)
+            case Filter(cond: And, _: DataSourceV2ScanRelation) =>
+              cond.exists(ReadSidePadding.unapply(_).isDefined)
             case _ => false
           }, plan)
         }
@@ -218,7 +229,9 @@ class DSv2PlanMergingSuite extends QueryTest with SharedSparkSession
           // With ordinary predicate pushdown, an unread map does not inhibit strict pruning.
           val df = sql(s"SELECT k FROM $tbl WHERE k = 'y'")
           checkAnswer(df, Row("y "))
-          assert(v2Scans(df).head.pushedFilters.exists(_.references.exists(_.name == "k")))
+          val scan = v2Scans(df).head
+          assert(scan.pushedFilters.exists(_.references.exists(_.name == "k")))
+          assert(scan.scan.toBatch.planInputPartitions().length == 1)
         }
       }
     }
@@ -312,6 +325,18 @@ class DSv2PlanMergingSuite extends QueryTest with SharedSparkSession
             checkResidualReadFilter("p", condition) { df =>
               val e = intercept[SparkNumberFormatException](df.collect())
               assert(e.getCondition == "CAST_INVALID_INPUT", condition)
+            }
+          }
+
+          // With a non-throwing data comparison, the same partition guard can prune.
+          for (enabled <- Seq(false, true)) {
+            withReadFilterPushdown(enabled) {
+              val df = sql(s"SELECT p FROM $tbl WHERE c = '1' AND k = '1'")
+              checkAnswer(df, Row("1"))
+              val scan = v2Scans(df).head
+              val pushed = scan.pushedFilters.flatMap(_.references.map(_.name)).toSet
+              assert(pushed == (if (enabled) Set("k") else Set.empty), scan.pushedFilters)
+              assert(scan.scan.toBatch.planInputPartitions().length == (if (enabled) 1 else 2))
             }
           }
         }

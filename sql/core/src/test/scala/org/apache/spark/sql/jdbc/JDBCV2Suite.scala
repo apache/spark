@@ -2452,6 +2452,23 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     }
   }
 
+  test("SPARK-62531: a shared JDBC filter leaf does not reorder an ANSI residual") {
+    val table = "h2.test.residual_guard"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (a INT, b INT, n INT, payload BINARY)")
+      sql(s"INSERT INTO $table VALUES (0, 1, 0, X'78'), (1, 1, 1, X'78')")
+      withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> "false",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> "true") {
+        // H2 accepts the first OR and returns the second. Its residual must stay ahead of the
+        // untranslated DIV; sharing a = 1 does not make the second OR a rewrite of the first.
+        val df = sql(s"SELECT n FROM $table WHERE 1 DIV n > 0 AND (a = 1 OR b = 1) " +
+          "AND ((a = 1 AND n > 0) OR crc32(payload) = 0)")
+        checkAnswer(df, Row(1))
+      }
+    }
+  }
+
   test("scan with aggregate push-down: MAX AVG with filter and group by") {
     val df = sql("SELECT MAX(SaLaRY), AVG(BONUS) FROM h2.test.employee WHERE dept > 0" +
       " GROUP BY DePt")

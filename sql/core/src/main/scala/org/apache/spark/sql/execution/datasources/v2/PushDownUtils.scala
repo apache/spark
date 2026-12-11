@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
+import java.util.IdentityHashMap
+
 import scala.annotation.nowarn
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -31,7 +33,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, InternalRowComparableWrapper}
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.expressions.{IdentityTransform, SortOrder, Transform}
-import org.apache.spark.sql.connector.expressions.filter.Predicate
+import org.apache.spark.sql.connector.expressions.filter.{And => V2And, Not => V2Not, Or => V2Or, Predicate}
 import org.apache.spark.sql.connector.read.{HasPartitionKey, InputPartition, SampleMethod => SampleMethodV2, Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTableSample, SupportsPushDownTopN, SupportsPushDownV2Filters, SupportsRuntimeV2Filtering}
 import org.apache.spark.sql.execution.{InSubqueryExec, ScalarSubquery => ExecScalarSubquery}
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, DataSourceUtils}
@@ -84,6 +86,42 @@ object PushDownUtils extends Logging {
 
   // Whether a `SupportsPushDownCatalystFilters` builder gets `filter`.
   private def getsCatalystFilter(filter: Expression): Boolean = filter.deterministic
+
+  /** Matches V2 residuals to whole original offers, in the order the source returned them. */
+  private def matchReturnedPredicates(
+      translated: Seq[(Predicate, Expression)],
+      returned: Seq[Predicate]): Option[Seq[(Predicate, Expression)]] = {
+    // CAST and TRY_CAST can produce equal V2 predicates. Prefer the actual object; accept a
+    // copy only when its value identifies a single Catalyst expression.
+    val originals = new IdentityHashMap[Predicate, Expression](translated.size)
+    translated.foreach { case (p, e) => originals.put(p, e) }
+    lazy val byValue = translated.groupMap(_._1)(_._2)
+    val matched = returned.flatMap { p =>
+      Option(originals.remove(p)).orElse {
+        byValue.get(p).flatMap(es => es.headOption.filter(e => es.forall(_ == e)))
+      }.map(p -> _)
+    }
+    Option.when(matched.size == returned.size)(matched)
+  }
+
+  // A legacy connector could rebuild a residual using the leaves of a partially pushed AND,
+  // OR or NOT, then deduplicate it with another offer. Neither object identity nor the list of
+  // pushed predicates can distinguish that from fully enforcing the omitted compound.
+  private def mayHaveRebuiltResidual(omitted: Seq[Predicate], returned: Seq[Predicate]): Boolean = {
+    def leaves(p: Predicate): Iterator[Predicate] = p match {
+      case a: V2And => leaves(a.left()) ++ leaves(a.right())
+      case o: V2Or => leaves(o.left()) ++ leaves(o.right())
+      case n: V2Not => leaves(n.child())
+      case other => Iterator.single(other)
+    }
+    lazy val residuals = returned.map(p => leaves(p).toSet)
+    returned.nonEmpty && omitted.exists {
+      case p @ (_: V2And | _: V2Or | _: V2Not) =>
+        val available = leaves(p).toSet
+        residuals.exists(_.subsetOf(available))
+      case _ => false
+    }
+  }
 
   /**
    * Pushes down filters to the data source reader.
@@ -146,19 +184,26 @@ object PushDownUtils extends Logging {
         val offered = translated.map(_._1)
         val returned = r.pushPredicates(offered.toArray).toImmutableArraySeq
         val firstPushed = r.pushedPredicates().toImmutableArraySeq
-        val original = translated.toMap
-        val returnedSet = returned.toSet
-        // A legacy connector may rebuild a residual that equals a different offer. Match
-        // occurrences, not just distinct values: each residual needs an offer, and each
-        // remaining offer must be reported as pushed. A returned predicate also needs a
-        // unique Catalyst translation; when two differ, neither can stand in for the other.
-        if (returned.diff(offered).nonEmpty || offered.diff(returned).diff(firstPushed).nonEmpty ||
-            translated.exists { case (p, e) => returnedSet.contains(p) && original(p) != e }) {
-          // Don't attempt a second push when the original conjuncts cannot be identified.
+        val omitted = offered.diff(returned)
+        if (returned.diff(offered).nonEmpty || omitted.diff(firstPushed).nonEmpty) {
           return (Right(firstPushed), filters)
         }
-        // Keep the source's residual order when query order restoration is disabled.
-        val postScan = returned.map(p => p -> original(p))
+        val postScan = matchReturnedPredicates(translated, returned) match {
+          case Some(matches) => matches
+          // Don't claim a strict filter or retry pruning when the source's answer is ambiguous.
+          case None => return (Right(firstPushed), filters)
+        }
+        if (mayHaveRebuiltResidual(omitted, returned)) {
+          // Recheck all original conjuncts, without losing a conforming source's residual order.
+          val residuals = postScan.map(_._2)
+          val recheck = if (SQLConf.get.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER) ||
+              r.isInstanceOf[EvaluatesAllPushedPredicates]) {
+            filters
+          } else {
+            residuals ++ filters.diff(residuals)
+          }
+          return (Right(firstPushed), recheck)
+        }
 
         val (finalPostScanFilters, pushed) =
           if (!partitionFields.exists(_.nonEmpty) || !r.supportsIterativePushdown) {

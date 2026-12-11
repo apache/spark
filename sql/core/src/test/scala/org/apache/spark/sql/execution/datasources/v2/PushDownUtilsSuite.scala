@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.InMemoryTable
-import org.apache.spark.sql.connector.expressions.filter.Predicate
+import org.apache.spark.sql.connector.expressions.filter.{PartitionPredicate, Predicate}
 import org.apache.spark.sql.connector.read.{Scan, SupportsPushDownV2Filters}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.PartitionPredicateField
@@ -109,19 +109,24 @@ class PushDownUtilsSuite extends SparkFunSuite with SQLHelper {
     def check(
         offered: Seq[Expression],
         pushed: Seq[Expression],
-        returned: Seq[Expression]): Unit = withClue(s"pushed=$pushed, returned=$returned: ") {
+        returned: Seq[Expression],
+        useOriginals: Boolean = false): Unit = withClue(s"pushed=$pushed, returned=$returned: ") {
       val filters = LessThan(Rand(Literal(42L)), Literal(0.5)) +: offered
       var pushes = 0
-      // Model a legacy connector that returns a rebuilt residual rather than an original offer.
+      // Model a legacy connector that can deduplicate a rebuilt residual with an original offer.
       val builder = new SupportsPushDownV2Filters {
+        private var reported = Array.empty[Predicate]
         override def supportsIterativePushdown(): Boolean = true
         override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
           pushes += 1
           assert(pushes == 1)
           assert(predicates.toSeq == offered.map(v2))
-          returned.map(v2).toArray
+          def predicate(e: Expression): Predicate =
+            if (useOriginals) predicates(offered.indexOf(e)) else v2(e)
+          reported = pushed.map(predicate).toArray
+          returned.map(predicate).toArray
         }
-        override def pushedPredicates(): Array[Predicate] = pushed.map(v2).toArray
+        override def pushedPredicates(): Array[Predicate] = reported
         override def build(): Scan = throw new UnsupportedOperationException
       }
       for (partitionFields <- Seq(None, fields)) {
@@ -141,6 +146,37 @@ class PushDownUtilsSuite extends SparkFunSuite with SQLHelper {
     check(offers, Seq(guard), Seq(remainder))
     // Even if all omitted offers are reported as pushed, a surplus residual is ambiguous.
     check(offers, Seq(disjunction), Seq(remainder, remainder))
+    // The source may deduplicate the rebuilt residual with the rejected second offer.
+    check(offers, Seq(disjunction), Seq(remainder))
+    // With the offers reversed, deduplication can keep the original rejected predicate.
+    check(Seq(remainder, disjunction), Seq(disjunction), Seq(remainder), useOriginals = true)
+  }
+
+  test("copied V2 residuals retain source order and are eligible for partition pruning") {
+    val p = DataTypeUtils.toAttribute(StructField("p", IntegerType))
+    val guard = EqualTo(p, Literal(7))
+    val upper = LessThan(p, Literal(10))
+
+    // This connector accepts partition predicates and returns copies of the rest in reverse order.
+    def builder: SupportsPushDownV2Filters = new SupportsPushDownV2Filters {
+      private var accepted = Array.empty[Predicate]
+      override def supportsIterativePushdown(): Boolean = true
+      override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+        val (partition, other) = predicates.partition(_.isInstanceOf[PartitionPredicate])
+        accepted ++= partition
+        other.reverse.map(p => new Predicate(p.name(), p.children()))
+      }
+      override def pushedPredicates(): Array[Predicate] = accepted
+      override def build(): Scan = throw new UnsupportedOperationException
+    }
+
+    val (_, residuals) = PushDownUtils.pushFilters(builder, Seq(guard, upper), None)
+    assert(residuals == Seq(upper, guard))
+
+    val fields = Some(Seq(PartitionPredicateField(Seq("p"), Some(p))))
+    val (pushed, remaining) = PushDownUtils.pushFilters(builder, Seq(guard), fields)
+    assert(pushed.exists(ps => ps.size == 1 && ps.head.isInstanceOf[PartitionPredicate]))
+    assert(remaining.isEmpty)
   }
 
   test("SPARK-59572: only a runtime partition predicate keeps a key it cannot evaluate") {
