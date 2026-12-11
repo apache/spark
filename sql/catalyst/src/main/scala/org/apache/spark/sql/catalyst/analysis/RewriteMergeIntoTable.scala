@@ -209,33 +209,28 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
   private def splitInsertCondition(
       condition: Option[Expression],
       source: LogicalPlan): (Option[Expression], Option[Expression]) = {
-    val checked = condition.toSeq.flatMap(splitConjunctivePredicates).map { conjunct =>
+    val conjuncts = condition.toSeq.flatMap(splitConjunctivePredicates)
+    val checked = conjuncts.map { conjunct =>
       (conjunct, tryFoldInsertOnlyMergeExpression(conjunct, isCondition = true))
     }
-    if (checked.forall(_._2.isDefined)) {
-      val pushed = condition.map { original =>
-        if (checked.forall { case (expr, folded) => expr.fastEquals(folded.get.expression) }) {
-          original
-        } else {
-          checked.flatMap(_._2.map(_.expression)).reduceLeft(And)
-        }
-      }
-      return (pushed, None)
-    }
-    val (leading, following) = checked.span(_._2.isDefined)
+    val (leading, following) = checked.span { case (_, result) => result.isDefined }
     // Judge movement with prepared forms while keeping analyzed expressions in the plan.
-    val (movable, _) = splitMovable(
-      following.flatMap(_._2.map(_.prepared)), Seq(source), afterBarrier = true)
+    val prepared = following.flatMap { case (_, result) => result.map(_.prepared) }
+    val (movable, _) = splitMovable(prepared, Seq(source), afterBarrier = true)
     val movableSet = movable.toSet
     val (pushable, remaining) = following.partition { case (_, result) =>
       result.exists(folded => movableSet.contains(folded.prepared))
     }
-    val pushed = (leading ++ pushable).flatMap(_._2.map(_.expression))
-    if (pushed.isEmpty) {
-      (None, condition)
-    } else {
-      (pushed.reduceLeftOption(And), remaining.map(_._1).reduceLeftOption(And))
+    val pushed = (leading ++ pushable).flatMap { case (_, result) => result.map(_.expression) }
+    val retained = remaining.map { case (original, _) => original }
+
+    // Preserve the analyzed AND grouping when all conjuncts are unchanged.
+    def rebuild(parts: Seq[Expression]): Option[Expression] = {
+      if (parts.corresponds(conjuncts)((part, original) => original.fastEquals(part))) condition
+      else parts.reduceLeftOption(And)
     }
+
+    (rebuild(pushed), rebuild(retained))
   }
 
   private def buildInsertOnlyMergeRows(
