@@ -848,6 +848,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               messageParameters = Map.empty)
 
           case a: Aggregate =>
+            // Validate first. PullOutNondeterministic can leave nondeterministic grouping
+            // expressions next to an aggregate function, which fails here with GROUP_BY_AGGREGATE.
+            ExprUtils.assertValidAggregation(a)
             a.groupingExpressions.foreach(
               expression =>
                 if (!expression.deterministic) {
@@ -859,7 +862,6 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
                   )
                 }
             )
-            ExprUtils.assertValidAggregation(a)
 
           case CollectMetrics(name, metrics, _, _) =>
             if (name == null || name.isEmpty) {
