@@ -51,7 +51,9 @@ case class ParameterSubstitution(
  * This parser finds parameter markers and substitutes them with provided values to produce
  * a modified SQL string ready for execution.
  */
-class SubstituteParamsParser extends Logging {
+class SubstituteParamsParser private[parser](deferredPositions: Set[Int]) extends Logging {
+
+  def this() = this(Set.empty[Int])
 
   /**
    * Substitute parameter markers in SQL text with provided values.
@@ -141,14 +143,16 @@ class SubstituteParamsParser extends Logging {
 
     // An analysis-only argument has no SQL value to substitute. Keep its original markers for
     // the analyzer, including their spelling for aliases derived from the query's tokens.
-    val deferred = if (hasNamed) {
-      originalParamNames.iterator.zip(originalArgs).collect {
-        case (name, _: DeferredParameter) =>
+    val deferred = if (deferredPositions.isEmpty) {
+      Set.empty[ParameterLocation]
+    } else if (hasNamed) {
+      originalParamNames.iterator.zipWithIndex.collect {
+        case (name, i) if deferredPositions(i) =>
           parameterLocations.namedParameterLocations.getOrElse(name, Nil)
       }.flatten.toSet
     } else {
-      parameterLocations.positionalParameterLocations.iterator.zip(originalArgs).collect {
-        case (location, _: DeferredParameter) => location
+      parameterLocations.positionalParameterLocations.iterator.zipWithIndex.collect {
+        case (location, i) if deferredPositions(i) => location
       }.toSet
     }
     val (substitutedSql, appliedSubstitutions) = substituteAtLocations(sqlText, parameterLocations,

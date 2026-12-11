@@ -28,7 +28,7 @@ import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, SuppliedRelationRegistry}
 import org.apache.spark.sql.catalyst.plans.logical.{MergeIntoTable, UpdateTable}
-import org.apache.spark.sql.connector.ReserveSchemaNullabilityCatalog
+import org.apache.spark.sql.connector.{ReserveSchemaNullabilityCatalog, V2InMemoryRelationCatalog}
 import org.apache.spark.sql.connector.catalog.{
   Identifier, InMemoryCatalog, InMemoryRelationCatalog, InMemoryRowLevelOperationTableCatalog, Table
 }
@@ -287,6 +287,31 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         val List(declare, open) = nested(script)
         assert(declare \ "analyze_success" === JBool(true), declare)
         assert(errorClass(open) === JString("PARSE_SYNTAX_ERROR"), open)
+      }
+    }
+  }
+
+  test("ANALYZE OPEN uses the last alias's deferred status for both marker forms") {
+    withScriptCursors {
+      withSQLConf(
+          SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false",
+          SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
+          SQLConf.STABLE_DERIVED_COLUMN_ALIAS_ENABLED.key -> "true") {
+        val script = evalStatement(
+          """BEGIN
+            |  DECLARE p CURSOR FOR SELECT ?[0] + ?[0], CAST(0 AS DECIMAL(?, ?)) AS d;
+            |  DECLARE n CURSOR FOR SELECT :xs? AS xs, CAST(0 AS DECIMAL(:pr, :pr)) AS d;
+            |  OPEN p USING 1 AS xs, array(2L) AS xs, array(3) AS pr, 4 AS pr;
+            |  OPEN n USING 1 AS xs, array(2L) AS xs, array(3) AS pr, 4 AS pr;
+            |END""".stripMargin)
+        val List(_, _, positional, named) = nested(script)
+        val decimal = JObject("name" -> JString("decimal"), "precision" -> JInt(4),
+          "scale" -> JInt(4))
+        val arrayOfLong = JObject("name" -> JString("array"), "element_type" -> jsonBigint,
+          "element_nullable" -> JBool(false))
+        assert(positional \ "select_list" === typedColumns(
+          "?[0]+?[0]" -> jsonBigint, "d" -> decimal), positional)
+        assert(named \ "select_list" === typedColumns("xs" -> arrayOfLong, "d" -> decimal), named)
       }
     }
   }
@@ -903,6 +928,47 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
           assert(cols(0) \ "type" \ "element_nullable" === JBool(nullable))
           assert(cols(1) \ "type" \ "value_nullable" === JBool(nullable))
           assert((cols(2) \ "type" \ "fields")(0) \ "nullable" === JBool(nullable))
+      }
+    }
+  }
+
+  test("ANALYZE carries CTAS and view schemas without reloading their query sources") {
+    val cat = "parse_sql_loads"
+    val base = s"$cat.ns.base"
+    val view = s"$cat.ns.source_view"
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        s"spark.sql.catalog.$cat" -> classOf[V2InMemoryRelationCatalog].getName) {
+      val catalog = spark.sessionState.catalogManager.catalog(cat)
+        .asInstanceOf[V2InMemoryRelationCatalog]
+      // Recording a new target checks whether it already exists. Count only query sources.
+      val sources = Set("source_view", "base")
+      def sourceLoads: Seq[String] = catalog.loadRelationCalls.map(_.name()).filter(sources).sorted
+      withTable(base) {
+        withView(view) {
+          sql(s"CREATE TABLE $base (id BIGINT) USING parquet")
+          sql(s"CREATE VIEW $view AS SELECT id FROM $base")
+          for {
+            target <- Seq("parse_sql_carried", s"$cat.ns.carried")
+            create <- Seq(s"CREATE TABLE $target USING parquet", s"CREATE VIEW $target")
+          } {
+            val ddl = s"$create AS SELECT id AS carried FROM $view"
+            val state = spark.sessionState
+            catalog.resetLoadRelationCalls()
+            state.executePlan(state.sqlParser.parsePlan(ddl), CommandExecutionMode.SKIP).analyzed
+            val expected = sourceLoads
+            assert(expected.toSet === sources, ddl)
+
+            catalog.resetLoadRelationCalls()
+            val List(created, read) = evalBatch(s"$ddl; SELECT * FROM $target")
+            assert(created \ "analyze_success" === JBool(true), created)
+            assert(created \ "source_table_references" ===
+              JArray(List(ref(cat, "ns", "source_view"))))
+            assert(read \ "select_list" === typedColumns("carried" -> jsonBigint), read)
+            assert(sourceLoads === expected, ddl)
+          }
+        }
       }
     }
   }
@@ -3306,6 +3372,36 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
           |  SELECT parse_sql('BEGIN OPEN c; END', 'ANALYZE');
           |END""".stripMargin).head
       assert(errorClass(nested(caller).head) === JString("CURSOR_NOT_FOUND"))
+    }
+  }
+
+  test("ANALYZE OPEN and CLOSE respect case sensitivity for cursor names") {
+    val text =
+      """BEGIN
+        |  blk: BEGIN
+        |    DECLARE MixedCur CURSOR FOR SELECT 1 AS n;
+        |    OPEN mixedcur;
+        |    CLOSE blk.MIXEDCUR;
+        |    OPEN blk.MixedCur;
+        |    CLOSE MixedCur;
+        |  END blk;
+        |END""".stripMargin
+    withScriptCursors {
+      Seq(false, true).foreach { sensitive =>
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> sensitive.toString) {
+          val List(declare, open, close, exactOpen, exactClose) = nested(evalStatement(text))
+          assert(declare \ "analyze_success" === JBool(true))
+          if (sensitive) {
+            assert(errorClass(open) === JString("CURSOR_NOT_FOUND"), open)
+            assert(errorClass(close) === JString("CURSOR_NOT_FOUND"), close)
+          } else {
+            assert(open \ "select_list" === typedColumns("n" -> jsonInt), open)
+            assert(close \ "analyze_success" === JBool(true), close)
+          }
+          assert(exactOpen \ "select_list" === typedColumns("n" -> jsonInt), exactOpen)
+          assert(exactClose \ "analyze_success" === JBool(true), exactClose)
+        }
+      }
     }
   }
 

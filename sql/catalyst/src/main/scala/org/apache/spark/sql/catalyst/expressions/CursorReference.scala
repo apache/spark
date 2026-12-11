@@ -34,6 +34,10 @@ case class CursorDefinition(
     name: String,
     queryText: String)
 
+object CursorDefinition {
+  private[sql] val OriginObjectType: String = "CURSOR"
+}
+
 /**
  * An unresolved reference to a cursor. This is used during parsing and will be resolved
  * to a [[CursorReference]] by the [[ResolveCursors]] analyzer rule.

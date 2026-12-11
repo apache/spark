@@ -37,7 +37,7 @@ import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog.{HiveTableRelation, SessionCatalog}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext, TreeNodeTag}
 import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.classic.{SparkSession => ClassicSparkSession}
@@ -149,13 +149,21 @@ object ParseSqlAnalyzeContext {
 object ParseSqlResult {
 
   private case class CursorSyntax(refs: PlanReferences, columns: Seq[JObject])
+  private val cursorSyntaxTag = TreeNodeTag[CursorSyntax]("parseSqlCursorSyntax")
   private case class OpenedCursor(parsed: LogicalPlan, analyzed: LogicalPlan)
 
   private class BatchParser extends SparkSqlParser {
     import SqlBaseParser._
 
+    // The declaration and its enclosing blocks share this parsed node within one fromSql call.
+    def cursorSyntax(d: DeclareCursor): CursorSyntax = d.getTagValue(cursorSyntaxTag).getOrElse {
+      val syntax = parseCursorSyntax(d.queryText)
+      d.setTagValue(cursorSyntaxTag, syntax)
+      syntax
+    }
+
     // DECLARE stores SQL text, not a child plan. Inspect its syntax without binding any names.
-    def cursorSyntax(text: String): CursorSyntax = parse(text) { p =>
+    private def parseCursorSyntax(text: String): CursorSyntax = parse(text) { p =>
       val ctx = p.singleQuery()
       val locations = new SubstituteParmsAstBuilder().extractParameterLocations(ctx)
       val names = locations.namedParameterLocations.toSeq.sortBy(_._2.map(_.start).min).map(_._1)
@@ -249,11 +257,10 @@ object ParseSqlResult {
   private class CursorQueryParser extends SparkSqlParser {
     def parseCursor(
         text: String,
-        params: HybridParameterContext,
-        hasDeferred: Boolean): LogicalPlan = parseWithParameters(text, params) { p =>
+        params: AnalyzeParameterContext): LogicalPlan = parseWithParameters(text, params) { p =>
       // Substitution has finished. A type-only argument can bind as an expression, but it does
       // not provide a value for literal-only grammar such as TABLESAMPLE or DECIMAL precision.
-      if (hasDeferred) p.parameter_substitution_enabled = false
+      if (params.deferredPositions.nonEmpty) p.parameter_substitution_enabled = false
       val ctx = p.singleQuery()
       withErrorHandling(ctx, Some(text))(astBuilder.visitSingleQuery(ctx))
     }
@@ -1009,29 +1016,30 @@ object ParseSqlResult {
         args: Seq[Expression],
         names: Seq[String]): OpenedCursor = {
       val legacy = SQLConf.get.legacyParameterSubstitutionConstantsOnly
-      val values = args.map {
+      val arguments = args.map {
         // Literal.sql drops complex types on NULL, and CAST cannot spell element nullability.
-        case Literal(null, t @ (_: ArrayType | _: MapType | _: StructType)) if !legacy =>
-          new DeferredParameter(t)
-        case lit: Literal => lit
+        case lit @ Literal(null, _: ArrayType | _: MapType | _: StructType) =>
+          lit -> !legacy
+        case lit: Literal => lit -> false
         case e if e.foldable || e.isInstanceOf[VariableReference] =>
-          if (legacy) Literal.create(null, e.dataType) else new DeferredParameter(e.dataType)
+          Literal.create(null, e.dataType) -> !legacy
         case e => throw QueryCompilationErrors.unsupportedParameterExpression(e)
       }
       val text = definition.queryText
-      val params = HybridParameterContext.prepare(values, names)(identity)
-      val deferred = params.args.zip(names).collect {
-        case (lit: DeferredParameter, name) => lit.copy() -> name
-      }
+      // Repeated aliases must select the last argument's value and deferred status together.
+      val normalized = HybridParameterContext.normalize(arguments, names)(identity)
+      val values = normalized.map(_._1)
+      val deferred = normalized.indices.filter(i => normalized(i)._2)
+      val params = AnalyzeParameterContext(HybridParameterContext(values, names), deferred.toSet)
       val origin = Origin(
-        objectType = Some("CURSOR"),
+        objectType = Some(CursorDefinition.OriginObjectType),
         objectName = Some(definition.name),
         sqlText = Some(text),
         startIndex = Some(0),
         stopIndex = Some(text.codePointCount(0, text.length) - 1))
       CurrentOrigin.withOrigin(origin) {
         val query = try {
-          cursorQueryParser.get().parseCursor(text, params, deferred.nonEmpty)
+          cursorQueryParser.get().parseCursor(text, params)
         } catch {
           // The parameter pre-parser supplies its own contexts (e.g. for an unbound marker).
           case e: AnalysisException if !isInternalError(e) =>
@@ -1042,15 +1050,15 @@ object ParseSqlResult {
               case c => c
             })
         }
-        val bound = if (values.nonEmpty && legacy) {
+        val bound = if (arguments.nonEmpty && legacy) {
           val optional = SQLConf.get.optionalReferencesEnabled &&
             OptionalReferences.hasOptionalReferences(query)
           // Legacy positional binding uses the original argument order even for repeated names.
-          GeneralParameterizedQuery(query, values, names, optional)
+          GeneralParameterizedQuery(query, arguments.map(_._1), names, optional)
         } else if (deferred.nonEmpty) {
           // The pre-parser already validated the original argument list against optional markers.
-          val (argsToBind, namesToBind) = deferred.unzip
-          GeneralParameterizedQuery(query, argsToBind, namesToBind, hasOptionalReferences = false)
+          GeneralParameterizedQuery(
+            query, deferred.map(values), deferred.map(names), hasOptionalReferences = false)
         } else {
           query
         }
@@ -1595,7 +1603,7 @@ object ParseSqlResult {
     // Parse names decide which references exist and in which role. ANALYZE
     // qualifies those names from the analyzed plan when it can match them.
     val declaration = plan match {
-      case d: DeclareCursor => Some(parser.get().cursorSyntax(d.queryText))
+      case d: DeclareCursor => Some(parser.get().cursorSyntax(d))
       case _ => None
     }
     // DECLARE has syntactic lineage in PARSE only. In ANALYZE the same definition may read
@@ -2031,7 +2039,7 @@ object ParseSqlResult {
         case d: DeclareCursor if d ne plan =>
           // A script reads the cursor's tables and routines. Its parameter bindings, however,
           // do not extend into a cursor body; those markers belong to the DECLARE alone.
-          val refs = parser.get().cursorSyntax(d.queryText).refs
+          val refs = parser.get().cursorSyntax(d).refs
           sourceTables ++= refs.sourceTables
           routines ++= refs.routines
           pathNames ++= refs.pathNames

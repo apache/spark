@@ -68,8 +68,9 @@ private[sql] object SuppliedLocalScopeRegistry {
   }
 
   def create(scopes: Seq[SuppliedLocalScope]): Binding = {
-    // The interpreter keys its variable and cursor maps by Locale.ROOT-lowercased strings, not by
-    // equalsIgnoreCase (the two disagree, for example, on dotless i).
+    // For case-insensitive lookup the interpreter uses Locale.ROOT lowercasing, not
+    // equalsIgnoreCase (the two disagree on dotless i). The caller already normalizes cursor
+    // keys when it records declarations.
     val normalized = if (scopes.isEmpty || SQLConf.get.caseSensitiveAnalysis) scopes else {
       def normalize[T](entries: Seq[(String, T)]): Seq[(String, T)] =
         entries.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> value }
