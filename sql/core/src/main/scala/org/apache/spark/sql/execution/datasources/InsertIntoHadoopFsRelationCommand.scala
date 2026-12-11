@@ -32,6 +32,7 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.command._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.PartitionOverwriteMode
 import org.apache.spark.sql.util.SchemaUtils
 
@@ -63,12 +64,12 @@ case class InsertIntoHadoopFsRelationCommand(
 
   private lazy val parameters = CaseInsensitiveMap(options)
 
-  private[sql] lazy val dynamicPartitionOverwrite: Boolean = {
+  private[sql] def isDynamicPartitionOverwrite(sqlConf: SQLConf): Boolean = {
     val partitionOverwriteMode = parameters.get(DataSourceUtils.PARTITION_OVERWRITE_MODE)
       // scalastyle:off caselocale
       .map(mode => PartitionOverwriteMode.withName(mode.toUpperCase))
       // scalastyle:on caselocale
-      .getOrElse(conf.partitionOverwriteMode)
+      .getOrElse(sqlConf.partitionOverwriteMode)
     val enableDynamicOverwrite = partitionOverwriteMode == PartitionOverwriteMode.DYNAMIC
     // This config only makes sense when we are overwriting a partitioned dataset with dynamic
     // partition columns.
@@ -113,12 +114,17 @@ case class InsertIntoHadoopFsRelationCommand(
         fs, catalogTable.get, qualifiedOutputPath, matchingPartitions)
     }
 
+    // SPARK-48458: use the conf of the session that runs the command, not SQLConf.get, which
+    // returns the default conf (STATIC mode) once the SparkContext is stopped. A static
+    // overwrite deletes all matching partitions before the write job starts.
+    val dynamicOverwrite = isDynamicPartitionOverwrite(sparkSession.sessionState.conf)
+
     val jobId = java.util.UUID.randomUUID().toString
     val committer = FileCommitProtocol.instantiate(
       sparkSession.sessionState.conf.fileCommitProtocolClass,
       jobId = jobId,
       outputPath = outputPath.toString,
-      dynamicPartitionOverwrite = dynamicPartitionOverwrite)
+      dynamicPartitionOverwrite = dynamicOverwrite)
 
     var deleteMatchingOutput = false
     val doInsertion = if (mode == SaveMode.Append) {
@@ -131,7 +137,7 @@ case class InsertIntoHadoopFsRelationCommand(
         case (SaveMode.Overwrite, true) =>
           if (ifPartitionNotExists && matchingPartitions.nonEmpty) {
             false
-          } else if (dynamicPartitionOverwrite) {
+          } else if (dynamicOverwrite) {
             // For dynamic partition overwrite, do not delete partition directories ahead.
             true
           } else {
@@ -162,7 +168,7 @@ case class InsertIntoHadoopFsRelationCommand(
           }
           // For dynamic partition overwrite, we never remove partitions but only update existing
           // ones.
-          if (mode == SaveMode.Overwrite && !dynamicPartitionOverwrite) {
+          if (mode == SaveMode.Overwrite && !dynamicOverwrite) {
             val deletedPartitions = initialMatchingPartitions.toSet -- updatedPartitions
             if (deletedPartitions.nonEmpty) {
               AlterTableDropPartitionCommand(
@@ -176,7 +182,7 @@ case class InsertIntoHadoopFsRelationCommand(
 
       // For dynamic partition overwrite, FileOutputCommitter's output path is staging path, files
       // will be renamed from staging path to final output path during commit job
-      val committerOutputPath = if (dynamicPartitionOverwrite) {
+      val committerOutputPath = if (dynamicOverwrite) {
         FileCommitProtocol.getStagingDir(outputPath.toString, jobId)
           .makeQualified(fs.getUri, fs.getWorkingDirectory)
       } else {
