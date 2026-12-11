@@ -64,7 +64,7 @@ private[spark] class IsolatedSessionState(
   val currentFiles: HashMap[String, Long],
   val currentJars: HashMap[String, Long],
   val currentArchives: HashMap[String, Long],
-  val replClassDirUri: Option[String])
+  var replClassDirUri: Option[String])
 
 /**
  * Spark executor, backed by a threadpool to run tasks.
@@ -595,7 +595,8 @@ private[spark] class Executor(
           taskDescription.artifacts.files,
           taskDescription.artifacts.jars,
           taskDescription.artifacts.archives,
-          isolatedSession)
+          isolatedSession,
+          replClassDirUri = taskDescription.artifacts.state.flatMap(_.replClassDirUri))
         // Always reset the thread class loader to ensure if any updates, all threads (not only
         // the thread that updated the dependencies) can update to the new class loader.
         Thread.currentThread.setContextClassLoader(isolatedSession.replClassLoader)
@@ -1175,7 +1176,8 @@ private[spark] class Executor(
       newArchives: immutable.Map[String, Long],
       state: IsolatedSessionState,
       testStartLatch: Option[CountDownLatch] = None,
-      testEndLatch: Option[CountDownLatch] = None): Unit = {
+      testEndLatch: Option[CountDownLatch] = None,
+      replClassDirUri: Option[String] = None): Unit = {
     var renewClassLoader = false;
     lazy val hadoopConf = SparkHadoopUtil.get.newConfiguration(conf)
     updateDependenciesLock.lockInterruptibly()
@@ -1249,6 +1251,13 @@ private[spark] class Executor(
         // Recreate the class loader to ensure all classes are updated.
         state.urlClassLoader = createClassLoader(state.urlClassLoader.getURLs,
           useStub = true, isDefaultState(state.sessionUUID))
+        state.replClassLoader =
+          addReplClassLoaderIfNeeded(state.urlClassLoader, state.replClassDirUri, state.sessionUUID)
+      }
+      val globalReplUri = conf.getOption("spark.repl.class.uri")
+      if (replClassDirUri.isDefined && replClassDirUri != state.replClassDirUri &&
+          replClassDirUri != globalReplUri) {
+        state.replClassDirUri = replClassDirUri
         state.replClassLoader =
           addReplClassLoaderIfNeeded(state.urlClassLoader, state.replClassDirUri, state.sessionUUID)
       }

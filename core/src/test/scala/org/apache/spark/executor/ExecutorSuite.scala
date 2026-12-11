@@ -603,6 +603,23 @@ class ExecutorSuite extends SparkFunSuite
     }
   }
 
+  test("SPARK-62823: updateDependencies keeps the session class loader for the REPL class URI") {
+    val replClassUri = "spark://localhost:1234/classes"
+    val conf = new SparkConf().set("spark.repl.class.uri", replClassUri)
+    val serializer = new JavaSerializer(conf)
+    val env = createMockEnv(conf, serializer)
+    withExecutor("id", "localhost", env) { executor =>
+      val newSessionState = PrivateMethod[IsolatedSessionState](Symbol("newSessionState"))
+      val sessionClassUri = Some("spark://localhost:1234/artifacts/SPARK-62823/classes/")
+      val state = executor.invokePrivate(
+        newSessionState(JobArtifactState("SPARK-62823", sessionClassUri)))
+      val replClassLoader = state.replClassLoader
+      executor.updateDependencies(immutable.Map.empty, immutable.Map.empty, immutable.Map.empty,
+        state, replClassDirUri = Some(replClassUri))
+      assert(state.replClassLoader eq replClassLoader)
+    }
+  }
+
   private def createMockEnv(conf: SparkConf, serializer: JavaSerializer): SparkEnv = {
     val mockEnv = mock[SparkEnv]
     val mockRpcEnv = mock[RpcEnv]
