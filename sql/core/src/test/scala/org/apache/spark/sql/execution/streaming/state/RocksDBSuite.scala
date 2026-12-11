@@ -53,7 +53,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.tags.ExtendedSQLTest
 import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.types.UTF8String
-import org.apache.spark.util.{SparkConfWithEnv, ThreadUtils, Utils}
+import org.apache.spark.util.{NextIterator, SparkConfWithEnv, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
 
 class NoOverwriteFileSystemBasedCheckpointFileManager(path: Path, hadoopConf: Configuration)
@@ -5094,6 +5094,31 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
 
     // Zero byte
     assertBound(Array(0x00.toByte), Some(Seq(0x01)))
+  }
+
+  test("overlapping RocksDB scans retain their prefetched rows") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("k1", "v1")
+        db.put("k2", "v2")
+        val expected = List("k1" -> "v1", "k2" -> "v2")
+
+        def checkScan(scan: => NextIterator[ByteArrayPair]): Unit = {
+          val first = scan
+          try {
+            assert(first.hasNext)
+            assert(scan.map(toStr).toList === expected)
+            assert(first.map(toStr).toList === expected)
+          } finally {
+            first.closeIfNeeded()
+          }
+        }
+
+        checkScan(db.iterator())
+        checkScan(db.prefixScan("k"))
+        checkScan(db.rangeScan(None, None))
+      }
+    }
   }
 
   testWithColumnFamilies(

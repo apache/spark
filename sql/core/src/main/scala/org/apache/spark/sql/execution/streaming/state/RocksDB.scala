@@ -196,7 +196,6 @@ class RocksDB(
     storeConf = conf.stateStoreConf
   )
 
-  private val byteArrayPair = new ByteArrayPair()
   private val commitLatencyMs = new mutable.HashMap[String, Long]()
 
   private val loadMetrics = new mutable.HashMap[String, Long]()
@@ -1619,6 +1618,8 @@ class RocksDB(
     }
 
     new NextIterator[ByteArrayPair] {
+      private val byteArrayPair = new ByteArrayPair()
+
       override protected def getNext(): ByteArrayPair = {
         if (iter.isValid) {
           val key = if (useColumnFamilies) {
@@ -1757,6 +1758,8 @@ class RocksDB(
     }
 
     new NextIterator[ByteArrayPair] {
+      private val byteArrayPair = new ByteArrayPair()
+
       override protected def getNext(): ByteArrayPair = {
         if (iter.isValid && iter.key().take(updatedPrefix.length).sameElements(updatedPrefix)) {
           val key = if (useColumnFamilies) {
@@ -1844,6 +1847,8 @@ class RocksDB(
     }
 
     new NextIterator[ByteArrayPair] {
+      private val byteArrayPair = new ByteArrayPair()
+
       override protected def getNext(): ByteArrayPair = {
         if (iter.isValid) {
           val key = if (useColumnFamilies) {
