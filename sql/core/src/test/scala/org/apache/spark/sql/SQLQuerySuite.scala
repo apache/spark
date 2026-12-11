@@ -42,7 +42,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LogicalPlan, Pro
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.{CommandResultExec, OneRowRelationExec, SortExec, UnionExec}
+import org.apache.spark.sql.execution.{CommandResultExec, FileSourceScanExec, OneRowRelationExec, SortExec, UnionExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate._
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
@@ -1159,6 +1159,72 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     checkAnswer(
       sql("SELECT CASE WHEN key = 1 THEN 1 ELSE 2 END FROM testData WHERE key = 1 group by key"),
       Row(1))
+  }
+
+  test("SPARK-62690: simple CASE and decode read a nondeterministic operand once") {
+    // Compared with each WHEN value as a copy of its own, the operand was read once per WHEN, by
+    // identically seeded generators that fall out of step, so a row could match no WHEN at all.
+    // A single partition makes every query draw the same sequence, and `id` is selected alongside
+    // because `checkAnswer` compares rows as a bag. The interpreted path and both code generation
+    // paths have code of their own.
+    Seq(("false", "NO_CODEGEN"), ("false", "CODEGEN_ONLY"), ("true", "CODEGEN_ONLY")).foreach {
+      case (wholeStage, factoryMode) =>
+        withSQLConf(
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode,
+          SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+          val df = spark.range(0, 100, 1, 1)
+          val expected = df.selectExpr("id", "CAST(rand(0) * 3 AS INT)").collect().map { r =>
+            Row(r.getLong(0), "abc".substring(r.getInt(1), r.getInt(1) + 1))
+          }.toSeq
+          checkAnswer(
+            df.selectExpr("id",
+              "CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END"),
+            expected)
+          checkAnswer(
+            df.selectExpr("id", "decode(CAST(rand(0) * 3 AS INT), 0, 'a', 1, 'b', 2, 'c')"),
+            expected)
+          // Two simple CASEs on operands of one type compare them alike, which subexpression
+          // elimination must not share; an operand that reads a lambda variable, a simple CASE
+          // nested in another one and an operand with an unresolved seed are read once too.
+          val cases = df.selectExpr(
+            "CASE CAST(rand(1) * 2 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' END",
+            "CASE CAST(rand(2) * 2 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' END",
+            "transform(sequence(1, 20), x -> " +
+              "CASE CAST(rand(3) * 2 AS INT) + x * 0 WHEN 0 THEN 'a' WHEN 1 THEN 'b' END)",
+            "CASE CAST(rand(4) * 2 AS INT) WHEN 0 THEN 'a' " +
+              "WHEN 1 THEN CASE CAST(rand(5) * 2 AS INT) WHEN 0 THEN 'b' WHEN 1 THEN 'c' END END",
+            "CASE CAST(rand() * 2 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' END",
+            "decode(CAST(rand() * 2 AS INT), 0, 'a', 1, 'b')")
+          cases.collect().foreach { r =>
+            assert((0 until r.length).forall(i => !r.isNullAt(i)), r)
+            assert(!r.getSeq[String](2).contains(null), r)
+          }
+        }
+    }
+  }
+
+  test("SPARK-62690: a simple CASE on a nondeterministic operand keeps the other filters " +
+      "pushed down") {
+    // The operand is read where the CASE is evaluated. Evaluating it in a projection under the
+    // filter instead would make that projection nondeterministic, and `p = 1` would no longer
+    // reach the scan as a partition filter.
+    withTable("t") {
+      sql("CREATE TABLE t (v INT, p INT) USING parquet PARTITIONED BY (p)")
+      val df = sql("SELECT v FROM t WHERE p = 1 AND " +
+        "CASE CAST(rand(0) * 2 AS INT) WHEN 0 THEN v WHEN 1 THEN -v END > 0")
+      val scan = df.queryExecution.sparkPlan.collectFirst { case s: FileSourceScanExec => s }.get
+      assert(scan.partitionFilters.nonEmpty, s"no partition filter in ${df.queryExecution}")
+    }
+  }
+
+  test("SPARK-62690: a simple CASE reads a nondeterministic scalar subquery operand once") {
+    withSQLConf(SQLConf.OPTIMIZE_ONE_ROW_RELATION_SUBQUERY.key -> "true") {
+      checkAnswer(
+        sql("SELECT count(*) FROM (SELECT CASE (SELECT CAST(rand(0) * 2 AS INT)) " +
+          "WHEN 0 THEN 'a' WHEN 1 THEN 'b' END AS v FROM range(0, 1000, 1, 1)) WHERE v IS NULL"),
+        Row(0))
+    }
   }
 
   testQuietly(

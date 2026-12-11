@@ -17,6 +17,9 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import scala.collection.mutable
+
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{FunctionRegistryBase, TypeCheckResult, TypeCoercion}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FunctionBuilder
@@ -24,7 +27,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.catalyst.trees.TernaryLike
+import org.apache.spark.sql.catalyst.trees.{BinaryLike, TernaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CASE_WHEN, EVAL_ONLY_WHEN, EXTERNAL_UDF, IF, PYTHON_UDF, TreePattern}
 import org.apache.spark.sql.catalyst.util.TypeUtils.{ordinalNumber, toSQLExpr, toSQLId, toSQLType}
 import org.apache.spark.sql.types._
@@ -577,5 +580,241 @@ object CaseKeyWhen {
     }.toArray.toImmutableArraySeq  // force materialization to make the seq serializable
     val elseValue = if (branches.size % 2 != 0) Some(branches.last) else None
     CaseWhen(cases, elseValue)
+  }
+}
+
+/**
+ * A simple CASE, "CASE a WHEN b THEN c [WHEN d THEN e]* [ELSE f] END", whose operand `a` may be
+ * nondeterministic. `caseWhen` compares each WHEN value with a [[SimpleCaseOperand]] in place of
+ * the operand: written out as `a = b` and `a = d`, an operand read once per WHEN could match none
+ * of them, or a WHEN it never equals.
+ *
+ * Its comparisons are coerced and checked during analysis as those of a [[CaseWhen]]. A
+ * deterministic operand is then put back into them, which gives the plain [[CaseWhen]], and a
+ * nondeterministic one becomes [[SimpleCaseWhenOnce]], which reads it where the CASE is evaluated.
+ * A `With` would move the operand into a projection under the operator instead, which is
+ * nondeterministic and stops the other conditions of a filter from being pushed down.
+ */
+case class SimpleCaseWhen(operand: Expression, caseWhen: Expression)
+  extends RuntimeReplaceable with BinaryLike[Expression] {
+
+  override def left: Expression = operand
+
+  override def right: Expression = caseWhen
+
+  override def dataType: DataType = caseWhen.dataType
+
+  override def nullable: Boolean = caseWhen.nullable
+
+  // Before analysis the operand's type is unknown, and the replacement only canonicalizes the CASE.
+  override lazy val replacement: Expression = if (operand.deterministic || !resolved) {
+    withOperand
+  } else {
+    SimpleCaseWhenOnce(operand, SimpleCaseWhen.mapOperands(caseWhen) {
+      case ref: SimpleCaseOperand => SimpleCaseOperandValue(ref.dataType, ref.nullable)
+    })
+  }
+
+  private def withOperand: Expression =
+    SimpleCaseWhen.mapOperands(caseWhen) { case _: SimpleCaseOperand => operand }
+
+  override def toString: String = withOperand.toString
+
+  override def sql: String = withOperand.sql
+
+  override protected def withNewChildrenInternal(
+      newOperand: Expression,
+      newCaseWhen: Expression): SimpleCaseWhen = {
+    SimpleCaseWhen.create(newOperand, newCaseWhen)
+  }
+}
+
+object SimpleCaseWhen {
+  /**
+   * Builds "CASE operand WHEN whenValue THEN result ... [ELSE elseValue] END", comparing the
+   * operand with each WHEN value by `compare`.
+   */
+  def apply(
+      operand: Expression,
+      branches: Seq[(Expression, Expression)],
+      elseValue: Option[Expression],
+      compare: (Expression, Expression) => Expression): SimpleCaseWhen = {
+    val cases = branches.map { case (whenValue, result) =>
+      (compare(SimpleCaseOperand(None), whenValue), result)
+    }.toArray.toImmutableArraySeq  // force materialization to make the seq serializable
+    create(operand, CaseWhen(cases, elseValue))
+  }
+
+  /** Gives the [[SimpleCaseOperand]]s of `caseWhen` the operand once it is resolved. */
+  private def create(operand: Expression, caseWhen: Expression): SimpleCaseWhen = {
+    val withResolvedOperand = if (operand.resolved) {
+      mapOperands(caseWhen) {
+        case ref @ SimpleCaseOperand(Some(o)) if o.fastEquals(operand) => ref
+        case _: SimpleCaseOperand => SimpleCaseOperand(Some(operand))
+      }
+    } else {
+      caseWhen
+    }
+    new SimpleCaseWhen(operand, withResolvedOperand)
+  }
+
+  /**
+   * Replaces the operands of `e` that `f` matches. A simple CASE nested in `e` has its own
+   * operand, so the replacement does not go into it.
+   */
+  def mapOperands(e: Expression)(f: PartialFunction[Expression, Expression]): Expression = {
+    e match {
+      case _ if f.isDefinedAt(e) => f(e)
+      case _: SimpleCaseWhen | _: SimpleCaseWhenOnce => e
+      case _ => e.mapChildren(mapOperands(_)(f))
+    }
+  }
+}
+
+/**
+ * The operand of the enclosing [[SimpleCaseWhen]] in the comparisons with its WHEN values. Once
+ * resolved, the operand is its child, which gives it the operand's type and collation, but it is
+ * never evaluated: it is replaced before the query is optimized.
+ */
+case class SimpleCaseOperand(operand: Option[Expression]) extends Expression {
+
+  override def children: Seq[Expression] = operand.toSeq
+
+  override lazy val resolved: Boolean = operand.exists(_.resolved)
+
+  override def dataType: DataType = operand.map(_.dataType).getOrElse {
+    throw SparkException.internalError("The simple CASE operand is not resolved yet")
+  }
+
+  override def nullable: Boolean = operand.forall(_.nullable)
+
+  override def eval(input: InternalRow): Any = {
+    throw SparkException.internalError("SimpleCaseOperand is replaced before evaluation")
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    throw SparkException.internalError("SimpleCaseOperand is replaced before code generation")
+  }
+
+  override def toString: String = operand.map(_.toString).getOrElse("operand")
+
+  override def sql: String = operand.map(_.sql).getOrElse("operand")
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[Expression]): SimpleCaseOperand = {
+    copy(operand = newChildren.headOption)
+  }
+}
+
+/**
+ * Evaluates `operand` once and then `caseWhen`, whose [[SimpleCaseOperandValue]]s read that value.
+ */
+case class SimpleCaseWhenOnce(operand: Expression, caseWhen: Expression)
+  extends BinaryExpression with ConditionalExpression {
+
+  override def left: Expression = operand
+
+  override def right: Expression = caseWhen
+
+  override def dataType: DataType = caseWhen.dataType
+
+  override def nullable: Boolean = caseWhen.nullable
+
+  // The value of the operand is kept between reading it and evaluating `caseWhen`.
+  override def stateful: Boolean = true
+
+  // `caseWhen` reads the operand's value rather than only the operator's input row, and a part of
+  // it that reads the value would match the same part of another simple CASE, so it is kept away
+  // from subexpression elimination.
+  override def alwaysEvaluatedInputs: Seq[Expression] = operand :: Nil
+
+  override def withNewAlwaysEvaluatedInputs(
+      alwaysEvaluatedInputs: Seq[Expression]): SimpleCaseWhenOnce = {
+    copy(operand = alwaysEvaluatedInputs.head)
+  }
+
+  override def branchGroups: Seq[Seq[Expression]] = Nil
+
+  @transient private lazy val operandValue = new Array[Any](1)
+
+  @transient private lazy val interpretedCaseWhen = SimpleCaseWhen.mapOperands(caseWhen) {
+    case ref: SimpleCaseOperandValue => SimpleCaseOperandHolder(operandValue, ref.dataType)
+  }
+
+  override def eval(input: InternalRow): Any = {
+    operandValue(0) = operand.eval(input)
+    interpretedCaseWhen.eval(input)
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val operandGen = operand.genCode(ctx)
+    // Fields rather than locals, so that code `caseWhen` splits off into methods still sees them.
+    val isNull = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "simpleCaseOperandIsNull")
+    val value = ctx.addMutableState(CodeGenerator.javaType(operand.dataType), "simpleCaseOperand")
+    val operandState = SubExprEliminationState(
+      ExprCode(JavaCode.isNullGlobal(isNull), JavaCode.global(value, operand.dataType)))
+    val operandRefs = mutable.LinkedHashSet.empty[Expression]
+    SimpleCaseWhen.mapOperands(caseWhen) {
+      case ref: SimpleCaseOperandValue => operandRefs += ref; ref
+    }
+    // Each `SimpleCaseOperandValue` reads the fields, and no subexpression of the operator is
+    // reused.
+    val caseWhenGen = ctx.withSubExprEliminationExprs(
+        operandRefs.map(ExpressionEquals(_) -> operandState).toMap) {
+      Seq(caseWhen.genCode(ctx))
+    }.head
+    ev.copy(code = code"""
+      |${operandGen.code}
+      |$isNull = ${operandGen.isNull};
+      |$value = ${operandGen.value};
+      |${caseWhenGen.code}
+      |boolean ${ev.isNull} = ${caseWhenGen.isNull};
+      |${CodeGenerator.javaType(dataType)} ${ev.value} = ${caseWhenGen.value};
+      """.stripMargin)
+  }
+
+  private def withOperand: Expression =
+    SimpleCaseWhen.mapOperands(caseWhen) { case _: SimpleCaseOperandValue => operand }
+
+  override def toString: String = withOperand.toString
+
+  override def sql: String = withOperand.sql
+
+  override protected def withNewChildrenInternal(
+      newOperand: Expression,
+      newCaseWhen: Expression): SimpleCaseWhenOnce = {
+    copy(operand = newOperand, caseWhen = newCaseWhen)
+  }
+}
+
+/**
+ * The value of the operand of the enclosing [[SimpleCaseWhenOnce]]. Generated code reads it from
+ * the fields `SimpleCaseWhenOnce` fills, and an interpreted `SimpleCaseWhenOnce` replaces it.
+ */
+case class SimpleCaseOperandValue(dataType: DataType, nullable: Boolean) extends LeafExpression {
+
+  override def eval(input: InternalRow): Any = {
+    throw SparkException.internalError("SimpleCaseOperandValue is read by SimpleCaseWhenOnce only")
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    throw SparkException.internalError("SimpleCaseOperandValue is read by SimpleCaseWhenOnce only")
+  }
+
+  override def toString: String = "operand"
+
+  override def sql: String = "operand"
+}
+
+/** The operand's value that an interpreted [[SimpleCaseWhenOnce]] has read. */
+private case class SimpleCaseOperandHolder(value: Array[Any], dataType: DataType)
+  extends LeafExpression {
+
+  override def nullable: Boolean = true
+
+  override def eval(input: InternalRow): Any = value(0)
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    throw SparkException.internalError("SimpleCaseOperandHolder is never generated")
   }
 }

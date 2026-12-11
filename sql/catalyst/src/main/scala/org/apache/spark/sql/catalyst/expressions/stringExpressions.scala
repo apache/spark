@@ -3632,13 +3632,20 @@ object Decode {
         while (itr.hasNext) {
           val search = itr.next()
           if (itr.hasNext) {
-            val condition = EqualNullSafe(input, search)
-            branches += ((condition, itr.next()))
+            branches += ((search, itr.next()))
           } else {
             default = search
           }
         }
-        CaseWhen(branches.toSeq, default)
+        if (input.deterministic) {
+          CaseWhen(branches.toSeq.map { case (search, result) =>
+            (EqualNullSafe(input, search), result)
+          }, default)
+        } else {
+          // Compared with each search value as a copy of its own, the input would be read once
+          // per search value.
+          SimpleCaseWhen(input, branches.toSeq, Some(default), EqualNullSafe(_, _))
+        }
     }
   }
 }
