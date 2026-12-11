@@ -113,7 +113,7 @@ import sys
 import textwrap
 import threading
 import warnings
-from typing import TYPE_CHECKING, Any, Callable, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Iterator, List, Optional, Tuple, Union
 
 from pyspark.errors import UnsupportedOperationException
 from pyspark.sql.column import Column
@@ -364,7 +364,6 @@ class CatalystTranspiler(AbstractTranspiler):
         self._category_cache: dict[int, str] = {}
         self._nonnull_params: frozenset = frozenset()
         self._null_guard_emitted: bool = False
-        self._may_raise_cache: dict[tuple, bool] = {}
 
     # TODO (SPARK-55218): handle implicit-None return bodies like
     # ``def f(x): x + x`` -- no return statement means return None;
@@ -410,26 +409,13 @@ class CatalystTranspiler(AbstractTranspiler):
             case _:
                 return False
 
-    def _null_guard_needed(
-        self, params: List[str], operands: Sequence[ast.AST], loose_skips: bool = False
-    ) -> bool:
-        """Whether lowering ``operands`` emits a raising NULL guard."""
-        if loose_skips and self._null_strictness == "loose":
-            return False
-        return not all(self._is_nonnull_node(params, n) for n in operands)
-
     def _may_raise(self, params: List[str], node: ast.AST) -> bool:
         """True if lowering ``node`` can emit something that raises at runtime.
 
-        Depends on ``self._nonnull_params``, so it is cached per (node, that set). Narrowing
-        inside a nested ``and`` / ``or`` / ternary is not replayed: that only over-reports.
+        Narrowing inside a nested ``and`` / ``or`` / ternary is not replayed: that only
+        over-reports.
         """
-        key = (id(node), self._nonnull_params)
-        if key not in self._may_raise_cache:
-            self._may_raise_cache[key] = self._may_raise_uncached(params, node)
-        return self._may_raise_cache[key]
-
-    def _may_raise_uncached(self, params: List[str], node: ast.AST) -> bool:
+        guarded: List[ast.AST] = []  # operands of a raising NULL guard
         match node:
             case ast.BinOp():
                 return True  # overflow, remainder by zero, repeat-count cast
@@ -439,17 +425,16 @@ class CatalystTranspiler(AbstractTranspiler):
                 return True  # negating the minimum integer overflows
             case ast.Compare(
                 left=left, ops=[ast.Lt() | ast.LtE() | ast.Gt() | ast.GtE()], comparators=[right]
-            ):
-                if self._null_guard_needed(params, [left, right], loose_skips=True):
-                    return True
+            ) if self._null_strictness != "loose":
+                guarded = [left, right]
             case ast.Call(func=ast.Name(id="len"), args=[arg], keywords=[]):
-                if self._null_guard_needed(params, [arg]):
-                    return True
+                guarded = [arg]
             case ast.Call(
                 func=ast.Attribute(value=receiver, attr=method), args=args, keywords=[]
             ) if method in _STRING_METHODS:
-                if self._null_guard_needed(params, [receiver, *args]):
-                    return True
+                guarded = [receiver, *args]
+        if not all(self._is_nonnull_node(params, n) for n in guarded):
+            return True
         return any(self._may_raise(params, c) for c in ast.iter_child_nodes(node))
 
     def _safe_category(self, params: List[str], node: Optional[ast.AST]) -> Optional[str]:
@@ -677,7 +662,9 @@ class CatalystTranspiler(AbstractTranspiler):
             # Checked after the comparison, so both operands still run and NULL stays NULL.
             not_nan = ~(isnan(left_col) | isnan(right_col))
             compared = when(compared, not_nan).otherwise(compared)
-        if not self._null_guard_needed(params, [left_node, right_node], loose_skips=True):
+        if self._null_strictness == "loose" or (
+            self._is_nonnull_node(params, left_node) and self._is_nonnull_node(params, right_node)
+        ):
             return compared
         null_guard = left_col.isNull() | right_col.isNull()
         err = lit(
@@ -916,11 +903,10 @@ class CatalystTranspiler(AbstractTranspiler):
                 later_raises = False
                 saved_nonnull = self._nonnull_params
                 for i, v in enumerate(values):
-                    if i > 0:
-                        narrowed = _null_narrowed(params, values[i - 1])
-                        self._nonnull_params |= narrowed[0 if is_and else 1]
                     cols.append(self._convert_chunk(params, v))
-                    later_raises |= i > 0 and self._may_raise(params, v)
+                    later_raises = later_raises or (i > 0 and self._may_raise(params, v))
+                    body_nonnull, else_nonnull = _null_narrowed(params, v)
+                    self._nonnull_params |= body_nonnull if is_and else else_nonnull
                 self._nonnull_params = saved_nonnull
                 if later_raises:
                     # AND / OR may evaluate a repeated subexpression up front (subexpression
@@ -1134,7 +1120,7 @@ class CatalystTranspiler(AbstractTranspiler):
                         "types fall back to interpreted Python"
                     )
                 arg_col = self._convert_chunk(params, arg)
-                if not self._null_guard_needed(params, [arg]):
+                if self._is_nonnull_node(params, arg):
                     return length(arg_col)
                 err = lit(
                     "Python UDF transpiler: cannot call len() on NULL; "
@@ -1152,7 +1138,7 @@ class CatalystTranspiler(AbstractTranspiler):
                 operands = [receiver, *args]
                 cols = [self._convert_chunk(params, n) for n in operands]
                 func = _STRING_METHODS[method][0]
-                if not self._null_guard_needed(params, operands):
+                if all(self._is_nonnull_node(params, n) for n in operands):
                     return func(*cols)
                 null_guard = cols[0].isNull()
                 for c in cols[1:]:
@@ -1191,7 +1177,6 @@ class CatalystTranspiler(AbstractTranspiler):
         # Reset per-transpilation null-narrowing state.
         self._nonnull_params = frozenset()
         self._null_guard_emitted = False
-        self._may_raise_cache = {}
         function_body = function_ast.body
         # Normalize `if <test>: return y\nreturn body` (2-stmt early-return)
         # into a single if/else so null narrowing can apply to the main body.
