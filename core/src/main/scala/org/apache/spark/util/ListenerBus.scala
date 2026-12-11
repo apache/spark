@@ -123,11 +123,15 @@ private[spark] trait ListenerBus[L <: AnyRef, E] extends Logging {
         }
       } catch {
         case ie: InterruptedException =>
-          logError(log"Interrupted while posting to " +
-            log"${MDC(LISTENER, listenerName)}. Removing that listener.", ie)
+          logListenerFailure(ie) {
+            logError(log"Interrupted while posting to " +
+              log"${MDC(LISTENER, listenerName)}. Removing that listener.", ie)
+          }
           removeListenerOnError(listener)
         case NonFatal(e) if !isIgnorableException(e) =>
-          logError(log"Listener ${MDC(LISTENER, listenerName)} threw an exception", e)
+          logListenerFailure(e) {
+            logError(log"Listener ${MDC(LISTENER, listenerName)} threw an exception", e)
+          }
       } finally {
         if (maybeTimerContext != null) {
           val elapsed = maybeTimerContext.stop()
@@ -138,6 +142,20 @@ private[spark] trait ListenerBus[L <: AnyRef, E] extends Logging {
           }
         }
       }
+    }
+  }
+
+  /**
+   * Logs the failure of a listener on a best-effort basis. A failure to log, e.g. from an appender
+   * that does not ignore exceptions, must not escape `postToAll`: the remaining listeners would not
+   * get the event, an interrupted listener would not be removed, and an `AsyncEventQueue` would
+   * stop the SparkContext. It is added to the failure of the listener instead.
+   */
+  private def logListenerFailure(failure: Throwable)(logIt: => Unit): Unit = {
+    try {
+      logIt
+    } catch {
+      case NonFatal(t) => failure.addSuppressed(t)
     }
   }
 
