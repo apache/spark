@@ -24,7 +24,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.analysis.ResolveWithCTE.checkIfSelfReferenceIsPlacedCorrectly
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, ListAgg, Measure}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, FileTypeDeduplicatingAggregates, ListAgg, Measure}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.WriteToStream
@@ -692,6 +692,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           case agg @ AggregateExpression(listAgg: ListAgg, _, _, _, _)
             if agg.isDistinct && listAgg.hasDistinctOrderAmbiguity =>
               listAgg.throwDistinctOrderError()
+
+          case expr @ FileTypeDeduplicatingAggregates.RejectedDistinct(mismatch) =>
+            expr.dataTypeMismatch(expr, mismatch)
 
           // Like GAP FILL, INTERPOLATE rejects every streaming input, also a window per
           // micro-batch, because the rows around a value can arrive in a later batch.

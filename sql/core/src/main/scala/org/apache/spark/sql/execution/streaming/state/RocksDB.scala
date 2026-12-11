@@ -18,7 +18,7 @@
 package org.apache.spark.sql.execution.streaming.state
 
 import java.io.File
-import java.util.Locale
+import java.util.{Arrays, Locale}
 import java.util.Set
 import java.util.UUID
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
@@ -197,6 +197,17 @@ class RocksDB(
   )
 
   private val byteArrayPair = new ByteArrayPair()
+  // The open prefix and range scans of each task, which one completion listener per task closes.
+  // A scan leaves its task's set when it is closed. Every task that opens a scan on this instance,
+  // even a single one, stays a key until it completes, so its listener is registered once. Keyed
+  // by `TaskContext.get()` at scan open, which in a barrier task is the `BarrierTaskContext`, not
+  // the `TaskContextImpl` that completion listeners receive. Scans opened on a thread without a
+  // task are not tracked. Guarded by itself.
+  private val scanIterators = mutable.HashMap.empty[TaskContext, mutable.Set[ScanIterator]]
+  // The pooled iterator of each task and column family, for scans that may reuse one. Guarded by
+  // scanIterators.
+  private val pooledScanIterators =
+    mutable.HashMap.empty[(TaskContext, String), PooledScanIterator]
   private val commitLatencyMs = new mutable.HashMap[String, Long]()
 
   private val loadMetrics = new mutable.HashMap[String, Long]()
@@ -559,8 +570,12 @@ class RocksDB(
         logInfo(log"Loaded empty store at version ${MDC(LogKeys.VERSION_NUM, version)} " +
           log"with empty uniqueId")
       } else {
+        val lineageStart = currVersionLineage.headOption.map { item =>
+          log" starting at ${MDC(LogKeys.MIN_VERSION_NUM, item.version)}"
+        }.getOrElse(log"")
         logInfo(log"Loaded ${MDC(LogKeys.VERSION_NUM, version)} " +
-          log"with uniqueId ${MDC(LogKeys.UUID, stateStoreCkptId)}")
+          log"with uniqueId ${MDC(LogKeys.UUID, stateStoreCkptId)}, lineage of " +
+          log"${MDC(LogKeys.COUNT, currVersionLineage.length)} versions" + lineageStart)
       }
     } catch {
       case t: Throwable =>
@@ -735,7 +750,8 @@ class RocksDB(
    * @param initialLineage The lineage for the target version (may be enriched by
    *                       getAdditionalEligibleSnapshots during auto-repair)
    * @return The lineage array to assign to currVersionLineage. During auto-repair,
-   *         this may contain more entries than the initial sparse lineage.
+   *         this may contain more entries than the initial sparse lineage. With
+   *         truncateLineageOnLoad, it has no versions before the loaded snapshot.
    */
   private def loadSnapshotWithCheckpointId(
       versionToLoad: Long,
@@ -816,9 +832,16 @@ class RocksDB(
       }
     }
 
-    val (_, autoRepairCompleted) = snapshotLoader.loadSnapshot(versionToLoad)
+    val (loadedSnapshotVersion, autoRepairCompleted) = snapshotLoader.loadSnapshot(versionToLoad)
     performedSnapshotAutoRepair = autoRepairCompleted
-    workingLineage
+    if (conf.truncateLineageOnLoad) {
+      // The snapshot upload path truncates the lineage only in memory, so after a restart the
+      // lineage read from the changelog can still start before the loaded snapshot, and every
+      // new changelog would carry those versions until this instance uploads a snapshot.
+      workingLineage.filter(_.version >= loadedSnapshotVersion)
+    } else {
+      workingLineage
+    }
   }
 
   /**
@@ -1728,9 +1751,235 @@ class RocksDB(
     }
   }
 
+  /**
+   * A prefix or range scan. Once it is exhausted or closed, it calls `releaseResources`, which
+   * releases its native resources or, if `pooled`, gives the pooled iterator it reads back to the
+   * pool; it is tracked for its task until then.
+   */
+  private abstract class ScanIterator(releaseResources: () => Unit, pooled: Boolean)
+    extends NextIterator[ByteArrayPair] {
+    val taskContext: TaskContext = TaskContext.get()
+
+    override protected def close(): Unit = {
+      // A closed scan of a pooled iterator reads as exhausted, as another scan may now read the
+      // iterator. A closed scan of its own iterator must not be read: only RocksJava's
+      // assertions, when enabled, check for the close, so a read returns a pair fetched before
+      // the close or reads the closed native iterator.
+      if (pooled) finished = true
+      try {
+        releaseResources()
+      } finally {
+        if (taskContext != null) {
+          scanIterators.synchronized {
+            scanIterators.get(taskContext).foreach(_ -= this)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * A pooled iterator for the scans of one task and column family. A scan that finds it in use
+   * gets its own iterator, so an iterator is never refreshed or moved under a scan reading it.
+   * Guarded by scanIterators.
+   */
+  private class PooledScanIterator(val iter: ReboundableRocksIterator) {
+    var inUse = false
+  }
+
+  /**
+   * Returns a native iterator positioned for a scan from `seekTarget` (null for the first key)
+   * up to `upperBound`, the function that releases it, and whether it is pooled. With
+   * `reuseIterator`, a bounded scan in a task reuses the pooled iterator of the task and column
+   * family when it is free: it is rebounded, refreshed to see the latest writes, and sought again.
+   * Otherwise the scan gets a new iterator.
+   */
+  private def newScanIterator(
+      seekTarget: Array[Byte],
+      upperBound: Option[Array[Byte]],
+      cfName: String,
+      reuseIterator: Boolean): (RocksIterator, () => Unit, Boolean) = {
+    val taskContext = TaskContext.get()
+    val pooled = upperBound match {
+      case Some(bound) if reuseIterator && taskContext != null =>
+        acquirePooledScanIterator(taskContext, cfName, bound.length)
+      case _ => None
+    }
+    val (iter, releaseIterator) = pooled match {
+      case Some(p) =>
+        (p.iter.iterator, () => scanIterators.synchronized { p.inUse = false })
+      case None =>
+        val upperBoundSlice = upperBound.map(new Slice(_))
+        val readOptions = new ReadOptions()
+        upperBoundSlice.foreach(readOptions.setIterateUpperBound)
+        val iter = db.newIterator(readOptions)
+        (iter, () => closeScanResources(iter, readOptions, upperBoundSlice))
+    }
+    try {
+      pooled.foreach(_.iter.rebound(upperBound.get))
+      if (seekTarget != null) iter.seek(seekTarget) else iter.seekToFirst()
+      (iter, releaseIterator, pooled.isDefined)
+    } catch {
+      case error: Throwable =>
+        // A pooled iterator that fails to rebound or seek leaves the pool and is closed.
+        val closeIterator = pooled match {
+          case Some(p) =>
+            scanIterators.synchronized { pooledScanIterators.remove((taskContext, cfName)) }
+            () => p.iter.close()
+          case None => releaseIterator
+        }
+        Utils.tryWithSafeFinally(throw error)(closeIterator())
+    }
+  }
+
+  /**
+   * Acquires the pooled iterator of `taskContext` and `cfName` for a scan whose upper bound is
+   * `boundLength` bytes long, creating it if needed, or replacing an idle one whose bound storage
+   * is too small. Returns None if it is in use.
+   */
+  private def acquirePooledScanIterator(
+      taskContext: TaskContext,
+      cfName: String,
+      boundLength: Int): Option[PooledScanIterator] = scanIterators.synchronized {
+    val key = (taskContext, cfName)
+    pooledScanIterators.get(key) match {
+      case Some(existing) if existing.inUse => None
+      case existing =>
+        // A bound longer than the pooled iterator's bound storage needs a new iterator.
+        existing.filter(_.iter.boundCapacity < boundLength).foreach { old =>
+          pooledScanIterators.remove(key)
+          old.iter.close()
+        }
+        // A minimum capacity, so that small growth in bound length does not recreate it.
+        val pooled = pooledScanIterators.getOrElseUpdate(key, new PooledScanIterator(
+          new ReboundableRocksIterator(db, math.max(64, boundLength))))
+        pooled.inUse = true
+        Some(pooled)
+    }
+  }
+
+  /**
+   * Tracks `scan` until it is closed. The task's first scan of this instance registers the
+   * cleanup listener that closes the task's open scans and pooled iterators when the task
+   * completes.
+   */
+  private def registerScanIterator(scan: ScanIterator): NextIterator[ByteArrayPair] = {
+    val taskContext = scan.taskContext
+    if (taskContext != null) {
+      val firstScan = scanIterators.synchronized {
+        val first = !scanIterators.contains(taskContext)
+        scanIterators.getOrElseUpdate(taskContext, mutable.Set.empty) += scan
+        first
+      }
+      if (firstScan) {
+        // Use the context the scans are keyed by, not the listener's argument: a barrier task's
+        // `BarrierTaskContext` passes its listeners to the `TaskContextImpl` it wraps, which
+        // calls them with itself.
+        taskContext.addTaskCompletionListener[Unit](_ => completeTaskScans(taskContext))
+      }
+    }
+    scan
+  }
+
+  /**
+   * Closes the open scans and the pooled iterators of `taskContext`, e.g. before a store lease
+   * of the task is released.
+   */
+  private[state] def closeScanIterators(taskContext: TaskContext): Unit = {
+    closeScanIteratorsForTasks(Seq(taskContext))
+  }
+
+  /**
+   * Closes the open scans and the pooled iterators of `taskContext` as it completes, and stops
+   * tracking the task.
+   */
+  private def completeTaskScans(taskContext: TaskContext): Unit = scanIterators.synchronized {
+    Utils.tryWithSafeFinally {
+      closeScanIteratorsForTasks(Seq(taskContext))
+    } {
+      scanIterators.remove(taskContext)
+    }
+  }
+
+  /**
+   * Closes the open scans and the pooled iterators of `taskContexts`. Every one is closed even if
+   * closing another one fails; the first failure is then thrown, with the later ones suppressed.
+   */
+  private def closeScanIteratorsForTasks(
+      taskContexts: Seq[TaskContext]): Unit = scanIterators.synchronized {
+    val scans = taskContexts.flatMap { taskContext =>
+      scanIterators.get(taskContext).map { taskScans =>
+        val open = taskScans.toList
+        taskScans.clear()
+        open
+      }.getOrElse(Nil)
+    }
+    val poolKeys = pooledScanIterators.keys.filter(key => taskContexts.contains(key._1)).toList
+    val pooled = poolKeys.flatMap(pooledScanIterators.remove)
+    // The scans first, which return the pooled iterators they read.
+    val closeActions = scans.map(scan => () => scan.closeIfNeeded()) ++
+      pooled.map(p => () => p.iter.close())
+    var failure: Option[Throwable] = None
+    closeActions.foreach { closeAction =>
+      try {
+        closeAction()
+      } catch {
+        case error: Throwable =>
+          failure match {
+            case None => failure = Some(error)
+            case Some(first) => if (first ne error) first.addSuppressed(error)
+          }
+      }
+    }
+    failure.foreach(error => throw error)
+  }
+
+  /** The number of pooled iterators, for tests. */
+  private[state] def numPooledScanIterators: Int = scanIterators.synchronized {
+    pooledScanIterators.size
+  }
+
+  /** Number of open scans tracked for `taskContext`, or None if the task is not tracked. */
+  private[state] def numTrackedScans(taskContext: TaskContext): Option[Int] =
+    scanIterators.synchronized {
+      scanIterators.get(taskContext).map(_.size)
+    }
+
+  /**
+   * Closes the open scans and the pooled iterators of every task, e.g. before the native db is
+   * closed.
+   */
+  private def closeAllScanIterators(): Unit = scanIterators.synchronized {
+    closeScanIteratorsForTasks(
+      (scanIterators.keys ++ pooledScanIterators.keys.map(_._1)).toSeq.distinct)
+  }
+
+  /**
+   * Releases a scan's native iterator, read options and upper bound. The native iterator goes
+   * first, as it reads the upper bound until it is closed; the others are released even if
+   * closing it fails.
+   */
+  private def closeScanResources(
+      iter: RocksIterator,
+      readOptions: ReadOptions,
+      upperBound: Option[Slice]): Unit = {
+    Utils.tryWithSafeFinally {
+      iter.close()
+    } {
+      Utils.tryWithSafeFinally(readOptions.close())(upperBound.foreach(_.close()))
+    }
+  }
+
+  /**
+   * Scan the key-value pairs whose key starts with `prefix`.
+   *
+   * @param reuseIterator whether the scan may reuse a native iterator pooled for the task and
+   *                      column family (see `newScanIterator`)
+   */
   def prefixScan(
       prefix: Array[Byte],
-      cfName: String = StateStore.DEFAULT_COL_FAMILY_NAME): NextIterator[ByteArrayPair] = {
+      cfName: String = StateStore.DEFAULT_COL_FAMILY_NAME,
+      reuseIterator: Boolean = false): NextIterator[ByteArrayPair] = {
     updateMemoryUsageIfNeeded()
     val updatedPrefix = if (useColumnFamilies) {
       encodeStateRowWithPrefix(prefix, cfName)
@@ -1738,25 +1987,10 @@ class RocksDB(
       prefix
     }
 
-    val upperBoundSlice = RocksDB.prefixUpperBound(updatedPrefix).map(new Slice(_))
-    val prefixScanReadOptions = new ReadOptions()
-    upperBoundSlice.foreach(prefixScanReadOptions.setIterateUpperBound)
+    val (iter, releaseResources, pooled) = newScanIterator(
+      updatedPrefix, RocksDB.prefixUpperBound(updatedPrefix), cfName, reuseIterator)
 
-    val iter = db.newIterator(prefixScanReadOptions)
-    iter.seek(updatedPrefix)
-
-    def closeResources(): Unit = {
-      iter.close()
-      prefixScanReadOptions.close()
-      upperBoundSlice.foreach(_.close())
-    }
-
-    // Attempt to close this iterator if there is a task failure, or a task interruption.
-    Option(TaskContext.get()).foreach { tc =>
-      tc.addTaskCompletionListener[Unit] { _ => closeResources() }
-    }
-
-    new NextIterator[ByteArrayPair] {
+    registerScanIterator(new ScanIterator(releaseResources, pooled) {
       override protected def getNext(): ByteArrayPair = {
         if (iter.isValid && iter.key().take(updatedPrefix.length).sameElements(updatedPrefix)) {
           val key = if (useColumnFamilies) {
@@ -1777,13 +2011,10 @@ class RocksDB(
           byteArrayPair
         } else {
           finished = true
-          closeResources()
           null
         }
       }
-
-      override protected def close(): Unit = closeResources()
-    }
+    })
   }
 
   /**
@@ -1794,12 +2025,15 @@ class RocksDB(
    * @param endKey   None to scan to the end of the column family,
    *                 or Some(key) as the exclusive upper bound for the scan (encoded key bytes).
    * @param cfName   The column family name.
+   * @param reuseIterator whether the scan may reuse a native iterator pooled for the task and
+   *                      column family (see `newScanIterator`)
    * @return An iterator of ByteArrayPairs in the given range.
    */
   def rangeScan(
       startKey: Option[Array[Byte]],
       endKey: Option[Array[Byte]],
-      cfName: String = StateStore.DEFAULT_COL_FAMILY_NAME): NextIterator[ByteArrayPair] = {
+      cfName: String = StateStore.DEFAULT_COL_FAMILY_NAME,
+      reuseIterator: Boolean = false): NextIterator[ByteArrayPair] = {
     updateMemoryUsageIfNeeded()
 
     val upperBoundBytes: Option[Array[Byte]] = endKey match {
@@ -1822,39 +2056,27 @@ class RocksDB(
         else null
     }
 
-    val upperBoundSlice = upperBoundBytes.map(new Slice(_))
-    val scanReadOptions = new ReadOptions()
-    upperBoundSlice.foreach(scanReadOptions.setIterateUpperBound)
+    val (iter, releaseResources, pooled) =
+      newScanIterator(seekTarget, upperBoundBytes, cfName, reuseIterator)
+    // A pooled iterator's upper bound is rewritten in place for each scan, which RocksDB documents
+    // neither way, so a scan of a pooled iterator also ends at its bound itself.
+    // Null unless pooled, so that a scan of its own iterator makes one null check per key.
+    val pooledEndKey: Array[Byte] = if (pooled) upperBoundBytes.orNull else null
 
-    val iter = db.newIterator(scanReadOptions)
-    if (seekTarget != null) {
-      iter.seek(seekTarget)
-    } else {
-      iter.seekToFirst()
-    }
-
-    def closeResources(): Unit = {
-      iter.close()
-      scanReadOptions.close()
-      upperBoundSlice.foreach(_.close())
-    }
-
-    Option(TaskContext.get()).foreach { tc =>
-      tc.addTaskCompletionListener[Unit] { _ => closeResources() }
-    }
-
-    new NextIterator[ByteArrayPair] {
+    registerScanIterator(new ScanIterator(releaseResources, pooled) {
       override protected def getNext(): ByteArrayPair = {
-        if (iter.isValid) {
+        val rawKey = if (iter.isValid) iter.key else null
+        if (rawKey != null &&
+            (pooledEndKey == null || Arrays.compareUnsigned(rawKey, pooledEndKey) < 0)) {
           val key = if (useColumnFamilies) {
-            decodeStateRowWithPrefix(iter.key)._1
+            decodeStateRowWithPrefix(rawKey)._1
           } else {
-            iter.key
+            rawKey
           }
 
           val value = if (conf.rowChecksumEnabled) {
             KeyValueChecksumEncoder.decodeAndVerifyValueRowWithChecksum(
-              readVerifier, iter.key, iter.value, delimiterSize)
+              readVerifier, rawKey, iter.value, delimiterSize)
           } else {
             iter.value
           }
@@ -1864,13 +2086,10 @@ class RocksDB(
           byteArrayPair
         } else {
           finished = true
-          closeResources()
           null
         }
       }
-
-      override protected def close(): Unit = closeResources()
-    }
+    })
   }
 
   def release(): Unit = {}
@@ -2373,17 +2592,37 @@ class RocksDB(
   }
 
   private def closeDB(ignoreException: Boolean = true): Unit = {
-    if (db != null) {
-      // Cancel and wait until all background work finishes
-      db.cancelAllBackgroundWork(true)
-      if (ignoreException) {
-        // Close the DB instance
-        db.close()
-      } else {
-        // Close the DB instance and throw the exception if any
-        db.closeE()
+    // Close the open prefix and range scans first: their native iterators must not outlive the
+    // db. A failure to close one does not keep the db open.
+    // TODO: Full-DB iterators from iterator() and reusable iterators from reusableIterator() are
+    // not tracked, so they are not closed here; one still open when the db closes outlives it
+    // until its task's completion listener closes it. Scans and iterators opened on a thread
+    // without a task, such as the PySpark transformWithState state server's, are not tracked
+    // either, and nothing closes one that its reader abandons: the reader has to close it.
+    val scanCloseFailure = try {
+      closeAllScanIterators()
+      None
+    } catch {
+      case NonFatal(error) => Some(error)
+    }
+    Utils.tryWithSafeFinally {
+      if (db != null) {
+        // Cancel and wait until all background work finishes
+        db.cancelAllBackgroundWork(true)
+        if (ignoreException) {
+          // Close the DB instance
+          db.close()
+        } else {
+          // Close the DB instance and throw the exception if any
+          db.closeE()
+        }
+        db = null
       }
-      db = null
+    } {
+      scanCloseFailure.foreach { error =>
+        if (ignoreException) logWarning("Failed to close the open scans of the db", error)
+        else throw error
+      }
     }
   }
 
@@ -2766,6 +3005,7 @@ case class RocksDBConf(
     compressionCodec: String,
     verifyNonEmptyFilesInZip: Boolean,
     checkStaleReusedFilesInSnapshot: Boolean,
+    truncateLineageOnLoad: Boolean,
     allowFAllocate: Boolean,
     compression: String,
     reportSnapshotUploadLag: Boolean,
@@ -2888,6 +3128,12 @@ object RocksDBConf {
   private val CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF =
     SQLConfEntry(CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF_KEY, "true")
 
+  // Kill switch for truncating the checkpoint v2 lineage to the loaded snapshot when a version
+  // is reloaded from the checkpoint location.
+  val TRUNCATE_LINEAGE_ON_LOAD_CONF_KEY = "truncateLineageOnLoad"
+  private val TRUNCATE_LINEAGE_ON_LOAD_CONF =
+    SQLConfEntry(TRUNCATE_LINEAGE_ON_LOAD_CONF_KEY, "true")
+
   // Configuration to set the merge operator version for backward compatibility.
   // Version 1 (default): Uses comma "," as delimiter for StringAppendOperator
   // Version 2: Uses empty string "" as delimiter (no delimiter, direct concatenation)
@@ -2989,6 +3235,7 @@ object RocksDBConf {
       storeConf.compressionCodec,
       getBooleanConf(VERIFY_NON_EMPTY_FILES_IN_ZIP_CONF),
       getBooleanConf(CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF),
+      getBooleanConf(TRUNCATE_LINEAGE_ON_LOAD_CONF),
       getBooleanConf(ALLOW_FALLOCATE_CONF),
       getStringConf(COMPRESSION_CONF),
       storeConf.reportSnapshotUploadLag,

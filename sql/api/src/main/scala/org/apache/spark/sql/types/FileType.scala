@@ -46,6 +46,14 @@ import org.apache.spark.annotation.Unstable
  * Parquet stores a FILE as a group of these fields, which a reader that does not know FILE reads
  * as a struct. The other file formats cannot store a FILE.
  *
+ * In Arrow, which Spark Connect uses for results and local data, a FILE is a struct of the fields
+ * above, in that order, each of them nullable; the struct itself is nullable exactly when the
+ * column, struct field, array element or map value that holds it is. The `uri` field is tagged in
+ * its Arrow metadata with `file` = `true`, which marks the struct as a FILE, and `file_mode` =
+ * `external` or `unknown`, which carries the mode; a missing or unrecognized mode reads as
+ * unknown. Any other Arrow struct, such as one whose fields are reordered, extended or not all
+ * nullable, or one without the `file` tag, is read as a plain struct.
+ *
  * FileType may be EXTERNAL (simple references, lifecycle independent of the table) or UNKNOWN
  * (mode not yet determined, such as the result of a cast or of a UDF). Mode is part of type
  * identity - files with different modes are distinct under `equals`.
@@ -54,10 +62,10 @@ import org.apache.spark.annotation.Unstable
  * what equality of two files should mean. These uses of a FILE fail at analysis: a join,
  * grouping, sort or window key, `DISTINCT`, `INTERSECT`, `EXCEPT` and `UNION` without `ALL`, the
  * keys of `dropDuplicates`, a repartition or `REBALANCE` key, hash functions such as `hash` and
- * `xxhash64`, the key of a map built in a query, also by a cast, or of a map in the return type
- * of a function, and a partition, bucket, clustering or write-ordering column of a table.
- * Aggregates that deduplicate or hash their input, such as `count(DISTINCT f)`, `collect_set`,
- * `approx_count_distinct` and `mode`, are not rejected yet.
+ * `xxhash64`, the input of `collect_set`, `collect_union`, `mode`, `approx_count_distinct`,
+ * `stat.freqItems` and of any aggregate with `DISTINCT`, such as `count(DISTINCT f)`, the key of
+ * a map built in a query, also by a cast, or of a map in the return type of a function, and a
+ * partition, bucket, clustering or write-ordering column of a table.
  *
  * The fields other than `inline` can be accessed by name, as in `f.uri`, and an absent field is
  * NULL. A FILE casts only to a FILE of unknown mode: a cast to STRING or BINARY, which reads the
