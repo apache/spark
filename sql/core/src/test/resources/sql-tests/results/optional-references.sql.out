@@ -2277,7 +2277,7 @@ struct<id:int>
 
 
 -- !query
-EXECUTE IMMEDIATE 'SELECT CASE? WHEN ''x'' THEN? ELSE? END' USING 'x', 'a', 'b'
+EXECUTE IMMEDIATE 'SELECT CASE? WHEN \'x\' THEN? ELSE? END' USING 'x', 'a', 'b'
 -- !query schema
 struct<CASE WHEN (x = x) THEN a ELSE b END:string>
 -- !query output

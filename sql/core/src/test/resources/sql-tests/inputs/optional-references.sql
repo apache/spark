@@ -423,13 +423,14 @@ EXECUTE IMMEDIATE
   USING 1, 2, '%F';
 -- A `?` directly after a keyword is a positional parameter marker where no reference to a
 -- column with the name of the keyword can be.
-EXECUTE IMMEDIATE 'SELECT CASE? WHEN ''x'' THEN? ELSE? END' USING 'x', 'a', 'b';
+EXECUTE IMMEDIATE 'SELECT CASE? WHEN \'x\' THEN? ELSE? END' USING 'x', 'a', 'b';
 EXECUTE IMMEDIATE 'SELECT id FROM people WHERE addr.city LIKE? ORDER BY id' USING '%F';
 EXECUTE IMMEDIATE
   'SELECT id FROM people WHERE addr.city BETWEEN? AND? AND addr.city LIKE? ORDER BY id'
   USING 'A', 'Z', '%F';
--- Where such a reference can be, as `distinct?` in `SELECT DISTINCT?`, the grammar mostly prefers
--- the keyword.
+-- Where such a reference can be, as `both?` in `TRIM(BOTH? FROM?)`, the grammar mostly prefers
+-- the keyword. After DISTINCT and ALL, the lexer itself makes the `?` a positional parameter
+-- marker.
 EXECUTE IMMEDIATE 'SELECT TRIM(BOTH? FROM?)' USING 'x', 'xabcx';
 EXECUTE IMMEDIATE 'SELECT INTERVAL? DAY' USING '1';
 EXECUTE IMMEDIATE 'SELECT DISTINCT? FROM people' USING 'a';
@@ -462,7 +463,7 @@ EXECUTE IMMEDIATE 'SELECT missing? FROM people' USING 5;
 EXECUTE IMMEDIATE 'SELECT p.missing?, ? AS g FROM people p' USING 1, 2;
 -- A marker before an optional reference.
 EXECUTE IMMEDIATE 'SELECT id FROM people WHERE id = ? AND deleted? IS NULL' USING 1;
--- Named values bind by name.
+-- Named values bind to named markers by name and to positional markers by position.
 EXECUTE IMMEDIATE 'SELECT id FROM people WHERE id = :x AND deleted? IS NULL' USING 1 AS x;
 EXECUTE IMMEDIATE 'SELECT missing?, ? AS g FROM people' USING 5 AS a, 6 AS b;
 

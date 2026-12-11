@@ -68,6 +68,24 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-61494: a plan parsed with optional references fails without them at analysis") {
+    val plan = withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
+      spark.sessionState.sqlParser.parsePlan("SELECT missing? AS m FROM VALUES (1) AS t(a)")
+    }
+    Seq(true, false).foreach { singlePass =>
+      withSQLConf(
+          SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLE_OPTIONAL_REFERENCE_RESOLUTION.key ->
+            "true") {
+        val e = intercept[AnalysisException](Dataset.ofRows(spark, plan))
+        assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", s"singlePass = $singlePass")
+      }
+    }
+  }
+
   test("SPARK-61494: a HAVING name whose prefix is a column of the SELECT list is not optional") {
     // `s.y` first resolves to the column `y` of `s`, which is not grouped, so HAVING resolves the
     // name again against the SELECT list, where `s` is a struct without a field `y`. A field is

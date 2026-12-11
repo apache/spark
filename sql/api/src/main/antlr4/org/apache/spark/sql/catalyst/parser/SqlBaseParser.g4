@@ -1796,13 +1796,13 @@ primaryExpression
     | overlayExpression                                                                        #overlay
     ;
 
-// Kept out of `primaryExpression` so its generated method stays under the JIT size limit: the
-// optional `?` after a column reference and a dereferenced name part (`#columnReference`,
-// `#dereference`) is inlined there instead of being a rule of its own, because a rule of its own
-// would cost every column reference a rule invocation. The marker alternatives themselves still
-// cost a lookahead check, which every parse pays, with optional references enabled or not: from
-// about 2% of the parse time of the TPC-DS queries to about 9% for a statement with 1,000 nested
-// field references.
+// Kept out of `primaryExpression` so that its generated method, already above the JIT size limit,
+// does not grow further: the optional `?` after a column reference and a dereferenced name part
+// (`#columnReference`, `#dereference`) is inlined there instead of being a rule of its own, because
+// a rule of its own would cost every column reference a rule invocation. The marker alternatives
+// themselves still cost a lookahead check, which every parse pays, with optional references enabled
+// or not: from about 2% of the parse time of the TPC-DS queries to about 9% for a statement with
+// 1,000 nested field references.
 // Keeping them out of parses without optional references would take a second generated parser
 // for the parse with them, whose contexts `AstBuilder` cannot visit and whose grammar would have
 // to accept every statement without `?` exactly as this one does.

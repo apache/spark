@@ -47,7 +47,10 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
  */
 object OptionalReferences {
 
-  /** Marks an [[UnresolvedAttribute]] whose name is followed by `?`. */
+  /**
+   * Marks a reference whose name is followed by `?`: an [[UnresolvedAttribute]] or a lambda
+   * variable from the parser, or a [[TempResolvedColumn]] that keeps the marker of its column.
+   */
   val OPTIONAL_REFERENCE: TreeNodeTag[Unit] = TreeNodeTag[Unit]("optionalReference")
 
   /**

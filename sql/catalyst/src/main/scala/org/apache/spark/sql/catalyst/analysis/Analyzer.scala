@@ -3537,8 +3537,8 @@ class Analyzer(
     }
 
     /**
-     * Marks `t` as tried. A case class copy does not keep the tree node tags, such as the optional
-     * name parts of the column, which the re-resolution of the column needs.
+     * Marks `t` as tried. A case class copy does not keep the tree node tags, such as the
+     * optional-reference marker of the column, which the re-resolution of the column needs.
      */
     private def markTried(t: TempResolvedColumn): TempResolvedColumn = {
       val tried = t.copy(hasTried = true)

@@ -289,7 +289,9 @@ object SubstituteParamsParser {
    * Lexes with its own lexer and stops at the first such token. The parse must not read these
    * tokens: the lexer has parser-driven state (`complex_type_level_counter`, which decides whether
    * `>>` is one token), so lexing ahead of the parse can split a token the parse would read whole.
-   * That state never changes how `:` or `?` are lexed, so the check itself is not affected.
+   * That state never changes how `:` or `?` are lexed, so the check itself is not affected. So a
+   * statement with a marker is lexed up to its first marker in addition to the lex and parse of the
+   * substitution.
    */
   private def hasParameterMarkerTokens(sqlText: String): Boolean = {
     val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(sqlText)))

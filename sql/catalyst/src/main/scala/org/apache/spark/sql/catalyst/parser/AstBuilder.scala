@@ -4774,7 +4774,9 @@ class AstBuilder extends DataTypeAstBuilder
   override def visitDereference(ctx: DereferenceContext): Expression = withOrigin(ctx) {
     // Only the last part of a name can be optional, and a field of an optional reference cannot
     // be extracted, see `OptionalReferences`.
-    rejectOptionalMarker(ctx.base, Some(ctx))
+    if (!isCheckedForOptionalMarkers(ctx)) {
+      rejectOptionalMarker(ctx.base, Some(ctx))
+    }
     // Use getIdentifierText to handle both regular identifiers and IDENTIFIER('literal')
     val attr = getIdentifierText(ctx.fieldName)
     expression(ctx.base) match {
@@ -4861,6 +4863,18 @@ class AstBuilder extends DataTypeAstBuilder
       }
     case _ =>
       None
+  }
+
+  /**
+   * Returns true if `ctx` is the base of a dereference, a subscript, or a path extraction, which
+   * checks the markers of all of `ctx` with [[rejectOptionalMarker]] before `ctx` is visited, so
+   * that a name with many parts is checked once and its error is raised for the whole name.
+   */
+  private def isCheckedForOptionalMarkers(ctx: DereferenceContext): Boolean = ctx.getParent match {
+    case dereference: DereferenceContext => dereference.base eq ctx
+    case subscript: SubscriptContext => subscript.value eq ctx
+    case extract: SemiStructuredExtractContext => extract.col eq ctx
+    case _ => false
   }
 
   /**

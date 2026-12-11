@@ -22,6 +22,9 @@ import java.util.regex.Pattern
 
 import scala.jdk.CollectionConverters._
 
+import org.antlr.v4.runtime.{CharStreams, Lexer}
+import org.antlr.v4.runtime.atn.LexerATNSimulator
+
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.{
   OptionalReferences,
@@ -528,7 +531,7 @@ class OptionalReferencesParserSuite extends PlanTest {
     withSQLConf(
       SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
       SQLConf.LEGACY_PARSE_QUERY_WITHOUT_EOF.key -> "true") {
-      // The rule for a query stops before a `?` that is not a parameter marker.
+      // A `?` that makes a reference optional does not end a query that is parsed without its end.
       val sqlText = "SELECT a, b? FROM t WHERE c? IS NULL"
       val plan = CatalystSqlParser.parseQuery(sqlText)
       comparePlans(plan, CatalystSqlParser.parsePlan(sqlText), checkAnalysis = false)
@@ -654,6 +657,28 @@ class OptionalReferencesParserSuite extends PlanTest {
       ).foreach { sqlText =>
         CatalystSqlParser.parsePlan(sqlText)
       }
+    }
+  }
+
+  test("the lexer caches its start state and how it lexes a ? with optional references " +
+      "on and off") {
+    // ANTLR does not cache a lexer state or a transition that a predicate decides, so a predicate
+    // that the start state reaches would make every token rebuild that state, and one after a `?`
+    // would make every `?` take the uncached path.
+    Seq(true, false).foreach { enabled =>
+      val lexer = new SqlBaseLexer(CharStreams.fromString("SELECT a?, b FROM t WHERE c = ?"))
+      lexer.optional_references_enabled = enabled
+      val tokenTypes = lexer.getAllTokens.asScala.map(_.getType)
+      assert(
+        tokenTypes.count(_ == SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES) ==
+          (if (enabled) 1 else 0),
+        s"enabled = $enabled")
+      val startState = lexer.getInterpreter.getDFA(Lexer.DEFAULT_MODE).s0
+      assert(startState != null, s"enabled = $enabled")
+      assert(
+        startState.edges != null &&
+          startState.edges('?' - LexerATNSimulator.MIN_DFA_EDGE) != null,
+        s"enabled = $enabled")
     }
   }
 

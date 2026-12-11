@@ -16,6 +16,13 @@
 
 lexer grammar SqlBaseLexer;
 
+// A `?` that directly follows a name while optional references are enabled, see
+// `isOptionalReferenceMarker`. `emit` gives a QUESTION token this type, and no rule matches it: a
+// predicate on a rule that matches `?` would keep the lexer from caching how it lexes a `?`.
+tokens {
+  QUESTION_WITH_OPTIONAL_REFERENCES
+}
+
 @header {
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -145,6 +152,10 @@ import java.util.Deque;
 
   @Override
   public Token emit() {
+    // Before the fields of the previous token change, which `isOptionalReferenceMarker` reads.
+    if (_type == QUESTION && isOptionalReferenceMarker()) {
+      _type = QUESTION_WITH_OPTIONAL_REFERENCES;
+    }
     Token token = super.emit();
     previousTokenType = token.getType();
     previousTokenStopIndex = token.getStopIndex();
@@ -165,7 +176,7 @@ import java.util.Deque;
   }
 
   /**
-   * Returns true if the `?` at the start of the current token directly follows a name, without
+   * Returns true if the `?` of the current token directly follows a name, without
    * whitespace or a comment in between, while optional references are enabled. Such a `?` is a
    * QUESTION_WITH_OPTIONAL_REFERENCES token. Where the grammar reads a column or variable name
    * before it, it marks the name as optional, as in `x?` and `t.x?`. Elsewhere, as in `CASE?`, it
@@ -738,9 +749,8 @@ ARROW: '->';
 FAT_ARROW : '=>';
 HENT_START: '/*+';
 HENT_END: '*/';
-// A `?` that directly follows a name while optional references are enabled, see
-// `isOptionalReferenceMarker`. Any other `?` is a positional parameter marker.
-QUESTION_WITH_OPTIONAL_REFERENCES: {isOptionalReferenceMarker()}? '?';
+// A positional parameter marker, or an optional-reference marker, see the
+// QUESTION_WITH_OPTIONAL_REFERENCES token.
 QUESTION: '?';
 
 STRING_LITERAL

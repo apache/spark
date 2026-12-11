@@ -1123,7 +1123,10 @@ class ExpressionResolver(
         resolvingExecuteImmediate = false,
         referredTempVariableNames = referredTempVariableNames,
         extractValueExtractionKey = extractValueExtractionKey,
-        isOptionalReference = OptionalReferences.isOptional(unresolvedAttribute),
+        // As in the fixed-point analyzer, the conf at analysis decides, since the plan may have
+        // been parsed while it had another value.
+        isOptionalReference =
+          conf.optionalReferencesEnabled && OptionalReferences.isOptional(unresolvedAttribute),
         planIdTaggedAttribute = planIdTaggedAttributeFor(unresolvedAttribute)
       )
     )
