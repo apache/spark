@@ -202,7 +202,7 @@ class SizeEstimatorSuite
     assert(estimatedSize <= 4200, "Estimated size " + estimatedSize + " should be less than 4200")
   }
 
-  test("sampled object arrays are extrapolated to their full length") {
+  test("SPARK-59950: sampled object arrays are extrapolated to their full length") {
     // Arrays longer than 400 elements are estimated from two samples of 100 elements. Each
     // expected value is 16 (header) + 4-byte pointers rounded up to 8 + 24 bytes per
     // DummyClass3, so lengths that are not a multiple of 100 must not lose elements.
