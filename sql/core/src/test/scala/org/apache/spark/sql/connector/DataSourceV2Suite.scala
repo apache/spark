@@ -1530,6 +1530,28 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Spark post-pushdown adjustments leave out no filter that the scan returns") {
+    withSQLConf(
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> "true") {
+      // The scan evaluates i > 3. It reports j < -5 as pushed too, but returns it for Spark to
+      // evaluate, as a source does for a filter that it only uses to skip data.
+      val query = spark.read
+        .format(classOf[OverlappingFilterDataSourceV2WithSparkPostPushdownAdjustments].getName)
+        .load()
+        .filter($"i" > 3 && $"j" < -5)
+
+      checkAnswer(query, (6 until 10).map(i => Row(i, -i)))
+      val scan = getScanRelation(query)
+      assert(scan.pushedFilters.exists(hasIGt3) && !scan.pushedFilters.exists(hasJLtNeg5))
+      val execFilters = query.queryExecution.executedPlan.collect {
+        case filter: FilterExec => filter.condition
+      }
+      assert(execFilters.size == 1 && hasJLtNeg5(execFilters.head) && !hasIGt3(execFilters.head),
+        s"only j < -5 should be evaluated after the scan:\n${query.queryExecution.executedPlan}")
+    }
+  }
+
   test("pushedFilters are set for fully pushed filters") {
     val df = spark.read.format(classOf[AdvancedDataSourceV2].getName).load()
     // AdvancedDataSourceV2 only supports pushing GreaterThan on column "i".
@@ -3048,6 +3070,23 @@ class OverlappingScanBuilder extends ScanBuilder
   override def build(): Scan = this
 
   override def toBatch: Batch = new AdvancedBatch(evaluableFilters, requiredSchema)
+}
+
+/** [[OverlappingFilterDataSourceV2]] with a scan that leaves it to Spark to adjust statistics. */
+class OverlappingFilterDataSourceV2WithSparkPostPushdownAdjustments extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      new OverlappingScanBuilder with SupportsReportStatistics {
+        override def reflectsFullyPushedDownFilters(): Boolean = false
+
+        override def estimateStatistics(): Statistics = new Statistics {
+          override def sizeInBytes(): OptionalLong = OptionalLong.empty()
+          override def numRows(): OptionalLong = OptionalLong.of(10L)
+        }
+      }
+    }
+  }
 }
 
 // Data source with a nested (struct) column to test ProjectionOverSchema remapping.
