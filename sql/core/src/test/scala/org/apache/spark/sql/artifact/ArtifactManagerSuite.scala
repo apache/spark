@@ -24,6 +24,7 @@ import java.util.zip.{ZipEntry, ZipOutputStream}
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
+import org.apache.spark.executor.ExecutorClassLoader
 import org.apache.spark.metrics.source.CodegenMetrics
 import org.apache.spark.sql.{AnalysisException, Artifact}
 import org.apache.spark.sql.classic.SparkSession
@@ -382,6 +383,33 @@ class ArtifactManagerSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62823: Executors load the classes of a session remotely only after a class file " +
+    "is added to it") {
+    val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ALWAYS_APPLY_CLASSLOADER.key, false)
+    import session.implicits._
+    val hasExecutorClassLoader = session.range(1).map { _ =>
+      Iterator.iterate(Thread.currentThread.getContextClassLoader)(_.getParent)
+        .takeWhile(_ != null).exists(_.isInstanceOf[ExecutorClassLoader])
+    }.head()
+    assert(!hasExecutorClassLoader)
+
+    val copyDir = Utils.createTempDir().toPath
+    Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+    session.artifactManager.addArtifact(
+      Paths.get("classes/Hello.class"), copyDir.resolve("Hello.class"), None)
+    val hello = session.artifactManager.classloader
+      .loadClass("Hello")
+      .getDeclaredConstructor(classOf[String])
+      .newInstance("Talon")
+      .asInstanceOf[String => String]
+    val helloUdf = org.apache.spark.sql.functions.udf(hello)
+    session.artifactManager.withResources {
+      val result = session.range(1).select(helloUdf(col("id").cast("string"))).collect()
+      assert(result.head.getString(0) == "Hello Talon! Nice to meet you!")
+    }
+  }
+
   test("SPARK-44300: Cleaning up resources only deletes session-specific resources") {
 
     val copyDir = Utils.createTempDir().toPath
@@ -464,7 +492,7 @@ class ArtifactManagerSuite extends SharedSparkSession {
       // The SparkContext lists those of every session.
       assert(sc.listFiles().exists(_.contains(root)))
       assert(sc.listArchives().exists(_.contains(root)))
-      // So does a session with the legacy flag, as before Spark 4.4.
+      // So does a session with the legacy flag, as before Spark 4.5.
       session2.conf.set(SQLConf.LEGACY_LIST_ALL_SESSIONS_RESOURCES.key, "true")
       assert(list(session2, "FILES") == normalize(sc.listFiles()))
       assert(list(session2, "JARS") == normalize(sc.listJars()))

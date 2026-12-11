@@ -41,7 +41,7 @@ import org.apache.spark.sql.catalyst.expressions.JoinedRow
 import org.apache.spark.sql.catalyst.expressions.variant.VariantExpressionEvalUtils
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Count, CountStar, Max, Min}
-import org.apache.spark.sql.execution.datasources.{AggregatePushDownUtils, DataSourceUtils, OutputWriter, OutputWriterFactory}
+import org.apache.spark.sql.execution.datasources.{AggregatePushDownUtils, DataSourceUtils, OutputWriter, OutputWriterFactory, SupportsArchiveFormat}
 import org.apache.spark.sql.execution.datasources.parquet.types.ops.ParquetTypeOps
 import org.apache.spark.sql.execution.datasources.v2.V2ColumnUtils
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
@@ -54,8 +54,16 @@ object ParquetUtils extends Logging {
   def inferSchema(
       sparkSession: SparkSession,
       parameters: Map[String, String],
-      files: Seq[FileStatus]): Option[StructType] = {
+      files: Seq[FileStatus],
+      supportsArchiveScan: Boolean): Option[StructType] = {
     val parquetOptions = new ParquetOptions(parameters, sparkSession.sessionState.conf)
+    val hasArchive = parquetOptions.archiveFormatEnabled &&
+      files.exists(f => SupportsArchiveFormat.isArchivePath(f.getPath))
+    if (hasArchive && !supportsArchiveScan) {
+      // The caller's scan cannot read archives (e.g. DSv2), so refuse rather than let it
+      // mis-read raw archive bytes as Parquet.
+      return None
+    }
 
     // Should we merge schemas from all Parquet part-files?
     val shouldMergeSchemas = parquetOptions.mergeSchema
@@ -202,6 +210,13 @@ object ParquetUtils extends Logging {
           s"The key `$FIELD_ID_METADATA_KEY` must be a 32-bit integer")
     }
   }
+
+  /**
+   * Whether Parquet can store `dt`, if `dt` is a framework type with Parquet support, or None
+   * otherwise. For the Parquet data sources outside this package, such as the V2 `ParquetTable`.
+   */
+  def supportFrameworkDataType(dt: DataType): Option[Boolean] =
+    ParquetTypeOps(dt).map(_.supportDataType)
 
   /**
    * Whether columnar read is supported for the input `schema`.

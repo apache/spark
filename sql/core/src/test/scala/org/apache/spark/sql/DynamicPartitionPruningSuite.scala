@@ -34,7 +34,11 @@ import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftAnti}
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.connector.RotatingLimitDataSourceV2
-import org.apache.spark.sql.connector.catalog.{BufferedRows, InMemoryTableCatalog, InMemoryTableCatalystRuntimeFilterCatalog, InMemoryTableWithV2FilterCatalog}
+import org.apache.spark.sql.connector.catalog.{BufferedRows, Column, InMemoryBaseTable, InMemoryTableCatalog, InMemoryTableCatalystRuntimeFilterCatalog, InMemoryTableWithV2Filter, InMemoryTableWithV2FilterCatalog}
+import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.distributions.Distribution
+import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder, Transform}
+import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory, Scan, ScanBuilder}
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive._
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
@@ -48,10 +52,13 @@ import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, Streaming
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StructType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.udf.worker.UDFWorkerSpecification
+import org.apache.spark.util.ArrayImplicits._
 
 /**
  * Test suite for the filtering ratio policy used to trigger dynamic partition pruning (DPP).
@@ -609,6 +616,56 @@ abstract class DynamicPartitionPruningSuiteBase
           assert(projected.head.metrics("numInputRows").value === 3, projectedMetrics)
           assert(projected.head.metrics("numOutputRows").value === 3, projectedMetrics)
         }
+      }
+    }
+  }
+
+  test("SPARK-60703: project broadcast value rows when AQE is not force-applied") {
+    withTable("dpp_aqe_dates", "dpp_aqe_users", "dpp_aqe_target") {
+      Seq((1L, Date.valueOf("2024-01-01")), (2L, Date.valueOf("2024-01-08")))
+        .toDF("cohort_id", "cohort_date")
+        .write.format(tableFormat).saveAsTable("dpp_aqe_dates")
+      Seq((1L, "u1"), (2L, "u2"))
+        .toDF("cohort_id", "user_id")
+        .write.format(tableFormat).saveAsTable("dpp_aqe_users")
+      Seq(("u1", "2024-01-07", "p1"), ("u2", "2024-01-14", "p2"), ("u1", "2024-01-21", "p3"))
+        .toDF("user_id", "ds", "payload")
+        .write.partitionBy("ds").format(tableFormat).saveAsTable("dpp_aqe_target")
+
+      // The broadcast plan of `d` has no exchange, so unless forceApply is on, AQE wraps it only
+      // when it is compiled as a subquery.
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_FORCE_APPLY.key -> "false",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_BROADCAST_PROJECTION_ENABLED.key -> "true",
+          SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+        val df = sql(
+          """
+            |WITH cohorts AS (
+            |  SELECT /*+ BROADCAST(d) */ d.cohort_date, u.user_id
+            |  FROM dpp_aqe_dates d JOIN dpp_aqe_users u ON d.cohort_id = u.cohort_id
+            |  WHERE u.user_id <> 'filtered'
+            |)
+            |SELECT c.user_id, w.payload
+            |FROM cohorts c
+            |JOIN dpp_aqe_target w
+            |  ON w.user_id = c.user_id
+            | AND w.ds = date_format(date_add(c.cohort_date, 6), 'yyyy-MM-dd')
+            |""".stripMargin)
+
+        checkAnswer(df, Seq(Row("u1", "p1"), Row("u2", "p2")))
+        checkPartitionPruningPredicate(df, withSubquery = false, withBroadcast = true)
+
+        val projected = collectWithSubqueries(df.queryExecution.executedPlan) {
+          case subquery: ProjectedBroadcastValueSubqueryExec => subquery
+        }
+        assert(projected.size === 1, df.queryExecution.executedPlan)
+        val pruning = collectDynamicPruningExpressions(df.queryExecution.executedPlan)
+          .collectFirst { case in: InSubqueryExec => in }.get
+        assert(pruning.values().get.map(String.valueOf).toSet ===
+          Set("2024-01-07", "2024-01-14"))
       }
     }
   }
@@ -2718,6 +2775,28 @@ abstract class DynamicPartitionPruningV1Suite extends DynamicPartitionPruningDat
       }
     }
   }
+
+  test("SPARK-62241: no partition pruning on an equality that is not a join key") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true") {
+      withTable("fact", "dim") {
+        spark.range(0, 8).selectExpr("id AS k", "CAST(id % 4 AS STRING) AS p")
+          .write.partitionBy("p").format(tableFormat).saveAsTable("fact")
+        Seq((1L, 1, 1, 1), (2L, 2, -1, 2)).toDF("k", "pi", "x", "y")
+          .write.format(tableFormat).saveAsTable("dim")
+        // The cast of the partition column, which can fail, follows the throwable CASE WHEN, so
+        // it is not a join key, and no pruning filter evaluates it ahead of the join.
+        val df = sql(
+          """SELECT f.k FROM fact f JOIN dim d ON f.k = d.k
+            |  AND CASE WHEN d.x < -5 THEN raise_error('neg') ELSE true END
+            |  AND CAST(f.p AS INT) = d.pi
+            |WHERE d.y = 1
+            |""".stripMargin)
+        checkPartitionPruningPredicate(df, false, false)
+        checkAnswer(df, Row(1))
+      }
+    }
+  }
 }
 
 class DynamicPartitionPruningV1SuiteAEOff extends DynamicPartitionPruningV1Suite
@@ -2887,6 +2966,27 @@ class DynamicPartitionPruningV1SuiteAEOn extends DynamicPartitionPruningV1Suite
       checkAnswer(df, Row(1000, 1) :: Row(1010, 2) :: Row(1020, 2) :: Nil)
     }
   }
+
+  test("SPARK-62405: dynamic pruning build plans are subquery plans") {
+    withSQLConf(SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "false",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false") {
+      val df = sql(
+        """
+          |SELECT f.date_id, f.store_id FROM fact_sk f
+          |JOIN dim_store s ON f.store_id = s.store_id AND s.country = 'NL'
+          |WHERE s.state_province != (SELECT max(state_province) FROM dim_stats)
+        """.stripMargin)
+      checkAnswer(df, Row(1000, 1) :: Row(1010, 2) :: Row(1020, 2) :: Nil)
+
+      val root = df.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+      val pruningPlans = collectWithSubqueries(root.executedPlan) {
+        case plan: AdaptiveSparkPlanExec => plan
+      }
+      assert(pruningPlans.nonEmpty)
+      assert(pruningPlans.forall(_.isSubquery))
+    }
+  }
 }
 
 abstract class DynamicPartitionPruningV2Suite extends DynamicPartitionPruningDataSourceSuiteBase {
@@ -3034,7 +3134,70 @@ class DynamicPartitionPruningV2FilterSuiteAEOff
 @DataSourceV2Test
 class DynamicPartitionPruningV2FilterSuiteAEOn
     extends DynamicPartitionPruningV2FilterSuite
-  with EnableAdaptiveExecutionSuite
+  with EnableAdaptiveExecutionSuite {
+
+  test("SPARK-62492: share BatchScanExec PlannedScan in doCanonicalize for broadcast DPP") {
+    val snapCat = "snapbatchcat"
+    withSQLConf(
+        s"spark.sql.catalog.$snapCat" -> classOf[SnapshotBatchV2FilterCatalog].getName,
+        SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      val fact = s"$snapCat.fact"
+      val purchases = s"$snapCat.purchases"
+      val dimDates = s"$snapCat.dim_dates"
+      withTable(fact, purchases, dimDates) {
+        sql(s"CREATE TABLE $fact (item_id INT, amount INT) PARTITIONED BY (item_id)")
+        for (i <- 1 to 5) {
+          sql(s"INSERT INTO $fact VALUES ($i, ${i * 10})")
+        }
+        sql(s"CREATE TABLE $purchases (id INT, part_dt INT) PARTITIONED BY (part_dt)")
+        sql(s"INSERT INTO $purchases VALUES (1, 101)")
+        sql(s"INSERT INTO $purchases VALUES (2, 102)")
+        sql(s"CREATE TABLE $dimDates (dt INT)")
+        sql(s"INSERT INTO $dimDates VALUES (101), (102)")
+
+        val df = sql(
+          s"""SELECT /*+ BROADCAST(p) */ f.item_id, f.amount
+             |FROM $fact f
+             |JOIN $purchases p ON f.item_id = p.id
+             |WHERE p.part_dt = (SELECT MAX(dt) FROM $dimDates)
+             |""".stripMargin)
+
+        checkPartitionPruningPredicate(df, withSubquery = false, withBroadcast = true)
+        val factScan = collect(df.queryExecution.executedPlan) {
+          case b: BatchScanExec if b.table.name().endsWith("fact") => b
+        }.head
+        assert(factScan.filteredPartitions.flatten.size === 1,
+          s"Expected fact table to be pruned to 1 partition, got " +
+            s"${factScan.filteredPartitions.flatten.size}")
+        checkAnswer(df, Seq(Row(2, 20)))
+      }
+    }
+  }
+
+  test("SPARK-62492: an AQE stage plans a V2 scan's Batch only once") {
+    val newBatchCat = "newbatchpercallcat"
+    withSQLConf(
+        s"spark.sql.catalog.$newBatchCat" -> classOf[NewBatchPerCallV2FilterCatalog].getName) {
+      val tbl = s"$newBatchCat.t"
+      withTable(tbl) {
+        sql(s"CREATE TABLE $tbl (id INT, v INT)")
+        sql(s"INSERT INTO $tbl VALUES (1, 10), (1, 20), (2, 10)")
+        NewBatchPerCallV2FilterCatalog.toBatchCalls.set(0)
+
+        val df = sql(s"SELECT /*+ REPARTITION(2, id) */ id, v FROM $tbl")
+        assert(df.collect().toSet === Set(Row(1, 10), Row(1, 20), Row(2, 10)))
+
+        val stages = collect(df.queryExecution.executedPlan) {
+          case s: ShuffleQueryStageExec => s
+        }
+        assert(stages.size === 1)
+        assert(NewBatchPerCallV2FilterCatalog.toBatchCalls.get() === 1)
+      }
+    }
+  }
+}
 
 /**
  * Runs the DSv2 dynamic partition pruning tests against scans that receive runtime filters as
@@ -3070,4 +3233,108 @@ private object DppMaterializedInputTestState {
   def reset(id: String): Unit = counters.getOrElseUpdate(id, new AtomicInteger()).set(0)
 
   def next(id: String): Int = counters.getOrElseUpdate(id, new AtomicInteger()).incrementAndGet()
+}
+
+/**
+ * Models connectors such as Apache Iceberg whose `Scan.toBatch` snapshots the scan's current
+ * filter state into the returned `Batch`'s `equals` / `hashCode`.
+ */
+class SnapshotBatchV2FilterCatalog extends InMemoryTableWithV2FilterCatalog {
+  // scalastyle:off argcount
+  override protected def newInMemoryTable(
+      tableName: String,
+      columns: Array[Column],
+      partitioning: Array[Transform],
+      properties: java.util.Map[String, String],
+      constraints: Array[Constraint],
+      distribution: Distribution,
+      ordering: Array[V2SortOrder],
+      requiredNumPartitions: Option[Int],
+      advisoryPartitionSize: Option[Long],
+      distributionStrictlyRequired: Boolean,
+      numRowsPerSplit: Int,
+      id: String,
+      schemaAlignmentConfig: SchemaAlignmentConfig): InMemoryBaseTable = {
+    // scalastyle:on argcount
+    new InMemoryTableWithV2Filter(
+        tableName, columns, partitioning, properties, constraints, distribution, ordering,
+        requiredNumPartitions, advisoryPartitionSize, distributionStrictlyRequired,
+        numRowsPerSplit) {
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+        val tblSchema = schema
+        new InMemoryV2FilterScanBuilder(tblSchema, options) {
+          override def build: Scan = new InMemoryV2FilterBatchScan(
+              data.map(_.asInstanceOf[InputPartition]).toImmutableArraySeq,
+              schema, tblSchema, options) {
+            override def toBatch: Batch = SnapshotBatch(tableName, data.size, this)
+          }
+        }
+      }
+    }
+  }
+}
+
+private case class SnapshotBatch(
+    tableName: String,
+    partitionCountSnapshot: Int,
+    @transient delegate: Batch) extends Batch {
+  override def planInputPartitions(): Array[InputPartition] = delegate.planInputPartitions()
+  override def createReaderFactory(): PartitionReaderFactory = delegate.createReaderFactory()
+  override def equals(obj: Any): Boolean = obj match {
+    case other: SnapshotBatch =>
+      tableName == other.tableName && partitionCountSnapshot == other.partitionCountSnapshot
+    case _ => false
+  }
+  override def hashCode(): Int = (tableName, partitionCountSnapshot).##
+}
+
+/**
+ * A catalog whose `Scan.toBatch` returns a new `Batch` with identity equality on each call.
+ */
+class NewBatchPerCallV2FilterCatalog extends InMemoryTableWithV2FilterCatalog {
+  // scalastyle:off argcount
+  override protected def newInMemoryTable(
+      tableName: String,
+      columns: Array[Column],
+      partitioning: Array[Transform],
+      properties: java.util.Map[String, String],
+      constraints: Array[Constraint],
+      distribution: Distribution,
+      ordering: Array[V2SortOrder],
+      requiredNumPartitions: Option[Int],
+      advisoryPartitionSize: Option[Long],
+      distributionStrictlyRequired: Boolean,
+      numRowsPerSplit: Int,
+      id: String,
+      schemaAlignmentConfig: SchemaAlignmentConfig): InMemoryBaseTable = {
+    // scalastyle:on argcount
+    new InMemoryTableWithV2Filter(
+        tableName, columns, partitioning, properties, constraints, distribution, ordering,
+        requiredNumPartitions, advisoryPartitionSize, distributionStrictlyRequired,
+        numRowsPerSplit) {
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+        val tblSchema = schema
+        new InMemoryV2FilterScanBuilder(tblSchema, options) {
+          override def build: Scan = new InMemoryV2FilterBatchScan(
+              data.map(_.asInstanceOf[InputPartition]).toImmutableArraySeq,
+              schema, tblSchema, options) {
+            override def toBatch: Batch = {
+              NewBatchPerCallV2FilterCatalog.toBatchCalls.incrementAndGet()
+              val inner = this
+              new Batch {
+                override def planInputPartitions(): Array[InputPartition] =
+                  inner.planInputPartitions()
+                override def createReaderFactory(): PartitionReaderFactory =
+                  inner.createReaderFactory()
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+object NewBatchPerCallV2FilterCatalog {
+  val toBatchCalls = new AtomicInteger(0)
 }

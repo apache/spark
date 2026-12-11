@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Parameter markers
-displayTitle: Parameter markers
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -57,6 +56,8 @@ Parameter markers can be provided by:
 - **Scala** using its [org.apache.spark.sql.SparkSession.sql()](https://spark.apache.org/docs/latest/api/scala/org/apache/spark/sql/SparkSession.html) API.
 - **Java** using its [org.apache.spark.sql.SparkSession.sql()](https://spark.apache.org/docs/latest/api/java/org/apache/spark/sql/SparkSession.html) API.
 - **SQL** using the [`EXECUTE IMMEDIATE` statement](sql-ref-syntax-aux-exec-imm.html).
+
+To type-check SQL that contains markers without executing it, `parse_sql` `ANALYZE` accepts a `parameter_markers` array of names (`?` or a simple identifier) and DDL types. Markers are bound as typed `NULL` values for analysis only. `parse_sql` requires `spark.sql.function.parseSql.enabled=true`.
 
 #### Named parameter markers
 

@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.optimizer._
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.CatalogManager
-import org.apache.spark.sql.execution.datasources.{MarkSingleTaskExecution, PruneFileSourcePartitions, PullOutVariantExtractions, PushVariantIntoScan, SchemaPruning, V1Writes}
+import org.apache.spark.sql.execution.datasources.{MarkSingleTaskExecution, PrepareHiveScanRead, PruneFileSourcePartitions, PullOutVariantExtractions, PushVariantIntoScan, SchemaPruning, V1Writes}
 import org.apache.spark.sql.execution.datasources.v2.{GroupBasedRowLevelOperationScanPlanning, OptimizeMetadataOnlyDeleteFromTable, PrepareExternalLookupJoin, V2ScanPartitioningAndOrdering, V2ScanRelationPushDown, V2Writes}
 import org.apache.spark.sql.execution.dynamicpruning.{CleanupDynamicPruningFilters, PartitionPruning, RowLevelOperationRuntimeGroupFiltering}
 import org.apache.spark.sql.execution.externalUDF.{ExtractExternalUDFFromWindow, PlanExternalUDFs}
@@ -36,6 +36,13 @@ class SparkOptimizer(
     catalog: SessionCatalog,
     experimentalMethods: ExperimentalMethods)
   extends Optimizer(catalogManager) {
+
+  // A custom rule or strategy may introduce consumers that did not occur in the analyzed query.
+  protected def hasOptimizerOrPlannerExtensions: Boolean = true
+
+  private val prepareHiveScanRead = new PrepareHiveScanRead(() =>
+    !hasOptimizerOrPlannerExtensions && experimentalMethods.extraOptimizations.isEmpty &&
+      experimentalMethods.extraStrategies.isEmpty)
 
   override def earlyScanPushDownRules: Seq[Rule[LogicalPlan]] =
     // TODO: move SchemaPruning into catalyst
@@ -76,6 +83,8 @@ class SparkOptimizer(
     val finishAnalysis = superBatches.indexWhere(_.name == "Finish Analysis")
     assert(finishAnalysis >= 0, "Finish Analysis batch is missing")
     flattenBatches(Seq(
+      // Decide before rewriting consumers, including CTEs, subqueries and external functions.
+      Batch("Prepare Hive Scan Read", Once, prepareHiveScanRead),
       // Must run before Finish Analysis and operator optimization, which eliminate hints, push
       // predicates into joins and prune columns: it converts joins in the shapes that analysis
       // validated.
@@ -99,12 +108,11 @@ class SparkOptimizer(
         RewriteDistinctAggregates),
       Batch("Pushdown Filters from PartitionPruning", fixedPoint,
         PushDownPredicates),
-      // After the pushdown, which moves the placeholder of a per-partition runtime bloom filter
-      // along its key.
-      Batch("Insert per-partition runtime filter joins", Once,
-        InsertPerPartitionRuntimeFilterJoins),
       Batch("Cleanup filters that cannot be pushed down", Once,
         CleanupDynamicPruningFilters,
+        // After the pushdown, which moves the placeholder of a per-partition runtime bloom filter
+        // along its key.
+        CleanupPerPartitionRuntimeFilters,
         // cleanup the unnecessary TrueLiteral predicates
         BooleanSimplification,
         PruneFilters),
@@ -143,6 +151,7 @@ class SparkOptimizer(
         EliminateLimits),
       Batch("User Provided Optimizers", fixedPoint, experimentalMethods.extraOptimizations: _*),
       Batch("Replace CTE with Repartition", Once, ReplaceCTERefWithRepartition),
+      Batch("Replace Repartition with CTE Reuse", Once, ReplaceRepartitionWithCTEReuse),
       // Must run last: it inspects the final plan shape to mark scans that can run in a single
       // task, and no subsequent rule should reshape the plan or copy the marked scan nodes.
       Batch("MarkSingleTaskExecution", Once, MarkSingleTaskExecution)))
@@ -150,10 +159,11 @@ class SparkOptimizer(
 
   override def nonExcludableRules: Seq[String] = super.nonExcludableRules ++
     Seq(
+      prepareHiveScanRead.ruleName,
       // ANALYZE needs the driver session; do not leave it to ConstantFolding.
       EvaluateParseSql.ruleName,
       // The placeholder of a per-partition runtime bloom filter cannot be evaluated.
-      InsertPerPartitionRuntimeFilterJoins.ruleName,
+      CleanupPerPartitionRuntimeFilters.ruleName,
       // A plan with a Python UDF in a higher-order function lambda passes analysis only because
       // this rule lifts the UDF out of the lambda.
       ExtractPythonUDFFromLambda.ruleName,
@@ -172,6 +182,7 @@ class SparkOptimizer(
       V2ScanPartitioningAndOrdering.ruleName,
       V2Writes.ruleName,
       ReplaceCTERefWithRepartition.ruleName,
+      ReplaceRepartitionWithCTEReuse.ruleName,
       // CleanupDynamicPruningFilters finalizes the DPP predicates inserted by PartitionPruning --
       // notably rewriting non-deterministic ones to `true` so they are not re-evaluated. That is
       // correctness behavior, not an optional optimization, so the rule must not be excludable.
