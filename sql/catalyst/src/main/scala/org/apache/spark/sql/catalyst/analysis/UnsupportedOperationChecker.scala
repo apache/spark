@@ -129,7 +129,8 @@ object UnsupportedOperationChecker extends Logging {
    * Checks for possible correctness issue in chained stateful operators. The behavior is
    * controlled by SQL config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled`.
    * Once it is enabled, an analysis exception will be thrown. Otherwise, Spark will just
-   * print a warning message.
+   * print a warning message. The config is deprecated since Spark 4.5, and will be removed in
+   * Spark 5.0 (SPARK-62617).
    */
   def checkStreamingQueryGlobalWatermarkLimit(plan: LogicalPlan, outputMode: OutputMode): Unit = {
     val failWhenDetected = SQLConf.get.statefulOperatorCorrectnessCheckEnabled
@@ -147,7 +148,8 @@ object UnsupportedOperationChecker extends Logging {
               "Please refer the programming guide doc for more details. If you understand " +
               "the possible risk of correctness issue and still need to run the query, " +
               "you can disable this check by setting the config " +
-              "`spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false."
+              "`spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false. " +
+              "This config is deprecated, and will be removed in Spark 5.0."
             throwError(errorMsg)(plan)
           }
         }

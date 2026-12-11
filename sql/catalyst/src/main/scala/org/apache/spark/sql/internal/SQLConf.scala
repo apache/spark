@@ -4921,7 +4921,8 @@ object SQLConf {
   val STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED =
     buildConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled")
       .internal()
-      .doc("When true, the stateful operators for streaming query will be checked for possible " +
+      .doc("Deprecated since Spark 4.5.0, and will be removed in Spark 5.0.0 (SPARK-62617). " +
+        "When true, the stateful operators for streaming query will be checked for possible " +
         "correctness issue due to global watermark. The correctness issue comes from queries " +
         "containing stateful operation which can emit rows older than the current watermark " +
         "plus allowed late record delay, which are \"late rows\" in downstream stateful " +
@@ -10716,7 +10717,12 @@ object SQLConf {
       DeprecatedConfig(SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key, "4.1",
         s"Use '${CONNECT_SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key}' instead."),
       DeprecatedConfig(XML_VARIANT_RESPECT_INFER_SCHEMA.key, "4.4",
-        "Use the 'variantPrimitivesAsString' XML option instead.")
+        "Use the 'variantPrimitivesAsString' XML option instead."),
+      DeprecatedConfig(STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key, "4.5",
+        "It will be removed in Spark 5.0. Setting it to false lets a streaming query that the " +
+          "correctness check for chained stateful operators rejects run with only a warning, " +
+          "and such a query can return wrong results. Change the query instead, as the " +
+          "Structured Streaming migration guide describes.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)
