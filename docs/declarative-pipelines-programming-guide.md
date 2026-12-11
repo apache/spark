@@ -67,7 +67,7 @@ A dataset is a queryable object that's the output of one of more flows within a 
 - **Materialized View** – a view that is precomputed into a table. A materialized view always has exactly one batch flow writing to it.
 - **Temporary View** – a view that is scoped to an execution of the pipeline. It can be referenced from flows within the pipeline. It's useful for encapsulating transformations and intermediate logical entities that multiple other elements of the pipeline depend on.
 
-A flow cannot perform a streaming read of a materialized view defined in the same pipeline (for example, `spark.readStream.table("my_mv")` or `SELECT ... FROM STREAM my_mv` in the query of a streaming table), because the materialized view is rewritten on every pipeline update and the stream would re-ingest the whole view each time. Read the materialized view with a batch read instead, or define the upstream dataset as a streaming table.
+A flow cannot perform a streaming read of a materialized view defined in the same pipeline (for example, `spark.readStream.table("my_mv")` or `SELECT ... FROM STREAM my_mv` in the query of a streaming table), because the materialized view is rewritten on every pipeline update and the stream would re-ingest the whole view each time. Such a pipeline fails validation with `INVALID_FLOW_QUERY_TYPE.STREAMING_READ_OF_MATERIALIZED_VIEW`. Read the materialized view with a batch read instead, or define the upstream dataset as a streaming table. Tables that are not defined in the pipeline are not checked, so a streaming read of a materialized view maintained elsewhere is not rejected.
 
 ### Pipelines
 
@@ -298,7 +298,7 @@ def batch_mv() -> DataFrame:
 
 ### Querying Tables Defined in a Pipeline in Python
 
-You can reference other tables defined in your pipeline in the same way you'd reference tables defined outside your pipeline. Note that a materialized view defined in the pipeline must be read with a batch read (`spark.table` or `spark.read.table`) rather than `spark.readStream.table`, because it is rewritten on every pipeline update:
+You can reference other tables defined in your pipeline in the same way you'd reference tables defined outside your pipeline. Read a materialized view defined in the pipeline with `spark.table` or `spark.read.table`, not `spark.readStream.table` (see [Datasets](#datasets)):
 
 ```python
 from pyspark import pipelines as dp
@@ -1095,7 +1095,7 @@ You can create a sink that streams data to a Kafka topic:
 
 ```python
 from pyspark import pipelines as dp
-from pyspark.sql.functions import to_json, struct
+from pyspark.sql import DataFrame
 
 dp.create_sink(
     name="kafka_sink",
@@ -1108,13 +1108,9 @@ dp.create_sink(
 
 @dp.append_flow(target="kafka_sink")
 def kafka_orders_flow() -> DataFrame:
-    return (
-        spark.readStream.table("customer_orders")
-        .select(
-            col("order_id").cast("string").alias("key"),
-            to_json(struct("*")).alias("value")
-        )
-    )
+    # Streams from the `orders` streaming table defined earlier. A materialized view such as
+    # `customer_orders` cannot be read as a stream (see Datasets).
+    return spark.readStream.table("orders").select("key", "value")
 ```
 
 ### Sink Considerations

@@ -186,13 +186,8 @@ trait GraphValidations extends Logging {
   }
 
   /**
-   * Validate that no flow performs a streaming read of a materialized view defined in this graph.
-   * A materialized view is recomputed from scratch on every update, so its backing files are
-   * replaced rather than appended to; a streaming read of it would therefore re-ingest the whole
-   * view on every update instead of only the new rows. Reading a materialized view with a batch
-   * read, and reading a streaming table with either kind of read, remain valid. Tables that are
-   * not defined in this graph are not checked, since the pipeline cannot tell how they are
-   * maintained.
+   * Rejects streaming reads of materialized views defined in this graph, which are rewritten on
+   * every update. Tables outside the graph are not checked.
    */
   protected[graph] def validateNoStreamingReadOfMaterializedView(): Unit = {
     resolvedFlows.foreach { flow =>
