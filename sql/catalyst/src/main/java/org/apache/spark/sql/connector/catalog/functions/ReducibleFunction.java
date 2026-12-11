@@ -48,8 +48,8 @@ import org.apache.spark.annotation.Evolving;
  *
  *    <li>Date functions
  *    <ul>
- *        <li>f_source(x) = days(x)</li>
- *        <li>f_target(x) = hours(x)</li>
+ *        <li>f_source(x) = hours(x)</li>
+ *        <li>f_target(x) = days(x)</li>
  *        <li>r(x) = x / 24</li>
  *     </ul>
  * </ul>
@@ -63,9 +63,9 @@ import org.apache.spark.annotation.Evolving;
  * side is reduced. A pair that needs a reducer on each side, such as two bucket counts that
  * reduce onto their greatest common divisor, returns one from each function. A reducer is not
  * used when the other function implements no reducer for the pair, since Spark then cannot tell
- * whether that reducer is one-sided. So a function and a bucket function that implements only the
- * bucket overload are never reduced onto each other: such a pair is asked the one-argument
- * overload, which the bucket function does not implement.
+ * whether that reducer is one-sided. So a bucket function that implements only the bucket
+ * overload and a function of another kind are never reduced onto each other: such a pair is asked
+ * the one-argument overload, which the bucket function does not implement.
  *
  * @param <I> reducer function input type
  * @param <O> reducer function output type
@@ -105,10 +105,10 @@ public interface ReducibleFunction<I, O> {
    *
    * If this function is 'reducible' on another function, return the {@link Reducer} function.
    * <p>
-   * Example of reducing f_source = days(x) on f_target = hours(x)
+   * Example of reducing f_source = hours(x) on f_target = days(x)
    * <ul>
-   *     <li>thisFunction = days</li>
-   *     <li>otherFunction = hours</li>
+   *     <li>thisFunction = hours</li>
+   *     <li>otherFunction = days</li>
    * </ul>
    *
    * @param otherFunction the other function
