@@ -853,9 +853,11 @@ class SymmetricHashJoinStateManagerV4(
           val startKey = createKeyRow(key, minTs).copy()
           // rangeScanWithMultiValues endKey is exclusive, so use maxTs + 1
           val endKey = Some(createKeyRow(key, maxTs + 1))
-          readStateStore.rangeScanWithMultiValues(Some(startKey), endKey, colFamilyName)
+          readStateStore.rangeScanWithMultiValues(
+            Some(startKey), endKey, colFamilyName, storeConf.reuseJoinProbeIterators)
         } else {
-          readStateStore.prefixScanWithMultiValues(key, colFamilyName)
+          readStateStore.prefixScanWithMultiValues(
+            key, colFamilyName, storeConf.reuseJoinProbeIterators)
         }
 
         private var currentTs = -1L

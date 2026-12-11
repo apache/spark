@@ -58,6 +58,10 @@ private[spark] class LiveListenerBus(conf: SparkConf) {
 
   private val queues = new CopyOnWriteArrayList[AsyncEventQueue]()
 
+  // Queues that `removeListener` has removed from `queues` but is still stopping. `stop()` stops
+  // them too, so it still waits for their dispatch threads.
+  private val stoppingQueues = new CopyOnWriteArrayList[AsyncEventQueue]()
+
   // Visible for testing.
   @volatile private[scheduler] var queuedEvents = new mutable.ListBuffer[SparkListenerEvent]()
 
@@ -107,19 +111,26 @@ private[spark] class LiveListenerBus(conf: SparkConf) {
     }
   }
 
-  def removeListener(listener: SparkListenerInterface): Unit = synchronized {
+  def removeListener(listener: SparkListenerInterface): Unit = {
     // Remove listener from all queues it was added to, and stop queues that have become empty.
-    queues.asScala
-      .filter { queue =>
+    val queuesToStop = synchronized {
+      val emptyQueues = queues.asScala.filter { queue =>
         queue.removeListener(listener)
         queue.listeners.isEmpty()
       }
-      .foreach { toRemove =>
-        if (started.get() && !stopped.get()) {
-          toRemove.stop()
-        }
-        queues.remove(toRemove)
-      }
+      val toStop = if (started.get() && !stopped.get()) emptyQueues else Nil
+      // Track the queues before removing them, so that `stop()` finds each one in either list.
+      stoppingQueues.addAll(toStop.asJava)
+      emptyQueues.foreach(queues.remove(_))
+      toStop
+    }
+    // Stop the queues after releasing the lock, because stopping a queue waits for its dispatch
+    // thread, which may itself wait for this lock to remove an interrupted listener. The queues
+    // are removed first, so `addToQueue` creates a new queue rather than reuse a stopping one.
+    queuesToStop.foreach { queue =>
+      queue.stop()
+      stoppingQueues.remove(queue)
+    }
   }
 
   /** Post an event to all queues. */
@@ -224,6 +235,7 @@ private[spark] class LiveListenerBus(conf: SparkConf) {
 
     queues.asScala.foreach(_.stop())
     queues.clear()
+    stoppingQueues.asScala.foreach(_.stop())
   }
 
   // For testing only.
