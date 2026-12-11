@@ -2571,11 +2571,11 @@ case class KeyedShuffleSpec(
    * Which positions survive depends on the pair, so the positions are matched across the two sides
    * (`KeyedPartitioning.maximumMatching`). Unless only `other` may hold undeclared rows, the pairs
    * follow this side's order, and both sides are projected onto their halves of the matching in
-   * that order: either side may lose positions, and `other` may be reordered. When only `other`
-   * may hold undeclared rows the matching runs from `other`, so the pairs follow `other`'s order
-   * and this side is the one that may lose positions or be reordered. A side that may hold
-   * undeclared rows is kept whole in its own order or the pair is refused, and nothing is
-   * projected when both sides may.
+   * that order: an unmarked side may lose positions or be reordered. When only `other` may hold
+   * undeclared rows the matching runs from `other`, so the pairs follow `other`'s order and this
+   * side is the one that may lose positions or be reordered. A side that may hold undeclared rows
+   * is kept whole in its own order or the pair is refused, and nothing is projected when both
+   * sides may.
    *
    * Which pairs are tried is decided in three steps. A matching over only the partners that pair
    * as they stand (the identity form, or the same function in the reference form) is taken when
@@ -2599,10 +2599,12 @@ case class KeyedShuffleSpec(
    * only a reduce lines up still pairs unless a side may hold undeclared rows.
    *
    * A projected side must still pass `KeyedPartitioning.mayCoPartition`, and the projected pair
-   * [[areKeysCompatible]]. One matching is tried, chosen as above. Dropping a position can make
-   * the layout coarser than shuffling both sides: `[bucket(4, a), bucket(8, a)]` against
-   * `[bucket(4, x)]` runs on at most 4 partitions, the trade the subset permission makes for a
-   * single child too.
+   * [[areKeysCompatible]]. The pairing is the one chosen as above; when one of these checks
+   * refuses it, the largest matchings that give up one of its pairs are tried in turn. A matching
+   * that would give up two or more pairs is not searched: the two sides then shuffle. Dropping a
+   * position can make the layout coarser than shuffling both sides: `[bucket(4, a), bucket(8, a)]`
+   * against `[bucket(4, x)]` runs on at most 4 partitions, the trade the subset permission makes
+   * for a single child too.
    */
   def pairedProjections(other: KeyedShuffleSpec): Option[(KeyedShuffleSpec, KeyedShuffleSpec)] = {
     val thisMarked = partitioning.mayContainUnknownPartitionKeys
@@ -2613,26 +2615,30 @@ case class KeyedShuffleSpec(
     // Downgraded for a marked side as `areKeysCompatible` does, so the matching and the final check
     // below agree on which positions pair.
     val allowReduce = !thisMarked && !otherMarked
-    def matching(from: KeyedShuffleSpec, to: KeyedShuffleSpec): Seq[(Int, Int)] = {
-      val toSize = to.partitioning.expressions.length
-      val partners = from.partitioning.expressions.indices.map { i =>
-        (0 until toSize)
-          .filter(j => from.isKeyCompatible(i, to, j, allowReduce))
-          .partition(j => !allowReduce || from.isKeyCompatible(i, to, j, allowReduce = false))
-      }
-      val largest = KeyedPartitioning.maximumMatching(
-        partners.map { case (exact, reduced) => exact ++ reduced }, toSize)
-      lazy val exactOnly = KeyedPartitioning.maximumMatching(partners.map(_._1), toSize)
-      // The pairing, in order of preference:
-      // 1. `!allowReduce`: a side that may hold undeclared rows pairs only as it stands, so
-      //    nothing is reduced and the largest matching is the pairing.
-      // 2. `exactOnly.size == largest.size`: the partners that pair as they stand reach the
-      //    largest size on their own, so taking them loses no position and does no reduce.
-      // 3. `from.areKeysCompatible(to, allowReduce)`: some position needs a reduce, and the
-      //    layouts are compatible at equal indices. Keep that pairing, as it can be finer than a
-      //    largest matching that drops or reorders positions.
-      // 4. Otherwise no pairing at equal indices is admitted, so no pairing is owed: take a
-      //    largest matching, dropping or reordering positions as needed.
+    // A marked `other` runs the matching, which is the only way it keeps its own order.
+    val (from, to) = if (otherMarked) (other, this) else (this, other)
+    val toSize = to.partitioning.expressions.length
+    // Each position's partners, in the order it prefers: the ones it pairs with as it stands,
+    // then the ones a reduce lines up.
+    val exactAndReduced = from.partitioning.expressions.indices.map { i =>
+      (0 until toSize)
+        .filter(j => from.isKeyCompatible(i, to, j, allowReduce))
+        .partition(j => !allowReduce || from.isKeyCompatible(i, to, j, allowReduce = false))
+    }
+    val partners = exactAndReduced.map { case (exact, reduced) => exact ++ reduced }
+    val largest = KeyedPartitioning.maximumMatching(partners, toSize)
+    lazy val exactOnly = KeyedPartitioning.maximumMatching(exactAndReduced.map(_._1), toSize)
+    // The pairing, in order of preference:
+    // 1. `!allowReduce`: a side that may hold undeclared rows pairs only as it stands, so
+    //    nothing is reduced and the largest matching is the pairing.
+    // 2. `exactOnly.size == largest.size`: the partners that pair as they stand reach the
+    //    largest size on their own, so taking them loses no position and does no reduce.
+    // 3. `from.areKeysCompatible(to, allowReduce)`: some position needs a reduce, and the
+    //    layouts are compatible at equal indices. Keep that pairing, as it can be finer than a
+    //    largest matching that drops or reorders positions.
+    // 4. Otherwise no pairing at equal indices is admitted, so no pairing is owed: take a
+    //    largest matching, dropping or reordering positions as needed.
+    val preferred =
       if (!allowReduce) {
         largest
       } else if (exactOnly.size == largest.size) {
@@ -2642,22 +2648,41 @@ case class KeyedShuffleSpec(
       } else {
         largest
       }
-    }
-    // A marked `other` runs the matching, which is the only way it keeps its own order.
-    val pairs = if (otherMarked) matching(other, this).map(_.swap) else matching(this, other)
-    if (pairs.isEmpty) {
-      return None
-    }
     def admits(spec: KeyedShuffleSpec): Boolean =
       spec.joinKeyPositions.isEmpty || spec.partitioning.mayCoPartition(spec.distribution)
-    for {
-      // A marked side is kept whole and in its own order, or the pair is refused.
-      left <- projectedOnto(pairs.map(_._1))
-      // Admit this side first, so a pair it refuses costs no projection of the other side.
-      if admits(left)
-      right <- other.projectedOnto(pairs.map(_._2))
-      if admits(right) && left.areKeysCompatible(right, allowReduce)
-    } yield (left, right)
+    val tried = mutable.HashSet.empty[Seq[(Int, Int)]]
+    def attempt(pairs: Seq[(Int, Int)]): Option[(KeyedShuffleSpec, KeyedShuffleSpec)] = {
+      val oriented = if (otherMarked) pairs.map(_.swap) else pairs
+      if (oriented.isEmpty || !tried.add(oriented)) {
+        None
+      } else {
+        for {
+          // A marked side is kept whole and in its own order, or the pair is refused.
+          left <- projectedOnto(oriented.map(_._1))
+          // Admit this side first, so a pair it refuses costs no projection of the other side.
+          if admits(left)
+          right <- other.projectedOnto(oriented.map(_._2))
+          if admits(right) && left.areKeysCompatible(right, allowReduce)
+        } yield (left, right)
+      }
+    }
+    // Try the preferred pairing first. If a check refuses it, try the largest matchings that
+    // each give up one of its pairs. Forbidding a pair lets the matching re-decide around it: the
+    // position takes another partner, or the pairs around it move. A refusal is then not the end
+    // of the two sides pairing up, which matters for checks on the whole projected layout, such
+    // as the marked subset check: another matching may meet the marked side on keys it admits.
+    // One pair is given up at most. Matchings that would give up two or more pairs are not
+    // searched; if only a two-pair matching would plan, the two sides shuffle.
+    attempt(preferred).orElse {
+      preferred.iterator
+        .map { case (i, j) =>
+          KeyedPartitioning.maximumMatching(
+            partners.updated(i, partners(i).filterNot(_ == j)), toSize)
+        }
+        .filter(_.size == largest.size)
+        .flatMap(attempt)
+        .nextOption()
+    }
   }
 
   /**

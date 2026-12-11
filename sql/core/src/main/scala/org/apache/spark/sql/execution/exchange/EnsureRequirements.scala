@@ -750,9 +750,10 @@ case class EnsureRequirements(
       pair <- l.pairedProjections(r)
     } yield pair
     val bestPair = agreeingPairs.maxByOption { case (l, r) => (rank(l, r), bothUnprojected(l, r)) }
-    // No agreeing pair means no pairing can be planned at all: `isCompatibleWith` and the push
-    // branch's `areKeysCompatible` both fail for every pair, so carrying one to the end would
-    // return `None` after logging a pushdown that does not happen.
+    // No agreeing pair means none of the pairings tried can be planned: `pairedProjections` gives
+    // up at most one pair of the preferred matching, and the push branch below would return
+    // `None` for a pair its final checks refused. Carrying one to the end would only log a
+    // pushdown that does not happen.
     if (bestPair.isEmpty) return None
     val (leftSpec, rightSpec) = bestPair.get
     val leftPartitioning = leftSpec.partitioning
