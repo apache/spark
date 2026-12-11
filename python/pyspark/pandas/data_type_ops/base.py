@@ -206,6 +206,27 @@ def _as_string_type(
     )
 
 
+def _is_object_dtype(dtype: Any) -> bool:
+    """Whether `dtype` spells the pandas ``object`` dtype, e.g. ``object``, "object" or "O".
+
+    Unlike ``pandas.api.types.is_object_dtype``, other Python classes such as
+    ``datetime.date``, which pandas also maps to ``object``, do not match.
+    """
+    if isinstance(dtype, str):
+        return dtype in ("object", "O")
+    return (
+        dtype is object
+        or dtype is np.object_
+        or (isinstance(dtype, np.dtype) and dtype == np.dtype("O"))
+    )
+
+
+def _as_object_type(index_ops: IndexOpsLike) -> IndexOpsLike:
+    """Cast `index_ops` to the pandas ``object`` dtype, keeping the Spark column as is."""
+    field = index_ops._internal.data_fields[0].copy(dtype=np.dtype("O"), is_object_cast=True)
+    return index_ops._with_new_scol(index_ops.spark.column, field=field)
+
+
 def _as_other_type(index_ops: IndexOpsLike, dtype: Dtype, spark_type: DataType) -> IndexOpsLike:
     """Cast `index_ops` to a `dtype` (`spark_type`) that needs no pre-processing.
 

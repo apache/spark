@@ -4447,12 +4447,14 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
             ]
             index_names = self._internal.index_names + key_list
             index_fields = self._internal.index_fields + [
-                self._internal.field_for(label) for label in key_list
+                self._internal.field_for(label).without_object_cast() for label in key_list
             ]
         else:
             index_spark_columns = [self._internal.spark_column_for(label) for label in key_list]
             index_names = key_list
-            index_fields = [self._internal.field_for(label) for label in key_list]
+            index_fields = [
+                self._internal.field_for(label).without_object_cast() for label in key_list
+            ]
 
         internal = self._internal.copy(
             index_spark_columns=index_spark_columns,
@@ -4640,7 +4642,7 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
                 scol.alias(name_like_string(label))
                 for scol, label in zip(self._internal.index_spark_columns, new_column_labels)
             ]
-            new_data_fields = self._internal.index_fields
+            new_data_fields = [field.without_object_cast() for field in self._internal.index_fields]
 
             index_spark_columns = []
             index_names = []
@@ -4702,7 +4704,9 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
                 scol = index_spark_columns.pop(i)
                 new_data_spark_columns.insert(0, scol.alias(name_like_string(name)))
 
-                new_data_fields.insert(0, index_fields.pop(i).copy(name=name_like_string(name)))
+                new_data_fields.insert(
+                    0, index_fields.pop(i).copy(name=name_like_string(name)).without_object_cast()
+                )
 
         if drop:
             new_data_spark_columns = []

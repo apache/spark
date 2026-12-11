@@ -99,11 +99,21 @@ class InternalField:
         The dtype for the field
     struct_field : StructField, optional
         The `StructField` for the field. If None, InternalFrame will properly set.
+    is_object_cast : bool, default False
+        Whether the field was cast to the object dtype by `astype(object)`, so that `to_pandas()`
+        returns object values instead of the values pandas would infer from the Spark data.
     """
 
-    def __init__(self, dtype: Dtype, struct_field: Optional[StructField] = None):
+    def __init__(
+        self,
+        dtype: Dtype,
+        struct_field: Optional[StructField] = None,
+        *,
+        is_object_cast: bool = False,
+    ):
         self._dtype = dtype
         self._struct_field = struct_field
+        self._is_object_cast = is_object_cast
 
     @staticmethod
     def from_struct_field(
@@ -167,6 +177,21 @@ class InternalField:
         return self.struct_field.metadata
 
     @property
+    def is_object_cast(self) -> bool:
+        """Return whether the field was cast to the object dtype by `astype(object)`."""
+        return self._is_object_cast
+
+    def without_object_cast(self) -> "InternalField":
+        """Return the field with the dtype inferred again if it was cast by `astype(object)`.
+
+        pandas infers the dtype again when values move between the columns and the index, e.g.
+        in `set_index` or `reset_index`, so the object dtype does not carry over there.
+        """
+        if not self.is_object_cast:
+            return self
+        return self.copy(dtype=spark_type_to_pandas_dtype(self.spark_type), is_object_cast=False)
+
+    @property
     def is_extension_dtype(self) -> bool:
         """Return whether the dtype for the field is an extension type or not."""
         return handle_dtype_as_extension_dtype(self.dtype)
@@ -187,8 +212,12 @@ class InternalField:
         spark_type: Union[DataType, _NoValueType] = _NoValue,
         nullable: Union[bool, _NoValueType] = _NoValue,
         metadata: Union[Optional[Dict[str, Any]], _NoValueType] = _NoValue,
+        is_object_cast: Union[bool, _NoValueType] = _NoValue,
     ) -> "InternalField":
-        """Copy the InternalField object."""
+        """Copy the InternalField object.
+
+        `is_object_cast` is kept only while the dtype stays the same, unless given explicitly.
+        """
         if name is _NoValue:
             name = self.name
         if dtype is _NoValue:
@@ -199,6 +228,8 @@ class InternalField:
             nullable = self.nullable
         if metadata is _NoValue:
             metadata = self.metadata
+        if is_object_cast is _NoValue:
+            is_object_cast = self.is_object_cast and dtype == self.dtype
         return InternalField(
             dtype=cast(Dtype, dtype),
             struct_field=StructField(
@@ -207,6 +238,7 @@ class InternalField:
                 nullable=cast(bool, nullable),
                 metadata=cast(Optional[Dict[str, Any]], metadata),
             ),
+            is_object_cast=cast(bool, is_object_cast),
         )
 
     def __eq__(self, other: Any) -> bool:
@@ -1089,7 +1121,32 @@ class InternalFrame:
                 {field.name: spark_type_to_pandas_dtype(field.dataType) for field in sdf.schema}
             )
 
-        return InternalFrame.restore_index(pdf, **self.arguments_for_restore_index)
+        pdf = InternalFrame.restore_index(pdf, **self.arguments_for_restore_index)
+        return self._restore_object_cast_of_shared_columns(pdf)
+
+    def _restore_object_cast_of_shared_columns(self, pdf: pd.DataFrame) -> pd.DataFrame:
+        """Apply `astype(object)` to a data column that shares the Spark column of an index.
+
+        Such a data column is restored from the index column, so it gets the dtype of the index
+        even when only one of them was cast by `astype(object)`, e.g. after `set_index` with
+        `drop=False` or `Index.to_series`.
+        """
+        for i, (spark_column, field) in enumerate(zip(self.data_spark_columns, self.data_fields)):
+            for index_spark_column, index_field in zip(self.index_spark_columns, self.index_fields):
+                if spark_column_equals(spark_column, index_spark_column):
+                    # Pass a Series: `isetitem` keeps its dtype, while an array of objects would
+                    # be inferred again as datetime64 or timedelta64.
+                    value: Any = None
+                    if field.is_object_cast and not index_field.is_object_cast:
+                        value = pdf.iloc[:, i].astype(field.dtype)
+                    elif index_field.is_object_cast and not field.is_object_cast:
+                        value = DataTypeOps(field.dtype, field.spark_type).restore(
+                            pdf.iloc[:, i].infer_objects()
+                        )
+                    if value is not None:
+                        pdf.isetitem(i, value)
+                    break
+        return pdf
 
     @lazy_property
     def arguments_for_restore_index(self) -> Dict:
@@ -1173,7 +1230,10 @@ class InternalFrame:
         30   c  j  30
         """
         for col, field in zip(pdf.columns, fields):
-            pdf[col] = DataTypeOps(field.dtype, field.spark_type).restore(pdf[col])
+            if field.is_object_cast:
+                pdf[col] = pdf[col].astype(field.dtype)
+            else:
+                pdf[col] = DataTypeOps(field.dtype, field.spark_type).restore(pdf[col])
 
         if len(index_columns) == 1:
             original_index_values = pdf[index_columns[0]].copy()
@@ -1195,6 +1255,11 @@ class InternalFrame:
                     dtype=internal_field.dtype,
                     name=pdf.index.name,
                 )
+
+        # pandas infers a DatetimeIndex or TimedeltaIndex from an object column of timestamps
+        # or timedeltas, which drops the object dtype that `astype(object)` asked for.
+        if len(index_columns) == 1 and fields[0].is_object_cast:
+            pdf.index = pdf.index.astype(fields[0].dtype)
 
         pdf.index.names = [
             name if name is None or len(name) > 1 else name[0] for name in index_names
