@@ -857,10 +857,15 @@ object PushDownUtils extends Logging {
 
   // The reader determines the layout; the analyzed CHAR/VARCHAR declaration determines the
   // bounds and collation. Do not restore nested fields the source pruned.
-  private[v2] def toOutputField(field: StructField, analyzed: AttributeReference): StructField = {
+  private def toOutputField(
+      field: StructField,
+      analyzed: AttributeReference,
+      restoreFromMetadata: Boolean): StructField = {
     val keepTypes = CharVarcharUtils.hasCharVarchar(analyzed.dataType)
     val read = CharVarcharUtils.charVarcharField(field, keepTypes)
-    if (read.dataType == analyzed.dataType) {
+    // A flag-off STRING output keeps the reader's collation, even if the table metadata
+    // records a CHAR/VARCHAR declaration. First-class types remain part of the analyzed plan.
+    if (read.dataType == analyzed.dataType || (!keepTypes && !restoreFromMetadata)) {
       read
     } else {
       val declared = if (keepTypes) Some(analyzed.dataType) else {
@@ -878,7 +883,7 @@ object PushDownUtils extends Logging {
     val nameToAttr = Utils.toMap(relation.output.map(_.name), relation.output)
     schema.map { field =>
       val orig = nameToAttr(field.name)
-      val readField = toOutputField(field, orig)
+      val readField = toOutputField(field, orig, restoreFromMetadata = relation.readPolicy.inScan)
       // Keep exprId. Drop __CHAR_VARCHAR_TYPE_STRING only when the relation
       // attribute already has none; keep it otherwise. This runs in the
       // optimizer with no second padding pass, so re-stamping a cleaned

@@ -44,25 +44,36 @@ class PushDownUtilsSuite extends SparkFunSuite with SQLHelper {
 
     val tableSchema = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(schemaOf(full))
     val table = new InMemoryTable("test", tableSchema, Array.empty, util.Collections.emptyMap())
-    for (firstClass <- Seq(false, true)) {
-      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> firstClass.toString,
+    val scanKey = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
+    for (inScan <- Seq(false, true); firstClass <- Seq(false, true)) {
+      withSQLConf(scanKey -> inScan.toString,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> firstClass.toString,
           SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
         val relation = DataSourceV2Relation.create(table, None, None)
-        val analyzed = if (firstClass) schemaOf(full) else tableSchema
+        val analyzed = if (inScan && firstClass) schemaOf(full) else tableSchema
         assert(relation.schema("a").dataType === analyzed("a").dataType)
 
         // The root metadata describes the full column, including the field the reader dropped.
         // The reader can also report different bounds, collations, metadata or nullability.
-        val expectedMap = if (firstClass) values else {
+        val declared = if (firstClass) values else {
           MapType(StringType("UTF8_LCASE"), StringType("UNICODE"))
         }
         def pruned(map: MapType): StructType = StructType(Seq(
           retained.copy(dataType = map.copy(valueContainsNull = false)).withComment("reader")))
-        val readMaps = Seq(MapType(StringType, StringType), MapType(VarcharType(8), CharType(3)))
-        for (readMap <- readMaps) {
+        val binary = MapType(StringType, StringType)
+        val readMaps = Seq(
+          binary -> binary,
+          MapType(VarcharType(8, "UNICODE"), CharType(3, "UTF8_LCASE")) ->
+            MapType(StringType("UNICODE"), StringType("UTF8_LCASE")))
+        for ((readMap, strings) <- readMaps) {
           val field = tableSchema("a").copy(dataType = schemaOf(pruned(readMap))("a").dataType,
             nullable = false)
-          val output = PushDownUtils.toOutputAttrs(StructType(Seq(field)), relation).head
+          // Changing the switch after analysis must not change who supplies the bounds.
+          val output = withSQLConf(scanKey -> (!inScan).toString) {
+            PushDownUtils.toOutputAttrs(StructType(Seq(field)), relation).head
+          }
+          // With the flag off the analyzed leaves are STRING, even when the reader reports CHAR.
+          val expectedMap = if (inScan) declared else strings
           assert(output.dataType === schemaOf(pruned(expectedMap))("a").dataType)
           assert(!output.nullable)
           assert(output.exprId === relation.output.head.exprId)
