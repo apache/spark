@@ -49,7 +49,7 @@ import org.apache.spark.sql.catalyst.plans.physical.KeyReducer
 import org.apache.spark.sql.catalyst.trees.{Origin, TreeNode}
 import org.apache.spark.sql.catalyst.util.{
   sideBySide, CharsetProvider, CharVarcharUtils, DateFormatter, DateTimeUtils, DefaultDateFormatter,
-  FailFastMode, IntervalUtils, LegacyDateFormats, MapData
+  FailFastMode, LegacyDateFormats, MapData
 }
 import org.apache.spark.sql.connector.catalog.{CatalogNotFoundException, CatalogPlugin, Identifier, Table, TableProvider}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
@@ -3129,21 +3129,6 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map(
         "operation" ->
           s"create a TIMESTAMP from ${toSQLValue(value, valueType)} $unit since the epoch"),
-      context = Array.empty,
-      summary = "")
-  }
-
-  def timeAddIntervalOverflowError(
-      time: Long,
-      timePrecision: Int,
-      interval: Long,
-      intervalEndField: Byte): ArithmeticException = {
-    val i = toSQLValue(IntervalUtils.microsToDuration(interval),
-      DayTimeIntervalType(intervalEndField))
-    val t = toSQLValue(DateTimeUtils.nanosToLocalTime(time), TimeType(timePrecision))
-    new SparkArithmeticException(
-      errorClass = "DATETIME_OVERFLOW",
-      messageParameters = Map("operation" -> s"add $i to the time value $t"),
       context = Array.empty,
       summary = "")
   }
