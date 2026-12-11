@@ -36,9 +36,10 @@ public interface SupportsPushDownFilters extends ScanBuilder {
    * filters must be interpreted as ANDed together.
    * <p>
    * Spark takes a filter that is neither one of the returned filters nor a conjunct of one of
-   * them as fully evaluated by the data source, and does not evaluate it after a batch scan. So
-   * the data source and the returned filters together must enforce every filter that was passed
-   * in, also when a filter is returned in a form other than the one it was passed in.
+   * them as fully evaluated by the data source, and may leave it out of the filters that it
+   * evaluates after a batch scan. So the data source and the returned filters together must
+   * enforce every filter that was passed in, also when a filter is returned in a form other
+   * than the one it was passed in.
    * <p>
    * The scans of streaming queries get the filters too, since 4.4.0, if the table returns
    * {@link org.apache.spark.sql.connector.catalog.TableCapability#STREAMING_FILTER_PUSHDOWN} and
