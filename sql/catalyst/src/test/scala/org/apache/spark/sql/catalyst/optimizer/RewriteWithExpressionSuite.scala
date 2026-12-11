@@ -22,20 +22,27 @@ import java.time.Instant
 import org.apache.spark.SparkException
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{EmptyFunctionRegistry, EmptyTableFunctionRegistry, FakeSystemCatalog, FakeV2SessionCatalog, ResolvedIdentifier, TempResolvedColumn}
+import org.apache.spark.sql.catalyst.analysis.{EmptyFunctionRegistry, EmptyTableFunctionRegistry, FakeSystemCatalog, FakeV2SessionCatalog, ResolvedIdentifier, SimpleAnalyzer, TempResolvedColumn}
+import org.apache.spark.sql.catalyst.analysis.resolver.NonDeterministicExpressionCheck
 import org.apache.spark.sql.catalyst.catalog.{InMemoryCatalog, SessionCatalog}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
-import org.apache.spark.sql.catalyst.plans.logical.{CreateVariable, DefaultValueExpression, DeleteFromTable, ExternalLookupCacheOptions, ExternalLookupJoin, LocalRelation, LogicalPlan, MergeRows, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{CreateVariable, DefaultValueExpression, DeleteFromTable, EvaluatesOwnExpressions, ExternalLookupCacheOptions, ExternalLookupJoin, LocalRelation, LogicalPlan, MergeRows, OneRowRelation, Project, UnaryNode}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.catalog.{DefaultCatalogManager, Identifier}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DateType, IntegerType, StringType, TimestampNTZType, TimestampType, TimeType}
+
+private case class TestExpressionCommand(expression: Expression, child: LogicalPlan)
+  extends UnaryNode with EvaluatesOwnExpressions {
+  override protected def withNewChildInternal(newChild: LogicalPlan): LogicalPlan =
+    copy(child = newChild)
+}
 
 class RewriteWithExpressionSuite extends PlanTest {
 
@@ -504,8 +511,7 @@ class RewriteWithExpressionSuite extends PlanTest {
   }
 
   test("SPARK-59962: a nondeterministic definition in a command keeps its With if read twice") {
-    // Analysis keeps nondeterministic expressions out of every command but `CreateVariable`, so
-    // this only pins that the rule would not read such a definition twice.
+    // Analysis rejects nondeterministic DELETE conditions. Test the rewrite rule in isolation.
     val a = testRelation.output.head
     val definition = Rand(Literal(0L)) + a
     val delete = DeleteFromTable(testRelation, With(definition) { case Seq(ref) =>
@@ -518,6 +524,18 @@ class RewriteWithExpressionSuite extends PlanTest {
     val deleteReadOnce = DeleteFromTable(testRelation,
       With(definition) { case Seq(ref) => ref < 10 })
     assert(Optimizer.execute(deleteReadOnce) == deleteReadOnce.copy(condition = definition < 10))
+  }
+
+  test("SPARK-59994: a command can declare that it evaluates its own expressions") {
+    val child = OneRowRelation()
+    // Both outputs are empty, so the analyzer could otherwise extract Rand into the child.
+    val random = TestExpressionCommand(Rand(Literal(0L)), child)
+    comparePlans(SimpleAnalyzer.execute(random), random)
+    NonDeterministicExpressionCheck(random)
+
+    val plusOne = ScalaUDF((i: Int) => i + 1, IntegerType, Seq(Literal(1)), udfName = Some("f"))
+    val command = TestExpressionCommand(With(plusOne) { case Seq(ref) => ref * ref }, child)
+    comparePlans(Optimizer.execute(command), command)
   }
 
   test("SPARK-59962: a definition in a DECLARE VARIABLE default is not inlined like a command's") {
