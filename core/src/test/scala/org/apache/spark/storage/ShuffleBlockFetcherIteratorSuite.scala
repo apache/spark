@@ -37,10 +37,10 @@ import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 import org.roaringbitmap.RoaringBitmap
 
-import org.apache.spark.{MapOutputTracker, SparkFunSuite, TaskContext}
+import org.apache.spark.{FetchFailed, MapOutputTracker, SparkFunSuite, TaskContext}
 import org.apache.spark.MapOutputTracker.SHUFFLE_PUSH_MAP_ID
 import org.apache.spark.network._
-import org.apache.spark.network.buffer.{FileSegmentManagedBuffer, ManagedBuffer}
+import org.apache.spark.network.buffer.{FileSegmentManagedBuffer, ManagedBuffer, NioManagedBuffer}
 import org.apache.spark.network.shuffle.{BlockFetchingListener, DownloadFileManager, ExternalBlockStoreClient, MergedBlockMeta, MergedBlocksMetaListener}
 import org.apache.spark.network.util.LimitedInputStream
 import org.apache.spark.shuffle.{FetchFailedException, ShuffleReadMetricsReporter}
@@ -2076,6 +2076,95 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
     assert(iterator.next()._1 === ShuffleBlockId(0, 0, 0))
     assert(iterator.next()._1 === ShuffleBlockId(0, 1, 0))
     assert(!iterator.hasNext)
+  }
+
+  test("SPARK-XXXXX: a failed read of a fallback storage block reports the fallback storage") {
+    val blockManager = createMockBlockManager()
+    val fallbackBmId = FallbackStorage.FALLBACK_BLOCK_MANAGER_ID
+    val blockId = ShuffleBlockId(0, 0, 0)
+    // The fallback storage has lost the block
+    when(blockManager.getLocalBlockData(meq(blockId)))
+      .thenAnswer(_ => throw new FileNotFoundException("missing in the fallback storage"))
+
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(fallbackBmId -> toBlockList(Seq(blockId), 1L, 0)),
+      blockManager = Some(blockManager)
+    )
+
+    val e = intercept[FetchFailedException] { iterator.next() }
+    assert(e.toTaskFailedReason.asInstanceOf[FetchFailed].bmAddress === fallbackBmId)
+  }
+
+  test("SPARK-XXXXX: fallback storage blocks are read and counted as local blocks") {
+    val blockManager = createMockBlockManager()
+    val blocks = Map[BlockId, ManagedBuffer](
+      ShuffleBlockId(0, 0, 0) -> createMockManagedBuffer(10),
+      ShuffleBlockId(0, 1, 0) -> createMockManagedBuffer(10))
+    // The fallback storage holds both blocks
+    blocks.foreach { case (blockId, buf) =>
+      doReturn(buf).when(blockManager).getLocalBlockData(meq(blockId))
+    }
+    val taskContext = TaskContext.empty()
+    val shuffleMetrics = taskContext.taskMetrics.createTempShuffleReadMetrics()
+
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(FallbackStorage.FALLBACK_BLOCK_MANAGER_ID -> toBlockList(blocks.keys, 10L, 0)),
+      taskContext = Some(taskContext),
+      blockManager = Some(blockManager),
+      shuffleMetrics = Some(shuffleMetrics)
+    )
+
+    assert(iterator.next()._1 === ShuffleBlockId(0, 0, 0))
+    taskContext.markTaskCompleted(None)
+    assert(shuffleMetrics.localBlocksFetched === 2)
+    assert(shuffleMetrics.localBytesRead === 20)
+    assert(shuffleMetrics.remoteBlocksFetched === 0)
+    assert(shuffleMetrics.remoteBytesRead === 0)
+  }
+
+  test("SPARK-XXXXX: a corrupt fallback storage block fails without a remote fetch") {
+    val blockManager = createMockBlockManager()
+    val fallbackBmId = FallbackStorage.FALLBACK_BLOCK_MANAGER_ID
+    val blockId = ShuffleBlockId(0, 0, 0)
+    // The fallback storage holds a block that is corrupt from its first byte
+    doReturn(mockCorruptBuffer()).when(blockManager).getLocalBlockData(meq(blockId))
+    // Fail any remote fetch, so that a retry over the network cannot block iterator.next()
+    configureMockTransfer(Map())
+
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(fallbackBmId -> toBlockList(Seq(blockId), 1L, 0)),
+      streamWrapperLimitSize = Some(100),
+      blockManager = Some(blockManager)
+    )
+
+    val e = intercept[FetchFailedException] { iterator.next() }
+    assert(e.toTaskFailedReason.asInstanceOf[FetchFailed].bmAddress === fallbackBmId)
+    verifyFetchBlocksInvocationCount(0)
+  }
+
+  test("SPARK-XXXXX: a fallback storage block that turns out corrupt while it is read fails " +
+    "without a remote corruption diagnosis") {
+    val blockManager = createMockBlockManager()
+    val fallbackBmId = FallbackStorage.FALLBACK_BLOCK_MANAGER_ID
+    val blockId = ShuffleBlockId(0, 0, 0)
+    // The bytes of the block stay readable, as they do when a decompressor reports the corruption
+    doReturn(new NioManagedBuffer(ByteBuffer.wrap(new Array[Byte](100))))
+      .when(blockManager).getLocalBlockData(meq(blockId))
+
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(fallbackBmId -> toBlockList(Seq(blockId), 100L, 0)),
+      streamWrapperLimitSize = Some(100),
+      corruptAtAvailableReset = true,
+      blockManager = Some(blockManager),
+      detectCorruptUseExtraMemory = false,
+      checksumEnabled = true
+    )
+
+    val inputStream = iterator.next()._2
+    val e = intercept[FetchFailedException] { inputStream.available() }
+    assert(e.toTaskFailedReason.asInstanceOf[FetchFailed].bmAddress === fallbackBmId)
+    verify(transfer, never())
+      .diagnoseCorruption(any(), any(), any(), any(), any(), any(), any(), any())
   }
 
   test("SPARK-57491: fallback behavior when stale mapIndex is in/not in merged block") {

@@ -372,6 +372,54 @@ class FallbackStorageSuite extends SparkFunSuite with LocalSparkContext {
       }
     }
   }
+
+  test("SPARK-XXXXX: recompute a map output that is missing from the fallback storage") {
+    sc = new SparkContext(getSparkConf(2, 0))
+    withSpark(sc) { sc =>
+      TestUtils.waitUntilExecutorsUp(sc, 2, 60000)
+      val numRecords = 10
+      val numMapOutputs = 2
+      val mappedRecords = sc.longAccumulator
+      val rdd1 = sc.parallelize(1 to numRecords, numMapOutputs)
+      val rdd2 = rdd1.map { x =>
+        mappedRecords.add(1)
+        (x % 2, 1)
+      }
+      val rdd3 = rdd2.reduceByKey(_ + _)
+      assert(rdd3.collect() === Array((0, 5), (1, 5)))
+      assert(mappedRecords.value === numRecords)
+
+      val sched = sc.schedulerBackend.asInstanceOf[StandaloneSchedulerBackend]
+      sc.getExecutorIds().foreach {
+        sched.decommissionExecutor(_, ExecutorDecommissionInfo(""), false)
+      }
+
+      val fallbackStorage = new FallbackStorage(sc.getConf)
+      eventually(timeout(20.seconds), interval(1.seconds)) {
+        Seq(
+          "shuffle_0_0_0.index", "shuffle_0_0_0.data",
+          "shuffle_0_1_0.index", "shuffle_0_1_0.data").foreach { file =>
+          assert(fallbackStorage.exists(0, file))
+        }
+      }
+
+      sc.getExecutorIds().foreach { id =>
+        sched.killExecutor(id)
+      }
+      eventually(timeout(20.seconds), interval(1.seconds)) {
+        assert(sc.getExecutorIds().isEmpty)
+      }
+
+      val fallbackDir = new File(sc.getConf.get(STORAGE_DECOMMISSION_FALLBACK_STORAGE_PATH).get)
+      val dataFiles = TestUtils.recursiveList(fallbackDir).filter(_.getName == "shuffle_0_0_0.data")
+      assert(dataFiles.length === 1)
+      assert(dataFiles.head.delete())
+
+      assert(rdd3.collect() === Array((0, 5), (1, 5)))
+      val recordsOfLostMapOutput = numRecords / numMapOutputs
+      assert(mappedRecords.value === numRecords + recordsOfLostMapOutput)
+    }
+  }
 }
 class ReadPartialInputStream(val in: FSDataInputStream) extends InputStream
   with Seekable with PositionedReadable {
