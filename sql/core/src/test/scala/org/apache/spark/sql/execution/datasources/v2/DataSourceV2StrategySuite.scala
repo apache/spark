@@ -2351,6 +2351,28 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       Seq(And(inferred, pushed)))
   }
 
+  test("adjustment filters are not evaluated after a rebuilt scan") {
+    val source = newAdjustmentFilterRelation(
+      "batch",
+      fullyPushed = _.isInstanceOf[EqualTo],
+      inferredFilters = Seq(IsNotNull(AttributeReference("other", IntegerType)())))
+    val other = queryColumn(source, "other")
+    val pushed = EqualTo(other, Literal(2))
+    val inferred = IsNotNull(other)
+
+    // As when scans are merged: the filters above the scan, the adjustment filters among them,
+    // are offered to the source again. It returns the inferred one and infers it again.
+    val scan = V2ScanRelationPushDown.rebuildScan(
+      source, source.output, Seq(inferred, pushed), isSubquery = true).get
+    assert(scan.pushedFilters == Seq(pushed))
+    assert(scan.inferredFilters == Seq(inferred))
+
+    val plan = Filter(And(inferred, pushed), scan)
+    assert(plannedFilterConditions(plan).isEmpty)
+    assert(plannedFilterConditions(plan, removeAdjustmentFilters = false) ==
+      Seq(And(inferred, pushed)))
+  }
+
   test("a rewritten adjustment filter is evaluated after the scan") {
     val source = newAdjustmentFilterRelation(
       "batch",
