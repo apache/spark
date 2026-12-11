@@ -53,7 +53,7 @@ import org.apache.spark.sql.connector.read.SupportsPushDownJoin.ColumnWithAlias
 import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning, Partitioning, UnknownPartitioning}
 import org.apache.spark.sql.connector.write.{BatchWrite, DataWriter, DataWriterFactory, LogicalWriteInfo, PhysicalWriteInfo, Write, WriteBuilder, WriterCommitMessage}
-import org.apache.spark.sql.execution.{FilterExec, SortExec}
+import org.apache.spark.sql.execution.{FilterExec, LocalTableScanExec, RowDataSourceScanExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.{
   BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation, PushedDownOperators,
@@ -1480,13 +1480,26 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("Spark post-pushdown adjustments are not evaluated after the scan") {
+  gridTest("Spark post-pushdown adjustments are not evaluated after the scan")(
+      Seq("batch", "V1", "local")) { scanKind =>
+    val (source, isScanNode): (String, SparkPlan => Boolean) = scanKind match {
+      case "batch" =>
+        (classOf[AdvancedDataSourceV2WithSparkPostPushdownAdjustments].getName,
+          _.isInstanceOf[BatchScanExec])
+      case "V1" =>
+        (classOf[V1DataSourceV2WithSparkPostPushdownAdjustments].getName,
+          _.isInstanceOf[RowDataSourceScanExec])
+      case "local" =>
+        (classOf[LocalDataSourceV2WithSparkPostPushdownAdjustments].getName,
+          _.isInstanceOf[LocalTableScanExec])
+    }
     // Without constraint propagation, the plan filters only on the predicates of the query.
     withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
-      val df = spark.read.format(
-        classOf[AdvancedDataSourceV2WithSparkPostPushdownAdjustments].getName).load()
+      val df = spark.read.format(source).load()
       def execFilters(query: DataFrame): Seq[CatalystExpression] = {
-        query.queryExecution.executedPlan.collect { case filter: FilterExec => filter.condition }
+        val plan = query.queryExecution.executedPlan
+        assert(plan.exists(isScanNode), s"expected a $scanKind scan:\n$plan")
+        plan.collect { case filter: FilterExec => filter.condition }
       }
 
       // The scan guarantees i > 3. The logical plan keeps it for statistics, see the tests above.
@@ -2769,6 +2782,59 @@ class AdvancedScanBuilderWithSparkPostPushdownAdjustments
         TestingV2Source.schema.fields.find(_.name == columnName)
       }
     StructType(prunedSchema.fields ++ pushedFilterFields)
+  }
+}
+
+/**
+ * The rows of the read schema that pass the pushed filters, for a scan of an
+ * [[AdvancedScanBuilder]] that returns its rows without an [[AdvancedBatch]].
+ */
+trait PushedFilterRows { self: AdvancedScanBuilder =>
+
+  protected def pushedFilterRows: Seq[Seq[Int]] = {
+    val lowerBound = filters.collectFirst { case GreaterThan("i", v: Int) => v }
+    (0 until 10).filter(i => lowerBound.forall(i > _)).map { i =>
+      requiredSchema.fieldNames.toSeq.map {
+        case "i" => i
+        case "j" => -i
+      }
+    }
+  }
+}
+
+/** [[AdvancedDataSourceV2WithSparkPostPushdownAdjustments]] with a scan that falls back to V1. */
+class V1DataSourceV2WithSparkPostPushdownAdjustments extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      new AdvancedScanBuilderWithSparkPostPushdownAdjustments with V1Scan with PushedFilterRows {
+        override def toV1TableScan[T <: BaseRelation with TableScan](context: SQLContext): T = {
+          val scanSchema = readSchema()
+          val scanRows = pushedFilterRows.map(Row.fromSeq)
+          new BaseRelation with TableScan {
+            override def sqlContext: SQLContext = context
+
+            override def schema: StructType = scanSchema
+
+            override def buildScan() = context.sparkContext.makeRDD(scanRows)
+          }.asInstanceOf[T]
+        }
+      }
+    }
+  }
+}
+
+/** [[AdvancedDataSourceV2WithSparkPostPushdownAdjustments]] with a local scan. */
+class LocalDataSourceV2WithSparkPostPushdownAdjustments extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      new AdvancedScanBuilderWithSparkPostPushdownAdjustments with LocalScan
+          with PushedFilterRows {
+        override def rows(): Array[InternalRow] =
+          pushedFilterRows.map(InternalRow.fromSeq).toArray
+      }
+    }
   }
 }
 

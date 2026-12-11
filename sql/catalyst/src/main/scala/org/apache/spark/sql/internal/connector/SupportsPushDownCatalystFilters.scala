@@ -47,10 +47,11 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    * When `SupportsReportStatistics.reflectsFullyPushedDownFilters` returns `false`, Spark adds
    * inferred predicates as logical filters for statistics adjustment by default. Spark does not
    * evaluate such a filter after the scan as long as it still matches the inferred filter. This
-   * is best effort: one that an optimizer rule rewrote, for example by combining it with another
-   * predicate, is evaluated. Query results then depend on the scan enforcing each inferred
-   * filter, including one that it infers from a query filter that it returns from
-   * [[pushFilters]] for Spark to evaluate.
+   * is best effort: one that an optimizer rule rewrote, for example by factoring it with another
+   * predicate, is evaluated. Spark cannot tell such a filter from a query filter that matches
+   * it, so it does not evaluate that query filter either. A scan must therefore not report as
+   * inferred a filter that it returns from [[pushFilters]] for Spark to evaluate, unless it
+   * enforces that filter itself.
    *
    * Scans can opt into separate estimation with
    * `SupportsReportStatistics.useInferredFilterEstimation`. For those scans, inferred filters
