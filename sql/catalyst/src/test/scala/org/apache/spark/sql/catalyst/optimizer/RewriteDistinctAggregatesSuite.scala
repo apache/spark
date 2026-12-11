@@ -16,12 +16,13 @@
  */
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions.{
   Add, Ascending, AttributeReference, CaseWhen, Cast, Coalesce, Divide, EvalMode, Exists,
-  Expression, GetMapValue, GetStructField, If, InSubquery, ListQuery, Literal, Lower, Not,
-  NumericEvalContext, Or, Rand, Round, SortOrder, Substring
+  Expression, GetMapValue, GetStructField, If, InSubquery, ListQuery, Literal, Lower,
+  NamedExpression, Not, NumericEvalContext, Or, Rand, Round, SortOrder, Substring
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression, CollectSet, Count, ListAgg, Sum
@@ -879,5 +880,91 @@ class RewriteDistinctAggregatesSuite extends PlanTest {
         assertCanonicalized(richRelation, base)
       }
   }
-}
 
+  // ---------------------------------------------------------------------------
+  // Failing arguments of regular aggregates with a FILTER clause (SPARK-62706)
+  // ---------------------------------------------------------------------------
+
+  private def ansiDivision: Expression =
+    Divide($"c", $"b", NumericEvalContext(EvalMode.ANSI))
+
+  private def regularAggs(plan: LogicalPlan): Seq[AggregateExpression] =
+    collectAggregateExpressions(plan).filterNot(_.isDistinct)
+
+  private def isNullLiteral(e: Expression): Boolean = e match {
+    case Literal(null, _) => true
+    case _ => false
+  }
+
+  /** The Expand projection that carries the arguments of the regular aggregates. */
+  private def regularProjection(optimized: LogicalPlan): Seq[Expression] =
+    optimized.collectFirst { case e: Expand => e }.get.projections.head
+
+  /** The `IF(cond, child, NULL)` guards of `child` in the regular Expand projection. */
+  private def guardsOf(optimized: LogicalPlan, child: Expression): Seq[If] =
+    regularProjection(optimized).collect {
+      case i @ If(_, trueValue, falseValue)
+          if isNullLiteral(falseValue) && trueValue.semanticEquals(child) => i
+    }
+
+  private def assertRawRegularArgument(optimized: LogicalPlan, child: Expression): Unit = {
+    assert(guardsOf(optimized, child).isEmpty, s"unexpected guard over $child:\n$optimized")
+    assert(regularProjection(optimized).exists(_.semanticEquals(child)),
+      s"raw argument $child expected in:\n${regularProjection(optimized)}")
+  }
+
+  /** Two DISTINCT groups, which force the Expand, next to the given regular aggregates. */
+  private def withTwoDistinctGroups(regular: NamedExpression*): LogicalPlan = {
+    val distinctCount = (name: String) =>
+      Count(UnresolvedAttribute(name)).toAggregateExpression(isDistinct = true)
+    conditionalTestRelation
+      .groupBy($"a")(Seq(distinctCount("b"), distinctCount("d")) ++ regular: _*)
+      .analyze
+  }
+
+  private def filteredSum(child: Expression, filter: Expression): AggregateExpression =
+    Sum(child).toAggregateExpression(isDistinct = false, filter = Some(filter))
+
+  private def firstRegularChild(plan: LogicalPlan): Expression =
+    regularAggs(plan).head.aggregateFunction.children.head
+
+  test("SPARK-62706: a failing regular aggregate argument is guarded by its FILTER") {
+    val input = withTwoDistinctGroups(filteredSum(ansiDivision, $"b" > 1).as("s"))
+    val agg = regularAggs(input).head
+    val optimized = RewriteDistinctAggregates(input)
+    val guards = guardsOf(optimized, firstRegularChild(input))
+    assert(guards.size == 1, s"expected one guard in:\n$optimized")
+    assert(guards.head.predicate.semanticEquals(agg.filter.get),
+      s"guard ${guards.head.predicate} should be the FILTER ${agg.filter.get}")
+  }
+
+  test("SPARK-62706: a shared failing argument is guarded by the union of the filters") {
+    val input = withTwoDistinctGroups(
+      filteredSum(ansiDivision, $"b" > 1).as("s1"),
+      filteredSum(ansiDivision, $"c" > 2).as("s2"))
+    val optimized = RewriteDistinctAggregates(input)
+    val guards = guardsOf(optimized, firstRegularChild(input))
+    assert(guards.size == 1, s"expected one shared guard in:\n$optimized")
+    val leaves = orLeaves(guards.head.predicate)
+    assert(leaves.size == 2, s"guard should be the union of both filters: ${guards.head}")
+    regularAggs(input).flatMap(_.filter).foreach { f =>
+      assert(leaves.exists(_.semanticEquals(f)), s"guard misses $f: ${guards.head.predicate}")
+    }
+  }
+
+  test("SPARK-62706: the argument stays raw if it can not fail, a sharer has no FILTER, or a " +
+    "FILTER is non-deterministic or has a subquery") {
+    val inSubquery = InSubquery(Seq($"b"), ListQuery(LocalRelation($"x".int), numCols = 1))
+    Seq(
+      Seq(filteredSum($"c", $"b" > 1).as("s")),
+      Seq(filteredSum(ansiDivision, $"b" > 1).as("s1"),
+        Sum(ansiDivision).toAggregateExpression(isDistinct = false).as("s2")),
+      Seq(filteredSum(ansiDivision, Rand(42) < Literal(0.5, DoubleType)).as("s")),
+      // A copy of the subquery in the guard would add a second join later.
+      Seq(filteredSum(ansiDivision, inSubquery).as("s"))
+    ).foreach { regular =>
+      val input = withTwoDistinctGroups(regular: _*)
+      assertRawRegularArgument(RewriteDistinctAggregates(input), firstRegularChild(input))
+    }
+  }
+}
