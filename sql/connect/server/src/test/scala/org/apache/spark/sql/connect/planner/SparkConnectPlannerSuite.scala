@@ -532,8 +532,7 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     val pivot = proto.Aggregate.newBuilder
       .setInput(readRel)
       .setGroupType(proto.Aggregate.GroupType.GROUP_TYPE_PIVOT)
-      .setPivot(
-        proto.Aggregate.Pivot.newBuilder().setCol(idColumn).addValues(toLiteralProto(1)))
+      .setPivot(proto.Aggregate.Pivot.newBuilder().setCol(idColumn).addValues(toLiteralProto(1)))
     val sum = unresolvedNumericAggregate("sum")
     val outsideAggregate = "CONNECT_INVALID_PLAN.UNRESOLVED_NUMERIC_AGGREGATE_OUTSIDE_AGGREGATE"
     // (relation, expected condition, expected parameters)
@@ -546,7 +545,9 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
         "CONNECT_INVALID_PLAN.UNRESOLVED_NUMERIC_AGGREGATE_FUNCTION_INVALID",
         Map("functionName" -> "count")),
       (
-        proto.Relation.newBuilder.setAggregate(pivot.clone().addAggregateExpressions(sum)).build(),
+        proto.Relation.newBuilder
+          .setAggregate(pivot.clone().addAggregateExpressions(sum))
+          .build(),
         "CONNECT_INVALID_PLAN.UNRESOLVED_NUMERIC_AGGREGATE_IN_PIVOT",
         Map.empty[String, String]),
       (
@@ -577,8 +578,9 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     }
     // The same aggregate builds a plan when it is valid.
     val valid = groupBy.clone().addAggregateExpressions(sum)
-    assert(transform(proto.Relation.newBuilder.setAggregate(valid).build()).nodeName ==
-      "Aggregate")
+    assert(
+      transform(proto.Relation.newBuilder.setAggregate(valid).build()).nodeName ==
+        "Aggregate")
   }
 
   // Builds a typed Scala UDF expression whose payload cannot be deserialized, optionally carrying

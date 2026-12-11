@@ -928,8 +928,9 @@ class PythonPipelineSuite
   }
 
   test("SPARK-62599: grouped numeric aggregate on a non-numeric column fails in flow function") {
-    val graph = buildGraph(groupedNumericAggregateSource +
-      """
+    val graph = buildGraph(
+      groupedNumericAggregateSource +
+        """
         |@dp.materialized_view
         |def sum_s():
         |  return spark.read.table("src").groupBy("k").sum("s")

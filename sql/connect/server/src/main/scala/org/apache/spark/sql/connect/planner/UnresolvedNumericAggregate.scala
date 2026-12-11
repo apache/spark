@@ -26,7 +26,9 @@ import org.apache.spark.sql.types.NumericType
  * Lets a client that cannot read the input schema defer column selection to the analyzer. The
  * expansion rules are in expressions.proto.
  */
-private[connect] case class UnresolvedNumericAggregate(functionName: String, colNames: Seq[String])
+private[connect] case class UnresolvedNumericAggregate(
+    functionName: String,
+    colNames: Seq[String])
     extends LeafExpression
     with Star
     with Unevaluable {
@@ -39,7 +41,8 @@ private[connect] case class UnresolvedNumericAggregate(functionName: String, col
         val nameParts = UnresolvedAttribute.parseAttributeName(colName)
         parameters.resolve(nameParts, parameters.resolver).foreach { column =>
           if (!column.dataType.isInstanceOf[NumericType]) {
-            throw QueryCompilationErrors.aggregationFunctionAppliedOnNonNumericColumnError(colName)
+            throw QueryCompilationErrors.aggregationFunctionAppliedOnNonNumericColumnError(
+              colName)
           }
         }
         // Left to the analyzer, so that the output is named as for `col(colName)` and an unknown
