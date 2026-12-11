@@ -49,6 +49,13 @@ if should_test_connect:
             return "abc"
 
 
+def _remote_init_conf_env(*groups):
+    """Environment variables that pass each group the way spark-submit does."""
+    env = {"PYSPARK_REMOTE_INIT_CONF_LEN": str(len(groups))}
+    env.update({f"PYSPARK_REMOTE_INIT_CONF_{i}": json.dumps(g) for i, g in enumerate(groups)})
+    return env
+
+
 @unittest.skipIf(is_remote_only(), "Session creation different from local mode")
 class SparkConnectSessionTests(ReusedConnectTestCase):
     def setUp(self) -> None:
@@ -402,15 +409,13 @@ class SparkConnectSessionBuilderTests(unittest.TestCase):
     def test_apply_options_merges_all_init_conf_groups(self):
         from unittest import mock
 
-        # spark-submit hands its confs to the Python process in groups of ten (see
-        # PythonRunner); the session must see the keys from every group, not only the last.
-        env = {
-            "PYSPARK_REMOTE_INIT_CONF_LEN": "2",
-            "PYSPARK_REMOTE_INIT_CONF_0": json.dumps(
-                {"spark.sql.shuffle.partitions": "7", "spark.jars": "/tmp/a.jar"}
-            ),
-            "PYSPARK_REMOTE_INIT_CONF_1": json.dumps({"spark.sql.ansi.enabled": "false"}),
-        }
+        # SPARK-62027: spark-submit passes its configurations in groups of ten, and the
+        # session must get the SQL configurations from every group. spark.jars is not a SQL
+        # configuration, so the builder does not set it on the session.
+        env = _remote_init_conf_env(
+            {"spark.sql.shuffle.partitions": "7", "spark.jars": "/tmp/a.jar"},
+            {"spark.sql.ansi.enabled": "false"},
+        )
         session = mock.Mock()
         with mock.patch.dict(os.environ, env):
             RemoteSparkSession.builder.config("spark.sql.session.timeZone", "UTC")._apply_options(
@@ -446,26 +451,23 @@ class SparkConnectSessionBuilderTests(unittest.TestCase):
 )
 class SparkConnectSessionInitConfTests(unittest.TestCase):
     def test_init_conf_groups_reach_local_server(self):
-        # spark-submit hands its confs to the Python process in groups of ten (see
-        # PythonRunner). The local server started for the session must receive every group.
-        # The keys are not SQL confs, so the only way they can reach the server is through
-        # the SparkConf that _start_connect_server builds from the environment.
-        env = {
-            "PYSPARK_REMOTE_INIT_CONF_LEN": "2",
-            "PYSPARK_REMOTE_INIT_CONF_0": json.dumps({"spark.test.initConf.group0": "0"}),
-            "PYSPARK_REMOTE_INIT_CONF_1": json.dumps({"spark.test.initConf.group1": "1"}),
-        }
-        os.environ.update(env)
-        try:
+        # SPARK-62027: the local Spark Connect server started for the session must get the
+        # configurations from every group that spark-submit passes. The keys are not SQL
+        # configurations, so they can reach the server only through its startup configuration.
+        from unittest import mock
+
+        env = _remote_init_conf_env(
+            {"spark.test.initConf.group0": "0"}, {"spark.test.initConf.group1": "1"}
+        )
+        # stop() runs inside the patch: it needs the environment variables that getOrCreate
+        # sets for a local session to also stop the local server.
+        with mock.patch.dict(os.environ, env):
             spark = PySparkSession.builder.remote("local[4]").getOrCreate()
-        finally:
-            for k in env:
-                os.environ.pop(k, None)
-        try:
-            self.assertEqual(spark.conf.get("spark.test.initConf.group0"), "0")
-            self.assertEqual(spark.conf.get("spark.test.initConf.group1"), "1")
-        finally:
-            spark.stop()
+            try:
+                self.assertEqual(spark.conf.get("spark.test.initConf.group0"), "0")
+                self.assertEqual(spark.conf.get("spark.test.initConf.group1"), "1")
+            finally:
+                spark.stop()
 
 
 @unittest.skipIf(not should_test_connect, connect_requirement_message)
