@@ -359,10 +359,17 @@ case class CollectList(
 
   override protected def accountedValueType: DataType = bufferElementType
 
-  // With needSaveOrderValue, each element also keeps the values of the order expressions.
   override protected def accountedValuesMayBeShared: Boolean =
-    BufferValueSharing.mayShareValues(child) || (needSaveOrderValue &&
-      orderExpressions.exists(order => BufferValueSharing.mayShareValues(order.child)))
+    BufferValueSharing.mayShareValues(child)
+
+  // With needSaveOrderValue, each element is a row of the value of child and the values of the
+  // order expressions, and each of them may share values or not.
+  override protected def accountedFieldsMayBeShared: Array[Boolean] =
+    if (!needSaveOrderValue) {
+      null
+    } else {
+      (child +: orderExpressions.map(_.child)).map(BufferValueSharing.mayShareValues).toArray
+    }
 
   override def merge(
       buffer: mutable.ArrayBuffer[Any],

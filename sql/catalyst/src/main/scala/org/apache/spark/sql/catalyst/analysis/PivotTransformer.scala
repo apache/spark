@@ -31,7 +31,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   ExtractValue,
   If,
   Literal,
-  NamedExpression
+  NamedExpression,
+  UserDefinedExpression
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
@@ -43,7 +44,8 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   First,
   Last,
   ListAgg,
-  PivotFirst
+  PivotFirst,
+  V2Aggregator
 }
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util.toPrettySQL
@@ -165,6 +167,12 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
         aggregates.map { aggregate =>
           val filteredAggregate = aggregate
             .transformDown {
+              // TODO: Restricting by FILTER creates one generated predicate per pivot value in
+              // each task, a separate class for each pivot value of a primitive type such as INT
+              // or DATE, and makes any_value test every pivot condition on every row. Evaluating
+              // all FILTERs of an aggregation operator with one generated projection per task,
+              // and an any_value update that stops testing the pivot condition once a value is
+              // set, would avoid both.
               case aggregateExpression: AggregateExpression
                   if isRestrictedByFilter(aggregateExpression.aggregateFunction) =>
                 val condition = pivotValueCondition(pivotColumn, value)
@@ -240,18 +248,29 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
    * needs its delimiter to stay foldable and its ORDER BY keys to stay as written, and with
    * DISTINCT also checks that its input is its ORDER BY key or a cast of it. An ordered
    * collect_list needs its ORDER BY keys to stay as written too. collect_list and collect_set
-   * with RESPECT NULLS, and any_value without IGNORE NULLS, would keep the NULLs of the If.
+   * with RESPECT NULLS, and any_value without IGNORE NULLS, would keep the NULLs of the If, and so
+   * may a user-defined or DataSource V2 aggregate function; for all of these, the legacy setting
+   * LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES keeps the If. Any other aggregate function with
+   * a constant argument beside one that is not, such as histogram_numeric(v, 2), needs the
+   * constant to stay foldable. One whose arguments are all constants, such as count(*), keeps the
+   * If, which works for it. first, last and approx_percentile wrap only their input in If.
    */
   private def isRestrictedByFilter(aggregateFunction: AggregateFunction): Boolean = {
-    def restrictsNulls(ignoreNulls: Boolean): Boolean =
-      !ignoreNulls && !conf.getConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES)
+    def restrictsNulls: Boolean =
+      !conf.getConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES)
+    def hasConstantBesideInput: Boolean =
+      aggregateFunction.children.exists(_.foldable) &&
+        aggregateFunction.children.exists(!_.foldable)
     aggregateFunction match {
       case _: ListAgg => true
       case collectList: CollectList =>
-        collectList.orderingFilled || restrictsNulls(collectList.ignoreNulls)
-      case collectSet: CollectSet => restrictsNulls(collectSet.ignoreNulls)
-      case anyValue: AnyValue => restrictsNulls(anyValue.ignoreNulls)
-      case _ => false
+        collectList.orderingFilled || (!collectList.ignoreNulls && restrictsNulls)
+      case collectSet: CollectSet => !collectSet.ignoreNulls && restrictsNulls
+      case anyValue: AnyValue => !anyValue.ignoreNulls && restrictsNulls
+      case _: First | _: Last | _: ApproximatePercentile => false
+      // The legacy setting restores the If for these, whatever their arguments.
+      case _: UserDefinedExpression | _: V2Aggregator[_, _] => restrictsNulls
+      case _ => hasConstantBesideInput
     }
   }
 

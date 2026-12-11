@@ -970,38 +970,76 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
   }
 
   test("SPARK-62803: collect_list with an ordering counts the order values it keeps") {
-    val child = BoundReference(0, StringType, nullable = true)
-    val key = BoundReference(1, LongType, nullable = true)
-    def ordered(orderKey: Expression): CollectList =
+    def ordered(child: Expression, orderKey: Expression): CollectList =
       CollectList(child, orderExpressions = Seq(SortOrder(orderKey, Ascending)))
-    def rows(id: Int, n: Int): Seq[InternalRow] = strings(id, n).zipWithIndex.map {
-      case (s, i) => InternalRow(s, (id.toLong * n + i) * 1000000L)
-    }
     def updateRows(agg: CollectList, buffer: mutable.ArrayBuffer[Any], input: Seq[InternalRow])
         : mutable.ArrayBuffer[Any] = input.foldLeft(buffer)((b, row) => agg.update(b, row))
+    def accountedBytes(agg: CollectList, input: Seq[InternalRow]): Long = {
+      val size = new AccountedSize
+      agg.startBufferAccounting(size)
+      updateRows(agg, agg.createAggregationBuffer(), input)
+      agg.stopBufferAccounting()
+      size.bytes
+    }
 
+    val stringColumn = BoundReference(0, StringType, nullable = true)
+    val key = BoundReference(1, LongType, nullable = true)
+    def stringRows(id: Int, n: Int): Seq[InternalRow] = strings(id, n).zipWithIndex.map {
+      case (s, i) => InternalRow(s, (id.toLong * n + i) * 1000000L)
+    }
     // Each element is a struct of the collected value and its order value.
-    assert(ordered(key).needSaveOrderValue)
-    check("strings ordered by a long column", ordered(key), stringFloor) { (agg, buffer) =>
-      updateRows(agg.asInstanceOf[CollectList], buffer, rows(0, 10000))
+    assert(ordered(stringColumn, key).needSaveOrderValue)
+    check("strings ordered by a long column", ordered(stringColumn, key), stringFloor) {
+      (agg, buffer) => updateRows(agg.asInstanceOf[CollectList], buffer, stringRows(0, 10000))
     }
     // Final and PartialMerge: the values of a deserialized partial are views into its bytes.
-    check("strings ordered by a long column, 500 partials x 20", ordered(key), stringFloor) {
-      (agg, buffer) =>
-        val partialAgg = agg.withNewMutableAggBufferOffset(0).asInstanceOf[CollectList]
-        (0 until 500).foldLeft(buffer) { (b, p) =>
-          val bytes = partialAgg.serialize(
-            updateRows(partialAgg, partialAgg.createAggregationBuffer(), rows(p, 20)))
-          agg.merge(b, agg.deserialize(bytes.clone()))
-        }
+    check("strings ordered by a long column, 500 partials x 20", ordered(stringColumn, key),
+        stringFloor) { (agg, buffer) =>
+      val partialAgg = agg.withNewMutableAggBufferOffset(0).asInstanceOf[CollectList]
+      (0 until 500).foldLeft(buffer) { (b, p) =>
+        val bytes = partialAgg.serialize(
+          updateRows(partialAgg, partialAgg.createAggregationBuffer(), stringRows(p, 20)))
+        agg.merge(b, agg.deserialize(bytes.clone()))
+      }
     }
-    // An order value that many rows share counts 0, as a collected value that they share does.
-    val sharedKey = CachedDecimal(key, Decimal(1234567L, 10, 2))
-    assert(!BufferValueSharing.mayShareValues(child))
-    assert(BufferValueSharing.mayShareValues(sharedKey))
-    check("strings ordered by one cached decimal", ordered(sharedKey), floor = 0.0) {
-      (agg, buffer) => updateRows(agg.asInstanceOf[CollectList], buffer, rows(0, 10000))
+
+    // A collected value read from the input counts, whatever its order value, and an order value
+    // that many rows may share counts 0, as a collected value that they may share does. The input
+    // rows are UnsafeRows, whose getters make each binary value and box new.
+    val sharedKeys = Seq[(String, Expression)](
+      ("a long column plus one", Add(key, Literal(1L))),
+      ("one cached decimal", CachedDecimal(key, Decimal(1234567L, 10, 2))))
+    for ((name, sharedKey) <- sharedKeys) {
+      assert(BufferValueSharing.mayShareValues(sharedKey), name)
     }
+    def unsafeRows(valueType: DataType, value: Int => Any): Seq[InternalRow] = {
+      val toUnsafe = UnsafeProjection.create(
+        StructType(Seq(StructField("v", valueType), StructField("k", LongType))))
+      (0 until 2000).map(i => toUnsafe(InternalRow(value(i), i * 1000000L)).copy())
+    }
+    val binaryRows = unsafeRows(BinaryType, i => Array.fill[Byte](1024)(i.toByte))
+    val longRows = unsafeRows(LongType, i => i * 1000000L)
+    val binaryColumn = BoundReference(0, BinaryType, nullable = true)
+    val longColumn = BoundReference(0, LongType, nullable = true)
+    assert(!BufferValueSharing.mayShareValues(binaryColumn))
+    assert(!BufferValueSharing.mayShareValues(longColumn))
+    for ((keyName, sharedKey) <- sharedKeys) {
+      check(s"binary values ordered by $keyName", ordered(binaryColumn, sharedKey),
+          stringFloor) { (agg, buffer) =>
+        updateRows(agg.asInstanceOf[CollectList], buffer, binaryRows)
+      }
+    }
+    // The box of each long counts, and the decimal all rows share counts 0.
+    check("longs ordered by one cached decimal", ordered(longColumn, sharedKeys(1)._2),
+        primitiveFloor) { (agg, buffer) =>
+      updateRows(agg.asInstanceOf[CollectList], buffer, longRows)
+    }
+
+    // Ordered by its own value, the buffer keeps the values alone and counts as without one.
+    assert(!ordered(longColumn, longColumn).needSaveOrderValue)
+    val unorderedBytes = accountedBytes(CollectList(longColumn), longRows)
+    assert(unorderedBytes > 0)
+    assert(accountedBytes(ordered(longColumn, longColumn), longRows) == unorderedBytes)
   }
 
   test("SPARK-62487: the values the sizer treats as uncopied are those copyValue keeps") {

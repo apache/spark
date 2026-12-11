@@ -5303,9 +5303,13 @@ object SQLConf {
     buildConf("spark.sql.legacy.pivot.keepNullsOfOtherPivotValues")
       .internal()
       .doc("When true, array_agg, collect_list and collect_set with RESPECT NULLS and " +
-        "without an ordering, and any_value without IGNORE NULLS, see a NULL for each row of " +
-        "another pivot value in a PIVOT clause, as before Spark 4.5. When false, they see only " +
-        "the values of the rows of their pivot value.")
+        "without an ordering, any_value without IGNORE NULLS, and user-defined and DataSource " +
+        "V2 aggregate functions see a NULL for each row of another pivot value in a PIVOT " +
+        "clause that wraps the aggregate inputs in IF, as before Spark 4.5. PIVOT does so when " +
+        "some aggregate returns a value that is not numeric or boolean, which always holds for " +
+        "the collect functions; when every aggregate returns a numeric or boolean value, PIVOT " +
+        "first aggregates by pivot value and the setting has no effect. When false, they see " +
+        "only the values of the rows of their pivot value.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
