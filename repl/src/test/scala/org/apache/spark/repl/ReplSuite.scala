@@ -376,15 +376,15 @@ class ReplSuite extends SparkFunSuite {
   }
 
   test("SPARK-62814: Spark context setLogLevel invalidates default level") {
-    // Reset logging state.
-    Main.initializeForcefully(true, false)
-
-    // Ensure default log levels match expected values.
     val originalThreshold = Logging.sparkShellThresholdLevel
-    assert(originalThreshold == Level.WARN)
-    assert(LogManager.getRootLogger.asInstanceOf[Logger].getLevel == Level.INFO)
-
     try {
+      // Initialize logging with default behavior.
+      Main.initializeForcefully(true, false)
+
+      // Ensure default log levels match expected values.
+      assert(Logging.sparkShellThresholdLevel == Level.WARN)
+      assert(LogManager.getRootLogger.asInstanceOf[Logger].getLevel == Level.INFO)
+
       Main.sparkContext = new SparkContext("local", "repl-test")
       Main.sparkContext.setLogLevel("INFO")
 
@@ -392,9 +392,11 @@ class ReplSuite extends SparkFunSuite {
       assert(Logging.sparkShellThresholdLevel == null)
       assert(LogManager.getRootLogger.asInstanceOf[Logger].getLevel == Level.INFO)
     } finally {
-      Main.sparkContext.stop()
-      Main.sparkContext = null
       Logging.sparkShellThresholdLevel = originalThreshold
+      if (Main.sparkContext != null) {
+        Main.sparkContext.stop()
+        Main.sparkContext = null
+      }
     }
   }
 
