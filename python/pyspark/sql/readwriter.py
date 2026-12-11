@@ -22,6 +22,7 @@ from pyspark.errors import PySparkTypeError, PySparkValueError
 from pyspark.sql import utils
 from pyspark.sql.types import StructType
 from pyspark.sql.utils import to_str
+from pyspark.traceback_utils import SCCallSiteSync
 from pyspark.util import is_remote_only
 
 if TYPE_CHECKING:
@@ -1840,10 +1841,12 @@ class DataFrameWriter(OptionUtils):
             self.partitionBy(partitionBy)
         if format is not None:
             self.format(format)
-        if path is None:
-            self._jwrite.save()
-        else:
-            self._jwrite.save(path)
+
+        with SCCallSiteSync(self._spark._sc):
+            if path is None:
+                self._jwrite.save()
+            else:
+                self._jwrite.save(path)
 
     def insertInto(self, tableName: str, overwrite: Optional[bool] = None) -> None:
         """Inserts the content of the :class:`DataFrame` to the specified table.
@@ -1893,7 +1896,8 @@ class DataFrameWriter(OptionUtils):
         """
         if overwrite is not None:
             self.mode("overwrite" if overwrite else "append")
-        self._jwrite.insertInto(tableName)
+        with SCCallSiteSync(self._spark._sc):
+            self._jwrite.insertInto(tableName)
 
     def saveAsTable(
         self,
@@ -1966,7 +1970,8 @@ class DataFrameWriter(OptionUtils):
             self.partitionBy(partitionBy)
         if format is not None:
             self.format(format)
-        self._jwrite.saveAsTable(name)
+        with SCCallSiteSync(self._spark._sc):
+            self._jwrite.saveAsTable(name)
 
     def json(
         self,
@@ -2038,7 +2043,8 @@ class DataFrameWriter(OptionUtils):
             encoding=encoding,
             ignoreNullFields=ignoreNullFields,
         )
-        self._jwrite.json(path)
+        with SCCallSiteSync(self._spark._sc):
+            self._jwrite.json(path)
 
     def parquet(
         self,
@@ -2101,7 +2107,8 @@ class DataFrameWriter(OptionUtils):
         if partitionBy is not None:
             self.partitionBy(partitionBy)
         self._set_opts(compression=compression)
-        self._jwrite.parquet(path)
+        with SCCallSiteSync(self._spark._sc):
+            self._jwrite.parquet(path)
 
     def text(
         self, path: str, compression: Optional[str] = None, lineSep: Optional[str] = None
@@ -2154,7 +2161,8 @@ class DataFrameWriter(OptionUtils):
         +---------+
         """
         self._set_opts(compression=compression, lineSep=lineSep)
-        self._jwrite.text(path)
+        with SCCallSiteSync(self._spark._sc):
+            self._jwrite.text(path)
 
     def csv(
         self,
@@ -2244,7 +2252,8 @@ class DataFrameWriter(OptionUtils):
             emptyValue=emptyValue,
             lineSep=lineSep,
         )
-        self._jwrite.csv(path)
+        with SCCallSiteSync(self._spark._sc):
+            self._jwrite.csv(path)
 
     def xml(
         self,
@@ -2323,7 +2332,8 @@ class DataFrameWriter(OptionUtils):
             encoding=encoding,
             validateName=validateName,
         )
-        self._jwrite.xml(path)
+        with SCCallSiteSync(self._spark._sc):
+            self._jwrite.xml(path)
 
     def orc(
         self,
@@ -2386,7 +2396,8 @@ class DataFrameWriter(OptionUtils):
         if partitionBy is not None:
             self.partitionBy(partitionBy)
         self._set_opts(compression=compression)
-        self._jwrite.orc(path)
+        with SCCallSiteSync(self._spark._sc):
+            self._jwrite.orc(path)
 
     def jdbc(
         self,
@@ -2445,7 +2456,8 @@ class DataFrameWriter(OptionUtils):
         )()
         for k in properties:
             jprop.setProperty(k, properties[k])
-        self.mode(mode)._jwrite.jdbc(url, table, jprop)
+        with SCCallSiteSync(self._spark._sc):
+            self.mode(mode)._jwrite.jdbc(url, table, jprop)
 
 
 class DataFrameWriterV2:
@@ -2557,7 +2569,8 @@ class DataFrameWriterV2:
 
         .. versionadded:: 3.1.0
         """
-        self._jwriter.create()
+        with SCCallSiteSync(self._spark._sc):
+            self._jwriter.create()
 
     def replace(self) -> None:
         """
@@ -2568,7 +2581,8 @@ class DataFrameWriterV2:
 
         .. versionadded:: 3.1.0
         """
-        self._jwriter.replace()
+        with SCCallSiteSync(self._spark._sc):
+            self._jwriter.replace()
 
     def createOrReplace(self) -> None:
         """
@@ -2581,7 +2595,8 @@ class DataFrameWriterV2:
 
         .. versionadded:: 3.1.0
         """
-        self._jwriter.createOrReplace()
+        with SCCallSiteSync(self._spark._sc):
+            self._jwriter.createOrReplace()
 
     def append(self) -> None:
         """
@@ -2589,7 +2604,8 @@ class DataFrameWriterV2:
 
         .. versionadded:: 3.1.0
         """
-        self._jwriter.append()
+        with SCCallSiteSync(self._spark._sc):
+            self._jwriter.append()
 
     def overwrite(self, condition: "ColumnOrName") -> None:
         """
@@ -2601,7 +2617,8 @@ class DataFrameWriterV2:
         from pyspark.sql.classic.column import _to_java_column
 
         condition = _to_java_column(condition)
-        self._jwriter.overwrite(condition)
+        with SCCallSiteSync(self._spark._sc):
+            self._jwriter.overwrite(condition)
 
     def overwritePartitions(self) -> None:
         """
@@ -2613,7 +2630,8 @@ class DataFrameWriterV2:
 
         .. versionadded:: 3.1.0
         """
-        self._jwriter.overwritePartitions()
+        with SCCallSiteSync(self._spark._sc):
+            self._jwriter.overwritePartitions()
 
 
 def _test() -> None:
