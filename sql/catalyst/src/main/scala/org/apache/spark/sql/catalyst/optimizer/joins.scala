@@ -545,7 +545,13 @@ trait JoinSelectionHelper extends Logging {
    * Callers that only need to know whether a broadcast hash join is possible should use
    * `canPlanAsBroadcastHashJoin`.
    */
-  def getBroadcastHashJoinBuildSide(join: Join, conf: SQLConf): Option[BuildSide] = join match {
+  def getBroadcastHashJoinBuildSide(join: Join, conf: SQLConf): Option[BuildSide] =
+    getBroadcastHashJoinBuildSide(join, conf, allowSizeBasedBroadcast = true)
+
+  private def getBroadcastHashJoinBuildSide(
+      join: Join,
+      conf: SQLConf,
+      allowSizeBasedBroadcast: => Boolean): Option[BuildSide] = join match {
     case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) =>
       // A shuffle hash hint outranks a size-based broadcast, so it vetoes one. Keys no hash join
       // supports cannot honor that hint either, so it does not veto here; the sizes then still
@@ -557,7 +563,11 @@ trait JoinSelectionHelper extends Logging {
         getShuffleHashJoinBuildSide(join, hintOnly = true, conf).isEmpty ||
           !hashJoinSupported(leftKeys, rightKeys)
       getBroadcastBuildSide(join, hintOnly = true, conf).orElse {
-        if (noShufflePlannedBefore) getBroadcastBuildSide(join, hintOnly = false, conf) else None
+        if (noShufflePlannedBefore && allowSizeBasedBroadcast) {
+          getBroadcastBuildSide(join, hintOnly = false, conf)
+        } else {
+          None
+        }
       }
     // `JoinSelection` always builds from the right for this shape. The applicable automatic
     // broadcast threshold floors a nonnegative dedicated threshold. As before, threshold
@@ -567,11 +577,13 @@ trait JoinSelectionHelper extends Logging {
     // construction, not all broadcasts.
     case j @ ExtractSingleColumnNullAwareAntiJoin(_, _) =>
       val dedicatedThreshold = conf.nullAwareAntiJoinBroadcastThreshold
-      val canBroadcast = dedicatedThreshold < 0 ||
-        (dedicatedThreshold > 0 && {
+      val canBroadcast = dedicatedThreshold < 0 || (allowSizeBasedBroadcast && {
+        val withinDedicatedThreshold = dedicatedThreshold > 0 && {
           val rightSize = j.right.stats.sizeInBytes
           rightSize >= 0 && rightSize <= dedicatedThreshold
-        }) || canBroadcastBySize(j.right, conf)
+        }
+        withinDedicatedThreshold || canBroadcastBySize(j.right, conf)
+      })
       if (canBroadcast) {
         Some(BuildRight)
       } else {
@@ -582,6 +594,12 @@ trait JoinSelectionHelper extends Logging {
 
   def canPlanAsBroadcastHashJoin(join: Join, conf: SQLConf): Boolean =
     getBroadcastHashJoinBuildSide(join, conf).isDefined
+
+  private[optimizer] def canPlanAsBroadcastHashJoin(
+      join: Join,
+      conf: SQLConf,
+      allowSizeBasedBroadcast: => Boolean): Boolean =
+    getBroadcastHashJoinBuildSide(join, conf, allowSizeBasedBroadcast).isDefined
 
   def canPruneLeft(joinType: JoinType): Boolean = joinType match {
     case Inner | LeftSemi | RightOuter => true

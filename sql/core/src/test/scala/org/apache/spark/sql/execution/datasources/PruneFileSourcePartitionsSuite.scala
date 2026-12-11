@@ -23,11 +23,13 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.LeftSemi
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
+import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, FileScan}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, FileScan}
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.functions.broadcast
 import org.apache.spark.sql.internal.SQLConf
@@ -104,6 +106,32 @@ class PruneFileSourcePartitionsSuite extends PrunePartitionSuiteBase with Shared
         val df = spark.table("tbl")
         val qe = df.join(broadcast(df), "p").queryExecution
         qe.sparkPlan.collect { case j: BroadcastHashJoinExec => j } should have size 1
+      }
+    }
+  }
+
+  test("SPARK-62806: an unrelated V2 scan does not retry a V1 semi join") {
+    withSQLConf(
+      SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+      SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "true",
+      SQLConf.AUTO_SIZE_UPDATE_ENABLED.key -> "false",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10MB",
+      "spark.sql.catalog.v2" -> classOf[InMemoryTableCatalog].getName) {
+      withTable("dim", "v2.other") {
+        sql("CREATE TABLE dim (id BIGINT, p INT) USING parquet PARTITIONED BY (p)")
+        sql("INSERT INTO dim VALUES (1L, 1), (2L, 2)")
+        sql("CREATE TABLE v2.other (k BIGINT, total BIGINT)")
+        val semiJoin =
+          """SELECT g.k, g.total
+            |FROM (SELECT id % 2 AS k, count(*) AS total FROM range(8) GROUP BY id % 2) g
+            |LEFT SEMI JOIN (SELECT id FROM dim WHERE p = 1) d ON g.k = d.id""".stripMargin
+        val plan = sql(s"$semiJoin UNION ALL SELECT k, total FROM v2.other")
+          .queryExecution.optimizedPlan
+        assert(plan.exists(_.isInstanceOf[DataSourceV2ScanRelation]))
+        assert(plan.exists {
+          case Join(_: Aggregate, _, LeftSemi, _, _) => true
+          case _ => false
+        }, s"Expected the V1 semi join above the aggregate:\n$plan")
       }
     }
   }
