@@ -143,6 +143,24 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
     assert(featureStep.getAdditionalPodSystemProperties() === expectedSparkConf)
   }
 
+  test("SPARK-62853: spark.kubernetes.driverEnv.* with $(VAR) references come after " +
+      "the others") {
+    // Kubernetes expands $(VAR) only with the env vars defined earlier in the container.
+    val env = Map(
+      "REGION" -> "us-west-2",
+      "ZONE" -> "us-west-2a",
+      "LOCATION" -> "$(REGION)/$(ZONE)")
+    // The iteration order of SparkConf entries changes with their number.
+    Seq(0, 20, 50, 100).foreach { numExtraConfs =>
+      val sparkConf = new SparkConf(false).set(CONTAINER_IMAGE, "spark-driver:latest")
+      (0 until numExtraConfs).foreach(i => sparkConf.set(s"spark.test.conf$i", "value"))
+      val conf = KubernetesTestConf.createDriverConf(sparkConf = sparkConf, environment = env)
+      val pod = new BasicDriverFeatureStep(conf).configurePod(SparkPod.initialPod())
+      assert(pod.container.getEnv.asScala.map(_.getName).filter(env.contains).toSeq ===
+        Seq("REGION", "ZONE", "LOCATION"))
+    }
+  }
+
   test("Check driver pod respects kubernetes driver request cores") {
     val sparkConf = new SparkConf()
       .set(KUBERNETES_DRIVER_POD_NAME, "spark-driver-pod")
