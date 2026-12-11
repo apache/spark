@@ -2555,26 +2555,21 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
 
     def test_udf_transpile_string_repeat_count_outside_int32(self):
         # SPARK-62816: a count outside int32 returns "" when Python does (empty text or count <= 0),
-        # and a NULL text stays NULL.
+        # and a NULL text stays NULL, for a column count and for a literal count.
         S = StringType()
         mul = lambda a, b: a * b  # noqa: E731
+        mul_big = lambda s: s * 2147483648  # noqa: E731
+        mul_negative = lambda s: s * -2147483649  # noqa: E731
         rows = [("", 2**40), ("ab", -(2**40)), ("ab", 0), (None, 2**40)]
         self.assertEqual(
             self._vals(mul, S, "a string, b long", rows),
             ["", "", "", None],
         )
-
-    def test_udf_transpile_string_repeat_literal_outside_int32_falls_back(self):
-        # SPARK-62816: a literal count outside int32 is not transpiled, and Python returns "" for it.
-        S = StringType()
-        mul_big = lambda s: s * 2147483648  # noqa: E731
-        mul_negative = lambda s: s * -2147483649  # noqa: E731
-        with self.sql_conf(_TRANSPILE_ON):
-            for func, value in [(mul_big, ""), (mul_negative, "ab")]:
-                udf = UserDefinedFunction(func, S)
-                self.assertFalse(udf.transpiled, str(func))
-                df = self.spark.createDataFrame([(value,)], "s string")
-                self.assertEqual([r[0] for r in df.select(udf("s")).collect()], [""], str(func))
+        self.assertEqual(self._vals(mul_big, S, "s string", [("",), (None,)]), ["", None])
+        self.assertEqual(
+            self._vals(mul_negative, S, "s string", [("ab",), ("",), (None,)]),
+            ["", "", None],
+        )
 
     def test_udf_transpile_string_len(self):
         # SPARK-55214: Empty, ASCII, and concat inputs match Python.
