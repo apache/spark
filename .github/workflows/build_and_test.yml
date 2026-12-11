@@ -115,6 +115,7 @@ jobs:
           pandas=`./dev/is-changed.py -m $pyspark_pandas_modules`
           pyspark_periodic=`./dev/is-changed.py -m pyspark-periodic`
           pyspark_connect_old_client="$pyspark"
+          lint_python=`./dev/is-changed.py -m lint-python`
           if [[ "${{ github.repository }}" != 'apache/spark' ]]; then
             yarn=`./dev/is-changed.py -m yarn`
             kubernetes=`./dev/is-changed.py -m kubernetes`
@@ -174,7 +175,6 @@ jobs:
           fi
           build=`./dev/is-changed.py -m "core,unsafe,kvstore,avro,utils,utils-java,config,network-common,network-shuffle,repl,launcher,examples,sketch,variant,api,catalyst,hive-thriftserver,mllib-local,mllib,graphx,graph,streaming,sql-kafka-0-10,streaming-kafka-0-10,streaming-kinesis-asl,credential-aws,kubernetes,hadoop-cloud,spark-ganglia-lgpl,profiler,protobuf,yarn,connect,sql,hive,pipelines"`
           build_core_utils=`./dev/is-changed.py -m "core,unsafe,kvstore,utils,utils-java,config,network-common,network-shuffle,sketch,variant,launcher"`
-          lint_python=`./dev/is-changed.py -m lint-python`
           precondition="
             {
               \"build\": \"$build\",
@@ -855,7 +855,6 @@ jobs:
     # The callers that pass `jobs` without `lint-python`, e.g. scheduled builds, run these steps.
     - name: List Python packages
       if: fromJson(needs.precondition.outputs.required).lint-python != 'false'
-      shell: 'script -q -e -c "bash {0}"'
       run: |
         lsb_release -a
         python3.12 --version

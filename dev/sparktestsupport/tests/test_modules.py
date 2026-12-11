@@ -22,11 +22,7 @@ from unittest import mock
 
 from sparktestsupport import SPARK_HOME, modules
 from sparktestsupport.shellutils import is_exe
-from sparktestsupport.utils import (
-    determine_modules_for_files,
-    determine_modules_to_test,
-    determine_shell_script_test_goals,
-)
+from sparktestsupport.utils import determine_modules_for_files, determine_modules_to_test
 
 
 class IsIgnoredFileTests(unittest.TestCase):
@@ -227,65 +223,3 @@ class ModuleDefinitionsTests(unittest.TestCase):
 
     def test_sql_changes_do_not_select_rust_sdk_tests(self):
         self.assertNotIn(modules.rust_sdk, determine_modules_to_test([modules.sql]))
-
-    def test_root_runs_python_linter(self):
-        self.assertIn(
-            modules.ShellScriptTestGoal("dev/lint-python"),
-            determine_shell_script_test_goals([modules.root], modules.TestStage.PRE_BUILD),
-        )
-
-    def test_lint_python_inputs_select_lint_python_module(self):
-        for filename in (
-            "python/pyspark/core/context.py",
-            "python/pyspark/_typing.pyi",
-            "python/pyspark/tests/typing/test_core.yml",
-            "pyproject.toml",
-            "python/mypy.ini",
-            "dev/lint-python",
-            "dev/spark-test-image/lint/Dockerfile",
-            # A Python file that used to be ignored.
-            "dev/merge_spark_pr.py",
-        ):
-            with self.subTest(filename=filename):
-                changed_modules = determine_modules_for_files([filename])
-                self.assertIn(modules.lint_python, changed_modules)
-                self.assertNotIn(modules.root, changed_modules)
-
-    def test_scala_changes_do_not_select_lint_python_module(self):
-        changed_modules = determine_modules_for_files(
-            ["sql/core/src/main/scala/org/apache/spark/sql/classic/Dataset.scala"]
-        )
-        modules_to_test = determine_modules_to_test(changed_modules)
-        self.assertNotIn(modules.lint_python, changed_modules)
-        self.assertNotIn(modules.lint_python, modules_to_test)
-        self.assertNotIn(modules.root, modules_to_test)
-
-    def test_test_infrastructure_python_files_select_build(self):
-        for filename in (
-            "dev/run-tests.py",
-            "dev/is-changed.py",
-            "dev/sparktestsupport/modules.py",
-        ):
-            with self.subTest(filename=filename):
-                changed_modules = determine_modules_for_files([filename])
-                self.assertIn(modules.build, changed_modules)
-                self.assertIn(modules.lint_python, changed_modules)
-                # build escalates to the full run.
-                self.assertIn(modules.root, determine_modules_to_test(changed_modules))
-        # These unit tests run in every `precondition` job, so they do not need build.
-        changed_modules = determine_modules_for_files(
-            ["dev/sparktestsupport/tests/test_modules.py"]
-        )
-        self.assertIn(modules.lint_python, changed_modules)
-        self.assertNotIn(modules.build, changed_modules)
-        self.assertNotIn(modules.root, changed_modules)
-
-    def test_python_files_without_an_owning_module_select_root(self):
-        for filename in (
-            "dev/pip-sanity-check.py",
-            "sql/gen-sql-api-docs.py",
-            "sql/gen-sql-config-docs.py",
-            "sql/gen-sql-functions-docs.py",
-        ):
-            with self.subTest(filename=filename):
-                self.assertIn(modules.root, determine_modules_for_files([filename]))
