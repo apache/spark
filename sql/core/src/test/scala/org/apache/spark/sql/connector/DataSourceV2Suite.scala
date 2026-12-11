@@ -1556,8 +1556,13 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
   }
 
   gridTest("filters that the scan returns as one conjunction are not fully pushed")(
-      Seq("Catalyst", "V1", "V2")) { filterApi =>
-    withSQLConf(SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> "true") {
+      for {
+        filterApi <- Seq("Catalyst", "V1", "V2")
+        removeFilters <- Seq(true, false)
+      } yield (filterApi, removeFilters)) { case (filterApi, removeFilters) =>
+    // Whether Spark leaves filters out after the scan makes no difference here.
+    withSQLConf(
+        SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> removeFilters.toString) {
       // The scan evaluates no filter, and returns the filters of the query as one conjunction.
       val query = spark.read
         .format(classOf[ConjunctionReturningDataSourceV2].getName)
@@ -1945,6 +1950,49 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
       }
       assert(!execFilters.exists(containsFilter(_, "i > 2")),
         s"i > 2 should not be evaluated after the scan:\n${query.queryExecution.executedPlan}")
+    }
+  }
+
+  test("a conjunct of a post-scan filter that the scan also reports as inferred is not " +
+    "evaluated") {
+    // The source returns the query filters as one conjunction and reports i > 2 as inferred. It
+    // guarantees both filters.
+    def query: DataFrame = spark.read
+      .format(classOf[CatalystFilterDataSourceV2].getName)
+      .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+        CatalystFilterScanBuilder.REPEAT_PUSHED_GREATER_THAN)
+      .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "false")
+      .option(CatalystFilterScanBuilder.KEEP_RESIDUAL_FILTERS, "true")
+      .option(CatalystFilterScanBuilder.RESIDUAL_FILTERS_AS_CONJUNCTION, "true")
+      .load()
+      .filter($"i" > 2 && $"i" < 9)
+    def execFilters(df: DataFrame): Seq[CatalystExpression] = {
+      df.queryExecution.executedPlan.collect { case filter: FilterExec => filter.condition }
+    }
+
+    // Without constraint propagation, the plan filters only on the predicates of the query.
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      withSQLConf(SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> "true") {
+        val df = query
+        checkAnswer(df, (3 until 9).map(i => Row(i, -i)))
+        val scan = getScanRelation(df)
+        assert(scan.pushedFilters.isEmpty)
+        assert(scan.inferredFilters.size == 1 &&
+          containsFilter(scan.inferredFilters.head, "i > 2"))
+        val filters = execFilters(df)
+        assert(filters.size == 1 && containsFilter(filters.head, "i < 9") &&
+          !containsFilter(filters.head, "i > 2"),
+          s"only i < 9 should be evaluated after the scan:\n${df.queryExecution.executedPlan}")
+      }
+
+      withSQLConf(SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> "false") {
+        val df = query
+        checkAnswer(df, (3 until 9).map(i => Row(i, -i)))
+        val filters = execFilters(df)
+        assert(filters.exists(containsFilter(_, "i > 2")) &&
+          filters.exists(containsFilter(_, "i < 9")),
+          s"both filters should be evaluated after the scan:\n${df.queryExecution.executedPlan}")
+      }
     }
   }
 
@@ -2633,6 +2681,8 @@ class CatalystFilterScanBuilder(options: CaseInsensitiveStringMap) extends Simpl
     options.getBoolean(CatalystFilterScanBuilder.REPORT_COLUMN_STATS, false)
   private val keepResidualFilters =
     options.getBoolean(CatalystFilterScanBuilder.KEEP_RESIDUAL_FILTERS, false)
+  private val residualFiltersAsConjunction =
+    options.getBoolean(CatalystFilterScanBuilder.RESIDUAL_FILTERS_AS_CONJUNCTION, false)
   private var requiredSchema = TestingV2Source.schema
 
   override def readSchema(): StructType = requiredSchema
@@ -2647,7 +2697,13 @@ class CatalystFilterScanBuilder(options: CaseInsensitiveStringMap) extends Simpl
         s"Non-deterministic filters should not be pushed: ${filters.mkString(", ")}")
     }
     pushedCatalystFilters = filters
-    if (keepResidualFilters) filters else Nil
+    if (!keepResidualFilters) {
+      Nil
+    } else if (residualFiltersAsConjunction) {
+      filters.reduceOption(CatalystAnd).toSeq
+    } else {
+      filters
+    }
   }
 
   override def inferredFilters: Seq[CatalystExpression] = deriveInferred(pushedCatalystFilters)
@@ -2718,9 +2774,11 @@ object CatalystFilterScanBuilder {
   val REPORTED_ROW_COUNT: String = "reportedRowCount"
   val REPORT_COLUMN_STATS: String = "reportColumnStats"
   val KEEP_RESIDUAL_FILTERS: String = "keepResidualFilters"
+  val RESIDUAL_FILTERS_AS_CONJUNCTION: String = "residualFiltersAsConjunction"
   val NEGATE_I_TO_J: String = "negate-i-to-j"
   val CONSTANT_J_LT_100: String = "constant-j-lt-100"
   val REPEAT_PUSHED_FILTERS: String = "repeat-pushed-filters"
+  val REPEAT_PUSHED_GREATER_THAN: String = "repeat-pushed-greater-than"
 
   // Always reports the same inferred filter (j < 100), regardless of the pushed filters. Rows are
   // (i, j) with j = -i in [0, 9], so it drops nothing. Used to prove that inferred-filter
@@ -2760,7 +2818,9 @@ object CatalystFilterScanBuilder {
     Map(
       NEGATE_I_TO_J -> negateIToJ,
       CONSTANT_J_LT_100 -> constantJLt100,
-      REPEAT_PUSHED_FILTERS -> ((filters: Seq[CatalystExpression]) => filters))
+      REPEAT_PUSHED_FILTERS -> ((filters: Seq[CatalystExpression]) => filters),
+      REPEAT_PUSHED_GREATER_THAN -> ((filters: Seq[CatalystExpression]) =>
+        filters.filter(_.isInstanceOf[CatalystGreaterThan])))
 
   private[connector] def derivation(
       options: CaseInsensitiveStringMap): Seq[CatalystExpression] => Seq[CatalystExpression] = {
