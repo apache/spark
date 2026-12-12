@@ -99,6 +99,19 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
   }
 
+  test("SPARK-62839: old checkpoints ignore the key shift in the join state watermark") {
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK
+    val (_, offsets) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsets.metadataOpt.get
+    assert(!metadata.conf.contains(entry.key))
+    val restored = new SQLConf
+    restored.setConf(entry, false)
+    OffsetSeqMetadata.setSessionConf(metadata, restored)
+    assert(restored.getConf(entry))
+    assert(!spark.sessionState.conf.getConf(entry))
+    assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
+  }
+
   test("SPARK-62662: old checkpoints derive no join cutoff through unix time functions") {
     val entry = SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS
     val (_, offsets) = readFromResource("offset-log-version-2.1.0")
@@ -170,6 +183,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
     assert(metadata.conf.get(
       SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key).contains("false"))
+  }
+
+  test("SPARK-61988: old checkpoints keep evicting stream-stream join state by the event time") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-61988: new checkpoints evict stream-stream join state by the bounded column") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key).contains("false"))
   }
 
   test("SPARK-62246: old checkpoints keep both key columns of a DataFrame ASOF join") {

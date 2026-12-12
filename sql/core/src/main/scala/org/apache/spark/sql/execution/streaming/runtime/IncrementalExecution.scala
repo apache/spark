@@ -170,6 +170,11 @@ class IncrementalExecution(
         sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
       UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(optimized)
     }
+    // The join output watermark check always runs here, after the watermark direction check,
+    // once the confs of the checkpoint are restored, on the plan that eviction derives from.
+    if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(optimized)
+    }
     WidenStatefulOperatorAttributeNullability(optimized)
   }
 
@@ -629,11 +634,7 @@ class IncrementalExecution(
           stateWatermarkPredicates =
             StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
               j.left.output, j.right.output, j.leftKeys, j.rightKeys, j.condition.full,
-              iwEviction, prevBatchLateEventsWm, !allowMultipleStatefulOperators,
-              sparkSession.sessionState.conf.getConf(
-                SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT),
-              !sparkSession.sessionState.conf.getConf(
-                SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS))
+              iwEviction, prevBatchLateEventsWm, j.evictionRules)
         )
     }
   }
@@ -740,6 +741,14 @@ class IncrementalExecution(
 
     override def apply(plan: SparkPlan): SparkPlan = {
       val planWithStateOpId = plan transform composedRule
+      // Like the join output watermark check, this runs once the confs of the checkpoint are
+      // restored, on the joins with the eviction rules of this run.
+      if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
+        planWithStateOpId.foreach {
+          case j: StreamingSymmetricHashJoinExec => j.checkStateEviction()
+          case _ =>
+        }
+      }
       // Need to check before write to metadata because we need to detect add operator
       // Only check when streaming is restarting and is first batch
       if (isFirstBatch && currentBatchId != 0) {
