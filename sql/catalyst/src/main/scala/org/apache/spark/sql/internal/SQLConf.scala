@@ -3052,14 +3052,13 @@ object SQLConf {
   val V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED =
     buildConf("spark.sql.sources.v2.removeRedundantPostScanFilters.enabled")
       .internal()
-      .doc("When true, Spark does not evaluate after a Data Source V2 scan the filters that it " +
-        "adds back above the scan when the statistics of the scan do not reflect the filters " +
-        "that the scan already guarantees: the filters that were fully pushed down to it, and " +
-        "the ones that the data source inferred from the query filters. Spark adds them back " +
-        "so that statistics estimation accounts for them, and the logical plan keeps them. " +
-        "The removal is best effort: only a filter that still matches one of them is removed, " +
-        "so one that an optimizer rule rewrote after the pushdown is still evaluated. When " +
-        "false, Spark evaluates all of them after the scan.")
+      .doc("When true, Spark does not evaluate after a Data Source V2 scan the filters that " +
+        "were fully pushed down to the scan and that it adds back above the scan when the " +
+        "statistics of the scan do not reflect them. Spark adds them back so that statistics " +
+        "estimation accounts for them, and the logical plan keeps them. The removal is best " +
+        "effort: only a filter that still matches one of them is removed, so one that an " +
+        "optimizer rule rewrote after the pushdown is still evaluated. When false, Spark " +
+        "evaluates all of them after the scan.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
