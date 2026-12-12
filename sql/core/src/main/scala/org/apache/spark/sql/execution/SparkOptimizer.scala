@@ -141,6 +141,9 @@ class SparkOptimizer(
         ColumnPruning,
         LimitPushDown,
         PushPredicateThroughNonJoin,
+        // Deterministic predicates pushed below the UDF evaluation may have been the last
+        // references above it to some child columns; prune requiredChildOutput and its child again.
+        ColumnPruning,
         PushProjectionThroughLimitAndOffset,
         RemoveNoopOperators),
       // Join-condition UDF extraction can convert a join to a cartesian product. Keep this in a

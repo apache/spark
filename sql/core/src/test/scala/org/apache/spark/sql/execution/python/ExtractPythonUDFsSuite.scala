@@ -22,7 +22,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, EvalOnlyWhen, Expression, If, Literal, PythonUDF}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, ArrowEvalPython, BatchEvalPython, Limit, LocalLimit, LocalRelation, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, ArrowEvalPython, BaseEvalPython, BatchEvalPython, Limit, LocalLimit, LocalRelation, Project}
 import org.apache.spark.sql.execution.{FileSourceScanExec, LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
@@ -369,6 +369,15 @@ class ExtractPythonUDFsSuite extends SharedSparkSession {
           Seq(nodeName -> Seq("c")))
         assert(passThrough(df.where(udf(col("a"))).select(col("b"))) ==
           Seq(nodeName -> Seq("b")))
+        // Deterministic predicates pushed below the UDF evaluation do not keep their columns
+        // in requiredChildOutput or in the child output of the UDF evaluation.
+        val pushedFilter = df.where(udf(col("a")) && col("c") > 0.5).select(col("b"))
+        assert(passThrough(pushedFilter) == Seq(nodeName -> Seq("b")))
+        val pushedLogical = pushedFilter.queryExecution.optimizedPlan.collect {
+          case e: BaseEvalPython => e
+        }
+        assert(pushedLogical.length == 1)
+        assert(pushedLogical.head.child.output.map(_.name).toSet == Set("a", "b"))
         // Under an aggregate.
         assert(passThrough(df.groupBy(col("b")).agg(count(udf(col("a"))))) ==
           Seq(nodeName -> Seq("b")))
