@@ -57,6 +57,7 @@ import uuid
 from typing import Any, Dict, Iterator, Optional, TextIO
 
 from pyspark.errors import PySparkRuntimeError
+from pyspark.sql.connect.utils import remote_init_conf_from_env
 
 _SERVER_CLASS = "org.apache.spark.sql.connect.service.SparkConnectServer"
 # A fixed SPARK_IDENT_STRING keeps the spark-daemon.sh pid and log file names stable
@@ -117,12 +118,8 @@ def _port_open(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
-def _is_local_connect_server(pid: int) -> Optional[bool]:
-    """Whether ``pid`` is still the managed Connect server recorded in discovery.
-
-    Returns ``None`` when the process cannot be inspected, so callers do not discard the
-    discovery information needed to retry later.
-    """
+def _process_command(pid: int) -> Optional[str]:
+    """The command of ``pid``, an empty string if it is gone, or ``None`` if inspection fails."""
     try:
         result = subprocess.run(
             ["ps", "-ww", "-p", str(pid), "-o", "command="],
@@ -132,7 +129,19 @@ def _is_local_connect_server(pid: int) -> Optional[bool]:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    return result.returncode == 0 and _SERVER_CLASS in result.stdout
+    if result.returncode == 0:
+        return result.stdout
+    return None if _pid_alive(pid) else ""
+
+
+def _is_local_connect_server(pid: int) -> Optional[bool]:
+    """Whether ``pid`` is still the managed Connect server recorded in discovery.
+
+    Returns ``None`` when the process cannot be inspected, so callers do not discard the
+    discovery information needed to retry later.
+    """
+    command = _process_command(pid)
+    return None if command is None else _SERVER_CLASS in command
 
 
 def runtime_dir() -> str:
@@ -344,9 +353,7 @@ def startup_seed_conf(opts: Dict[str, Any]) -> Dict[str, Any]:
     """Compute startup confs using the same merge as the in-process server path, then strip
     the keys the launcher manages (see ``_strip_launcher_conf``).
     """
-    conf: Dict[str, Any] = {}
-    for i in range(int(os.environ.get("PYSPARK_REMOTE_INIT_CONF_LEN", "0"))):
-        conf = json.loads(os.environ["PYSPARK_REMOTE_INIT_CONF_{}".format(i)])
+    conf = remote_init_conf_from_env()
     conf.update(opts)
     return _strip_launcher_conf(conf)
 
@@ -359,7 +366,10 @@ class ServerLauncher:
     launch path without duplicating its process and readiness handling.
     """
 
+    _SCRIPT_TIMEOUT = 120
     _READY_TIMEOUT = 120
+    # The two phases have independent deadlines and run sequentially.
+    _MAX_STARTUP_SECONDS = _SCRIPT_TIMEOUT + _READY_TIMEOUT
 
     def __init__(
         self,
@@ -495,7 +505,7 @@ class ServerLauncher:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=self._SCRIPT_TIMEOUT,
         )
         if result.returncode != 0:
             stale_pid = self._discovery.daemon_pid()

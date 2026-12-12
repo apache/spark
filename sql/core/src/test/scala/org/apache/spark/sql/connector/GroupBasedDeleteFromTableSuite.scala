@@ -17,11 +17,13 @@
 
 package org.apache.spark.sql.connector
 
-import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.InSubquery
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.tags.DataSourceV2Test
 
+@DataSourceV2Test
 class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
 
   import testImplicits._
@@ -34,7 +36,10 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         |{ "pk": 4, "id": 4, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"DELETE FROM $tableNameAsString WHERE id IN (1, 100)")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE id IN (1, 100)"),
+      numDeletedRows = 1,
+      numCopiedRows = 2)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
@@ -47,7 +52,6 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
     checkLastWriteLog(
       writeWithMetadataLogEntry(metadata = Row("hr", 1), data = Row(3, 3, "hr")),
       writeWithMetadataLogEntry(metadata = Row("hr", 2), data = Row(4, 4, "hr")))
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 2)
   }
 
   test("SPARK-60667: delete with type coercion preserves metadata columns for " +
@@ -61,7 +65,10 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
 
     // the condition references a metadata column and needs type coercion (`id < 1.5`),
     // so the DELETE is resolved only in a later iteration of the analyzer
-    sql(s"DELETE FROM $tableNameAsString WHERE _partition = 'hr' AND id < 1.5")
+    validateDelete(
+      sql(s"DELETE FROM $tableNameAsString WHERE _partition = 'hr' AND id < 1.5"),
+      numDeletedRows = 1,
+      numCopiedRows = 2)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
@@ -74,7 +81,6 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
     checkLastWriteLog(
       writeWithMetadataLogEntry(metadata = Row("hr", 1), data = Row(3, 3, "hr")),
       writeWithMetadataLogEntry(metadata = Row("hr", 2), data = Row(4, 4, "hr")))
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 2)
   }
 
   test("delete with nondeterministic conditions") {
@@ -89,7 +95,9 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         sql(s"DELETE FROM $tableNameAsString WHERE id <= 1 AND rand() > 0.5")),
       condition = "INVALID_NON_DETERMINISTIC_EXPRESSIONS",
       parameters = Map(
-        "sqlExprs" -> "\"((id <= 1) AND (rand() > 0.5))\", \"((id <= 1) AND (rand() > 0.5))\""),
+        "sqlExprs" -> (
+          "\"((id <= 1) AND (rand() > 0.5))\", \"num_affected_rows\", " +
+            "\"((id <= 1) AND (rand() > 0.5))\"")),
       context = ExpectedContext(
         fragment = "DELETE FROM cat.ns1.test_table WHERE id <= 1 AND rand() > 0.5",
         start = 0,
@@ -104,17 +112,59 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         |{ "id": 3, "salary": 120, "dep": 'hr' }
         |""".stripMargin)
 
-    executeAndCheckScans(
+    val result = executeAndCheckScans(
       s"DELETE FROM $tableNameAsString WHERE salary IN (300, 400, 500)",
       primaryScanSchema = "id INT, salary INT, dep STRING, _partition STRING, index INT",
       groupFilterScanSchema = Some("salary INT, dep STRING"))
+    validateDelete(result, numDeletedRows = 1, numCopiedRows = 1)
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(2, 150, "software") :: Row(3, 120, "hr") :: Nil)
 
     checkReplacedPartitions(Seq("hr"))
-    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
+  }
+
+  test("SPARK-61480: delete with a CHAR column stored without padding") {
+    createTable("pk INT NOT NULL, c CHAR(3), dep STRING")
+    // read-side padding also covers values that are not padded in the storage
+    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+      append("pk INT NOT NULL, c STRING, dep STRING",
+        """{ "pk": 1, "c": "a", "dep": "hr" }
+          |{ "pk": 2, "c": "b", "dep": "software" }
+          |{ "pk": 3, "c": "x", "dep": "hr" }
+          |{ "pk": 4, "c": "y", "dep": "finance" }
+          |""".stripMargin)
+    }
+
+    // the runtime group filter must compare the padded values as the condition does
+    sql(s"DELETE FROM $tableNameAsString WHERE c IN ('a', 'b', 'c')")
+
+    checkAnswer(
+      sql(s"SELECT * FROM $tableNameAsString"),
+      Row(3, "x  ", "hr") :: Row(4, "y  ", "finance") :: Nil)
+    checkReplacedPartitions(Seq("hr", "software"))
+  }
+
+  test("SPARK-61480: delete with a CHAR partition column stored without padding") {
+    createTable("pk INT NOT NULL, dep CHAR(8)")
+    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+      append("pk INT NOT NULL, dep STRING",
+        """{ "pk": 1, "dep": "hr" }
+          |{ "pk": 2, "dep": "software" }
+          |{ "pk": 3, "dep": "hr" }
+          |{ "pk": 4, "dep": "finance" }
+          |""".stripMargin)
+    }
+
+    // a filter on the partition column that compares the stored values with the padded literals,
+    // in the group filter or in the scan, would skip the group of the rows to delete
+    sql(s"DELETE FROM $tableNameAsString WHERE dep IN ('hr', 'it')")
+
+    checkAnswer(
+      sql(s"SELECT * FROM $tableNameAsString"),
+      Row(2, "software") :: Row(4, "finance ") :: Nil)
+    checkReplacedPartitions(Seq("hr"))
   }
 
   test("delete with subqueries and runtime group filtering") {
@@ -132,7 +182,7 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
       val deletedDepDF = Seq(Some("software"), None).toDF()
       deletedDepDF.createOrReplaceTempView("deleted_dep")
 
-      executeAndCheckScans(
+      val result = executeAndCheckScans(
         s"""DELETE FROM $tableNameAsString
            |WHERE
            | id IN (SELECT * FROM deleted_id)
@@ -141,13 +191,13 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
            |""".stripMargin,
         primaryScanSchema = "id INT, salary INT, dep STRING, _partition STRING, index INT",
         groupFilterScanSchema = Some("id INT, dep STRING"))
+      validateDelete(result, numDeletedRows = 1, numCopiedRows = 1)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(1, 300, "hr") :: Row(3, 120, "hr") :: Row(4, 150, "software") :: Nil)
 
       checkReplacedPartitions(Seq("software"))
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
     }
   }
 
@@ -207,17 +257,17 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
       val deletedIdDF = Seq(Some(1), None).toDF()
       deletedIdDF.createOrReplaceTempView("deleted_id")
 
-      executeAndCheckScans(
+      val result = executeAndCheckScans(
         s"DELETE FROM $tableNameAsString WHERE id IN (SELECT * FROM deleted_id)",
         primaryScanSchema = "id INT, salary INT, dep STRING, _partition STRING, index INT",
         groupFilterScanSchema = Some("id INT, dep STRING"))
+      validateDelete(result, numDeletedRows = 1, numCopiedRows = 1)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Row(2, 150, "software") :: Row(3, 120, "hr") :: Nil)
 
       checkReplacedPartitions(Seq("hr"))
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
     }
   }
 
@@ -229,12 +279,14 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
           |{ "id": 3, "salary": 120, "dep": 'hr' }
           |""".stripMargin)
 
+      var result: DataFrame = null
       val (cond, groupFilterCond) = executeAndKeepConditions {
-        sql(
+        result = sql(
           s"""DELETE FROM $tableNameAsString
              |WHERE id IN (SELECT id FROM $tableNameAsString WHERE salary > 200)
              |""".stripMargin)
       }
+      validateDelete(result, numDeletedRows = 1, numCopiedRows = 1)
 
       cond match {
         case InSubquery(_, query) => assertNoScanPlanning(query.plan)
@@ -251,7 +303,6 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         Row(2, 150, "software") :: Row(3, 120, "hr") :: Nil)
 
       checkReplacedPartitions(Seq("hr"))
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 1)
     }
   }
 
@@ -263,12 +314,14 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
           |{ "id": 3, "salary": 120, "dep": 'hr' }
           |""".stripMargin)
 
+      var result: DataFrame = null
       val (cond, groupFilterCond) = executeAndKeepConditions {
-        sql(
+        result = sql(
           s"""DELETE FROM $tableNameAsString
              |WHERE id IN (SELECT id FROM $tableNameAsString WHERE salary > 200)
              |""".stripMargin)
       }
+      validateDelete(result, numDeletedRows = 1, numCopiedRows = 2)
 
       cond match {
         case InSubquery(_, query) => assertNoScanPlanning(query.plan)
@@ -282,7 +335,6 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         Row(2, 150, "software") :: Row(3, 120, "hr") :: Nil)
 
       checkReplacedPartitions(Seq("software", "hr"))
-      checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 2)
     }
   }
 }

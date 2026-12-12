@@ -22,6 +22,7 @@ import java.util.Properties
 import java.util.concurrent.{CountDownLatch, LinkedBlockingQueue, Semaphore, TimeoutException, TimeUnit}
 
 import scala.concurrent.{ExecutionContext, Future}
+import scala.jdk.CollectionConverters._
 import scala.language.reflectiveCalls
 import scala.reflect.ClassTag
 
@@ -44,6 +45,7 @@ import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
 import org.apache.spark.network.client.{RpcResponseCallback, TransportClient, TransportClientFactory}
 import org.apache.spark.network.shuffle.streaming.{DataMessage, ShuffleChecksum, StreamingShuffleMessage, StreamingShuffleMessageType, TerminationControlMessage}
+import org.apache.spark.network.ssl.SslSampleConfigs
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.MyRDD
 import org.apache.spark.serializer.JavaSerializerInstance
@@ -127,9 +129,18 @@ class StreamingShuffleSuite
       context: TaskContext,
       clientHandler: Option[StreamingShuffleClientHandler] = None,
       errorNotifier: ErrorNotifier = new ErrorNotifier())
-    extends StreamingShuffleReader[K, C](handle, context, clientHandler, errorNotifier)
+    extends StreamingShuffleReader[K, C](
+      handle, context, context.partitionId(), clientHandler, errorNotifier)
 
-  private class ShuffleGroup[T: ClassTag](sc: SparkContext, mappers: Int, reducers: Int) {
+  /**
+   * Writers and readers of one shuffle. Reader `i` reads reduce partition `i` from a task at
+   * partition `i + readerTaskPartitionOffset`.
+   */
+  private class ShuffleGroup[T: ClassTag](
+      sc: SparkContext,
+      mappers: Int,
+      reducers: Int,
+      readerTaskPartitionOffset: Int = 0) {
     assert(SparkEnv.get.pipelinedShuffleManager.isInstanceOf[StreamingShuffleManager])
     assert(SparkEnv.get.streamingShuffleOutputTracker.isDefined)
     SparkEnv.get.streamingShuffleOutputTracker.get
@@ -166,8 +177,8 @@ class StreamingShuffleSuite
       }
     }
     val readers: Array[StreamingShuffleReader[T, T]] = Array.tabulate(reducers) { i =>
-      val taskContext = createTaskContext(sc.conf, i)
-      new StreamingShuffleReader[T, T](handle, taskContext) {
+      val taskContext = createTaskContext(sc.conf, i + readerTaskPartitionOffset)
+      new StreamingShuffleReader[T, T](handle, taskContext, reducePartitionId = i) {
         override def read(): Iterator[Product2[T, T]] = {
 
           val it = super.read()
@@ -277,6 +288,22 @@ class StreamingShuffleSuite
 
       g.writers(1).write(Iterator((3, 3), (4, 4)))
       logInfo("Writer 2 done writing")
+
+      await(g.read(0)._2) should be(Set((2, 2), (4, 4)))
+      await(g.read(1)._2) should be(Set((1, 1), (3, 3)))
+    }
+  }
+
+  test("readers read their reduce partition when it differs from their task partition") {
+    // Models a Union stage whose first child has one partition: its shuffled child's reduce
+    // partitions 0 and 1 run as tasks 1 and 2. Connecting as task 2 would address a reader that the
+    // writers, which have one shard per reduce partition, do not have.
+    withSpark(new SparkContext("local", "StreamingShuffleSuite", sparkConf)) { sc =>
+      val g = new ShuffleGroup[Int](sc, 2, 2, readerTaskPartitionOffset = 1)
+      g.readers.map(_.context.partitionId()).toSeq should be(Seq(1, 2))
+
+      g.writers(0).write(Iterator((1, 1), (2, 2)))
+      g.writers(1).write(Iterator((3, 3), (4, 4)))
 
       await(g.read(0)._2) should be(Set((2, 2), (4, 4)))
       await(g.read(1)._2) should be(Set((1, 1), (3, 3)))
@@ -1369,6 +1396,30 @@ class StreamingShuffleSuite
             "TransportClientFactory EventLoopGroup was not shut down after read completed.")
         }
       }
+    }
+  }
+
+  test("SPARK-62761: writer and reader close their transport contexts when their tasks complete") {
+    def reloaderThreads(): Int = Thread.getAllStackTraces.keySet.asScala
+      .count(_.getName == "Truststore reloader thread")
+    val conf = sparkConf.clone
+      .set("spark.ssl.rpc.enabled", "true")
+      .set("spark.ssl.rpc.keyStore", SslSampleConfigs.keyStorePath)
+      .set("spark.ssl.rpc.keyStorePassword", "password")
+      .set("spark.ssl.rpc.keyPassword", "password")
+      .set("spark.ssl.rpc.trustStore", SslSampleConfigs.trustStorePath)
+      .set("spark.ssl.rpc.trustStorePassword", "password")
+      .set("spark.ssl.rpc.trustStoreReloadingEnabled", "true")
+    withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
+      val numThreads = reloaderThreads()
+      val g = new ShuffleGroup[Int](sc, 1, 1)
+      eventually(Timeout(30.seconds)) {
+        g.readers(0).clientMap.size should be(1)
+      }
+      reloaderThreads() should be(numThreads + 2)
+      g.readers(0).context.markTaskCompleted(None)
+      g.writers(0).context.markTaskCompleted(None)
+      reloaderThreads() should be(numThreads)
     }
   }
 

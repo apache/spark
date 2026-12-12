@@ -33,12 +33,15 @@ import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
 import org.apache.spark.sql.errors.DataTypeErrors.{toSQLConf, toSQLStmt}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.jdbc.JDBCOptions
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.util.Utils
 
+@DataSourceV2Test
 class JDBCTableCatalogSuite extends SharedSparkSession {
 
   val tempDir = Utils.createTempDir()
@@ -877,6 +880,49 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
     } finally {
       withConnection(
         _.prepareStatement("""DROP TABLE IF EXISTS "test"."char_tbl"""").executeUpdate())
+    }
+  }
+
+  test("a fresh read of a JDBC table cached as STRING restores its types only with scan reads") {
+    val table = "h2.test.cached_char"
+    withTable(table) {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        sql(s"CREATE TABLE $table (id INT, c CHAR(3), v VARCHAR(5))")
+        sql(s"INSERT INTO $table VALUES (1, 'a', 'b')")
+        val cached = spark.table(table).cache()
+        try {
+          assert(cached.schema("c").dataType === StringType)
+          checkAnswer(cached, Row(1, "a  ", "b"))
+          for (inScan <- Seq(false, true)) {
+            withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+                SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString) {
+              val fresh = sql(s"SELECT c, v FROM $table")
+              val relation = fresh.queryExecution.analyzed.collectFirst {
+                case r: DataSourceV2Relation => r
+              }.get
+              // Prove this read used the cached JDBC table, not a new H2 schema lookup.
+              assert(relation.table.columns().find(_.name() == "c").get.dataType() === StringType)
+              val declared = Seq(CharType(3), VarcharType(5))
+              val reader = if (inScan) declared else Seq(StringType, StringType)
+              assert(relation.output.filterNot(_.name == "id").map(_.dataType) === reader)
+              val output = fresh.queryExecution.optimizedPlan.collectFirst {
+                case r: DataSourceV2ScanRelation => r.output
+              }.get
+              assert(output.map(_.dataType) === reader)
+              // With the flag off, it is the check projection that exposes the declared types.
+              assert(fresh.schema.map(_.dataType) === declared)
+              checkAnswer(fresh, Row("a  ", "b"))
+            }
+          }
+        } finally {
+          cached.unpersist()
+        }
+      }
     }
   }
 

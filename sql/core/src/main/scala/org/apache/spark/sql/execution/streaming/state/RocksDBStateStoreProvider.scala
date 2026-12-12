@@ -173,7 +173,17 @@ private[sql] class RocksDBStateStoreProvider
     }
 
     Option(TaskContext.get()).foreach { ctxt =>
-      ctxt.addTaskCompletionListener[Unit](ctx => {
+      // Before it aborts or releases a store the task left in use, the listener closes the
+      // task's open scans and pooled iterators: the task's scan cleanup listener may have been
+      // registered during an earlier lease and, as listeners run in reverse order of
+      // registration, would run after this release. It does so only for such a store: a store
+      // the task committed, released or aborted gave up its lease earlier, and its scans close
+      // at task completion, or when the native db is closed. Uses `ctxt`, which the scans are
+      // keyed by: in a barrier task the listener's argument is the `TaskContextImpl` that `ctxt`
+      // wraps.
+      ctxt.addTaskCompletionListener[Unit](_ => Utils.tryWithSafeFinally {
+        if (state == UPDATING) rocksDB.closeScanIterators(ctxt)
+      } {
         try {
           if (state == UPDATING) {
             if (readOnly) {
@@ -598,6 +608,13 @@ private[sql] class RocksDBStateStoreProvider
 
     override def prefixScanWithMultiValues(
         prefixKey: UnsafeRow, colFamilyName: String): StateStoreIterator[UnsafeRowPair] = {
+      prefixScanWithMultiValues(prefixKey, colFamilyName, reuseIterator = false)
+    }
+
+    override def prefixScanWithMultiValues(
+        prefixKey: UnsafeRow,
+        colFamilyName: String,
+        reuseIterator: Boolean): StateStoreIterator[UnsafeRowPair] = {
       validateAndTransitionState(UPDATE)
       verifyColFamilyOperations("prefixScanWithMultiValues", colFamilyName)
 
@@ -610,7 +627,7 @@ private[sql] class RocksDBStateStoreProvider
           " which supports multiple values for a single key")
 
       val prefix = kvEncoder._1.encodePrefixKey(prefixKey)
-      val rocksDbIter = rocksDB.prefixScan(prefix, colFamilyName)
+      val rocksDbIter = rocksDB.prefixScan(prefix, colFamilyName, reuseIterator)
 
       val rowPair = new UnsafeRowPair()
       val iter = rocksDbIter.flatMap { kv =>
@@ -664,6 +681,14 @@ private[sql] class RocksDBStateStoreProvider
         startKey: Option[UnsafeRow],
         endKey: Option[UnsafeRow],
         colFamilyName: String): StateStoreIterator[UnsafeRowPair] = {
+      rangeScanWithMultiValues(startKey, endKey, colFamilyName, reuseIterator = false)
+    }
+
+    override def rangeScanWithMultiValues(
+        startKey: Option[UnsafeRow],
+        endKey: Option[UnsafeRow],
+        colFamilyName: String,
+        reuseIterator: Boolean): StateStoreIterator[UnsafeRowPair] = {
       validateAndTransitionState(UPDATE)
       verifyColFamilyOperations("rangeScanWithMultiValues", colFamilyName)
 
@@ -677,7 +702,8 @@ private[sql] class RocksDBStateStoreProvider
 
       val encodedStartKey = startKey.map(kvEncoder._1.encodeKey)
       val encodedEndKey = endKey.map(kvEncoder._1.encodeKey)
-      val rocksDbIter = rocksDB.rangeScan(encodedStartKey, encodedEndKey, colFamilyName)
+      val rocksDbIter =
+        rocksDB.rangeScan(encodedStartKey, encodedEndKey, colFamilyName, reuseIterator)
 
       val rowPair = new UnsafeRowPair()
       val iter = rocksDbIter.flatMap { kv =>
@@ -1141,7 +1167,8 @@ private[sql] class RocksDBStateStoreProvider
       op
     } catch {
       case NonFatal(ex) =>
-        logWarning(s"Ignoring error while performing $opName with exception=", ex)
+        logWarning(log"Ignoring error while performing ${MDC(OP_TYPE, opName)} " +
+          log"with exception=", ex)
     }
   }
 

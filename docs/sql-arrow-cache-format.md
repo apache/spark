@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Apache Arrow Cache Format
-displayTitle: Apache Arrow Cache Format
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

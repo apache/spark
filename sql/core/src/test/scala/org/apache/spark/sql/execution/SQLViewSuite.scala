@@ -25,9 +25,11 @@ import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Divide}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.trees.Origin
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.{ArrayType, CharType, LongType, StringType}
 
 class SimpleSQLViewSuite extends SQLViewSuite with SharedSparkSession
 
@@ -484,10 +486,15 @@ abstract class SQLViewSuite extends QueryTest {
 
   test("error handling: disallow IF NOT EXISTS for CREATE TEMPORARY VIEW") {
     withTempView("myabcdview") {
-      val e = intercept[ParseException] {
-        sql("CREATE TEMPORARY VIEW IF NOT EXISTS myabcdview AS SELECT * FROM jt")
-      }
-      assert(e.message.contains("It is not allowed to define a TEMPORARY view with IF NOT EXISTS"))
+      val sqlText = "CREATE TEMPORARY VIEW IF NOT EXISTS myabcdview AS SELECT * FROM jt"
+      checkError(
+        exception = intercept[ParseException] {
+          sql(sqlText)
+        },
+        condition = "INVALID_SQL_SYNTAX.CREATE_TEMP_VIEW_WITH_IF_NOT_EXISTS",
+        sqlState = "42000",
+        parameters = Map.empty,
+        context = ExpectedContext(fragment = sqlText, start = 0, stop = sqlText.length - 1))
     }
   }
 
@@ -952,6 +959,37 @@ abstract class SQLViewSuite extends QueryTest {
                 "choose a higher precision type of the field in the target object")
             )
           )
+        }
+      }
+    }
+  }
+
+  test("legacy KLL quantile nullability restores a persisted view") {
+    withView("v") {
+      val legacyKey = LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key
+      withSQLConf(USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false") {
+        withSQLConf(legacyKey -> "true") {
+          sql("""
+            |CREATE VIEW v WITH SCHEMA BINDING AS
+            |SELECT array(kll_sketch_get_quantile_bigint(kll_sketch_agg_bigint(id), 0.5D))
+            |  AS quantiles
+            |FROM range(1)
+            |""".stripMargin)
+        }
+
+        val catalog = spark.sessionState.catalog
+        val metadata = catalog.getTableMetadata(TableIdentifier("v"))
+        assert(metadata.schema("quantiles").dataType == ArrayType(LongType, containsNull = false))
+        // Views created before the flag existed have no saved value for it.
+        catalog.alterTable(metadata.copy(
+          properties = metadata.properties - (CatalogTable.VIEW_SQL_CONFIG_PREFIX + legacyKey)))
+
+        withSQLConf(legacyKey -> "false") {
+          val error = intercept[AnalysisException](sql("SELECT quantiles FROM v"))
+          assert(error.getCondition == "CANNOT_UP_CAST_DATATYPE")
+        }
+        withSQLConf(legacyKey -> "true") {
+          checkAnswer(sql("SELECT quantiles FROM v"), Row(Seq(0L)))
         }
       }
     }
@@ -1596,6 +1634,188 @@ abstract class SQLViewSuite extends QueryTest {
           } finally {
             sql("SET PATH = DEFAULT_PATH")
             sql("USE default")
+          }
+        }
+      }
+    }
+  }
+
+  private def viewQueryColumnNames(viewName: String): Seq[String] =
+    spark.sessionState.catalog.getTableMetadata(TableIdentifier(viewName)).viewQueryColumnNames
+
+  private def viewProperties(viewName: String): Map[String, String] =
+    spark.sessionState.catalog.getTableMetadata(TableIdentifier(viewName)).properties
+
+  private def viewQueryOutputPropertyKeys(viewName: String): Set[String] =
+    viewProperties(viewName).keySet.filter(_.startsWith(CatalogTable.VIEW_QUERY_OUTPUT_PREFIX))
+
+  // Stores query column names the way older versions did for EVOLUTION views.
+  private def setViewQueryColumnNames(viewName: String, names: String*): Unit = {
+    val cols = names.zipWithIndex.map { case (name, i) =>
+      s"'${CatalogTable.VIEW_QUERY_OUTPUT_COLUMN_NAME_PREFIX}$i' = '$name'"
+    }
+    sql(s"ALTER VIEW $viewName SET TBLPROPERTIES (" +
+      s"'${CatalogTable.VIEW_QUERY_OUTPUT_NUM_COLUMNS}' = '${names.length}', " +
+      s"${cols.mkString(", ")})")
+  }
+
+  test("schema sync of an EVOLUTION view removes stale query column names") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t (c1 INT, c2 INT) USING parquet")
+        sql("CREATE VIEW v WITH SCHEMA EVOLUTION AS SELECT * FROM t")
+        sql("ALTER VIEW v SET TBLPROPERTIES ('note' = 'kept')")
+        setViewQueryColumnNames("v", "c1", "c2")
+        assert(viewQueryOutputPropertyKeys("v").size == 3)
+        // Hive adds properties of its own, so compare the user property and view metadata only.
+        def keptProperties: Map[String, String] = viewProperties("v").filter { case (k, _) =>
+          k == "note" || (k.startsWith(CatalogTable.VIEW_PREFIX) &&
+            !k.startsWith(CatalogTable.VIEW_QUERY_OUTPUT_PREFIX))
+        }
+        val propsBefore = keptProperties
+
+        sql("DROP TABLE t")
+        sql("CREATE TABLE t (c2 INT, c1 INT) USING parquet")
+        sql("INSERT INTO t VALUES (20, 10)")
+        // The read syncs the view schema to the new column order.
+        checkAnswer(sql("SELECT c1, c2 FROM v"), Row(10, 20))
+        assert(viewQueryOutputPropertyKeys("v").isEmpty)
+        assert(keptProperties == propsBefore)
+
+        sql("ALTER VIEW v WITH SCHEMA BINDING")
+        checkAnswer(sql("SELECT c1, c2 FROM v"), Row(10, 20))
+      }
+    }
+  }
+
+  test("schema sync of an EVOLUTION view with a new column removes stale query column names") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t (c1 INT, c2 INT) USING parquet")
+        sql("CREATE VIEW v WITH SCHEMA EVOLUTION AS SELECT * FROM t")
+        setViewQueryColumnNames("v", "c1", "c2")
+
+        sql("DROP TABLE t")
+        sql("CREATE TABLE t (c1 INT, c2 INT, c3 INT) USING parquet")
+        sql("INSERT INTO t VALUES (10, 20, 30)")
+        // The read syncs the view schema to the new column count.
+        checkAnswer(sql("SELECT * FROM v"), Row(10, 20, 30))
+        assert(viewQueryOutputPropertyKeys("v").isEmpty)
+
+        sql("ALTER VIEW v WITH SCHEMA BINDING")
+        checkAnswer(sql("SELECT * FROM v"), Row(10, 20, 30))
+      }
+    }
+  }
+
+  test("reading an unchanged EVOLUTION view keeps its stored query column names") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t (c1 INT, c2 INT) USING parquet")
+        sql("INSERT INTO t VALUES (10, 20)")
+        sql("CREATE VIEW v WITH SCHEMA EVOLUTION AS SELECT * FROM t")
+        setViewQueryColumnNames("v", "c1", "c2")
+
+        // The schema did not change, so the read does not write the view.
+        checkAnswer(sql("SELECT c1, c2 FROM v"), Row(10, 20))
+        assert(viewQueryColumnNames("v") == Seq("c1", "c2"))
+      }
+    }
+  }
+
+  test("schema sync of a TYPE EVOLUTION view keeps its query column names") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t (c1 INT) USING parquet")
+        sql("CREATE VIEW v (a) WITH SCHEMA TYPE EVOLUTION AS SELECT * FROM t")
+        assert(viewQueryColumnNames("v") == Seq("c1"))
+
+        sql("DROP TABLE t")
+        sql("CREATE TABLE t (c1 BIGINT) USING parquet")
+        sql("INSERT INTO t VALUES (1)")
+        // The read syncs the view schema to the new type.
+        checkAnswer(sql("SELECT a FROM v"), Row(1L))
+        val meta = spark.sessionState.catalog.getTableMetadata(TableIdentifier("v"))
+        assert(meta.schema.fields.map(_.dataType).toSeq == Seq(LongType))
+        assert(meta.viewQueryColumnNames == Seq("c1"))
+      }
+    }
+  }
+
+  private val defaultCharVarcharConfs = Seq(
+    VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+    LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+    CHAR_AS_VARCHAR.key -> "false",
+    PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+    CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+    READ_SIDE_CHAR_PADDING.key -> "true")
+
+  test("SPARK-62670: TYPE EVOLUTION view takes the CHAR/VARCHAR type of its query") {
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      Seq(
+        "CHAR(5)" -> "CHAR(10)",
+        "CHAR(10)" -> "CHAR(5)",
+        "VARCHAR(3)" -> "VARCHAR(10)",
+        "CHAR(5)" -> "STRING",
+        "STRING" -> "CHAR(5)").foreach { case (oldType, newType) =>
+        withTable("t", "t2") {
+          withView("v") {
+            sql(s"CREATE TABLE t (c $oldType) USING parquet")
+            sql("CREATE VIEW v WITH SCHEMA TYPE EVOLUTION AS SELECT c FROM t")
+            sql("DROP TABLE t")
+            sql(s"CREATE TABLE t (c $newType) USING parquet")
+            sql("INSERT INTO t VALUES ('ab')")
+            val tableType = CharVarcharUtils.getRawType(spark.table("t").schema("c").metadata)
+            assert(CharVarcharUtils.getRawType(spark.table("v").schema("c").metadata) == tableType,
+              s"$oldType -> $newType")
+            checkAnswer(sql("SELECT c FROM v WHERE c = 'ab'"), spark.table("t"))
+            sql("CREATE TABLE t2 USING parquet AS SELECT c FROM v")
+            assert(CharVarcharUtils.getRawType(spark.table("t2").schema("c").metadata) == tableType,
+              s"CTAS: $oldType -> $newType")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62670: TYPE EVOLUTION view keeps its column comments with the CHAR/VARCHAR " +
+      "type of its query") {
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      withTable("t") {
+        withView("v1", "v2") {
+          sql("CREATE TABLE t (c CHAR(5)) USING parquet")
+          sql("CREATE VIEW v1 (k COMMENT 'kc') WITH SCHEMA TYPE EVOLUTION AS SELECT c FROM t")
+          // A view WITH SCHEMA EVOLUTION and a column list is created WITH SCHEMA TYPE EVOLUTION.
+          sql("CREATE VIEW v2 (k) WITH SCHEMA EVOLUTION AS SELECT c FROM t")
+          sql("DROP TABLE t")
+          sql("CREATE TABLE t (c CHAR(10)) USING parquet")
+          sql("INSERT INTO t VALUES ('ab')")
+          Seq("v1" -> Some("kc"), "v2" -> None).foreach { case (view, comment) =>
+            val field = spark.table(view).schema("k")
+            assert(CharVarcharUtils.getRawType(field.metadata) == Some(CharType(10)), view)
+            assert(field.getComment() == comment, view)
+            checkAnswer(sql(s"SELECT k FROM $view WHERE k = 'ab'"), spark.table("t"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62670: TYPE EVOLUTION view over a CHAR column that becomes STRING, with " +
+      "first-class CHAR/VARCHAR types") {
+    Seq(PRESERVE_CHAR_VARCHAR_TYPE_INFO, CHAR_VARCHAR_STANDARD_SEMANTICS).foreach { firstClass =>
+      withSQLConf(defaultCharVarcharConfs.toMap.updated(firstClass.key, "true").toSeq: _*) {
+        withTable("t") {
+          withView("v") {
+            sql("CREATE TABLE t (c CHAR(5)) USING parquet")
+            sql("CREATE VIEW v WITH SCHEMA TYPE EVOLUTION AS SELECT c FROM t")
+            sql("DROP TABLE t")
+            sql("CREATE TABLE t (c STRING) USING parquet")
+            sql("INSERT INTO t VALUES ('ab')")
+            val field = spark.table("v").schema("c")
+            assert(field.dataType == StringType, firstClass.key)
+            assert(CharVarcharUtils.getRawType(field.metadata).isEmpty, firstClass.key)
+            checkAnswer(sql("SELECT c FROM v WHERE c = 'ab'"), Row("ab"))
           }
         }
       }
