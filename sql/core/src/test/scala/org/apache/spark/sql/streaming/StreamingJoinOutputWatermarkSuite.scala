@@ -65,10 +65,13 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
   private val keyOnly = "leftKey = rightKey"
   private val oneSidedRange = "leftKey = rightKey AND rightTime <= leftTime + INTERVAL 10 SECONDS"
 
-  private def expectRejected(side: String): StreamAction = ExpectFailure[AnalysisException](
+  private def expectRejected(
+      side: String,
+      subClass: String = "NO_CUTOFF",
+      params: Map[String, String] = Map.empty): StreamAction = ExpectFailure[AnalysisException](
     e => checkError(e.asInstanceOf[AnalysisException],
-      condition = "STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.NO_CUTOFF",
-      sqlState = Some("0A000"), parameters = Map("side" -> side)),
+      condition = s"STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.$subClass",
+      sqlState = Some("0A000"), parameters = Map("side" -> side) ++ params),
     typeIsSuperClass = true)
 
   // Only the right input has no cutoff. A window on the left time, which the output watermark
@@ -422,6 +425,81 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
         AddData(leftInput, (2, 40L)), CheckNewAnswer(),
         MultiAddData(leftInput, (4, 100L))(rightInput, (4, 101L)), CheckNewAnswer(),
         AddData(rightInput, (9, 102L)), CheckNewAnswer((30L, 1L)))
+    }
+  }
+
+  // The join evicts the left input by expiry, so its state keeps rows of any leftTime.
+  private def countJoinedByExpiry(joinType: String = "inner")
+      : (MemoryStream[(Int, Long)], MemoryStream[(Int, Long)], DataFrame) = {
+    val (leftInput, left) = input("left")
+    val (rightInput, right) = input("right")
+    val result = left.withColumn("expiry", expr("leftTime + INTERVAL 10 MINUTES"))
+      .join(right, expr("leftKey = rightKey AND rightTime BETWEEN leftTime AND expiry"), joinType)
+      .groupBy(window($"leftTime", "10 seconds")).count()
+      .select($"window.start".cast("long"), $"count")
+    (leftInput, rightInput, result)
+  }
+
+  test("reject a join evicted by another column before a window aggregation") {
+    withJoinConf {
+      val (leftInput, _, result) = countJoinedByExpiry()
+      testStream(result)(AddData(leftInput, (1, 5L)),
+        expectRejected("left", "EVICTED_BY_ANOTHER_COLUMN", Map("column" -> "`expiry`")))
+    }
+  }
+
+  // The left input is bounded only through a DATE column cast to TIMESTAMP, which eviction does
+  // not accept, so the join keeps every left row.
+  test("reject a join bounded through a cast column before a window aggregation") {
+    withJoinConf {
+      val (leftInput, left) = input("left")
+      val (_, right) = input("right")
+      val result = left.withColumn("leftDate", expr("date_add(to_date(leftTime), 1)"))
+        .join(right, expr("leftKey = rightKey AND " +
+          "rightTime BETWEEN leftTime AND CAST(leftDate AS TIMESTAMP)"))
+        .groupBy(window($"leftTime", "10 seconds")).count()
+        .select($"window.start".cast("long"), $"count")
+      testStream(result)(AddData(leftInput, (1, 5L)), expectRejected("left"))
+    }
+  }
+
+  // An earlier version evicted the left input by leftTime and emitted its outer row at the
+  // watermark 390 s, which the aggregation counted. A restarted query keeps that eviction, because
+  // an aggregation follows the join, so the check does not flag the left input.
+  test("a join evicted by another column keeps the earlier eviction from an older checkpoint") {
+    withJoinConf {
+      withSQLConf(SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION.key -> "2") {
+        withTempDir { checkpoint =>
+          val (leftInput, rightInput, result) = countJoinedByExpiry("left_outer")
+          val start = StartStream(checkpointLocation = checkpoint.getCanonicalPath)
+          withSQLConf(SQLConf.UNSUPPORTED_OPERATION_CHECK_ENABLED.key -> "false") {
+            testStream(result)(start,
+              MultiAddData(leftInput, (1, 100L))(rightInput, (9, 100L)), CheckNewAnswer(),
+              StopStream)
+          }
+          removeLegacyConf(checkpoint)
+          removeLegacyConf(checkpoint, SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key)
+          val logAppender = new LogAppender("join output watermark")
+          withLogAppender(logAppender, level = Some(Level.WARN)) {
+            testStream(result)(start,
+              MultiAddData(leftInput, (8, 400L))(rightInput, (9, 400L)), CheckNewAnswer(),
+              AddData(rightInput, (9, 400L)), CheckNewAnswer((100L, 1L)),
+              AddData(rightInput, (1, 460L)), CheckNewAnswer())
+          }
+          assert(!logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+            "the state of the left input of a stream-stream join has no cutoff")))
+        }
+      }
+    }
+  }
+
+  test("a join evicted by another column before a window aggregation runs in the legacy mode") {
+    withJoinConf {
+      withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
+        val (leftInput, rightInput, result) = countJoinedByExpiry()
+        testStream(result)(
+          MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), CheckNewAnswer())
+      }
     }
   }
 
