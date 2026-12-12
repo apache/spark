@@ -564,9 +564,7 @@ class StreamingListenerTests(StreamingListenerTestsMixin, ReusedSQLTestCase):
         """
         trigger_start_event = QueryTriggerStartEvent.fromJson(json.loads(trigger_start_json))
         self.check_trigger_start_event(trigger_start_event)
-        self.assertEqual(
-            trigger_start_event.id, uuid.UUID("78923ec2-8f4d-4266-876e-1f50cf3c283b")
-        )
+        self.assertEqual(trigger_start_event.id, uuid.UUID("78923ec2-8f4d-4266-876e-1f50cf3c283b"))
         self.assertEqual(
             trigger_start_event.runId, uuid.UUID("55a95d45-e932-4e08-9caa-0a8ecd9391e8")
         )
