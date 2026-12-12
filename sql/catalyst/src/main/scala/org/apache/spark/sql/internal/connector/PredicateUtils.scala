@@ -59,8 +59,9 @@ private[sql] object PredicateUtils {
             DataTypeUtils.sameType(e.asInstanceOf[LiteralValue[_]].dataType, dataType))) {
             return None
           }
-          // Runtime IN values are stored keys, not SQL assignments. Converting a raw 'hr'
-          // through CharType(3) would send 'hr ' to the connector and prune the matching group.
+          // Keep the values the runtime subquery produced: stored keys for a row-level group
+          // filter, evaluated join keys for dynamic partition pruning. Padding 'hr' again as
+          // CHAR(3) would drop a matching 'hr' partition when filtering a bare scan column.
           val externalType = if (isRuntime && CharVarcharUtils.hasCharVarchar(dataType)) {
             // An untyped V1 IN cannot compare raw keys using a non-binary collation.
             if (SchemaUtils.hasNonUTF8BinaryCollation(dataType)) return None
