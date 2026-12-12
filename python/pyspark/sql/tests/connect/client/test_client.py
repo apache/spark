@@ -17,6 +17,7 @@
 
 import contextlib
 import functools
+import gc
 import importlib
 import inspect
 import logging
@@ -30,8 +31,10 @@ import types
 import unittest
 import uuid
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional, Union
 from unittest import mock
+from unittest.mock import patch
 
 from pyspark.testing.connectutils import connect_requirement_message, should_test_connect
 from pyspark.testing.utils import eventually
@@ -1587,6 +1590,128 @@ class SparkConnectClientReattachTestCase(unittest.TestCase):
             execute_ops=ResponseGenerator(execute) if execute is not None else None,
             attach_ops=ResponseGenerator(attach) if attach is not None else None,
         )
+
+    def test_release_does_not_collect_cycles_inside_rpc(self):
+        def check_release(release_all):
+            finalized_during_rpc = []
+            inside_rpc = False
+
+            class CyclicResource:
+                def __init__(self):
+                    self.cycle = self
+
+                def __del__(self):
+                    finalized_during_rpc.append(inside_rpc)
+
+            def release(*args, **kwargs):
+                nonlocal inside_rpc
+                inside_rpc = True
+                original_threshold = gc.get_threshold()
+                try:
+                    # Allocations in a blocking RPC can run unrelated finalizers.
+                    # Keep allocating until the resource is collected, or until the
+                    # protected call has performed enough allocations to trigger GC.
+                    resource = CyclicResource()
+                    del resource
+                    gc.set_threshold(1, 1, 1)
+                    for _ in range(100):
+                        cycle = []
+                        cycle.append(cycle)
+                finally:
+                    gc.set_threshold(*original_threshold)
+                    inside_rpc = False
+
+            gc.collect()
+            stub = self._stub_with([self.response])
+            stub.ReleaseExecute = release
+            iterator = ExecutePlanResponseReattachableIterator(
+                self.request, stub, self.retrying, []
+            )
+            with (
+                ThreadPoolExecutor(max_workers=1) as pool,
+                patch.object(
+                    ExecutePlanResponseReattachableIterator,
+                    "_release_thread_pool_instance",
+                    pool,
+                ),
+            ):
+                if release_all:
+                    iterator._release_all()
+                else:
+                    iterator._release_until("1")
+                self.assertTrue(pool.submit(gc.isenabled).result(timeout=10))
+            gc.collect()
+            self.assertTrue(finalized_during_rpc)
+            self.assertFalse(any(finalized_during_rpc))
+
+        for release_all in [False, True]:
+            with self.subTest(release_all=release_all):
+                check_release(release_all)
+
+    def test_overlapping_release_keeps_gc_disabled(self):
+        def check_release(release_all):
+            first_entered = threading.Event()
+            second_entered = threading.Event()
+            finish_first = threading.Event()
+            finish_second = threading.Event()
+            observed = []
+
+            def release_first(*args, **kwargs):
+                first_entered.set()
+                if not finish_first.wait(10):
+                    raise TimeoutError("First release was not unblocked")
+
+            def release_second(*args, **kwargs):
+                second_entered.set()
+                if not finish_second.wait(10):
+                    raise TimeoutError("Second release was not unblocked")
+                observed.append(gc.isenabled())
+
+            first_stub = self._stub_with([self.response])
+            first_stub.ReleaseExecute = release_first
+            second_stub = self._stub_with([self.response])
+            second_stub.ReleaseExecute = release_second
+            first = ExecutePlanResponseReattachableIterator(
+                self.request, first_stub, self.retrying, []
+            )
+            second = ExecutePlanResponseReattachableIterator(
+                proto.ExecutePlanRequest(), second_stub, self.retrying, []
+            )
+            with (
+                ThreadPoolExecutor(max_workers=2) as pool,
+                patch.object(
+                    ExecutePlanResponseReattachableIterator,
+                    "_release_thread_pool_instance",
+                    pool,
+                ),
+            ):
+                try:
+                    if release_all:
+                        first._release_all()
+                    else:
+                        first._release_until("1")
+                    first_futures = list(first.release_futures)
+                    self.assertTrue(first_entered.wait(10))
+                    if release_all:
+                        second._release_all()
+                    else:
+                        second._release_until("1")
+                    self.assertTrue(second_entered.wait(10))
+                    finish_first.set()
+                    for future in first_futures:
+                        future.result(timeout=10)
+                    # The first callback has exited its GC scope while the
+                    # second callback remains inside the RPC.
+                    finish_second.set()
+                finally:
+                    finish_first.set()
+                    finish_second.set()
+            self.assertEqual(observed, [False])
+            self.assertTrue(gc.isenabled())
+
+        for release_all in [False, True]:
+            with self.subTest(release_all=release_all):
+                check_release(release_all)
 
     def test_basic_flow(self):
         stub = self._stub_with([self.response, self.finished])
