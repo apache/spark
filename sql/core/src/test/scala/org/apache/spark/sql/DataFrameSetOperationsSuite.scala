@@ -25,7 +25,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.optimizer.RemoveNoopUnion
-import org.apache.spark.sql.catalyst.plans.logical.Union
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Union}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, KeyedPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning}
 import org.apache.spark.sql.connector.catalog.InMemoryCatalog
 import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan, UnionExec}
@@ -470,6 +470,100 @@ class DataFrameSetOperationsSuite extends SharedSparkSession with AdaptiveSparkP
           start = 0,
           stop = 23)
       )
+    }
+  }
+
+  test("UNION of disjoint DISTINCT and GROUP BY branches skips global deduplication") {
+    withTempView("orders") {
+      sql("SELECT nullif(id % 2, 0) AS order_id FROM range(4)").createOrReplaceTempView("orders")
+      val distinctUS = "SELECT DISTINCT order_id, 'US' AS region FROM orders"
+      val distinctEU = "SELECT DISTINCT order_id, 'EU' AS label FROM orders"
+      val distinctAP = "SELECT DISTINCT order_id, 'AP' AS region FROM orders"
+      val groupUS = "SELECT order_id, 'US' AS region, count(*) AS n FROM orders GROUP BY order_id"
+      val groupEU = "SELECT order_id, 'EU' AS label, count(*) AS n FROM orders GROUP BY order_id"
+
+      def shufflesAboveUnion(df: DataFrame): Seq[ShuffleExchangeExec] = {
+        collect(df.queryExecution.executedPlan) {
+          case s: ShuffleExchangeExec if find(s.child)(_.isInstanceOf[UnionExec]).isDefined => s
+        }
+      }
+
+      def checkUnion(branches: Seq[String], expected: Seq[Row]): Unit = {
+        val query = branches.mkString(" UNION ")
+        val result = sql(query)
+        val plan = result.queryExecution.optimizedPlan
+        assert(plan.isInstanceOf[Union], plan)
+        assert(plan.children.size == branches.size, plan)
+        assert(plan.children.forall(_.isInstanceOf[Aggregate]), plan)
+        val unionAll = sql(branches.mkString(" UNION ALL "))
+        assert(plan.sameResult(unionAll.queryExecution.optimizedPlan))
+        checkAnswer(result, expected)
+        assert(shufflesAboveUnion(result).isEmpty)
+        withSQLConf(SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "false") {
+          assert(shufflesAboveUnion(sql(query)).size == 1)
+        }
+      }
+
+      val distinctRows = Seq(Row(null, "US"), Row(1L, "US"), Row(null, "EU"), Row(1L, "EU"))
+      checkUnion(Seq(distinctUS, distinctEU), distinctRows)
+      checkUnion(Seq(distinctUS, distinctEU, distinctAP),
+        distinctRows ++ Seq(Row(null, "AP"), Row(1L, "AP")))
+      checkUnion(Seq(groupUS, groupEU),
+        Seq(Row(null, "US", 2L), Row(1L, "US", 2L), Row(null, "EU", 2L), Row(1L, "EU", 2L)))
+    }
+  }
+
+  test("UNION keeps global deduplication when branch outputs can repeat") {
+    def checkDedup(query: String, expected: Seq[Row]): Unit = {
+      val result = sql(query)
+      val plan = result.queryExecution.optimizedPlan
+      assert(plan.exists {
+        case Aggregate(_, _, _: Union, _) => true
+        case _ => false
+      }, plan)
+      checkAnswer(result, expected)
+    }
+
+    // Both branches contain order 1, and no output column distinguishes its source.
+    checkDedup(
+      "SELECT DISTINCT id FROM range(2) UNION SELECT DISTINCT id FROM range(1, 3)",
+      Seq(Row(0L), Row(1L), Row(2L)))
+    // Two groups in the US branch have the same count once the grouping key is projected away.
+    checkDedup(
+      """SELECT 'US', count(*) FROM range(4) GROUP BY (id % 2)
+        |UNION SELECT 'EU', count(*) FROM range(3) GROUP BY (id % 2)""".stripMargin,
+      Seq(Row("US", 2L), Row("EU", 1L), Row("EU", 2L)))
+    // The tags coincide after UNION coerces the integer to a string.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      checkDedup(
+        """SELECT DISTINCT id, 1 FROM range(2)
+          |UNION SELECT DISTINCT id, '1' FROM range(1, 3)""".stripMargin,
+        Seq(Row(0L, "1"), Row(1L, "1"), Row(2L, "1")))
+    }
+    // Byte-distinct spellings compare equal under a case-insensitive collation.
+    val collated = sql(
+      """SELECT DISTINCT id, 'US' COLLATE UTF8_LCASE AS tag FROM range(2)
+        |UNION SELECT DISTINCT id, 'us' COLLATE UTF8_LCASE AS tag FROM range(1, 3)""".stripMargin)
+    checkAnswer(collated.selectExpr("id", "lower(tag)"),
+      Seq(Row(0L, "us"), Row(1L, "us"), Row(2L, "us")))
+    // The second and third branches both produce (1, 'EU').
+    checkDedup(
+      """SELECT DISTINCT id, 'US' FROM range(1)
+        |UNION SELECT DISTINCT id, 'EU' FROM range(2)
+        |UNION SELECT DISTINCT id, 'EU' FROM range(1, 3)""".stripMargin,
+      Seq(Row(0L, "US"), Row(0L, "EU"), Row(1L, "EU"), Row(2L, "EU")))
+  }
+
+  test("UNION preserves floating-point grouping key normalization") {
+    for ((value, expected) <- Seq(
+        "first(-cast(id AS DOUBLE))" -> "0.0",
+        "array(first(-cast(id AS FLOAT)))" -> "[0.0]")) {
+      val result = sql(
+        s"""SELECT id, 'US' AS region, $value AS v FROM range(1) GROUP BY id
+           |UNION SELECT id, 'EU' AS region, $value AS v FROM range(1) GROUP BY id""".stripMargin)
+      assert(result.queryExecution.optimizedPlan.isInstanceOf[Aggregate])
+      checkAnswer(result.selectExpr("region", "cast(v as string)"),
+        Seq(Row("US", expected), Row("EU", expected)))
     }
   }
 
