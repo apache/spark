@@ -7648,6 +7648,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val NESTED_COLUMN_ALIASING_NULL_CHECKS =
+    buildConf("spark.sql.optimizer.nestedColumnAliasing.nullChecks.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("When true, nested column aliasing also aliases `s IS NULL` for a struct `s` whose " +
+        "fields it aliases, such as the NULL guard of a struct rebuilt by SELECT * EXCEPT, so " +
+        "that the operators below read only the fields in use. A streaming query keeps the " +
+        "value recorded in its checkpoint, and one restarted from a checkpoint without it uses " +
+        "false, since the change can alter the rows that a stateful operator stores.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(true)
+
   val DECORRELATE_INNER_QUERY_ENABLED =
     buildConf("spark.sql.optimizer.decorrelateInnerQuery.enabled")
       .internal()

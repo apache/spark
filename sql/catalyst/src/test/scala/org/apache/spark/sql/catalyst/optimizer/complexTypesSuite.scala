@@ -834,4 +834,18 @@ class ComplexTypesSuite extends PlanTest with ExpressionEvalHelper {
 
     checkRule(query, expected)
   }
+
+  test("SPARK-62638: read fields through the NULL guard of a rebuilt struct") {
+    val structRelation = LocalRelation($"s".struct($"x".int, $"y".int, $"z".int))
+    val s = structRelation.output.head
+    val x = GetStructField(s, 0, Some("x"))
+    val y = GetStructField(s, 1, Some("y"))
+    // The struct that SELECT * EXCEPT (s.z) rebuilds.
+    val rebuilt = CreateNamedStruct(Seq(Literal("x"), x, Literal("y"), y))
+    val query = structRelation
+      .select(If(IsNull(s), Literal(null, rebuilt.dataType), rebuilt).as("s"))
+      .select($"s".getField("x").as("x"), $"s".getField("y").as("y"))
+
+    checkRule(query, structRelation.select(x.as("x"), y.as("y")))
+  }
 }

@@ -26,7 +26,8 @@ import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLite
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
-import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StructType}
 
 
 class SimplifyConditionalSuite extends PlanTest with ExpressionEvalHelper {
@@ -323,5 +324,40 @@ class SimplifyConditionalSuite extends PlanTest with ExpressionEvalHelper {
       CaseWhen((GreaterThan($"a", 1), Literal.create(1, IntegerType)) :: Nil,
         Some(Literal.create(null, IntegerType))),
       CaseWhen((GreaterThan($"a", 1), Literal.create(1, IntegerType)) :: Nil))
+  }
+
+  test("SPARK-62638: drop a NULL guard when the guarded value is NULL for a NULL input") {
+    val structRelation = LocalRelation(
+      $"s".struct($"x".int, $"y".int, $"n".struct($"z".int)), $"a".int)
+    val Seq(s, a) = structRelation.output
+    val x = GetStructField(s, 0, Some("x"))
+    val n = GetStructField(s, 2, Some("n"))
+
+    def guarded(e: Expression): Expression = If(IsNull(s), Literal(null, e.dataType), e)
+    def optimize(e: Expression): LogicalPlan =
+      Optimize.execute(Project(Alias(e, "out")() :: Nil, structRelation).analyze)
+    def assertGuardDropped(e: Expression): Unit =
+      comparePlans(optimize(guarded(e)), Project(Alias(e, "out")() :: Nil, structRelation).analyze)
+    def assertGuardKept(e: Expression): Unit =
+      comparePlans(optimize(guarded(e)),
+        Project(Alias(guarded(e), "out")() :: Nil, structRelation).analyze)
+
+    assertGuardDropped(x)
+    assertGuardDropped(GreaterThan(x, Literal(1)))
+    // A nested guard returns NULL without evaluating the struct it guards.
+    assertGuardDropped(If(IsNull(n), Literal(null, new StructType().add("z", IntegerType)),
+      CreateNamedStruct(Seq(Literal("z"), GetStructField(n, 0, Some("z"))))))
+
+    // ANSI addition can overflow, so it must not run on the rows the guard skipped.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      assertGuardDropped(Add(x, Literal(1)))
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      assertGuardKept(Add(x, Literal(1)))
+    }
+    // Not NULL for a NULL input.
+    assertGuardKept(a)
+    assertGuardKept(LessThan(x, a))
+    assertGuardKept(Coalesce(Seq(x, Literal(1))))
   }
 }

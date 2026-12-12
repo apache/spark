@@ -24,10 +24,11 @@ import org.apache.spark.sql.catalyst.analysis.{SimpleAnalyzer, UnresolvedExtract
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.plans.Cross
+import org.apache.spark.sql.catalyst.plans.{Cross, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.{ArrayType, FileType, IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{ArrayType, BooleanType, FileType, IntegerType, StringType, StructField, StructType}
 
 class NestedColumnAliasingSuite extends SchemaPruningTest {
 
@@ -602,6 +603,36 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
       .analyze
     val optimized3 = Optimize.execute(query3)
     comparePlans(optimized3, query3)
+  }
+
+  test("SPARK-62638: alias the NULL check of a struct along with its fields through Join") {
+    val department = LocalRelation($"depID".int)
+    val nameAttr = contact.output(1)
+    val first = GetStructField(nameAttr, 0, Some("first"))
+    val last = GetStructField(nameAttr, 2, Some("last"))
+    // The struct that SELECT * EXCEPT (name.middle) rebuilds.
+    val rebuilt = CreateNamedStruct(Seq(Literal("first"), first, Literal("last"), last))
+    val query = contact.join(department, LeftOuter, Some($"id" === $"depID"))
+      .select(If(IsNull(nameAttr), Literal(null, rebuilt.dataType), rebuilt).as("name"))
+      .analyze
+
+    val optimized = Optimize.execute(query)
+    val aliases = collectGeneratedAliases(optimized)
+    // NULL exactly when `name` is, also in the rows that the outer join pads with NULL.
+    val present = If(IsNull(nameAttr), Literal(null, BooleanType), Literal.TrueLiteral)
+    val expected = contact
+      .select($"id", first.as(aliases(0)), last.as(aliases(1)), present.as("_present_name"))
+      .join(department, LeftOuter, Some($"id" === $"depID"))
+      .select(If(IsNull($"_present_name"),
+        Literal(null, rebuilt.dataType),
+        CreateNamedStruct(Seq(
+          Literal("first"), $"${aliases(0)}", Literal("last"), $"${aliases(1)}"))).as("name"))
+      .analyze
+    comparePlans(optimized, expected)
+
+    withSQLConf(SQLConf.NESTED_COLUMN_ALIASING_NULL_CHECKS.key -> "false") {
+      assert(collectGeneratedAliases(Optimize.execute(query)).isEmpty)
+    }
   }
 
   test("Nested field pruning for Aggregate") {

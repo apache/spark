@@ -1964,7 +1964,9 @@ object CollapseProject extends Rule[LogicalPlan] with AliasHelper {
     // avoid perf regression. As an example:
     //   Project(s.a, s.b, Project(create_struct(a, b, c) as s, child))
     // We should collapse these two projects and eventually get Project(a, b, child)
-    case e @ (_: CreateNamedStruct | _: UpdateFields | _: CreateMap | _: CreateArray) =>
+    // The same holds for a struct under a NULL guard, such as the one SELECT * EXCEPT rebuilds.
+    case e @ (_: CreateNamedStruct | _: UpdateFields | _: CreateMap | _: CreateArray |
+        If(IsNull(_), Literal(null, _), _: CreateNamedStruct)) =>
       // We can inline the collection creation producer if at most one of its access
       // is non-cheap. Cheap access here means the access can be optimized by
       // `SimplifyExtractValueOps` and become a cheap expression. For example,

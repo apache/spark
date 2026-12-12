@@ -24,7 +24,7 @@ import org.scalactic.Equality
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.SchemaPruningTest
-import org.apache.spark.sql.catalyst.expressions.Concat
+import org.apache.spark.sql.catalyst.expressions.{Concat, If}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.Expand
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -268,6 +268,25 @@ abstract class SchemaPruningSuite
     checkScan(query, "struct<name:struct<first:string>,address:string>")
     checkAnswer(query.orderBy("id"),
       Row("Jane", true) :: Row("John", true) :: Row("Janet", true) :: Row("Jim", true) :: Nil)
+  }
+
+  testSchemaPruning("SPARK-62638: select fields of a struct rebuilt by SELECT * EXCEPT") {
+    // Reading fields drops the NULL guards on the rebuilt structs, so the projects collapse
+    // and the filter can be pushed down.
+    def assertNoGuard(df: DataFrame): Unit = assert(!df.queryExecution.optimizedPlan.exists(
+      _.expressions.exists(_.exists(_.isInstanceOf[If]))))
+
+    val rebuilt = "(select * except (employer.company.address) from contacts)"
+    val query1 = sql(s"select id, employer.id, employer.company.name from $rebuilt")
+    assertNoGuard(query1)
+    checkScan(query1, "struct<id:int,employer:struct<id:int,company:struct<name:string>>>")
+    checkAnswer(query1.orderBy("id"),
+      Row(0, 0, "abc") :: Row(1, 1, null) :: Row(2, null, null) :: Row(3, null, null) :: Nil)
+
+    val query2 = sql(s"select id from $rebuilt where employer.id = 0")
+    assertNoGuard(query2)
+    checkScan(query2, "struct<id:int,employer:struct<id:int>>")
+    checkAnswer(query2, Row(0) :: Nil)
   }
 
   testSchemaPruning("select a single complex field array and in clause") {
@@ -830,6 +849,18 @@ abstract class SchemaPruningSuite
       Row("Jane", "abc") ::
         Row("John", null) ::
         Row(null, null) :: Nil)
+  }
+
+  testSchemaPruning("SPARK-62638: select a struct rebuilt by SELECT * EXCEPT after outer join") {
+    // The join reads only the kept fields of `name`, and `name` stays NULL for the department
+    // without a contact.
+    val query = sql("select contactId, name from (select * except (contacts.name.middle) " +
+      "from departments left outer join contacts on departments.contactId = contacts.id)")
+    checkScan(query,
+      "struct<contactId:int>",
+      "struct<id:int,name:struct<first:string,last:string>>")
+    checkAnswer(query,
+      Row(0, Row("Jane", "Doe")) :: Row(1, Row("John", "Doe")) :: Row(4, null) :: Nil)
   }
 
   testSchemaPruning("select nested field in aggregation function of Aggregate") {
