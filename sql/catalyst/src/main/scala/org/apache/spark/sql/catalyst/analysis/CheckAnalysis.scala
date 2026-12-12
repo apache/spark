@@ -506,10 +506,12 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       // resolves in a later batch leaves the node here with unresolved PARTITION BY, ORDER BY or
       // FILL columns that the input has, and GAP FILL is not supported. Such a column that the
       // input does not have is then reported as unresolved. Over an input that resolved in time,
-      // every clause error goes on to the checks below, which report the first one in the field
-      // order of UnresolvedGapFill: PARTITION BY, ORDER BY, BIN WIDTH, ALIGN TO, the range
-      // bounds, FILL, then MAX GAP, whatever order the query writes ALIGN TO, RANGE, FILL and
-      // MAX GAP in.
+      // every clause error goes on to the checks below. Each of their two passes reports the first
+      // error it finds in the field order of UnresolvedGapFill: PARTITION BY, ORDER BY,
+      // BIN WIDTH, ALIGN TO, the range bounds, FILL, then MAX GAP, whatever order the query
+      // writes ALIGN TO, RANGE, FILL and MAX GAP in. So an error of the first pass, such as
+      // UNRESOLVED_MAP_KEY, comes before an error of the second, such as UNRESOLVED_COLUMN, even
+      // when the second is in an earlier clause.
       case g: UnresolvedGapFill if g.childrenResolved && unresolvedClauseColumns(g).exists(
           a => g.child.resolve(a.nameParts, g.conf.resolver).isDefined) =>
         unresolvedClauseColumns(g).find { a =>

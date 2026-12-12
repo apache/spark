@@ -1714,7 +1714,8 @@ object ColumnPruning extends Rule[LogicalPlan] {
     // FoldablePropagation frees a generator input. The generic Project case below would keep the
     // old pass-through positions for the pruned child.
     case p @ Project(_, g: Generate) if p.references != g.outputSet ||
-        !g.child.outputSet.subsetOf(p.references ++ g.generator.references) =>
+        g.child.output.exists(column =>
+          !p.references.contains(column) && !g.generator.references.contains(column)) =>
       val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
       val newChild = prunedChild(g.child, requiredAttrs)
       val unrequired = g.generator.references -- p.references

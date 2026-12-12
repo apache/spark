@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_DAY, MICROS_PER_MINUTE}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, CharType, DateType, DayTimeIntervalType, TimestampNTZType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DateType, DayTimeIntervalType, NullType, TimestampNTZType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class GapFillSuite extends QueryTest with SharedSparkSession {
@@ -640,6 +640,30 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         checkAnalysisError(query, "UNRESOLVED_COLUMN.WITH_SUGGESTION",
           Map("objectName" -> "`t2`.`k`", "proposal" -> proposal), "t2.k")
       }
+    }
+  }
+
+  test("an optional reference after GAP FILL to a column it hides is NULL") {
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
+      val gapFilled = "VALUES ('p1', TIMESTAMP_NTZ '2026-01-01 00:00:00', 1) AS t1(k, ts, v) " +
+        "JOIN VALUES ('p1', 2) AS t2(k, w) USING (k) " +
+        "GAP FILL (PARTITION BY k ORDER BY ts BIN WIDTH INTERVAL 1 HOUR)"
+      // GAP FILL hides the right key of the USING join and the column of its window function.
+      Seq(s"SELECT k FROM $gapFilled ORDER BY t2.k?",
+          s"SELECT k FROM $gapFilled WHERE neighbors? IS NULL").foreach { query =>
+        val plan = sql(query).queryExecution.analyzed
+        assert(plan.exists(_.expressions.exists(_.exists {
+          case Literal(null, NullType) => true
+          case _ => false
+        })), plan.treeString)
+      }
+      // Without the `?`, the reference fails as before.
+      val allColumns = "`t1`.`k`, `t1`.`ts`, `t1`.`v`, `t2`.`w`"
+      checkAnalysisError(s"SELECT k FROM $gapFilled WHERE neighbors IS NULL",
+        "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        Map("objectName" -> "`neighbors`", "proposal" -> allColumns), "neighbors")
     }
   }
 
