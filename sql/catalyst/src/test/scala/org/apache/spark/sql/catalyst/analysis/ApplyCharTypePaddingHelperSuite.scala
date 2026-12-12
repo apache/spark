@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{
   createStringRPad,
   CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
 }
-import org.apache.spark.sql.types.{IntegerType, MetadataBuilder, StringType}
+import org.apache.spark.sql.types.{CharType, IntegerType, MetadataBuilder, StringType, VarcharType}
 
 class ApplyCharTypePaddingHelperSuite extends PlanTest {
 
@@ -79,6 +79,15 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
       Project(Seq(v, Alias(Literal(1), "x")()), OneRowRelation()))
     val throughColumn = ScalarSubquery(Project(Seq(v.toAttribute), inner))
     assert(pad(where(EqualTo(c, throughColumn))) === where(EqualTo(c, rpad(throughColumn, 5))))
+
+    // SELECT v AS w FROM (SELECT 'US' AS v, 1 AS x) s
+    val renamed = ScalarSubquery(Project(Seq(Alias(v.toAttribute, "w")()), inner))
+    assert(pad(where(EqualTo(c, renamed))) === where(EqualTo(c, rpad(renamed, 5))))
+
+    // A cast to plain STRING, as a view adds, keeps the constant.
+    val castToString =
+      ScalarSubquery(Project(Seq(Alias(Cast(v.toAttribute, StringType), "w")()), inner))
+    assert(pad(where(EqualTo(c, castToString))) === where(EqualTo(c, rpad(castToString, 5))))
 
     // WITH k AS (SELECT 'US' AS v) ... (SELECT v FROM k)
     val cteDef = CTERelationDef(constantQuery("US"))
@@ -173,6 +182,18 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
       ScalarSubquery(Project(Seq(Alias(Literal("US"), "v")()), relation)))))
     // A correlated subquery.
     assertUnchanged(where(EqualTo(c, ScalarSubquery(constantQuery("US"), outerAttrs = Seq(s)))))
+    // A cast to CHAR or VARCHAR can change the value, so the constant is not followed.
+    val longInner = SubqueryAlias("s",
+      Project(Seq(Alias(Literal("USAXXY"), "v")()), OneRowRelation()))
+    Seq(CharType(5), VarcharType(3)).foreach { dt =>
+      val sub = ScalarSubquery(Project(
+        Seq(Alias(Cast(longInner.output.head, dt), "w")()), longInner))
+      assertUnchanged(where(EqualTo(c, sub)))
+    }
+    // A list whose only element is a subquery that returns a column, with the column padded in
+    // the predicate.
+    val onlyColumnSub = where(In(c, Seq(ScalarSubquery(column))))
+    assert(pad(onlyColumnSub, padCharCol = true) === onlyColumnSub)
     // A NULL constant never matches.
     assertUnchanged(where(EqualTo(c, ScalarSubquery(nullQuery))))
     assertUnchanged(where(InSubquery(Seq(c), ListQuery(nullQuery, numCols = 1))))

@@ -860,6 +860,9 @@ trait CharVarcharTestSuite extends QueryTest {
         "c = (SELECT regexp_replace('UXS', 'X', ''))" -> "c = 'US'",
         "c IN ('US', (SELECT CAST(NULL AS STRING)))" -> "c IN ('US', CAST(NULL AS STRING))",
         "c IN (SELECT CAST(NULL AS STRING))" -> "c IN (CAST(NULL AS STRING))",
+        "c = (SELECT v AS w FROM (SELECT 'US' AS v) s)" -> "c = 'US'",
+        "c = (SELECT w FROM (SELECT 'US') s(w))" -> "c = 'US'",
+        "c = (WITH k(w) AS (SELECT 'US') SELECT w FROM k)" -> "c = 'US'",
         // A constant subquery is padded with the string literals when the list mixes padding.
         "c IN (s, (SELECT 'US'))" -> "c IN (s, 'US')",
         "c IN ((SELECT 'US'), s, 'XX')" -> "c IN ('US', s, 'XX')",
@@ -4500,6 +4503,11 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
               assert(expected.count() == (if (cond.contains("NOT IN")) 1 else 2))
             }
           }
+          // A list whose only element is a subquery that is not recognized as a constant is
+          // compared as the comparison with that subquery is.
+          checkAnswer(
+            sql("SELECT id FROM t WHERE c IN ((SELECT 'US' FROM t WHERE id = 1))"),
+            sql("SELECT id FROM t WHERE c = (SELECT 'US' FROM t WHERE id = 1)"))
         }
       }
     }

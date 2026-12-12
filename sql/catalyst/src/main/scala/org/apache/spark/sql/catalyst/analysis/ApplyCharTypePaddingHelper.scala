@@ -54,7 +54,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
-import org.apache.spark.sql.types.{CharType, DataType, StringType, VarcharType}
+import org.apache.spark.sql.types.{CharType, DataType, StringHelper, StringType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -67,15 +67,6 @@ object ApplyCharTypePaddingHelper {
     def unapply(e: Expression): Option[Attribute] = e match {
       case a: Attribute => Some(a)
       case OuterReference(a: Attribute) => Some(a)
-      case _ => None
-    }
-  }
-
-  /** Extracts a string attribute, or an outer reference to one, of char type, and its type. */
-  private object CharAttrOrOuterRef {
-    def unapply(e: Expression): Option[(Attribute, CharType)] = e match {
-      case AttrOrOuterRef(attr) if attr.dataType.isInstanceOf[StringType] =>
-        CharVarcharUtils.getRawType(attr.metadata).collect { case c: CharType => attr -> c }
       case _ => None
     }
   }
@@ -97,10 +88,16 @@ object ApplyCharTypePaddingHelper {
     }
   }
 
+  /**
+   * Pads the string comparisons in `plan`. The CTE definitions that constant subqueries read are
+   * looked up in `statement`, the whole plan that `plan` is part of, as a `WithCTE` can sit above
+   * a command whose conditions are padded on their own.
+   */
   private[sql] def paddingForStringComparison(
       plan: LogicalPlan,
-      padCharCol: Boolean): LogicalPlan = {
-    val constantString = new ConstantString(plan)
+      padCharCol: Boolean,
+      statement: Option[LogicalPlan] = None): LogicalPlan = {
+    val constantString = new ConstantString(statement.getOrElse(plan))
     plan.resolveOperatorsUpWithSubqueriesAndPruning(
         _.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY)) {
       case operator =>
@@ -206,9 +203,10 @@ object ApplyCharTypePaddingHelper {
             }
           case a: Attribute => constantOutput(child, a.exprId)
           case Alias(a: Attribute, _) => constantOutput(child, a.exprId)
-          // A view casts its columns to the types of its schema.
-          case Alias(Cast(a: Attribute, _: StringType, _, _), _)
-              if a.dataType.isInstanceOf[StringType] =>
+          // A view casts its columns to the types of its schema. A cast to CHAR or VARCHAR can
+          // change the value, so only a cast to plain STRING is followed.
+          case Alias(Cast(a: Attribute, target: StringType, _, _), _)
+              if StringHelper.isPlainString(target) && a.dataType.isInstanceOf[StringType] =>
             constantOutput(child, a.exprId)
           case _ => None
         }
@@ -287,12 +285,13 @@ object ApplyCharTypePaddingHelper {
 
       // `value IN (SELECT 'a')` is padded like `value IN ('a')`: pad the value, and the column
       // that the subquery returns, to the longer length.
-      case i @ InSubquery(Seq(e @ CharAttrOrOuterRef(_, c)), query: ListQuery)
+      case i @ InSubquery(Seq(e @ AttrOrOuterRef(attr)), query: ListQuery)
           if i.resolved && !query.isCorrelated && query.joinCond.isEmpty &&
             query.plan.output.length == 1 =>
-        constantString.returnedConstant(query.plan)
-          .flatMap(lit => Option(lit.value.asInstanceOf[UTF8String]))
-          .map { str =>
+        charTypeOf(attr)
+          .flatMap(c => constantString.returnedConstant(query.plan).map(c -> _))
+          .flatMap { case (c, lit) => Option(lit.value.asInstanceOf[UTF8String]).map(c -> _) }
+          .map { case (c, str) =>
             val litLen = str.numChars()
             val targetLen = math.max(c.length, litLen)
             val newPlan = if (targetLen > litLen) {
