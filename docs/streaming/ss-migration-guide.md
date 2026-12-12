@@ -180,6 +180,39 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   warning. To fix such a query by changing its join condition, start the fixed query from a new
   checkpoint, because the join's state stores its rows by the values of the equality's keys.
 
+- Since Spark 4.5, a stream-stream join evicts the state of an input with its own watermark by
+  the TIMESTAMP column of that input that the join condition bounds, for example by `expiry` in
+  `rightTime BETWEEN leftTime AND expiry`. Earlier versions evicted by the event time with the
+  cutoff of that column, and could emit outer join rows too early and lose matches.
+  - New queries: an operator that drops late rows, such as a window aggregation, fails a new query
+    at its first micro-batch when it follows such a join and its event time can come from that
+    input, as described above for an input without a state cutoff. Bound the event time of that
+    input by the other input's watermark too.
+  - Inputs bounded only through other values: a query started from a new checkpoint no longer evicts
+    an input with its own watermark that the condition bounds only through a column or expression
+    that eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP or
+    arithmetic inside a cast. Earlier versions applied that cutoff to the event time, which could
+    evict rows that still match. An inner or left semi join keeps such an input's state and logs a
+    warning at its first micro-batch, and an outer join that emits its unmatched rows fails at its
+    first micro-batch with `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. A new query in which an
+    operator that drops late rows by that input's event time follows the join also fails at its
+    first micro-batch, as described above. Bound the event time of that input, or a TIMESTAMP
+    column of it, by the other input's watermark.
+  - NULL eviction columns: in such a join, and in a time-interval join such as
+    `rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES`, a row whose eviction column
+    is NULL can never match. An outer join now emits it when it arrives, and no join keeps it in
+    state.
+  - Restarted queries: a query restarted from a checkpoint of an earlier version keeps the
+    earlier eviction, with the earlier handling of NULL values, in every micro-batch, so that a
+    micro-batch that it runs again after a failure evicts and emits what its first attempt did.
+    It keeps evicting an input bounded only through other values by its event time, so that its
+    state stays bounded. For an input that the condition bounds only through another column, that
+    eviction can miss matches, so the query logs a warning at its first micro-batch; start it
+    from a new checkpoint to use the new eviction.
+  - State format version 4 still orders the state of each input by its watermarked join key or
+    its event time. It evicts an input by another column by a scan of that input's whole state
+    in each micro-batch, instead of through the index of its state.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a watermark defined on a window column, such as

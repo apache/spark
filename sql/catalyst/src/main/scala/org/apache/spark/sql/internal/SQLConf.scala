@@ -4920,7 +4920,9 @@ object SQLConf {
         "be modified after running. Version 3 uses a single state store with virtual column " +
         "families instead of four stores and is only supported with RocksDB. Version 4 optimizes " +
         "watermark-based eviction, also using a single state store with virtual " +
-        "column families and only supported with RocksDB. NOTE: version 1 is DEPRECATED and " +
+        "column families and only supported with RocksDB. With version 4, an input that the join " +
+        "evicts by a TIMESTAMP column other than its event time scans its index from the " +
+        "beginning in every micro-batch. NOTE: version 1 is DEPRECATED and " +
         "should not be explicitly set by users.")
       .version("3.0.0")
       .intConf
@@ -5014,6 +5016,21 @@ object SQLConf {
         "records the session value, false by default, and pins it across restarts. A checkpoint " +
         "written before this conf existed restores true, so that a query restarted from it " +
         "keeps running.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME =
+    buildConf("spark.sql.streaming.join.legacy.evictByEventTime")
+      .internal()
+      .doc("When true, a stream-stream join evicts the state of an input with its own watermark " +
+        "by its event time, with the cutoff of another TIMESTAMP column that the join condition " +
+        "bounds, as Spark 4.4 and earlier do. This can emit outer join rows too early and lose " +
+        "matches. A new checkpoint records false. A checkpoint written before this conf existed " +
+        "restores true, so that a query restarted from it keeps the eviction of its earlier " +
+        "version in every micro-batch, including one that it runs again after a failure, until " +
+        "the query starts from a new checkpoint.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -9262,6 +9279,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(sys.env.get("SPARK_SQL_LEGACY_CREATE_HIVE_TABLE").contains("true"))
 
+  val LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH =
+    buildConf("spark.sql.legacy.union.varcharFirstChildLength")
+      .internal()
+      .doc("When true, a UNION of VARCHAR columns of different lengths keeps the VARCHAR length " +
+        "of its first SELECT, as Spark did before 4.5, instead of the widest length, and the " +
+        "casts that union type coercion adds keep no declared CHAR/VARCHAR type.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_CHAR_VARCHAR_AS_STRING =
     buildConf("spark.sql.legacy.charVarcharAsString")
       .internal()
@@ -9316,38 +9344,10 @@ object SQLConf {
   val CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED =
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
-      .doc("When true, a scan normalizes the CHAR and VARCHAR values it returns, instead of " +
-        "a projection above the scan. This applies to V1 file source scans and scans of legacy " +
-        "sources (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). A Hive scan can " +
-        "also normalize a direct read of table columns, including partition columns, when no " +
-        "column is selected twice. An optional filter runs before normalization. It may use " +
-        "literals and scalar columns that the read mode does not normalize, with comparisons, " +
-        "IS NULL, IS NOT NULL, AND, OR or NOT that cannot raise an error. This requires an " +
-        "empty spark.sql.optimizer.excludedRules, no optimizer, planner, columnar or adaptive " +
-        "query execution extensions, and no spark.experimental extra optimizations or " +
-        "strategies. Other Hive queries keep the projection during optimization and execution " +
-        "to preserve when checks run. Other relations keep the projection. Before Spark " +
-        "filters a row returned by a normalizing legacy " +
-        "source scan, the scan copies all its output columns (all table columns for TableScan) " +
-        "and normalizes the CHAR/VARCHAR columns the query reads. Even on a row the filter " +
-        "rejects, a standard length check can raise EXCEED_LIMIT_LENGTH or padding map keys " +
-        "can raise DUPLICATED_MAP_KEY. The built-in Parquet and ORC scans can return batches " +
-        "when only top-level values need normalization. " +
-        "Batch values are normalized on access. Under standard semantics, " +
-        "an overlength value in a row rejected by a filter on another column may go unread. " +
-        "Whether it raises a length error depends on the physical plan, including whole-stage " +
-        "code generation. A batch scan can offer storage filters on columns it does not " +
-        "normalize. The scan returns rows when it normalizes nested values, or, under standard " +
-        "semantics, when it must evaluate filters before the length checks or whole-stage code " +
-        "generation is not planned for the filter above it, for example when whole-stage code " +
-        "generation is off or the filter holds an expression without code generation. In a row " +
-        "that the filter above a batch scan rejects, the scan normalizes only the values the " +
-        "filter reads: a compiled filter reads batch values on demand, and a filter that " +
-        "whole-stage code generation is not planned for reads each batch row before the row is " +
-        "copied. If a stage falls back at run time because its code fails to compile or exceeds " +
-        "spark.sql.codegen.hugeMethodLimit, the scan still returns batches. The filter reads " +
-        "each batch row before it is copied. The file-source metadata-only optimization does " +
-        "not answer from a normalized partition column.")
+      .doc("When true, eligible V1, Hive and Data Source V2 batch scans pad CHAR values or " +
+        "check CHAR/VARCHAR lengths as they read. Other reads keep the projection above the " +
+        "scan. For V1 sources, whether an invalid value on a filtered-out row raises an error " +
+        "depends on when the reader accesses it.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
