@@ -20,7 +20,7 @@ package org.apache.spark.sql.streaming
 import java.time.LocalTime
 import java.util
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 
 import scala.jdk.CollectionConverters._
 import scala.util.{Failure, Success, Try}
@@ -28,19 +28,21 @@ import scala.util.{Failure, Success, Try}
 import org.apache.logging.log4j.Level
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, Encoder, Encoders, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, ProjectingInternalRow, StructFilters}
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, ArrayContains, AttributeReference, AttributeSet, BoundReference, Cast, Divide, EqualTo, EvalMode, Expression, GetArrayItem, GetStructField, GreaterThan, IsNotNull, LeafExpression, LessThan, Literal, Or, Pow, Predicate => CatalystPredicate, Rand, RLike, ScalarSubquery, ScalaUDF, TypeOf}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, ArrayContains, AttributeReference, AttributeSet, BoundReference, Cast, Divide, EqualTo, EvalMode, Expression, GetArrayItem, GetStructField, GreaterThan, In, IsNotNull, LeafExpression, LessThan, Literal, Or, OuterReference, Pow, Predicate => CatalystPredicate, Rand, RLike, ScalarSubquery, ScalaUDF, TypeOf}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, InferFiltersFromConstraints, InferFiltersFromGenerate, PruneFilters}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
+import org.apache.spark.sql.catalyst.trees.TreePattern.CAPTURED_CHAR_ATTRIBUTE
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.ArrayData
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils.StreamingCharPadding
 import org.apache.spark.sql.classic.{Dataset, ExpressionUtils, SparkSession}
-import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryBaseTable, InMemoryTableCatalog, SupportsRead, Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.{BufferedRows, Identifier, InMemoryBaseTable, InMemoryTableCatalog, MetadataColumn, SupportsMetadataColumns, SupportsRead, Table, TableCapability}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
 import org.apache.spark.sql.connector.read.streaming.{ContinuousPartitionReader, ContinuousPartitionReaderFactory, ContinuousStream, MicroBatchStream, Offset, PartitionOffset}
@@ -94,6 +96,21 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
     withTable(tbl) {
       createTable(tbl, "id bigint, data string, extra int", properties: _*)
       sql(s"INSERT INTO $tbl VALUES (1, 'a', 10), (2, 'b', 20)")
+      f
+    }
+  }
+
+  // Store the connector's raw rows directly: a SQL write would pad or reject these values.
+  private def withRawCharTable(columns: String, rows: InternalRow*)(f: => Unit): Unit = {
+    withTable(tbl) {
+      createTable(tbl, columns, filtering,
+        InMemoryBaseTable.SIMULATE_REORDERED_COLUMN_PRUNING -> "true")
+      val table = spark.sessionState.catalogManager.catalog("testcat")
+        .asInstanceOf[InMemoryTableCatalog].liveTable(Identifier.of(Array.empty, "t"))
+        .asInstanceOf[InMemoryBaseTable]
+      val batch = new BufferedRows(Seq.empty, table.schema())
+      rows.foreach(batch.withRow)
+      table.withData(Array(batch))
       f
     }
   }
@@ -1679,21 +1696,527 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
   }
 
   test("read a source whose scans report strings for its char columns") {
-    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false") {
       val input = MemoryStream[(Long, String)]
       val table = new StringReadSchemaTable(input)
       val df = Dataset.ofRows(spark, StreamingRelationV2(None, "string_read_schema", table,
         CaseInsensitiveStringMap.empty(), DataTypeUtils.toAttributes(table.schema()), None, None,
         None))
-      // The relation outputs a char column, which the read schema of the scan has as a string:
-      // the readers return strings for both.
-      testStream(df)(
+      // The reader returns raw strings. Measure their bytes before a sink encoder sees the CHAR.
+      assert(df.schema("_2").dataType === CharType(3))
+      testStream(df.selectExpr("_1", "octet_length(_2)"))(
         StartStream(),
-        AddData(input, (1L, "a"), (2L, "b")),
+        AddData(input, (1L, "a"), (2L, "abc  ")),
         ProcessAllAvailable(),
         assertReadSchema("_1", "_2"),
-        CheckAnswerRowsByFunc(rows => assert(rows.map(row => row.getLong(0) ->
-          row.getString(1).trim).toSet === Set(1L -> "a", 2L -> "b")), lastOnly = false))
+        CheckAnswer(Row(1L, 1), Row(2L, 5)))
+    }
+  }
+
+  for ((inScan, standard, padding) <- Seq(
+      (false, true, true), (true, false, false), (true, false, true), (true, true, false))) {
+    test("SPARK-62533: read CHAR/VARCHAR bytes with the analyzed mode " +
+        s"(inScan=$inScan, standard=$standard, padding=$padding)") {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard.toString,
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> padding.toString,
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        def str(s: String): UTF8String = UTF8String.fromString(s)
+        val unused = str("too long")
+        val eAcute = UTF8String.fromBytes(Array(0xc3.toByte, 0xa9.toByte))
+        withRawCharTable("unused VARCHAR(1), c CHAR(3), v VARCHAR(2), n STRUCT<x: CHAR(2)>",
+            InternalRow(unused, eAcute, str("x"), InternalRow(str("z"))),
+            InternalRow(unused, str("ab  "), str("xy  "), InternalRow(null)),
+            InternalRow(unused, null, null, null)) {
+          // Measure the bytes in SQL, above a coalesce so the scan projects just the attributes.
+          // Returning a CHAR to the sink could pad it in an encoder.
+          val df = spark.readStream.table(tbl).select("v", "c", "n", "index").coalesce(1)
+            .selectExpr("index", "hex(CAST(v AS BINARY))", "octet_length(c)",
+              "hex(CAST(c AS BINARY))", "hex(CAST(n.x AS BINARY))", "n IS NULL")
+          df.queryExecution.assertAnalyzed()
+          val check = inScan && standard
+          val paddingOnly = inScan && !standard && padding
+          val pad = check || paddingOnly
+          testStream(df)(
+            // Change the effective mode: raw -> check, padding -> raw, and check -> padding.
+            StartStream(additionalConfs = Map(
+              SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> (!paddingOnly).toString,
+              SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> (!check).toString,
+              SQLConf.READ_SIDE_CHAR_PADDING.key -> check.toString)),
+            ProcessAllAvailable(),
+            assertReadSchema("n", "v", "c", "index"),
+            CheckAnswer(
+              Row(0, "78", if (pad) 4 else 2, if (pad) "C3A92020" else "C3A9",
+                if (pad) "7A20" else "7A", false),
+              Row(1, if (check) "7879" else "78792020", if (check) 3 else 4,
+                if (check) "616220" else "61622020", null, false),
+              Row(2, null, null, null, null, true)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62533: normalize a CHAR that occurs only in streaming metadata") {
+    val input = MemoryStream[(Long, String)]
+    // The second field of each tuple is a hidden CHAR(3); the scan reports and returns STRING.
+    val table = new StringReadSchemaTable(input) with SupportsMetadataColumns {
+      override def schema(): StructType = StructType(input.fullSchema().take(1))
+      override def metadataColumns(): Array[MetadataColumn] = Array(new MetadataColumn {
+        override def name(): String = "_2"
+        override def dataType(): DataType = CharType(3)
+      })
+    }
+    val source = withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      Dataset.ofRows(spark, StreamingRelationV2(None, table.name(), table,
+        CaseInsensitiveStringMap.empty(), DataTypeUtils.toAttributes(table.schema()), None, None,
+        None))
+    }
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+      val query = source.select(source.metadataColumn("_2").as("tag"))
+        .selectExpr("hex(CAST(tag AS BINARY))")
+      testStream(query)(
+        StartStream(),
+        AddData(input, (1L, "a"), (2L, "abc ")),
+        CheckAnswer(Row("612020"), Row("616263")))
+    }
+  }
+
+  test("SPARK-62533: do not push a normalized CHAR conjunct to a raw streaming scan") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+      withRawCharTable("id INT, c CHAR(3)",
+          InternalRow(0, UTF8String.fromString("a")),
+          InternalRow(1, UTF8String.fromString("a")),
+          InternalRow(2, UTF8String.fromString("b"))) {
+        // The source applies pushed filters to raw rows. "a" matches "a  " only after padding.
+        val df = spark.readStream.table(tbl).where("id > 0 AND c = 'a  '").select("id")
+        testStream(df)(
+          ProcessAllAvailable(),
+          assertPushedFilters("GreaterThan(id,0)"),
+          CheckAnswer(Row(1)))
+      }
+    }
+  }
+
+  test("SPARK-62533: an unread VARCHAR does not block raw streaming filters") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      val xx = UTF8String.fromString("xx")
+      withRawCharTable("id INT, payload STRING, unused VARCHAR(1)",
+          InternalRow(0, xx, xx), InternalRow(1, xx, xx),
+          InternalRow(2, UTF8String.fromString("z"), xx)) {
+        // RLIKE stays in Spark. Without an input to normalize, keep the ordinary pushdown of id.
+        val df = spark.readStream.table(tbl).where("id > 0 AND payload RLIKE '^x+$'").select("id")
+        testStream(df)(
+          ProcessAllAvailable(),
+          assertPushedFilters("GreaterThan(id,0)"),
+          CheckAnswer(Row(1)))
+      }
+    }
+  }
+
+  test("SPARK-62533: a shared streaming reader must not hide a branch's VARCHAR check") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      withRawCharTable("id INT, v VARCHAR(1)", InternalRow(0, UTF8String.fromString("xx"))) {
+        val source = spark.readStream.table(tbl)
+        val df = source.where("length(v) = 1 AND id > 0").select("id")
+          .union(source.where("id > 0").select("id"))
+        // Both branches read one source. Pushing their common comparison would discard the
+        // malformed row before the first branch evaluates length(v).
+        val read = reads(df).values.toSeq match { case Seq(read) => read }
+        assert(read.occurrenceFilters.size === 2)
+        assert(read.filtersInAnyOrder.isEmpty)
+        testStream(df)(
+          StartStream(),
+          ExpectFailure[Exception](assertFailure = { error =>
+            val causes = Iterator.iterate(error)(_.getCause).takeWhile(_ != null)
+            assert(causes.exists {
+              case e: SparkRuntimeException => e.getCondition == "EXCEED_LIMIT_LENGTH"
+              case _ => false
+            }, error)
+          }, typeIsSuperClass = true))
+      }
+    }
+  }
+
+  for (readPadding <- Seq(false, true)) {
+    test(s"SPARK-62533: compare CHAR from a stream analyzed with read padding $readPadding") {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+          SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE.key -> "false",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> readPadding.toString) {
+        withRawCharTable("id INT, c CHAR(3)",
+            InternalRow(1, UTF8String.fromString("a")),
+            InternalRow(2, UTF8String.fromString("a  x")),
+            InternalRow(3, UTF8String.fromString("b"))) {
+          val src = spark.readStream.table(tbl)
+          src.queryExecution.assertAnalyzed()
+          // Comparison-only rpad truncates 'a  x'; read-side padding leaves it intact.
+          // Both the legacy batch projection and the batch scan agree under the original mode.
+          val expected = if (readPadding) Seq(Row(1, 3)) else Seq(Row(1, 1), Row(2, 4))
+          for (inScan <- Seq(false, true)) {
+            withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString) {
+              checkAnswer(spark.table(tbl).where("c = 'a'").selectExpr("id", "octet_length(c)"),
+                expected)
+            }
+          }
+          val fields = src.selectExpr("id", "c", "struct(c) AS s")
+            .selectExpr("id", "c", "s.c AS k")
+            .selectExpr("id", "length(k)", "c = 'a'", "k = 'a'")
+          testStream(fields)(ProcessAllAvailable(), CheckAnswer(
+            Row(1, if (readPadding) 3 else 1, true, true), Row(2, 4, !readPadding, false),
+            Row(3, if (readPadding) 3 else 1, false, false)))
+          withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> (!readPadding).toString) {
+            // Measure the value outside the predicate to check that the read mode did not change.
+            val direct = src.where("c = 'a'").selectExpr("id", "octet_length(c)")
+            testStream(direct)(ProcessAllAvailable(), CheckAnswer(expected: _*))
+            val aliased = src.selectExpr("id", "c AS k").alias("s")
+            val projectedOuter = aliased.where(
+              "EXISTS (SELECT 1 FROM (SELECT s.k AS sk) x WHERE x.sk IN ('a', 'z'))")
+              .selectExpr("id", "octet_length(k)")
+            // Decorrelation of a projected outer reference needs a streaming aggregation, which
+            // is not supported in append mode. Evaluate the analyzed predicate on its input.
+            val predicate = projectedOuter.queryExecution.analyzed.collectFirstWithSubqueries {
+              case Filter(in: In, child) => CatalystPredicate.create(in, child.output)
+            }.getOrElse(fail("Missing comparison on the projected outer reference"))
+            def matches(s: String): Boolean = predicate.eval(InternalRow(UTF8String.fromString(s)))
+            assert(matches(if (readPadding) "a  " else "a"))
+            assert(matches("a  x") === !readPadding)
+            // Only the stream uses its earlier mode; the batch side reads in the current mode.
+            // Of the two different rows 'a' and 'a  x', only the raw side can truncate the latter.
+            val correlated = aliased.join(spark.table(tbl).alias("b"),
+              expr("s.id <> b.id AND s.k = b.c"))
+              .where("EXISTS (SELECT 1 FROM range(1, 4) r WHERE r.id = s.id " +
+                "AND s.k IN ('a', 'z'))")
+              .selectExpr("s.id", "octet_length(s.k)")
+            testStream(correlated)(
+              ProcessAllAvailable(), CheckAnswer(if (readPadding) Row(1, 3) else Row(2, 4)))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62533: compare CHAR from a mixed-mode streaming UNION ALL or a CTE") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withRawCharTable("id INT, c CHAR(3)", InternalRow(1, UTF8String.fromString("a")),
+          InternalRow(2, UTF8String.fromString("a  x"))) {
+        withTempView("raw_chars", "padded_chars") {
+          withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+            spark.readStream.table(tbl).createOrReplaceTempView("raw_chars")
+          }
+          spark.readStream.table(tbl).createOrReplaceTempView("padded_chars")
+          // Both short rows compare equal; neither overlength row is truncated. A UNION's
+          // first child determines its column names, but must not decide its padding.
+          val views = Seq("padded_chars", "raw_chars")
+          for (inputs <- Seq(views, views.reverse)) {
+            val union = inputs.map(v => s"SELECT c FROM $v").mkString(" UNION ALL ")
+            testStream(sql(s"SELECT octet_length(c) FROM ($union) u WHERE c = 'a  '"))(
+              ProcessAllAvailable(), CheckAnswer(Row(1), Row(3)))
+            val nested = inputs.map(v =>
+              "SELECT struct(c) AS s, array(struct(c)) AS a, map(struct(c), struct(c)) AS m " +
+                s"FROM $v").mkString(" UNION ALL ")
+            val fields = "SELECT s.c AS k, a[0].c AS ak, map_keys(m)[0].c AS mk, " +
+              s"map_values(m)[0].c AS mv FROM ($nested) u"
+            val comparisons = sql("SELECT octet_length(k), k = 'a  ', ak = 'a  ', " +
+              s"mk = 'a  ', mv = 'a  ' FROM ($fields) p")
+            testStream(comparisons)(ProcessAllAvailable(), CheckAnswer(
+              Row(1, true, true, true, true), Row(3, true, true, true, true),
+              Row(4, false, false, false, false), Row(4, false, false, false, false)))
+          }
+          // A homogeneous CTE keeps the original predicate-only rpad of its raw input.
+          val cte = sql("WITH t(k) AS (SELECT c FROM raw_chars) " +
+            "SELECT octet_length(k) FROM t WHERE k = 'a  '")
+          testStream(cte)(ProcessAllAvailable(), CheckAnswer(Row(1), Row(4)))
+          // A static operand keeps batch semantics even when its schema came from a stream
+          // and an unrelated stream participates in the comparison. Row 1 detects a leaked
+          // policy on the top-level column; row 3 detects one inside the constructed struct.
+          val schema = spark.table("raw_chars")
+            .selectExpr("id", "c", "map('x', array(struct(c))) AS m").schema
+          val batch = spark.createDataFrame(util.Arrays.asList(
+            Row(1, "a", Map("x" -> Seq(Row("a  ")))),
+            Row(2, "a  ", Map("x" -> Seq(Row("a  ")))),
+            Row(3, "a  ", Map("x" -> Seq(Row("a"))))), schema)
+            .selectExpr("id", "c", "m['x'][0].c AS k")
+          val cond = "c = 'a  ' AND k = 'a  '"
+          checkAnswer(batch.where(cond).select("id"), Row(2))
+          val values = MemoryStream[Int]
+          val joined = values.toDF().join(batch, expr(s"value = id AND $cond")).select("id")
+          testStream(joined)(AddData(values, 1, 2, 3), CheckAnswer(Row(2)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62533: a mixed CHAR and VARCHAR union must not pad VARCHAR values") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withRawCharTable("id INT, c CHAR(3), v VARCHAR(3)",
+          InternalRow(1, UTF8String.fromString("xyz"), UTF8String.fromString("a"))) {
+        withTempView("union_inputs", "partial_union", "unmarked_inputs") {
+          def branch(col: String, from: String = "union_inputs"): String =
+            s"SELECT $col AS k, array(named_struct('k', $col)) AS ns FROM $from"
+          def check(q: String, values: String*): Unit = {
+            val rows = sql("SELECT k, k = 'a  ', n = 'a  ' " +
+              s"FROM (SELECT k, ns[0].k AS n FROM ($q))")
+            val expected = values.map(v => Row(v, false, false))
+            if (rows.isStreaming) {
+              testStream(rows)(ProcessAllAvailable(), CheckAnswer(expected: _*))
+            } else {
+              checkAnswer(rows, expected)
+            }
+          }
+          def checkBothOrders(): Unit = {
+            check(s"${branch("c")} UNION ALL ${branch("v")}", "xyz", "a")
+            check(s"${branch("v")} UNION ALL ${branch("c")}", "a", "xyz")
+          }
+          withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false") {
+            val batch = spark.table(tbl)
+            batch.createOrReplaceTempView("union_inputs")
+            checkBothOrders()
+            // A legacy stream exposes STRING values with the raw declarations in metadata.
+            val legacy = MemoryStream[(String, String)]
+            val df = legacy.toDF()
+            df.select(df("_1").as("c", batch.schema("c").metadata),
+              df("_2").as("v", batch.schema("v").metadata)).createOrReplaceTempView("union_inputs")
+            legacy.addData(("xyz", "a"))
+            checkBothOrders()
+          }
+          withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true") {
+            val src = spark.readStream.table(tbl)
+            src.createOrReplaceTempView("union_inputs")
+            checkBothOrders()
+            val unmarked = src.select(src("c").as("c", src.schema("c").metadata), src("v"))
+            for (input <- Seq(src, unmarked)) {
+              input.createOrReplaceTempView("union_inputs")
+              // Materialize the analyzed type before adding a like-declared CHAR branch.
+              sql(s"${branch("c")} UNION ALL ${branch("v")}")
+                .createOrReplaceTempView("partial_union")
+              src.createOrReplaceTempView("union_inputs")
+              check(s"SELECT * FROM partial_union UNION ALL ${branch("c")}", "xyz", "a", "xyz")
+              check(s"${branch("c")} UNION ALL SELECT * FROM partial_union", "xyz", "xyz", "a")
+            }
+            // A compatible partial union can already be Mixed before the conflict arrives.
+            unmarked.createOrReplaceTempView("unmarked_inputs")
+            sql(s"${branch("c", "unmarked_inputs")} UNION ALL ${branch("c")}")
+              .createOrReplaceTempView("partial_union")
+            check(s"SELECT * FROM partial_union UNION ALL ${branch("v")}", "xyz", "xyz", "a")
+            check(s"${branch("v")} UNION ALL SELECT * FROM partial_union", "a", "xyz", "xyz")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62533: a bound Dataset column uses its union input's CHAR policy") {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withRawCharTable("id INT, c CHAR(3)", InternalRow(1, UTF8String.fromString("a")),
+          InternalRow(2, UTF8String.fromString("a  x"))) {
+        val p = spark.readStream.table(tbl).selectExpr("c AS k").as("p")
+        val r = withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          spark.readStream.table(tbl).selectExpr("c AS k")
+        }
+        val u = p.union(r).as("both")
+        assert(p.queryExecution.analyzed.output.head.exprId ==
+          u.queryExecution.analyzed.output.head.exprId)
+        for (c <- Seq(u("k"), p("k"))) {
+          testStream(u.where(c === "a  ").selectExpr("length(k)"))(
+            ProcessAllAvailable(), CheckAnswer(Row(1), Row(3)))
+          val alias = u.select(c.as("v"))
+          testStream(alias.select(alias("v").isin("a  ").as("hit")).where("hit"))(
+            ProcessAllAvailable(), CheckAnswer(Row(true), Row(true)))
+        }
+        testStream(u.select(p("*")).where("k = 'a  '").selectExpr("length(k)"))(
+          ProcessAllAvailable(), CheckAnswer(Row(1), Row(3)))
+        // Even when the IDs collide across scopes, only the local reference belongs to the union.
+        val projection = u.select(p("k")).queryExecution.logical.asInstanceOf[Project]
+        val captured = projection.projectList.head
+        val outer = OuterReference(captured)
+        val scope = Project(Seq(captured, Alias(outer, "outside")()), u.queryExecution.analyzed)
+        val rebound = spark.sessionState.analyzer.execute(scope).output
+        val padding = StreamingCharPadding
+        assert(padding.get(rebound.head.metadata).contains(padding.Mixed))
+        assert(padding.get(rebound.last.metadata).contains(padding.Padded))
+        withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "false") {
+          // There is no Dataset-ID metadata here: the nested read policy is the only difference.
+          val left = p.select(struct(p("k").as("k", p.schema("k").metadata)).as("s"))
+          val nested = left.union(r.selectExpr("struct(k) AS s"))
+          val projected = nested.select(left("s").getField("k").as("v"))
+          testStream(projected.where("v = 'a  '").selectExpr("length(v)"))(
+            ProcessAllAvailable(), CheckAnswer(Row(1), Row(3)))
+          val expanded = nested.select(inline(array(left("s"))))
+          testStream(expanded.where("k = 'a  '").selectExpr("length(k)"))(
+            ProcessAllAvailable(), CheckAnswer(Row(1), Row(3)))
+        }
+        val explicit = u.select(p("k").as("v", p.schema("k").metadata))
+        testStream(explicit.where("v = 'a  '").selectExpr("length(v)"))(
+          ProcessAllAvailable(), CheckAnswer(Row(3)))
+        // The inverse must not import a union policy into its unmarked first input.
+        val plain = r.select(r("k").as("v", r.schema("k").metadata))
+        val mixed = plain.union(p)
+        testStream(plain.where(mixed("v") === "a  "))(ProcessAllAvailable(), CheckAnswer())
+        val ordinary = spark.range(1).selectExpr("cast(id AS STRING) AS k")
+        assert(!ordinary.select(ordinary("k")).queryExecution.logical
+          .containsPattern(CAPTURED_CHAR_ATTRIBUTE))
+      }
+    }
+  }
+
+  test("SPARK-62533: foreachBatch keeps CHAR read policies inside the callback plan only") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withRawCharTable("id INT, c CHAR(3)", InternalRow(1, UTF8String.fromString("a")),
+          InternalRow(2, UTF8String.fromString("a  x"))) {
+        val raw = withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          spark.readStream.table(tbl).selectExpr("id", "c AS r")
+        }
+        val padded = spark.readStream.table(tbl).selectExpr("id", "c AS p")
+        val completed = new AtomicBoolean()
+        val query = raw.join(padded, Seq("id")).writeStream.foreachBatch {
+          (batch: DataFrame, id: Long) =>
+            if (id == 0) {
+              assert(!batch.isStreaming)
+              batch.persist()
+              try {
+                val r = batch.selectExpr("r AS k")
+                val p = batch.selectExpr("p AS k")
+                assert(r.schema eq r.schema)
+                for (schema <- Seq(r.schema, r.head().schema)) {
+                  val unrelated = batch.sparkSession.createDataFrame(
+                    util.Arrays.asList(Row("a"), Row("a  ")), schema)
+                  checkAnswer(unrelated.where("k = 'a  '").selectExpr("length(k)"), Row(3))
+                }
+                checkAnswer(r.where("k = 'a  '").selectExpr("length(k)"), Seq(Row(1), Row(4)))
+                checkAnswer(p.where("k = 'a  '").selectExpr("length(k)"), Row(3))
+                for (u <- Seq(r.union(p), p.union(r))) {
+                  checkAnswer(u.where("k = 'a  '").selectExpr("length(k)"), Seq(Row(1), Row(3)))
+                }
+                val local = batch.sparkSession.createDataFrame(
+                  util.Arrays.asList(Row("a")), r.schema).toDF("local")
+                val inputs = batch.crossJoin(local)
+                // Embedding does not change the stored bytes. Only the comparison changes:
+                // even a homogeneous constructed field never truncates an overlength value.
+                val embedded = batch.selectExpr("struct(r) AS s").selectExpr("s.r AS k")
+                checkAnswer(embedded.selectExpr("length(k)", "k = 'a  '"),
+                  Seq(Row(1, true), Row(4, false)))
+                for ((first, second) <- Seq("p" -> "r", "r" -> "p", "local" -> "r",
+                    "r" -> "local")) {
+                  val a = s"named_struct('k', $first)"
+                  val b = s"named_struct('k', $second)"
+                  val hasLocal = first == "local" || second == "local"
+                  val expected = if (hasLocal) Seq.fill(3)(Row(1)) else Seq(Row(1), Row(3))
+                  val union = inputs.selectExpr(s"$a AS s").union(inputs.selectExpr(s"$b AS s"))
+                  checkAnswer(union.selectExpr("s.k AS k").where("k = 'a  '")
+                    .selectExpr("length(k)"), expected)
+                  val stacked = inputs.selectExpr(s"stack(2, $a, struct(local), $b, " +
+                    "struct(local)) AS (s, other)")
+                  checkAnswer(stacked.selectExpr("s.k AS k", "other.local AS v")
+                    .where("k = 'a  ' AND NOT (v = 'a  ')").selectExpr("length(k)"), expected)
+                  for (xs <- Seq(s"array($a, $b)", s"array_insert(array($a), 1, $b)",
+                      s"array_append(array($a), $b)", s"array_prepend(array($a), $b)",
+                      s"concat(array($a), array($b))", s"transform(array($a, $b), x -> x)",
+                      s"flatten(array(array($a), array($b)))")) {
+                    val elements = inputs.selectExpr(s"inline($xs)")
+                    checkAnswer(elements.where("k = 'a  '").selectExpr("length(k)"), expected)
+                  }
+                  val choices = inputs.selectExpr(
+                    s"(CASE WHEN id = 1 THEN $b ELSE $a END).k AS x",
+                    s"coalesce(IF(id = 1, NULL, $a), $b).k AS y",
+                    s"map(0, $a, 1, $b)[1].k AS z")
+                  checkAnswer(choices.selectExpr("x = 'a  '", "y = 'a  '", "z = 'a  '"),
+                    Seq(Row(true, true, true), Row(first == "local", first == "local",
+                      second == "local")))
+                  val offset = inputs.selectExpr(
+                    s"lead($a, 1, $b) OVER (PARTITION BY id ORDER BY id) AS s")
+                    .selectExpr("s.k AS k")
+                  checkAnswer(offset.selectExpr("k = 'a  '"),
+                    Seq(Row(true), Row(second == "local")))
+                  val reduced = inputs.selectExpr(
+                    s"aggregate(array($b), $a, (acc, v) -> v, acc -> struct(acc AS s, " +
+                      "local AS other)) AS t").selectExpr("t.s.k AS k", "t.other AS other")
+                  checkAnswer(reduced.selectExpr("k = 'a  '", "other = 'a  '"),
+                    Seq(Row(true, false), Row(second == "local", false)))
+                }
+                val shifted = inputs.selectExpr("aggregate(array(1, 2, 3), " +
+                  "named_struct('x', local, 'y', local, 'z', local), (acc, i) -> " +
+                  "named_struct('x', r, 'y', acc.x, 'z', acc.y)) AS s").selectExpr("s.z AS k")
+                checkAnswer(shifted.selectExpr("length(k)", "k = 'a  '"),
+                  Seq(Row(1, true), Row(4, false)))
+                completed.set(true)
+              } finally {
+                batch.unpersist()
+              }
+            }
+        }.start()
+        try {
+          query.processAllAvailable()
+          assert(completed.get())
+        } finally {
+          query.stop()
+        }
+      }
+    }
+  }
+
+  test("SPARK-62533: fail a micro-batch on a nonblank character beyond the VARCHAR limit") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      withRawCharTable("id INT, v VARCHAR(2)", InternalRow(1, UTF8String.fromString("abc "))) {
+        testStream(spark.readStream.table(tbl).selectExpr("octet_length(v)"))(
+          StartStream(),
+          ExpectFailure[Exception](assertFailure = { error =>
+            val cause = Iterator.iterate(error)(_.getCause).takeWhile(_ != null).collectFirst {
+              case e: SparkRuntimeException if e.getCondition == "EXCEED_LIMIT_LENGTH" => e
+            }.getOrElse(fail("Missing VARCHAR length check failure", error))
+            checkError(cause, condition = "EXCEED_LIMIT_LENGTH", parameters = Map("limit" -> "2"))
+          }, typeIsSuperClass = true))
+      }
     }
   }
 

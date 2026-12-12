@@ -33,12 +33,13 @@ import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.expressions.{IdentityTransform, SortOrder, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{HasPartitionKey, InputPartition, SampleMethod => SampleMethodV2, Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTableSample, SupportsPushDownTopN, SupportsPushDownV2Filters, SupportsRuntimeV2Filtering}
+import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.{InSubqueryExec, ScalarSubquery => ExecScalarSubquery}
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, DataSourceUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{EvaluatesAllPushedPredicates, PartitionPredicateField, PartitionPredicateImpl, SupportsPushDownCatalystFilters, SupportsRuntimeCatalystFiltering}
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{StructField, StructType}
+import org.apache.spark.sql.types.{MetadataBuilder, StructField, StructType}
 import org.apache.spark.util.ArrayImplicits.SparkArrayOps
 import org.apache.spark.util.collection.Utils
 
@@ -59,7 +60,7 @@ object PushDownUtils extends Logging {
    */
   def getsFilter(scanBuilder: ScanBuilder, filter: Expression): Boolean = scanBuilder match {
     case _: SupportsPushDownFilters => toDataSourceFilter(filter, None).isDefined
-    case _: SupportsPushDownV2Filters => toPredicate(filter, None).isDefined
+    case _: SupportsPushDownV2Filters => toPredicate(filter).isDefined
     case _: SupportsPushDownCatalystFilters => getsCatalystFilter(filter)
     case _ => false
   }
@@ -73,14 +74,10 @@ object PushDownUtils extends Logging {
       nestedPredicatePushdownEnabled = true)
   }
 
-  // The predicate that a `SupportsPushDownV2Filters` builder gets for `filter`, if any, with the
-  // translated leaf predicates mapped to their expressions in `mapping`. A nondeterministic filter
-  // is only evaluated after the scan, see `pushFilters`.
-  private def toPredicate(
-      filter: Expression,
-      mapping: Option[mutable.HashMap[Predicate, Expression]]): Option[Predicate] = {
+  // A nondeterministic filter is only evaluated after the scan, see `pushFilters`.
+  private def toPredicate(filter: Expression): Option[Predicate] = {
     if (filter.deterministic) {
-      DataSourceV2Strategy.translateFilterV2WithMapping(filter, mapping)
+      DataSourceV2Strategy.translateFilterV2(filter)
     } else {
       None
     }
@@ -103,6 +100,16 @@ object PushDownUtils extends Logging {
       scanBuilder: ScanBuilder,
       filters: Seq[Expression],
       partitionFields: Option[Seq[PartitionPredicateField]])
+      : (Either[Seq[sources.Filter], Seq[Predicate]], Seq[Expression]) =
+    pushFilters(scanBuilder, filters, partitionFields, Nil)
+
+  // pruningPredicates are extra offers for the first V2 pass only. The caller retains their
+  // Spark filters even if the source accepts them.
+  private[v2] def pushFilters(
+      scanBuilder: ScanBuilder,
+      filters: Seq[Expression],
+      partitionFields: Option[Seq[PartitionPredicateField]],
+      pruningPredicates: Seq[Predicate])
       : (Either[Seq[sources.Filter], Seq[Predicate]], Seq[Expression]) = {
     // Both V2 filter APIs keep non-deterministic filters for post-scan evaluation. A source may
     // evaluate a pushed predicate a different number of times or at a different point than Spark,
@@ -142,39 +149,46 @@ object PushDownUtils extends Logging {
           (postScanFilters ++ untranslatableExprs).toImmutableArraySeq)
 
       case r: SupportsPushDownV2Filters =>
-        // Divide the filters into those translatable and untranslatable to data source filters.
-        // For the translated filters, we will try to push them down to the data source,
-        // and the data source will return the filters that it cannot guarantee to be true
-        // for all returned rows.
-        val translatedFilterToExpr = mutable.HashMap.empty[Predicate, Expression]
-        val translatedFilters = mutable.ArrayBuffer.empty[Predicate]
-        val untranslatableExprs = mutable.ArrayBuffer.empty[Expression]
-
-        for (filterExpr <- deterministicFilters) {
-          val translated = toPredicate(filterExpr, Some(translatedFilterToExpr))
-          if (translated.isEmpty) {
-            untranslatableExprs += filterExpr
-          } else {
-            translatedFilters += translated.get
-          }
+        // Keep the whole original for each offer: CAST and TRY_CAST, for example, can
+        // translate to the same V2 predicate.
+        val (translated, untranslatableExprs) = deterministicFilters.partitionMap { expr =>
+          toPredicate(expr).map(_ -> expr).toLeft(expr)
         }
+        val offered = translated.map(_._1) ++ pruningPredicates
+        val returned = r.pushPredicates(offered.toArray).toImmutableArraySeq
+        val firstPushed = r.pushedPredicates().toImmutableArraySeq
+        val original = translated.toMap
+        val returnedSet = returned.toSet
+        // A legacy connector may rebuild a residual that equals a different offer. Match
+        // occurrences, not just distinct values: each residual needs an offer, and each
+        // remaining offer must be reported as pushed. A returned predicate also needs a
+        // unique Catalyst translation; when two differ, neither can stand in for the other.
+        if (returned.diff(offered).nonEmpty || offered.diff(returned).diff(firstPushed).nonEmpty ||
+            pruningPredicates.exists(original.contains) ||
+            translated.exists { case (p, e) => returnedSet.contains(p) && original(p) != e }) {
+          // Don't attempt a second push when the original conjuncts cannot be identified.
+          return (Right(firstPushed), filters)
+        }
+        // Keep the source's residual order when query order restoration is disabled. A returned
+        // pruning-only predicate has no strict offer to rebuild or retry in the partition pass.
+        val postScan = returned.flatMap(p => original.get(p).map(p -> _))
 
-        val postScanPredicates = r.pushPredicates(translatedFilters.toArray)
-
-        val finalPostScanFilters =
+        val (finalPostScanFilters, pushed) =
           if (!partitionFields.exists(_.nonEmpty) || !r.supportsIterativePushdown) {
-            rebuildExpressions(postScanPredicates.toSeq, translatedFilterToExpr) ++
-              untranslatableExprs
+            (postScan.map(_._2) ++ untranslatableExprs, firstPushed)
           } else {
             // Second pass: only filters that were not already pushed down (partially or fully)
             // in the first pass (not in pushedPredicates) are eligible to be pushed down again.
             // This avoids pushing the same filter down twice.
-            val (pushedPostScanFilters, notPushedPostScanFilters) =
-              postScanPredicates.toSeq.partition(r.pushedPredicates().toSet.contains)
-            val candidates = rebuildExpressions(notPushedPostScanFilters, translatedFilterToExpr) ++
-              untranslatableExprs
-            pushPartitionPredicates(r, partitionFields.get, candidates) ++
-              rebuildExpressions(pushedPostScanFilters, translatedFilterToExpr)
+            val pushedSet = firstPushed.toSet
+            val (partial, notPushed) = postScan.partition { case (p, _) => pushedSet.contains(p) }
+            val candidates = notPushed.map(_._2) ++ untranslatableExprs
+            if (candidates.isEmpty) {
+              (partial.map(_._2), firstPushed)
+            } else {
+              val remaining = pushPartitionPredicates(r, partitionFields.get, candidates)
+              (remaining ++ partial.map(_._2), r.pushedPredicates().toImmutableArraySeq)
+            }
           }
 
         val orderedPostScanFilters = r match {
@@ -184,24 +198,12 @@ object PushDownUtils extends Logging {
           case _ => prioritizeFilters(finalPostScanFilters,
             ExpressionSet(untranslatableExprs)) ++ nonDeterministicFilters
         }
-        (Right(r.pushedPredicates.toImmutableArraySeq), orderedPostScanFilters)
+        (Right(pushed), orderedPostScanFilters)
       case r: SupportsPushDownCatalystFilters =>
         val (pushedFilters, otherFilters) = filters.partition(getsCatalystFilter)
         val postScanFilters = r.pushFilters(pushedFilters) ++ otherFilters
         (Right(r.pushedFilters.toImmutableArraySeq), postScanFilters)
       case _ => (Left(Nil), filters)
-    }
-  }
-
-  /**
-   * Rebuilds the Catalyst [[Expression]]s for a sequence of data source [[Predicate]]s, using the
-   * mapping from translated data source predicates to their original Catalyst expressions.
-   */
-  private def rebuildExpressions(
-      predicates: Seq[Predicate],
-      translatedFilterToExpr: mutable.HashMap[Predicate, Expression]): Seq[Expression] = {
-    predicates.map { predicate =>
-      DataSourceV2Strategy.rebuildExpressionFromFilter(predicate, translatedFilterToExpr)
     }
   }
 
@@ -881,6 +883,8 @@ object PushDownUtils extends Logging {
       schema: StructType,
       relation: DataSourceV2Relation): Seq[AttributeReference] = {
     val nameToAttr = Utils.toMap(relation.output.map(_.name), relation.output)
+    val operationRead = relation.charVarcharReadMode.isDefined &&
+      relation.table.isInstanceOf[RowLevelOperationTable]
     schema.map { field =>
       val orig = nameToAttr(field.name)
       val readField = toOutputField(field, orig, restoreFromMetadata = relation.readPolicy.inScan)
@@ -892,10 +896,17 @@ object PushDownUtils extends Logging {
       // STRING, so the stamp was latent. AnalyzedSchemaProjection keeps
       // cleaned metadata across versioned-table refresh, so a padded
       // relation still arrives unstamped. Do not key off the session conf.
-      val metadata = if (CharVarcharUtils.getRawTypeString(orig.metadata).isEmpty) {
+      val readMetadata = if (CharVarcharUtils.getRawTypeString(orig.metadata).isEmpty) {
         CharVarcharUtils.cleanMetadata(readField.metadata)
       } else {
         readField.metadata
+      }
+      // The write uses the analyzed type and metadata of its target columns, including hidden
+      // metadata columns. A connector may report bare STRING for a declared CHAR.
+      val metadata = if (operationRead && orig.metadata != readMetadata) {
+        new MetadataBuilder().withMetadata(readMetadata).withMetadata(orig.metadata).build()
+      } else {
+        readMetadata
       }
       AttributeReference(readField.name, readField.dataType, readField.nullable, metadata)(
         orig.exprId)

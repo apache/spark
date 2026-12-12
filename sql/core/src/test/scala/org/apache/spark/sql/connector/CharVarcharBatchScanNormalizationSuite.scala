@@ -21,24 +21,26 @@ import org.apache.spark.{SparkConf, SparkThrowable}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row, SparkSession, SQLContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BoundReference, Expression, GenericInternalRow, IsNotNull}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BoundReference, EqualTo, Expression, GenericInternalRow, IsNotNull, Literal}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.Project
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharUtils, GenericArrayData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharCodegenUtils, CharVarcharUtils, GenericArrayData}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.catalog.{InMemoryBaseTable, InMemoryTableCatalog, SupportsRead, Table, TableCapability}
-import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{Batch, InputPartition, LocalScan, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsPushDownRequiredColumns, V1Scan}
+import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Expressions, GeneralScalarExpression, LiteralValue, NamedReference, Transform}
+import org.apache.spark.sql.connector.expressions.filter.{PartitionPredicate, Predicate}
+import org.apache.spark.sql.connector.read.{Batch, InputPartition, LocalScan, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, V1Scan}
 import org.apache.spark.sql.execution.{ExtendedMode, FilterExec, LocalTableScanExec, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation, DataSourceV2Strategy, V2ScanRelationPushDown}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation, DataSourceV2Strategy, FileScan, V2ScanRelationPushDown}
 import org.apache.spark.sql.execution.vectorized.{ConstantColumnVector, OnHeapColumnVector}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SimpleTableProvider, SupportsPushDownCatalystFilters}
+import org.apache.spark.sql.sources
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{CharType, DataType, IntegerType, StringType, StructType, VarcharType}
+import org.apache.spark.sql.types.{CharType, DataType, IntegerType, Metadata, StringType, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.unsafe.types.UTF8String
@@ -64,6 +66,7 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
 
   private val scanOn = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true"
   private val scanOff = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false"
+  private val standard = SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key
 
   // Stores raw values, which the write does not pad, and reads them through a table that declares
   // CHAR and VARCHAR columns.
@@ -329,6 +332,29 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
     }
   }
 
+  test("a file scan prunes raw partitions even when it cannot push a CHAR comparison") {
+    withSQLConf(scanOn, SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+      withTempPath { dir =>
+        sql("SELECT * FROM VALUES ('a', 7), ('b', 7), ('a', 8) AS t(c, p)")
+          .write.partitionBy("p").parquet(dir.getCanonicalPath)
+        // Declare the raw file column as CHAR, as a catalog table does in its field metadata.
+        val schema = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
+          StructType.fromDDL("c CHAR(5), p INT"))
+        val df = spark.read.schema(schema).parquet(dir.getCanonicalPath)
+          .filter("p = 7 AND c = 'a'")
+        checkAnswer(df.select("c", "p"), Row("a    ", 7))
+        val scan = batchScanOf(df)
+        assert(scan.charVarcharReadNormalization.isEmpty)
+        assert(df.queryExecution.sparkPlan.exists(_.isInstanceOf[FilterExec]))
+        val partitionFilters = scan.scan.asInstanceOf[FileScan].partitionFilters
+        assert(partitionFilters.exists {
+          case EqualTo(a: AttributeReference, Literal(7, _)) => a.name == "p"
+          case _ => false
+        }, partitionFilters)
+      }
+    }
+  }
+
   test("a cached table is read from the cache, with the same values, under either setting") {
     Seq(scanOff, scanOn).foreach { flag =>
       withSQLConf(flag) {
@@ -478,6 +504,65 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
     }
   }
 
+  test("partition pruning respects the CHAR encoder of a V1 fallback") {
+    val preserve = SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key
+    for {
+      firstClass <- Seq(true, false)
+      atPlanning <- Seq(true, false)
+      // Include a pruning reader whose reported CHAR becomes first-class only at pruning.
+      prunesColumns <- if (!firstClass && atPlanning) Seq(false, true) else Seq(false)
+      flag <- Seq(scanOff, scanOn)
+      prune <- Seq(false, true)
+    } {
+      withSQLConf(flag, preserve -> firstClass.toString,
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+        val query = spark.read.format(classOf[CharVarcharPartitionedRowTableProvider].getName)
+          .option("prunePartitions", prune).option("pruneColumns", prunesColumns).load()
+          .filter("id > 0 AND octet_length(c) = 3").select("id")
+        query.queryExecution.assertAnalyzed()
+        withSQLConf(preserve -> atPlanning.toString) {
+          val charEncoder = if (prunesColumns) atPlanning else firstClass
+          if (charEncoder && !atPlanning) {
+            checkError(
+              exception = intercept[AnalysisException](query.collect()),
+              condition = "UNSUPPORTED_DATA_TYPE_FOR_ENCODER",
+              parameters = Map("dataType" -> "\"CHAR(3)\""))
+          } else {
+            // A CHAR(3) encoder trims "abc " before read-side padding; a STRING encoder does not.
+            checkAnswer(query, if (charEncoder) Seq(Row(1), Row(2)) else Seq(Row(2)))
+            val scan = query.queryExecution.optimizedPlan.collectFirst {
+              case r: DataSourceV2ScanRelation => r
+            }.get
+            val strict = scan.pushedFilters.flatMap(_.references.map(_.name)).toSet
+            val expected = if (!prune) Set.empty else if (charEncoder) Set("id") else Set("id", "c")
+            assert(strict == expected)
+          }
+        }
+      }
+    }
+  }
+
+  test("partition pruning keeps the cached input type of a V1 fallback") {
+    val preserve = SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key
+    withSQLConf(scanOff, SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      val options = new CaseInsensitiveStringMap(java.util.Map.of("prunePartitions", "true"))
+      val table = new CharVarcharPartitionedRowTableProvider().getTable(options)
+      val cached = withSQLConf(preserve -> "false") {
+        DataSourceV2Relation.create(table, None, None, options)
+      }
+      withSQLConf(preserve -> "true") {
+        val fresh = DataSourceV2Relation.newInstanceForRead(cached)
+        val query = Dataset.ofRows(spark, fresh).filter("octet_length(c) = 3").select("id")
+        // The non-pruning reader still encodes STRING, so pruning must not trim "abc ".
+        checkAnswer(query, Seq(Row(0), Row(2)))
+        val pushed = query.queryExecution.optimizedPlan.collectFirst {
+          case r: DataSourceV2ScanRelation => r.pushedFilters
+        }.get
+        assert(pushed.exists(_.references.exists(_.name == "c")))
+      }
+    }
+  }
+
   test("a pruned scan returns the declared CHAR width when its reader reports another bound") {
     val format = classOf[CharVarcharExternalRowTableProvider].getName
     for (flag <- Seq(scanOff, scanOn); readType <- Seq(CharType(3), VarcharType(3))) {
@@ -561,10 +646,10 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
   }
 
   test("a pushed CHAR filter runs before the V1 fallback encodes external Rows") {
-    val table = new FilteringExternalRowTable
-    for (flag <- Seq(scanOff, scanOn)) {
+    for (flag <- Seq(scanOff, scanOn); v2 <- Seq(false, true)) {
       withSQLConf(flag, SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
           SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        val table = new FilteringExternalRowTable(v2)
         val df = Dataset.ofRows(spark, DataSourceV2Relation.create(table, None, None))
         assert(failsLengthCheck(df.select("v")))
         val query = df.where("c IS NOT NULL").select("v")
@@ -573,7 +658,23 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
           case s: RowDataSourceScanExec => s
         }
         assert(scan.exists(s => s.relation.needConversion && s.normalization.isEmpty))
-        assert(!query.queryExecution.sparkPlan.exists(_.isInstanceOf[FilterExec]))
+        assert(!hasFilterExec(query))
+        val nulls = df.where("c IS NULL").select("v")
+        assert(!hasFilterExec(nulls))
+        assert(failsLengthCheck(nulls)) // The accepted filter keeps the overlength row.
+      }
+    }
+  }
+
+  test("a leading raw null test can prune external Rows before a checked VARCHAR predicate") {
+    for (flag <- Seq(scanOff, scanOn)) {
+      withSQLConf(flag, SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+        val table = new FilteringExternalRowTable(v2 = true)
+        val df = Dataset.ofRows(spark, DataSourceV2Relation.create(table, None, None))
+        val query = df.where("id IS NOT NULL AND v IS NOT NULL").select("v")
+        checkAnswer(query, Row("y"))
+        assert(hasFilterExec(query)) // The checked VARCHAR null test still runs in Spark.
       }
     }
   }
@@ -592,7 +693,7 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
     }
   }
 
-  // Whether a failure, or one of its causes, is the length check of a VARCHAR value.
+  // Whether a failure, or one of its causes, is a CHAR/VARCHAR length check.
   private def failsLengthCheck(df: => DataFrame): Boolean = {
     val e = intercept[Exception](df.collect())
     Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).exists {
@@ -716,6 +817,37 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
           assert(failsLengthCheck(sql("SELECT n.bad FROM testcat.nested_struct")))
         }
       }
+    }
+  }
+
+  // The scan takes the declared type of a column from the output of its relation, not from the
+  // schema it reports, which a source may build without it.
+  test("a scan that reports plain STRING for CHAR columns returns the padded values") {
+    val format = classOf[CharVarcharBareStringTableProvider].getName
+    Seq(scanOff, scanOn).foreach { flag =>
+      withSQLConf(flag) {
+        def df: DataFrame = spark.read.format(format).load()
+        checkAnswer(df.select("id", "c").orderBy("id"),
+          Seq(Row(1, "ab   "), Row(2, "a    "), Row(3, "abcde")))
+        // A reordered partial read must use the projection, not normalize a whole raw row.
+        val reordered = df.select("c", "id").orderBy("id")
+        checkAnswer(reordered,
+          Seq(Row("ab   ", 1), Row("a    ", 2), Row("abcde", 3)))
+        assert(batchScanOf(reordered).charVarcharReadNormalization.isEmpty)
+        checkAnswer(df.filter("c = 'a    '").select("id"), Row(2))
+      }
+    }
+    withSQLConf(scanOn) {
+      val direct = spark.read.format(format).load()
+      val scan = batchScanOf(direct)
+      val ordinal = scan.output.indexWhere(_.name == "c")
+      assert(ordinal >= 0)
+      assert(CharVarcharUtils.getRawType(scan.output(ordinal).metadata).isEmpty,
+        "the scan output must have lost the declared type")
+      assert(scan.charVarcharReadNormalization.map(_.columns.map(_.ordinal)) ==
+        Some(Seq(ordinal)))
+      checkAnswer(direct, Seq(Row(1, "ab   ", "ab"), Row(2, "a    ", "abcdef"),
+        Row(3, "abcde", "x")))
     }
   }
 
@@ -1083,6 +1215,309 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
       }
     }
   }
+
+  private def offeredFilters(df: DataFrame): Seq[String] = {
+    batchScanOf(df).scan.asInstanceOf[CharVarcharFilterScan].offered
+  }
+
+  private def filterSource(mode: String, malformed: Boolean = false): DataFrame = {
+    spark.read.format(classOf[CharVarcharFilterTableProvider].getName)
+      .option("mode", mode).option("malformed", malformed).load()
+  }
+
+  private def hasFilterExec(df: DataFrame): Boolean = {
+    df.queryExecution.sparkPlan.collectFirst { case f: FilterExec => f }.isDefined
+  }
+
+  private def offeredPadding(offered: Seq[String]): Boolean = {
+    offered.exists(_.contains(CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING))
+  }
+
+  test("a CHAR predicate that the source supports is pushed, with the rows of the other setting") {
+    Seq("c = 'a'", "c = 'ab   '", "c = 'abcde'", "c IS NOT NULL", "c <> 'a'", "c = 'abcdefg'",
+        "c IN ('a', 'abcde')", "c = 'a' OR c = 'ab'", "c = 'a' AND id > 1").foreach { cond =>
+      val expected = withSQLConf(scanOff) {
+        filterSource("v2").filter(cond).select("id").collect().toSeq
+      }
+      withSQLConf(scanOn) {
+        val df = filterSource("v2").filter(cond).select("id")
+        val offered = offeredFilters(df)
+        checkAnswer(df, expected)
+        if (cond == "c = 'a'") {
+          // The source evaluated the padding on the raw values, and Spark kept no filter.
+          assert(offeredPadding(offered), offered.mkString(", "))
+          assert(!hasFilterExec(df), df.queryExecution.sparkPlan.toString)
+          assert(expected == Seq(Row(2)))
+        }
+      }
+    }
+  }
+
+  test("a CHAR predicate that the source rejects stays above the scan, unchanged") {
+    Seq("c = 'a'", "c IN ('a', 'abcde')").foreach { cond =>
+      val expected = withSQLConf(scanOff) {
+        filterSource("v2reject").filter(cond).select("id").collect().toSeq
+      }
+      withSQLConf(scanOn) {
+        val df = filterSource("v2reject").filter(cond).select("id")
+        val offered = offeredFilters(df)
+        assert(offeredPadding(offered), offered.mkString(", "))
+        checkAnswer(df, expected)
+        // The scan returns raw values. The residual must apply padding to its raw CHAR column.
+        assert(batchScanOf(df).charVarcharReadNormalization.isEmpty)
+        val filters = df.queryExecution.sparkPlan.collect { case f: FilterExec => f.condition }
+        assert(filters.exists(_.exists {
+          case CharVarcharUtils.ReadSidePadding(a: AttributeReference, 5) => a.name == "c"
+          case _ => false
+        }), filters)
+        if (cond == "c = 'a'") {
+          assert(filters.exists(_.exists {
+            case Literal(v: UTF8String, _) => v.toString == "a    "
+            case _ => false
+          }), filters.toString)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62679: a checked CHAR predicate trims excess blanks, even when pushed") {
+    val emoji = CharVarcharFilterData.emoji
+    val native = Seq("v2")
+    val cases = Seq(
+      ("c = 'abc  '", Seq(Row(5, "abc  ")), native ++ Seq("partial", "v2reject")),
+      // Standard CHAR vs STRING preserves the unpadded literal's length.
+      ("c = 'abc'", Nil, native),
+      ("c = CAST('abc' AS CHAR(5))", Seq(Row(5, "abc  ")), native),
+      (s"c = '$emoji    '", Seq(Row(6, s"$emoji    ")), native),
+      ("c = '     '", Seq(Row(7, "     ")), native),
+      ("c IS NULL", Seq(Row(4, null)), native),
+      ("c = 'abc  ' OR c IS NULL", Seq(Row(4, null), Row(5, "abc  ")), native),
+      ("c IN ('abc  ', 'abcde')", Seq(Row(3, "abcde"), Row(5, "abc  ")), native))
+    withSQLConf(standard -> "true", SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.OPTIMIZER_INSET_CONVERSION_THRESHOLD.key -> "1",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      for ((cond, answer, modes) <- cases) {
+        def query(mode: String): DataFrame = filterSource(mode).filter(cond).select("id", "c")
+        val expected = withSQLConf(scanOff) { query("v2reject").collect().toSeq }
+        assert(expected == answer, cond)
+        withSQLConf(scanOn) {
+          modes.foreach { mode =>
+            val df = query(mode)
+            val offered = offeredFilters(df)
+            assert(offered.exists(_.contains(CharVarcharFilterData.checkMarker)), (mode, offered))
+            assert(!offeredPadding(offered), offered)
+            // A filtered read uses the ordinary check on raw rows, even after full acceptance.
+            assert(batchScanOf(df).charVarcharReadNormalization.isEmpty)
+            assert(hasFilterExec(df))
+            val scan = df.queryExecution.optimizedPlan.collectFirst {
+              case r: DataSourceV2ScanRelation => r
+            }.get
+            assert(scan.pushedFilters.isEmpty, scan.pushedFilters)
+            checkAnswer(df, expected)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62679: a V2 source may screen malformed CHAR but cannot invent a match") {
+    withSQLConf(standard -> "true", SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      for (column <- Seq("id", "c")) {
+        def query(mode: String, literal: String): DataFrame = {
+          filterSource(mode, malformed = true).filter(s"c = '$literal'").select(column)
+        }
+        // Without screening the invalid "abcdeX" is reached even when only id is requested.
+        withSQLConf(scanOff) {
+          val df = query("v2", "abc  ")
+          assert(!offeredFilters(df).exists(_.contains(CharVarcharFilterData.checkMarker)))
+          assert(failsLengthCheck(df))
+        }
+        withSQLConf(scanOn) {
+          assert(failsLengthCheck(query("v2reject", "abc  ")))
+          // The native equality discards "abcdeX" for this literal. The partial filter only
+          // discards NULLs, so this invalid row still reaches Spark's check.
+          checkAnswer(query("v2", "abc  "), if (column == "id") Row(5) else Row("abc  "))
+          assert(failsLengthCheck(query("partial", "abc  ")))
+          // The fully accepted equality truncates "abcdeX" when screening and returns it for
+          // "abcde". Its id must not escape even when the projection doesn't read c.
+          assert(failsLengthCheck(query("v2", "abcde")))
+          // Neither treating invalid input as NULL nor using raw nullness validates a survivor.
+          for (cond <- Seq("c IS NULL", "c IS NOT NULL")) {
+            assert(failsLengthCheck(filterSource("v2", malformed = true)
+              .filter(cond).select(column)), (cond, column))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62679: checked CHAR pushdown uses the analyzed read mode") {
+    withSQLConf(scanOn, SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      for (checked <- Seq(false, true)) {
+        val df = withSQLConf(standard -> checked.toString) {
+          // A pruning reader can acquire a first-class CHAR encoder if the config changes.
+          // Use an unpruned reader to isolate the analyzed choice between padding and checking.
+          val query = filterSource("unpruned").filter("c = 'abc  '").select("id")
+          query.queryExecution.assertAnalyzed()
+          query
+        }
+        withSQLConf(standard -> (!checked).toString) {
+          val offered = offeredFilters(df)
+          assert(offered.exists(_.contains(CharVarcharFilterData.checkMarker)) == checked, offered)
+          assert(offeredPadding(offered) == !checked, offered)
+          checkAnswer(df, if (checked) Seq(Row(5)) else Nil)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62679: checked CHAR pushdown excludes VARCHAR, nested CHAR and V1 filters") {
+    withSQLConf(scanOn, standard -> "true", SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      for ((mode, condition, id) <- Seq(
+          ("v2", "v = 'ab'", 1), ("v2", "s.f = 'a    '", 2), ("v1", "c = 'abc  '", 5))) {
+        val df = filterSource(mode).filter(condition).select("id")
+        val offered = offeredFilters(df)
+        assert(offered.isEmpty, (condition, offered))
+        checkAnswer(df, Row(id))
+      }
+    }
+  }
+
+  test("SPARK-62679: a rejected checked CHAR filter is not retried on raw partition keys") {
+    withSQLConf(scanOn, standard -> "true", SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      val df = filterSource("partition").filter("id > 3 AND c = 'abc  '").select("id", "c")
+      val scan = batchScanOf(df).scan.asInstanceOf[CharVarcharFilterScan]
+      assert(scan.offered.exists(_.contains(CharVarcharFilterData.checkMarker)), scan.offered)
+      val retried = scan.conditions.collect { case CharPartitionMatches(p) =>
+        p.references().toSeq.flatMap(_.fieldNames())
+      }.flatten
+      assert(retried == Seq("id"), retried)
+      // The raw partition key for row 5 has three trailing blanks, not two.
+      checkAnswer(df, Row(5, "abc  "))
+    }
+  }
+
+  test("SPARK-62679: collated CHAR supports checked null tests but not comparisons") {
+    withSQLConf(scanOn, standard -> "true", SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.OPTIMIZER_INSET_CONVERSION_THRESHOLD.key -> "1") {
+      val cases = Seq(
+        ("c IS NULL", true, Seq(4)),
+        ("c IS NOT NULL", true, Seq(1, 2, 3, 5, 6, 7)),
+        ("c = 'ABC  '", false, Seq(5)),
+        ("c IN ('ABC  ', 'ZZZZZ')", false, Seq(5)))
+      for ((cond, push, ids) <- cases) {
+        val df = filterSource("collated").filter(cond).select("id")
+        val offered = offeredFilters(df)
+        if (push) {
+          assert(offered.exists(_.contains(CharVarcharFilterData.checkMarker)), (cond, offered))
+        } else {
+          assert(offered.isEmpty, (cond, offered))
+        }
+        checkAnswer(df, ids.map(Row(_)))
+      }
+    }
+  }
+
+  test("SPARK-62679: a mixed OR is not offered as a checked CHAR predicate") {
+    for (flag <- Seq(scanOff, scanOn)) {
+      withSQLConf(flag, standard -> "true", SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+        val df = filterSource("v2").filter("c = 'abc  ' OR id = 2").select("id")
+        val offered = offeredFilters(df)
+        assert(offered.isEmpty, (flag, offered))
+        checkAnswer(df, Seq(Row(2), Row(5)))
+      }
+    }
+  }
+
+  test("SPARK-62679: checked CHAR pruning cannot skip an earlier division error") {
+    withSQLConf(scanOn, standard -> "true", SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> "true") {
+      // Row 1 does not match the CHAR equality. Pruning it would hide the division by zero.
+      val source = filterSource("v2")
+      val eq = "c = 'abc  '"
+      val control = source.filter(eq).select("id")
+      val accepted = batchScanOf(control).scan.asInstanceOf[CharVarcharFilterScan].conditions
+      assert(accepted.contains(CharCheckedEquals(5, "abc  ")), accepted)
+      checkAnswer(control, Row(5))
+      val df = source.filter(s"1 DIV (id - 1) > 0 AND $eq").select("id")
+      assert(batchScanOf(df).charVarcharReadNormalization.isEmpty)
+      assert(!offeredFilters(df).exists(_.contains(CharVarcharFilterData.checkMarker)))
+      val err = intercept[org.apache.spark.SparkArithmeticException](df.collect())
+      assert(err.getCondition == "DIVIDE_BY_ZERO")
+    }
+  }
+
+  test("a partially pushed CHAR predicate is rechecked on normalized values") {
+    withSQLConf(scanOn) {
+      val df = filterSource("partial").filter("c = 'a'").select("id")
+      assert(offeredPadding(offeredFilters(df)))
+      val filter = df.queryExecution.sparkPlan.collectFirst { case f: FilterExec => f.condition }
+        .getOrElse(fail(s"missing residual in ${df.queryExecution.sparkPlan}"))
+      assert(filter.exists {
+        case EqualTo(CharVarcharUtils.ReadSidePadding(a: AttributeReference, 5), Literal(v, _)) =>
+          a.name == "c" && v == UTF8String.fromString("a    ")
+        case _ => false
+      }, filter)
+      val scan = df.queryExecution.optimizedPlan.collectFirst {
+        case r: DataSourceV2ScanRelation => r
+      }.get
+      assert(!scan.pushedFilters.exists(_.isInstanceOf[EqualTo]), scan.pushedFilters)
+      // The source prunes NULLs but returns nonmatching, non-null rows too.
+      checkAnswer(df, Row(2))
+    }
+  }
+
+  test("a rejected CHAR predicate still guards the next conjunct on an aliased table") {
+    Seq(scanOff, scanOn).foreach { flag =>
+      withSQLConf(flag, SQLConf.ANSI_ENABLED.key -> "true") {
+        val df = filterSource("v2reject").as("t")
+          .filter("t.c = 'a' AND 1 / (t.id - 1) > 0").select("id")
+        checkAnswer(df, Row(2))
+      }
+    }
+  }
+
+  test("a VARCHAR predicate is not given the padding of a CHAR column") {
+    withSQLConf(scanOn) {
+      val df = filterSource("v2").filter("v = 'ab'").select("id")
+      val offered = offeredFilters(df)
+      assert(!offeredPadding(offered), offered.mkString(", "))
+      checkAnswer(df, Row(1))
+    }
+  }
+
+  test("a predicate on a CHAR field of a struct is not pushed") {
+    val cond = "s.f = 'a'"
+    val expected = withSQLConf(scanOff) {
+      filterSource("v2").filter(cond).select("id").collect().toSeq
+    }
+    withSQLConf(scanOn, SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      val df = filterSource("v2").filter(cond).select("id")
+      assert(offeredFilters(df).isEmpty)
+      checkAnswer(df, expected)
+      assert(hasFilterExec(df))
+    }
+  }
+
+  test("a source that takes V1 filters does not get a CHAR predicate") {
+    val expected = withSQLConf(scanOff) {
+      filterSource("v1").filter("c = 'a'").select("id").collect().toSeq
+    }
+    withSQLConf(scanOn, SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      val df = filterSource("v1").filter("c = 'a'").select("id")
+      assert(offeredFilters(df).isEmpty)
+      checkAnswer(df, expected)
+      assert(hasFilterExec(df))
+    }
+    assert(expected == Seq(Row(2)))
+  }
 }
 
 /** The table of the sources below: raw CHAR values, which the sources do not pad. */
@@ -1325,11 +1760,42 @@ class CharVarcharExternalRowTableProvider extends SimpleTableProvider {
 }
 
 /** A V1 fallback that filters stored values before returning external Rows. */
-private class FilteringExternalRowTable extends CharVarcharV1ScanTable {
-  private val rowSchema = StructType.fromDDL("c CHAR(3), v VARCHAR(1)")
+private class FilteringExternalRowTable(v2: Boolean) extends CharVarcharV1ScanTable {
+  private val rowSchema = StructType.fromDDL("c CHAR(3), v VARCHAR(1), id INT")
   override def schema(): StructType = rowSchema
 
-  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+  private def scan(keep: Row => Boolean): Scan = new V1Scan {
+    override def readSchema(): StructType = rowSchema
+    override def toV1TableScan[T <: BaseRelation with TableScan](context: SQLContext): T = {
+      new BaseRelation with TableScan {
+        override def sqlContext: SQLContext = context
+        override def schema: StructType = rowSchema
+        override def buildScan(): RDD[Row] =
+          context.sparkContext.parallelize(Seq(Row(null, "too long", null), Row("x", "y", 1))
+            .filter(keep))
+      }.asInstanceOf[T]
+    }
+  }
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = if (v2) {
+    new SupportsPushDownV2Filters {
+      private var pushed = Array.empty[Predicate]
+      override def pushPredicates(filters: Array[Predicate]): Array[Predicate] = {
+        val (accepted, rest) = filters.partition(p =>
+          Set("IS_NULL", "IS_NOT_NULL").contains(p.name()) &&
+            p.children().head.isInstanceOf[NamedReference])
+        pushed = accepted
+        rest
+      }
+      override def pushedPredicates(): Array[Predicate] = pushed
+      override def build(): Scan = scan { row =>
+        pushed.forall { p =>
+          val i = rowSchema.fieldIndex(p.references().head.fieldNames().head)
+          row.isNullAt(i) == (p.name() == "IS_NULL")
+        }
+      }
+    }
+  } else {
     new SupportsPushDownCatalystFilters {
       private var predicates = Seq.empty[Expression]
       override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
@@ -1338,28 +1804,65 @@ private class FilteringExternalRowTable extends CharVarcharV1ScanTable {
       }
       override def pushedFilters: Array[Predicate] =
         predicates.flatMap(DataSourceV2Strategy.translateFilterV2).toArray
-      override def build(): Scan = new V1Scan {
-        override def readSchema(): StructType = rowSchema
-        override def toV1TableScan[T <: BaseRelation with TableScan](context: SQLContext): T = {
-          new BaseRelation with TableScan {
-            override def sqlContext: SQLContext = context
-            override def schema: StructType = rowSchema
-            override def buildScan(): RDD[Row] = {
-              val bound = predicates.map(_.transform {
-                case a: AttributeReference =>
-                  BoundReference(rowSchema.fieldIndex(a.name), a.dataType, a.nullable)
-              })
-              val kept = Seq(Row(null, "too long"), Row("x", "y")).filter { row =>
-                val raw = InternalRow(
-                  UTF8String.fromString(row.getString(0)), UTF8String.fromString(row.getString(1)))
-                bound.forall(_.eval(raw) == true)
-              }
-              context.sparkContext.parallelize(kept)
-            }
-          }.asInstanceOf[T]
+      override def build(): Scan = {
+        val bound = predicates.map(_.transform {
+          case a: AttributeReference =>
+            BoundReference(rowSchema.fieldIndex(a.name), a.dataType, a.nullable)
+        })
+        scan { row =>
+          val raw = InternalRow(UTF8String.fromString(row.getString(0)),
+            UTF8String.fromString(row.getString(1)), row.get(2))
+          bound.forall(_.eval(raw) == true)
         }
       }
     }
+  }
+}
+
+/** A V1 fallback that can fully evaluate partition predicates before encoding external Rows. */
+class CharVarcharPartitionedRowTableProvider extends SimpleTableProvider {
+  override def getTable(options: CaseInsensitiveStringMap): Table = new CharVarcharV1ScanTable {
+    override def schema(): StructType = StructType.fromDDL("id INT, c CHAR(3)")
+    override def partitioning(): Array[Transform] =
+      Array(Expressions.identity("id"), Expressions.identity("c"))
+
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      class Builder extends SupportsPushDownV2Filters {
+        private var pushed = Array.empty[PartitionPredicate]
+        override def supportsIterativePushdown(): Boolean =
+          options.getBoolean("prunePartitions", false)
+        override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+          pushed ++= predicates.collect { case p: PartitionPredicate => p }
+          predicates.filterNot(_.isInstanceOf[PartitionPredicate])
+        }
+        override def pushedPredicates(): Array[Predicate] = pushed.toArray[Predicate]
+        override def build(): Scan = new V1Scan {
+          override def readSchema(): StructType = schema()
+          override def toV1TableScan[T <: BaseRelation with TableScan](context: SQLContext): T = {
+            new BaseRelation with TableScan {
+              override def sqlContext: SQLContext = context
+              override def schema: StructType = readSchema()
+              override def buildScan(): RDD[Row] = {
+                val rows = Seq((0, "x"), (1, "abc "), (2, "x")).filter { case (id, c) =>
+                  val key = InternalRow(id, UTF8String.fromString(c))
+                  pushed.forall(_.eval(key))
+                }
+                context.sparkContext.parallelize(rows.map { case (id, c) => Row(id, c) })
+              }
+            }.asInstanceOf[T]
+          }
+        }
+      }
+      if (options.getBoolean("pruneColumns", false)) {
+        new Builder with SupportsPushDownRequiredColumns {
+          // Keep the full schema, including the reported CHAR type used by the external encoder.
+          override def pruneColumns(requiredSchema: StructType): Unit = ()
+        }
+      } else {
+        new Builder
+      }
+    }
+  }
 }
 
 /** A pruning V1 fallback whose external Row types differ from its declared types. */
@@ -1468,6 +1971,77 @@ class CharVarcharColumnarScan extends Scan with Batch {
   }
 }
 
+/**
+ * A source whose scan reports plain STRING for the CHAR and VARCHAR columns it returns, with no
+ * declared type in the field metadata, as a source does that builds its read schema itself. The
+ * table declares the types, which only the output of its relation carries.
+ */
+class CharVarcharBareStringTableProvider extends SimpleTableProvider {
+  override def getTable(options: CaseInsensitiveStringMap): Table = {
+    new CharVarcharBareStringTable
+  }
+}
+
+class CharVarcharBareStringTable extends Table with SupportsRead {
+  override def name(): String = "char-varchar-bare-string"
+
+  override def schema(): StructType = CharVarcharRawData.schema
+
+  override def capabilities(): java.util.Set[TableCapability] = {
+    java.util.EnumSet.of(TableCapability.BATCH_READ)
+  }
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+    new ScanBuilder with SupportsPushDownRequiredColumns {
+      private var requiredSchema: StructType = CharVarcharRawData.schema
+
+      override def pruneColumns(requiredSchema: StructType): Unit = {
+        this.requiredSchema = requiredSchema
+      }
+
+      override def build(): Scan = {
+        val required = StructType(
+          CharVarcharUtils.replaceCharVarcharWithStringInSchema(requiredSchema)
+            .map(_.copy(metadata = Metadata.empty)))
+        new CharVarcharBareStringScan(required)
+      }
+    }
+  }
+}
+
+class CharVarcharBareStringScan(required: StructType) extends Scan with Batch {
+  override def readSchema(): StructType = required
+
+  override def toBatch: Batch = this
+
+  override def planInputPartitions(): Array[InputPartition] = Array(new InputPartition {})
+
+  override def createReaderFactory(): PartitionReaderFactory = {
+    // The ordinals, not the scan, go to the factory, which is serialized, unlike the scan.
+    val ordinals = required.map(field => CharVarcharRawData.schema.fieldIndex(field.name))
+    new CharVarcharBareStringReaderFactory(ordinals)
+  }
+}
+
+/** Returns the raw values of the columns at `ordinals` of the table: it does not pad or check. */
+class CharVarcharBareStringReaderFactory(ordinals: Seq[Int]) extends PartitionReaderFactory {
+  override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
+    val rows = CharVarcharRawData.rows.iterator.map { row =>
+      InternalRow.fromSeq(ordinals.map(row.get).map {
+        case s: String => UTF8String.fromString(s)
+        case other => other
+      })
+    }
+    new PartitionReader[InternalRow] {
+      override def next(): Boolean = rows.hasNext
+
+      override def get(): InternalRow = rows.next()
+
+      override def close(): Unit = {}
+    }
+  }
+}
+
 /** A source whose scan holds its rows in memory, as a LocalScan does. */
 class CharVarcharLocalScanTableProvider extends SimpleTableProvider {
   override def getTable(options: CaseInsensitiveStringMap): Table = new CharVarcharLocalScanTable
@@ -1514,6 +2088,209 @@ class CharVarcharInferredFilterTableProvider extends SimpleTableProvider {
 
         override def build(): Scan = new CharVarcharColumnarScan
       }
+    }
+  }
+}
+
+/** The table of the V2 filter sources: raw CHAR values, with a CHAR field in a struct. */
+object CharVarcharFilterData {
+  def schemaFor(c: CharType): StructType = new StructType().add("id", "int").add("c", c)
+    .add("v", VarcharType(3)).add("s", new StructType().add("f", CharType(5)))
+  val schema: StructType = schemaFor(CharType(5))
+  val checkMarker = "CHAR_READ_SIDE_CHECK"
+  val emoji: String = Character.toString(0x1F600)
+
+  private def u(s: String): UTF8String = UTF8String.fromString(s)
+
+  val rows: Seq[InternalRow] = Seq(
+    InternalRow(1, u("ab"), u("ab"), InternalRow(u("ab"))),
+    InternalRow(2, u("a"), u("abc"), InternalRow(u("a"))),
+    InternalRow(3, u("abcde"), u("x"), InternalRow(u("abcde"))),
+    InternalRow(4, null, null, null),
+    InternalRow(5, u("abc   "), null, null),
+    InternalRow(6, u(emoji), null, null),
+    InternalRow(7, u("      "), null, null))
+
+  val malformedRow: InternalRow = InternalRow(8, u("abcdeX"), null, null)
+}
+
+/** A condition that a source evaluates on the raw rows. */
+sealed trait CharVarcharFilterCondition extends Serializable
+case object CharIsNotNull extends CharVarcharFilterCondition
+case class CharNullOrInvalid(length: Int) extends CharVarcharFilterCondition
+case class CharPaddedEquals(length: Int, value: String) extends CharVarcharFilterCondition
+case class CharCheckedEquals(length: Int, value: String) extends CharVarcharFilterCondition
+case class CharPartitionMatches(predicate: PartitionPredicate) extends CharVarcharFilterCondition
+
+/**
+ * A source of raw CHAR values whose scan builder takes the filters as the option `mode` says:
+ * `v2` handles equalities on the padded or checked column. `partial` prunes nonmatches
+ * conservatively and returns the equality for Spark to recheck. `v2reject` rejects both
+ * markers; `unpruned` is like `v2` without column pruning. `v1` rejects V1 filters.
+ * `partition` accepts only second-pass predicates on its raw partition keys; `collated` gives c a
+ * case-insensitive collation.
+ */
+class CharVarcharFilterTableProvider extends SimpleTableProvider {
+  override def getTable(options: CaseInsensitiveStringMap): Table = {
+    new CharVarcharFilterTable(options.getOrDefault("mode", "v2"),
+      options.getBoolean("malformed", false))
+  }
+}
+
+class CharVarcharFilterTable(mode: String, malformed: Boolean) extends Table with SupportsRead {
+  override def name(): String = "char-varchar-filter"
+
+  override def schema(): StructType = if (mode == "collated") {
+    CharVarcharFilterData.schemaFor(CharType(5, "UTF8_LCASE"))
+  } else {
+    CharVarcharFilterData.schema
+  }
+
+  override def partitioning(): Array[Transform] = if (mode == "partition") {
+    Array(Expressions.identity("id"), Expressions.identity("c"))
+  } else {
+    Array.empty
+  }
+
+  override def capabilities(): java.util.Set[TableCapability] = {
+    java.util.EnumSet.of(TableCapability.BATCH_READ)
+  }
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = mode match {
+    case "v1" => new ScanBuilder with SupportsPushDownFilters {
+      private var offered = Seq.empty[String]
+
+      override def pushFilters(filters: Array[sources.Filter]): Array[sources.Filter] = {
+        offered = filters.toSeq.map(_.toString)
+        filters
+      }
+
+      override def pushedFilters(): Array[sources.Filter] = Array.empty
+
+      override def build(): Scan =
+        new CharVarcharFilterScan(offered, Seq.empty, schema(), malformed)
+    }
+    case "unpruned" => new FilterBuilder
+    case _ => new FilterBuilder with SupportsPushDownRequiredColumns {
+      override def pruneColumns(requiredSchema: StructType): Unit = {
+        required = requiredSchema
+      }
+    }
+  }
+
+  private class FilterBuilder extends SupportsPushDownV2Filters {
+    private var pushed = Array.empty[Predicate]
+    private var conditions = Seq.empty[CharVarcharFilterCondition]
+    private var offered = Seq.empty[String]
+    protected var required: StructType = schema()
+
+    override def supportsIterativePushdown(): Boolean = mode == "partition"
+
+    override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+      offered ++= predicates.toSeq.map(_.toString)
+      val (accepted, rejected) = predicates.partition(toCondition(_).isDefined)
+      pushed ++= accepted
+      conditions ++= accepted.toSeq.flatMap(toCondition).map {
+        case _: CharPaddedEquals | _: CharCheckedEquals if mode == "partial" => CharIsNotNull
+        case other => other
+      }
+      if (mode == "partial") rejected ++ accepted.filter(_.name() == "=") else rejected
+    }
+
+    override def pushedPredicates(): Array[Predicate] = pushed
+
+    override def build(): Scan =
+      new CharVarcharFilterScan(offered, conditions, required, malformed)
+
+    private def toCondition(p: Predicate): Option[CharVarcharFilterCondition] = p match {
+      case part: PartitionPredicate => Some(CharPartitionMatches(part))
+      case _ if mode == "partition" => None
+      case _ => dataCondition(p)
+    }
+
+    private def dataCondition(p: Predicate): Option[CharVarcharFilterCondition] = {
+      def width(e: V2Expression, marker: String): Option[Int] = e match {
+        case g: GeneralScalarExpression if mode != "v2reject" && g.name() == marker =>
+          g.children().toSeq match {
+            case Seq(r: NamedReference, LiteralValue(n: Int, IntegerType),
+                LiteralValue(pad: UTF8String, StringType))
+                if r.fieldNames().toSeq == Seq("c") && pad.toString == " " => Some(n)
+            case _ => None
+          }
+        case _ => None
+      }
+      (p.name(), p.children().toSeq) match {
+        case ("=", Seq(col, LiteralValue(v: UTF8String, _))) =>
+          width(col, CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING)
+            .map(CharPaddedEquals(_, v.toString)).orElse {
+              width(col, CharVarcharFilterData.checkMarker).map(CharCheckedEquals(_, v.toString))
+            }
+        case ("IS_NULL", Seq(col)) =>
+          width(col, CharVarcharFilterData.checkMarker).map(CharNullOrInvalid.apply)
+        case ("IS_NOT_NULL", Seq(r: NamedReference)) if r.fieldNames().toSeq == Seq("c") =>
+          Some(CharIsNotNull)
+        case ("IS_NOT_NULL", Seq(col)) =>
+          width(col, CharVarcharFilterData.checkMarker).map(_ => CharIsNotNull)
+        case _ => None
+      }
+    }
+  }
+}
+
+class CharVarcharFilterScan(
+    val offered: Seq[String],
+    val conditions: Seq[CharVarcharFilterCondition],
+    required: StructType,
+    malformed: Boolean) extends Scan with Batch {
+  // With first-class types off, report STRING with the declared type in the metadata.
+  override def readSchema(): StructType = {
+    CharVarcharUtils.replaceCharVarcharWithStringInSchema(required)
+  }
+
+  override def toBatch: Batch = this
+
+  override def planInputPartitions(): Array[InputPartition] = Array(new InputPartition {})
+
+  override def createReaderFactory(): PartitionReaderFactory = {
+    val ordinals = required.map(f => CharVarcharFilterData.schema.fieldIndex(f.name))
+    new CharVarcharFilterReaderFactory(conditions, ordinals, malformed)
+  }
+}
+
+/** Returns the raw rows that satisfy the conditions, which it evaluates on the raw values. */
+class CharVarcharFilterReaderFactory(
+    conditions: Seq[CharVarcharFilterCondition],
+    ordinals: Seq[Int],
+    malformed: Boolean) extends PartitionReaderFactory {
+  override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
+    val data = CharVarcharFilterData.rows
+    val rows = (if (malformed) data :+ CharVarcharFilterData.malformedRow else data).iterator
+    val matching = rows.filter { row =>
+      conditions.forall {
+        case CharIsNotNull => !row.isNullAt(1)
+        case CharPartitionMatches(p) => p.eval(InternalRow(row.getInt(0), row.getUTF8String(1)))
+        case CharNullOrInvalid(length) =>
+          // A source-side conversion to NULL can also admit an invalid row for IS NULL.
+          row.isNullAt(1) || row.getUTF8String(1).trimRight().numChars() > length
+        case CharPaddedEquals(length, value) =>
+          !row.isNullAt(1) &&
+            CharVarcharCodegenUtils.readSidePadding(row.getUTF8String(1), length).toString == value
+        case CharCheckedEquals(length, value) =>
+          // RPAD computes the checked value for every valid input. For invalid input it may
+          // truncate a nonblank suffix and return a candidate that Spark still has to check.
+          val raw = row.getUTF8String(1)
+          raw != null && raw.rpad(length, UTF8String.fromString(" ")).toString == value
+      }
+    }
+    new PartitionReader[InternalRow] {
+      override def next(): Boolean = matching.hasNext
+
+      override def get(): InternalRow = {
+        val row = matching.next()
+        InternalRow.fromSeq(ordinals.map(i => row.get(i, CharVarcharFilterData.schema(i).dataType)))
+      }
+
+      override def close(): Unit = {}
     }
   }
 }

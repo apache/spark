@@ -273,8 +273,18 @@ case class ExpressionEncoder[T](
    */
   def resolveAndBind(
       attrs: Seq[Attribute] = DataTypeUtils.toAttributes(schema),
-      analyzer: Analyzer = SimpleAnalyzer): ExpressionEncoder[T] = {
-    val dummyPlan = CatalystSerde.deserialize(LocalRelation(attrs))(this)
+      analyzer: Analyzer = SimpleAnalyzer): ExpressionEncoder[T] =
+    resolveAndBind(attrs, analyzer, inputAnalyzed = false)
+
+  private[sql] def resolveAndBind(
+      attrs: Seq[Attribute],
+      analyzer: Analyzer,
+      inputAnalyzed: Boolean): ExpressionEncoder[T] = {
+    val input = LocalRelation(attrs)
+    // Validate the deserializer, but do not revalidate an analyzed result's types under a
+    // possibly different session configuration.
+    if (inputAnalyzed) input.setAnalyzed()
+    val dummyPlan = CatalystSerde.deserialize(input)(this)
     val analyzedPlan = analyzer.execute(dummyPlan)
     analyzer.checkAnalysis(analyzedPlan)
     val resolved = SimplifyCasts(analyzedPlan).asInstanceOf[DeserializeToObject].deserializer

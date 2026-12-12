@@ -35,6 +35,7 @@ import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, Exte
   ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, CatalystScan, PrunedFilteredScan, PrunedScan, TableScan}
+import org.apache.spark.sql.types.StructType
 
 /**
  * This rule performs string padding for char type.
@@ -49,6 +50,7 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
 
   private val readSidePaddingOverrideWarned = new AtomicBoolean(false)
   private val v2TablePadding = TreeNodeTag[Boolean]("v2TablePadding")
+  private val streamingFilePadding = TreeNodeTag[Boolean]("streamingFilePadding")
 
   private def warnReadSidePaddingOverride(): Unit = {
     if (readSidePaddingOverrideWarned.compareAndSet(false, true)) {
@@ -120,8 +122,13 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
           CharVarcharReadNormalization.fromOutput(mode, r.output).isDefined =>
         scanOwnedRead(r, mode)
       case r: LogicalRelation =>
-        ApplyCharTypePaddingHelper.readSidePadding(r, () =>
+        val padded = ApplyCharTypePaddingHelper.readSidePadding(r, () =>
           r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
+        if (r.isStreaming && r.relation.isInstanceOf[HadoopFsRelation] &&
+            padded._1.isInstanceOf[Project]) {
+          padded._1.setTagValue(streamingFilePadding, true)
+        }
+        padded
       // A DSv2 relation that records a read mode was analyzed already, and keeps the mode it was
       // analyzed with, as a LogicalRelation does.
       case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
@@ -157,15 +164,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     relation.copy(charVarcharReadMode = Some(mode)) -> Nil
   }
 
-  // These relations can normalize in their scan; PrepareV2ScanRead decides whether they do.
-  // A row-level operation needs the projection for its conditions and assignments.
-  private def isScanOwnedBatchRead(relation: DataSourceV2Relation): Boolean = {
-    relation.table match {
-      case _: RowLevelOperationTable => false
-      case table => table.capabilities().contains(TableCapability.BATCH_READ)
-    }
-  }
-
+  // Row-level operation scans follow the same policy as ordinary batch reads. A column that
+  // ResolveRowLevelCommandAssignments cleaned to preserve its stored value has no raw type here.
   private def padV2Read(r: DataSourceV2Relation): (LogicalPlan, Seq[(Attribute, Attribute)]) = {
     r.readPolicy.mode match {
       case None => r -> Nil
@@ -183,7 +183,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
           // Rebuilding a nullable struct can widen its fields' nullability or drop their
           // metadata. Keep the projection if a bare relation would expose a different schema;
           // its source attributes must still describe the captured table for refresh.
-          case p: Project if r.readPolicy.inScan && isScanOwnedBatchRead(r) &&
+          case p: Project if r.readPolicy.inScan &&
+              r.table.capabilities().contains(TableCapability.BATCH_READ) &&
               p.schema == r.schema =>
             val scanned = r.copy(charVarcharReadMode = Some(mode))
             scanned.copyTagsFrom(r)
@@ -200,6 +201,29 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   /** Only the analyzer's table padding projection, not a cached query's own SELECT list. */
   private[sql] def stripV2TablePadding(plan: LogicalPlan): LogicalPlan = plan match {
     case p @ Project(_, r: DataSourceV2Relation) if p.containsTag(v2TablePadding) => r
+    case other => other
+  }
+
+  /**
+   * FileStreamSource returns a fresh file read for each batch. When it backs a V2 stream, use
+   * the V2 declaration and mode captured at analysis, not a second normalization from the
+   * session in which getBatch constructed its DataFrame. Leave a source's own SELECT intact.
+   */
+  private[sql] def rawFileReadForStreamingFallback(plan: LogicalPlan): LogicalPlan = plan match {
+    case p @ Project(_, r: LogicalRelation) if p.containsTag(streamingFilePadding) =>
+      rawFileReadForStreamingFallback(r)
+    case r @ LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) =>
+      val raw = r.output.map { a =>
+        CharVarcharUtils.cleanAttrMetadata(a)
+          .withDataType(CharVarcharUtils.replaceCharVarcharWithStringAlways(a.dataType))
+      }
+      // The file reader gets its full schema from fs and its required schema from the output.
+      // Both must describe raw strings: a CSV reader validates the subset and parses by type.
+      def rawSchema(schema: StructType): StructType =
+        CharVarcharUtils.replaceCharVarcharWithStringAlways(schema).asInstanceOf[StructType]
+      val rawFiles = fs.copy(dataSchema = rawSchema(fs.dataSchema),
+        partitionSchema = rawSchema(fs.partitionSchema))(fs.sparkSession)
+      r.copy(relation = rawFiles, output = raw, charVarcharReadMode = None)
     case other => other
   }
 
@@ -326,7 +350,17 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   // projects directly on top of the read relation.
   private def targetColumnPaddings(query: LogicalPlan): AttributeMap[Expression] = {
     AttributeMap(query.collect {
-      case Project(projectList, ExtractV2Table(_: RowLevelOperationTable)) =>
+      case r @ ExtractV2Table(_: RowLevelOperationTable) if r.readNormalization.isDefined =>
+        // The query references normalized values. The connector and the runtime group filter
+        // instead evaluate the command condition against stored values.
+        val norm = r.readNormalization.get
+        norm.columns.map { column =>
+          val attr = r.output(column.ordinal)
+          attr -> CharVarcharUtils.addPaddingForScan(CharVarcharUtils.cleanAttrMetadata(attr),
+            column.rawType, norm.mode, r.readPolicy.firstClassTypes)
+        }
+      case Project(projectList, r @ ExtractV2Table(_: RowLevelOperationTable))
+          if r.charVarcharReadMode.isEmpty =>
         projectList.collect {
           case alias: Alias if hasRawType(alias) =>
             val padded = alias.child.transform {

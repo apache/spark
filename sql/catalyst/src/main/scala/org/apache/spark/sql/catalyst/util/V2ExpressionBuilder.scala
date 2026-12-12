@@ -530,6 +530,72 @@ class V2ExpressionBuilder(
     }
   }
 
+  /**
+   * Builds a pruning predicate for a checked CHAR filter above a raw batch scan. The
+   * ordinary translator (also used for writes) must not translate a read-side length check:
+   * trimming and padding reproduce its value on valid inputs, not its error on invalid ones.
+   */
+  private[sql] def buildScanCharPredicate(output: AttributeSet): Option[V2Predicate] = {
+    // Only peel a cast to the same unbounded string type. Neither a different width nor
+    // a new collation is a no-op. The compared operand itself must be the read check.
+    def checkedColumn(expr: Expression, binaryOnly: Boolean): Option[V2Expression] =
+      CharVarcharUtils.stripCastToPlainString(expr) match {
+        case CharVarcharUtils.CheckedCharColumn(a, c) if output.contains(a) &&
+            (!binaryOnly || c.isUTF8BinaryCollation) =>
+          Some(new GeneralScalarExpression(CharVarcharUtils.V2_CHAR_READ_SIDE_CHECK,
+            Array[V2Expression](FieldReference(Seq(a.name)), LiteralValue(c.length, IntegerType),
+              LiteralValue(UTF8String.fromString(" "), StringType))))
+        case _ => None
+      }
+
+    object BinaryCheckedColumn {
+      def unapply(expr: Expression): Option[V2Expression] = checkedColumn(expr, binaryOnly = true)
+    }
+
+    // Keep the analyzed literal's value, including its padding (or lack thereof) and NULL.
+    // CHAR/VARCHAR literal types must not introduce another length conversion at the source.
+    def withLiterals(
+        name: String, col: V2Expression, exprs: Seq[Expression]): Option[V2Predicate] = {
+      val args = exprs.collect {
+        case Literal(value, st: StringType) if st.isUTF8BinaryCollation =>
+          LiteralValue(value, StringType)
+      }
+      Option.when(args.nonEmpty && args.length == exprs.length) {
+        new V2Predicate(name, (col +: args).toArray[V2Expression])
+      }
+    }
+
+    // Every leaf must be a supported check. In particular, do not introduce new pushdown
+    // of an unrelated expression buried inside an OR; top-level conjuncts are offered separately.
+    def translate(p: Expression): Option[V2Predicate] = p match {
+      case b @ BinaryComparison(BinaryCheckedColumn(c), lit: Literal) =>
+        withLiterals(b.sqlOperator, c, Seq(lit))
+      case b @ BinaryComparison(lit: Literal, BinaryCheckedColumn(c)) =>
+        withLiterals(flipComparisonOperatorName(b.sqlOperator), c, Seq(lit))
+      case In(BinaryCheckedColumn(c), list) => withLiterals("IN", c, list)
+      case InSet(BinaryCheckedColumn(c), values) if values.nonEmpty =>
+        val args = values.iterator.map(LiteralValue(_, StringType))
+        Some(new V2Predicate("IN", (Iterator.single(c) ++ args).toArray))
+      case IsNull(col) =>
+        checkedColumn(col, binaryOnly = false).map(c => new V2Predicate("IS_NULL", Array(c)))
+      case IsNotNull(col) =>
+        checkedColumn(col, binaryOnly = false).map(c => new V2Predicate("IS_NOT_NULL", Array(c)))
+      case And(l, r) =>
+        for {
+          left <- translate(l)
+          right <- translate(r)
+        } yield new V2And(left, right)
+      case Or(l, r) =>
+        for {
+          left <- translate(l)
+          right <- translate(r)
+        } yield new V2Or(left, right)
+      case Not(child) => translate(child).map(new V2Not(_))
+      case _ => None
+    }
+    if (e.deterministic) translate(e) else None
+  }
+
   // Identity compile is only valid vs a literal Spark already padded to the CHAR length.
   private def isFoldableStringOfLen(expr: Expression, n: Int): Boolean = expr match {
     case Literal(s: UTF8String, _) => s.numChars() == n

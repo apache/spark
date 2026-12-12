@@ -22,8 +22,8 @@ import scala.util.control.NonFatal
 import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.{DataFrame, Dataset, Row}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
+import org.apache.spark.sql.classic
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
-import org.apache.spark.sql.classic.Dataset.ofRows
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.execution.streaming.Sink
 import org.apache.spark.sql.streaming.DataStreamWriter
@@ -34,8 +34,7 @@ class ForeachBatchSink[T](batchWriter: (Dataset[T], Long) => Unit, encoder: Expr
   override def addBatch(batchId: Long, data: DataFrame): Unit = {
     val node = LogicalRDD.fromDataset(rdd = data.queryExecution.toRdd, originDataset = data,
       isStreaming = false)
-    implicit val enc = encoder
-    val ds = ofRows(data.sparkSession, node).as[T]
+    val ds = classic.Dataset[T](data.sparkSession, node)(encoder)
     // SPARK-47329 - for stateful queries that perform multiple operations on the dataframe, it is
     // highly recommended to persist the dataframe to prevent state stores from reloading
     // state multiple times in each batch. We cannot however always call `persist` on the dataframe

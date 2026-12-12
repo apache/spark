@@ -33,7 +33,136 @@ import org.apache.spark.util.ArrayImplicits._
 object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
   // visible for testing
-  private[sql] val CHAR_VARCHAR_TYPE_STRING_METADATA_KEY = "__CHAR_VARCHAR_TYPE_STRING"
+  private[sql] val CHAR_VARCHAR_TYPE_STRING_METADATA_KEY =
+    StructType.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+
+  /** Driver-only read policy attached to the existing raw type, never to the stored schema. */
+  private[sql] object StreamingCharPadding extends Enumeration {
+    val Raw, Padded, Mixed, NoCommonDeclaration = Value
+
+    def get(metadata: Metadata): Option[Value] =
+      metadata.getRuntimeValue[Value](CHAR_VARCHAR_TYPE_STRING_METADATA_KEY)
+
+    def mark(metadata: Metadata, policy: Value): Metadata =
+      new MetadataBuilder().withMetadata(metadata)
+        .putRuntimeValue(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, policy).build()
+
+    private def unmark(metadata: Metadata): Metadata = {
+      if (get(metadata).isEmpty) return metadata
+      // Replacing the type string clears just its runtime companion.
+      val key = CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+      new MetadataBuilder().withMetadata(metadata).putString(key, metadata.getString(key)).build()
+    }
+
+    // Once embedded in a struct the same field can carry values from different reads, even
+    // for expressions that simply forward an input type. Do not truncate either representation.
+    def embedded(md: Metadata): Metadata = get(md) match {
+      case Some(Raw | Padded) => mark(md, Mixed)
+      case _ => md
+    }
+
+    def merge(left: Metadata, right: Metadata): Metadata =
+      mergePolicies(left, left, right, nested = false)
+
+    private def mergePolicies(
+        out: Metadata,
+        left: Metadata,
+        right: Metadata,
+        nested: Boolean): Metadata = {
+      if ((out eq left) && (left eq right)) return out
+      val key = CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+      if (!out.contains(key) && !left.contains(key)) return out
+      val current = get(out)
+      if (current.contains(NoCommonDeclaration)) return out
+      val l = get(left)
+      val r = get(right)
+      if (!left.contains(key) || !right.contains(key) ||
+          left.getString(key) != right.getString(key) ||
+          l.contains(NoCommonDeclaration) || r.contains(NoCommonDeclaration)) {
+        // UNION can retain the first declaration even when the alternatives disagree. Keep
+        // that public metadata and its legacy semantics, but do not let a later merge mistake
+        // this partial result for a homogeneous CHAR. No declaration already implies that.
+        if (out.contains(key)) mark(out, NoCommonDeclaration) else out
+      } else if (l.isEmpty && r.isEmpty) {
+        out
+      } else {
+        val value = if (nested || l != r) Mixed else l.get
+        if (current.contains(value)) out
+        else new MetadataBuilder().withMetadata(out).putString(key, left.getString(key))
+          .putRuntimeValue(key, value).build()
+      }
+    }
+
+    // A schema describes values, not the read that produced them.
+    def publicSchema(s: StructType): StructType = {
+      if (!s.hasRuntimeMetadata) s else {
+        mapFields(s, s, s)((m, _, _) => unmark(m)).asInstanceOf[StructType]
+      }
+    }
+
+    // A Dataset Column can retain a union child's ExprId but not its current read policy.
+    // Keep the reference's name, qualifier, nullability and all unrelated metadata.
+    def bind(ref: AttributeReference, input: Attribute): AttributeReference = {
+      if (ref eq input) return ref
+      def fromInput(md: Metadata, actual: Metadata): Metadata = {
+        if (md eq actual) return md
+        val key = CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+        val policy = get(actual)
+        if (get(md) == policy && (policy.isEmpty || md.getString(key) == actual.getString(key))) {
+          return md
+        }
+        if (!actual.contains(key)) return md.withKeyRemoved(key)
+        val builder = new MetadataBuilder().withMetadata(md).putString(key, actual.getString(key))
+        policy.foreach(builder.putRuntimeValue(key, _))
+        builder.build()
+      }
+      val md = fromInput(ref.metadata, input.metadata)
+      val old = ref.dataType
+      val actual = input.dataType
+      val dt = if ((old ne actual) &&
+          (StructType.hasRuntimeMetadata(old) || StructType.hasRuntimeMetadata(actual))) {
+        mapFields(old, actual, actual)((m, a, _) => fromInput(m, a))
+      } else old
+      if ((md eq ref.metadata) && (dt eq old)) ref
+      else ref.copy(dataType = dt, metadata = md)(ref.exprId, ref.qualifier)
+    }
+
+    // Preserve the operator's chosen type, nullability and metadata. A like-declared CHAR
+    // slot that can contain a streaming value also needs the embedded policy when the
+    // chosen type came from an unmarked batch operand, or coercion dropped field metadata.
+    def forAlternatives(result: DataType, left: DataType, right: DataType): DataType = {
+      if (((left eq right) && (left eq result)) || (!StructType.hasCharVarcharMetadata(left) &&
+          !StructType.hasCharVarcharMetadata(right))) {
+        return result
+      }
+      mapFields(result, left, right)((md, l, r) => mergePolicies(md, l, r, nested = true))
+    }
+
+    private def mapFields(out: DataType, left: DataType, right: DataType)(
+        f: (Metadata, Metadata, Metadata) => Metadata): DataType = (out, left, right) match {
+      case (a: ArrayType, l: ArrayType, r: ArrayType) =>
+        val t = mapFields(a.elementType, l.elementType, r.elementType)(f)
+        if (t eq a.elementType) a else a.copy(elementType = t)
+      case (m: MapType, l: MapType, r: MapType) =>
+        val k = mapFields(m.keyType, l.keyType, r.keyType)(f)
+        val v = mapFields(m.valueType, l.valueType, r.valueType)(f)
+        if ((k eq m.keyType) && (v eq m.valueType)) m else m.copy(keyType = k, valueType = v)
+      case (s: StructType, l: StructType, r: StructType)
+          if s.length == l.length && s.length == r.length =>
+        var fields = s.fields
+        s.fields.indices.foreach { i =>
+          val field = s(i)
+          val dt = mapFields(field.dataType, l(i).dataType, r(i).dataType)(f)
+          val md = f(field.metadata, l(i).metadata, r(i).metadata)
+          if ((dt ne field.dataType) || (md ne field.metadata)) {
+            if (fields eq s.fields) fields = fields.clone()
+            fields(i) = field.copy(dataType = dt, metadata = md)
+          }
+        }
+        if (fields eq s.fields) s else StructType(fields)
+      case _ => out
+    }
+  }
 
   /** JVM method name used by [[addPaddingForScan]] when read-side CHAR padding is on. */
   private[sql] val READ_SIDE_PADDING = "readSidePadding"
@@ -52,6 +181,14 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * that length.
    */
   private[sql] val V2_CHAR_READ_SIDE_PADDING = "CHAR_READ_SIDE_PADDING"
+
+  /**
+   * V2 scan predicate operand under standard semantics. On valid values it is equivalent
+   * to trimming trailing ASCII spaces and padding to n characters, preserving NULL.
+   * Unlike the identity-eligible padding above, it may admit an invalid row, so Spark
+   * still checks the length of values that pass the pushed predicate.
+   */
+  private[sql] val V2_CHAR_READ_SIDE_CHECK = "CHAR_READ_SIDE_CHECK"
 
   /**
    * Like [[hasCharVarchar]], but also inspects [[UserDefinedType]] storage types.
@@ -530,6 +667,30 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }
   }
 
+  /** The top-level column and declared CHAR type of a read check, not a cast or padding. */
+  private[sql] object CheckedCharColumn {
+    def unapply(e: Expression): Option[(AttributeReference, CharType)] = e match {
+      case s @ StaticInvoke(_, result: StringType, CHAR_TYPE_READ_SIDE_CHECK,
+          Seq(a: AttributeReference, Literal(n: Int, IntegerType)), _, true, false, true, None)
+          if s.staticObject == classOf[CharVarcharCodegenUtils] && n >= 0 =>
+        // The raw attribute below a restored projection normally has its bound metadata cleaned.
+        // The check itself retains the width. Reject a conflicting type, collation or declaration.
+        def matches(dt: DataType): Boolean = dt match {
+          case t: StringType => t.collationId == result.collationId &&
+            (t.constraint == NoConstraint || t.constraint == FixedLength(n))
+          case _ => false
+        }
+        val declarationMatches = getRawType(a.metadata).forall {
+          case c: CharType => matches(c)
+          case _ => false
+        }
+        Option.when(matches(a.dataType) && matches(result) && declarationMatches) {
+          a -> CharType(n, result.collationId)
+        }
+      case _ => None
+    }
+  }
+
   /**
    * Matches what [[addPaddingForScan]] wraps a column in: the read-side CHAR padding, or under
    * standard CHAR/VARCHAR semantics one of the read-side checks. Extracts the wrapped expression,
@@ -578,7 +739,8 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     } else {
       val typeWithTargetCharLength = rawTypes.map(_.get).reduce(typeWithWiderCharLength)
       attrs.zip(rawTypes.map(_.get)).map { case (attr, rawType) =>
-        padCharToTargetLength(attr, rawType, typeWithTargetCharLength, alwaysPad).getOrElse(attr)
+        padCharToTargetLength(attr, rawType, typeWithTargetCharLength, alwaysPad, attr.metadata)
+          .getOrElse(attr)
       }
     }
   }
@@ -602,10 +764,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       expr: Expression,
       rawType: DataType,
       typeWithTargetCharLength: DataType,
-      alwaysPad: Boolean): Option[Expression] = {
+      alwaysPad: Boolean,
+      metadata: Metadata): Option[Expression] = {
     (rawType, typeWithTargetCharLength) match {
-      case (c: CharType, t: CharType) if alwaysPad || t.length > c.length =>
-        Some(createStringRPad(expr, Literal(t.length)))
+      case (c: CharType, t: CharType) =>
+        padComparedChar(expr, c.length, t.length, alwaysPad, metadata)
 
       case (StructType(fields), StructType(targets)) =>
         assert(fields.length == targets.length)
@@ -616,7 +779,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           val field = fields(i)
           val fieldExpr = GetStructField(expr, i, Some(field.name))
           val padded = padCharToTargetLength(
-            fieldExpr, field.dataType, targets(i).dataType, alwaysPad)
+            fieldExpr, field.dataType, targets(i).dataType, alwaysPad, metadata)
           // Accumulate: any single field needing padding means the struct must be rebuilt,
           // otherwise the padding computed for earlier fields would be discarded.
           needPadding |= padded.isDefined
@@ -637,7 +800,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
       case (ArrayType(et, containsNull), ArrayType(target, _)) =>
         val param = NamedLambdaVariable("x", replaceCharVarcharWithString(et), containsNull)
-        padCharToTargetLength(param, et, target, alwaysPad).map { padded =>
+        padCharToTargetLength(param, et, target, alwaysPad, metadata).map { padded =>
           val func = LambdaFunction(padded, Seq(param))
           ArrayTransform(expr, func)
         }
@@ -645,6 +808,30 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       // We don't handle MapType here as it's not comparable.
 
       case _ => None
+    }
+  }
+
+  private[sql] def padComparedChar(
+      expr: Expression,
+      length: Int,
+      target: Int,
+      padCharCol: Boolean,
+      metadata: Metadata): Option[Expression] = {
+    val policy = StreamingCharPadding.get(metadata)
+    val pad = policy match {
+      case Some(StreamingCharPadding.Padded) => false
+      case Some(StreamingCharPadding.Raw | StreamingCharPadding.Mixed) =>
+        !SQLConf.get.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE)
+      case _ => padCharCol
+    }
+    if (length >= target && !pad) {
+      None
+    } else if (policy.contains(StreamingCharPadding.Mixed)) {
+      // Some rows need padding, but rpad would truncate an already padded overlength row.
+      Some(StaticInvoke(classOf[CharVarcharCodegenUtils], expr.dataType, READ_SIDE_PADDING,
+        Seq(expr, Literal(target)), returnNullable = false))
+    } else {
+      Some(createStringRPad(expr, Literal(target)))
     }
   }
 }

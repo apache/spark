@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.jdk.CollectionConverters._
+import scala.util.Using
 import scala.util.control.NonFatal
 
 import test.org.apache.spark.sql.connector.catalog.functions.JavaStrLen.JavaStrLenStaticMagic
@@ -2395,10 +2396,23 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       checkAggregateRemoved(cnt, removed = false)
       checkAnswer(cnt, Seq(Row(4)))
 
-      val caseSum = sql(
-        s"SELECT SUM(CASE WHEN flag = 'Y' THEN 1 ELSE 0 END) FROM $table")
-      checkAggregateRemoved(caseSum)
-      checkAnswer(caseSum, Seq(Row(1)))
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString) {
+          val caseSum = sql(
+            s"SELECT SUM(CASE WHEN flag = 'Y' THEN 1 ELSE 0 END) FROM $table")
+          // Both modes expose the padding expression to the JDBC aggregate pushdown.
+          checkAggregateRemoved(caseSum)
+          checkAnswer(caseSum, Seq(Row(1)))
+
+          withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+            val std = sql(s"SELECT id FROM $table WHERE flag = CAST('Y' AS CHAR(5))")
+            checkFiltersRemoved(std, removed = false)
+            checkPushedInfo(std, "PushedFilters: [flag IS NOT NULL]")
+            checkAnswer(std, Seq(Row(1)))
+          }
+        }
+      }
 
       val grp = sql(s"SELECT flag, COUNT(*) FROM $table GROUP BY flag")
       checkAggregateRemoved(grp, removed = false)
@@ -2417,12 +2431,49 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           "PushedFilters: [flag IS NOT NULL, (RPAD(flag, 5, ' ')) = 'Y    ']")
         checkAnswer(padFalse, Seq(Row(1)))
       }
+    }
+  }
 
-      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
-        val std = sql(s"SELECT id FROM $table WHERE flag = CAST('Y' AS CHAR(5))")
-        checkFiltersRemoved(std, removed = false)
-        checkPushedInfo(std, "PushedFilters: [flag IS NOT NULL]")
-        checkAnswer(std, Seq(Row(1)))
+  test("SPARK-62531: JDBC pushes a padded CHAR predicate with either read setting") {
+    val table = "h2.test.char_scan_pad"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, c CHAR(5))")
+      sql(s"INSERT INTO $table VALUES (1, 'Y'), (2, 'N'), (3, NULL)")
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+          val df = sql(s"SELECT id, c FROM $table WHERE c IN ('Y', 'Z')")
+          checkFiltersRemoved(df)
+          checkPushedInfo(df, "CHAR_READ_SIDE_PADDING(c, 5, ' ') IN ('Y    ', 'Z    ')")
+          checkAnswer(df, Seq(Row(1, "Y    ")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62679: H2 leaves the standard CHAR check to Spark for supplementary characters") {
+    val table = "h2.test.char_check"
+    val emoji = Character.toString(0x1F600)
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      withTable(table) {
+        sql(s"CREATE TABLE $table (id INT, c CHAR(3))")
+        withConnection { conn =>
+          Using.resource(conn.createStatement()) { stmt =>
+            stmt.executeUpdate(s"""INSERT INTO "test"."char_check" VALUES (1, '$emoji')""")
+            // H2 counts UTF-16 code units: using RPAD would lose the row in this comparison.
+            Using.resource(stmt.executeQuery(s"SELECT RPAD('$emoji', 3, ' ')")) { rs =>
+              assert(rs.next() && rs.getString(1) == s"$emoji ")
+            }
+          }
+        }
+        val df = sql(s"SELECT id FROM $table WHERE c = '$emoji  '")
+        checkFiltersRemoved(df, removed = false)
+        checkPushedInfo(df, "PushedFilters: []")
+        checkAnswer(df, Row(1))
       }
     }
   }

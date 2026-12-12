@@ -17,17 +17,24 @@
 
 package org.apache.spark.sql.jdbc.v2
 
-import java.sql.Connection
+import java.sql.{Connection, Statement}
 
 import scala.util.Using
 
+import org.postgresql.ds.PGSimpleDataSource
+
 import org.apache.spark.{SparkConf, SparkSQLException}
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.connector.expressions.{Expression, FieldReference, GeneralScalarExpression, LiteralValue}
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog
-import org.apache.spark.sql.jdbc.PostgresDatabaseOnDocker
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.jdbc.{JdbcDialects, PostgresDatabaseOnDocker}
 import org.apache.spark.sql.types._
 import org.apache.spark.tags.DockerTest
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * To run this test suite for a specific version (e.g., postgres:18.2-alpine)
@@ -452,6 +459,134 @@ class PostgresIntegrationSuite extends DockerJDBCIntegrationV2Suite with V2JDBCT
       assert(notInRows === Set(3))
       val cnt = sql(s"SELECT COUNT(flag) FROM $table")
       assert(cnt.collect()(0).getLong(0) === 2)
+    }
+  }
+
+  test("SPARK-62679: Postgres compares standard CHAR values in characters") {
+    val table = s"$catalogName.char_check"
+    val emoji = Character.toString(0x1F600)
+    val nbsp = Character.toString(0xA0)
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      withTable(table) {
+        sql(s"CREATE TABLE $table (id INT, c CHAR(3))")
+        sql(s"INSERT INTO $table VALUES (1, '$emoji'), (2, ''), (3, '   '), " +
+          s"(4, '$nbsp'), (5, NULL)")
+        for ((predicate, ids) <- Seq(
+            s"c = '$emoji  '" -> Seq(1),
+            "c = '   '" -> Seq(2, 3),
+            s"c = '$nbsp  '" -> Seq(4),
+            s"c IN ('$emoji  ', '$nbsp  ')" -> Seq(1, 4),
+            s"c > '${Character.toString(0xE000)}  '" -> Seq(1),
+            "c IS NULL" -> Seq(5))) {
+          val df = sql(s"SELECT id FROM $table WHERE $predicate")
+          checkPushedInfo(df, "CHAR_READ_SIDE_CHECK(c, 3, ' ')")
+          checkFilterPushed(df, pushed = false) // Spark still checks the surviving rows.
+          checkAnswer(df, ids.map(id => Row(id)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62679: Postgres does not push a CHAR comparison OR a column-valued startswith") {
+    val table = s"$catalogName.char_or_prefix"
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      withTable(table) {
+        sql(s"CREATE TABLE $table (id INT, c CHAR(3), body STRING, prefix STRING)")
+        // Row 1 is lost if JDBC treats the prefix column name as a LIKE pattern literal.
+        sql(s"INSERT INTO $table VALUES (1, 'x', 'abc', 'a'), (2, 'no', 'abc', 'z'), " +
+          "(3, 'x', 'abc', 'z')")
+        for (inScan <- Seq(false, true)) {
+          withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString) {
+            val df = sql(s"SELECT id FROM $table WHERE c = 'no ' OR startswith(body, prefix)")
+            checkPushedInfo(df, "PushedFilters: []")
+            checkAnswer(df, Seq(Row(1), Row(2)))
+          }
+        }
+      }
+    }
+  }
+
+  private def withDatabaseEncoding(encoding: String)(f: Statement => Unit): Unit = {
+    val database = "spark_char_encoding"
+    val ds = new PGSimpleDataSource()
+    ds.setUrl(jdbcUrl)
+    ds.setDatabaseName(database)
+    ds.setAllowEncodingChanges(true)
+    Using.resource(getConnection()) { admin =>
+      Using.resource(admin.createStatement()) { ddl =>
+        ddl.executeUpdate(s"CREATE DATABASE $database TEMPLATE template0 ENCODING '$encoding' " +
+          "LC_COLLATE 'C' LC_CTYPE 'C'")
+        try {
+          Using.resource(ds.getConnection()) { conn =>
+            Using.resource(conn.createStatement())(f)
+          }
+        } finally {
+          ddl.executeUpdate(s"DROP DATABASE $database")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62679: Postgres prunes CHAR rows only when the JDBC encoding agrees") {
+    val eAcute = Character.toString(0xE9)
+    val check = new GeneralScalarExpression(CharVarcharUtils.V2_CHAR_READ_SIDE_CHECK,
+      Array[Expression](FieldReference("c"), LiteralValue(3, IntegerType),
+        LiteralValue(UTF8String.fromString(" "), StringType)))
+    val eq = new Predicate("=", Array[Expression](check,
+      LiteralValue(UTF8String.fromString(s"$eAcute  "), StringType)))
+    val not = new Predicate("NOT", Array[Expression](eq))
+    val dialect = JdbcDialects.get(jdbcUrl)
+    val pred = dialect.compileExpression(not).get
+    for (encoding <- Seq("UTF8", "LATIN1", "SQL_ASCII")) {
+      withDatabaseEncoding(encoding) { stmt =>
+        stmt.executeUpdate("CREATE TEMP TABLE chars (id INT, c TEXT)")
+        val acute = "CONVERT_FROM(DECODE('c3a9', 'hex'), 'UTF8')"
+        // The last raw value is overlength. Padding must not hide its nonblank suffix.
+        stmt.executeUpdate(s"INSERT INTO chars VALUES (1, $acute), (2, 'x'), (3, $acute || '  X')")
+        val query = s"SELECT id, c FROM chars WHERE $pred ORDER BY id"
+        def survivors(): List[(Int, String)] =
+          Using.resource(stmt.executeQuery(query)) { rs =>
+            Iterator.continually(rs).takeWhile(_.next()).map(r => r.getInt(1) -> r.getString(2))
+              .toList
+          }
+        def all(acute: String): List[(Int, String)] = List(1 -> acute, 2 -> "x", 3 -> s"$acute  X")
+        // Inspect the actual remote rows, without a Spark residual to mask a guard stuck on TRUE.
+        val expected = all(eAcute)
+        assert(survivors() === (if (encoding == "SQL_ASCII") expected else expected.tail))
+        stmt.execute("SET client_encoding TO LATIN1")
+        if (encoding == "SQL_ASCII") {
+          // The same C3 A9 now decodes to two characters. FF isn't even valid UTF-8.
+          stmt.executeUpdate("INSERT INTO chars VALUES " +
+            "(4, CONVERT_FROM(DECODE('ff', 'hex'), 'SQL_ASCII'))")
+          val latin1 = Character.toString(0xC3) + Character.toString(0xA9)
+          assert(survivors() === (all(latin1) :+ (4 -> Character.toString(0xFF))))
+          stmt.execute("SET client_encoding TO SQL_ASCII")
+          val replacement = Character.toString(0xFFFD)
+          assert(survivors() === (all(replacement * 2) :+ (4 -> replacement)))
+          // A UTF8 client cannot fetch FF as text, but it must survive the remote predicate.
+          stmt.execute("SET client_encoding TO UTF8")
+          val eqSql = dialect.compileExpression(eq).get
+          Using.resource(stmt.executeQuery(s"SELECT count(*) FROM chars WHERE $eqSql")) { rs =>
+            assert(rs.next() && rs.getInt(1) == 4)
+          }
+        } else {
+          assert(survivors() === all(eAcute))
+        }
+      }
+    }
+    withDatabaseEncoding("EUC_JIS_2004") { stmt =>
+      // A4 F7 is one stored character but two code points after conversion to UTF-8.
+      val kana = Character.toString(0x304B) + Character.toString(0x309A)
+      val lit = LiteralValue(UTF8String.fromString(s"$kana "), StringType)
+      val predicate = dialect.compileExpression(new Predicate("=", Array[Expression](check, lit)))
+      val source = "(VALUES (CONVERT_FROM(DECODE('a4f7', 'hex'), 'EUC_JIS_2004')), ('x')) t(c)"
+      Using.resource(stmt.executeQuery(s"SELECT c FROM $source WHERE ${predicate.get}")) { rs =>
+        assert(rs.next() && rs.getString(1) == kana)
+        assert(!rs.next())
+      }
     }
   }
 

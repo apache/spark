@@ -444,6 +444,18 @@ import org.apache.spark.sql.internal.connector.ExpressionWithToString;
  *    <li>Since version: 4.4.0</li>
  *   </ul>
  *  </li>
+ *  <li>Name: <code>CHAR_READ_SIDE_CHECK</code>
+ *   <ul>
+ *    <li>SQL semantic: <code>CHAR_READ_SIDE_CHECK(str, len, pad)</code>.
+ *        For a standard CHAR scan predicate, trim trailing ASCII spaces from <code>str</code>
+ *        and right-pad with <code>pad</code> to <code>len</code> Unicode code points.
+ *        <code>len</code> is an integer literal and <code>pad</code> is a single ASCII space.
+ *        A null input remains null. If the trimmed string is still too long, the row is invalid:
+ *        a source may discard it, but Spark checks surviving rows. Unlike
+ *        <code>CHAR_READ_SIDE_PADDING</code>, this cannot be compiled as the raw column.</li>
+ *    <li>Since version: 4.5.0</li>
+ *   </ul>
+ *  </li>
  * </ol>
  * Note: SQL semantic conforms ANSI standard, so some expressions are not supported when ANSI off,
  * including: add, subtract, multiply, divide, remainder, pmod.

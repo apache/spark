@@ -136,7 +136,7 @@ case class LogicalRDD(
     val rewrittenStatistics = originStats.map(rewriteStatistics(_, rewrite))
     val rewrittenConstraints = originConstraints.map(rewriteConstraints(_, rewrite))
 
-    LogicalRDD(
+    val fresh = LogicalRDD(
       // Swap only the exprId, so that the columns sharing an exprId keep their own names.
       output.map(a => a.withExprId(rewrite(a).exprId)),
       rdd,
@@ -144,7 +144,9 @@ case class LogicalRDD(
       rewrittenOrdering,
       isStreaming,
       stream
-    )(session, rewrittenStatistics, rewrittenConstraints, fromCheckpoint).asInstanceOf[this.type]
+    )(session, rewrittenStatistics, rewrittenConstraints, fromCheckpoint)
+    if (analyzed) fresh.setAnalyzed()
+    fresh.asInstanceOf[this.type]
   }
 
   override protected def stringArgs: Iterator[Any] = Iterator(output, isStreaming)
@@ -232,14 +234,18 @@ object LogicalRDD extends Logging {
       }
     }.takeWhile(_.isDefined).flatten
 
-    LogicalRDD(
-      originDataset.logicalPlan.output,
+    val result = LogicalRDD(
+      logicalPlan.output,
       rdd,
       partitioning,
       ordering,
       isStreaming,
       None
     )(originDataset.sparkSession, stats, constraints, fromCheckpoint)
+    // This leaf carries the schema of the Dataset that produced the rows, including after
+    // checkpointing a foreachBatch Dataset under different session settings.
+    if (logicalPlan.analyzed) result.setAnalyzed()
+    result
   }
 
   private[sql] def buildOutputAssocForRewrite(
