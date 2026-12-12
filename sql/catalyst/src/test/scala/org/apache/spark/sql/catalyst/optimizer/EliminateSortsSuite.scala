@@ -467,6 +467,49 @@ class EliminateSortsSuite extends AnalysisTest {
     }
   }
 
+  test("OFFSET output ordering: preserve a global sort") {
+    withSQLConf(CASE_SENSITIVE.key -> "true", ORDER_BY_ORDINAL.key -> "false") {
+      val offset = testRelation.orderBy($"a".asc).offset(1).analyze
+      assert(offset.children.head.outputOrdering.nonEmpty)
+      assert(offset.outputOrdering == offset.children.head.outputOrdering)
+      comparePlans(Optimize.execute(offset.sortBy($"a".asc).analyze), offset)
+    }
+  }
+
+  for ((start, end, step) <- Seq((0L, 20L, 1L), (20L, 0L, -1L))) {
+    test(s"OFFSET output ordering: preserve a range with step $step") {
+      withSQLConf(CASE_SENSITIVE.key -> "true", ORDER_BY_ORDINAL.key -> "false") {
+        val offset = Range(start, end, step, 4).offset(7).analyze
+        val ordering = offset.children.head.outputOrdering
+        assert(ordering.nonEmpty)
+        assert(offset.outputOrdering == ordering)
+        val order = if (step > 0) $"id".asc else $"id".desc
+        comparePlans(Optimize.execute(offset.sortBy(order).analyze), offset)
+      }
+    }
+  }
+
+  test("OFFSET output ordering: preserve an alias of a global sort key") {
+    withSQLConf(CASE_SENSITIVE.key -> "true", ORDER_BY_ORDINAL.key -> "false") {
+      val offset = testRelation.orderBy($"a".desc).select($"a".as("x")).offset(5).analyze
+      assert(offset.children.head.outputOrdering.nonEmpty)
+      assert(offset.outputOrdering == offset.children.head.outputOrdering)
+      comparePlans(Optimize.execute(offset.sortBy($"x".desc).analyze), offset)
+    }
+  }
+
+  test("OFFSET output ordering: follow preserving nodes but stop at a local sort") {
+    withSQLConf(CASE_SENSITIVE.key -> "true", ORDER_BY_ORDINAL.key -> "false") {
+      val offset = testRelation.orderBy($"a".asc).where($"b" > 0)
+        .localLimit(10).offset(1).offset(1).analyze
+      val offsets = offset.collect { case o: Offset => o }
+      assert(offsets.size == 2)
+      assert(offsets.forall(o => o.outputOrdering.nonEmpty))
+      val local = testRelation.orderBy($"a".asc).sortBy($"b".asc).offset(1).analyze
+      assert(local.outputOrdering.isEmpty)
+    }
+  }
+
   test("SPARK-40050: Remove Sort if there is a LocalLimit between Join and Sort") {
     val localLimitPlanA = LocalLimit(Literal(2), testRelation.orderBy($"a".asc))
     val localLimitPlanB = LocalLimit(Literal(2), testRelationB.orderBy($"d".asc))

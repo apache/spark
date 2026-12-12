@@ -948,10 +948,9 @@ object LimitPushDown extends Rule[LogicalPlan] {
   // Whether `plan` outputs the rows of a global Sort in the sort order.
   private def outputsGlobalSortOrder(plan: LogicalPlan): Boolean = plan match {
     case s: Sort => s.global
-    // Offset reports no output ordering (see Offset). The planner may preserve a global sort
-    // through it with TakeOrderedAndProjectExec or InsertSortForLimitAndOffset, so an ordered
-    // GlobalLimit above it can select rows by that order. Keeping it is also safe when the order
-    // does not survive.
+    // Offset is not an OrderPreservingUnaryNode, but can report a global sort's ordering.
+    // An ordered GlobalLimit can depend on that order; keeping it is also safe when the order
+    // is not propagated or restored.
     case o: Offset => outputsGlobalSortOrder(o.child)
     case p: OrderPreservingUnaryNode => outputsGlobalSortOrder(p.child)
     // A Python UDF evaluation returns each row in the order it read it.

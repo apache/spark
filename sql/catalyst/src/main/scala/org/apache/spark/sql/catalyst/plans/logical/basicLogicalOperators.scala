@@ -1596,27 +1596,36 @@ case class Expand(
  * A logical offset, which may removing a specified number of rows from the beginning of the
  * output of child logical plan.
  *
- * Offset reports no output ordering. Unless eliminated or planned with a limit and global sort as
- * `TakeOrderedAndProjectExec`, a non-root offset uses `GlobalLimitExec`. For multiple input
- * partitions, it gathers them into one, which does not generally preserve an order that holds
- * only within each partition (such as SORT BY), whatever the fetch order. A global order is also
- * not guaranteed through the gather. `InsertSortForLimitAndOffset` may restore it afterwards,
- * but does so on a best-effort basis and can be disabled by `spark.sql.orderingAwareLimitOffset`.
- * A root offset in the same cases uses `CollectLimitExec`, which preserves the child's order when
- * collected but may lose it to a shuffle during distributed execution.
+ * A non-root offset can gather multiple input partitions without preserving an order that holds
+ * only within each partition, such as SORT BY, sortWithinPartitions or a source's per-partition
+ * ordering. Offset does not report such an order. It reports its child's ordering when it comes
+ * from a global Sort or a Range, through order-preserving unary nodes or other offsets.
  *
- * TODO: Avoid extra work on already-correct ordered inputs:
- * - A planned V1 partitioned write over OFFSET of a global sort by the partition columns in
- *   descending or nulls-last order can add an ascending clustering sort. Accept the order restored
- *   after the gather, when present, since it already clusters those columns.
- * - A projection that renames a sort key below OFFSET can hide the order restored after the gather,
- *   so a later sort on the alias runs again. Map the restored order through the aliases.
- * - A local sort collected directly over ORDER BY ... OFFSET can replace a root `CollectLimitExec`
- *   with `GlobalLimitExec` over a single-partition shuffle and a sort. Keep the root
- *   `CollectLimitExec` and drop the redundant sort.
+ * At the root, `CollectLimitExec` collects the child's partitions in order, though its distributed
+ * execution can still shuffle. For a non-root offset over a global Sort,
+ * `InsertSortForLimitAndOffset` may re-sort after the gather on a best-effort basis. As before,
+ * a non-root offset over a Range, or over a global Sort with `spark.sql.orderingAwareLimitOffset`
+ * set to false, is not re-sorted after the gather.
+ *
+ * TODO: Recognize globally sorted cached and checkpointed inputs using a sql/core signal. A local
+ * sort collected directly over such an offset is kept, moving the offset off the root and causing
+ * a gather that is not re-sorted.
  */
 case class Offset(offsetExpr: Expression, child: LogicalPlan) extends UnaryNode {
   override def output: Seq[Attribute] = child.output
+
+  @scala.annotation.tailrec
+  private def hasGlobalOrdering(plan: LogicalPlan): Boolean = plan match {
+    case sort: Sort => sort.global
+    case _: Range => true
+    case offset: Offset => hasGlobalOrdering(offset.child)
+    case preserving: OrderPreservingUnaryNode => hasGlobalOrdering(preserving.child)
+    case _ => false
+  }
+
+  override def outputOrdering: Seq[SortOrder] =
+    if (hasGlobalOrdering(child)) child.outputOrdering else Nil
+
   override def maxRows: Option[Long] = {
     import scala.math.max
     offsetExpr match {

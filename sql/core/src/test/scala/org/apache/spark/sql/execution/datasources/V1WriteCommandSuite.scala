@@ -275,6 +275,65 @@ class V1WriteCommandSuite extends SharedSparkSession with V1WriteCommandSuiteBas
     }
   }
 
+  for (adaptive <- Seq(false, true)) {
+    test(s"OFFSET output ordering: partitioned write over DESC with AQE=$adaptive") {
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+          SQLConf.ORDERING_AWARE_LIMIT_OFFSET.key -> "true",
+          SQLConf.PLANNED_WRITE_ENABLED.key -> "true",
+          SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "0",
+          SQLConf.MAX_RECORDS_PER_FILE.key -> "0",
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
+        withTable("t") {
+          sql("CREATE TABLE t (v BIGINT, p INT) USING parquet PARTITIONED BY (p)")
+          @volatile var plannedWrite: LogicalPlan = null
+          val listener = new QueryExecutionListener {
+            override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit = {
+              qe.optimizedPlan match {
+                case write: V1WriteCommand => plannedWrite = write.query
+                case _ =>
+              }
+            }
+            override def onFailure(
+                funcName: String, qe: QueryExecution, exception: Exception): Unit = {}
+          }
+          spark.listenerManager.register(listener)
+          try {
+            sql(
+              "INSERT INTO t SELECT id AS v, CAST(id % 3 AS INT) AS p " +
+                "FROM range(0, 30, 1, 3) ORDER BY p DESC OFFSET 1")
+            sparkContext.listenerBus.waitUntilEmpty()
+            assert(plannedWrite.isInstanceOf[WriteFiles], s"Unexpected plan: $plannedWrite")
+            val query = plannedWrite.asInstanceOf[WriteFiles].child
+            val offset = query.collectFirst { case o: Offset => o }.get
+            assert(offset.child.exists {
+              case sort: Sort => sort.global
+              case _ => false
+            }, s"Expected global sort below OFFSET: $query")
+            assert(!query.exists {
+              case sort: Sort if sort.child.exists(_.isInstanceOf[Offset]) => true
+              case _ => false
+            }, s"Unexpected sort above OFFSET: $query")
+
+            val rows = spark.table("t").select("v", "p").collect()
+            assert(rows.length == 29)
+            assert(rows.map(_.getLong(0)).distinct.length == 29)
+            rows.foreach { row =>
+              val value = row.getLong(0)
+              assert(value >= 0 && value < 30 && row.getInt(1) == (value % 3).toInt)
+            }
+            assert(rows.groupBy(_.getInt(1)).view.mapValues(_.length).toMap ==
+              Map(0 -> 10, 1 -> 10, 2 -> 9))
+          } finally {
+            spark.listenerManager.unregister(listener)
+          }
+        }
+      }
+    }
+  }
+
   test("v1 write with already sorted plan - string partition column") {
     withPlannedWrite { enabled =>
       withTable("t") {

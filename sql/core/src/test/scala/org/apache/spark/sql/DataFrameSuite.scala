@@ -39,9 +39,13 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate, Filter, Join, LeafNode, LocalRelation, LogicalPlan, Offset, OneRowRelation, Project,
   Sort
 }
+import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.catalyst.util.RandomUUIDGenerator
 import org.apache.spark.sql.connector.FakeV2Provider
-import org.apache.spark.sql.execution.{FilterExec, LogicalRDD, QueryExecution, SortExec, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{
+  CollectLimitExec, FilterExec, GlobalLimitExec, LogicalRDD, QueryExecution, SortExec,
+  TakeOrderedAndProjectExec, WholeStageCodegenExec
+}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
@@ -690,6 +694,61 @@ class DataFrameSuite extends SharedSparkSession
             sort.order.exists(_.child.references.exists(_.name == "p"))
           case _ => false
         }, s"Expected a local sort above OFFSET: $plan")
+      }
+    }
+  }
+
+  for (adaptive <- Seq(false, true)) {
+    for (api <- Seq("SQL", "DataFrame")) {
+      test(s"OFFSET output ordering: range root collect through $api with AQE=$adaptive") {
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+            SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+            SQLConf.ORDERING_AWARE_LIMIT_OFFSET.key -> "true",
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
+          val query = if (api == "SQL") {
+            sql("SELECT * FROM (SELECT * FROM range(0, 20, 1, 4) OFFSET 7) SORT BY id")
+          } else {
+            spark.range(0, 20, 1, 4).offset(7).sortWithinPartitions("id").toDF()
+          }
+          assert(query.collect().map(_.getLong(0)).toSeq == (7L until 20L))
+          val plan = stripAQEPlan(query.queryExecution.executedPlan)
+          assert(plan.isInstanceOf[CollectLimitExec], s"Expected root CollectLimitExec: $plan")
+          assert(collect(plan) { case limit: GlobalLimitExec => limit }.isEmpty, s"$plan")
+          assert(collect(plan) {
+            case shuffle: ShuffleExchangeLike if shuffle.outputPartitioning == SinglePartition =>
+              shuffle
+          }.isEmpty, s"Unexpected single-partition shuffle: $plan")
+        }
+      }
+    }
+
+    test(s"OFFSET output ordering: global sort root collect with AQE=$adaptive") {
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+          SQLConf.ORDERING_AWARE_LIMIT_OFFSET.key -> "true",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
+        val query = spark.range(0, 20, 1, 4).select((lit(19L) - $"id").as("a"))
+          .orderBy("a").offset(7).sortWithinPartitions("a")
+        assert(query.collect().map(_.getLong(0)).toSeq == (7L until 20L))
+        val plan = stripAQEPlan(query.queryExecution.executedPlan)
+        assert(plan.isInstanceOf[CollectLimitExec], s"Expected root CollectLimitExec: $plan")
+      }
+    }
+
+    test(s"OFFSET output ordering: limit over global sort uses top-K with AQE=$adaptive") {
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+          SQLConf.ORDERING_AWARE_LIMIT_OFFSET.key -> "true",
+          SQLConf.TOP_K_SORT_FALLBACK_THRESHOLD.key -> "100",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
+        val query = spark.range(0, 20, 1, 4).select((lit(19L) - $"id").as("a"))
+          .orderBy("a").offset(10).sortWithinPartitions("a").limit(5)
+        assert(query.collect().map(_.getLong(0)).toSeq == (10L until 15L))
+        val plan = stripAQEPlan(query.queryExecution.executedPlan)
+        assert(plan.isInstanceOf[TakeOrderedAndProjectExec], s"Expected top-K: $plan")
       }
     }
   }
