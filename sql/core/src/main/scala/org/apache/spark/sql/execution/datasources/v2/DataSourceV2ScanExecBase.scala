@@ -205,14 +205,18 @@ trait DataSourceV2ScanExecBase
 
   private def holdsTransform(e: Expression): Boolean = e.exists(_.isInstanceOf[TransformExpression])
 
-  override def supportsColumnar: Boolean = {
+  override def supportsColumnar: Boolean = readsColumnarBatches(readerFactory)
+
+  // A fixed support mode does not need to create the scan's reader factory during planning.
+  protected def readsColumnarBatches(readerFactory: => PartitionReaderFactory): Boolean = {
     scan.columnarSupportMode() match {
       case Scan.ColumnarSupportMode.PARTITION_DEFINED =>
+        lazy val factory = readerFactory
         require(
-          inputPartitions.forall(readerFactory.supportColumnarReads) ||
-            !inputPartitions.exists(readerFactory.supportColumnarReads),
+          inputPartitions.forall(factory.supportColumnarReads) ||
+            !inputPartitions.exists(factory.supportColumnarReads),
           "Cannot mix row-based and columnar input partitions.")
-        inputPartitions.exists(readerFactory.supportColumnarReads)
+        inputPartitions.exists(factory.supportColumnarReads)
       case Scan.ColumnarSupportMode.SUPPORTED => true
       case Scan.ColumnarSupportMode.UNSUPPORTED => false
     }
