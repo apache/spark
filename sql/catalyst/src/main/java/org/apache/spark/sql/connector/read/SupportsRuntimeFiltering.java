@@ -73,6 +73,6 @@ public interface SupportsRuntimeFiltering extends SupportsRuntimeV2Filtering {
   void filter(Filter[] filters);
 
   default void filter(Predicate[] predicates) {
-    this.filter(PredicateUtils.toV1(predicates));
+    this.filter(PredicateUtils.toV1RuntimeFilters(predicates));
   }
 }

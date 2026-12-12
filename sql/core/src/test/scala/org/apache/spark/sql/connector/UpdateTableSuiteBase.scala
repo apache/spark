@@ -1215,6 +1215,32 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       Row(1, -1, "hr      ") :: Row(2, 2, "software") :: Nil)
   }
 
+  gridTest("SPARK-62532: update with a correlated subquery on the CHAR group key")(
+      for {
+        inScan <- Seq(false, true)
+        groupFilter <- Seq(false, true)
+      } yield (inScan, groupFilter)) { case (inScan, groupFilter) =>
+    createTable("pk INT NOT NULL, id INT, dep CHAR(3)")
+    withCharReadPadding(inScan) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"INSERT INTO $tableNameAsString VALUES (1, 0, 'hr'), (2, 0, 'it')")
+      }
+      withSQLConf(
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+          SQLConf.RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED.key -> groupFilter.toString) {
+        // Aligned assignments leave the padding on the target read. Inside EXISTS, the suffix
+        // makes the pad space significant: a raw outer reference would match 'it!', not 'hr !'.
+        val result = executeAndCheckTargetReadMode(
+          s"""UPDATE $tableNameAsString t SET pk = pk, id = 1, dep = dep
+             |WHERE EXISTS (SELECT 1 FROM VALUES ('hr !'), ('it!') AS d(v)
+             |              WHERE concat(t.dep, '!') = d.v)""".stripMargin,
+          Option.when(inScan)(CharVarcharReadMode.Padding))
+        validateUpdate(result, numUpdatedRows = 1, numCopiedRows = if (groupFilter) 0 else 1)
+      }
+      checkAnswer(sql(s"SELECT pk, id FROM $tableNameAsString"), Seq(Row(1, 1), Row(2, 0)))
+    }
+  }
+
   gridTest("SPARK-61479, SPARK-62532: update with values read from CHAR and VARCHAR columns")(
       Seq(false, true)) { inScan =>
     createTable("pk INT NOT NULL, c CHAR(3), vc VARCHAR(3), id INT, v STRING, dep STRING")

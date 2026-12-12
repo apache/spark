@@ -190,23 +190,32 @@ class DeltaBasedUpdateTableSuite extends DeltaBasedUpdateTableSuiteBase {
   }
 
   gridTest("SPARK-62532: an unconditional whole-row delta UPDATE can pad in its scan")(
-      Seq(false, true)) { inScan =>
+      Seq((false, true), (true, true), (true, false))) { case (inScan, noMetadata) =>
     withCharReadPadding(inScan) {
       sql(s"""CREATE TABLE $tableNameAsString (pk INT NOT NULL, dep CHAR(3))
              |PARTITIONED BY (dep)
-             |TBLPROPERTIES ('supports-deltas'='true', 'no-metadata'='true')
+             |TBLPROPERTIES ('supports-deltas'='true', 'no-metadata'='$noMetadata')
              |""".stripMargin)
       withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
         sql(s"INSERT INTO $tableNameAsString VALUES (1, 'hr')")
       }
       withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
-        val plan = executeAndKeepPlan {
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
           sql(s"UPDATE $tableNameAsString SET pk = pk, dep = dep")
         }
-        val modes = collect(plan) {
+        val targetModes = qe.analyzed.collect {
+          case DeltaBasedRowLevelOperation(_, _, _, r: DataSourceV2Relation) =>
+            r.charVarcharReadMode
+        }
+        assert(targetModes == Seq(Option.when(inScan)(CharVarcharReadMode.Padding)), qe.analyzed)
+
+        // The metadata layout preserves _partition but projects NULL for index on UPDATE,
+        // so the read projection must pad dep even though all data assignments are identities.
+        val modes = collect(qe.executedPlan) {
           case s: BatchScanExec => s.charVarcharReadNormalization.map(_.mode)
         }
-        assert(modes == Seq(Option.when(inScan)(CharVarcharReadMode.Padding)), plan)
+        assert(modes == Seq(Option.when(inScan && noMetadata)(CharVarcharReadMode.Padding)),
+          qe.executedPlan)
       }
       withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
         checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, "hr "))

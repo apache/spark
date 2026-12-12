@@ -24,6 +24,7 @@ import org.apache.spark.sql.connector.expressions.{Expression, GeneralScalarExpr
 import org.apache.spark.sql.connector.expressions.filter.{And => V2And, Not => V2Not, Or => V2Or, Predicate}
 import org.apache.spark.sql.sources.{AlwaysFalse, AlwaysTrue, And, EqualNullSafe, EqualTo, Filter, GreaterThan, GreaterThanOrEqual, In, IsNotNull, IsNull, LessThan, LessThanOrEqual, Not, Or, StringContains, StringEndsWith, StringStartsWith}
 import org.apache.spark.sql.types.StringType
+import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.unsafe.types.UTF8String
 
 private[sql] object PredicateUtils {
@@ -33,7 +34,9 @@ private[sql] object PredicateUtils {
   // cannot turn a comparison into a huge filter.
   private val MAX_CHAR_PADDING_IN_VALUES = 256
 
-  def toV1(predicate: Predicate): Option[Filter] = {
+  def toV1(predicate: Predicate): Option[Filter] = toV1(predicate, isRuntime = false)
+
+  private def toV1(predicate: Predicate, isRuntime: Boolean): Option[Filter] = {
 
     def isValidBinaryPredicate(): Boolean = {
       if (predicate.children().length == 2 &&
@@ -56,8 +59,17 @@ private[sql] object PredicateUtils {
             DataTypeUtils.sameType(e.asInstanceOf[LiteralValue[_]].dataType, dataType))) {
             return None
           }
-          val inValues = values.map(v =>
-            CatalystTypeConverters.convertToScala(v.asInstanceOf[LiteralValue[_]].value, dataType))
+          // Runtime IN values are stored keys, not SQL assignments. Converting a raw 'hr'
+          // through CharType(3) would send 'hr ' to the connector and prune the matching group.
+          val externalType = if (isRuntime && CharVarcharUtils.hasCharVarchar(dataType)) {
+            // An untyped V1 IN cannot compare raw keys using a non-binary collation.
+            if (SchemaUtils.hasNonUTF8BinaryCollation(dataType)) return None
+            CharVarcharUtils.replaceCharVarcharWithStringAlways(dataType)
+          } else {
+            dataType
+          }
+          val convert = CatalystTypeConverters.createToScalaConverter(externalType)
+          val inValues = values.map(v => convert(v.asInstanceOf[LiteralValue[_]].value))
           Some(In(attribute, inValues))
         } else {
           Some(In(attribute, Array.empty[Any]))
@@ -112,8 +124,8 @@ private[sql] object PredicateUtils {
 
       case "AND" =>
         val and = predicate.asInstanceOf[V2And]
-        val left = toV1(and.left())
-        val right = toV1(and.right())
+        val left = toV1(and.left(), isRuntime)
+        val right = toV1(and.right(), isRuntime)
         if (left.nonEmpty && right.nonEmpty) {
           Some(And(left.get, right.get))
         } else {
@@ -122,8 +134,8 @@ private[sql] object PredicateUtils {
 
       case "OR" =>
         val or = predicate.asInstanceOf[V2Or]
-        val left = toV1(or.left())
-        val right = toV1(or.right())
+        val left = toV1(or.left(), isRuntime)
+        val right = toV1(or.right(), isRuntime)
         // Converting only one side would select fewer rows than the OR.
         if (left.nonEmpty && right.nonEmpty) {
           Some(Or(left.get, right.get))
@@ -132,7 +144,7 @@ private[sql] object PredicateUtils {
         }
 
       case "NOT" =>
-        val child = toV1(predicate.asInstanceOf[V2Not].child())
+        val child = toV1(predicate.asInstanceOf[V2Not].child(), isRuntime)
         if (child.nonEmpty) {
           Some(Not(child.get))
         } else {
@@ -146,6 +158,9 @@ private[sql] object PredicateUtils {
   def toV1(predicates: Array[Predicate]): Array[Filter] = {
     predicates.flatMap(toV1(_))
   }
+
+  def toV1RuntimeFilters(predicates: Array[Predicate]): Array[Filter] =
+    predicates.flatMap(toV1(_, isRuntime = true))
 
   // CHAR_READ_SIDE_PADDING(col, n, ' '), see V2ExpressionBuilder.
   private object CharReadSidePadding {
