@@ -62,6 +62,109 @@ class ExternalAppendOnlyMapSuite extends SparkFunSuite
     conf
   }
 
+  for (spillDuringInsert <- Seq(false, true)) {
+    test(s"SPARK-62735: report spill bytes during iteration " +
+      s"(insertion spills: $spillDuringInsert)") {
+      val conf = createSparkConf(loadDefaults = false)
+        .set(SHUFFLE_SPILL_INITIAL_MEM_THRESHOLD, 1L)
+        .set(SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD,
+          if (spillDuringInsert) 50 else Int.MaxValue)
+      sc = new SparkContext("local", "test", conf)
+      val context = MemoryTestingUtils.fakeTaskContext(sc.env)
+      TaskContext.setTaskContext(context)
+      val map = new ExternalAppendOnlyMap[Int, Int, Int](
+        identity, _ + _, _ + _, context = context)
+      val records = (0 until 200).map(i => (i, i))
+      try {
+        map.insertAll(records.iterator)
+        val iterator = map.iterator
+        val metrics = context.taskMetrics()
+        assert(metrics.diskBytesSpilled == map.diskBytesSpilled)
+        assert(metrics.memoryBytesSpilled == map.memoryBytesSpilled)
+        // Insertion spills are governed by the force-spill threshold, so they are expected on
+        // that side. When they are not forced, whether the memory manager grants enough memory
+        // to avoid a spill depends on the runtime, so only assert the forced case here.
+        if (spillDuringInsert) {
+          assert(metrics.diskBytesSpilled > 0)
+        }
+        val diskBefore = metrics.diskBytesSpilled
+        val memoryBefore = metrics.memoryBytesSpilled
+        val first = iterator.next()
+        // Pass a trigger other than the map itself, as the memory manager does under pressure,
+        // so that the in-memory data is spilled even though the map is not over its own
+        // memory threshold.
+        val released = map.spill(Long.MaxValue, null)
+        assert(released > 0)
+        assert(metrics.diskBytesSpilled > diskBefore)
+        assert(metrics.diskBytesSpilled == map.diskBytesSpilled)
+        assert(metrics.memoryBytesSpilled == memoryBefore + released)
+        assert(metrics.memoryBytesSpilled == map.memoryBytesSpilled)
+        val diskAfter = metrics.diskBytesSpilled
+        assert(map.spill(Long.MaxValue, null) == 0)
+        assert(metrics.diskBytesSpilled == diskAfter)
+        assert(metrics.memoryBytesSpilled == memoryBefore + released)
+        assert((Iterator(first) ++ iterator).toSet == records.toSet)
+        assert(metrics.diskBytesSpilled == diskAfter)
+      } finally {
+        TaskContext.unset()
+      }
+    }
+  }
+
+  for (combineCombiners <- Seq(false, true)) {
+    test(s"SPARK-62735: Aggregator reports spilled bytes exactly once " +
+      s"(combineCombiners: $combineCombiners)") {
+      // Force spills by element count and disable the memory-based spill so that the amount
+      // spilled depends only on the records, not on how much memory the manager grants.
+      val conf = createSparkConf(loadDefaults = false)
+        .set(SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD, 10)
+        .set(SHUFFLE_SPILL_INITIAL_MEM_THRESHOLD, Long.MaxValue)
+      sc = new SparkContext("local", "test", conf)
+      val aggregator = Aggregator[Int, Int, ArrayBuffer[Int]](
+        createCombiner, mergeValue, mergeCombiners)
+      val values = (0 until 200).map(i => (i, i))
+      val combiners = (0 until 200).map(i => (i, ArrayBuffer(i)))
+
+      val context = MemoryTestingUtils.fakeTaskContext(sc.env)
+      TaskContext.setTaskContext(context)
+      try {
+        // A map that is fed the same records reports the bytes it spills in its own counters.
+        // The task metrics must match those counters: comparing them fails if Aggregator adds
+        // the map's counters again after insertAll, which would double every spilling
+        // aggregation.
+        val (expectedMemory, expectedDisk) = if (combineCombiners) {
+          val reference = new ExternalAppendOnlyMap[Int, ArrayBuffer[Int], ArrayBuffer[Int]](
+            identity, mergeCombiners, mergeCombiners,
+            context = MemoryTestingUtils.fakeTaskContext(sc.env))
+          reference.insertAll(combiners.iterator)
+          (reference.memoryBytesSpilled, reference.diskBytesSpilled)
+        } else {
+          val reference = new ExternalAppendOnlyMap[Int, Int, ArrayBuffer[Int]](
+            createCombiner, mergeValue, mergeCombiners,
+            context = MemoryTestingUtils.fakeTaskContext(sc.env))
+          reference.insertAll(values.iterator)
+          (reference.memoryBytesSpilled, reference.diskBytesSpilled)
+        }
+        assert(expectedDisk > 0)
+
+        val result = if (combineCombiners) {
+          aggregator.combineCombinersByKey(combiners.iterator, context)
+        } else {
+          aggregator.combineValuesByKey(values.iterator, context)
+        }
+        val metrics = context.taskMetrics()
+        assert(metrics.memoryBytesSpilled === expectedMemory)
+        assert(metrics.diskBytesSpilled === expectedDisk)
+        // Consuming the result must not report any further spill bytes.
+        assert(result.toList.length === values.length)
+        assert(metrics.memoryBytesSpilled === expectedMemory)
+        assert(metrics.diskBytesSpilled === expectedDisk)
+      } finally {
+        TaskContext.unset()
+      }
+    }
+  }
+
   test("single insert") {
     val conf = createSparkConf(loadDefaults = false)
     sc = new SparkContext("local", "test", conf)
