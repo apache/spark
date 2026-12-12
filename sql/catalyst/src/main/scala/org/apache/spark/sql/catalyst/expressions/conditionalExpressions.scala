@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.util.concurrent.atomic.AtomicLong
+
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{FunctionRegistryBase, TypeCheckResult, TypeCoercion}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FunctionBuilder
@@ -24,7 +26,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.catalyst.trees.TernaryLike
+import org.apache.spark.sql.catalyst.trees.{TernaryLike, TreeNodeTag}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CASE_WHEN, EVAL_ONLY_WHEN, EXTERNAL_UDF, IF, PYTHON_UDF, TreePattern}
 import org.apache.spark.sql.catalyst.util.TypeUtils.{ordinalNumber, toSQLExpr, toSQLId, toSQLType}
 import org.apache.spark.sql.types._
@@ -563,6 +565,17 @@ object CaseWhen {
   val registryEntry: (String, (ExpressionInfo, FunctionBuilder)) = {
     ("when", (FunctionRegistryBase.expressionInfo[CaseWhen]("when", None), createFromParser))
   }
+
+  /**
+   * The id of the simple CASE whose operand this is, which transforms carry to each copy of the
+   * operand. See `MemoizeSimpleCaseOperand`.
+   */
+  val SIMPLE_CASE_OPERAND = TreeNodeTag[Long]("simple_case_operand")
+
+  private val nextSimpleCaseId = new AtomicLong()
+
+  def markSimpleCaseOperand(operand: Expression): Unit =
+    operand.setTagValue(SIMPLE_CASE_OPERAND, nextSimpleCaseId.getAndIncrement())
 }
 
 /**

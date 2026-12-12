@@ -28,8 +28,9 @@ import org.scalatest.matchers.should.Matchers._
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.UpdateFieldsBenchmark._
-import org.apache.spark.sql.catalyst.expressions.{GetStructField, InSet, Literal, NamedExpression,
+import org.apache.spark.sql.catalyst.expressions.{CaseWhen, GetStructField, InSet, Literal, NamedExpression,
   UpdateFields, With, WithField}
+import org.apache.spark.sql.catalyst.trees.TreePattern.WITH_EXPRESSION
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{outstandingTimezonesIds, outstandingZoneIds}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
@@ -1160,6 +1161,67 @@ class ColumnExpressionSuite extends SharedSparkSession {
           checkAnswer(sql("SELECT v3 IS NULL OR (v3 >= 0 AND v3 < 1)"), Row(true))
         }
       }
+    }
+  }
+
+  test("SPARK-62715: simple CASE reads a nondeterministic operand once") {
+    // Pins the memoizing default against a suite-level override, and ANSI mode, so that reading the
+    // operand on the b = 0 row below would fail.
+    withSQLConf(
+        SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      val caseOverRand =
+        "CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END"
+      onEachEvalPath {
+        // The operand is always 0, 1 or 2, so read once it matches a WHEN on every row. Read again
+        // at each WHEN, it can miss all three and give NULL.
+        val df = spark.range(0, 1000, 1, 1).selectExpr(s"$caseOverRand AS v")
+        checkAnswer(df.where("v IS NULL"), Nil)
+
+        // The same for an operand that the optimizer replaces, as `nvl` is replaced by `coalesce`.
+        val replaced = spark.range(0, 1000, 1, 1).selectExpr(
+          "CASE nvl(CAST(rand(0) * 3 AS INT), 0) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' " +
+            "END AS v")
+        checkAnswer(replaced.where("v IS NULL"), Nil)
+
+        // The optimizer copies the inner CASE into each condition of the outer one, and those
+        // copies read the inner operand once between them.
+        val nested = spark.range(0, 1000, 1, 1).selectExpr(
+          s"CASE ($caseOverRand) WHEN 'a' THEN 1 WHEN 'b' THEN 2 WHEN 'c' THEN 3 END AS v")
+        checkAnswer(nested.where("v IS NULL"), Nil)
+
+        // The operand is still read where the CASE is: the AND never lets the row with b = 0
+        // reach the CASE, so its division does not run.
+        checkAnswer(
+          sql("SELECT a FROM VALUES (1, 0), (2, 1) AS t(a, b) WHERE b <> 0 AND " +
+            "CASE (CAST(rand(0) * 2 AS INT) + a) DIV b WHEN 0 THEN false WHEN 1 THEN false " +
+            "ELSE true END"),
+          Row(2))
+
+        // A CASE in a lambda function reads its operand per element, even when the CASE around
+        // the call cannot find its own operand: `reduce` is an alias, whose node carries a tag of
+        // its own. A sum of 50 bits read per element is neither 0 nor 50.
+        val sums = spark.range(0, 20, 1, 1).selectExpr(
+          "CASE reduce(sequence(1, 50), 0, (acc, x) -> acc + CASE CAST(rand(0) * 2 AS INT) " +
+            "WHEN 0 THEN 0 WHEN 1 THEN 1 END) WHEN 0 THEN 'zero' WHEN 50 THEN 'all' " +
+            "ELSE 'mixed' END AS v")
+        checkAnswer(sums.where("v <> 'mixed'"), Nil)
+      }
+
+      // A deterministic operand reads the same value at every WHEN, so it is left as it is, even
+      // next to a nondeterministic WHEN value.
+      val plan = spark.range(3)
+        .selectExpr("CASE id % 3 WHEN CAST(rand(0) * 3 AS INT) THEN 'a' WHEN 1 THEN 'b' END")
+        .queryExecution.optimizedPlan
+      assert(!plan.containsPattern(WITH_EXPRESSION), s"expected no With in $plan")
+
+      // The other optimizer rules still see the CASE as written: the comparison is pushed into
+      // its branches, which a `With` around the CASE would have hidden from them.
+      val pushed = spark.range(3).where(s"($caseOverRand) = 'a'")
+        .queryExecution.optimizedPlan.collect {
+          case p => p.expressions.flatMap(_.collect { case c: CaseWhen => c.dataType })
+        }.flatten
+      assert(pushed == Seq(BooleanType), s"expected the comparison in the branches, got $pushed")
     }
   }
 
