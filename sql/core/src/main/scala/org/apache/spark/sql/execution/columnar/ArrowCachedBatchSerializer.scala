@@ -829,24 +829,24 @@ private object ArrowCachedBatchSerializer {
   def calculateMinMaxFloat(
       vector: org.apache.arrow.vector.FieldVector,
       rowCount: Int): (Any, Any) = {
-    var min = Float.MaxValue
-    var max = Float.MinValue
+    // Catalyst orders NaN after all non-NaN values, including +Infinity.
+    var min = 0.0f
+    var max = 0.0f
     var hasValue = false
 
     (0 until rowCount).foreach { i =>
       if (!vector.isNull(i)) {
         val value = vector.asInstanceOf[org.apache.arrow.vector.Float4Vector].get(i)
-        // Skip NaN: IEEE 754 comparisons with NaN are always false, so NaN never
-        // updates min/max in the row-based path (FloatColumnStats.gatherValueStats).
-        if (!value.isNaN) {
-          if (!hasValue) {
-            min = value
-            max = value
-            hasValue = true
-          } else {
-            if (value < min) min = value
-            if (value > max) max = value
-          }
+        if (!hasValue) {
+          min = value
+          max = value
+          hasValue = true
+        } else if (value.isNaN) {
+          max = value
+        } else {
+          if (value > max) max = value
+          // Also replace a NaN lower bound when the batch starts with NaN.
+          if (!(value >= min)) min = value
         }
       }
     }
@@ -857,23 +857,24 @@ private object ArrowCachedBatchSerializer {
   def calculateMinMaxDouble(
       vector: org.apache.arrow.vector.FieldVector,
       rowCount: Int): (Any, Any) = {
-    var min = Double.MaxValue
-    var max = Double.MinValue
+    // Catalyst orders NaN after all non-NaN values, including +Infinity.
+    var min = 0.0d
+    var max = 0.0d
     var hasValue = false
 
     (0 until rowCount).foreach { i =>
       if (!vector.isNull(i)) {
         val value = vector.asInstanceOf[org.apache.arrow.vector.Float8Vector].get(i)
-        // Skip NaN to match DoubleColumnStats.gatherValueStats.
-        if (!value.isNaN) {
-          if (!hasValue) {
-            min = value
-            max = value
-            hasValue = true
-          } else {
-            if (value < min) min = value
-            if (value > max) max = value
-          }
+        if (!hasValue) {
+          min = value
+          max = value
+          hasValue = true
+        } else if (value.isNaN) {
+          max = value
+        } else {
+          if (value > max) max = value
+          // Also replace a NaN lower bound when the batch starts with NaN.
+          if (!(value >= min)) min = value
         }
       }
     }
