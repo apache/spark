@@ -28,6 +28,7 @@ import com.google.common.collect.MapMaker
 import org.apache.spark.annotation.DeveloperApi
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.Tests.{TEST_USE_COMPACT_OBJECT_HEADERS_KEY, TEST_USE_COMPRESSED_OOPS_KEY}
+import org.apache.spark.unsafe.Platform
 import org.apache.spark.util.collection.OpenHashSet
 
 /**
@@ -402,4 +403,68 @@ object SizeEstimator extends Logging {
    */
   private def alignSizeUp(size: Long, alignSize: Int): Long =
     (size + alignSize - 1) & ~(alignSize - 1)
+
+  // Exact layout of the running JVM, read from its own field and array offsets rather than
+  // modeled like `estimate`'s: right with compressed oops on or off (12-byte headers since JDK 15,
+  // fields packed into gaps across the hierarchy) and with compact object headers. Sizes are
+  // rounded up to 8, the default object alignment: with a larger -XX:ObjectAlignmentInBytes, or
+  // @Contended padding, they are a lower bound. Each is computed once per class and cached.
+  // `estimate` doesn't use them.
+
+  /** The element offset and size of an array class: its size for a given length. */
+  private[spark] final class ArrayLayout(val baseOffset: Long, val indexScale: Long) {
+    def size(length: Long): Long = alignSize(baseOffset + length * indexScale)
+  }
+
+  private val shallowSizes = new MapMaker().weakKeys().makeMap[Class[_], java.lang.Long]()
+  private val arrayLayouts = new MapMaker().weakKeys().makeMap[Class[_], ArrayLayout]()
+
+  /** The layout of arrays of class `arrayClass` (e.g. `classOf[Array[Byte]]`). */
+  private[spark] def arrayLayout(arrayClass: Class[_]): ArrayLayout = {
+    require(arrayClass.isArray, s"not an array class: $arrayClass")
+    var layout = arrayLayouts.get(arrayClass)
+    if (layout == null) {
+      layout = new ArrayLayout(Platform.arrayBaseOffset(arrayClass),
+        Platform.arrayIndexScale(arrayClass))
+      arrayLayouts.put(arrayClass, layout)
+    }
+    layout
+  }
+
+  /** The size of an object reference: 4 with compressed oops, else 8. */
+  private[spark] lazy val referenceSize: Long = arrayLayout(classOf[Array[AnyRef]]).indexScale
+
+  // The object header: where the only field of a class that has one byte field starts.
+  private lazy val headerSize: Long =
+    Platform.objectFieldOffset(classOf[SizeEstimator.HeaderProbe].getDeclaredField("b"))
+
+  /**
+   * The size of an object of class `cls` alone, without the objects it references: the end of its
+   * last instance field, over its class hierarchy (or its header if it has none), rounded up to 8.
+   * Throws UnsupportedOperationException for a record or hidden class, whose field offsets Unsafe
+   * doesn't give.
+   */
+  private[spark] def shallowSize(cls: Class[_]): Long = {
+    require(!cls.isArray && !cls.isPrimitive, s"not an instance class: $cls")
+    val cached = shallowSizes.get(cls)
+    if (cached != null) {
+      cached
+    } else {
+      var end = headerSize
+      var c: Class[_] = cls
+      while (c != null) {
+        for (field <- c.getDeclaredFields if !Modifier.isStatic(field.getModifiers)) {
+          val fieldSize =
+            if (field.getType.isPrimitive) primitiveSize(field.getType).toLong else referenceSize
+          end = math.max(end, Platform.objectFieldOffset(field) + fieldSize)
+        }
+        c = c.getSuperclass
+      }
+      val size = alignSize(end)
+      shallowSizes.put(cls, size)
+      size
+    }
+  }
+
+  private final class HeaderProbe(val b: Byte)
 }
