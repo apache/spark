@@ -166,11 +166,8 @@ class ResolveDataSource(sparkSession: SparkSession) extends Rule[LogicalPlan] {
     import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
     table match {
       case _: SupportsRead if table.supportsAny(MICRO_BATCH_READ, CONTINUOUS_READ) =>
-        import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
-        StreamingRelationV2(
-            Some(provider), source, table, dsOptions,
-            table.columns.toOutputAttributes, None, None, v1Relation,
-            v1DataSource.streamingSourceIdentifyingName)
+        StreamingRelationV2.create(Some(provider), source, table, dsOptions,
+          None, None, v1Relation, v1DataSource.streamingSourceIdentifyingName)
 
       // fallback to v1
       // TODO (SPARK-27483): we should move this fallback logic to an analyzer rule.

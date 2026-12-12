@@ -25,12 +25,15 @@ import scala.language.implicitConversions
 import org.apache.spark.ExecutorDeadException
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
+import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.execution.SerializeFromObjectExec
-import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, MemoryStreamTable}
 import org.apache.spark.sql.execution.streaming.state.StateStoreCommitValidationFailed
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming._
+import org.apache.spark.sql.types.{CharType, StructType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 
 case class KV(key: Int, value: Long)
@@ -64,6 +67,48 @@ class ForeachBatchSinkSuite extends StreamTest {
       // out = in + 2 (i.e. 1 in query, 1 in writer)
       check(in = 1, 2, 3)(out = Row(3), Row(4), Row(5)),
       check(in = 5, 6, 7)(out = Row(7), Row(8), Row(9)))
+  }
+
+  gridTest("SPARK-62533: foreachBatch preserves the analyzed CHAR result at stream start")(
+      Seq(false, true)) { inScan =>
+    val input = MemoryStream[String]
+    input.addData("xyz")
+    val table = new MemoryStreamTable(input) {
+      override def schema(): StructType = StructType.fromDDL("value CHAR(3)")
+    }
+    var called = false
+    val writer = withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      val stream = classic.Dataset.ofRows(spark, StreamingRelationV2.create(None, table.name(),
+        table, CaseInsensitiveStringMap.empty(), None, None, None))
+      assert(stream.schema("value").dataType == CharType(3))
+      stream.writeStream.trigger(Trigger.AvailableNow()).foreachBatch { (df: DataFrame, _: Long) =>
+        assert(!df.sparkSession.conf.get(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key).toBoolean)
+        assert(!df.sparkSession.conf.get(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key).toBoolean)
+        assert(!df.isStreaming && df.schema("value").dataType == CharType(3))
+        assert(df.collect().toSeq == Seq(Row("xyz")))
+        assert(df.union(df).select("value").collect().toSeq == Seq(Row("xyz"), Row("xyz")))
+        assert(df.localCheckpoint().collect().toSeq == Seq(Row("xyz")))
+        checkError(
+          exception = intercept[AnalysisException](Encoders.row(df.schema)),
+          condition = "UNSUPPORTED_DATA_TYPE_FOR_ENCODER",
+          parameters = Map("dataType" -> "\"CHAR(3)\""))
+        called = true
+      }
+    }
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+      val query = writer.start()
+      try {
+        assert(query.awaitTermination(streamingTimeout.toMillis))
+        assert(called)
+      } finally {
+        query.stop()
+      }
+    }
   }
 
   test("foreachBatch with stateful query in update mode") {

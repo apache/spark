@@ -17,8 +17,6 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import scala.collection.mutable
-
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
@@ -26,8 +24,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.EXPR
 import org.apache.spark.sql.catalyst.analysis.{NamedRelation, ResolvedIdentifier, ResolvedNamespace, ResolvedPartitionSpec, ResolvedPersistentView, ResolvedTable, ResolvedTempView}
 import org.apache.spark.sql.catalyst.catalog.CatalogUtils
-import org.apache.spark.sql.catalyst.expressions
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, GetStructField, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquery, UnwrapCastInBinaryComparison}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
@@ -56,6 +53,7 @@ import org.apache.spark.sql.internal.StaticSQLConf.WAREHOUSE_PATH
 import org.apache.spark.sql.internal.connector.SupportsRuntimeCatalystFiltering
 import org.apache.spark.sql.metricview.logical.CreateMetricView
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.SparkStringUtils
@@ -316,46 +314,54 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         scanExec, normalization.isEmpty && !scanExec.supportsColumnar) :: Nil
 
     // StreamingV2ScanPushDown takes what each streaming scan reads with the same match.
-    case ScanOfStream(p, f, r: StreamingDataSourceV2ScanRelation)
-      if r.startOffset.isDefined && r.endOffset.isDefined =>
-
-      val microBatchStream = r.stream.asInstanceOf[MicroBatchStream]
-      val output = DataSourceV2Strategy.streamingScanOutput(r, p, f)
-      val scanExec = MicroBatchScanExec(
-        output, r.scan, microBatchStream, r.startOffset.get, r.endOffset.get)
-
-      // Add a Project here to make sure we produce unsafe rows.
-      DataSourceV2Strategy.withProjectAndFilter(p, f, scanExec, !scanExec.supportsColumnar) :: Nil
-
-    case ScanOfStream(p, f, r: StreamingDataSourceV2ScanRelation)
-      if r.startOffset.isDefined && r.endOffset.isEmpty =>
-
-        val scanExec = if (r.relation.realTimeModeDuration.isDefined) {
-          if (!r.stream.isInstanceOf[SupportsRealTimeMode]) {
-            throw new SparkIllegalArgumentException(
-              errorClass = "STREAMING_REAL_TIME_MODE.INPUT_STREAM_NOT_SUPPORTED",
-              messageParameters = Map("className" -> r.stream.getClass.getName)
-            )
-          }
-          val microBatchStream = r.stream.asInstanceOf[MicroBatchStream]
-          new RealTimeStreamScanExec(
-            DataSourceV2Strategy.streamingScanOutput(r, p, f),
-            r.scan,
-            microBatchStream,
-            r.startOffset.get,
-            r.relation.realTimeModeDuration.get
-          )
-        } else {
-          val continuousStream = r.stream.asInstanceOf[ContinuousStream]
-          val s = ContinuousScanExec(DataSourceV2Strategy.streamingScanOutput(r, p, f), r.scan,
-            continuousStream, r.startOffset.get)
-          // initialize partitions
-          s.inputPartitions
-          s
+    case ScanOfStream(p, f, r: StreamingDataSourceV2ScanRelation) if r.startOffset.isDefined =>
+      lazy val output = DataSourceV2Strategy.streamingScanOutput(r, p, f)
+      val normalization = r.relation.charVarcharReadMode.flatMap { mode =>
+        // All occurrences of a source share its stream and read schema; this occurrence may
+        // use fewer columns. Bind the descriptor to the reader's order, with this occurrence's
+        // attributes (newInstance can renew their ids independently of r.relation).
+        val read = AttributeSet((p ++ f).flatMap(_.references))
+        CharVarcharReadNormalization.fromScanOutput(mode, output, r.output, read.contains)
+      }
+      // Do not drop rows in a streaming reader: progress and offsets count input rows before
+      // the filter. If a check can fail and a filter or expression may skip its input, evaluate
+      // the check where its value is used, under the same short-circuit rules.
+      val checkAtUse = normalization.exists(_.failableColumns.nonEmpty) && (
+        f.nonEmpty || p.exists {
+          case _: Attribute | Alias(_: Attribute, _) => false
+          case _ => true
+        })
+      def scan(
+          attrs: Seq[Attribute],
+          inScan: Option[CharVarcharReadNormalization]): DataSourceV2ScanExecBase = {
+        r.endOffset match {
+          case Some(end) =>
+            MicroBatchScanExec(attrs, r.scan, r.stream.asInstanceOf[MicroBatchStream],
+              r.startOffset.get, end, charVarcharReadNormalization = inScan)
+          case None if r.relation.realTimeModeDuration.isDefined =>
+            if (!r.stream.isInstanceOf[SupportsRealTimeMode]) {
+              throw new SparkIllegalArgumentException(
+                errorClass = "STREAMING_REAL_TIME_MODE.INPUT_STREAM_NOT_SUPPORTED",
+                messageParameters = Map("className" -> r.stream.getClass.getName)
+              )
+            }
+            RealTimeStreamScanExec(attrs, r.scan, r.stream.asInstanceOf[MicroBatchStream],
+              r.startOffset.get, r.relation.realTimeModeDuration.get, inScan)
+          case None =>
+            val s = ContinuousScanExec(attrs, r.scan, r.stream.asInstanceOf[ContinuousStream],
+              r.startOffset.get, charVarcharReadNormalization = inScan)
+            s.inputPartitions
+            s
         }
-
-      // Add a Project here to make sure we produce unsafe rows.
-      DataSourceV2Strategy.withProjectAndFilter(p, f, scanExec, !scanExec.supportsColumnar) :: Nil
+      }
+      if (checkAtUse) {
+        DataSourceV2Strategy.filterAndNormalizeStream(p, f, normalization.get, output)(
+          raw => scan(raw, None)) :: Nil
+      } else {
+        val scanExec = scan(output, normalization)
+        DataSourceV2Strategy.withProjectAndFilter(
+          p, f, scanExec, normalization.isEmpty && !scanExec.supportsColumnar) :: Nil
+      }
 
     case WriteToDataSourceV2(relationOpt, writer, query, customMetrics) =>
       val invalidateCacheFunc: () => Unit = () => relationOpt match {
@@ -1050,35 +1056,11 @@ private object AddCheckConstraintTarget {
 
 private[sql] object DataSourceV2Strategy extends Logging {
 
-  private def translateLeafNodeFilterV2(predicate: Expression): Option[Predicate] = {
-    predicate match {
-      case PushablePredicate(expr) => Some(expr)
-      case _ => None
-    }
-  }
-
   /**
-   * Tries to translate a Catalyst [[Expression]] into data source [[Filter]].
-   *
-   * @return a `Some[Filter]` if the input [[Expression]] is convertible, otherwise a `None`.
+   * Translates a Catalyst [[Expression]] to a data source V2 [[Predicate]] if the entire
+   * expression can be translated.
    */
   protected[sql] def translateFilterV2(predicate: Expression): Option[Predicate] = {
-    translateFilterV2WithMapping(predicate, None)
-  }
-
-  /**
-   * Tries to translate a Catalyst [[Expression]] into data source [[Filter]].
-   *
-   * @param predicate The input [[Expression]] to be translated as [[Filter]]
-   * @param translatedFilterToExpr An optional map from leaf node filter expressions to its
-   *                               translated [[Filter]]. The map is used for rebuilding
-   *                               [[Expression]] from [[Filter]].
-   * @return a `Some[Filter]` if the input [[Expression]] is convertible, otherwise a `None`.
-   */
-  protected[sql] def translateFilterV2WithMapping(
-      predicate: Expression,
-      translatedFilterToExpr: Option[mutable.HashMap[Predicate, Expression]])
-  : Option[Predicate] = {
     predicate match {
       case And(left, right) =>
         // See SPARK-12218 for detailed discussion
@@ -1091,46 +1073,21 @@ private[sql] object DataSourceV2Strategy extends Logging {
         // Pushing one leg of AND down is only safe to do at the top level.
         // You can see ParquetFilters' createFilter for more details.
         for {
-          leftFilter <- translateFilterV2WithMapping(left, translatedFilterToExpr)
-          rightFilter <- translateFilterV2WithMapping(right, translatedFilterToExpr)
+          leftFilter <- translateFilterV2(left)
+          rightFilter <- translateFilterV2(right)
         } yield new V2And(leftFilter, rightFilter)
 
       case Or(left, right) =>
         for {
-          leftFilter <- translateFilterV2WithMapping(left, translatedFilterToExpr)
-          rightFilter <- translateFilterV2WithMapping(right, translatedFilterToExpr)
+          leftFilter <- translateFilterV2(left)
+          rightFilter <- translateFilterV2(right)
         } yield new V2Or(leftFilter, rightFilter)
 
       case Not(child) =>
-        translateFilterV2WithMapping(child, translatedFilterToExpr).map(new V2Not(_))
+        translateFilterV2(child).map(new V2Not(_))
 
-      case other =>
-        val filter = translateLeafNodeFilterV2(other)
-        if (filter.isDefined && translatedFilterToExpr.isDefined) {
-          translatedFilterToExpr.get(filter.get) = predicate
-        }
-        filter
-    }
-  }
-
-  protected[sql] def rebuildExpressionFromFilter(
-      predicate: Predicate,
-      translatedFilterToExpr: mutable.HashMap[Predicate, Expression]): Expression = {
-    predicate match {
-      case and: V2And =>
-        expressions.And(
-          rebuildExpressionFromFilter(and.left(), translatedFilterToExpr),
-          rebuildExpressionFromFilter(and.right(), translatedFilterToExpr))
-      case or: V2Or =>
-        expressions.Or(
-          rebuildExpressionFromFilter(or.left(), translatedFilterToExpr),
-          rebuildExpressionFromFilter(or.right(), translatedFilterToExpr))
-      case not: V2Not =>
-        expressions.Not(rebuildExpressionFromFilter(not.child(), translatedFilterToExpr))
-      case _ =>
-        translatedFilterToExpr.getOrElse(predicate,
-          throw SparkException.internalError(
-            "Failed to rebuild Expression for filter: " + predicate))
+      case PushablePredicate(expr) => Some(expr)
+      case _ => None
     }
   }
 
@@ -1200,6 +1157,65 @@ private[sql] object DataSourceV2Strategy extends Logging {
       CharVarcharReadNormalization.fromScanOutput(
         mode, output, relation.output, readColumns.contains)
     }
+  }
+
+  /**
+   * A read-side check (e.g. padding two map keys to the same value) can fail. The filter must
+   * read that value only when a conjunct needs it, and the SELECT list only on surviving rows.
+   * Use the actual FilterExec for its NULL, short-circuit and codegen rules.
+   */
+  private def filterAndNormalizeStream(
+      project: Seq[NamedExpression],
+      filters: Seq[Expression],
+      norm: CharVarcharReadNormalization,
+      output: Seq[Attribute])(
+      makeRawScan: Seq[Attribute] => SparkPlan): SparkPlan = {
+    // Raw and normalized values are not interchangeable. In particular RemoveRedundantProjects
+    // must not remove SELECT m just because it has the same output id as the raw child.
+    val rawIds = norm.columns.map { c =>
+      output(c.ordinal).exprId -> NamedExpression.newExprId
+    }.toMap
+    def rawAttr(a: Attribute): Attribute = rawIds.get(a.exprId).fold(a)(a.withExprId)
+    def raw(e: Expression): Expression = e.transformUp {
+      case a: Attribute => rawAttr(a)
+    }
+    val rawScan = makeRawScan(output.map(rawAttr))
+    val normalize = if (!norm.isTopLevel) {
+      structFieldNormalizer(norm, rawScan.output)
+    } else {
+      CharVarcharReadNormalization.refNormalizer(Some(norm), rawScan.output)
+    }
+    val filtered = filters.reduceLeftOption(And).fold(rawScan) { condition =>
+      FilterExec(normalize(raw(condition)), rawScan)
+    }
+    val projected = project.map { p =>
+      normalize(raw(p)) match {
+        case n: NamedExpression => n
+        case e => Alias(e, p.name)(p.exprId, p.qualifier, Some(p.metadata))
+      }
+    }
+    ProjectExec(projected, filtered)
+  }
+
+  // Normalize a field access itself: rebuilding the struct before extracting the field would
+  // also check its unused siblings. GetStructField propagates a null parent.
+  private def structFieldNormalizer(
+      norm: CharVarcharReadNormalization,
+      output: Seq[Attribute]): Expression => Expression = {
+    val rawTypes = norm.columns.map(c => output(c.ordinal).exprId -> c.rawType).toMap
+    def rawType(e: Expression): Option[DataType] = e match {
+      case a: Attribute => rawTypes.get(a.exprId)
+      case GetStructField(child, ordinal, _) =>
+        rawType(child).collect { case s: StructType => s(ordinal).dataType }
+      case _ => None
+    }
+    def normalize(e: Expression): Expression = rawType(e) match {
+      case Some(dt) =>
+        CharVarcharUtils.addPaddingForScan(e, dt, norm.mode,
+          firstClassTypes = CharVarcharUtils.hasCharVarchar(e.dataType))
+      case None => e.mapChildren(normalize)
+    }
+    normalize
   }
 
   /**

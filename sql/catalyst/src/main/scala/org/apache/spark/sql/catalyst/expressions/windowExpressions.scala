@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, DeclarativeAggregate, NoOp, PandasAggregate}
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, LeafLike, TernaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, UNRESOLVED_WINDOW_EXPRESSION, WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils.StreamingCharPadding
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.DayTimeIntervalType.DAY
@@ -498,7 +499,11 @@ sealed abstract class FrameLessOffsetWindowFunction
     }
   }
 
-  override def dataType: DataType = input.dataType
+  @transient override lazy val dataType: DataType = {
+    val dt = input.dataType
+    if (default == null || !default.resolved) dt
+    else StreamingCharPadding.forAlternatives(dt, dt, default.dataType)
+  }
 
   override def inputTypes: Seq[AbstractDataType] =
     Seq(AnyDataType, IntegerType, TypeCollection(input.dataType, NullType))

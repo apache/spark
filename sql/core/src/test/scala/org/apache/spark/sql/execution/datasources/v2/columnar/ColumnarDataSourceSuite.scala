@@ -51,6 +51,7 @@ import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, Streaming
 import org.apache.spark.sql.execution.vectorized.{OnHeapColumnVector, ReusedArrowColumnVector, WritableColumnVector}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.DataSourceRegister
+import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{LongType, StructType}
 import org.apache.spark.sql.util.{ArrowUtils, CaseInsensitiveStringMap}
@@ -1052,6 +1053,36 @@ class ColumnarDataSourceSuite extends QueryTest with SharedSparkSession
           query.stop()
         }
         checkAnswer(spark.table("pruned_stream"), (0L until 5L).map(id => Row(s"name$id")))
+      }
+    }
+  }
+
+  for (inScan <- Seq(false, true)) {
+    test(s"SPARK-62533: read CHAR from a columnar-only micro-batch (inScan=$inScan)") {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+          SQLConf.STREAMING_V2_COLUMN_PRUNING_ENABLED.key -> "true") {
+        withTempView("columnar_char") {
+          // The range reader only implements createColumnarReader and writes the raw name bytes.
+          // Keep the byte inspection above a coalesce so the scan itself reads a bare attribute.
+          val query = spark.readStream.format(format).option("end", "2")
+            .schema("id BIGINT, name CHAR(7)").load().select("name").coalesce(1)
+            .selectExpr("hex(name)").writeStream.format("memory").queryName("columnar_char")
+            .trigger(Trigger.AvailableNow()).start()
+          try {
+            assert(query.awaitTermination(60000L))
+            val scans = query.asInstanceOf[StreamingQueryWrapper].streamingQuery.lastExecution
+              .executedPlan.collect { case scan: MicroBatchScanExec => scan }
+            assert(scans.map(_.output.map(_.name)) == Seq(Seq("name")))
+            assert(scans.head.supportsColumnar == !inScan)
+            val padding = if (inScan) "2020" else ""
+            checkAnswer(spark.table("columnar_char"),
+              Seq(Row(s"6E616D6530$padding"), Row(s"6E616D6531$padding")))
+          } finally {
+            query.stop()
+          }
+        }
       }
     }
   }

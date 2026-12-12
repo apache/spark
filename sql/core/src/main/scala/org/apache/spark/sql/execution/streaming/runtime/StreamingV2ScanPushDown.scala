@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CURRENT_LIKE, RUNTIME_REPLACEABLE}
 import org.apache.spark.sql.catalyst.trees.TreePatternBits
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{truncatedString, ArrayData, CharVarcharUtils, MapData}
+import org.apache.spark.sql.catalyst.util.{truncatedString, ArrayData, CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharUtils, MapData}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier, SupportsRead, Table, TableCapability}
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownRequiredColumns}
@@ -86,9 +86,8 @@ private[sql] object StreamingV2ScanPushDown
    * What the optimized plan of a streaming query reads from a streaming relation.
    *
    * @param requiredColumns the columns of the relation that the plan reads
-   * @param occurrenceFilters for each occurrence of the relation, its filters in the order in which
-   *                          the plan evaluates them, up to the first nondeterministic one: a
-   *                          filter pushed before it would change how many times it is evaluated
+   * @param occurrenceFilters for each occurrence of the relation, the filters its raw reader can
+   *                          evaluate, in plan order (see `filtersForReader`)
    */
   case class Reads(requiredColumns: AttributeSet, occurrenceFilters: Seq[Seq[Expression]]) {
 
@@ -117,6 +116,35 @@ private[sql] object StreamingV2ScanPushDown
           val sets = others.map(exactSet)
           first.filter(filter => sets.forall(_.contains(exact(filter))))
       }
+    }
+  }
+
+  /**
+   * A reader sees raw values, before the scan normalizes CHAR/VARCHAR. Screen each occurrence
+   * before taking their common filters: a branch-specific length check or stateful condition is
+   * not itself common, but pushing even a common raw comparison could hide its error or change
+   * which rows it sees. A nullable comparison can do that even if it is the first conjunct.
+   */
+  private def filtersForReader(
+      relation: StreamingRelationV2,
+      requiredColumns: AttributeSet,
+      filters: Seq[Expression]): Seq[Expression] = {
+    if (filters.isEmpty) return Nil
+    // A column used only by another occurrence is not normalized by this one's scan node.
+    lazy val output = relation.output.filter(requiredColumns.contains)
+    relation.charVarcharReadMode.flatMap(CharVarcharReadNormalization.fromOutput(_, output)) match {
+      case None => filters.takeWhile(_.deterministic)
+      case Some(norm) =>
+        val normalized = AttributeSet(norm.columns.map(c => output(c.ordinal)))
+        def onNormalized(f: Expression): Boolean = f.references.exists(normalized.contains)
+        // A length check or a map key collision can fail even in a simple comparison. The
+        // stream outlives startup, so do not assume a particular map key deduplication policy.
+        val allTotal = filters.forall { f =>
+          val mayFailOnRead = onNormalized(f) && (norm.mode == CharVarcharReadMode.Check ||
+            norm.normalizesMapKeys(output, f.references))
+          ExprUtils.canEvaluateUnconditionally(f) && !mayFailOnRead
+        }
+        if (allTotal) filters.filterNot(onNormalized) else Nil
     }
   }
 
@@ -291,9 +319,9 @@ private[sql] object StreamingV2ScanPushDown
         // match as `DataSourceV2Strategy` (see `ScanOfStream`).
         def visit(node: LogicalPlan): Unit = node match {
           case ScanOfStream(project, filters, relation: StreamingRelationV2) =>
-            occurrences += relation -> Reads(
-              AttributeSet((project ++ filters).flatMap(_.references)),
-              Seq(filters.takeWhile(_.deterministic)))
+            val required = AttributeSet((project ++ filters).flatMap(_.references))
+            val candidates = filtersForReader(relation, required, filters)
+            occurrences += relation -> Reads(required, Seq(candidates))
           case _ =>
             node.children.foreach(visit)
         }
@@ -735,8 +763,9 @@ private[sql] object StreamingV2ScanPushDown
    * `SupportsPushDownRequiredColumns`: each of its fields must be a column of `output`, once, with
    * the type of the column, and it must have the columns of `requiredOutput`. The readers return
    * strings for char and varchar columns, so these compare as strings, whether the relation or
-   * the read schema has them as strings or with their types. The columns keep their nullability,
-   * as the plans of the micro-batches are optimized with them.
+   * the read schema has them as strings or with their types. It determines which columns the
+   * reader returns and in what order. Keep the analyzed attributes and their raw type metadata
+   * so the scan normalizes the right columns even if the connector reports bare STRING.
    */
   private def readOutput(
       readSchema: StructType,

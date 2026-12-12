@@ -30,8 +30,8 @@ import org.apache.spark.{SparkException, SparkIllegalArgumentException, SparkIll
 import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ResolveDeduplicate, V2Reference}
-import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
+import org.apache.spark.sql.catalyst.encoders.RowEncoder
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
@@ -42,7 +42,7 @@ import org.apache.spark.sql.connector.catalog.{SupportsRead, SupportsWrite, Tabl
 import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset => OffsetV2, ReadLimit, SparkDataStream, SupportsAdmissionControl, SupportsRealTimeMode, SupportsTriggerAvailableNow}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
-import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.{ApplyCharTypePadding, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, RealTimeStreamScanExec, StreamingDataSourceV2Relation, StreamingDataSourceV2ScanRelation, StreamWriterCommitProgress, WriteToDataSourceV2Exec}
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
 import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, Offset, OneTimeTrigger, ProcessingTimeTrigger, RealTimeTrigger, Sink, Source, StreamingQueryPlanTraverseHelper}
@@ -349,7 +349,7 @@ class MicroBatchExecution(
         })
 
       case s @ StreamingRelationV2(src, srcName, table: SupportsRead, options, output,
-        catalog, identifier, v1, sourceIdentifyingName) =>
+        catalog, identifier, v1, sourceIdentifyingName, _, readPolicy) =>
         val dsStr = if (src.nonEmpty) s"[${src.get}]" else ""
         val v2Disabled = disabledSources.contains(src.getOrElse(None).getClass.getCanonicalName)
         if (!v2Disabled && table.supports(TableCapability.MICRO_BATCH_READ)) {
@@ -379,9 +379,10 @@ class MicroBatchExecution(
                   case RealTimeTrigger(duration) => Some(duration)
                   case _ => None
                 },
-                sourceIdentifyingName
+                sourceIdentifyingName,
+                s.charVarcharReadMode
               )
-            streamingScan.toRelation(relation, output)
+            streamingScan.toRelation(s.withAnalyzedOutput(relation), output)
           })
         } else if (v1.isEmpty) {
           throw QueryExecutionErrors.microBatchUnsupportedByDataSourceError(
@@ -398,7 +399,8 @@ class MicroBatchExecution(
               log"${MDC(LogKeys.STREAMING_DATA_SOURCE_DESCRIPTION, dsStr)}")
             // We don't have a catalog table but may have a table identifier. Given this is about
             // v1 fallback path, we just give up and set the catalog table as None.
-            StreamingExecutionRelation(source, output, None, sourceIdentifyingName)(sparkSession)
+            s.withAnalyzedOutput(StreamingExecutionRelation(source, output, None,
+              sourceIdentifyingName, readPolicy)(sparkSession))
           })
         }
     }
@@ -1313,13 +1315,19 @@ class MicroBatchExecution(
     // Replace sources in the logical plan with data that has arrived since the last batch.
     val newBatchesPlan = logicalPlan transform {
       // For v1 sources.
-      case StreamingExecutionRelation(source, output, catalogTable, _) =>
+      case r @ StreamingExecutionRelation(source, output, catalogTable, _, _) =>
         mutableNewData.get(source).map { dataPlan =>
           val hasFileMetadata = output.exists {
             case FileSourceMetadataAttribute(_) => true
             case _ => false
           }
-          val finalDataPlan = dataPlan transformUp {
+          val batchRead = if (r.v2FallbackReadPolicy.isDefined &&
+              source.isInstanceOf[FileStreamSource]) {
+            ApplyCharTypePadding.rawFileReadForStreamingFallback(dataPlan)
+          } else {
+            dataPlan
+          }
+          val finalDataPlan = batchRead transformUp {
             // SPARK-53625: Propagate metadata columns through Projects
             case p: Project if hasFileMetadata =>
               // Check if there is any metadata fields not in the output list
@@ -1367,24 +1375,23 @@ class MicroBatchExecution(
             s"Invalid batch: ${truncatedString(output, ",", maxFields)} != " +
               s"${truncatedString(finalDataPlanWithStream.output, ",", maxFields)}")
 
-          val aliases = output.zip(finalDataPlanWithStream.output).map { case (to, from) =>
-            Alias(from, to.name)(exprId = to.exprId, explicitMetadata = Some(from.metadata))
-          }
-          Project(aliases, finalDataPlanWithStream)
+          Project(r.batchAliases(finalDataPlanWithStream.output), finalDataPlanWithStream)
         }.getOrElse {
           // Don't track the source node which is known to produce zero rows.
-          LocalRelation(output, isStreaming = true)
+          StreamingRelationV2.withAnalyzedOutput(
+            LocalRelation(output, isStreaming = true), r.analyzed)
         }
 
       // For v2 sources.
       case r: StreamingDataSourceV2ScanRelation =>
-        mutableNewData.get(r.stream).map {
+        val batch = mutableNewData.get(r.stream).map {
           case OffsetHolder(start, end) =>
             r.copy(startOffset = Some(start), endOffset = end)
         }.getOrElse {
           // Don't track the source node which is known to produce zero rows.
           LocalRelation(r.output, isStreaming = true)
         }
+        StreamingRelationV2.withAnalyzedOutput(batch, r.relation.analyzed)
     }
     execCtx.newData = mutableNewData.toMap
     // Rewire the plan to use the new attributes that were returned by the source.
@@ -1449,8 +1456,8 @@ class MicroBatchExecution(
       purgeStatefulMetadataAsync(execCtx.executionPlan.executedPlan)
     }
 
-    val nextBatch =
-      new Dataset(execCtx.executionPlan, ExpressionEncoder(execCtx.executionPlan.analyzed.schema))
+    val nextBatch = new Dataset(execCtx.executionPlan,
+      RowEncoder.encoderForResultSchema(execCtx.executionPlan.schemaForDataset))
 
     val batchSinkProgress: Option[StreamWriterCommitProgress] =
       execCtx.reportTimeTaken("addBatch") {

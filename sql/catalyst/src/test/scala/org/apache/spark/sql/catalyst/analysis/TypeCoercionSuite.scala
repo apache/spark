@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.plans.ReferenceAllColumns
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.{Rule, RuleExecutor}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -774,6 +775,40 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
       assert(found == expected,
         s"Expected $expected as wider common type for $t2 and $t1, found $found")
     }
+  }
+
+  test("SPARK-62533: common nested types merge CHAR policies without changing batch metadata") {
+    val padding = CharVarcharUtils.StreamingCharPadding
+    val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+    val md = new MetadataBuilder().putString(key, "char(3)").putString("comment", "c").build()
+    def field(metadata: Metadata, nullable: Boolean): StructType =
+      StructType(Seq(StructField("k", StringType, nullable, metadata)))
+    def common(a: DataType, b: DataType): DataType =
+      findCommonTypeDifferentOnlyInNullFlags(a, b).get
+
+    val plain = field(md, nullable = false)
+    assert(common(plain, field(md, nullable = false)) eq plain)
+    assert(common(plain, field(md, nullable = true)) == field(Metadata.empty, nullable = true))
+    val raw = field(padding.embedded(padding.mark(md, padding.Raw)), nullable = false)
+    assert(common(raw, field(raw("k").metadata, nullable = false)) eq raw)
+    assert(common(raw, field(Metadata.empty, nullable = false)) ==
+      field(Metadata.empty, nullable = false))
+    for (nullable <- Seq(false, true)) {
+      val padded = field(padding.embedded(padding.mark(md, padding.Padded)), nullable)
+      val unmarked = field(md, nullable)
+      for ((a, b) <- Seq(raw -> padded, padded -> raw, raw -> unmarked, unmarked -> raw)) {
+        val t = common(MapType(a, ArrayType(a)), MapType(b, ArrayType(b))).asInstanceOf[MapType]
+        for (dt <- Seq(t.keyType, t.valueType.asInstanceOf[ArrayType].elementType)) {
+          val k = dt.asInstanceOf[StructType]("k")
+          assert(k.nullable == nullable)
+          assert(k.metadata.getString(key) == "char(3)")
+          assert(padding.get(k.metadata).contains(padding.Mixed))
+          assert(k.metadata.contains("comment") == !nullable)
+        }
+      }
+    }
+    assert(findCommonTypeDifferentOnlyInNullFlags(raw, StructType(Seq(
+      StructField("other", StringType)))).isEmpty)
   }
 
   test("implicit type cast - StringType") {

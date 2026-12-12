@@ -85,7 +85,7 @@ class ContinuousExecution(
       StreamingV2ScanPushDown.columnsAndFiltersOfSources(sparkSessionForStream, analyzedPlan, None)
     val _logicalPlan = analyzedPlan.transform {
       case s @ StreamingRelationV2(ds, sourceName, table: SupportsRead, options, output,
-        catalog, identifier, _, _) =>
+        catalog, identifier, _, _, _, _) =>
         val dsStr = if (ds.nonEmpty) s"[${ds.get}]" else ""
         if (!table.supports(TableCapability.CONTINUOUS_READ)) {
           throw QueryExecutionErrors.continuousProcessingUnsupportedByDataSourceError(sourceName)
@@ -106,8 +106,9 @@ class ContinuousExecution(
             StreamingV2ScanPushDown.sourceName(table, catalog, identifier))(
             _.toContinuousStream(metadataPath))
           val relation = StreamingDataSourceV2Relation(
-              table, output, catalog, identifier, options, metadataPath)
-          streamingScan.toRelation(relation, output)
+              table, output, catalog, identifier, options, metadataPath,
+              charVarcharReadMode = s.charVarcharReadMode)
+          streamingScan.toRelation(s.withAnalyzedOutput(relation), output)
         })
     }
 
@@ -232,7 +233,8 @@ class ContinuousExecution(
         val loggedOffset = offsets.offsets(0)
         val realOffset = loggedOffset.map(off => relation.stream.deserializeOffset(off.json))
         val startOffset = realOffset.getOrElse(relation.stream.initialOffset)
-        relation.copy(startOffset = Some(startOffset))
+        StreamingRelationV2.withAnalyzedOutput(relation.copy(startOffset = Some(startOffset)),
+          relation.relation.analyzed)
     }
 
     withNewSources.transformAllExpressionsWithPruning(_.containsPattern(CURRENT_LIKE)) {
