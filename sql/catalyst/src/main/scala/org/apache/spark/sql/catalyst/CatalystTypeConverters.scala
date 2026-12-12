@@ -359,6 +359,8 @@ object CatalystTypeConverters {
       case utf8: UTF8String => utf8
       case chr: Char => UTF8String.fromString(chr.toString)
       case ac: Array[Char] => UTF8String.fromString(String.valueOf(ac))
+      // JavaTypeInference maps Java enums to strings, and the bean encoder writes their name().
+      case e: java.lang.Enum[_] => UTF8String.fromString(e.name())
       case other => throwInvalidExternalValue(other, StringType.sql)
     }
     override def toScala(catalystValue: UTF8String): String =

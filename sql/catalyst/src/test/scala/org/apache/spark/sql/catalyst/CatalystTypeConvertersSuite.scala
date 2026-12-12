@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst
 
 import java.math.{BigDecimal => JavaBigDecimal}
 import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period}
+import java.time.temporal.ChronoUnit
 
 import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.sql.Row
@@ -189,6 +190,17 @@ class CatalystTypeConvertersSuite extends SparkFunSuite with SQLHelper {
     val converter = CatalystTypeConverters.createToCatalystConverter(StringType)
     val expected = UTF8String.fromString(String.valueOf(ac))
     assert(converter(ac) === expected)
+  }
+
+  test("SPARK-33330: convert Java enums to strings") {
+    val converter = CatalystTypeConverters.createToCatalystConverter(StringType)
+    // ChronoUnit overrides toString() ("HalfDays"), so this checks that name() is used.
+    assert(converter(ChronoUnit.HALF_DAYS) === UTF8String.fromString("HALF_DAYS"))
+
+    val arrayConverter = CatalystTypeConverters.createToCatalystConverter(ArrayType(StringType))
+    val expected = new GenericArrayData(
+      Array(UTF8String.fromString("DAYS"), UTF8String.fromString("HALF_DAYS")))
+    assert(arrayConverter(Seq(ChronoUnit.DAYS, ChronoUnit.HALF_DAYS)) === expected)
   }
 
   test("converting java.time.Instant to TimestampType") {
