@@ -313,51 +313,71 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
       displayName: Option[FunctionIdentifier] = None): Expression = {
     val declaredInputTypes = scalarFunc.inputTypes().toImmutableArraySeq
     val argClasses = declaredInputTypes.map(EncoderUtils.dataTypeJavaClass)
-    findMethod(scalarFunc, MAGIC_METHOD_NAME, argClasses) match {
-      case Some(m) if Modifier.isStatic(m.getModifiers) =>
-        StaticInvoke(scalarFunc.getClass, scalarFunc.resultType(),
+    findImplementation(scalarFunc, argClasses) match {
+      case Some(m) if m.getName == MAGIC_METHOD_NAME && Modifier.isStatic(m.getModifiers) =>
+        // The class that declares the method, which for an inherited one is a superclass: a Scala
+        // object's mirror class has no forwarder for a static method of a Java superclass.
+        StaticInvoke(m.getDeclaringClass, scalarFunc.resultType(),
           MAGIC_METHOD_NAME, arguments, inputTypes = declaredInputTypes,
           propagateNull = false, returnNullable = scalarFunc.isResultNullable,
           isDeterministic = scalarFunc.isDeterministic, scalarFunction = Some(scalarFunc))
-      case Some(_) =>
-        val caller = Literal.create(scalarFunc, ObjectType(scalarFunc.getClass))
+      case Some(m) if m.getName == MAGIC_METHOD_NAME =>
+        // Typed as the class that declares the method, which is public where it is a superclass,
+        // so that generated code can call it on a function whose own class is not public.
+        val caller = Literal.create(scalarFunc, ObjectType(m.getDeclaringClass))
         Invoke(caller, MAGIC_METHOD_NAME, scalarFunc.resultType(),
           arguments, methodInputTypes = declaredInputTypes, propagateNull = false,
           returnNullable = scalarFunc.isResultNullable,
           isDeterministic = scalarFunc.isDeterministic)
-      case _ =>
-        // TODO: handle functions defined in Scala too - in Scala, even if a
-        //  subclass do not override the default method in parent interface
-        //  defined in Java, the method can still be found from
-        //  `getDeclaredMethod`.
-        findMethod(scalarFunc, "produceResult", Seq(classOf[InternalRow])) match {
-          case Some(_) =>
-            ApplyFunctionExpression(scalarFunc, arguments)
-          case _ =>
-            throw new AnalysisException(
-              errorClass = "SCALAR_FUNCTION_NOT_FULLY_IMPLEMENTED",
-              messageParameters = Map(
-                "scalarFunc" -> displayName.map(_.quotedString).getOrElse(
-                  toSQLId(scalarFunc.name()))))
-        }
+      case Some(_) =>
+        ApplyFunctionExpression(scalarFunc, arguments)
+      case None =>
+        throw new AnalysisException(
+          errorClass = "SCALAR_FUNCTION_NOT_FULLY_IMPLEMENTED",
+          messageParameters = Map(
+            "scalarFunc" -> displayName.map(_.quotedString).getOrElse(
+              toSQLId(scalarFunc.name()))))
     }
   }
 
   /**
-   * Check if the input `fn` implements the given `methodName` with parameter types specified
-   * via `argClasses`.
+   * The method Spark calls for `fn`: the magic method taking `argClasses`, or `produceResult`.
+   * The most derived class that declares either decides, and within one class the magic method
+   * comes first. So a function whose own class declares one resolves as it did before superclasses
+   * were searched, and a magic method inherited from a public superclass does not take over from
+   * the function's own `produceResult`.
+   *
+   * A method a superclass declares counts only if both it and the superclass are public, since
+   * Spark cannot call it otherwise. For a public instance method of a non-public superclass, javac
+   * adds a bridge to a public subclass, which is then the subclass's own method, so an inherited
+   * magic method of that kind comes before the subclass's own `produceResult`; javac adds no
+   * bridge for a static method.
+   *
+   * Interfaces are not searched, so the default `produceResult` of `ScalarFunction` does not
+   * count. But a Scala class that extends `ScalarFunction` itself gets a public forwarder to that
+   * default, which Java reflection cannot tell from an override. So a Scala function that
+   * implements neither method, and whose class or a superclass of it extends `ScalarFunction`
+   * itself, resolves to the forwarder and fails with `SCALAR_FUNCTION_NOT_COMPATIBLE` when it is
+   * evaluated.
    */
-  private def findMethod(
+  private def findImplementation(
       fn: BoundFunction,
-      methodName: String,
       argClasses: Seq[Class[_]]): Option[Method] = {
     val cls = fn.getClass
-    try {
-      Some(cls.getDeclaredMethod(methodName, argClasses: _*))
-    } catch {
-      case _: NoSuchMethodException =>
-        None
+    def declared(c: Class[_], name: String, classes: Seq[Class[_]]): Option[Method] = {
+      try {
+        Some(c.getDeclaredMethod(name, classes: _*))
+      } catch {
+        case _: NoSuchMethodException =>
+          None
+      }
     }
+    def usable(c: Class[_], m: Method): Boolean =
+      c == cls || (Modifier.isPublic(m.getModifiers) && Modifier.isPublic(c.getModifiers))
+    Iterator.iterate[Class[_]](cls)(_.getSuperclass).takeWhile(_ != null).flatMap { c =>
+      declared(c, MAGIC_METHOD_NAME, argClasses).filter(usable(c, _))
+        .orElse(declared(c, "produceResult", Seq(classOf[InternalRow])).filter(usable(c, _)))
+    }.nextOption()
   }
 
   def toCatalyst(expr: V2Expression): Option[Expression] = expr match {
