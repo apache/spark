@@ -18,7 +18,8 @@
 package org.apache.spark.sql
 
 import org.apache.spark.sql.catalyst.analysis.{CurrentNamespace, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, GreaterThan, LessThan, Literal, Or, Rand}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, GreaterThan, LessThan, Literal, Or}
+import org.apache.spark.sql.catalyst.expressions.{Rand, ScalarSubquery}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.adaptive._
@@ -31,6 +32,23 @@ abstract class CTEInlineSuiteBase
   with AdaptiveSparkPlanHelper {
 
   import testImplicits._
+
+  // ReplaceCTERefWithRepartition has replaced each materialized CTE definition with its body
+  // under a RepartitionOperation by the time optimizedPlan is available.
+  private def cteDefBodiesWithSubquery(df: DataFrame): Seq[RepartitionOperation] = {
+    df.queryExecution.optimizedPlan.collectWithSubqueries {
+      case r: RepartitionOperation
+        if r.child.collect {
+          case p if p.expressions.exists(_.exists(_.isInstanceOf[ScalarSubquery])) => p
+        }.nonEmpty => r
+    }
+  }
+
+  private def assertNoSubqueryInCTEDef(df: DataFrame): Unit = {
+    val defsWithSubquery = cteDefBodiesWithSubquery(df)
+    assert(defsWithSubquery.isEmpty,
+      s"a CTE definition absorbed a predicate with a subquery: $defsWithSubquery")
+  }
 
   test("SPARK-36447: non-deterministic CTE dedup") {
     withTempView("t") {
@@ -1101,6 +1119,229 @@ abstract class CTEInlineSuiteBase
           case r: RepartitionOperation => r
         }.nonEmpty,
         "MATERIALIZED CTE in subquery should not be inlined.")
+    }
+  }
+
+  test("SPARK-61957: same-attribute CTE copies retain pushdown and pruning") {
+    val df = sql(
+      """with c as materialized (select id, id * 2 as v, id * 3 as w from range(100))
+        |select id from c where id > 90
+        |""".stripMargin)
+    val union = df.union(df)
+    val expected = (91L to 99L).flatMap(id => Seq(Row(id), Row(id)))
+    checkAnswer(union.sort("id"), expected)
+
+    // Reusing the DataFrame creates distinct definition instances with the same attributes.
+    // They must share gathered state so both copies retain the filter and pruned projection.
+    val cteRepartitions = union.queryExecution.optimizedPlan.collect {
+      case r: RepartitionOperation => r
+    }
+    assert(cteRepartitions.length == 2,
+      s"Expected both CTE copies after optimization: ${union.queryExecution.optimizedPlan}")
+    cteRepartitions.foreach { r =>
+      assert(r.output.map(_.name) == Seq("id"), s"CTE columns should be pruned: $r")
+      assert(r.collectFirst {
+        case f @ Filter(GreaterThan(_, Literal(90, _)), _) => f
+      }.isDefined, s"Predicate 'id > 90' should be pushed into the CTE definition: $r")
+    }
+  }
+
+  test("SPARK-61957: CTE copies handle different projected columns") {
+    val df = sql(
+      """with c as materialized (select id, id * 2 as v, id * 3 as w from range(10))
+        |select * from c
+        |""".stripMargin)
+
+    // Each branch needs a different column from the reused CTE. Registering one copy must not
+    // discard the column requirements gathered from the other branch.
+    val expected = (0 until 10).map(i => Row(i * 2L)) ++ (0 until 10).map(i => Row(i * 3L))
+    checkAnswer(df.select("v").union(df.select("w")), expected)
+  }
+
+  test("SPARK-61957: correlated domain reuses CTE without losing columns") {
+    withTempView("t2", "t3") {
+      spark.range(100).selectExpr("id", "id % 10 as k").createOrReplaceTempView("t2")
+      spark.range(100).selectExpr("id", "id % 10 as k", "id % 7 as d")
+        .createOrReplaceTempView("t3")
+
+      // rewriteDomainJoins reuses the outer plan for the correlated domain, so both WithCTE
+      // nodes contain the same definition. The outer reference needs id and k, while the
+      // domain needs only k; gathering the domain must not discard id.
+      val df = sql(
+        """select * from (with y as materialized (select id, k from t2) select * from y) o
+          |where o.id > (select max(t.id) - 95 from t3 t where t.k < o.k)
+          |""".stripMargin)
+      val expected = (0L until 100L).filter(id => id % 10 != 0).map(id => Row(id, id % 10))
+      checkAnswer(df, expected)
+    }
+  }
+
+  test("SPARK-61957: predicate referencing a nested MATERIALIZED CTE stays in its scope") {
+    withTempView("t2", "small") {
+      spark.range(100).selectExpr("id", "id % 10 as k").createOrReplaceTempView("t2")
+      spark.range(5).createOrReplaceTempView("small")
+
+      // Each scalar subquery keeps `c` in its own nested WithCTE, which the outer `u`
+      // cannot see. The predicate on the reference to `u` mentions `c` only inside that
+      // nested scope, so PushdownPredicatesAndPruneColumnsForCTEDef must keep it at the
+      // reference; pushing it into `u`'s definition plants a reference to `c` outside
+      // `c`'s scope, which used to crash the rule's next pass with a key-not-found error.
+      val df = sql(
+        s"""with
+           |u0 as materialized (select id from t2),
+           |u as materialized (select id, k from t2 where k < 6)
+           |select (with c as materialized (select id from small)
+           |        select count(*) from u where id > (select min(id) from c)) x,
+           |       (with c as materialized (select id from small)
+           |        select max(id) from u where id > (select min(id) from c)) y
+           |from u0 limit 1
+         """.stripMargin)
+      checkAnswer(df, Row(59, 95) :: Nil)
+
+      assertNoSubqueryInCTEDef(df)
+    }
+  }
+
+  test("SPARK-61957: nested non-deterministic CTE reference stays in its scope") {
+    withTempView("t2", "small") {
+      spark.range(100).selectExpr("id", "id % 10 as k").createOrReplaceTempView("t2")
+      spark.range(5).createOrReplaceTempView("small")
+
+      // Non-deterministic CTEs referenced more than once are kept in place. This produces the
+      // nested scopes without MATERIALIZED, so the regression can run on branches before that
+      // syntax was introduced.
+      val df = sql(
+        """with u0 as (select id, rand() r from t2),
+          |     u as (select id, k, rand() r from t2 where k < 6)
+          |select (with c as (select id, rand() r from small)
+          |        select count(*) from u
+          |        where id > (select min(id) from c) and id > (select max(id) - 4 from c)) x,
+          |       (with c as (select id, rand() r from small)
+          |        select max(id) from u
+          |        where id > (select min(id) from c) and id > (select max(id) - 4 from c)) y
+          |from u0 a join u0 b on a.id = b.id limit 1
+          |""".stripMargin)
+      checkAnswer(df, Row(59, 95))
+      assertNoSubqueryInCTEDef(df)
+    }
+  }
+
+  test("SPARK-61957: reference to a later CTE in a nested subquery stays in its scope") {
+    withTempView("t2", "small") {
+      spark.range(100).selectExpr("id", "id % 10 as k").createOrReplaceTempView("t2")
+      spark.range(5).createOrReplaceTempView("small")
+
+      // The scan of c1's predicate sees u in the outer scalar subquery, but must also find
+      // the later sibling c2 in the nested scalar subquery and reject the pushdown.
+      val df = sql(
+        """with u as materialized (select id, k from t2 where k < 6)
+          |select (with c1 as materialized (select id from small),
+          |             c2 as materialized (select id from small where id > 0)
+          |        select min(id) from c1
+          |        where id >= (select min(u.id) from u
+          |                     where u.id >= (select min(id) from c2))) x
+          |""".stripMargin)
+      checkAnswer(df, Row(1))
+      assertNoSubqueryInCTEDef(df)
+    }
+  }
+
+  test("SPARK-61957: deeply nested CTE reference stays in its scope") {
+    withTempView("t2", "small") {
+      spark.range(100).selectExpr("id", "id % 10 as k").createOrReplaceTempView("t2")
+      spark.range(5).createOrReplaceTempView("small")
+
+      // The reference to c is one scalar subquery deeper than the small scan. It must keep
+      // the predicate on u from being pushed into u's definition, outside c's scope.
+      val df = sql(
+        """with
+          |u0 as materialized (select id from t2),
+          |u as materialized (select id, k from t2 where k < 6)
+          |select (with c as materialized (select id from small)
+          |        select count(*) from u where id > (
+          |          select min(id) from small where id >= (select min(id) from c))) x,
+          |       (with c as materialized (select id from small)
+          |        select max(id) from u where id > (
+          |          select min(id) from small where id >= (select min(id) from c))) y
+          |from u0 limit 1
+          |""".stripMargin)
+      checkAnswer(df, Row(59, 95))
+      assertNoSubqueryInCTEDef(df)
+    }
+  }
+
+  test("SPARK-61957: repeated WithCTE traversal preserves sibling predicate pushdown") {
+    withTempView("t2", "small") {
+      spark.range(100).createOrReplaceTempView("t2")
+      spark.range(5).createOrReplaceTempView("small")
+
+      // The outer reference's subqueriesAll and the recursive subquery traversal both visit
+      // the nested WithCTE. Its definitions must retain their first-visit order so that c2
+      // can accept a predicate referring to its earlier sibling c1.
+      val df = sql(
+        """with x as materialized (select id from t2)
+          |select count(*) from x
+          |where id > (select max(id) - 60 from t2 where id < (
+          |  with c1 as materialized (select id from small),
+          |       c2 as materialized (select id from t2)
+          |  select count(*) from c2 where id > (select min(id) + 50 from c1)))
+          |""".stripMargin)
+      checkAnswer(df, Row(100))
+
+      // Only c2 absorbs a subquery predicate. The predicate on x carries the local c1/c2
+      // definitions, so it stays at x's reference rather than being copied into x as well.
+      val defsWithSubquery = cteDefBodiesWithSubquery(df)
+      assert(defsWithSubquery.length == 1,
+        s"Expected only c2 to absorb a subquery predicate: $defsWithSubquery")
+    }
+  }
+
+  test("SPARK-61957: nested WITH predicates keep plan size bounded") {
+    withTempView("t2", "small") {
+      spark.range(100).createOrReplaceTempView("t2")
+      spark.range(20).createOrReplaceTempView("small")
+
+      def nestedPredicate(level: Int): String = {
+        val previous = if (level == 1) {
+          "(select min(id) + 50 from a1)"
+        } else {
+          nestedPredicate(level - 1)
+        }
+        s"""(with a$level as materialized (select id from small),
+           |       b$level as materialized (select id from t2)
+           |       select count(*) - 40 from b$level where id > $previous)
+           |""".stripMargin
+      }
+
+      // Each predicate carries its own WithCTE. Copying one into an enclosing definition while
+      // retaining it at the reference multiplies all nested plans on subsequent optimizer passes.
+      val df = sql(
+        s"""select (with x as materialized (select id from t2)
+           |        select count(*) from x where id > ${nestedPredicate(5)}) r
+           |""".stripMargin)
+      checkAnswer(df, Row(90))
+
+      val nodeCount = df.queryExecution.optimizedPlan.collectWithSubqueries { case p => p }.size
+      assert(nodeCount == 46, s"Expected a linear-size plan but found $nodeCount nodes")
+    }
+  }
+
+  test("SPARK-61957: nested CTE accepts a predicate referencing an outer CTE") {
+    withTempView("t2", "small") {
+      spark.range(100).createOrReplaceTempView("t2")
+      spark.range(5).createOrReplaceTempView("small")
+
+      // The outer x is visible where the nested n is defined, so n can accept this predicate.
+      val df = sql(
+        """with x as materialized (select id from small)
+          |select (with n as materialized (select id from t2)
+          |        select count(*) from n where id > (select min(id) + 50 from x)) z
+          |""".stripMargin)
+      checkAnswer(df, Row(49))
+
+      val defsWithSubquery = cteDefBodiesWithSubquery(df)
+      assert(defsWithSubquery.length == 1,
+        s"Expected the nested CTE definition to absorb the subquery predicate: $defsWithSubquery")
     }
   }
 

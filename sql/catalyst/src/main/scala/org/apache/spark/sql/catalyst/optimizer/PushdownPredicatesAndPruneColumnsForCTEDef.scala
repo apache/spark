@@ -40,8 +40,9 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (!plan.isInstanceOf[Subquery] && plan.containsPattern(CTE)) {
       val cteMap = new CTEMap
-      gatherPredicatesAndAttributes(plan, cteMap)
-      pushdownPredicatesAndAttributes(plan, cteMap)
+      val duplicated = mutable.Set.empty[Long]
+      gatherPredicatesAndAttributes(plan, cteMap, duplicated)
+      pushdownPredicatesAndAttributes(plan, cteMap, duplicated)
     } else {
       plan
     }
@@ -64,25 +65,42 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
    * combined predicate will be a TRUE literal, which means there will be no predicate push-down
    * for that definition at all, including for its other references.
    */
-  private def gatherPredicatesAndAttributes(plan: LogicalPlan, cteMap: CTEMap): Unit = {
+  private def gatherPredicatesAndAttributes(
+      plan: LogicalPlan, cteMap: CTEMap, duplicated: mutable.Set[Long]): Unit = {
     plan match {
       case WithCTE(child, cteDefs) =>
-        cteDefs.zipWithIndex.foreach { case (cteDef, precedence) =>
-          gatherPredicatesAndAttributes(cteDef.child, cteMap)
-          // Seed retained attributes with the forced-partitioning keys (if any) so column pruning
-          // never drops a partition key the pinned repartition depends on, even when no reference
-          // projects it. Only a pin that `ReplaceCTERefWithRepartition` honors, on a
-          // `forceSkipInline` definition with CTE reuse enabled, keeps its keys: an ignored pin
-          // must leave the plan as it is without the pin.
-          val forcedAttrs = cteDef.forcePartitioning match {
-            case Some(h: HashPartitioning) if cteDef.forceSkipInline &&
-                conf.getConf(SQLConf.REPLACE_CTE_REF_WITH_CTE_REUSE) =>
-              AttributeSet(h.expressions.flatMap(_.references))
-            case _ => AttributeSet.empty
+        cteDefs.foreach { cteDef =>
+          gatherPredicatesAndAttributes(cteDef.child, cteMap, duplicated)
+          // Distinct copies can share state only when their attributes match. Retaining the
+          // first registration also preserves its precedence across repeated traversal.
+          cteMap.get(cteDef.id) match {
+            case Some((seen, _, _, _)) =>
+              if (seen.output.map(_.exprId) != cteDef.output.map(_.exprId)) {
+                duplicated += cteDef.id
+              }
+            case None =>
+              // The precedence is the visiting order across all scopes, not the index within
+              // this WithCTE: a definition visited later is either a later sibling (a real
+              // forward reference) or lives in a nested scope, and an earlier definition
+              // cannot see either. (A definition nested in an earlier sibling sorts lower
+              // yet is also invisible, but no reference site can see both it and the
+              // current definition, so that case never reaches the guard.)
+
+              // Seed retained attributes with the forced-partitioning keys (if any) so column
+              // pruning never drops a partition key the pinned repartition depends on, even when
+              // no reference projects it. Only a pin that `ReplaceCTERefWithRepartition` honors,
+              // on a `forceSkipInline` definition with CTE reuse enabled, keeps its keys: an
+              // ignored pin must leave the plan as it is without the pin.
+              val forcedAttrs = cteDef.forcePartitioning match {
+                case Some(h: HashPartitioning) if cteDef.forceSkipInline &&
+                    conf.getConf(SQLConf.REPLACE_CTE_REF_WITH_CTE_REUSE) =>
+                  AttributeSet(h.expressions.flatMap(_.references))
+                case _ => AttributeSet.empty
+              }
+              cteMap.put(cteDef.id, (cteDef, cteMap.size, Seq.empty, forcedAttrs))
           }
-          cteMap.put(cteDef.id, (cteDef, precedence, Seq.empty, forcedAttrs))
         }
-        gatherPredicatesAndAttributes(child, cteMap)
+        gatherPredicatesAndAttributes(child, cteMap, duplicated)
 
       case PhysicalOperation(projects, predicates, ref: CTERelationRef) =>
         val (cteDef, precedence, preds, attrs) = cteMap(ref.cteId)
@@ -90,25 +108,30 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
         val newPredicates = if (isTruePredicate(preds)) {
           preds
         } else {
-          // Only push down deterministic predicates that do not contain forward CTE references.
-          // A reference keeps its own predicates, so a non-deterministic one pushed into the
-          // shared definition as well would be evaluated a second time.
+          // Only push down deterministic predicates whose CTE references are visible at the
+          // definition. A reference keeps its own predicates, so a non-deterministic one pushed
+          // into the shared definition as well would be evaluated a second time.
           val deterministicPredicates = predicates.filter(_.deterministic)
           val filteredPredicates = restoreCTEDefAttrs(deterministicPredicates.filter(_.find {
-            case s: SubqueryExpression => s.plan.find {
-              case r: CTERelationRef =>
-                // If the ref's ID does not exist in the map or if ref's corresponding precedence
-                // is bigger than that of the current CTE we are pushing predicates for, it
-                // indicates a forward reference and we should exclude this predicate.
-                !cteMap.contains(r.cteId) || cteMap(r.cteId)._2 >= precedence
-              case _ => false
-            }.nonEmpty
+            case s: SubqueryExpression =>
+              // Definitions local to the subquery are not exempt: copying them into a definition
+              // too would multiply nested WithCTE plans while the reference keeps its predicate.
+              s.plan.collectFirstWithSubqueries {
+                case r: CTERelationRef if !cteMap.contains(r.cteId) ||
+                    cteMap(r.cteId)._2 >= precedence => r
+              }.nonEmpty
             case _ => false
-          }.isEmpty), attrMapping).filter(_.references.forall(cteDef.outputSet.contains))
+          } .isEmpty), attrMapping).filter(_.references.forall(cteDef.outputSet.contains))
           if (filteredPredicates.isEmpty) {
             Seq(Literal.TrueLiteral)
           } else {
-            preds :+ filteredPredicates.reduce(And)
+            val newPred = filteredPredicates.reduce(And)
+            // Distinct references can contribute the same predicate after attribute restoration.
+            if (preds.exists(_.semanticEquals(newPred))) {
+              preds
+            } else {
+              preds :+ newPred
+            }
           }
         }
         val newAttributes = attrs ++
@@ -116,11 +139,26 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
           AttributeSet(restoreCTEDefAttrs(predicates.flatMap(_.references), attrMapping))
 
         cteMap.update(ref.cteId, (cteDef, precedence, newPredicates, newAttributes))
-        plan.subqueriesAll.foreach(s => gatherPredicatesAndAttributes(s, cteMap))
+        gatherSubqueriesInOperation(plan, cteMap, duplicated)
 
       case _ =>
-        plan.children.foreach(c => gatherPredicatesAndAttributes(c, cteMap))
-        plan.subqueries.foreach(s => gatherPredicatesAndAttributes(s, cteMap))
+        plan.children.foreach(c => gatherPredicatesAndAttributes(c, cteMap, duplicated))
+        plan.subqueries.foreach(s => gatherPredicatesAndAttributes(s, cteMap, duplicated))
+    }
+  }
+
+  /**
+   * Gather subqueries from operators collapsed by [[PhysicalOperation]] without processing the
+   * CTE reference at the bottom of the operation again. Recursive gathering handles subqueries
+   * nested in each immediate subquery, so every subquery occurrence is visited exactly once.
+   */
+  private def gatherSubqueriesInOperation(
+      plan: LogicalPlan, cteMap: CTEMap, duplicated: mutable.Set[Long]): Unit = {
+    plan match {
+      case _: CTERelationRef =>
+      case _ =>
+        plan.subqueries.foreach(s => gatherPredicatesAndAttributes(s, cteMap, duplicated))
+        plan.children.foreach(c => gatherSubqueriesInOperation(c, cteMap, duplicated))
     }
   }
 
@@ -138,8 +176,10 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
    */
   private def pushdownPredicatesAndAttributes(
       plan: LogicalPlan,
-      cteMap: CTEMap): LogicalPlan = plan.transformWithSubqueries {
-    case cteDef @ CTERelationDef(child, id, originalPlanWithPredicates, _, _, _, _, _) =>
+      cteMap: CTEMap,
+      duplicated: mutable.Set[Long]): LogicalPlan = plan.transformWithSubqueries {
+    case cteDef @ CTERelationDef(child, id, originalPlanWithPredicates, _, _, _, _, _)
+        if !duplicated.contains(id) =>
       val (_, _, newPreds, newAttrSet) = cteMap(id)
       val originalPlan = originalPlanWithPredicates.map(_._1).getOrElse(child)
       val preds = originalPlanWithPredicates.map(_._2).getOrElse(Seq.empty)
@@ -160,7 +200,8 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
         cteDef
       }
 
-    case cteRef @ CTERelationRef(cteId, _, output, _, _, _, _, _) =>
+    case cteRef @ CTERelationRef(cteId, _, output, _, _, _, _, _)
+        if !duplicated.contains(cteId) =>
       val (cteDef, _, _, newAttrSet) = cteMap(cteId)
       if (needsPruning(cteDef.child, newAttrSet)) {
         val indices = newAttrSet.toSeq.map(cteDef.output.indexOf)
