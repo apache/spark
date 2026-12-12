@@ -20,12 +20,12 @@ package org.apache.spark.sql.catalyst.analysis
 import java.math.RoundingMode
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, And, ArrayContains, AtLeastNNonNulls, BinaryComparison, BinaryOperator, Cast, DecimalLiteral, EqualNullSafe, EqualTo, ExactDecimalComparison, Expression, GreaterThan, GreaterThanOrEqual, If, In, InSubquery, IsNull, KnownNotNull, LessThan, LessThanOrEqual, ListQuery, Literal, MapContainsKey, MapKeys, Or, PredicateHelper, RoundCeil, RoundFloor, SubqueryExpression, With}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, And, ArrayContains, BinaryComparison, BinaryOperator, Cast, DecimalLiteral, EqualNullSafe, EqualTo, ExactDecimalBound, ExactDecimalComparison, Expression, GreaterThan, GreaterThanOrEqual, If, In, InSubquery, IsNull, LessThan, LessThanOrEqual, ListQuery, Literal, MapContainsKey, MapKeys, Or, PredicateHelper, RoundCeil, RoundFloor, Size, SubqueryExpression, With}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, Decimal, DecimalExpression, DecimalType, DoubleType, FloatType, IntegerType, IntegralType, IntegralTypeExpression, LongType, MapType, NullType, ShortType}
+import org.apache.spark.sql.types.{ByteType, DataType, Decimal, DecimalExpression, DecimalType, DoubleType, FloatType, IntegerType, IntegralType, IntegralTypeExpression, LongType, MapType, NullType, ShortType}
 
 /**
  * Type coercion helper that matches against [[BinaryComparison]] and [[BinaryOperator]]
@@ -169,20 +169,27 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
   private def exactComparison(b: BinaryComparison, commonType: DecimalType): Expression = {
     val leftIsRounded = roundsOperand(Seq(b.left.dataType), commonType)
     val scale = Literal(commonType.scale)
-    def compareRounded(round: (Expression, Expression) => Expression): Expression = {
+    def compareRounded(ceiling: Boolean): Expression = {
       val children = if (leftIsRounded) {
-        Seq(exactRound(round, b.left, scale), b.right)
+        Seq(ExactDecimalBound(b.left, scale, ceiling), b.right)
       } else {
-        Seq(b.left, exactRound(round, b.right, scale))
+        Seq(b.left, ExactDecimalBound(b.right, scale, ceiling))
       }
       b.withNewChildren(children.map(castIfNeeded(_, commonType)))
     }
-    def floor = compareRounded(RoundFloor)
-    def ceil = compareRounded(RoundCeil)
+    def floor = compareRounded(ceiling = false)
+    def ceil = compareRounded(ceiling = true)
     b match {
       // TODO: An equi-join on this equality gets two keys, so a side already partitioned on the
       // unrounded key is shuffled again. `floor(a, s) = b AND (floor(a, s) = ceil(a, s) OR
       // b IS NULL)` compares exactly with one join key.
+      // TODO: With spark.sql.ansi.enabled=false, constraint inference no longer carries a filter
+      // on `b` to the rounded side of an equi-join on this equality, as it did across
+      // `cast(a) = b`: `inferAdditionalConstraints` substitutes only across `attribute =
+      // attribute` and `Cast(attribute) = attribute`. Restoring it needs that substitution across
+      // a cast floor or ceiling of an attribute, and the floor and ceiling declared total for a
+      // decimal rounded to a non-negative literal scale, as `InferFiltersFromConstraints` adds
+      // only inferred constraints that cannot fail.
       case _: EqualTo | _: EqualNullSafe => And(floor, ceil)
       case _: LessThan | _: GreaterThanOrEqual => if (leftIsRounded) floor else ceil
       case _ => if (leftIsRounded) ceil else floor
@@ -197,7 +204,9 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
    *    fraction digits and equals no item. `floor(v, s)` is bound once with `With`, unless `v` is
    *    a constant or `spark.sql.alwaysInlineCommonExpr` is set.
    *  - If it rounds only literal items: `v IN (...)` of the other items and of the literals with
-   *    at most `s` fraction digits, which are the only ones that `v` can equal.
+   *    at most `s` fraction digits, which are the only ones that `v` can equal. The IN is ORed
+   *    with a no-match term for each literal it drops, which keeps the NULL semantics if
+   *    analysis later replaces that literal with a nullable column.
    *  - Otherwise: `v = e1 OR v = e2 OR ...`, with each equality compared exactly.
    * The first two keep the IN, which the optimizer can turn into a hash set lookup.
    */
@@ -207,22 +216,14 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
         exactCommonType(in.children).map { commonType =>
           val value = asDecimal(in.value, commonType)
           val list = in.list.map(asDecimal(_, commonType))
-          val (roundedItems, otherItems) = list.partition { item =>
-            roundsOperand(Seq(item.dataType), commonType)
-          }
+          val roundedItems = list.filter(item => roundsOperand(Seq(item.dataType), commonType))
           val exact = if (roundedItems.isEmpty) {
             val scale = Literal(commonType.scale)
-            val floor = Cast(exactRound(RoundFloor, value, scale), commonType)
-            val ceil = Cast(exactRound(RoundCeil, value, scale), commonType)
+            val floor = Cast(ExactDecimalBound(value, scale, ceiling = false), commonType)
+            val ceil = Cast(ExactDecimalBound(value, scale, ceiling = true), commonType)
             val items = list.map(castIfNeeded(_, commonType))
             // Only a NULL item makes an IN that matches no item NULL.
-            val nullableItems = items.filter(_.nullable)
-            val noMatch = if (nullableItems.isEmpty) {
-              FalseLiteral
-            } else {
-              If(AtLeastNNonNulls(nullableItems.length, nullableItems), FalseLiteral,
-                Literal(null, BooleanType))
-            }
+            val noMatch = buildBalancedPredicate(items.map(noMatchUnlessNull), Or)
             def lookup(floor: Expression): Expression =
               If(EqualNullSafe(floor, ceil), In(floor, items), noMatch)
             if (value.foldable || conf.getConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR)) {
@@ -232,28 +233,19 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
             }
           } else if (!roundsOperand(Seq(value.dataType), commonType) &&
               roundedItems.forall(_.isInstanceOf[Literal])) {
-            val exactItems = roundedItems.flatMap {
-              case Literal(d: Decimal, _) =>
+            // The cast of a literal with at most `s` fraction digits is exact.
+            val (keptItems, droppedItems) = list.partition {
+              case Literal(d: Decimal, t: DecimalType) if t.scale > commonType.scale =>
                 val exactValue = d.toJavaBigDecimal.setScale(commonType.scale, RoundingMode.FLOOR)
-                if (exactValue.compareTo(d.toJavaBigDecimal) == 0) {
-                  Some(Literal(Decimal(exactValue, commonType.precision, commonType.scale),
-                    commonType))
-                } else {
-                  None
-                }
-              case _ => Some(Literal(null, commonType))
+                exactValue.compareTo(d.toJavaBigDecimal) == 0
+              case _ => true
             }
-            val items = otherItems.map(castIfNeeded(_, commonType)) ++ exactItems
+            val items = keptItems.map(castIfNeeded(_, commonType))
             val castValue = castIfNeeded(value, commonType)
-            if (items.isEmpty) {
-              if (castValue.nullable) {
-                If(IsNull(castValue), Literal(null, BooleanType), FalseLiteral)
-              } else {
-                FalseLiteral
-              }
-            } else {
-              In(castValue, items)
-            }
+            // A dropped literal cannot equal `v`, but analysis can still replace it with a
+            // nullable column, e.g. when grouping by it with ROLLUP.
+            val lookup = if (items.isEmpty) noMatchUnlessNull(castValue) else In(castValue, items)
+            buildBalancedPredicate(lookup +: droppedItems.map(noMatchUnlessNull), Or)
           } else {
             // TODO: The OR chain loses the hash set lookup. An IN of the items that need no
             // exact equality, ORed with exact equalities for the other items, would keep it.
@@ -289,7 +281,8 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
           def bounds(e: Expression): Seq[Expression] = {
             val decimal = asDecimal(e, commonType)
             val rounded = if (roundsOperand(Seq(decimal.dataType), commonType)) {
-              Seq(exactRound(RoundFloor, decimal, scale), exactRound(RoundCeil, decimal, scale))
+              Seq(ExactDecimalBound(decimal, scale, ceiling = false),
+                ExactDecimalBound(decimal, scale, ceiling = true))
             } else {
               Seq(decimal, decimal)
             }
@@ -375,26 +368,20 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
       }.getOrElse(exact)
     }
     val lookup = ArrayContains(MapKeys(map), castIfNeeded(value, keyType))
-    val noMatch = if (map.nullable) {
-      If(IsNull(map), Literal(null, BooleanType), FalseLiteral)
-    } else {
-      FalseLiteral
-    }
+    // NULL for a NULL map and false otherwise.
+    val noMatch = LessThan(Size(map, legacySizeOfNull = false), Literal(0))
     If(Or(IsNull(value), fits), lookup, noMatch)
   }
 
   /**
-   * Rounds `operand` to `scale` fraction digits with FLOOR or CEILING. The operand has more
-   * fraction digits than the non-negative `scale`, so the rounded type keeps all its integral
-   * digits and one more: the rounding cannot overflow, and is NULL only for a NULL operand.
+   * False for a non-NULL `expression` and NULL for a NULL one, and as nullable as `expression`.
+   * The rewrites build their no-match results with it instead of from the nullability of their
+   * operands during coercion, as later analysis, such as ROLLUP or an outer join of a Dataset,
+   * can still make an operand nullable. The optimizer folds it to false for a constant or NOT
+   * NULL `expression`.
    */
-  private def exactRound(
-      round: (Expression, Expression) => Expression,
-      operand: Expression,
-      scale: Literal): Expression = {
-    val rounded = round(operand, scale)
-    if (operand.nullable) rounded else KnownNotNull(rounded)
-  }
+  private def noMatchUnlessNull(expression: Expression): Expression =
+    LessThan(expression, expression)
 
   /** Whether these expressions hold a decimal and do not all have the same type. */
   private def mixesDecimalTypes(expressions: Seq[Expression]): Boolean = {

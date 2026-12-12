@@ -445,7 +445,7 @@ select cast(1.0005 as decimal(38, 6)) = cast(1.001 as decimal(38, 3)),
   cast(1.0005 as decimal(38, 6)) < cast(1.001 as decimal(38, 3)),
   cast(1.0005 as decimal(38, 6)) >= cast(1.001 as decimal(38, 3))
 -- !query analysis
-Project [((cast(knownnotnull(floor(cast(1.0005 as decimal(38,6)), 3)) as decimal(38,3)) = cast(1.001 as decimal(38,3))) AND (cast(knownnotnull(ceil(cast(1.0005 as decimal(38,6)), 3)) as decimal(38,3)) = cast(1.001 as decimal(38,3)))) AS (CAST(1.0005 AS DECIMAL(38,6)) = CAST(1.001 AS DECIMAL(38,3)))#x, (cast(knownnotnull(floor(cast(1.0005 as decimal(38,6)), 3)) as decimal(38,3)) < cast(1.001 as decimal(38,3))) AS (CAST(1.0005 AS DECIMAL(38,6)) < CAST(1.001 AS DECIMAL(38,3)))#x, (cast(knownnotnull(floor(cast(1.0005 as decimal(38,6)), 3)) as decimal(38,3)) >= cast(1.001 as decimal(38,3))) AS (CAST(1.0005 AS DECIMAL(38,6)) >= CAST(1.001 AS DECIMAL(38,3)))#x]
+Project [((cast(floor(cast(1.0005 as decimal(38,6)), 3) as decimal(38,3)) = cast(1.001 as decimal(38,3))) AND (cast(ceil(cast(1.0005 as decimal(38,6)), 3) as decimal(38,3)) = cast(1.001 as decimal(38,3)))) AS (CAST(1.0005 AS DECIMAL(38,6)) = CAST(1.001 AS DECIMAL(38,3)))#x, (cast(floor(cast(1.0005 as decimal(38,6)), 3) as decimal(38,3)) < cast(1.001 as decimal(38,3))) AS (CAST(1.0005 AS DECIMAL(38,6)) < CAST(1.001 AS DECIMAL(38,3)))#x, (cast(floor(cast(1.0005 as decimal(38,6)), 3) as decimal(38,3)) >= cast(1.001 as decimal(38,3))) AS (CAST(1.0005 AS DECIMAL(38,6)) >= CAST(1.001 AS DECIMAL(38,3)))#x]
 +- OneRowRelation
 
 
@@ -453,7 +453,7 @@ Project [((cast(knownnotnull(floor(cast(1.0005 as decimal(38,6)), 3)) as decimal
 select cast(1.0005 as decimal(38, 6)) in (cast(1.001 as decimal(38, 3)), null),
   cast(1.0005 as decimal(38, 6)) not in (cast(1.001 as decimal(38, 3)), 2)
 -- !query analysis
-Project [if ((cast(knownnotnull(floor(cast(1.0005 as decimal(38,6)), 3)) as decimal(38,3)) <=> cast(knownnotnull(ceil(cast(1.0005 as decimal(38,6)), 3)) as decimal(38,3)))) cast(knownnotnull(floor(cast(1.0005 as decimal(38,6)), 3)) as decimal(38,3)) IN (cast(1.001 as decimal(38,3)),cast(null as decimal(38,3))) else if (atleastnnonnulls(1, cast(null as decimal(38,3)))) false else null AS (CAST(1.0005 AS DECIMAL(38,6)) IN (CAST(1.001 AS DECIMAL(38,3)), NULL))#x, NOT if ((cast(knownnotnull(floor(cast(1.0005 as decimal(38,6)), 3)) as decimal(38,3)) <=> cast(knownnotnull(ceil(cast(1.0005 as decimal(38,6)), 3)) as decimal(38,3)))) cast(knownnotnull(floor(cast(1.0005 as decimal(38,6)), 3)) as decimal(38,3)) IN (cast(1.001 as decimal(38,3)),cast(cast(2 as decimal(10,0)) as decimal(38,3))) else false AS (NOT (CAST(1.0005 AS DECIMAL(38,6)) IN (CAST(1.001 AS DECIMAL(38,3)), 2)))#x]
+Project [if ((cast(floor(cast(1.0005 as decimal(38,6)), 3) as decimal(38,3)) <=> cast(ceil(cast(1.0005 as decimal(38,6)), 3) as decimal(38,3)))) cast(floor(cast(1.0005 as decimal(38,6)), 3) as decimal(38,3)) IN (cast(1.001 as decimal(38,3)),cast(null as decimal(38,3))) else ((cast(1.001 as decimal(38,3)) < cast(1.001 as decimal(38,3))) OR (cast(null as decimal(38,3)) < cast(null as decimal(38,3)))) AS (CAST(1.0005 AS DECIMAL(38,6)) IN (CAST(1.001 AS DECIMAL(38,3)), NULL))#x, NOT if ((cast(floor(cast(1.0005 as decimal(38,6)), 3) as decimal(38,3)) <=> cast(ceil(cast(1.0005 as decimal(38,6)), 3) as decimal(38,3)))) cast(floor(cast(1.0005 as decimal(38,6)), 3) as decimal(38,3)) IN (cast(1.001 as decimal(38,3)),cast(cast(2 as decimal(10,0)) as decimal(38,3))) else ((cast(1.001 as decimal(38,3)) < cast(1.001 as decimal(38,3))) OR (cast(cast(2 as decimal(10,0)) as decimal(38,3)) < cast(cast(2 as decimal(10,0)) as decimal(38,3)))) AS (NOT (CAST(1.0005 AS DECIMAL(38,6)) IN (CAST(1.001 AS DECIMAL(38,3)), 2)))#x]
 +- OneRowRelation
 
 
@@ -461,7 +461,7 @@ Project [if ((cast(knownnotnull(floor(cast(1.0005 as decimal(38,6)), 3)) as deci
 select cast(5 as bigint) = cast(5.00000000000000000001 as decimal(38, 20)),
   cast(5 as bigint) < cast(5.00000000000000000001 as decimal(38, 20))
 -- !query analysis
-Project [((cast(cast(cast(5 as bigint) as decimal(20,0)) as decimal(38,18)) = cast(knownnotnull(floor(cast(5.00000000000000000001 as decimal(38,20)), 18)) as decimal(38,18))) AND (cast(cast(cast(5 as bigint) as decimal(20,0)) as decimal(38,18)) = cast(knownnotnull(ceil(cast(5.00000000000000000001 as decimal(38,20)), 18)) as decimal(38,18)))) AS (CAST(5 AS BIGINT) = CAST(5.00000000000000000001 AS DECIMAL(38,20)))#x, (cast(cast(cast(5 as bigint) as decimal(20,0)) as decimal(38,18)) < cast(knownnotnull(ceil(cast(5.00000000000000000001 as decimal(38,20)), 18)) as decimal(38,18))) AS (CAST(5 AS BIGINT) < CAST(5.00000000000000000001 AS DECIMAL(38,20)))#x]
+Project [((cast(cast(cast(5 as bigint) as decimal(20,0)) as decimal(38,18)) = cast(floor(cast(5.00000000000000000001 as decimal(38,20)), 18) as decimal(38,18))) AND (cast(cast(cast(5 as bigint) as decimal(20,0)) as decimal(38,18)) = cast(ceil(cast(5.00000000000000000001 as decimal(38,20)), 18) as decimal(38,18)))) AS (CAST(5 AS BIGINT) = CAST(5.00000000000000000001 AS DECIMAL(38,20)))#x, (cast(cast(cast(5 as bigint) as decimal(20,0)) as decimal(38,18)) < cast(ceil(cast(5.00000000000000000001 as decimal(38,20)), 18) as decimal(38,18))) AS (CAST(5 AS BIGINT) < CAST(5.00000000000000000001 AS DECIMAL(38,20)))#x]
 +- OneRowRelation
 
 
@@ -469,7 +469,7 @@ Project [((cast(cast(cast(5 as bigint) as decimal(20,0)) as decimal(38,18)) = ca
 select map_contains_key(map(cast(1.0005 as decimal(38, 6)), 0), cast(1.001 as decimal(38, 3))),
   map_contains_key(map(cast(1.001 as decimal(38, 3)), 0), cast(1.0005 as decimal(38, 6)))
 -- !query analysis
-Project [if ((isnull(cast(1.001 as decimal(38,3))) OR (abs(cast(1.001 as decimal(38,3))) < 100000000000000000000000000000000.000))) array_contains(map_keys(map(cast(1.0005 as decimal(38,6)), 0)), cast(cast(1.001 as decimal(38,3)) as decimal(38,6))) else false AS map_contains_key(map(CAST(1.0005 AS DECIMAL(38,6)), 0), CAST(1.001 AS DECIMAL(38,3)))#x, if ((isnull(cast(1.0005 as decimal(38,6))) OR (floor(cast(1.0005 as decimal(38,6)), 3) = ceil(cast(1.0005 as decimal(38,6)), 3)))) array_contains(map_keys(map(cast(1.001 as decimal(38,3)), 0)), cast(cast(1.0005 as decimal(38,6)) as decimal(38,3))) else false AS map_contains_key(map(CAST(1.001 AS DECIMAL(38,3)), 0), CAST(1.0005 AS DECIMAL(38,6)))#x]
+Project [if ((isnull(cast(1.001 as decimal(38,3))) OR (abs(cast(1.001 as decimal(38,3))) < 100000000000000000000000000000000.000))) array_contains(map_keys(map(cast(1.0005 as decimal(38,6)), 0)), cast(cast(1.001 as decimal(38,3)) as decimal(38,6))) else (size(map(cast(1.0005 as decimal(38,6)), 0), false) < 0) AS map_contains_key(map(CAST(1.0005 AS DECIMAL(38,6)), 0), CAST(1.001 AS DECIMAL(38,3)))#x, if ((isnull(cast(1.0005 as decimal(38,6))) OR (floor(cast(1.0005 as decimal(38,6)), 3) = ceil(cast(1.0005 as decimal(38,6)), 3)))) array_contains(map_keys(map(cast(1.001 as decimal(38,3)), 0)), cast(cast(1.0005 as decimal(38,6)) as decimal(38,3))) else (size(map(cast(1.001 as decimal(38,3)), 0), false) < 0) AS map_contains_key(map(CAST(1.001 AS DECIMAL(38,3)), 0), CAST(1.0005 AS DECIMAL(38,6)))#x]
 +- OneRowRelation
 
 

@@ -22,10 +22,6 @@ Note that this migration guide describes the items specific to Structured Stream
 Many items of SQL migration can be applied when migrating Structured Streaming to higher versions.
 Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-guide.html).
 
-## Upgrading from Structured Streaming 4.5 to 5.0
-
-- Since Spark 5.0, a comparison of two decimals, or of an integral and a decimal, whose least common type needs more than 38 digits compares the original values exactly instead of rounding one of them to that type (see the [SQL migration guide](../sql-migration-guide.html#upgrading-from-spark-sql-45-to-50)). A stream-stream join whose equality compares such operands, such as `DECIMAL(38, 6)` and `DECIMAL(38, 3)`, or `BIGINT` and `DECIMAL(38, 20)`, now plans different join keys, so restarting it from a checkpoint written by an earlier version fails with `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. Restart such a query from a new checkpoint. To keep its state instead, write the previous rounding comparison explicitly, by casting the operand with more fraction digits to the common type, such as `CAST(l.a AS DECIMAL(38, 3)) = r.b`, which compares operands of one type and keeps the previous plan.
-
 ## Upgrading from Structured Streaming 4.4 to 4.5
 
 - Since Spark 4.5, the results of `kll_sketch_get_quantile_bigint`, `kll_sketch_get_quantile_float`
@@ -149,6 +145,8 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   previous behavior.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
+
+- Since Spark 4.4, a comparison of two decimals, or of an integral and a decimal, whose least common type needs more than 38 digits compares the original values exactly instead of rounding one of them to that type (see the [SQL migration guide](../sql-migration-guide.html#upgrading-from-spark-sql-43-to-44)). A stream-stream join whose equality compares such operands, such as `DECIMAL(38, 6)` and `DECIMAL(38, 3)`, or `BIGINT` and `DECIMAL(38, 20)`, now plans different join keys, so restarting it from a checkpoint written by an earlier version fails with `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. Restart such a query from a new checkpoint. To keep its state instead, write the previous rounding comparison explicitly, by casting the operand with more fraction digits to the common type, such as `CAST(l.a AS DECIMAL(38, 3)) = r.b`, which compares operands of one type and keeps the previous plan.
 
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
   can retain watermarked timestamp columns even when they are not selected. This applies when

@@ -33,7 +33,7 @@ import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticExcept
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, Expression, GenericRow, Hex, IsNotNull, RoundCeil, RoundFloor, With}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, ExactDecimalBound, Expression, GenericRow, Hex, IsNotNull, With}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
@@ -3501,7 +3501,7 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   test("SPARK-62676: decimal comparisons that are not rewritten to compare exactly") {
     withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
       def roundings(df: DataFrame): Seq[Expression] = df.queryExecution.analyzed.flatMap {
-        _.expressions.flatMap(_.collect { case e @ (_: RoundFloor | _: RoundCeil) => e })
+        _.expressions.flatMap(_.collect { case e: ExactDecimalBound => e })
       }
       def narrowingCasts(df: DataFrame): Seq[Expression] = df.queryExecution.analyzed.flatMap {
         _.expressions.flatMap(_.collect {
@@ -3521,6 +3521,16 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           val df = sql(s"SELECT $predicate FROM t")
           assert(roundings(df).isEmpty, predicate)
           assert(narrowingCasts(df).nonEmpty, predicate)
+        }
+        // BETWEEN and NULLIF evaluate their first argument once, so they compare it exactly even
+        // when it is nondeterministic.
+        withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+          Seq("CAST(rand(7) AS DECIMAL(38, 6)) BETWEEN b AND b",
+              "NULLIF(CAST(rand(7) AS DECIMAL(38, 6)), b)").foreach { expression =>
+            val df = sql(s"SELECT $expression FROM t")
+            assert(roundings(df).nonEmpty, expression)
+            assert(narrowingCasts(df).isEmpty, expression)
+          }
         }
         // An equality or IN reads its operands twice, so an operand that holds a subquery keeps
         // the rounding cast. An inequality reads it once, so it is rewritten.
@@ -3656,7 +3666,7 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         val in = sql("SELECT id, a IN (b, 1.5) FROM t")
         checkAnswer(in, Seq(Row(0, false), Row(1, true), Row(2, null), Row(3, null)))
         assert(in.queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(_.collect {
-          case f: RoundFloor => f
+          case f @ ExactDecimalBound(_, _, false) => f
         })).length == 1, in.queryExecution.optimizedPlan.toString)
         // spark.sql.alwaysInlineCommonExpr inlines the floor instead of binding it with With.
         withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "true") {
@@ -3678,6 +3688,64 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             df
           }
           checkAnswer(cteSubquery, Seq(Row(0, null), Row(1, 2L), Row(2, null), Row(3, 1L)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62676: exact decimal comparisons take their nullability from their inputs") {
+    // ROLLUP and the outer joins of a Dataset make an operand nullable after type coercion.
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      Seq("true", "false").foreach { codegen =>
+        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+          val comparison = sql("SELECT d, d = CAST(0 AS DECIMAL(38, 3)), " +
+            "(d = CAST(0 AS DECIMAL(38, 3))) IS NULL " +
+            "FROM (SELECT CAST(id AS DECIMAL(38, 6)) AS d FROM range(1)) GROUP BY ROLLUP(d)")
+          assert(comparison.schema(1).nullable)
+          checkAnswer(comparison, Seq(Row(BigDecimal("0.000000"), true, false),
+            Row(null, null, true)))
+          checkAnswer(
+            sql("SELECT c, c IN (1.0005), c NOT IN (1.0005) " +
+              "FROM (SELECT CAST(id AS DECIMAL(38, 3)) AS c FROM range(1)) GROUP BY ROLLUP(c)"),
+            Seq(Row(BigDecimal("0.000"), false, true), Row(null, null, null)))
+          // Grouping by a literal item replaces it with a nullable column.
+          checkAnswer(
+            sql("SELECT a, b, a IN (b, 1.5) FROM VALUES " +
+              "(CAST(1.0005 AS DECIMAL(38, 6)), CAST(2 AS DECIMAL(38, 3))) AS v(a, b) " +
+              "GROUP BY ROLLUP(a, b, 1.5)"),
+            Seq(Row(BigDecimal("1.000500"), BigDecimal("2.000"), false),
+              Row(BigDecimal("1.000500"), BigDecimal("2.000"), null),
+              Row(BigDecimal("1.000500"), null, null), Row(null, null, null)))
+          checkAnswer(
+            sql("SELECT c, c IN (1.0005) " +
+              "FROM (SELECT CAST(id AS DECIMAL(38, 3)) AS c FROM range(1)) " +
+              "GROUP BY ROLLUP(c, 1.0005)"),
+            Seq(Row(BigDecimal("0.000"), false), Row(BigDecimal("0.000"), null),
+              Row(null, null)))
+
+          val left = spark.createDataFrame(
+            java.util.Arrays.asList(Row(0L, new java.math.BigDecimal("1.000500")),
+              Row(1L, new java.math.BigDecimal("1.000500"))),
+            new StructType().add("id", LongType, nullable = false)
+              .add("d6", DecimalType(38, 6), nullable = false))
+          val right = spark.createDataFrame(
+            java.util.Arrays.asList(Row(0L, new java.math.BigDecimal("1.001"),
+              new java.math.BigDecimal("0.000500"),
+              Map(new java.math.BigDecimal("1.000500") -> 1))),
+            new StructType().add("id", LongType, nullable = false)
+              .add("d3", DecimalType(38, 3), nullable = false)
+              .add("r6", DecimalType(38, 6), nullable = false)
+              .add("m", MapType(DecimalType(38, 6), IntegerType), nullable = false))
+          val joined = left.join(right, left("id") === right("id"), "left_outer")
+          // The unmatched row's NULL item makes NOT IN NULL, so the filter drops it.
+          checkAnswer(joined.filter(!left("d6").isin(right("d3"))).select(left("id")), Row(0L))
+          val zero = lit(new java.math.BigDecimal("0.000")).cast(DecimalType(38, 3))
+          val bigKey = lit(new java.math.BigDecimal("100000000000000000000000000000000"))
+            .cast(DecimalType(38, 3))
+          checkAnswer(
+            joined.select(left("id"), right("r6") === zero, (right("r6") === zero).isNull,
+              map_contains_key(right("m"), bigKey)),
+            Seq(Row(0L, false, false, false), Row(1L, null, true, null)))
         }
       }
     }

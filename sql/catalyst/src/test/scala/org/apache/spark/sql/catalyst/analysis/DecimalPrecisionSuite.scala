@@ -133,8 +133,10 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
       case other => fail(s"$comparison was not rewritten to compare exactly: $other")
     }
     // The common type of `a` and `c` is DECIMAL(38, 3), which rounds `a`.
-    val floorA = Cast(RoundFloor(a, Literal(3)), DecimalType(38, 3))
-    val ceilA = Cast(RoundCeil(a, Literal(3)), DecimalType(38, 3))
+    def floor(e: Expression, scale: Int): Expression = ExactDecimalBound(e, Literal(scale), false)
+    def ceil(e: Expression, scale: Int): Expression = ExactDecimalBound(e, Literal(scale), true)
+    val floorA = Cast(floor(a, 3), DecimalType(38, 3))
+    val ceilA = Cast(ceil(a, 3), DecimalType(38, 3))
     checkExact(LessThan(a, c), LessThan(floorA, c))
     checkExact(GreaterThanOrEqual(a, c), GreaterThanOrEqual(floorA, c))
     checkExact(GreaterThan(a, c), GreaterThan(ceilA, c))
@@ -155,34 +157,34 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
           case ref: CommonExpressionRef if ref.id == definition.id => definition.child
         }
         assert(inlined == withTimeZones(If(EqualNullSafe(floorA, ceilA), In(floorA, items),
-          If(AtLeastNNonNulls(2, items), FalseLiteral, Literal(null, BooleanType)))))
+          Or(LessThan(items(0), items(0)), LessThan(items(1), items(1))))))
       case other => fail(s"IN was not rewritten to compare exactly: $other")
     }
     def decimal(value: String): Literal = Literal(BigDecimal(value))
+    // The literals that cannot equal the value are dropped, each leaving a no-match term.
     checkExact(In(c, Seq(decimal("1.0005"), decimal("1.5"), decimal("2.0000"))),
-      In(c, Seq(Cast(decimal("1.5"), DecimalType(38, 3)),
-        Literal(Decimal(BigDecimal("2.000"), 38, 3), DecimalType(38, 3)))))
+      Or(In(c, Seq(Cast(decimal("1.5"), DecimalType(38, 3)),
+        Cast(decimal("2.0000"), DecimalType(38, 3)))),
+        LessThan(decimal("1.0005"), decimal("1.0005"))))
     checkExact(In(c, Seq(decimal("1.0005"))),
-      If(IsNull(c), Literal(null, BooleanType), FalseLiteral))
+      Or(LessThan(c, c), LessThan(decimal("1.0005"), decimal("1.0005"))))
     // A typed NULL literal item is kept, as a NULL of the common type.
-    checkExact(In(c, Seq(Literal(null, DecimalType(38, 18)))),
-      In(c, Seq(Literal(null, DecimalType(38, 3)))))
+    val typedNull = Literal(null, DecimalType(38, 18))
+    checkExact(In(c, Seq(typedNull)), In(c, Seq(Cast(typedNull, DecimalType(38, 3)))))
     // Otherwise it becomes an OR of exact equalities.
     checkExact(In(c, Seq(a)), And(EqualTo(c, floorA), EqualTo(c, ceilA)))
-    // The rounding of a NOT NULL operand, here a literal, is NOT NULL.
-    val roundedLiteral =
-      Cast(KnownNotNull(RoundFloor(decimal("1.0000005"), Literal(6))), DecimalType(38, 6))
-    checkExact(In(a, Seq(c, decimal("1.0000005"))),
+    val literal = decimal("1.0000005")
+    checkExact(In(a, Seq(c, literal)),
       Or(And(EqualTo(floorA, c), EqualTo(ceilA, c)),
-        And(EqualTo(a, roundedLiteral), EqualTo(a,
-          Cast(KnownNotNull(RoundCeil(decimal("1.0000005"), Literal(6))), DecimalType(38, 6))))))
+        And(EqualTo(a, Cast(floor(literal, 6), DecimalType(38, 6))),
+          EqualTo(a, Cast(ceil(literal, 6), DecimalType(38, 6))))))
     // BIGINT is DECIMAL(20, 0), and its common type with DECIMAL(38, 20) is DECIMAL(38, 18).
     val decimalQ = Cast(Cast(q, DecimalType(20, 0)), DecimalType(38, 18))
     checkExact(LessThan(q, e),
-      LessThan(decimalQ, Cast(RoundCeil(e, Literal(18)), DecimalType(38, 18))))
+      LessThan(decimalQ, Cast(ceil(e, 18), DecimalType(38, 18))))
     // `map_contains_key` casts the key to the map's key type where that is exact, and otherwise
     // finds no match.
-    val noMatch = If(IsNull(m), Literal(null, BooleanType), FalseLiteral)
+    val noMatch = LessThan(Size(m, legacySizeOfNull = false), Literal(0))
     checkExact(MapContainsKey(m, c),
       If(Or(IsNull(c), LessThan(Abs(c), Literal(Decimal(BigDecimal(10).pow(32), 38, 3),
         DecimalType(38, 3)))), ArrayContains(MapKeys(m), Cast(c, DecimalType(38, 6))), noMatch))
@@ -196,7 +198,14 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
     assert(analyzeWithLongMap(MapContainsKey(longMap, e)) ==
       ExactDecimalComparison(MapContainsKey(longMap, e), withTimeZones(
         If(Or(IsNull(e), EqualTo(RoundFloor(e, Literal(0)), RoundCeil(e, Literal(0)))),
-          ArrayContains(MapKeys(longMap), Cast(e, LongType)), FalseLiteral))))
+          ArrayContains(MapKeys(longMap), Cast(e, LongType)),
+          LessThan(Size(longMap, legacySizeOfNull = false), Literal(0))))))
+
+    // The bounds are as nullable as their operand.
+    assert(!floor(Literal(Decimal(BigDecimal("1.0005"), 38, 6)), 3).nullable)
+    assert(!ceil(a.withNullability(false), 3).nullable)
+    assert(ceil(a.withNullability(true), 3).nullable)
+    assert(ceil(a.withNullability(false), -1).nullable)
 
     // A common type that fits in the max precision does not round.
     assert(analyze(EqualTo(a, d)) == withTimeZones(EqualTo(a, Cast(d, DecimalType(38, 6)))))

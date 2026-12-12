@@ -684,6 +684,37 @@ case class RoundFloor(child: Expression, scale: Expression)
     copy(child = newLeft, scale = newRight)
 }
 
+/**
+ * The FLOOR or CEILING of a decimal to fewer fraction digits, with which type coercion compares
+ * decimals exactly (see `DecimalPrecisionTypeCoercion`). It renders as `floor` or `ceil`. When
+ * its result type holds every rounded value, it is NULL only for a NULL input, so it is as
+ * nullable as its input: unlike `floor` and `ceil`, whose nullability users see.
+ */
+case class ExactDecimalBound(child: Expression, scale: Expression, ceiling: Boolean)
+  extends RoundBase(
+    child,
+    scale,
+    if (ceiling) BigDecimal.RoundingMode.CEILING else BigDecimal.RoundingMode.FLOOR,
+    if (ceiling) "ROUND_CEILING" else "ROUND_FLOOR") {
+
+  override def inputTypes: Seq[AbstractDataType] = Seq(DecimalType, IntegerType)
+
+  override def nodeName: String = if (ceiling) "ceil" else "floor"
+
+  override def flatArguments: Iterator[Any] = Iterator(child, scale)
+
+  override def nullable: Boolean = (child.dataType, scale) match {
+    case (DecimalType.Fixed(p, s), Literal(target: Int, IntegerType))
+        if target >= 0 && target < s && p - s + 1 + target <= DecimalType.MAX_PRECISION =>
+      child.nullable
+    case _ => true
+  }
+
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): ExactDecimalBound =
+    copy(child = newLeft, scale = newRight)
+}
+
 object Factorial {
 
   def factorial(n: Int): Long = {
