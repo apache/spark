@@ -417,7 +417,8 @@ case class StreamingSymmetricHashJoinExec(
 
   /** How a new checkpoint would evict the input. */
   private def newEviction(side: JoinSide): JoinStateEviction = stateEviction(side,
-    evictionRules.copy(evictByBoundedColumn = true, wholeInputFallback = false))
+    evictionRules.copy(evictByBoundedColumn = true, evictByCast = true,
+      wholeInputFallback = false))
 
   private def emitsUnmatchedRows(side: JoinSide): Boolean = (side, joinType) match {
     case (_, FullOuter) | (LeftSide, LeftOuter) | (RightSide, RightOuter) => true

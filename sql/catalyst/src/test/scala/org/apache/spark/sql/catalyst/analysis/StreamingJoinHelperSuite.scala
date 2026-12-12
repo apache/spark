@@ -453,7 +453,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(column(rightTime >= ntzCast && rightTime <= ntzCastPlusTwoHours) === None)
     val flag = AttributeReference("flag", BooleanType)()
     assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, leftString, flag),
-      AttributeSet(Seq(rightTime)), Some((rightTime <= stringCast(EvalMode.LEGACY) || flag) &&
+      AttributeSet(Seq(rightTime)), Some((rightTime <= stringCast(EvalMode.TRY) || flag) &&
         Cast(rightTime, DoubleType) < Cast(leftString, DoubleType)), Some(10000L),
       inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true) === None)
 

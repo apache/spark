@@ -4894,8 +4894,8 @@ object SQLConf {
         "watermark-based eviction, also using a single state store with virtual " +
         "column families and only supported with RocksDB. With version 4, an input that the join " +
         "evicts by a TIMESTAMP column other than its event time, or by a column cast to " +
-        "TIMESTAMP, scans its index from the beginning in every micro-batch. NOTE: version 1 is " +
-        "DEPRECATED and should not be explicitly set by users.")
+        "TIMESTAMP, is evicted by a scan of its whole state in every micro-batch. NOTE: version " +
+        "1 is DEPRECATED and should not be explicitly set by users.")
       .version("3.0.0")
       .intConf
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")

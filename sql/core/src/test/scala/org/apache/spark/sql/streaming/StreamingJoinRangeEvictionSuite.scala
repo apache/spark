@@ -141,7 +141,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   }
 
   // The left input is bounded only through a DATE column cast to TIMESTAMP. The cast takes the
-  // session time zone, so the date of day 5 ends the range at day 5 08:00 UTC.
+  // session time zone, so the date of day 5 ends the range at day 5 08:00 UTC in
+  // America/Los_Angeles and at day 5 00:00 UTC in UTC.
   private def joinWithCastDate(joinType: String, cast: String = "CAST(leftDate AS TIMESTAMP)")
       : (MemoryStream[(Int, Long, Int)], MemoryStream[(Int, Long)], DataFrame) = {
     val leftInput = MemoryStream[(Int, Long, Int)]
@@ -191,10 +192,9 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // A cast that can fail is not picked, so eviction never evaluates it: a cast from STRING or
-  // DOUBLE in ANSI mode, and one from VARIANT in any mode but TRY. Only that a stored row whose
-  // value does not cast fails no batch is checked here. Which rows the input then keeps is the
-  // behavior of earlier versions, see StreamingSymmetricHashJoinHelperSuite. By default the
+  // A cast that can fail, from STRING, DOUBLE or VARIANT, is not picked outside TRY mode, in either
+  // ANSI mode, so eviction never evaluates it, and a new checkpoint does not evict such an input.
+  // Only that a stored row whose value does not cast fails no batch is checked here. By default the
   // optimizer moves a VARIANT cast below the join, where it is evaluated on every row whatever
   // eviction does, so these cases keep it in the condition.
   for {
@@ -338,9 +338,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   } {
     test(s"range eviction uses the bounded cast from $source, V$version") {
       withJoinConf(version) {
-        // A cast from a number to TIMESTAMP needs ANSI mode off.
-        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
-            SQLConf.ANSI_ENABLED.key -> "false") {
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
           val leftInput = MemoryStream[(Int, Long, String)]
           val rightInput = MemoryStream[(Int, Long)]
           val (bound, end, never) = source match {
@@ -492,6 +490,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               CheckNewAnswer(),
               StopStream)
           }
+          removeConfs(checkpoint, legacyEvictionKey, ignoreCastBoundsKey)
           val logAppender = new LogAppender("earlier eviction through a string cast")
           withLogAppender(logAppender, level = Some(Level.WARN)) {
             testStream(joinWithCastEnd(leftInput, rightInput, $"end"))(
@@ -510,7 +509,43 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // A NULL leftDate makes the cast NULL, so the row can never match.
+  // A checkpoint of an earlier version keeps evicting an input bounded only through a DATE cast by
+  // its event time, and says so. A new checkpoint evicts that input by the cast, so starting from
+  // one is enough: the warning gives no advice to bound the event time too or to use try_cast.
+  for (version <- Seq(2, 4)) {
+    test(s"restart from the earlier eviction of an input bounded through a DATE cast needs " +
+        s"only a new checkpoint, V$version") {
+      withJoinConf(version) {
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          withTempDir { checkpoint =>
+            val (leftInput, rightInput, result) = joinWithCastDate("left_outer")
+            withSQLConf(legacyEvictionKey -> "true", ignoreCastBoundsKey -> "true") {
+              testStream(result)(
+                StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+                StreamProgressLockedActions(Seq(
+                  AddData(leftInput, (1, 86400L, 5)), AddData(rightInput, (9, 86400L)))),
+                CheckNewAnswer(),
+                StopStream)
+            }
+            removeConfs(checkpoint, legacyEvictionKey, ignoreCastBoundsKey)
+            val logAppender = new LogAppender("earlier eviction through a DATE cast")
+            withLogAppender(logAppender, level = Some(Level.WARN)) {
+              testStream(result)(
+                StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+                AddData(rightInput, (9, 86400L)),
+                CheckNewAnswer(),
+                StopStream)
+            }
+            val earlierEviction = warnings(logAppender, earlierEvictionWarning)
+            assert(earlierEviction.nonEmpty &&
+              earlierEviction.forall(w => !w.contains(unevaluableBoundRemedy)))
+          }
+        }
+      }
+    }
+  }
+
+  // A NULL leftEnd makes the cast NULL, so the row can never match.
   for (version <- Seq(2, 4)) {
     test(s"a row whose cast is NULL is emitted on arrival, V$version") {
       withJoinConf(version) {
@@ -543,10 +578,10 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
           val rightInput = MemoryStream[(Int, Long)]
           // The end of key 1 and 2 casts to 86400 in UTC and 115200 in America/Los_Angeles for a
           // date, and to 600 and 29400 for a TIMESTAMP_NTZ. Key 8 ends later.
-          val (bound, end, laterEnd, matchTime) = source match {
-            case "date" => (to_date($"end"), "1970-01-02", "1970-01-10", 100000L)
-            case _ =>
-              (to_timestamp_ntz($"end"), "1970-01-01 00:10:00", "1970-01-10 00:00:00", 20000L)
+          val (bound, end, laterEnd, matchTime, between) = source match {
+            case "date" => (to_date($"end"), "1970-01-02", "1970-01-10", 100000L, 105060L)
+            case _ => (to_timestamp_ntz($"end"), "1970-01-01 00:10:00", "1970-01-10 00:00:00",
+              20000L, 20060L)
           }
           withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
             testStream(joinWithCastEnd(leftInput, rightInput, bound))(
@@ -563,6 +598,13 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               // Within the end of key 2 only in the new zone.
               AddData(rightInput, (2, matchTime)),
               CheckNewAnswer(Row(2, matchTime, 100L)),
+              // A watermark between the end of key 1 in UTC and in the new zone: eviction reads
+              // the cast in the new zone, so key 1 is not evicted yet.
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (7, between, laterEnd)), AddData(rightInput, (9, between)))),
+              CheckNewAnswer(),
+              AddData(rightInput, (9, between)),
+              CheckNewAnswer(),
               StreamProgressLockedActions(Seq(
                 AddData(leftInput, (8, 200000L, laterEnd)), AddData(rightInput, (9, 200000L)))),
               CheckNewAnswer(),
@@ -575,13 +617,14 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // A checkpoint written before the eviction by a cast records no evictByEventTime and restores
-  // true, so it keeps evicting the input by its event time with the cutoff from the cast, with
+  // A checkpoint of Spark 4.4 or earlier records neither evictByEventTime nor ignoreCastBounds and
+  // restores both as true, so it keeps evicting the input by its event time with the cutoff from
+  // the cast, with
   // every state format: the left row of key 1 is evicted and emitted once the watermark passes
   // its leftTime, and a later right row within its leftDate no longer matches it.
   for (version <- Seq(2, 4)) {
-    test(s"restart from a checkpoint without the eviction by a cast keeps the earlier eviction, " +
-        s"V$version") {
+    test(s"restart from a checkpoint of Spark 4.4 or earlier keeps the earlier eviction of an " +
+        s"input bounded through a cast, V$version") {
       withJoinConf(version) {
         withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
           withTempDir { checkpoint =>
@@ -1001,7 +1044,6 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
 
   private val legacyEvictionKey = SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key
 
-  // Removes confs from the latest offset log entry, as versions without them wrote it.
   private val ignoreCastBoundsKey = SQLConf.STREAMING_JOIN_LEGACY_IGNORE_CAST_BOUNDS.key
 
   // The value of `key` that the latest offset log entry records.
@@ -1013,6 +1055,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
+  // Removes confs from the latest offset log entry, as versions without them wrote it.
   private def removeConfs(checkpoint: File, keys: String*): Unit = {
     val offsetsPath = new File(checkpoint, "offsets").getCanonicalPath
     val log = new OffsetSeqLog(spark, offsetsPath)
@@ -1537,6 +1580,37 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
         testStream(result)(
           AddData(leftInput, (1, 100L, 2000L)),
           expectNotEvicted("left", "LEFT OUTER"))
+      }
+    }
+  }
+
+  // The condition bounds the right input only through a number, or through a cast of a STRING to
+  // TIMESTAMP outside TRY mode, which eviction does not accept, and the left input by its event
+  // time. So a right or full outer join, which emits the unmatched right rows, fails at its first
+  // micro-batch for the right input.
+  for {
+    version <- Seq(2, 4)
+    joinType <- Seq("right_outer", "full_outer")
+    bound <- Seq("CAST(leftTime AS LONG) <= rightNum", "leftTime <= CAST(rightStr AS TIMESTAMP)")
+  } {
+    test(s"a $joinType join of a right input bounded only through `$bound` is rejected, " +
+        s"V$version") {
+      withJoinConf(version, SQLConf.ANSI_ENABLED.key -> "true") {
+        val leftInput = MemoryStream[(Int, Long)]
+        val rightInput = MemoryStream[(Int, Long, Long)]
+        val left = leftInput.toDF().toDF("leftKey", "time")
+          .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+          .withWatermark("leftTime", "60 seconds")
+        val right = rightInput.toDF().toDF("rightKey", "time", "num")
+          .select($"rightKey", timestamp_seconds($"time").as("rightTime"),
+            $"num".as("rightNum"), timestamp_seconds($"num").cast("string").as("rightStr"))
+          .withWatermark("rightTime", "60 seconds")
+        val result = left.join(right, expr("leftKey = rightKey AND " +
+            s"leftTime >= rightTime - INTERVAL 1 HOUR AND $bound"), joinType)
+          .select($"leftKey", $"rightKey")
+        testStream(result)(
+          AddData(rightInput, (1, 100L, 200L)),
+          expectNotEvicted("right", if (joinType == "right_outer") "RIGHT OUTER" else "FULL OUTER"))
       }
     }
   }

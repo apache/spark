@@ -622,13 +622,13 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // A cast that can fail on a malformed value is picked only in TRY mode, which the query text
     // sets, so the pick does not depend on the session conf; see castToTimestampCanFail.
     // A cast that the condition holds twice, as in CAST(d AS TIMESTAMP) BETWEEN a AND b, is
-    // solved once.
-    val casts = joinCondition.filter(_ => evictByCast).toSeq.flatMap(_.collect {
+    // solved once. The condition is walked for casts only when no column gives a cutoff.
+    def casts: Seq[Expression] = joinCondition.filter(_ => evictByCast).toSeq.flatMap(_.collect {
       case c @ Cast(a: Attribute, TimestampType, _, mode)
           if inputAttributes.exists(_.semanticEquals(a)) &&
             (mode == EvalMode.TRY || !castToTimestampCanFail(a.dataType)) => c
     }).distinctBy(_.canonicalized)
-    (candidates ++ casts).iterator.flatMap { e =>
+    (candidates.iterator ++ casts.iterator).flatMap { e =>
       stateValueWatermarkOf(e, attributesWithEventWatermark, joinCondition, eventWatermark,
         inexactTermsAsExact, seesThroughUnixTimeFunctions).map(e -> _)
     }.nextOption()

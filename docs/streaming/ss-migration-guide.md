@@ -188,8 +188,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   matches. A cast from STRING, FLOAT, DOUBLE or VARIANT, which can fail on a malformed value, unless
   it is in TRY mode as `try_cast` writes it, and a cast of an expression over a column, such as
   `CAST(expirySec + 3600 AS TIMESTAMP)`, give the input no cutoff. A cast from DATE or TIMESTAMP_NTZ
-  fails only for a value beyond the TIMESTAMP range: eviction never evicts a row whose value lies
-  above that range, and evicts one whose value lies below it at once.
+  outside TRY mode fails only for a value beyond the TIMESTAMP range: eviction never evicts a row
+  whose value lies above that range, and evicts one whose value lies below it at once. Under
+  `try_cast`, such a value gives NULL, so the row can never match: an outer join emits it when it
+  arrives, and no join keeps it in state.
   - New queries: an operator that drops late rows, such as a window aggregation, fails a new query
     at its first micro-batch when it follows such a join and its event time can come from that
     input, as described above for an input without a state cutoff. Bound the event time of that
