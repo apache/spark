@@ -48,7 +48,8 @@ import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.ValueInterval
 import org.apache.spark.sql.catalyst.plans.physical.KeyReducer
 import org.apache.spark.sql.catalyst.trees.{Origin, TreeNode}
 import org.apache.spark.sql.catalyst.util.{
-  sideBySide, CharsetProvider, CharVarcharUtils, DateTimeUtils, FailFastMode, IntervalUtils, MapData
+  sideBySide, CharsetProvider, CharVarcharUtils, DateFormatter, DateTimeUtils, DefaultDateFormatter,
+  FailFastMode, IntervalUtils, LegacyDateFormats, MapData
 }
 import org.apache.spark.sql.connector.catalog.{CatalogNotFoundException, CatalogPlugin, Identifier, Table, TableProvider}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
@@ -166,6 +167,22 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "sourceType" -> from.typeName,
         "targetType" -> to.typeName),
       cause = null)
+  }
+
+  def castToFileTypeNullUriError(sourceType: DataType): RuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "CAST_TO_FILE_TYPE.NULL_URI",
+      messageParameters = Map("sourceType" -> toSQLType(sourceType)))
+  }
+
+  def castToFileTypeDuplicateFieldError(
+      sourceType: DataType,
+      fieldName: String): RuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
+      messageParameters = Map(
+        "sourceType" -> toSQLType(sourceType),
+        "fieldName" -> toSQLId(fieldName)))
   }
 
   def cannotParseDecimalError(): Throwable = {
@@ -1041,6 +1058,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("entry" -> entry, "path" -> path))
   }
 
+  def archiveEntrySizeMismatchError(status: FileStatus): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "ARCHIVE_ENTRY_SIZE_MISMATCH",
+      messageParameters = Map("path" -> status.getPath.toString, "size" -> status.getLen.toString))
+  }
+
   def cannotCreateColumnarReaderError(): Throwable = {
     new SparkException(
       errorClass = "_LEGACY_ERROR_TEMP_2065",
@@ -1135,6 +1158,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map(
         "jdbcTableName" -> jdbcTableName,
         "jdbcQueryString" -> jdbcQueryString))
+  }
+
+  def jdbcWriteTableOptionMissingError(option: String): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "JDBC_WRITE_TABLE_OPTION_MISSING",
+      messageParameters = Map("option" -> toDSOption(option)))
   }
 
   def emptyOptionError(optionName: String): SparkIllegalArgumentException = {
@@ -2960,12 +2989,46 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       summary = "")
   }
 
+  // A DATE as a SQL literal in the proleptic Gregorian calendar of DATE values, whatever
+  // `spark.sql.legacy.timeParserPolicy` is. Under LEGACY, `toSQLValue(_, DateType)` formats with
+  // the legacy formatter, whose rebasing to the Julian calendar overflows for the dates within
+  // about 44,500 days of the minimum DATE, so building the error would throw instead.
+  private def toSQLDate(days: Int): String = {
+    val formatter = new DefaultDateFormatter(
+      DateFormatter.defaultLocale, LegacyDateFormats.LENIENT_SIMPLE_DATE_FORMAT, isParsing = false)
+    s"DATE '${formatter.format(days)}'"
+  }
+
+  def dateAddDaysOverflowError(
+      days: Int,
+      numDays: Int,
+      context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" -> s"add ${toSQLValue(numDays, IntegerType)} days to ${toSQLDate(days)}"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
+  def dateSubtractDaysOverflowError(
+      days: Int,
+      numDays: Int,
+      context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map(
+        "operation" ->
+          s"subtract ${toSQLValue(numDays, IntegerType)} days from ${toSQLDate(days)}"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
   def nextDayOverflowError(days: Int, dayOfWeek: String): SparkArithmeticException = {
     new SparkArithmeticException(
       errorClass = "DATETIME_OVERFLOW",
       messageParameters = Map(
-        "operation" -> (s"find the next $dayOfWeek after " +
-          s"${toSQLValue(DateTimeUtils.daysToLocalDate(days), DateType)}")),
+        "operation" -> s"find the next $dayOfWeek after ${toSQLDate(days)}"),
       context = Array.empty,
       summary = "")
   }
@@ -2974,8 +3037,7 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     new SparkArithmeticException(
       errorClass = "DATETIME_OVERFLOW",
       messageParameters = Map(
-        "operation" -> (s"find the last day of the month of " +
-          s"${toSQLValue(DateTimeUtils.daysToLocalDate(days), DateType)}")),
+        "operation" -> s"find the last day of the month of ${toSQLDate(days)}"),
       context = Array.empty,
       summary = "")
   }
@@ -2984,10 +3046,22 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     new SparkArithmeticException(
       errorClass = "DATETIME_OVERFLOW",
       messageParameters = Map(
-        "operation" -> (s"truncate ${toSQLValue(DateTimeUtils.daysToLocalDate(days), DateType)} " +
-          s"to $unit")),
+        "operation" -> s"truncate ${toSQLDate(days)} to $unit"),
       context = Array.empty,
       summary = "")
+  }
+
+  def subtractDatesOverflowError(
+      endDay: Int,
+      startDay: Int,
+      context: QueryContext): SparkArithmeticException = {
+    val end = toSQLDate(endDay)
+    val start = toSQLDate(startDay)
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map("operation" -> s"subtract $start from $end"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
   }
 
   def calendarIntervalArrowNanosOverflowError(
@@ -3903,6 +3977,36 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       summary = "")
   }
 
+  def invalidParseSqlContext(parameter: String, value: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" -> toSQLValue(value, StringType)))
+  }
+
+  /** A duplicate identity in a parse_sql context array. */
+  def invalidParseSqlContextDuplicate(parameter: String, value: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" ->
+          s"${toSQLValue(value, StringType)}, which has the same identity as an earlier entry"))
+  }
+
+  /** A NULL element or field of a parse_sql context argument. The value is named as is. */
+  def invalidParseSqlContextNull(parameter: String, nullPart: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" -> nullPart))
+  }
+
   def parseSqlAnalyzeRequiresSession(): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "PARSE_SQL_ANALYZE_REQUIRES_SESSION",
@@ -3922,5 +4026,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     new SparkRuntimeException(
       errorClass = s"DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.$errorSubClass",
       messageParameters = Map("table" -> toSQLFreeFormId(table)) ++ messageParameters)
+  }
+
+  /**
+   * A failure of a Python data source while a task runs, with the error class of
+   * [[QueryCompilationErrors.pythonDataSourceError]], which reports one during planning.
+   */
+  def pythonDataSourceExecutionError(action: String, tpe: String, msg: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "PYTHON_DATA_SOURCE_ERROR",
+      messageParameters = Map("action" -> action, "type" -> tpe, "msg" -> msg))
   }
 }

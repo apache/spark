@@ -30,6 +30,7 @@ import org.apache.spark.sql.execution.joins.BaseJoinExec
 import org.apache.spark.sql.functions.udf
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.{LongType, StructField, StructType}
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.tags.DataSourceV2Test
 
@@ -557,7 +558,10 @@ class DataSourceV2EnhancedDeleteFilterSuite extends SharedSparkSession
       expectedOrdinalsPerPredicate: Seq[Array[Int]] = Seq.empty,
       expectedPartitionFieldNames: Array[String] = Array.empty
   ): Unit = {
-    val plan = executeAndKeepPlan { sql(query) }
+    val (result, plan) = keepingPlan(sql(query))
+    assert(result.schema === StructType(Seq(
+      StructField("num_affected_rows", LongType, nullable = false))))
+    checkAnswer(result.select("num_affected_rows"), Row(-1L))
     val exec = plan match {
       case d: DeleteFromTableExec => d
       case other =>
