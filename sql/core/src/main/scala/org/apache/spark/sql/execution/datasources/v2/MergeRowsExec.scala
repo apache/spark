@@ -27,10 +27,14 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.AttributeSet
 import org.apache.spark.sql.catalyst.expressions.BasePredicate
 import org.apache.spark.sql.catalyst.expressions.BindReferences
+import org.apache.spark.sql.catalyst.expressions.CodeGeneratorWithInterpretedFallback
 import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.InterpretedUnsafeProjection
+import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.expressions.Projection
+import org.apache.spark.sql.catalyst.expressions.ShortCircuitPredicate
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
-import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, FalseLiteral, GeneratePredicate, JavaCode}
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, FalseLiteral, GenerateUnsafeProjection, JavaCode}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block.BlockHelper
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Context, Copy, Delete, Discard, Insert, Instruction, Keep, ROW_ID, Split, Update}
 import org.apache.spark.sql.catalyst.util.truncatedString
@@ -92,7 +96,7 @@ case class MergeRowsExec(
   }
 
   protected override def doExecute(): RDD[InternalRow] = {
-    child.execute().mapPartitions(processPartition)
+    child.execute().mapPartitionsWithIndex(processPartition)
   }
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
@@ -403,13 +407,16 @@ case class MergeRowsExec(
     }
   }
 
-  private def processPartition(rowIterator: Iterator[InternalRow]): Iterator[InternalRow] = {
+  private def processPartition(
+      partitionIndex: Int,
+      rowIterator: Iterator[InternalRow]): Iterator[InternalRow] = {
     val isSourceRowPresentPred = createPredicate(isSourceRowPresent)
     val isTargetRowPresentPred = createPredicate(isTargetRowPresent)
 
-    val matchedInstructionExecs = planInstructions(matchedInstructions)
-    val notMatchedInstructionExecs = planInstructions(notMatchedInstructions)
-    val notMatchedBySourceInstructionExecs = planInstructions(notMatchedBySourceInstructions)
+    val matchedInstructionExecs = planInstructions(matchedInstructions, partitionIndex)
+    val notMatchedInstructionExecs = planInstructions(notMatchedInstructions, partitionIndex)
+    val notMatchedBySourceInstructionExecs =
+      planInstructions(notMatchedBySourceInstructions, partitionIndex)
 
     val cardinalityValidator = if (checkCardinality) {
       val rowIdOrdinal = child.output.indexWhere(attr => conf.resolver(attr.name, ROW_ID))
@@ -427,24 +434,37 @@ case class MergeRowsExec(
     mergeIterator.filter(_ != null)
   }
 
-  private def createProjection(exprs: Seq[Expression]): UnsafeProjection = {
-    UnsafeProjection.create(exprs, child.output)
+  private def createProjection(exprs: Seq[Expression], partitionIndex: Int): UnsafeProjection = {
+    val bound = BindReferences.bindReferences(exprs, child.output)
+    // Repeated failed constants must stay inside their conditional evaluation guards.
+    val projection = if (bound.exists(_.exists(e => e.foldable && !e.isInstanceOf[Literal]))) {
+      MergeRowsExecActionProjection.createObject(bound)
+    } else {
+      UnsafeProjection.create(bound)
+    }
+    // Expressions like spark_partition_id(), monotonically_increasing_id(), and rand()
+    // need the partition index for their IDs and random seeds.
+    projection.initialize(partitionIndex)
+    projection
   }
 
   private def createPredicate(expr: Expression): BasePredicate = {
-    GeneratePredicate.generate(expr, child.output)
+    ShortCircuitPredicate.create(expr, child.output)
   }
 
-  private def planInstructions(instructions: Seq[Instruction]): Seq[InstructionExec] = {
+  private def planInstructions(
+      instructions: Seq[Instruction],
+      partitionIndex: Int): Seq[InstructionExec] = {
     instructions.map {
       case Keep(context, cond, output) =>
-        KeepExec(context, createPredicate(cond), createProjection(output))
+        KeepExec(context, createPredicate(cond), createProjection(output, partitionIndex))
 
       case Discard(cond) =>
         DiscardExec(createPredicate(cond))
 
       case Split(cond, output, otherOutput) =>
-        SplitExec(createPredicate(cond), createProjection(output), createProjection(otherOutput))
+        SplitExec(createPredicate(cond), createProjection(output, partitionIndex),
+          createProjection(otherOutput, partitionIndex))
 
       case other =>
         throw new AnalysisException(
@@ -614,5 +634,18 @@ case class MergeRowsExec(
         numTargetRowsNotMatchedBySourceUpdated += 1
       }
     }
+  }
+}
+
+// Keep repeated action values inside their AND/OR guards when generating a projection.
+private object MergeRowsExecActionProjection
+    extends CodeGeneratorWithInterpretedFallback[Seq[Expression], UnsafeProjection] {
+
+  override protected def createCodeGeneratedObject(in: Seq[Expression]): UnsafeProjection = {
+    GenerateUnsafeProjection.generate(in, subexpressionEliminationEnabled = false)
+  }
+
+  override protected def createInterpretedObject(in: Seq[Expression]): UnsafeProjection = {
+    InterpretedUnsafeProjection.createProjection(in)
   }
 }
