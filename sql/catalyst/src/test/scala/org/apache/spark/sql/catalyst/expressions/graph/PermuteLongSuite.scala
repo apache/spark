@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-package org.apache.spark.sql.graph.expressions
+package org.apache.spark.sql.catalyst.expressions.graph
 
 import scala.util.Random
 

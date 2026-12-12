@@ -170,6 +170,11 @@ class IncrementalExecution(
         sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
       UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(optimized)
     }
+    // The join output watermark check always runs here, after the watermark direction check,
+    // once the confs of the checkpoint are restored, on the plan that eviction derives from.
+    if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(optimized)
+    }
     WidenStatefulOperatorAttributeNullability(optimized)
   }
 
