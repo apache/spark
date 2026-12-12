@@ -9251,6 +9251,7 @@ object SQLConf {
         "reports its nested fields as nullable, and writing such a column does not check the " +
         "NOT NULL of its nested fields, which is the behavior of Spark 4.4 and earlier.")
       .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
