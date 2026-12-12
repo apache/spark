@@ -1130,6 +1130,39 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation)),
     outputMode = Complete)
 
+  test("SPARK-62866: setting the deprecated correctness check config logs a warning") {
+    val key = SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key
+    val plan = wrapInStreaming(
+      Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation)))
+    def deprecationLogged(appender: LogAppender): Boolean = appender.loggingEvents.exists { e =>
+      e.getLevel == Level.WARN && e.getMessage.getFormattedMessage.contains(
+        s"The SQL config '$key' has been deprecated in Spark v4.5")
+    }
+    // The check still fails the query with the config set to true.
+    val trueAppender = new LogAppender("deprecated config set to true")
+    withLogAppender(trueAppender) {
+      withSQLConf(key -> "true") {
+        val e = intercept[AnalysisException] {
+          UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit(plan, Update)
+        }
+        assert(e.message.contains("This config is deprecated, and will be removed in Spark 5.0."))
+      }
+    }
+    assert(deprecationLogged(trueAppender))
+    // With the config set to false, the check still only logs its rejection as a warning.
+    val falseAppender = new LogAppender("deprecated config set to false")
+    withLogAppender(falseAppender) {
+      withSQLConf(key -> "false") {
+        UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit(plan, Update)
+      }
+    }
+    assert(deprecationLogged(falseAppender))
+    val rejection = "Detected pattern of possible 'correctness' issue"
+    assert(falseAppender.loggingEvents.exists { e =>
+      e.getLevel == Level.WARN && e.getMessage.getFormattedMessage.contains(rejection)
+    })
+  }
+
   assertPassOnGlobalWatermarkLimit(
     "flatMapGroupsWithState - flatMapGroupsWithState(Append) " +
       s"on streaming relation after aggregation in Append mode",
