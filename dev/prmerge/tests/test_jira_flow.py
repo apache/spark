@@ -51,6 +51,70 @@ def _catalog():
     ]
 
 
+def _ticket(key, status="Open", resolution=None):
+    issue = Mock(key=key)
+    issue.fields.status.name = status
+    issue.fields.resolution = None if resolution is None else SimpleNamespace(name=resolution)
+    return issue
+
+
+class GetJiraIssueTests(unittest.TestCase):
+    def _get(self, answers, lookup=None):
+        client = Mock()
+        client.issue.side_effect = lookup or (lambda key: _ticket(key))
+        output = io.StringIO()
+        with (
+            patch.dict(
+                script.get_jira_issue.__globals__,
+                asf_jira=client,
+                # The summary prints many issue fields; it is not what these tests check.
+                print_jira_issue_summary=Mock(),
+            ),
+            patch("builtins.input", side_effect=answers) as prompt,
+            redirect_stdout(output),
+        ):
+            issue = script.get_jira_issue("Enter a JIRA id", "SPARK-1")
+        prompts = [c.args[0] for c in prompt.call_args_list]
+        return issue, client, prompts, output.getvalue()
+
+    def test_confirmed_ticket_is_returned(self):
+        issue, client, _, _ = self._get(["", "y"])
+        self.assertEqual(issue.key, "SPARK-1")
+        client.issue.assert_called_once_with("SPARK-1")
+
+    def test_declining_keeps_the_shown_ticket_as_the_default(self):
+        issue, client, prompts, _ = self._get(["", "", "", "y"])
+        self.assertEqual(issue.key, "SPARK-1")
+        self.assertEqual(client.issue.call_args_list, [call("SPARK-1"), call("SPARK-1")])
+        self.assertIn("Enter the revised JIRA ID, or 'skip' [SPARK-1]: ", prompts[2])
+
+    def test_declining_can_pick_another_ticket_or_skip(self):
+        issue, _, _, _ = self._get(["", "n", "SPARK-2", "y"])
+        self.assertEqual(issue.key, "SPARK-2")
+
+        for skip in ("skip", " SKIP "):
+            with self.subTest(skip=skip):
+                issue, client, _, output = self._get(["", "n", skip])
+                self.assertIsNone(issue)
+                client.issue.assert_called_once_with("SPARK-1")
+                self.assertIn("Skipping the JIRA update.", output)
+
+    def test_unknown_ticket_does_not_become_the_default(self):
+        issue, client, prompts, output = self._get(["", ""], lookup=RuntimeError("not found"))
+        self.assertIsNone(issue)
+        client.issue.assert_called_once_with("SPARK-1")
+        self.assertIn("[]: ", prompts[1])
+        self.assertIn("JIRA ID not found, skipping.", output)
+
+    def test_resolved_tickets_other_than_fixed_are_skipped(self):
+        def lookup(key):
+            return _ticket(key, status="Resolved", resolution="Won't Fix")
+
+        issue, _, prompts, _ = self._get([""], lookup=lookup)
+        self.assertIsNone(issue)
+        self.assertEqual(len(prompts), 1)
+
+
 class RevertJiraIssueTests(unittest.TestCase):
     def _revert(
         self,
@@ -82,10 +146,12 @@ class RevertJiraIssueTests(unittest.TestCase):
                 jira_ops=writer,
                 get_jira_issue=Mock(return_value=issue),
             ),
-            patch("builtins.input", side_effect=answers),
+            patch("builtins.input", side_effect=answers) as prompt,
             redirect_stdout(output),
         ):
             script.revert_jira_issue(_BRANCHES, "SPARK-1234")
+        # The prompts are not printed but passed to input(); keep them for the assertions.
+        self.prompts = "\n".join(c.args[0] for c in prompt.call_args_list)
         return issue, client, output.getvalue()
 
     def test_removes_branch_versions_and_keeps_the_rest(self):
@@ -104,10 +170,15 @@ class RevertJiraIssueTests(unittest.TestCase):
         issue.update.assert_called_once_with(
             update={"fixVersions": [{"remove": {"name": "5.0.0"}}]}
         )
-        for answers in (["", "n"], ["", ""], ["skip"]):
+        for answers in (["", "n"], ["skip"]):
             with self.subTest(answers=answers):
                 issue, _, _ = self._revert(answers, catalog)
                 issue.update.assert_not_called()
+
+    def test_removal_confirmation_defaults_to_yes(self):
+        issue, _, _ = self._revert(["", ""], _catalog())
+        self.assertIn("from SPARK-1234? (Y/n): ", self.prompts)
+        issue.update.assert_called_once_with(update={"fixVersions": _REMOVE_BOTH})
 
     def test_released_archived_and_unknown_versions_are_rejected(self):
         issue, _, output = self._revert(["4.2.1", "4.2.0", "9.9.9", "", "y"], _catalog())
@@ -147,11 +218,9 @@ class RevertJiraIssueTests(unittest.TestCase):
                 issue.update.assert_not_called()
 
     def test_reopening_is_optional_and_independent_of_removal(self):
-        for answer in ("n", ""):
-            with self.subTest(answer=answer):
-                _, client, _ = self._revert([answer], [], status="Closed", transitions=_REOPEN)
-                client.transitions.assert_not_called()
-                client.transition_issue.assert_not_called()
+        _, client, _ = self._revert(["n"], [], status="Closed", transitions=_REOPEN)
+        client.transitions.assert_not_called()
+        client.transition_issue.assert_not_called()
 
         issue, client, _ = self._revert(
             ["", "y", "y"], _catalog(), status="Closed", transitions=_REOPEN
@@ -172,6 +241,74 @@ class RevertJiraIssueTests(unittest.TestCase):
         )
         issue.update.assert_called_once()
         client.transition_issue.assert_not_called()
+
+    def test_reopening_defaults_to_yes_once_no_fix_version_is_left(self):
+        catalog = _catalog()
+        # Nothing recorded, or every recorded version removed by this revert.
+        for answers, fix_versions in (([""], []), (["", "", ""], catalog[:2])):
+            with self.subTest(fix_versions=fix_versions):
+                _, client, output = self._revert(
+                    answers, fix_versions, status="Resolved", transitions=_REOPEN
+                )
+                self.assertIn("so the change can be reworked? (Y/n): ", self.prompts)
+                client.transition_issue.assert_called_once_with("SPARK-1234", "3")
+                self.assertNotIn("was not updated for this revert", output)
+
+    def test_reopening_defaults_to_no_while_a_fix_version_is_left(self):
+        # A revert merged into master only leaves the version of a branch not reverted yet.
+        issue, client, output = self._revert(
+            ["", "", ""], _catalog(), status="Resolved", transitions=_REOPEN
+        )
+        issue.update.assert_called_once_with(update={"fixVersions": _REMOVE_BOTH})
+        self.assertIn(
+            "JIRA issue SPARK-1234 still has fix version(s) ['4.2.1', '4.2.0', '3.5.2']; reopen "
+            "it only if the change is reverted from every branch that ships it.",
+            output,
+        )
+        self.assertIn("so the change can be reworked? (y/N): ", self.prompts)
+        client.transition_issue.assert_not_called()
+
+    def test_warns_when_the_revert_leaves_the_ticket_unchanged(self):
+        for answers, fix_versions in ((["skip", ""], _catalog()), (["n"], [])):
+            with self.subTest(answers=answers):
+                issue, client, output = self._revert(
+                    answers, fix_versions, status="Resolved", transitions=_REOPEN
+                )
+                issue.update.assert_not_called()
+                client.transition_issue.assert_not_called()
+                self.assertIn(
+                    "JIRA issue SPARK-1234 was not updated for this revert: it is still "
+                    "Resolved with fix version(s) %s." % ([v.name for v in fix_versions] or "none"),
+                    output,
+                )
+
+        # A failed reopen also leaves the ticket unchanged.
+        _, _, output = self._revert(
+            ["y"], [], status="Resolved", transitions=[{"id": "701", "name": "Close Issue"}]
+        )
+        self.assertIn("was not updated for this revert", output)
+
+    def test_warns_when_no_ticket_is_chosen(self):
+        # Declining the ticket check in get_jira_issue() skips the whole revert update.
+        for jira_id, named in (("SPARK-1234", " of SPARK-1234"), ("", "")):
+            with self.subTest(jira_id=jira_id):
+                output = io.StringIO()
+                with (
+                    patch.dict(
+                        script.revert_jira_issue.__globals__,
+                        get_jira_issue=Mock(return_value=None),
+                    ),
+                    redirect_stdout(output),
+                ):
+                    script.revert_jira_issue(_BRANCHES, jira_id)
+                self.assertIn(
+                    "No JIRA issue was updated for this revert%s. Remove" % named,
+                    output.getvalue(),
+                )
+
+    def test_no_warning_when_there_is_nothing_to_update(self):
+        _, _, output = self._revert([], [], status="Open")
+        self.assertNotIn("was not updated for this revert", output)
 
     def test_dry_run_logs_removal_and_reopen(self):
         issue, client, output = self._revert(

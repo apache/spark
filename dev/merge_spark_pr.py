@@ -3892,7 +3892,10 @@ def maybe_reconcile_jira_affects_versions(
 
 
 def get_jira_issue(prompt, default_jira_id=""):
-    jira_id = bold_input("%s [%s]: " % (prompt, default_jira_id))
+    jira_id = bold_input("%s [%s]: " % (prompt, default_jira_id)).strip()
+    if jira_id.lower() == "skip":
+        print("Skipping the JIRA update.")
+        return None
     if jira_id == "":
         jira_id = default_jira_id
         if jira_id == "":
@@ -3912,9 +3915,9 @@ def get_jira_issue(prompt, default_jira_id=""):
         if get_input("Check if the JIRA information is as expected (y/N): ", ["y", "n", ""]) == "y":
             return issue
         else:
-            return get_jira_issue(
-                "Enter the revised JIRA ID again or leave blank to skip",
-            )
+            # Keep the shown ticket as the default, so that pressing Enter twice shows it again
+            # instead of silently skipping the JIRA update; skipping takes an explicit 'skip'.
+            return get_jira_issue("Enter the revised JIRA ID, or 'skip'", jira_id)
     except Exception as e:
         print_error("ASF JIRA could not find %s: %s" % (jira_id, e))
         return get_jira_issue(
@@ -4064,18 +4067,49 @@ def resolve_jira_issue(
     )
 
 
+def ask_yes_no(prompt: str, default: bool = False) -> bool:
+    """Ask a yes/no question; a blank answer takes ``default``, shown capitalized."""
+    answer = get_input("%s (%s): " % (prompt, "Y/n" if default else "y/N"), ["y", "n", ""])
+    return answer == "y" or (answer == "" and default)
+
+
 def revert_jira_issue(merge_branches, default_jira_id=""):
     issue = get_jira_issue("Enter the JIRA id for the reverted change", default_jira_id)
     if issue is None:
+        print_warning(
+            "No JIRA issue was updated for this revert%s. Remove the fix versions of the "
+            "reverted branches and reopen it manually once the change is reverted everywhere."
+            % (" of %s" % default_jira_id if default_jira_id else "")
+        )
         return
 
-    remove_jira_fix_versions(issue, merge_branches)
-    if issue.fields.status.name not in ("Resolved", "Closed"):
-        return
+    removed = remove_jira_fix_versions(issue, merge_branches)
+    remaining = [v.name for v in issue.fields.fixVersions if v.name not in removed]
+    status = issue.fields.status.name
+    reopened = False
+    if status in ("Resolved", "Closed"):
+        # With no fix version left, nothing ships the change anymore, so reopening is the
+        # default. A version still recorded may belong to a branch whose revert has not been
+        # merged yet, e.g. a revert merged into master first, so it is opt-in then.
+        if remaining:
+            print(
+                "JIRA issue %s still has fix version(s) %s; reopen it only if the change is "
+                "reverted from every branch that ships it." % (issue.key, remaining)
+            )
+        prompt = "Reopen JIRA issue %s so the change can be reworked?" % issue.key
+        if ask_yes_no(prompt, default=not remaining):
+            reopened = reopen_jira_issue(issue)
 
-    prompt = "Reopen JIRA issue %s so the change can be reworked? (y/N): " % issue.key
-    if get_input(prompt, ["y", "n", ""]) != "y":
-        return
+    if not removed and not reopened and (status in ("Resolved", "Closed") or remaining):
+        print_warning(
+            "JIRA issue %s was not updated for this revert: it is still %s with fix version(s) "
+            "%s. Remove the fix versions of the reverted branches and reopen it manually once "
+            "the change is reverted everywhere." % (issue.key, status, remaining or "none")
+        )
+
+
+def reopen_jira_issue(issue):
+    """Reopen ``issue``, which clears its resolution; return whether it was reopened."""
     try:
         reopen = next(
             (t for t in asf_jira.transitions(issue.key) if t["name"] == "Reopen Issue"), None
@@ -4084,13 +4118,16 @@ def revert_jira_issue(merge_branches, default_jira_id=""):
             print_error(
                 "No Reopen Issue transition available for %s; reopen it manually." % issue.key
             )
-            return
+            return False
         jira_ops.reopen_issue(issue, reopen["id"])
+        return True
     except Exception as e:
         print_error("Failed to reopen %s; reopen it manually: %s" % (issue.key, e))
+        return False
 
 
 def remove_jira_fix_versions(issue, merge_branches):
+    """Prompt for and remove fix versions of a reverted change; return the removed names."""
     versions = asf_jira.project_versions("SPARK")
     unreleased_names = [
         v.name
@@ -4101,7 +4138,7 @@ def remove_jira_fix_versions(issue, merge_branches):
     available_names = set(existing_names).intersection(unreleased_names)
     if not available_names:
         print("JIRA issue %s has no unreleased fix versions to remove." % issue.key)
-        return
+        return []
 
     defaults, warnings = compute_revert_fix_versions(
         merge_branches, unreleased_names, existing_names
@@ -4116,18 +4153,20 @@ def remove_jira_fix_versions(issue, merge_branches):
             "Enter comma-separated fix version(s) to remove [%s], or 'skip': " % ",".join(defaults)
         )
         if raw.strip().lower() == "skip":
-            return
+            return []
         removals = fix_versions_from_input(raw, ",".join(defaults))
         if not removals:
             print("No fix version selected; update %s manually if needed." % issue.key)
-            return
+            return []
         if set(removals).issubset(available_names):
             break
         print_error("Select only unreleased fix versions currently recorded on this JIRA.")
 
-    prompt = "Remove fix version(s) %s from %s? (y/N): " % (removals, issue.key)
-    if get_input(prompt, ["y", "n", ""]) == "y":
-        jira_ops.remove_fix_versions(issue, removals)
+    # The versions were already chosen at the prompt above, so this only guards a typo.
+    if not ask_yes_no("Remove fix version(s) %s from %s?" % (removals, issue.key), default=True):
+        return []
+    jira_ops.remove_fix_versions(issue, removals)
+    return removals
 
 
 def choose_jira_assignee(issue):
