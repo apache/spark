@@ -82,6 +82,14 @@ class PythonStreamingQueryListener(listener: SimplePythonFunction, sessionHolder
     handlePythonWorkerError("onQueryTerminated")
   }
 
+  override def onQueryTriggerStart(
+      event: StreamingQueryListener.QueryTriggerStartEvent): Unit = {
+    PythonWorkerUtils.writeUTF(event.json, dataOut)
+    dataOut.writeInt(4)
+    dataOut.flush()
+    handlePythonWorkerError("onQueryTriggerStart")
+  }
+
   private[spark] def stopListenerProcess(): Unit = {
     runner.stop()
   }

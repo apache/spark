@@ -69,6 +69,11 @@ class SparkConnectListenerBusListenerSuite extends SharedSparkSession with Mocki
     override def onQueryIdle(event: StreamingQueryListener.QueryIdleEvent): Unit = {
       otherEvents += event
     }
+
+    override def onQueryTriggerStart(
+        event: StreamingQueryListener.QueryTriggerStartEvent): Unit = {
+      otherEvents += event
+    }
   }
 
   private def verifyEventsSent(
@@ -79,6 +84,7 @@ class SparkConnectListenerBusListenerSuite extends SharedSparkSession with Mocki
       case e: StreamingQueryListener.QueryProgressEvent => e.json
       case e: StreamingQueryListener.QueryTerminatedEvent => e.json
       case e: StreamingQueryListener.QueryIdleEvent => e.json
+      case e: StreamingQueryListener.QueryTriggerStartEvent => e.json
     }.toSet)
   }
 

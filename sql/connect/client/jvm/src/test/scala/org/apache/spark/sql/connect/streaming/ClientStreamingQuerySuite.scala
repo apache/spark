@@ -34,7 +34,7 @@ import org.apache.spark.sql.connect.SparkSession
 import org.apache.spark.sql.connect.test.{IntegrationTestUtils, QueryTest, RemoteSparkSession}
 import org.apache.spark.sql.functions.{col, lit, udf, window}
 import org.apache.spark.sql.streaming.{StreamingQueryException, StreamingQueryListener, Trigger}
-import org.apache.spark.sql.streaming.StreamingQueryListener.{QueryIdleEvent, QueryProgressEvent, QueryStartedEvent, QueryTerminatedEvent}
+import org.apache.spark.sql.streaming.StreamingQueryListener.{QueryIdleEvent, QueryProgressEvent, QueryStartedEvent, QueryTerminatedEvent, QueryTriggerStartEvent}
 import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
 import org.apache.spark.util.SparkFileUtils
 
@@ -497,12 +497,20 @@ class ClientStreamingQuerySuite extends QueryTest with RemoteSparkSession with L
   test("streaming query listener") {
     testStreamingQueryListener(new EventCollectorV1, "_v1")
     testStreamingQueryListener(new EventCollectorV2, "_v2")
+    testStreamingQueryListener(new EventCollectorV3, "_v3")
   }
 
   private def testStreamingQueryListener(
       listener: StreamingQueryListener,
       tablePostfix: String): Unit = {
     assert(spark.streams.listListeners().length == 0)
+
+    // QueryTriggerStartEvent is opt-in, and the value is read when the query starts.
+    val triggerStartEventConf = "spark.sql.streaming.triggerStartEvent.enabled"
+    val expectTriggerStartEvents = listener.isInstanceOf[EventCollectorV3]
+    if (expectTriggerStartEvents) {
+      spark.conf.set(triggerStartEventConf, "true")
+    }
 
     spark.streams.addListener(listener)
 
@@ -520,6 +528,9 @@ class ClientStreamingQuerySuite extends QueryTest with RemoteSparkSession with L
 
         assert(!spark.table(s"listener_start_events$tablePostfix").toDF().isEmpty)
         assert(!spark.table(s"listener_progress_events$tablePostfix").toDF().isEmpty)
+        if (expectTriggerStartEvents) {
+          assert(!spark.table(s"listener_trigger_start_events$tablePostfix").toDF().isEmpty)
+        }
       }
     } finally {
       q.stop()
@@ -532,6 +543,8 @@ class ClientStreamingQuerySuite extends QueryTest with RemoteSparkSession with L
       spark.sql(s"DROP TABLE IF EXISTS listener_start_events$tablePostfix")
       spark.sql(s"DROP TABLE IF EXISTS listener_progress_events$tablePostfix")
       spark.sql(s"DROP TABLE IF EXISTS listener_terminated_events$tablePostfix")
+      spark.sql(s"DROP TABLE IF EXISTS listener_trigger_start_events$tablePostfix")
+      spark.conf.unset(triggerStartEventConf)
     }
 
     // List listeners after adding a new listener, length should be 1.
@@ -782,6 +795,18 @@ class ClientStreamingQuerySuite extends QueryTest with RemoteSparkSession with L
 
     override def onQueryTerminated(event: QueryTerminatedEvent): Unit =
       handleOnQueryTerminated(event)
+  }
+
+  /**
+   * V3: The interface after the method `onQueryTriggerStart` is added. It is Spark 4.5+.
+   */
+  class EventCollectorV3 extends EventCollectorV2 {
+    override protected def tablePostfix: String = "_v3"
+
+    override def onQueryTriggerStart(event: QueryTriggerStartEvent): Unit = {
+      val df = spark.createDataFrame(Seq((event.json, 0)))
+      df.write.mode("append").saveAsTable(s"listener_trigger_start_events$tablePostfix")
+    }
   }
 
   class MyListener extends StreamingQueryListener {
