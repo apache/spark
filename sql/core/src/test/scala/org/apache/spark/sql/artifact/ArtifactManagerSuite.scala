@@ -24,6 +24,7 @@ import java.util.zip.{ZipEntry, ZipOutputStream}
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
+import org.apache.spark.executor.ExecutorClassLoader
 import org.apache.spark.metrics.source.CodegenMetrics
 import org.apache.spark.sql.{AnalysisException, Artifact}
 import org.apache.spark.sql.classic.SparkSession
@@ -379,6 +380,33 @@ class ArtifactManagerSuite extends SharedSparkSession {
     session3.artifactManager.withResources {
       val result3 = session3.range(10).select(udf3(col("id").cast("string"))).collect()
       assert(result3.forall(_.getString(0).contains("Ahri")))
+    }
+  }
+
+  test("SPARK-62823: Executors load the classes of a session remotely only after a class file " +
+    "is added to it") {
+    val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ALWAYS_APPLY_CLASSLOADER.key, false)
+    import session.implicits._
+    val hasExecutorClassLoader = session.range(1).map { _ =>
+      Iterator.iterate(Thread.currentThread.getContextClassLoader)(_.getParent)
+        .takeWhile(_ != null).exists(_.isInstanceOf[ExecutorClassLoader])
+    }.head()
+    assert(!hasExecutorClassLoader)
+
+    val copyDir = Utils.createTempDir().toPath
+    Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+    session.artifactManager.addArtifact(
+      Paths.get("classes/Hello.class"), copyDir.resolve("Hello.class"), None)
+    val hello = session.artifactManager.classloader
+      .loadClass("Hello")
+      .getDeclaredConstructor(classOf[String])
+      .newInstance("Talon")
+      .asInstanceOf[String => String]
+    val helloUdf = org.apache.spark.sql.functions.udf(hello)
+    session.artifactManager.withResources {
+      val result = session.range(1).select(helloUdf(col("id").cast("string"))).collect()
+      assert(result.head.getString(0) == "Hello Talon! Nice to meet you!")
     }
   }
 

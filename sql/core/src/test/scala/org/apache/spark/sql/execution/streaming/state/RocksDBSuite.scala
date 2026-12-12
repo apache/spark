@@ -18,24 +18,25 @@
 package org.apache.spark.sql.execution.streaming.state
 
 import java.io._
+import java.lang.management.ManagementFactory
 import java.nio.file.Files
-import java.util.UUID
-import java.util.concurrent.Executors
+import java.util.{Properties, UUID}
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 
 import scala.collection.mutable
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration._
 import scala.language.implicitConversions
-import scala.util.Random
+import scala.util.{Random, Try}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FSDataInputStream, Path}
-import org.rocksdb.CompressionType
+import org.rocksdb.{AbstractSlice, CompressionType, FlushOptions, ReadOptions, RocksDB => NativeRocksDB, RocksIterator, RocksMutableObject}
 import org.scalactic.source.Position
 import org.scalatest.PrivateMethodTester
 import org.scalatest.Tag
 
-import org.apache.spark.{SparkConf, SparkException, SparkFunSuite, SparkIllegalArgumentException, TaskContext}
+import org.apache.spark.{BarrierTaskContext, SparkConf, SparkException, SparkFunSuite, SparkIllegalArgumentException, TaskContext, TaskContextImpl}
 import org.apache.spark.internal.Logging
 import org.apache.spark.io.CompressionCodec
 import org.apache.spark.sql.QueryTest
@@ -53,7 +54,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.tags.ExtendedSQLTest
 import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.types.UTF8String
-import org.apache.spark.util.{SparkConfWithEnv, ThreadUtils, Utils}
+import org.apache.spark.util.{NextIterator, SparkConfWithEnv, TaskCompletionListener, TaskCompletionListenerException, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
 
 class NoOverwriteFileSystemBasedCheckpointFileManager(path: Path, hadoopConf: Configuration)
@@ -4743,6 +4744,216 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
     }
   }
 
+  private def commitVersions(db: RocksDB, versions: Seq[Int]): Unit = {
+    versions.foreach { version =>
+      db.load(version - 1)
+      db.put(s"k$version", s"v$version")
+      db.commit()
+    }
+  }
+
+  private def inMemoryLineageVersions(db: RocksDB): Seq[Int] =
+    db.lineageManager.getLineageForCurrVersion().map(_.version.toInt).toSeq
+
+  private def changelogLineageVersions(
+      db: RocksDB,
+      version: Long,
+      versionToUniqueId: mutable.Map[Long, String]): Seq[Int] = {
+    val reader = db.fileManager.getChangelogReader(version, versionToUniqueId.get(version))
+    try reader.lineage.map(_.version.toInt).toSeq finally reader.closeIfNeeded()
+  }
+
+  Seq(true -> (10 to 12), false -> (1 to 12)).foreach { case (truncate, expectedLineage) =>
+    testWithChangelogCheckpointingEnabled("V2 reload from an older snapshot with " +
+        s"truncateLineageOnLoad = $truncate starts the lineage at ${expectedLineage.head}") {
+      withTempDir { dir =>
+        val remoteDir = dir.getCanonicalPath
+        val conf = dbConf.copy(
+          minDeltasForSnapshot = 5, compactOnCommit = false, truncateLineageOnLoad = truncate)
+        val versionToUniqueId = mutable.Map[Long, String]()
+        // Maintenance runs once at the end, so only the snapshot at version 10 is uploaded
+        // and the changelogs keep the full lineage.
+        withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          commitVersions(db, 1 to 12)
+          db.doMaintenance()
+        }
+
+        withDB(remoteDir, version = 12, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          assertResult(expectedLineage)(inMemoryLineageVersions(db))
+          commitVersions(db, Seq(13))
+          assertResult(expectedLineage)(changelogLineageVersions(db, 13, versionToUniqueId))
+        }
+      }
+    }
+  }
+
+  Seq(true -> (8 to 10), false -> (1 to 10)).foreach { case (truncate, expectedLineage) =>
+    testWithChangelogCheckpointingEnabled("V2 restarts that never load a version with its own " +
+        s"snapshot with truncateLineageOnLoad = $truncate start the lineage at " +
+        s"${expectedLineage.head}") {
+      withTempDir { dir =>
+        val remoteDir = dir.getCanonicalPath
+        val conf = dbConf.copy(
+          minDeltasForSnapshot = 2, compactOnCommit = false, truncateLineageOnLoad = truncate)
+        val versionToUniqueId = mutable.Map[Long, String]()
+        // Each run ends one version after its snapshot and uploads it after its last changelog,
+        // so no restart loads a version that has its own snapshot, which would reset the lineage.
+        Seq(0 -> (1 to 3), 3 -> (4 to 5), 5 -> (6 to 7), 7 -> (8 to 9), 9 -> (10 to 11))
+          .foreach { case (loadVersion, versionsToCommit) =>
+            withDB(remoteDir, version = loadVersion, conf = conf,
+                enableStateStoreCheckpointIds = true, versionToUniqueId = versionToUniqueId) {
+              db =>
+                commitVersions(db, versionsToCommit)
+                db.doMaintenance()
+            }
+          }
+
+        withDB(remoteDir, version = 11, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          // Changelog 11 holds the lineage of run 5, which reloaded 9 from snapshot 8, then
+          // committed 10.
+          assertResult(expectedLineage)(changelogLineageVersions(db, 11, versionToUniqueId))
+        }
+      }
+    }
+  }
+
+  testWithChangelogCheckpointingEnabled("V2 reload with truncateLineageOnLoad keeps the full " +
+      "lineage when no snapshot was uploaded") {
+    withTempDir { dir =>
+      val remoteDir = dir.getCanonicalPath
+      val conf = dbConf.copy(
+        minDeltasForSnapshot = 100, compactOnCommit = false, truncateLineageOnLoad = true)
+      val versionToUniqueId = mutable.Map[Long, String]()
+      withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = true,
+          versionToUniqueId = versionToUniqueId) { db =>
+        commitVersions(db, 1 to 5)
+      }
+
+      // The load starts from version 0 and replays every changelog, so nothing is truncated.
+      withDB(remoteDir, version = 5, conf = conf, enableStateStoreCheckpointIds = true,
+          versionToUniqueId = versionToUniqueId) { db =>
+        assertResult(1 to 5)(inMemoryLineageVersions(db))
+      }
+    }
+  }
+
+  testWithChangelogCheckpointingEnabled("V2 changelog written with truncateLineageOnLoad " +
+      "loads with truncateLineageOnLoad off") {
+    withTempDir { dir =>
+      val remoteDir = dir.getCanonicalPath
+      val conf = dbConf.copy(
+        minDeltasForSnapshot = 5, compactOnCommit = false, truncateLineageOnLoad = true)
+      val versionToUniqueId = mutable.Map[Long, String]()
+      withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = true,
+          versionToUniqueId = versionToUniqueId) { db =>
+        commitVersions(db, 1 to 12)
+        db.doMaintenance()
+      }
+      // Writes changelog 13 with the lineage truncated to start at snapshot 10.
+      withDB(remoteDir, version = 12, conf = conf, enableStateStoreCheckpointIds = true,
+          versionToUniqueId = versionToUniqueId) { db =>
+        commitVersions(db, Seq(13))
+      }
+
+      // Loading with the conf off reads the checkpoint the way a release without truncation
+      // on load does, so this checks that a rollback can still load it.
+      withDB(remoteDir, version = 13, conf = conf.copy(truncateLineageOnLoad = false),
+          enableStateStoreCheckpointIds = true, versionToUniqueId = versionToUniqueId) { db =>
+        assertResult(10 to 13)(inMemoryLineageVersions(db))
+        (1 to 13).foreach { i => assertResult(s"v$i")(toStr(db.get(s"k$i"))) }
+      }
+    }
+  }
+
+  testWithChangelogCheckpointingEnabled("V2 auto-repair finds an older snapshot through older " +
+      "changelogs after the lineage was truncated on load") {
+    withSQLConf(
+      SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> false.toString,
+      SQLConf.STATE_STORE_AUTO_SNAPSHOT_REPAIR_ENABLED.key -> true.toString,
+      SQLConf.STATE_STORE_AUTO_SNAPSHOT_REPAIR_NUM_FAILURES_BEFORE_ACTIVATING.key -> "1") {
+      withTempDir { dir =>
+        val remoteDir = dir.getCanonicalPath
+        val conf = dbConf.copy(
+          minDeltasForSnapshot = 5, compactOnCommit = false, truncateLineageOnLoad = true)
+        val versionToUniqueId = mutable.Map[Long, String]()
+
+        withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          commitVersions(db, 1 to 5)
+          db.doMaintenance() // uploads the snapshot at 5
+          commitVersions(db, 6 to 12)
+          db.doMaintenance() // uploads the snapshot at 10
+        }
+        // The reload truncates the lineage [5, 12] to [10, 12]. Then add a snapshot at 15.
+        withDB(remoteDir, version = 12, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          assertResult(10 to 12)(inMemoryLineageVersions(db))
+          commitVersions(db, 13 to 15)
+          db.doMaintenance()
+        }
+
+        // Changelog 15 lists only snapshot 10. Corrupting 10 as well makes repair walk back
+        // through changelog 10 to find snapshot 5, which the truncated lineage no longer lists.
+        corruptFile(new File(remoteDir, s"15_${versionToUniqueId(15)}.zip"))
+        corruptFile(new File(remoteDir, s"10_${versionToUniqueId(10)}.zip"))
+
+        withDB(remoteDir, version = 15, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          (1 to 15).foreach { i => assertResult(s"v$i")(toStr(db.get(s"k$i"))) }
+          assertResult(5 to 15)(inMemoryLineageVersions(db))
+          db.commit()
+          assertResult(1)(db.metricsOpt.get.numSnapshotsAutoRepaired)
+        }
+      }
+    }
+  }
+
+  testWithChangelogCheckpointingEnabled("V2 auto-repair with truncateLineageOnLoad truncates " +
+      "the lineage to the snapshot it falls back to") {
+    withSQLConf(
+      SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> false.toString,
+      SQLConf.STATE_STORE_AUTO_SNAPSHOT_REPAIR_ENABLED.key -> true.toString,
+      SQLConf.STATE_STORE_AUTO_SNAPSHOT_REPAIR_NUM_FAILURES_BEFORE_ACTIVATING.key -> "1") {
+      withTempDir { dir =>
+        val remoteDir = dir.getCanonicalPath
+        val conf = dbConf.copy(
+          minDeltasForSnapshot = 5, compactOnCommit = false, truncateLineageOnLoad = false)
+        val versionToUniqueId = mutable.Map[Long, String]()
+
+        // With truncation off, the lineage written after the reload at 12 still starts at 5.
+        withDB(remoteDir, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          commitVersions(db, 1 to 5)
+          db.doMaintenance() // uploads the snapshot at 5
+        }
+        withDB(remoteDir, version = 5, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          commitVersions(db, 6 to 12)
+          db.doMaintenance() // uploads the snapshot at 10
+        }
+        withDB(remoteDir, version = 12, conf = conf, enableStateStoreCheckpointIds = true,
+            versionToUniqueId = versionToUniqueId) { db =>
+          commitVersions(db, 13 to 17)
+          db.doMaintenance() // uploads the snapshot at 15
+          assertResult(5 to 16)(changelogLineageVersions(db, 17, versionToUniqueId))
+        }
+
+        corruptFile(new File(remoteDir, s"15_${versionToUniqueId(15)}.zip"))
+
+        withDB(remoteDir, version = 17, conf = conf.copy(truncateLineageOnLoad = true),
+            enableStateStoreCheckpointIds = true, versionToUniqueId = versionToUniqueId) { db =>
+          (1 to 17).foreach { i => assertResult(s"v$i")(toStr(db.get(s"k$i"))) }
+          assertResult(10 to 17)(inMemoryLineageVersions(db))
+          db.commit()
+          assertResult(1)(db.metricsOpt.get.numSnapshotsAutoRepaired)
+        }
+      }
+    }
+  }
+
   // Test ensuring a race condition on no-overwrite filesystems (e.g., ABFS)
   // does not occur:
   // 1. Query run 1 uploads snapshot X.zip pointing to SST file Y.SST
@@ -5094,6 +5305,1027 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
 
     // Zero byte
     assertBound(Array(0x00.toByte), Some(Seq(0x01)))
+  }
+
+  /**
+   * A native db that reads through `innerRocks` and tracks the iterators that scans create: how
+   * often each is closed, and its read options and upper bound. Closing the i-th iterator fails
+   * for every i in `failingCloses`, after the native iterator is closed. Closing the db only
+   * counts the call, so the caller still owns `innerRocks`.
+   */
+  private class ScanTrackingRocksDB(
+      innerRocks: NativeRocksDB,
+      failingCloses: Set[Int],
+      beforeIteratorClose: () => Unit)
+    extends NativeRocksDB(innerRocks.getNativeHandle) {
+    val iterators = mutable.ArrayBuffer.empty[RocksIterator]
+    val readOptions = mutable.ArrayBuffer.empty[ReadOptions]
+    val upperBounds = mutable.ArrayBuffer.empty[Option[AbstractSlice[_]]]
+    val closeCounts = mutable.ArrayBuffer.empty[Int]
+    @volatile var nativeCloseCalls = 0
+    // The number of the next native iterator refreshes that fail.
+    @volatile var failingRefreshes = 0
+    // Whether new native iterators ignore the upper bound of their read options, as a RocksDB
+    // that ignored a bound would.
+    @volatile var ignoreUpperBounds = false
+
+    override def newIterator(options: ReadOptions): RocksIterator = {
+      val unboundedOptions = if (ignoreUpperBounds) Some(new ReadOptions()) else None
+      val iterator = innerRocks.newIterator(unboundedOptions.getOrElse(options))
+      val index = closeCounts.size
+      closeCounts += 0
+      val trackedIterator = new RocksIterator(innerRocks, iterator.getNativeHandle) {
+        override def close(): Unit = {
+          closeCounts(index) += 1
+          try {
+            beforeIteratorClose()
+          } finally {
+            disOwnNativeHandle()
+            iterator.close()
+            unboundedOptions.foreach(_.close())
+          }
+          if (failingCloses.contains(index)) {
+            throw new IOException(
+              if (index == 0) "scan close failure" else s"scan close failure $index")
+          }
+        }
+
+        override def refresh(): Unit = {
+          if (failingRefreshes > 0) {
+            failingRefreshes -= 1
+            throw new IOException("refresh failure")
+          }
+          super.refresh()
+        }
+      }
+      iterators += trackedIterator
+      readOptions += options
+      upperBounds += Option(upperBoundField.get(options).asInstanceOf[AbstractSlice[_]])
+      trackedIterator
+    }
+
+    override def close(): Unit = {
+      nativeCloseCalls += 1
+      disOwnNativeHandle()
+    }
+
+    override def closeE(): Unit = close()
+  }
+
+  /** The upper bound a [[ReadOptions]] holds on to while it is set. */
+  private lazy val upperBoundField = {
+    val field = classOf[ReadOptions].getDeclaredField("iterateUpperBoundSlice_")
+    field.setAccessible(true)
+    field
+  }
+
+  /** The native db field of [[RocksDB]]. */
+  private lazy val nativeDBField = {
+    val field = classOf[RocksDB].getDeclaredFields
+      .find(f => f.getName == "db" || f.getName.endsWith("$$db"))
+      .getOrElse(fail("RocksDB has no native db field"))
+    field.setAccessible(true)
+    field
+  }
+
+  /** Whether the native slice of `slice` is still allocated. */
+  private def ownsHandle(slice: AbstractSlice[_]): Boolean = {
+    // isOwningHandle of a slice is protected.
+    val isOwningHandle = classOf[RocksMutableObject].getDeclaredMethod("isOwningHandle")
+    isOwningHandle.setAccessible(true)
+    isOwningHandle.invoke(slice).asInstanceOf[Boolean]
+  }
+
+  /**
+   * Runs `func` with `db` reading through a [[ScanTrackingRocksDB]]. Closing the first native
+   * iterator fails if `failFirstClose`, and closing the i-th one fails for every i in
+   * `failingCloses`.
+   */
+  private def withScanTracking[T](
+      db: RocksDB,
+      failFirstClose: Boolean = false,
+      failingCloses: Set[Int] = Set.empty,
+      beforeIteratorClose: () => Unit = () => ())(
+      func: ScanTrackingRocksDB => T): T = {
+    val nativeDB = nativeDBField.get(db).asInstanceOf[NativeRocksDB]
+    val failing = if (failFirstClose) failingCloses + 0 else failingCloses
+    val trackingDB = new ScanTrackingRocksDB(nativeDB, failing, beforeIteratorClose)
+    nativeDBField.set(db, trackingDB)
+    try {
+      func(trackingDB)
+    } finally {
+      nativeDBField.set(db, nativeDB)
+      trackingDB.close()
+    }
+  }
+
+  test("reusable probe scans refresh bounds and grow their bound storage") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "one")
+        db.put("ba", "two")
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              assert(db.prefixScan("b".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("ba" -> "two"))
+              db.put("aa", "updated")
+              db.remove("ba")
+              assert(db.rangeScan(Some("a".getBytes), Some("b".getBytes), reuseIterator = true)
+                .map(toStr).toList === List("aa" -> "updated"))
+              assert(db.prefixScan("b".getBytes, reuseIterator = true).isEmpty)
+              assert(tracking.iterators.size === 1)
+              val longKey = "c" * 100
+              db.put(longKey, "large")
+              assert(db.prefixScan(longKey.getBytes, reuseIterator = true).map(toStr).toList ===
+                List(longKey -> "large"))
+              assert(tracking.iterators.size === 2)
+              assert(tracking.closeCounts.toList === List(1, 0))
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("aa" -> "updated"))
+              assert(tracking.iterators.size === 2)
+              // An unbounded scan is not pooled.
+              assert(db.rangeScan(None, None, reuseIterator = true).map(toStr).toList ===
+                List("aa" -> "updated", longKey -> "large"))
+              assert(tracking.iterators.size === 3)
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+          assert(tracking.closeCounts.forall(_ == 1))
+          assert(tracking.readOptions.forall(!_.isOwningHandle))
+        }
+      }
+    }
+  }
+
+  gridTest("reusable probe scans close idle and borrowed iterators on task completion")(
+    for (borrowed <- Seq(false, true); outcome <- Seq("success", "failure", "cancellation"))
+      yield (borrowed, outcome)) { case (borrowed, outcome) =>
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              val scan = db.prefixScan("a".getBytes, reuseIterator = true)
+              assert(scan.hasNext)
+              if (!borrowed) scan.toList
+              else assert(db.prefixScan("a".getBytes, reuseIterator = true).hasNext)
+              val failure = if (outcome == "failure") {
+                val error = new IOException("probe task failure")
+                context.markTaskFailed(error)
+                Some(error)
+              } else {
+                None
+              }
+              if (outcome == "cancellation") context.markInterrupted("probe cancellation")
+              context.markTaskCompleted(failure)
+              scan.closeIfNeeded()
+              assert(tracking.closeCounts.forall(_ == 1))
+              assert(tracking.readOptions.forall(!_.isOwningHandle))
+              assert(tracking.upperBounds.toList.flatten.forall(!ownsHandle(_)))
+              assert(db.numPooledScanIterators === 0)
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("a reusable range scan ends at its bound even if RocksDB does not")(
+      Seq((false, true), (true, true), (true, false))) { case (useColumnFamilies, bounded) =>
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath, useColumnFamilies = useColumnFamilies) { db =>
+        val cf = StateStore.DEFAULT_COL_FAMILY_NAME
+        Seq("a1", "a2", "b1", "c1").foreach(db.put(_, "value", cf))
+        if (useColumnFamilies) {
+          // Keys of a column family created later, with a larger id, sort after the default one's.
+          db.createColFamilyIfAbsent("other", isInternal = false)
+          db.put("a0", "value", "other")
+        }
+        withScanTracking(db) { tracking =>
+          tracking.ignoreUpperBounds = true
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              def keys(from: String, until: Option[String]): List[String] = db.rangeScan(
+                Some(from.getBytes), until.map(_.getBytes), cf, reuseIterator = true)
+                .map(toStr).map(_._1).toList
+              if (bounded) {
+                assert(keys("a", Some("c")) === List("a1", "a2", "b1"))
+                // The pooled iterator is reused with a shorter bound.
+                assert(keys("a", Some("b")) === List("a1", "a2"))
+              } else {
+                // The bound is the end of the column family.
+                assert(keys("a", None) === List("a1", "a2", "b1", "c1"))
+                assert(keys("b", None) === List("b1", "c1"))
+              }
+              assert(tracking.iterators.size === 1)
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("reusable scans honor each new bound over memtable and SST data")(
+    for (reuse <- Seq(false, true); layout <- Seq("memtable", "flushed", "levels"))
+      yield (reuse, layout)) { case (reuse, layout) =>
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        def nativeDB: NativeRocksDB = nativeDBField.get(db).asInstanceOf[NativeRocksDB]
+        def key(i: Int): String = f"k$i%05d"
+        val value = "v" * 100
+        def flush(): Unit = {
+          val options = new FlushOptions().setWaitForFlush(true)
+          try nativeDB.flush(options) finally options.close()
+        }
+        layout match {
+          case "memtable" =>
+            (0 until 2000).foreach(i => db.put(key(i), value))
+          case "flushed" =>
+            (0 until 2000).foreach(i => db.put(key(i), value))
+            flush()
+          case "levels" =>
+            (0 until 1000).foreach(i => db.put(key(i), value))
+            flush()
+            nativeDB.compactRange()
+            (1000 until 2000).foreach(i => db.put(key(i), value))
+            flush()
+        }
+        def filesAtLevel(level: Int): Int =
+          nativeDB.getProperty(s"rocksdb.num-files-at-level$level").toInt
+        layout match {
+          case "memtable" => assert((0 to 6).forall(filesAtLevel(_) == 0))
+          case "flushed" => assert(filesAtLevel(0) > 0)
+          case "levels" => assert(filesAtLevel(0) > 0 && (1 to 6).exists(filesAtLevel(_) > 0))
+        }
+        def keys(scan: Iterator[ByteArrayPair]): Seq[String] = scan.map(toStr(_)._1).toList
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              def range(from: Int, until: Int): NextIterator[ByteArrayPair] = db.rangeScan(
+                Some(key(from).getBytes), Some(key(until).getBytes), reuseIterator = reuse)
+              // Keys of a range scan run to its end, where a pooled native iterator stops by
+              // itself, not only because the scan checks its own end.
+              def rangeKeys(from: Int, until: Int): Seq[String] = {
+                val result = keys(range(from, until))
+                if (reuse) assert(!tracking.iterators.head.isValid)
+                result
+              }
+              assert(rangeKeys(10, 12) === (10 until 12).map(key))
+              // A longer bound after a short one that ended inside the first data block.
+              assert(rangeKeys(20, 300) === (20 until 300).map(key))
+              // A shorter bound, sought forward in the block the previous scan stopped in.
+              val partial = range(1001, 1900)
+              assert(keys(partial.take(2)) === Seq(key(1001), key(1002)))
+              partial.closeIfNeeded()
+              assert(rangeKeys(1005, 1008) === (1005 until 1008).map(key))
+              // A backward seek with a bound in another file, then a prefix scan.
+              assert(rangeKeys(500, 1500) === (500 until 1500).map(key))
+              assert(keys(db.prefixScan(key(150).getBytes, reuseIterator = reuse)) ===
+                Seq(key(150)))
+              assert(tracking.iterators.size === (if (reuse) 1 else 6))
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  test("a failed refresh closes the pooled iterator and the next scan pools a new one") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "1")
+        db.put("ab", "2")
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).toList.size === 2)
+              tracking.failingRefreshes = 1
+              val error = intercept[IOException] {
+                db.prefixScan("a".getBytes, reuseIterator = true)
+              }
+              assert(error.getMessage === "refresh failure")
+              assert(tracking.closeCounts.toList === List(1))
+              assert(db.numPooledScanIterators === 0)
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("aa" -> "1", "ab" -> "2"))
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).toList.size === 2)
+              assert(tracking.iterators.size === 2)
+              assert(db.numPooledScanIterators === 1)
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+          assert(tracking.closeCounts.toList === List(1, 1))
+        }
+      }
+    }
+  }
+
+  test("reusable scans outside a task are not pooled") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "1")
+        withScanTracking(db) { tracking =>
+          assert(TaskContext.get() == null)
+          assert(db.prefixScan("a".getBytes, reuseIterator = true).map(toStr).toList ===
+            List("aa" -> "1"))
+          assert(db.rangeScan(Some("a".getBytes), Some("b".getBytes), reuseIterator = true)
+            .map(toStr).toList === List("aa" -> "1"))
+          assert(db.numPooledScanIterators === 0)
+          assert(tracking.iterators.size === 2)
+          assert(tracking.closeCounts.toList === List(1, 1))
+        }
+      }
+    }
+  }
+
+  test("a closed reusable scan does not read the iterator a later scan reuses") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "1")
+        db.put("ab", "2")
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              val closed = db.prefixScan("a".getBytes, reuseIterator = true)
+              assert(toStr(closed.next()) === ("aa" -> "1"))
+              closed.closeIfNeeded()
+              // The later scan reuses the pooled iterator the closed scan read.
+              val later = db.prefixScan("a".getBytes, reuseIterator = true)
+              assert(later.hasNext)
+              assert(tracking.iterators.size === 1)
+              assert(!closed.hasNext)
+              assert(later.map(toStr).toList === List("aa" -> "1", "ab" -> "2"))
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  test("a partially consumed reusable scan makes later scans use fresh iterators") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "1")
+        db.put("ab", "2")
+        db.put("ba", "3")
+        withScanTracking(db) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              val partial = db.prefixScan("a".getBytes, reuseIterator = true)
+              assert(toStr(partial.next()) === ("aa" -> "1"))
+              db.put("a0", "0")
+              // The pooled iterator is in use, so these scans read fresh iterators.
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("a0" -> "0", "aa" -> "1", "ab" -> "2"))
+              assert(db.prefixScan("b".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("ba" -> "3"))
+              assert(tracking.iterators.size === 3)
+              assert(tracking.closeCounts.toList === List(0, 1, 1))
+              // The partial scan is not moved by the others.
+              assert(partial.map(toStr).toList === List("ab" -> "2"))
+              // Once it is done, the pooled iterator is reused and sees the latest writes.
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).map(toStr).toList ===
+                List("a0" -> "0", "aa" -> "1", "ab" -> "2"))
+              assert(tracking.iterators.size === 3)
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+          assert(tracking.closeCounts.forall(_ == 1))
+          assert(tracking.readOptions.forall(!_.isOwningHandle))
+        }
+      }
+    }
+  }
+
+  gridTest("scan cleanup and native DB closure are serialized")(Seq(false, true)) { reuse =>
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        val closeStarted = new CountDownLatch(1)
+        val allowClose = new CountDownLatch(1)
+        withScanTracking(db, beforeIteratorClose = () => {
+          closeStarted.countDown()
+          assert(allowClose.await(30, TimeUnit.SECONDS))
+        }) { tracking =>
+          val context = TaskContext.empty()
+          TaskContext.withTaskContext(context) {
+            if (reuse) {
+              // An exhausted reusable scan leaves its pooled iterator open and idle.
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).toList.nonEmpty)
+            } else {
+              assert(db.prefixScan("a".getBytes).hasNext)
+            }
+          }
+          val cleanupResult = Promise[Unit]()
+          val dbCloseResult = Promise[Unit]()
+          val cleanupThread = new Thread("scan-cleanup") {
+            override def run(): Unit = {
+              cleanupResult.complete(Try(db.closeScanIterators(context)))
+            }
+          }
+          val dbCloseThread = new Thread("db-close") {
+            override def run(): Unit = {
+              dbCloseResult.complete(Try(db.close()))
+            }
+          }
+          cleanupThread.start()
+          try {
+            assert(closeStarted.await(10, TimeUnit.SECONDS))
+            dbCloseThread.start()
+            // Wait until the db close either went ahead or blocks on the scan cleanup.
+            eventually(timeout(10.seconds)) {
+              val threadInfo =
+                ManagementFactory.getThreadMXBean.getThreadInfo(dbCloseThread.threadId)
+              assert(tracking.nativeCloseCalls > 0 ||
+                Option(threadInfo).exists(_.getLockOwnerId == cleanupThread.threadId))
+            }
+            assert(tracking.nativeCloseCalls === 0)
+          } finally {
+            allowClose.countDown()
+            cleanupThread.join(10000)
+            if (dbCloseThread.getState != Thread.State.NEW) dbCloseThread.join(10000)
+            assert(!cleanupThread.isAlive)
+            assert(!dbCloseThread.isAlive)
+            context.markTaskCompleted(None)
+          }
+          ThreadUtils.awaitResult(cleanupResult.future, 10.seconds)
+          ThreadUtils.awaitResult(dbCloseResult.future, 10.seconds)
+          assert(tracking.nativeCloseCalls === 1)
+        }
+      }
+    }
+  }
+
+  gridTest("a scan close failure does not prevent DB closure")(Seq(false, true)) { reuse =>
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        withScanTracking(db, failFirstClose = true) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              assert(db.prefixScan("a".getBytes, reuseIterator = reuse).hasNext)
+            }
+            // RocksDB.close() catches and logs any exception, so call closeDB directly to check
+            // that it does not throw the scan close failure when ignoreException is true.
+            db.invokePrivate(PrivateMethod[Unit](Symbol("closeDB"))(true))
+            assert(tracking.closeCounts.toList === List(1))
+            assert(tracking.nativeCloseCalls === 1)
+            assert(tracking.readOptions.forall(!_.isOwningHandle))
+            assert(tracking.upperBounds.toList.flatten.forall(!ownsHandle(_)))
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  test("a failed native iterator close still releases its read options and upper bound") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        withScanTracking(db, failFirstClose = true) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            val scan = TaskContext.withTaskContext(context) {
+              db.prefixScan("a".getBytes)
+            }
+            assert(tracking.upperBounds.toList.flatten.map(ownsHandle) === List(true))
+            val error = intercept[IOException] {
+              scan.closeIfNeeded()
+            }
+            assert(error.getMessage === "scan close failure")
+            assert(tracking.readOptions.forall(!_.isOwningHandle))
+            assert(tracking.upperBounds.toList.flatten.map(ownsHandle) === List(false))
+          } finally {
+            context.markTaskCompleted(None)
+          }
+          assert(tracking.closeCounts.toList === List(1))
+        }
+      }
+    }
+  }
+
+  test("completed scans share one task completion listener") {
+    var completionListeners = 0
+    val taskContext = new TaskContextImpl(
+      0, 0, 0, 0, 0, 0, null, new Properties, null, cpuAmount = BigDecimal(1)) {
+      override def addTaskCompletionListener(listener: TaskCompletionListener): this.type = {
+        completionListeners += 1
+        super.addTaskCompletionListener(listener)
+      }
+    }
+
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        TaskContext.withTaskContext(taskContext) {
+          try {
+            (0 until 100).foreach { _ =>
+              assert(db.prefixScan("a".getBytes).toList.nonEmpty)
+              assert(db.rangeScan(Some("a".getBytes), Some("b".getBytes)).toList.nonEmpty)
+            }
+            assert(completionListeners == 1)
+          } finally {
+            taskContext.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  test("a task registers one scan cleanup listener across reloads and lease releases") {
+    var completionListeners = 0
+    val taskContext = new TaskContextImpl(
+      0, 0, 0, 0, 0, 0, null, new Properties, null, cpuAmount = BigDecimal(1)) {
+      override def addTaskCompletionListener(listener: TaskCompletionListener): this.type = {
+        completionListeners += 1
+        super.addTaskCompletionListener(listener)
+      }
+    }
+
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        db.commit()
+        TaskContext.withTaskContext(taskContext) {
+          try {
+            assert(db.prefixScan("a".getBytes).hasNext)
+            // Loading another version closes and reopens the db, closing the open scan.
+            db.load(0)
+            db.put("ab", "value")
+            assert(db.prefixScan("a".getBytes).hasNext)
+            // As before a store lease is released.
+            db.closeScanIterators(taskContext)
+            assert(db.rangeScan(None, None).hasNext)
+            assert(completionListeners == 1)
+          } finally {
+            taskContext.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("scan resources close exactly once")(
+    Seq("success", "failure", "cancellation")) { outcome =>
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        withScanTracking(db) { tracking =>
+          val taskContext = TaskContext.empty()
+          var released = false
+          taskContext.addTaskCompletionListener[Unit] { _ =>
+            assert(tracking.iterators.forall(!_.isOwningHandle))
+            assert(tracking.readOptions.forall(!_.isOwningHandle))
+            released = true
+          }
+          TaskContext.withTaskContext(taskContext) {
+            try {
+              assert(db.prefixScan("a".getBytes).map(toStr).toList == List("aa" -> "value"))
+              assert(db.rangeScan(None, None).map(toStr).toList == List("aa" -> "value"))
+              assert(db.prefixScan("missing".getBytes).isEmpty)
+              assert(db.rangeScan(Some("b".getBytes), None).isEmpty)
+              assert(tracking.iterators.forall(!_.isOwningHandle))
+              assert(tracking.readOptions.forall(!_.isOwningHandle))
+
+              val explicit = db.prefixScan("a".getBytes)
+              explicit.closeIfNeeded()
+              explicit.closeIfNeeded()
+              assert(!tracking.iterators.last.isOwningHandle)
+              assert(!tracking.readOptions.last.isOwningHandle)
+
+              assert(db.prefixScan("a".getBytes).hasNext)
+              assert(db.rangeScan(None, None).hasNext)
+              assert(tracking.iterators.count(_.isOwningHandle) == 2)
+              val error = if (outcome == "failure") {
+                val failure = new IOException("task failure")
+                taskContext.markTaskFailed(failure)
+                Some(failure)
+              } else {
+                None
+              }
+              if (outcome == "cancellation") {
+                taskContext.markInterrupted("task cancellation")
+              }
+              taskContext.markTaskCompleted(error)
+              assert(released)
+              assert(tracking.closeCounts.forall(_ == 1))
+            } finally {
+              taskContext.markTaskCompleted(None)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * A `BarrierTaskContext` and the `TaskContextImpl` it wraps, which the caller completes. As in
+   * a barrier task, `TaskContext.get()` is to return the former, while completion listeners are
+   * called with the latter.
+   */
+  private def newBarrierTaskContext(): (BarrierTaskContext, TaskContextImpl) = {
+    // Constructing a BarrierTaskContext looks up the driver's barrier coordinator, which the
+    // scheduler registers when the first barrier stage runs.
+    spark.sparkContext.parallelize(Seq(1), 1).barrier().mapPartitions(it => it).collect()
+    val inner = TaskContext.empty()
+    (new BarrierTaskContext(inner), inner)
+  }
+
+  test("a barrier task closes its open scans and stops being tracked when it completes") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        db.put("ab", "value")
+        withScanTracking(db) { tracking =>
+          val (barrierContext, taskContext) = newBarrierTaskContext()
+          try {
+            TaskContext.withTaskContext(barrierContext) {
+              assert(db.prefixScan("a".getBytes).hasNext)
+              assert(db.rangeScan(Some("a".getBytes), Some("b".getBytes)).hasNext)
+              // An exhausted reusable scan leaves its pooled iterator idle.
+              assert(db.prefixScan("a".getBytes, reuseIterator = true).toList.size === 2)
+            }
+            assert(db.numTrackedScans(barrierContext) === Some(2))
+            assert(db.numPooledScanIterators === 1)
+            taskContext.markTaskCompleted(None)
+            assert(db.numPooledScanIterators === 0)
+            assert(tracking.closeCounts.toList === List(1, 1, 1))
+            assert(tracking.readOptions.forall(!_.isOwningHandle))
+            assert(tracking.upperBounds.toList.flatten.forall(!ownsHandle(_)))
+            assert(db.numTrackedScans(barrierContext) === None)
+            assert(db.numTrackedScans(taskContext) === None)
+          } finally {
+            taskContext.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  test("scan cleanup is scoped to the owning task") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        withScanTracking(db) { tracking =>
+          val firstTask = TaskContext.empty()
+          val secondTask = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(firstTask) {
+              assert(db.prefixScan("a".getBytes).hasNext)
+            }
+            val secondScan = TaskContext.withTaskContext(secondTask) {
+              db.rangeScan(None, None)
+            }
+            firstTask.markTaskCompleted(None)
+            assert(!tracking.iterators.head.isOwningHandle)
+            assert(tracking.iterators.last.isOwningHandle)
+            assert(secondScan.map(toStr).toList == List("aa" -> "value"))
+            secondTask.markTaskCompleted(None)
+            assert(tracking.closeCounts.toList == List(1, 1))
+          } finally {
+            firstTask.markTaskCompleted(None)
+            secondTask.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  Seq("completes", "has its scans closed before it ends").foreach { howEnded =>
+    test(s"pooled iterators are scoped to their task when the first task $howEnded") {
+      withTempDir { dir =>
+        withDB(dir.getCanonicalPath) { db =>
+          db.put("aa", "1")
+          db.put("ab", "2")
+          db.put("ba", "3")
+          withScanTracking(db) { tracking =>
+            val firstTask = TaskContext.empty()
+            val secondTask = TaskContext.empty()
+            try {
+              TaskContext.withTaskContext(firstTask) {
+                // An exhausted scan leaves the first task's pooled iterator idle.
+                assert(db.prefixScan("b".getBytes, reuseIterator = true).map(toStr).toList ===
+                  List("ba" -> "3"))
+              }
+              // The second task's pooled iterator stays borrowed by a scan read halfway.
+              val borrowed = TaskContext.withTaskContext(secondTask) {
+                val scan = db.prefixScan("a".getBytes, reuseIterator = true)
+                assert(toStr(scan.next()) === ("aa" -> "1"))
+                scan
+              }
+              assert(db.numPooledScanIterators === 2)
+
+              if (howEnded == "completes") {
+                firstTask.markTaskCompleted(None)
+              } else {
+                db.closeScanIterators(firstTask)
+              }
+              assert(db.numPooledScanIterators === 1)
+              assert(tracking.closeCounts.toList === List(1, 0))
+              assert(tracking.iterators.last.isOwningHandle)
+              assert(borrowed.map(toStr).toList === List("ab" -> "2"))
+
+              secondTask.markTaskCompleted(None)
+              assert(db.numPooledScanIterators === 0)
+              assert(tracking.closeCounts.toList === List(1, 1))
+            } finally {
+              firstTask.markTaskCompleted(None)
+              secondTask.markTaskCompleted(None)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("scans registered after task completion are closed immediately") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        withScanTracking(db) { tracking =>
+          val taskContext = TaskContext.empty()
+          taskContext.markTaskCompleted(None)
+          TaskContext.withTaskContext(taskContext) {
+            db.prefixScan("a".getBytes)
+            db.rangeScan(None, None)
+          }
+          assert(tracking.iterators.forall(!_.isOwningHandle))
+          assert(tracking.readOptions.forall(!_.isOwningHandle))
+          assert(tracking.closeCounts.toList == List(1, 1))
+        }
+      }
+    }
+  }
+
+  test("scan cleanup continues after a native close failure") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        withScanTracking(db, failFirstClose = true) { tracking =>
+          val taskContext = TaskContext.empty()
+          TaskContext.withTaskContext(taskContext) {
+            try {
+              val prefix = db.prefixScan("a".getBytes)
+              val range = db.rangeScan(None, None)
+              val error = intercept[TaskCompletionListenerException] {
+                taskContext.markTaskCompleted(None)
+              }
+              assert(error.getMessage.contains("scan close failure"))
+              assert(tracking.iterators.forall(!_.isOwningHandle))
+              assert(tracking.readOptions.forall(!_.isOwningHandle))
+              assert(db.numTrackedScans(taskContext) === None)
+              prefix.closeIfNeeded()
+              range.closeIfNeeded()
+              assert(tracking.closeCounts.toList == List(1, 1))
+            } finally {
+              taskContext.markTaskCompleted(None)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * A provider for the lease tests, whose stores wait at most `lockAcquireTimeoutMs` to acquire
+   * a lease, so that with a short timeout an unreleased lease fails the next acquisition quickly.
+   */
+  private def newLeaseTestProvider(
+      dir: File,
+      lockAcquireTimeoutMs: Long = 120000L): RocksDBStateStoreProvider = {
+    val provider = new RocksDBStateStoreProvider()
+    val schema = new StructType().add("value", IntegerType)
+    val providerConf = new Configuration(hadoopConf)
+    providerConf.set(StreamExecution.RUN_ID_KEY, UUID.randomUUID().toString)
+    val storeConf = withSQLConf(
+        s"${RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX}.lockAcquireTimeoutMs" ->
+          lockAcquireTimeoutMs.toString) {
+      new StateStoreConf(SQLConf.get)
+    }
+    provider.init(
+      StateStoreId(dir.getCanonicalPath, 0, 0),
+      schema,
+      schema,
+      NoPrefixKeyStateEncoderSpec(schema),
+      useColumnFamilies = false,
+      storeConf = storeConf,
+      hadoopConf = providerConf,
+      stateSchemaProvider = None)
+    provider
+  }
+
+  /**
+   * In `taskContext`, commits version 1 with a scan run during that first lease, so that the
+   * task's scan cleanup listener is registered before the second lease's listener, then takes a
+   * second lease (version 1, uncommitted). Task completion listeners run in reverse order, so
+   * the second lease's listener is the first to see the task's open scans.
+   */
+  private def takeSecondLease(
+      provider: RocksDBStateStoreProvider,
+      taskContext: TaskContext): Unit = TaskContext.withTaskContext(taskContext) {
+    val projection = UnsafeProjection.create(new StructType().add("value", IntegerType))
+    val firstStore = provider.getStore(0)
+    firstStore.put(projection(InternalRow(1)).copy(), projection(InternalRow(2)))
+    assert(provider.rocksDB.prefixScan(Array.emptyByteArray).toList.nonEmpty)
+    firstStore.commit()
+    provider.getStore(1)
+  }
+
+  gridTest("scan cleanup precedes release of a later store lease")(
+      Seq("TaskContextImpl", "BarrierTaskContext")) { contextKind =>
+    withTempDir { dir =>
+      val provider = newLeaseTestProvider(dir)
+      // Listeners are added to `context` and called with `taskContext`, which is the same object
+      // unless `context` is a barrier task's context.
+      val (context, taskContext) = if (contextKind == "BarrierTaskContext") {
+        newBarrierTaskContext()
+      } else {
+        val impl = TaskContext.empty()
+        (impl, impl)
+      }
+      try {
+        takeSecondLease(provider, context)
+        // The lease listener aborts the uncommitted second lease, which rolls the db back to no
+        // loaded version: a scan closed before that still sees version 1 loaded.
+        var loadedVersionAtScanClose: Option[Long] = None
+        withScanTracking(provider.rocksDB, beforeIteratorClose = () => {
+          loadedVersionAtScanClose = Some(
+            provider.rocksDB.invokePrivate(PrivateMethod[Long](Symbol("loadedVersion"))()))
+        }) { tracking =>
+          try {
+            TaskContext.withTaskContext(context) {
+              assert(provider.rocksDB.rangeScan(None, None).hasNext)
+            }
+            taskContext.markTaskCompleted(None)
+            assert(tracking.closeCounts.toList == List(1))
+            assert(tracking.readOptions.forall(!_.isOwningHandle))
+            assert(loadedVersionAtScanClose === Some(1L))
+            assert(provider.rocksDB.numTrackedScans(context) === None)
+          } finally {
+            taskContext.markTaskCompleted(None)
+          }
+        }
+      } finally {
+        Utils.tryWithSafeFinally {
+          taskContext.markTaskCompleted(None)
+        } {
+          provider.close()
+        }
+      }
+    }
+  }
+
+  test("a scan close failure still releases the store lease") {
+    withTempDir { dir =>
+      val provider = newLeaseTestProvider(dir, lockAcquireTimeoutMs = 5000L)
+      val taskContext = TaskContext.empty()
+      try {
+        takeSecondLease(provider, taskContext)
+        withScanTracking(provider.rocksDB, failFirstClose = true) { tracking =>
+          try {
+            TaskContext.withTaskContext(taskContext) {
+              assert(provider.rocksDB.rangeScan(None, None).hasNext)
+            }
+            val error = intercept[TaskCompletionListenerException] {
+              taskContext.markTaskCompleted(None)
+            }
+            assert(error.getMessage.contains("scan close failure"))
+            assert(tracking.closeCounts.toList == List(1))
+          } finally {
+            taskContext.markTaskCompleted(None)
+          }
+        }
+        // The lease was released: another task gets the store at once.
+        val nextTask = TaskContext.empty()
+        try {
+          TaskContext.withTaskContext(nextTask) {
+            provider.getStore(1).abort()
+          }
+        } finally {
+          nextTask.markTaskCompleted(None)
+        }
+      } finally {
+        Utils.tryWithSafeFinally {
+          taskContext.markTaskCompleted(None)
+        } {
+          provider.close()
+        }
+      }
+    }
+  }
+
+  test("a scan close failure fails a load after the native DB is closed") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        db.commit()
+        withScanTracking(db, failFirstClose = true) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              assert(db.prefixScan("a".getBytes).hasNext)
+            }
+            // Loading another version closes the db with ignoreException = false.
+            val error = intercept[IOException] {
+              db.load(0)
+            }
+            assert(error.getMessage === "scan close failure")
+            assert(tracking.closeCounts.toList === List(1))
+            assert(tracking.nativeCloseCalls === 1)
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  test("the first scan close failure is thrown with the later ones suppressed") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        withScanTracking(db, failingCloses = Set(0, 1, 2)) { tracking =>
+          val context = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(context) {
+              (0 until 3).foreach(_ => assert(db.prefixScan("a".getBytes).hasNext))
+            }
+            val error = intercept[IOException] {
+              db.closeScanIterators(context)
+            }
+            assert(error.getSuppressed.length === 2)
+            assert((error +: error.getSuppressed.toSeq).map(_.getMessage).toSet ===
+              Set("scan close failure", "scan close failure 1", "scan close failure 2"))
+            assert(tracking.closeCounts.toList === List(1, 1, 1))
+            assert(tracking.readOptions.forall(!_.isOwningHandle))
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  test("many scans in a task leave no native iterators open") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("aa", "value")
+        db.put("ab", "value")
+        withScanTracking(db) { tracking =>
+          val taskContext = TaskContext.empty()
+          try {
+            TaskContext.withTaskContext(taskContext) {
+              val openScans = (0 until 1000).flatMap { i =>
+                if (i % 2 == 0) {
+                  assert(db.prefixScan("a".getBytes).toList.size === 2)
+                  None
+                } else {
+                  val scan = db.rangeScan(Some("a".getBytes), Some("b".getBytes))
+                  assert(scan.hasNext)
+                  Some(scan)
+                }
+              }
+              // Exhausted scans are closed at once; partially consumed ones stay open. Only the
+              // open ones stay tracked.
+              assert(tracking.iterators.count(_.isOwningHandle) === 500)
+              assert(db.numTrackedScans(taskContext) === Some(500))
+              openScans.take(100).foreach(_.closeIfNeeded())
+              assert(tracking.iterators.count(_.isOwningHandle) === 400)
+              assert(db.numTrackedScans(taskContext) === Some(400))
+            }
+            taskContext.markTaskCompleted(None)
+            assert(db.numTrackedScans(taskContext) === None)
+            assert(tracking.iterators.size === 1000)
+            assert(tracking.closeCounts.forall(_ == 1))
+            assert(tracking.readOptions.forall(!_.isOwningHandle))
+          } finally {
+            taskContext.markTaskCompleted(None)
+          }
+        }
+      }
+    }
   }
 
   testWithColumnFamilies(

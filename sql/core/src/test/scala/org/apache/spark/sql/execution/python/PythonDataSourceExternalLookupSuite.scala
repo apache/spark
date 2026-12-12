@@ -199,6 +199,63 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
     }
   }
 
+  test("a lookup-only Python data source on the left side of a stream-static join fails") {
+    assume(shouldTestPandasUDFs)
+    registerLookupSource(lookupSourceScript(batchReader = None))
+    withExternalLookup() {
+      val lookup = lookupTable()
+      val stream = MemoryStream[Long](1)(Encoders.scalaLong, spark.sqlContext).toDF()
+      checkError(
+        exception = intercept[AnalysisException] {
+          lookup.join(stream, lookup("id") === stream("value"))
+        },
+        condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.LOOKUP_TABLE_ON_LEFT",
+        parameters = Map("relation" -> quotedName))
+    }
+  }
+
+  test("a command that reads a lookup-only Python data source outside a lookup join fails " +
+      "before it writes") {
+    assume(shouldTestPandasUDFs)
+    registerLookupSource(lookupSourceScript(batchReader = None))
+    withExternalLookup() {
+      withTable("target") {
+        sql("CREATE TABLE target (id BIGINT, tier INT, name STRING) USING parquet")
+        sql("INSERT INTO target VALUES (7, 0, 'kept')")
+        withTempView("lookup_view") {
+          lookupTable().createOrReplaceTempView("lookup_view")
+          // Both overwrite the target in static mode, which deletes its files before the
+          // query runs.
+          Seq(
+            () => lookupTable().write.mode("overwrite").insertInto("target"),
+            () => sql("INSERT OVERWRITE TABLE target SELECT * FROM lookup_view")).foreach {
+            command =>
+              checkError(
+                exception = intercept[AnalysisException](command()),
+                condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+                parameters = Map("tableName" -> quotedName, "operation" -> "batch scan"))
+              checkAnswer(spark.table("target"), Row(7L, 0, "kept"))
+          }
+        }
+      }
+    }
+  }
+
+  test("a static Python data source keeps the lookup support of its class") {
+    assume(shouldTestPandasUDFs)
+    val manager = spark.sessionState.dataSourceManager
+    val lookupOnly = manager.lookupDataSource(staticLookupOnlySourceName)
+    assert(lookupOnly.implementsLookupReader && !lookupOnly.implementsReader)
+    val plain = manager.lookupDataSource(staticSourceName)
+    assert(!plain.implementsLookupReader && plain.implementsReader)
+    withExternalLookup() {
+      val lookup = spark.read.format(staticLookupOnlySourceName).load()
+      assert(lookup.queryExecution.analyzed.isInstanceOf[ExternalLookupRelation])
+      assert(table(lookup).capabilities().asScala ===
+        Set(EXTERNAL_LOOKUP, BATCH_WRITE, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE))
+    }
+  }
+
   test("Python data sources keep their capabilities when external lookups are disabled") {
     assume(shouldTestPandasUDFs)
     registerLookupSource(lookupSourceScript(batchReader = None))
