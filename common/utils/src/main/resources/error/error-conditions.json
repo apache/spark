@@ -3323,6 +3323,12 @@
     ],
     "sqlState" : "42704"
   },
+  "FILE_FORMAT_STREAMING_TABLE_WITH_MULTIPLE_FLOWS" : {
+    "message" : [
+      "The streaming table <tableName> is stored in the file format <format> and has multiple flows writing to it: <flows>. Streaming writes to a file-format table keep a single commit log per table, so these flows would skip each other's batches and lose rows. Combine the flows into one flow with UNION ALL, or store the table through an external connector that supports streaming writes."
+    ],
+    "sqlState" : "0A000"
+  },
   "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY" : {
     "message" : [
       "The FILE type cannot be a map key in the return type of <routineName>. Use FILE only as a map value, array element, or struct field."

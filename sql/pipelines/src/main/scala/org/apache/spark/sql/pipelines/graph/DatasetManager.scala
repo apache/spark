@@ -30,14 +30,20 @@ import org.apache.spark.sql.connector.catalog.{
   CatalogV2Util,
   Identifier,
   SupportsRowLevelOperations,
+  SupportsWrite,
   Table => V2Table,
+  TableCapability,
   TableCatalog,
   TableChange,
-  TableInfo
+  TableInfo,
+  V1Table,
+  V2TableWithV1Fallback
 }
 import org.apache.spark.sql.connector.catalog.CatalogV2Util.v2ColumnsToStructType
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, Transform}
-import org.apache.spark.sql.execution.command.CreateViewCommand
+import org.apache.spark.sql.execution.command.{CreateViewCommand, DDLUtils}
+import org.apache.spark.sql.execution.datasources.{DataSource, FileFormat}
+import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.pipelines.graph.QueryOrigin.ExceptionHelpers
 import org.apache.spark.sql.pipelines.util.{
   PipelinesCatalogUtils,
@@ -352,6 +358,12 @@ object DatasetManager extends Logging {
       }
     }
 
+    val flows = resolvedDataflowGraph.flowsTo(table.identifier)
+    // Runs before the existing table is truncated or evolved, so a rejected run leaves it as is.
+    existingTableOpt.foreach { existingTable =>
+      requireSingleFlowForFileFormatTable(table, flows, existingTable, context.spark)
+    }
+
     // A streaming table on a non-full-refresh run is maintained incrementally: its existing data is
     // preserved and its schema is merged with (not replaced by) the schema computed in this run.
     // Every other case (materialized views, and any full refresh) is recomputed from scratch:
@@ -429,6 +441,10 @@ object DatasetManager extends Logging {
     }
 
     val catalogTableEntity = catalog.loadTable(identifier)
+    // A new table's provider is known only once it is created. Failing here leaves an empty table.
+    if (existingTableOpt.isEmpty) {
+      requireSingleFlowForFileFormatTable(table, flows, catalogTableEntity, context.spark)
+    }
     val tableWithMaterializationMetadata =
       table.copy(
         normalizedPath =
@@ -463,6 +479,58 @@ object DatasetManager extends Logging {
             .getOrElse("<unknown>")
         )
       )
+    }
+  }
+
+  /**
+   * Rejects a table that more than one flow writes to when streaming writes to it go through the
+   * file stream sink, that is when the table is stored in a file format such as parquet (the
+   * default). Each flow runs its own streaming query, and the file stream sink records committed
+   * batches in a single `_spark_metadata` log in the table directory, keyed by batch id. Flows
+   * sharing that log would skip each other's batches as already committed, so their rows would be
+   * lost without an error. Tables written through a connector that supports streaming writes are
+   * not affected.
+   *
+   * The check needs the provider of the table as stored in the catalog, so a dry run, which does
+   * not materialize tables, does not detect this case.
+   *
+   * @param table The graph table being materialized.
+   * @param flows The flows that write to `table`.
+   * @param catalogTableEntity The table as stored in the catalog.
+   * @param spark The session used to resolve the table's provider.
+   */
+  private def requireSingleFlowForFileFormatTable(
+      table: Table,
+      flows: Seq[Flow],
+      catalogTableEntity: V2Table,
+      spark: SparkSession): Unit = {
+    if (flows.size > 1) {
+      // Mirrors how `DataStreamWriter.toTable` picks its sink: a catalog table that supports
+      // streaming writes is written through its connector, other tables fall back to the
+      // V1 path, which writes a file-based provider through the file stream sink.
+      import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
+      val v1TableOpt = catalogTableEntity match {
+        case t: SupportsWrite if t.supports(TableCapability.STREAMING_WRITE) => None
+        case t: V1Table => Some(t.v1Table)
+        case t: V2TableWithV1Fallback => Some(t.v1Table)
+        case _ => None
+      }
+      val fileFormatOpt = v1TableOpt.filter(DDLUtils.isDatasourceTable).flatMap(_.provider)
+        .filter { provider =>
+          val cls = DataSource.lookupDataSource(provider, spark.sessionState.conf)
+          classOf[FileFormat].isAssignableFrom(cls) ||
+            classOf[FileDataSourceV2].isAssignableFrom(cls)
+        }
+      fileFormatOpt.foreach { format =>
+        throw new AnalysisException(
+          errorClass = "FILE_FORMAT_STREAMING_TABLE_WITH_MULTIPLE_FLOWS",
+          messageParameters = Map(
+            "tableName" -> table.identifier.quotedString,
+            "format" -> format,
+            "flows" -> flows.map(_.identifier.quotedString).sorted.mkString(", ")
+          )
+        )
+      }
     }
   }
 
