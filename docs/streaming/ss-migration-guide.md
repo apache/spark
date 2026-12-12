@@ -72,13 +72,17 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     condition does not bound. One join over a union evicts every union input by the first input's
     watermarked column. For example, with the first input's watermark on `t1`, a later input's
     watermark on `t2`, and a condition that bounds `t2`, it can lose matches of the later input.
-    A new query keeps one join over the union when one join per input would evict an input by
-    another column that the condition does not bound, or when an input has more than one
-    watermarked column. This does not apply with
-    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`. A restarted query keeps the plan that
-    its checkpoint recorded, but as for checkpoints written by earlier Spark versions, enabling
-    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` on a later run can change the number
-    of joins of a query that has one join per union input.
+    The choice covers all stream-stream left semi joins over a streaming union in the query at
+    once. A new query keeps one join over every such union when, for any of them, one join per
+    input would evict an input by another column that the condition does not bound or stop
+    evicting an input that one join over the union evicts correctly, when an input has more than
+    one watermarked column, when the join's equality keys have a watermark, or when Spark cannot
+    analyze the query plan for this choice. With
+    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, a new query always keeps one left semi
+    join over the union. A restarted query keeps the plan that its checkpoint recorded, but as for
+    checkpoints written by earlier Spark versions, enabling
+    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` on a later run can change the number of
+    joins of a query that has one join per union input.
   - Queries restarted from checkpoints written by earlier Spark versions keep their previous
     behavior, including the cases above in which the number of joins can change, and
     `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get

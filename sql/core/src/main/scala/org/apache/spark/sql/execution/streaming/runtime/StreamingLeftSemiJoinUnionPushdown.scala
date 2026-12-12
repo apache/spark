@@ -66,7 +66,8 @@ private[runtime] object StreamingLeftSemiJoinUnionPushdown {
     val otherInput = AttributeSet(join.right.output)
 
     // Maps the join's left columns, and the columns of the union once it is reached, to the
-    // expressions over the output of the plan that a pushed-down join would read.
+    // columns of the output of the plan that a pushed-down join would read. The walk only passes
+    // projections that rename columns, so they map to attributes or literals.
     type Columns = Map[ExprId, Expression]
     def substitute(columns: Columns, from: Seq[Attribute], to: Seq[Expression]): Columns = {
       val replacement = from.map(_.exprId).zip(to).toMap
@@ -75,6 +76,13 @@ private[runtime] object StreamingLeftSemiJoinUnionPushdown {
           case a: Attribute if replacement.contains(a.exprId) => replacement(a.exprId)
         }
       }
+    }
+    // PushDownLeftSemiAntiJoin pushes a left semi join with a condition below a projection only
+    // when every alias in it is an attribute or a literal. A join over an input stays above any
+    // other projection, and evicts that input at the projection's output.
+    def renames(project: Project): Boolean = project.projectList.forall {
+      case alias @ Alias(child, _) => alias.deterministic && child.children.isEmpty
+      case other => other.deterministic
     }
     def throughProject(columns: Columns, project: Project): Columns =
       substitute(columns, project.output, project.projectList.map {
@@ -88,16 +96,17 @@ private[runtime] object StreamingLeftSemiJoinUnionPushdown {
       case _ => false
     }
 
-    // Follows `plan` through the operators that the join is pushed through, calling `atUnion` at
-    // a streaming union and `atOther` at any other operator.
+    // Follows `plan` through the operators that the join is pushed through on its way to a
+    // streaming union, calling `atUnion` at such a union and `atOther` at any other operator.
     def follow[T](plan: LogicalPlan, columns: Columns, seen: Set[Long])(
         atUnion: (Union, Columns, Set[Long]) => T,
         atOther: (LogicalPlan, Columns, Set[Long]) => T,
         unknown: => T): T = plan match {
       case u: Union if u.isStreaming => atUnion(u, columns, seen)
-      case p: Project if p.projectList.forall(_.deterministic) =>
+      case p: Project if renames(p) =>
         follow(p.child, throughProject(columns, p), seen)(atUnion, atOther, unknown)
-      case f: Filter => follow(f.child, columns, seen)(atUnion, atOther, unknown)
+      case f: Filter if f.condition.deterministic =>
+        follow(f.child, columns, seen)(atUnion, atOther, unknown)
       case s: SubqueryAlias => follow(s.child, columns, seen)(atUnion, atOther, unknown)
       case v: View => follow(v.child, columns, seen)(atUnion, atOther, unknown)
       case r: CTERelationRef => cteDefinitions.get(r.cteId) match {
@@ -202,7 +211,9 @@ private[runtime] object StreamingLeftSemiJoinUnionPushdown {
           case _ => Worse
         }
       },
-      // The join is not pushed through this operator, so the conf does not change it.
+      // When a streaming union lies below this operator, the join may be pushed through the
+      // operator to that union, which this does not compare, so it counts as worse; otherwise the
+      // conf has nothing to push here.
       atOther = (other, _, seen) => if (readsStreamingUnion(other, seen)) Worse else Same,
       unknown = Worse)
   }

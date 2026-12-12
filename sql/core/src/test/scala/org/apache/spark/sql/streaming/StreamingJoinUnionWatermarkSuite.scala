@@ -20,7 +20,7 @@ package org.apache.spark.sql.streaming
 import java.io.File
 import java.nio.file.Files
 
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions._
@@ -414,6 +414,187 @@ class StreamingJoinUnionWatermarkSuite extends StreamTest {
             recordsCanPush(checkpoint, value = false))
         }
       }
+    }
+  }
+
+  // Each input computes expiry = t2 + 100 seconds after its watermark. A join over an input reads
+  // that projection's output, so one join per input would evict b by its watermarked t2 at the
+  // cutoff solved for expiry, losing b's row (t1 = 300, t2 = 150) at the watermark 200. One join
+  // over the union evicts b by a's t1 and keeps it, so the query keeps one join.
+  test("a left semi join over a union whose inputs compute the bounded column keeps one join " +
+      "and its matches") {
+    withNoDataBatchesOff {
+      withTempDir { checkpoint =>
+        val events = MemoryStream[(Int, Int, Long, Long)]
+        def withExpiry(df: DataFrame): DataFrame =
+          df.withColumn("expiry", $"t2" + expr("INTERVAL 100 SECONDS"))
+        val a = withExpiry(side(events, 0).withWatermark("t1", "0 seconds"))
+        val b = withExpiry(side(events, 1).withWatermark("t2", "0 seconds"))
+        val right =
+          side(events, 2).select($"k".as("rk"), $"t1".as("rt")).withWatermark("rt", "0 seconds")
+        val joined = a.union(b).join(right, expr("k = rk AND rt < expiry"), "left_semi")
+          .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(events, (0, 8, 200L, 200L), (1, 1, 300L, 150L), (2, 9, 200L, 0L)),
+          CheckNewAnswer(),
+          AddData(events, (0, 6, 210L, 210L), (1, 2, 210L, 500L), (2, 10, 210L, 0L)),
+          CheckNewAnswer(),
+          // The watermark is 210 here, and was 150 in the micro-batch before.
+          AddData(events, (2, 1, 220L, 0L)),
+          CheckNewAnswer((1, 300L, 150L)),
+          joins(1),
+          recordsCanPush(checkpoint, value = false))
+      }
+    }
+  }
+
+  // The reproducer's events, with the watermark passing b's t1 before the right row arrives, for
+  // a query whose output is (k, t1, t2) or (k, t1).
+  private def keepsReproducersMatch(
+      joined: DataFrame,
+      events: MemoryStream[(Int, Int, Long, Long)],
+      checkpoint: File,
+      joinCount: Int,
+      matchRow: Product,
+      extraInputs: Seq[Int] = Nil): Unit = {
+    def fed(rows: (Int, Int, Long, Long)*)(time: Long): Seq[(Int, Int, Long, Long)] =
+      rows ++ extraInputs.map(i => (i, 5, time, time))
+    testStream(joined)(
+      StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+      AddData(events, fed((0, 8, 200L, 200L), (1, 1, 150L, 400L), (2, 9, 200L, 0L))(200L): _*),
+      CheckNewAnswer(),
+      AddData(events, fed((0, 6, 210L, 210L), (1, 2, 210L, 500L), (2, 10, 210L, 0L))(210L): _*),
+      CheckNewAnswer(),
+      AddData(events, (2, 1, 350L, 0L)),
+      CheckNewAnswer(Row.fromTuple(matchRow)),
+      joins(joinCount),
+      recordsCanPush(checkpoint, value = joinCount > 1))
+  }
+
+  private def rightSide(events: MemoryStream[(Int, Int, Long, Long)]): DataFrame =
+    side(events, 2).select($"k".as("rk"), $"t1".as("rt")).withWatermark("rt", "0 seconds")
+
+  // The join is pushed through a filter and a projection that renames columns to the union.
+  Seq(
+    ("a filter", (u: DataFrame) => u.where($"k" > 0), "t2", "t2"),
+    ("a renaming projection", (u: DataFrame) => u.withColumnRenamed("t2", "bound"), "bound",
+      "bound")
+  ).foreach { case (between, above, bound, t2) =>
+    test(s"a left semi join over such a union behind $between keeps the later input's matches") {
+      withNoDataBatchesOff {
+        withTempDir { checkpoint =>
+          val events = MemoryStream[(Int, Int, Long, Long)]
+          val union = side(events, 0).withWatermark("t1", "0 seconds")
+            .union(side(events, 1).withWatermark("t2", "0 seconds"))
+          val joined = above(union)
+            .join(rightSide(events), expr(s"k = rk AND rt < $bound"), "left_semi")
+            .select($"k", $"t1".cast("long"), col(t2).cast("long"))
+          keepsReproducersMatch(joined, events, checkpoint, 2, (1, 150L, 400L))
+        }
+      }
+    }
+  }
+
+  // A join over an input reads the projection that computes x, whose output keeps the input's
+  // watermarked column, so one join per input still evicts b by t2.
+  test("a left semi join over a union whose inputs compute a column from the key keeps the " +
+      "later input's matches") {
+    withNoDataBatchesOff {
+      withTempDir { checkpoint =>
+        val events = MemoryStream[(Int, Int, Long, Long)]
+        val joined = side(events, 0).withWatermark("t1", "0 seconds").withColumn("x", $"k" * 2)
+          .union(side(events, 1).withWatermark("t2", "0 seconds").withColumn("x", $"k" * 2))
+          .join(rightSide(events), expr("k = rk AND rt < t2"), "left_semi")
+          .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+        keepsReproducersMatch(joined, events, checkpoint, 2, (1, 150L, 400L))
+      }
+    }
+  }
+
+  // The decision does not follow a projection that computes a column above the union, which the
+  // optimizer can copy onto each input, so the query keeps one join over the union.
+  test("a left semi join over a union below a projection that computes a column keeps one join") {
+    withNoDataBatchesOff {
+      withTempDir { checkpoint =>
+        val events = MemoryStream[(Int, Int, Long, Long)]
+        val joined = side(events, 0).withWatermark("t1", "0 seconds")
+          .union(side(events, 1).withWatermark("t2", "0 seconds"))
+          .withColumn("x", $"k" * 2)
+          .join(rightSide(events), expr("k = rk AND rt < t2"), "left_semi")
+          .select($"k", $"x")
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(events, (0, 8, 200L, 200L), (1, 3, 300L, 300L), (2, 3, 250L, 0L)),
+          CheckNewAnswer((3, 6)),
+          joins(1),
+          recordsCanPush(checkpoint, value = false))
+      }
+    }
+  }
+
+  // Both plans evict c and d by t1, which the second condition bounds, so that join compares the
+  // same and the reproducer's join still gets one join per input.
+  test("a left semi join that gets one join per input keeps it beside a join that both plans " +
+      "evict alike") {
+    withNoDataBatchesOff {
+      withTempDir { checkpoint =>
+        val events = MemoryStream[(Int, Int, Long, Long)]
+        val right = rightSide(events)
+        val first = side(events, 0).withWatermark("t1", "0 seconds")
+          .union(side(events, 1).withWatermark("t2", "0 seconds"))
+          .join(right, expr("k = rk AND rt < t2"), "left_semi")
+        val second = side(events, 3).withWatermark("t1", "0 seconds")
+          .union(side(events, 4).withWatermark("t1", "0 seconds"))
+          .join(right, expr("k = rk AND rt < t1"), "left_semi")
+        val joined = first.union(second).select($"k", $"t1".cast("long"))
+        keepsReproducersMatch(joined, events, checkpoint, 4, (1, 150L), extraInputs = Seq(3, 4))
+      }
+    }
+  }
+
+  // The middle input's projection outputs its watermarked t1 also as t2 and computes x, and a
+  // join over it reads that projection: one join per input would fail it with
+  // MULTIPLE_EVENT_TIME_COLUMNS, so the query keeps one join over the union.
+  test("a left semi join over a union whose input outputs its event time twice keeps one join") {
+    withNoDataBatchesOff {
+      withTempDir { checkpoint =>
+        val events = MemoryStream[(Int, Int, Long, Long)]
+        val a = side(events, 0).withWatermark("t1", "0 seconds").withColumn("x", $"k" * 2)
+        val twice = side(events, 3).withWatermark("t1", "0 seconds")
+          .select($"k", $"t1", $"t1".as("t2"), ($"k" * 2).as("x"))
+        val c = side(events, 1).withWatermark("t2", "0 seconds").withColumn("x", $"k" * 2)
+        val joined = a.union(twice).union(c)
+          .join(rightSide(events), expr("k = rk AND rt < t2"), "left_semi")
+          .select($"t1".cast("long"), $"x")
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(events, (0, 8, 200L, 200L), (3, 7, 200L, 200L), (2, 9, 200L, 0L)),
+          CheckNewAnswer(),
+          AddData(events, (0, 3, 300L, 300L), (2, 3, 250L, 0L)),
+          CheckNewAnswer((300L, 6)),
+          joins(1),
+          recordsCanPush(checkpoint, value = false))
+      }
+    }
+  }
+
+  // The decision stops at the first projection that computes a column, so its cost does not
+  // grow with what the projections compute: each rewrite reads s three times.
+  test("a left semi join after a long chain of projections that each read a column several " +
+      "times starts") {
+    withNoDataBatchesOff {
+      val events = MemoryStream[(Int, Int, Long, Long)]
+      val chained = (1 to 30).foldLeft(
+          side(events, 0).withWatermark("t1", "0 seconds").withColumn("s", $"k")) { (df, i) =>
+        df.withColumn("s", when($"s" > i, $"s" - i).otherwise($"s" + i))
+      }
+      val joined = chained.join(rightSide(events), expr("k = rk AND rt < t1"), "left_semi")
+        .select($"k", $"t1".cast("long"))
+      testStream(joined)(
+        AddData(events, (0, 3, 300L, 300L), (2, 3, 250L, 0L)),
+        CheckNewAnswer((3, 300L)),
+        joins(1))
     }
   }
 }
