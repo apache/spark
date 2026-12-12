@@ -19,6 +19,7 @@ package org.apache.spark.sql
 
 import java.time.{Instant, LocalDate, LocalDateTime, ZoneId}
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.analysis.{BindParameters, CTESubstitution, ExpressionWithUnresolvedIdentifier, NameParameterizedQuery, PlanWithUnresolvedIdentifier, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.Literal
@@ -2196,6 +2197,23 @@ class ParametersSuite extends SharedSparkSession {
   // =============================================================================
   // POSITION MAPPING TESTS
   // =============================================================================
+
+  test("position mapping - disabled timestamp type after a parameter") {
+    withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false",
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+      val target = "TIMESTAMP_NTZ(9)"
+      val sqlText = s"SELECT :value, CAST(NULL AS $target)"
+      val start = sqlText.indexOf(target)
+      checkError(
+        exception = intercept[SparkException](spark.sql(sqlText, Map("value" -> 1))),
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "Nanosecond-precision timestamp types",
+          "configKey" -> "spark.sql.timestampNanosTypes.enabled",
+          "configValue" -> "true"),
+        context = ExpectedContext(target, start, start + target.length - 1))
+    }
+  }
 
   test("position mapping - parse error with named parameter") {
     checkParameterError[AnalysisException](

@@ -21,12 +21,13 @@ import java.util.Locale
 import scala.jdk.CollectionConverters._
 
 import org.antlr.v4.runtime.{ParserRuleContext, Token}
-import org.antlr.v4.runtime.tree.ParseTree
+import org.antlr.v4.runtime.tree.{ParseTree, Trees}
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
+import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.util.CollationFactory
-import org.apache.spark.sql.catalyst.util.SparkParserUtils.{string, withOrigin}
+import org.apache.spark.sql.catalyst.util.SparkParserUtils.{command, position, string, withOrigin}
 import org.apache.spark.sql.connector.catalog.IdentityColumnSpec
 import org.apache.spark.sql.errors.{DataTypeErrors, DataTypeErrorsBase, QueryParsingErrors}
 import org.apache.spark.sql.internal.SqlApiConf
@@ -355,13 +356,13 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
           if (currentCtx.precision == null) {
             TimestampType
           } else {
-            parseTimestampLtzNanosPrecision(currentCtx.precision.getText)
+            parseTimestampLtzNanosPrecision(currentCtx)
           }
         case TIMESTAMP if currentCtx.withoutTimeZone() != null =>
           if (currentCtx.precision == null) {
             TimestampNTZType
           } else {
-            parseTimestampNtzNanosPrecision(currentCtx.precision.getText)
+            parseTimestampNtzNanosPrecision(currentCtx)
           }
         case TIMESTAMP =>
           if (currentCtx.precision == null) {
@@ -369,9 +370,9 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
           } else {
             SqlApiConf.get.timestampType match {
               case TimestampType =>
-                parseTimestampLtzNanosPrecision(currentCtx.precision.getText)
+                parseTimestampLtzNanosPrecision(currentCtx)
               case TimestampNTZType =>
-                parseTimestampNtzNanosPrecision(currentCtx.precision.getText)
+                parseTimestampNtzNanosPrecision(currentCtx)
               case other =>
                 throw SparkException.internalError(s"Unexpected default timestamp type: $other")
             }
@@ -380,13 +381,13 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
           if (currentCtx.precision == null) {
             TimestampType
           } else {
-            parseTimestampLtzNanosPrecision(currentCtx.precision.getText)
+            parseTimestampLtzNanosPrecision(currentCtx)
           }
         case TIMESTAMP_NTZ =>
           if (currentCtx.precision == null) {
             TimestampNTZType
           } else {
-            parseTimestampNtzNanosPrecision(currentCtx.precision.getText)
+            parseTimestampNtzNanosPrecision(currentCtx)
           }
         case TIME =>
           val precision = if (currentCtx.precision == null) {
@@ -532,7 +533,22 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
     }
   }
 
-  private def parseTimestampLtzNanosPrecision(precision: String): DataType = {
+  private def checkParsedTimestampNanosType(ctx: NonTrivialPrimitiveTypeContext): Unit = {
+    if (!SqlApiConf.get.timestampNanosTypesEnabled) {
+      val origin = Trees.getAncestors(ctx).asScala.headOption match {
+        case Some(_: SingleDataTypeContext) | Some(_: SingleTableSchemaContext) =>
+          position(ctx.start).copy(
+            startIndex = Some(ctx.start.getStartIndex),
+            stopIndex = Some(ctx.stop.getStopIndex),
+            sqlText = Some(command(ctx)))
+        case _ => CurrentOrigin.get
+      }
+      throw DataTypeErrors.timestampNanosTypesNotEnabledError(origin)
+    }
+  }
+
+  private def parseTimestampLtzNanosPrecision(ctx: NonTrivialPrimitiveTypeContext): DataType = {
+    val precision = ctx.precision.getText
     val p =
       try precision.toInt
       catch {
@@ -547,11 +563,12 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
     if (p < TimestampLTZNanosType.MIN_PRECISION || p > TimestampLTZNanosType.MAX_PRECISION) {
       throw DataTypeErrors.invalidTimestampPrecisionError(precision, "TIMESTAMP_LTZ")
     }
-    DataTypeErrors.checkTimestampNanosTypesEnabled()
+    checkParsedTimestampNanosType(ctx)
     TimestampLTZNanosType(p)
   }
 
-  private def parseTimestampNtzNanosPrecision(precision: String): DataType = {
+  private def parseTimestampNtzNanosPrecision(ctx: NonTrivialPrimitiveTypeContext): DataType = {
+    val precision = ctx.precision.getText
     val p =
       try precision.toInt
       catch {
@@ -566,7 +583,7 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
     if (p < TimestampNTZNanosType.MIN_PRECISION || p > TimestampNTZNanosType.MAX_PRECISION) {
       throw DataTypeErrors.invalidTimestampPrecisionError(precision, "TIMESTAMP_NTZ")
     }
-    DataTypeErrors.checkTimestampNanosTypesEnabled()
+    checkParsedTimestampNanosType(ctx)
     TimestampNTZNanosType(p)
   }
 

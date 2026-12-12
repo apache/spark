@@ -122,15 +122,36 @@ class DDLParserSuite extends AnalysisTest {
     }
     // With the preview flag off, a nanos column type is rejected.
     withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
-      checkError(
-        exception = intercept[SparkException] {
-          parsePlan("CREATE TABLE t (c TIMESTAMP_NTZ(9)) USING parquet")
-        },
-        condition = "FEATURE_NOT_ENABLED",
-        parameters = Map(
-          "featureName" -> "Nanosecond-precision timestamp types",
-          "configKey" -> "spark.sql.timestampNanosTypes.enabled",
-          "configValue" -> "true"))
+      Seq("TIMESTAMP_LTZ(9)", "TIMESTAMP_NTZ(9)").foreach { target =>
+        val sql = s"CREATE TABLE t (c ARRAY<$target>) USING parquet"
+        val start = sql.indexOf(target)
+        checkError(
+          exception = intercept[SparkException](parsePlan(sql)),
+          condition = "FEATURE_NOT_ENABLED",
+          parameters = Map(
+            "featureName" -> "Nanosecond-precision timestamp types",
+            "configKey" -> "spark.sql.timestampNanosTypes.enabled",
+            "configValue" -> "true"),
+          context = ExpectedContext(target, start, start + target.length - 1))
+      }
+    }
+  }
+
+  test("ADD and REPLACE COLUMNS identify the declaration with the disabled TIME type") {
+    withSQLConf(SQLConf.TIME_TYPE_ENABLED.key -> "false") {
+      for {
+        operation <- Seq("ADD", "REPLACE")
+        badColumn <- Seq("bad TIME", "bad ARRAY<TIME>")
+        columns <- Seq(s"a INT, $badColumn, z INT", s"$badColumn, a INT, z INT")
+      } {
+        val sql = s"ALTER TABLE t $operation COLUMNS ($columns)"
+        val start = sql.indexOf(badColumn)
+        checkError(
+          exception = intercept[ParseException](parsePlan(sql)),
+          condition = "UNSUPPORTED_TIME_TYPE",
+          sqlState = "0A000",
+          context = ExpectedContext(badColumn, start, start + badColumn.length - 1))
+      }
     }
   }
 

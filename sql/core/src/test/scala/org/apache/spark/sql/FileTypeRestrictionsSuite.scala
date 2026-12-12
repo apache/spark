@@ -64,6 +64,7 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
 
   test("a typed cast to disabled FILE identifies the DataFrame call site") {
     withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.STACK_TRACES_IN_DATAFRAME_CONTEXT.key -> "1",
         SQLConf.DATA_FRAME_QUERY_CONTEXT_ENABLED.key -> "true") {
       checkError(
         exception = intercept[AnalysisException] {
@@ -75,11 +76,27 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("a disabled FILE cast preserves its error at the maximum DataFrame stack depth") {
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "false",
+        SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.DATA_FRAME_QUERY_CONTEXT_ENABLED.key -> "true",
+        SQLConf.STACK_TRACES_IN_DATAFRAME_CONTEXT.key -> Int.MaxValue.toString) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.range(1).select(lit(null).cast(FileType.external)).queryExecution.analyzed
+        },
+        condition = "UNSUPPORTED_FILE_TYPE",
+        sqlState = "0A000",
+        context = ExpectedContext("cast", s"$getCurrentClassCallSitePattern\\n(?s:.+)"))
+    }
+  }
+
   test("typed CREATE and ALTER plans report the SQL origin of a disabled FILE column") {
     val column = "files ARRAY<FILE EXTERNAL>"
     val createSql = s"CREATE TABLE t ($column) USING parquet"
     val addSql = s"ALTER TABLE t ADD COLUMNS ($column)"
-    val replaceSql = s"ALTER TABLE t REPLACE COLUMNS ($column)"
+    val replaceSql = s"ALTER TABLE t REPLACE COLUMNS (id INT, $column)"
     val parser = spark.sessionState.sqlParser
     val (create, add, replace) = withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
       (parser.parsePlan(createSql).asInstanceOf[CreateTable],
@@ -98,7 +115,7 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
         CreateTableValidation.validateV2CreateTablePlan(create, spark.sessionState.conf)
       }
       checkDisabled(column) { AddColumns(add.table, add.columnsToAdd) }
-      checkDisabled(replaceSql) { ReplaceColumns(replace.table, replace.columnsToAdd) }
+      checkDisabled(column) { ReplaceColumns(replace.table, replace.columnsToAdd) }
     }
   }
 

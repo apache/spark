@@ -22,6 +22,7 @@ import org.antlr.v4.runtime.tree.TerminalNodeImpl
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.TimestampTypes
@@ -250,7 +251,8 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
           parameters = Map(
             "featureName" -> "Nanosecond-precision timestamp types",
             "configKey" -> "spark.sql.timestampNanosTypes.enabled",
-            "configValue" -> "true"))
+            "configValue" -> "true"),
+          context = ExpectedContext(spelling, 0, spelling.length - 1))
       }
       // Bare unparameterized forms remain accepted even with the gate off.
       assert(parse("TIMESTAMP_NTZ") === TimestampNTZType)
@@ -460,7 +462,36 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
           parameters = Map(
             "featureName" -> "Nanosecond-precision timestamp types",
             "configKey" -> "spark.sql.timestampNanosTypes.enabled",
-            "configValue" -> "true"))
+            "configValue" -> "true"),
+          context = ExpectedContext(spelling, 0, spelling.length - 1))
+      }
+    }
+  }
+
+  test("disabled nanos timestamps use the standalone type or schema string, not ambient SQL") {
+    val ambient = "SELECT unrelated_column FROM another_table"
+    val origin = Origin(
+      sqlText = Some(ambient), positionMapper = Some(PositionMapper.identity(ambient)))
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+      CurrentOrigin.withOrigin(origin) {
+        Seq("TIMESTAMP_NTZ(9)", "TIMESTAMP_LTZ(7)").foreach { target =>
+          val dataType = s"ARRAY<$target>"
+          val schema = s"id INT, ts $dataType"
+          Seq(
+            dataType -> intercept[SparkException](DataTypeParser.parseDataType(dataType)),
+            schema -> intercept[SparkException](DataTypeParser.parseTableSchema(schema))
+          ).foreach { case (input, error) =>
+            val start = input.indexOf(target)
+            checkError(
+              exception = error,
+              condition = "FEATURE_NOT_ENABLED",
+              parameters = Map(
+                "featureName" -> "Nanosecond-precision timestamp types",
+                "configKey" -> "spark.sql.timestampNanosTypes.enabled",
+                "configValue" -> "true"),
+              context = ExpectedContext(target, start, start + target.length - 1))
+          }
+        }
       }
     }
   }
@@ -488,7 +519,8 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
         parameters = Map(
           "featureName" -> "Nanosecond-precision timestamp types",
           "configKey" -> "spark.sql.timestampNanosTypes.enabled",
-          "configValue" -> "true"))
+          "configValue" -> "true"),
+        context = ExpectedContext("TIMESTAMP_NTZ(9)", 0, 15))
     }
   }
 

@@ -7204,14 +7204,16 @@ class AstBuilder extends DataTypeAstBuilder
             commentSpec = Some(spec)
           }
         }
-        QualifiedColType(
-          path = None,
-          colName = name.last,
-          dataType = typedVisit[DataType](colType.dataType),
-          nullable = true,
-          comment = commentSpec.map(visitCommentSpec),
-          position = None,
-          default = None)
+        withOrigin(colType) {
+          QualifiedColType(
+            path = None,
+            colName = name.last,
+            dataType = typedVisit[DataType](colType.dataType),
+            nullable = true,
+            comment = commentSpec.map(visitCommentSpec),
+            position = None,
+            default = None)
+        }
       }.toSeq
     )
   }

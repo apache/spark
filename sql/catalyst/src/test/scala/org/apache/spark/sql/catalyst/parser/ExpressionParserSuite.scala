@@ -427,14 +427,18 @@ class ExpressionParserSuite extends AnalysisTest {
     }
     // With the preview flag off, a nanos data type in a cast target is rejected.
     withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
-      Seq("cast(a as TIMESTAMP_NTZ(9))", "try_cast(a as TIMESTAMP_LTZ(7))").foreach { sql =>
-        checkError(
-          exception = intercept[SparkException](defaultParser.parseExpression(sql)),
-          condition = "FEATURE_NOT_ENABLED",
-          parameters = Map(
-            "featureName" -> "Nanosecond-precision timestamp types",
-            "configKey" -> "spark.sql.timestampNanosTypes.enabled",
-            "configValue" -> "true"))
+      Seq("cast" -> "TIMESTAMP_NTZ(9)", "try_cast" -> "TIMESTAMP_LTZ(7)").foreach {
+        case (function, target) =>
+          val sql = s"$function(a as $target)"
+          val start = sql.indexOf(target)
+          checkError(
+            exception = intercept[SparkException](defaultParser.parseExpression(sql)),
+            condition = "FEATURE_NOT_ENABLED",
+            parameters = Map(
+              "featureName" -> "Nanosecond-precision timestamp types",
+              "configKey" -> "spark.sql.timestampNanosTypes.enabled",
+              "configValue" -> "true"),
+            context = ExpectedContext(target, start, start + target.length - 1))
       }
     }
   }

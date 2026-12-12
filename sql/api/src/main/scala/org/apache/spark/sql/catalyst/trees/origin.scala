@@ -150,9 +150,9 @@ object CurrentOrigin {
       while (i < st.length && !sparkCode(st(i))) i += 1
       // Stop at the end of the first Spark code traces
       while (i < st.length && sparkCode(st(i))) i += 1
+      val callers = math.min(SqlApiConf.get.stackTracesInDataFrameContext, st.length - i)
       val origin = Origin(
-        stackTrace =
-          Some(st.slice(from = i - 1, until = i + SqlApiConf.get.stackTracesInDataFrameContext)),
+        stackTrace = Some(st.slice(from = i - 1, until = i + callers)),
         pysparkErrorContext = PySparkCurrentOrigin.get())
       CurrentOrigin.withOrigin(origin)(f)
     }

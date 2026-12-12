@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
@@ -78,7 +79,8 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("failUnsupportedDataType reports the origin for each disabled type") {
-    val origin = Origin(sqlText = Some("SELECT col"), startIndex = Some(7), stopIndex = Some(9))
+    val origin = Origin(line = Some(2), startPosition = Some(2), startIndex = Some(9),
+      stopIndex = Some(11), sqlText = Some("SELECT\n  col"))
     val cases = Seq(
       TimeType() -> "UNSUPPORTED_TIME_TYPE",
       TimestampNTZNanosType(9) -> "FEATURE_NOT_ENABLED",
@@ -102,6 +104,13 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
         Seq(explicit, ambient).foreach { error =>
           assert(error.getCondition === condition)
           assert(error.getQueryContext.toSeq === Seq(origin.context))
+          if (condition == "FEATURE_NOT_ENABLED") {
+            assert(error.asInstanceOf[SparkException].getMessage.contains("  col\n  ^^^"))
+          } else {
+            val analysisError = error.asInstanceOf[AnalysisException]
+            assert(analysisError.line === origin.line)
+            assert(analysisError.startPosition === origin.startPosition)
+          }
         }
       }
     }
