@@ -133,6 +133,9 @@ trait EncoderImplicits extends LowPrioritySQLImplicits with Serializable {
   /** @since 4.1.0 */
   implicit def newLocalTimeEncoder: Encoder[java.time.LocalTime] = Encoders.LOCALTIME
 
+  /** @since 4.5.0 */
+  implicit def newUuidEncoder: Encoder[java.util.UUID] = UuidEncoder
+
   /** @since 3.2.0 */
   implicit def newDurationEncoder: Encoder[java.time.Duration] = Encoders.DURATION
 

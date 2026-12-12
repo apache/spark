@@ -1372,10 +1372,11 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkErrorInSchemaOf(Array(primitiveHeader(25)), 25)
   }
 
-  test("schema_of_variant - non-spark types") {
+  test("schema_of_variant - native UUID metadata") {
     val emptyMetadata = Array[Byte](VERSION, 0, 0)
 
-    // UUID
+    // Schema inspection recognizes UUID, but native Variant UUID casts remain unsupported.
+    assert(!VariantGet.checkDataType(UuidType))
     val uuidVal = Array(primitiveHeader(UUID)) ++ createArray[Byte](16, 1.toByte)
     val uuid = Literal(new VariantVal(uuidVal, emptyMetadata))
     checkEvaluation(SchemaOfVariant(uuid), s"UUID")
@@ -1387,6 +1388,18 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val variantString = Literal(new VariantVal(Array(shortStrHeader(1), 'x'), emptyMetadata))
     val array2 = Cast(CreateArray(Seq(uuid, variantString)), VariantType)
     checkEvaluation(SchemaOfVariant(array2), s"ARRAY<VARIANT>")
+  }
+
+  test("SPARK-62609: schema_of_variant_agg keeps UUID across buffer serialization") {
+    val emptyMetadata = Array[Byte](VERSION, 0, 0)
+    val uuidVal = Array(primitiveHeader(UUID)) ++ createArray[Byte](16, 1.toByte)
+    val agg = new SchemaOfVariantAgg(Literal(new VariantVal(uuidVal, emptyMetadata)))
+    val buffer = agg.update(agg.createAggregationBuffer(), InternalRow.empty)
+    val deserialized = agg.deserialize(agg.serialize(buffer))
+    Seq(agg.merge(buffer, deserialized), agg.merge(deserialized, buffer)).foreach { merged =>
+      assert(agg.eval(merged) === UTF8String.fromString("UUID"))
+    }
+    assert(buffer === UuidType)
   }
 
   test("schema_of_variant - schema merge") {

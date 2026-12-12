@@ -918,6 +918,17 @@ object SQLConf {
       .booleanConf
       .createWithDefaultFunction(() => Utils.isTesting)
 
+  val UUID_TYPE_ENABLED =
+    buildConf("spark.sql.uuidType.enabled")
+      .internal()
+      .doc("When true, enables preview UUID schemas and JVM values. Data source read/write " +
+        "support and SQL text input are not yet implemented. Schema JSON can always be " +
+        "decoded, regardless of this setting.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val EXTENDED_EXPLAIN_PROVIDERS = buildConf("spark.sql.extendedExplainProviders")
     .doc("A comma-separated list of classes that implement the" +
       " org.apache.spark.sql.ExtendedExplainGenerator trait. If provided, Spark will print" +
@@ -10897,6 +10908,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def timestampNanosTypesEnabled: Boolean = getConf(TIMESTAMP_NANOS_TYPES_ENABLED)
 
   override def isFileTypeEnabled: Boolean = getConf(FILE_TYPE_ENABLED)
+
+  override def isUuidTypeEnabled: Boolean = getConf(UUID_TYPE_ENABLED)
 
   override def optionalReferencesEnabled: Boolean = getConf(OPTIONAL_REFERENCES_ENABLED)
 

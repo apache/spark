@@ -45,7 +45,8 @@ import org.apache.spark.sql.types.{
   StringHelper,
   StringType,
   StringTypeExpression,
-  TimestampType
+  TimestampType,
+  UuidType
 }
 
 /**
@@ -91,6 +92,7 @@ object AnsiStringPromotionTypeCoercion {
   @scala.annotation.tailrec
   private[catalyst] def findWiderTypeForString(dt1: DataType, dt2: DataType): Option[DataType] = {
     (dt1, dt2) match {
+      case (UuidType, _) | (_, UuidType) => None
       case (_: StringType, _: IntegralType) => Some(LongType)
       case (_: StringType, _: FractionalType) => Some(DoubleType)
       case (st: StringType, NullType) => Some(st)

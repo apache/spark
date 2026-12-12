@@ -801,7 +801,7 @@ case class InSet(child: Expression, hset: Set[Any])
     case st: StringType if !st.isUTF8BinaryCollation =>
       new InSet.CollationAwareSet(
         hset.asInstanceOf[Set[UTF8String]], st.collationId).asInstanceOf[Set[Any]]
-    case t: AtomicType if !t.isInstanceOf[BinaryType] => hset
+    case t: AtomicType if TypeUtils.typeWithProperEquals(t) => hset
     case _: NullType => hset
     case _ =>
       // for structs use interpreted ordering to be able to compare UnsafeRows with non-UnsafeRows
