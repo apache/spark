@@ -2061,6 +2061,31 @@ package object config {
       .checkValue(v => v > 0, "The value should be a positive integer.")
       .createWithDefault(2000)
 
+  private[spark] val SHUFFLE_MAP_STATUS_CHECKSUM_ENABLED =
+    ConfigBuilder("spark.shuffle.mapStatus.checksum.enabled")
+      .doc("When true, mappers compute checksums over MapStatus block-size metadata, map task " +
+        "IDs and output checksums, excluding mutable locations. Executors verify fetched " +
+        "statuses before caching; driver-side reads (including local-mode tasks and AQE) are " +
+        "not checked. Mismatches trigger stage retries.")
+      .version("4.5.0")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  private[spark] val SHUFFLE_MAP_STATUS_CHECKSUM_ALGORITHM =
+    ConfigBuilder("spark.shuffle.mapStatus.checksum.algorithm")
+      .doc("The algorithm used to compute the MapStatus checksum. Currently, ADLER32, CRC32 and " +
+        "CRC32C are supported. The default is CRC32. Only meaningful when " +
+        s"${SHUFFLE_MAP_STATUS_CHECKSUM_ENABLED.key} is true.")
+      .version("4.5.0")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .stringConf
+      .transform(_.toUpperCase(java.util.Locale.ROOT))
+      .checkValues(Set("ADLER32", "CRC32", "CRC32C"))
+      .createWithDefault("CRC32")
+
   private[spark] val SHUFFLE_USE_OLD_FETCH_PROTOCOL =
     ConfigBuilder("spark.shuffle.useOldFetchProtocol")
       .doc("Whether to use the old protocol while doing the shuffle block fetching. " +
