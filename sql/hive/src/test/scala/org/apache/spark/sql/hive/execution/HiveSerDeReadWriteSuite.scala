@@ -165,6 +165,22 @@ class HiveSerDeReadWriteSuite extends QueryTest with TestHiveSingleton {
     }
   }
 
+  test("Hive Parquet SerDe preserves distinct DATE map keys") {
+    withTable("hive_serde_dates") {
+      sql("CREATE TABLE hive_serde_dates (pairs MAP<DATE, INT>) STORED AS PARQUET")
+      sql("""
+        |INSERT INTO hive_serde_dates
+        |SELECT map(DATE '2019-04-11', 1, DATE '2019-04-12', 2)
+        |""".stripMargin)
+      checkAnswer(
+        sql("""
+          |SELECT size(pairs), pairs[DATE '2019-04-11'], pairs[DATE '2019-04-12']
+          |FROM hive_serde_dates
+          |""".stripMargin),
+        Row(2, 1, 2))
+    }
+  }
+
   Seq("SEQUENCEFILE", "TEXTFILE", "RCFILE", "ORC", "PARQUET", "AVRO").foreach { fileFormat =>
     test(s"Read/Write Hive $fileFormat serde table") {
       // Numeric Types
