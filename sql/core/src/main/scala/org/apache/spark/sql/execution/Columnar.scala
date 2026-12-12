@@ -25,10 +25,11 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.types.ops.TypeOps
 import org.apache.spark.sql.errors.ExecutionErrors
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.V1WriteCommand
-import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, V2TableWriteExec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector
 import org.apache.spark.sql.types._
@@ -61,9 +62,9 @@ trait ColumnarToRowTransition extends UnaryExecNode
  * Provides a common executor to translate an [[RDD]] of [[ColumnarBatch]] into an [[RDD]] of
  * [[InternalRow]]. This is inserted whenever such a transition is determined to be needed.
  *
- * The implementation is based off of similar implementations in
- * [[org.apache.spark.sql.execution.python.ArrowEvalPythonExec]] and
- * [[MapPartitionsInRWithArrowExec]]. Eventually this should replace those implementations.
+ * The implementation is based off of a similar implementation in
+ * [[org.apache.spark.sql.execution.python.ArrowEvalPythonExec]]. Eventually this should replace
+ * that implementation.
  */
 case class ColumnarToRowExec(child: SparkPlan)
     extends ColumnarToRowTransition with CodegenSupport with SafeForKWayMerge {
@@ -82,11 +83,29 @@ case class ColumnarToRowExec(child: SparkPlan)
     "numInputBatches" -> SQLMetrics.createMetric(sparkContext, "number of input batches")
   )
 
-  override def doExecute(): RDD[InternalRow] = {
+  private[execution] def fileScanInput: Option[FileSourceScanExec] = child match {
+    case InputAdapter(scan: FileSourceScanExec) => Some(scan)
+    case scan: FileSourceScanExec => Some(scan)
+    case _ => None
+  }
+
+  // A filter outside a compiled stage, after a fallback or in a plan that whole-stage codegen
+  // does not compile it into, filters the row view before copying it so unread columns of
+  // rejected rows are not padded or checked, see `FilterExec.doExecute`.
+  private[execution] def hasNormalizedFileInput: Boolean =
+    fileScanInput.exists(_.normalizesColumnarValues)
+
+  private[execution] def executeWithFilter(filter: FilterEvaluatorFactory): RDD[InternalRow] =
+    executeQuery { convertToRows(Some(filter)) }
+
+  override def doExecute(): RDD[InternalRow] = convertToRows(None)
+
+  private def convertToRows(filter: Option[FilterEvaluatorFactory]): RDD[InternalRow] = {
     val evaluatorFactory = new ColumnarToRowEvaluatorFactory(
       child.output,
       longMetric("numOutputRows"),
-      longMetric("numInputBatches"))
+      longMetric("numInputBatches"),
+      filter)
     if (conf.usePartitionEvaluator) {
       child.executeColumnar().mapPartitionsWithEvaluator(evaluatorFactory)
     } else {
@@ -288,7 +307,12 @@ private object RowToColumnConverter {
     }
   }
 
-  private def getConverterForType(dataType: DataType, nullable: Boolean): TypeConverter = {
+  private def getConverterForType(dataType: DataType, nullable: Boolean): TypeConverter =
+    // A framework type stored as a struct, such as FileType, is converted as its representation.
+    TypeOps.rowRepresentation(dataType).map(getConverterForType(_, nullable))
+      .getOrElse(getConverterForTypeDefault(dataType, nullable))
+
+  private def getConverterForTypeDefault(dataType: DataType, nullable: Boolean): TypeConverter = {
     val core = dataType match {
       case BinaryType => BinaryConverter
       case BooleanType => BooleanConverter
@@ -580,7 +604,13 @@ case class ApplyColumnarRulesAndInsertTransitions(
       // Columnar Processing will start here, so transition from row to columnar
       RowToColumnarExec(ensureOutputsRowBased(plan))
     } else if (!plan.isInstanceOf[RowToColumnarTransition]) {
-      plan.withNewChildren(plan.children.map(ensureOutputsColumnar))
+      plan match {
+        // A scan executes the aggregate of its per-partition bloom filter as rows. So this keeps
+        // the aggregate row-based, and puts a transition to rows over one that a columnar rule
+        // made return only batches.
+        case scan: BatchScanExec => scan.withNewChildren(scan.children.map(ensureOutputsRowBased))
+        case _ => plan.withNewChildren(plan.children.map(ensureOutputsColumnar))
+      }
     } else {
       plan
     }

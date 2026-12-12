@@ -152,12 +152,18 @@ case class TransformExpression(
       thisNumBucketsOpt: Option[Int],
       otherFunction: ReducibleFunction[_, _],
       otherNumBucketsOpt: Option[Int]): Option[Reducer[_, _]] = {
-    val res = (thisNumBucketsOpt, otherNumBucketsOpt) match {
-      case (Some(numBuckets), Some(otherNumBuckets)) =>
-        thisFunction.reducer(numBuckets, otherFunction, otherNumBuckets)
-      case _ => thisFunction.reducer(otherFunction)
+    try {
+      Option((thisNumBucketsOpt, otherNumBucketsOpt) match {
+        case (Some(numBuckets), Some(otherNumBuckets)) =>
+          thisFunction.reducer(numBuckets, otherFunction, otherNumBuckets)
+        case _ => thisFunction.reducer(otherFunction)
+      })
+    } catch {
+      // Both `reducer` overloads throw this by default, meaning no reducer.
+      case _: UnsupportedOperationException =>
+        TransformExpression.logNoReducer(thisFunction, otherFunction)
+        None
     }
-    Option(res)
   }
 
   /**
@@ -238,16 +244,29 @@ case class TransformExpression(
    * the failure) the driver resolved while planning.
    */
   @transient private lazy val evaluableFunctionAttempt: Try[Option[Expression]] =
-    try Success(resolveEvaluableFunction()) catch {
+    try Success(resolveEvaluableFunction(quiet = false)) catch {
       case e @ (NonFatal(_) | _: LinkageError) =>
         TransformExpression.logCannotResolve(function, e)
         Failure(e)
     }
 
-  private def resolveEvaluableFunction(): Option[Expression] = scalarFunction match {
+  /**
+   * Whether [[evaluableFunction]] is defined, without logging why not, or what resolving its call
+   * threw. For `KeyedShuffleSpec.createPartitioning`, which fails on a transform it cannot
+   * evaluate rather than shuffle otherwise, so that no line claims a join does not evaluate it,
+   * and which makes what was thrown the cause of its error.
+   */
+  private[sql] def isEvaluableQuietly: Try[Boolean] =
+    try Success(resolveEvaluableFunction(quiet = true).isDefined) catch {
+      case e @ (NonFatal(_) | _: LinkageError) => Failure(e)
+    }
+
+  private def resolveEvaluableFunction(quiet: Boolean): Option[Expression] = scalarFunction match {
     case None =>
       // Reduced keys are the planner's own doing, so only a function Spark cannot call is logged.
-      if (!function.isInstanceOf[ScalarFunction[_]]) TransformExpression.logNotScalar(function)
+      if (!quiet && !function.isInstanceOf[ScalarFunction[_]]) {
+        TransformExpression.logNotScalar(function)
+      }
       None
     case Some(scalarFunc) =>
       val arguments = callArguments
@@ -261,13 +280,17 @@ case class TransformExpression(
           case None => Some(call)
           case failure =>
             // The types the call was resolved over, i.e. after the casts of narrower arguments.
-            TransformExpression.logArgumentsMismatch(scalarFunc, typed.flatten.map(_.dataType),
-              declaredTypes, failure)
+            if (!quiet) {
+              TransformExpression.logArgumentsMismatch(scalarFunc, typed.flatten.map(_.dataType),
+                declaredTypes, failure)
+            }
             None
         }
       } else {
-        TransformExpression.logArgumentsMismatch(scalarFunc, arguments.map(_.dataType),
-          declaredTypes, None)
+        if (!quiet) {
+          TransformExpression.logArgumentsMismatch(scalarFunc, arguments.map(_.dataType),
+            declaredTypes, None)
+        }
         None
       }
   }
@@ -299,8 +322,9 @@ object TransformExpression extends Logging {
    * What was logged once, keyed by its kind: `notScalar:functionClass`,
    * `mismatch:functionClass:argumentTypes:declaredTypes` and its `unreachable:` counterpart for a
    * method that cannot be invoked, since one class can declare other input types per instance,
-   * e.g. one per column type, and `failure:functionClass:failureClass`, so that a function class
-   * that fails in another way is warned about again.
+   * e.g. one per column type, `failure:functionClass:failureClass`, so that a function class
+   * that fails in another way is warned about again, and
+   * `noreducer:functionClass:functionClass`.
    */
   private val loggedOnce: java.util.Set[String] = ConcurrentHashMap.newKeySet[String]()
 
@@ -406,6 +430,18 @@ object TransformExpression extends Logging {
     logOnce(s"notScalar:${function.getClass.getName}", log.isInfoEnabled) {
       logInfo(log"The " + transformLabel(function) + log" is not a ScalarFunction, so Spark " +
         log"does not evaluate it")
+    }
+  }
+
+  /** Logs that no reducer pairs two functions, once per pair of function classes. */
+  private def logNoReducer(
+      thisFunction: ReducibleFunction[_, _],
+      otherFunction: ReducibleFunction[_, _]): Unit = {
+    logOnce(
+      s"noreducer:${thisFunction.getClass.getName}:${otherFunction.getClass.getName}",
+      log.isDebugEnabled) {
+      logDebug(s"No reducer between ${thisFunction.getClass.getName} and " +
+        s"${otherFunction.getClass.getName}")
     }
   }
 

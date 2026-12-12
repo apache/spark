@@ -3097,8 +3097,10 @@ object functions {
   /**
    * Aggregate function: merges binary KllLongsSketch representations and returns the merged
    * sketch. The optional k parameter controls the size and accuracy of the merged sketch (range
-   * 8-65535). If k is not specified, the merged sketch adopts the k value from the first input
-   * sketch.
+   * 8-65535). If k is not specified, the merged sketch takes the smallest k among the non-empty
+   * inputs (all inputs if every one is empty, 200 with no non-NULL input). Without k, a small
+   * sketch that never compacted can lower the k, so the result can be less exact than the larger
+   * input. Pass k to keep a larger k.
    *
    * @param e
    *   The column containing binary KllLongsSketch representations to merge. A column that
@@ -3117,8 +3119,10 @@ object functions {
   /**
    * Aggregate function: merges binary KllLongsSketch representations and returns the merged
    * sketch. The optional k parameter controls the size and accuracy of the merged sketch (range
-   * 8-65535). If k is not specified, the merged sketch adopts the k value from the first input
-   * sketch.
+   * 8-65535). If k is not specified, the merged sketch takes the smallest k among the non-empty
+   * inputs (all inputs if every one is empty, 200 with no non-NULL input). Without k, a small
+   * sketch that never compacted can lower the k, so the result can be less exact than the larger
+   * input. Pass k to keep a larger k.
    *
    * @param e
    *   The column containing binary KllLongsSketch representations to merge. A column that
@@ -3137,8 +3141,10 @@ object functions {
   /**
    * Aggregate function: merges binary KllLongsSketch representations and returns the merged
    * sketch. The optional k parameter controls the size and accuracy of the merged sketch (range
-   * 8-65535). If k is not specified, the merged sketch adopts the k value from the first input
-   * sketch.
+   * 8-65535). If k is not specified, the merged sketch takes the smallest k among the non-empty
+   * inputs (all inputs if every one is empty, 200 with no non-NULL input). Without k, a small
+   * sketch that never compacted can lower the k, so the result can be less exact than the larger
+   * input. Pass k to keep a larger k.
    *
    * @param columnName
    *   The column containing binary KllLongsSketch representations. A column that evaluates to a
@@ -3156,8 +3162,10 @@ object functions {
 
   /**
    * Aggregate function: merges binary KllLongsSketch representations and returns the merged
-   * sketch. If k is not specified, the merged sketch adopts the k value from the first input
-   * sketch.
+   * sketch. If k is not specified, the merged sketch takes the smallest k among the non-empty
+   * inputs (all inputs if every one is empty, 200 with no non-NULL input). Without k, a small
+   * sketch that never compacted can lower the k, so the result can be less exact than the larger
+   * input. Pass k to keep a larger k.
    *
    * @param e
    *   The column containing binary KllLongsSketch representations. A column that evaluates to a
@@ -3172,8 +3180,10 @@ object functions {
 
   /**
    * Aggregate function: merges binary KllLongsSketch representations and returns the merged
-   * sketch. If k is not specified, the merged sketch adopts the k value from the first input
-   * sketch.
+   * sketch. If k is not specified, the merged sketch takes the smallest k among the non-empty
+   * inputs (all inputs if every one is empty, 200 with no non-NULL input). Without k, a small
+   * sketch that never compacted can lower the k, so the result can be less exact than the larger
+   * input. Pass k to keep a larger k.
    *
    * @param columnName
    *   The column containing binary KllLongsSketch representations. A column that evaluates to a
@@ -3189,7 +3199,10 @@ object functions {
   /**
    * Aggregate function: merges binary KllFloatsSketch representations and returns merged sketch.
    * The optional k parameter controls the size and accuracy of the merged sketch (range 8-65535).
-   * If k is not specified, the merged sketch adopts the k value from the first input sketch.
+   * If k is not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+   * inputs if every one is empty, 200 with no non-NULL input). Without k, a small sketch that
+   * never compacted can lower the k, so the result can be less exact than the larger input. Pass
+   * k to keep a larger k.
    *
    * @param e
    *   The column containing binary KllFloatsSketch representations. A column that evaluates to a
@@ -3208,7 +3221,10 @@ object functions {
   /**
    * Aggregate function: merges binary KllFloatsSketch representations and returns merged sketch.
    * The optional k parameter controls the size and accuracy of the merged sketch (range 8-65535).
-   * If k is not specified, the merged sketch adopts the k value from the first input sketch.
+   * If k is not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+   * inputs if every one is empty, 200 with no non-NULL input). Without k, a small sketch that
+   * never compacted can lower the k, so the result can be less exact than the larger input. Pass
+   * k to keep a larger k.
    *
    * @param e
    *   The column containing binary KllFloatsSketch representations. A column that evaluates to a
@@ -3227,7 +3243,10 @@ object functions {
   /**
    * Aggregate function: merges binary KllFloatsSketch representations and returns merged sketch.
    * The optional k parameter controls the size and accuracy of the merged sketch (range 8-65535).
-   * If k is not specified, the merged sketch adopts the k value from the first input sketch.
+   * If k is not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+   * inputs if every one is empty, 200 with no non-NULL input). Without k, a small sketch that
+   * never compacted can lower the k, so the result can be less exact than the larger input. Pass
+   * k to keep a larger k.
    *
    * @param columnName
    *   The column containing binary KllFloatsSketch representations. A column that evaluates to a
@@ -3245,7 +3264,10 @@ object functions {
 
   /**
    * Aggregate function: merges binary KllFloatsSketch representations and returns merged sketch.
-   * If k is not specified, the merged sketch adopts the k value from the first input sketch.
+   * If k is not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+   * inputs if every one is empty, 200 with no non-NULL input). Without k, a small sketch that
+   * never compacted can lower the k, so the result can be less exact than the larger input. Pass
+   * k to keep a larger k.
    *
    * @param e
    *   The column containing binary KllFloatsSketch representations. A column that evaluates to a
@@ -3260,7 +3282,10 @@ object functions {
 
   /**
    * Aggregate function: merges binary KllFloatsSketch representations and returns merged sketch.
-   * If k is not specified, the merged sketch adopts the k value from the first input sketch.
+   * If k is not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+   * inputs if every one is empty, 200 with no non-NULL input). Without k, a small sketch that
+   * never compacted can lower the k, so the result can be less exact than the larger input. Pass
+   * k to keep a larger k.
    *
    * @param columnName
    *   The column containing binary KllFloatsSketch representations. A column that evaluates to a
@@ -3276,7 +3301,10 @@ object functions {
   /**
    * Aggregate function: merges binary KllDoublesSketch representations and returns merged sketch.
    * The optional k parameter controls the size and accuracy of the merged sketch (range 8-65535).
-   * If k is not specified, the merged sketch adopts the k value from the first input sketch.
+   * If k is not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+   * inputs if every one is empty, 200 with no non-NULL input). Without k, a small sketch that
+   * never compacted can lower the k, so the result can be less exact than the larger input. Pass
+   * k to keep a larger k.
    *
    * @param e
    *   The column containing binary KllDoublesSketch representations. A column that evaluates to a
@@ -3295,7 +3323,10 @@ object functions {
   /**
    * Aggregate function: merges binary KllDoublesSketch representations and returns merged sketch.
    * The optional k parameter controls the size and accuracy of the merged sketch (range 8-65535).
-   * If k is not specified, the merged sketch adopts the k value from the first input sketch.
+   * If k is not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+   * inputs if every one is empty, 200 with no non-NULL input). Without k, a small sketch that
+   * never compacted can lower the k, so the result can be less exact than the larger input. Pass
+   * k to keep a larger k.
    *
    * @param e
    *   The column containing binary KllDoublesSketch representations. A column that evaluates to a
@@ -3314,7 +3345,10 @@ object functions {
   /**
    * Aggregate function: merges binary KllDoublesSketch representations and returns merged sketch.
    * The optional k parameter controls the size and accuracy of the merged sketch (range 8-65535).
-   * If k is not specified, the merged sketch adopts the k value from the first input sketch.
+   * If k is not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+   * inputs if every one is empty, 200 with no non-NULL input). Without k, a small sketch that
+   * never compacted can lower the k, so the result can be less exact than the larger input. Pass
+   * k to keep a larger k.
    *
    * @param columnName
    *   The column containing binary KllDoublesSketch representations. A column that evaluates to a
@@ -3332,7 +3366,10 @@ object functions {
 
   /**
    * Aggregate function: merges binary KllDoublesSketch representations and returns merged sketch.
-   * If k is not specified, the merged sketch adopts the k value from the first input sketch.
+   * If k is not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+   * inputs if every one is empty, 200 with no non-NULL input). Without k, a small sketch that
+   * never compacted can lower the k, so the result can be less exact than the larger input. Pass
+   * k to keep a larger k.
    *
    * @param e
    *   The column containing binary KllDoublesSketch representations. A column that evaluates to a
@@ -3347,7 +3384,10 @@ object functions {
 
   /**
    * Aggregate function: merges binary KllDoublesSketch representations and returns merged sketch.
-   * If k is not specified, the merged sketch adopts the k value from the first input sketch.
+   * If k is not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+   * inputs if every one is empty, 200 with no non-NULL input). Without k, a small sketch that
+   * never compacted can lower the k, so the result can be less exact than the larger input. Pass
+   * k to keep a larger k.
    *
    * @param columnName
    *   The column containing binary KllDoublesSketch representations. A column that evaluates to a
@@ -4727,6 +4767,20 @@ object functions {
   def sqrt(colName: String): Column = sqrt(Column(colName))
 
   /**
+   * Returns the absolute value of `e` and the result is null on overflow or when a string
+   * argument cannot be cast to a number. The acceptable input types are the same as for `abs`.
+   *
+   * @param e
+   *   a column that evaluates to a numeric or interval.
+   * @group math_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column of the same type as `abs` returns: the type of a numeric or interval
+   *   input, and DOUBLE for a string or NULL input.
+   */
+  def try_abs(e: Column): Column = Column.fn("try_abs", e)
+
+  /**
    * Returns the sum of `left` and `right` and the result is null on overflow. The acceptable
    * input types are the same with the `+` operator.
    *
@@ -4796,6 +4850,20 @@ object functions {
    *   Returns a column of the same type as the input.
    */
   def try_multiply(left: Column, right: Column): Column = Column.fn("try_multiply", left, right)
+
+  /**
+   * Returns the negated value of `e` and the result is null on overflow or when a string argument
+   * cannot be cast to a number. The acceptable input types are the same as for `negative`.
+   *
+   * @param e
+   *   a column that evaluates to a numeric or interval.
+   * @group math_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column of the same type as `negative` returns: the type of a numeric or interval
+   *   input, and DOUBLE for a string or NULL input.
+   */
+  def try_negative(e: Column): Column = Column.fn("try_negative", e)
 
   /**
    * Returns `left``-``right` and the result is null on overflow. The acceptable input types are
@@ -5578,6 +5646,21 @@ object functions {
   def floor(columnName: String): Column = floor(Column(columnName))
 
   /**
+   * Computes the greatest common divisor of the two given values. The result is non-negative, and
+   * is 0 when both values are 0.
+   *
+   * @param l
+   *   the first value. A column that evaluates to an integral.
+   * @param r
+   *   the second value. A column that evaluates to an integral.
+   * @group math_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column that evaluates to a long.
+   */
+  def gcd(l: Column, r: Column): Column = Column.fn("gcd", l, r)
+
+  /**
    * Returns the greatest value of the list of values, skipping null values. This function takes
    * at least 2 parameters. It will return null iff all parameters are null.
    *
@@ -5746,6 +5829,21 @@ object functions {
    *   Returns a column that evaluates to a double.
    */
   def hypot(l: Double, rightName: String): Column = hypot(l, Column(rightName))
+
+  /**
+   * Computes the least common multiple of the two given values. The result is non-negative, and
+   * is 0 when either value is 0.
+   *
+   * @param l
+   *   the first value. A column that evaluates to an integral.
+   * @param r
+   *   the second value. A column that evaluates to an integral.
+   * @group math_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column that evaluates to a long.
+   */
+  def lcm(l: Column, r: Column): Column = Column.fn("lcm", l, r)
 
   /**
    * Returns the least value of the list of values, skipping null values. This function takes at
@@ -7374,9 +7472,13 @@ object functions {
   /**
    * Returns a random value with independent and identically distributed (i.i.d.) values with the
    * specified range of numbers. The provided numbers specifying the minimum and maximum values of
-   * the range must be constant. If both of these numbers are integers, then the result will also
-   * be an integer. Otherwise if one or both of these are floating-point numbers, then the result
-   * will also be a floating-point number.
+   * the range must be constant. If both of these numbers have integral types, then the result
+   * will be an integer drawn from the closed range between them, given in either order, with each
+   * integer equally likely. Otherwise the bounds are converted to DOUBLE and a value drawn
+   * between them is cast to the result type, so rounding can make the result equal max or fall
+   * outside a bound that DOUBLE or the result type cannot represent, a DECIMAL result type too
+   * narrow for the value overflows as a cast to it does, and a DOUBLE result is not finite when
+   * the difference of the bounds overflows.
    *
    * @param min
    *   Minimum value in the range. A column that evaluates to a numeric. Must be a constant.
@@ -7393,9 +7495,13 @@ object functions {
   /**
    * Returns a random value with independent and identically distributed (i.i.d.) values with the
    * specified range of numbers, with the chosen random seed. The provided numbers specifying the
-   * minimum and maximum values of the range must be constant. If both of these numbers are
-   * integers, then the result will also be an integer. Otherwise if one or both of these are
-   * floating-point numbers, then the result will also be a floating-point number.
+   * minimum and maximum values of the range must be constant. If both of these numbers have
+   * integral types, then the result will be an integer drawn from the closed range between them,
+   * given in either order, with each integer equally likely. Otherwise the bounds are converted
+   * to DOUBLE and a value drawn between them is cast to the result type, so rounding can make the
+   * result equal max or fall outside a bound that DOUBLE or the result type cannot represent, a
+   * DECIMAL result type too narrow for the value overflows as a cast to it does, and a DOUBLE
+   * result is not finite when the difference of the bounds overflows.
    *
    * @param min
    *   Minimum value in the range. A column that evaluates to a numeric. Must be a constant.
@@ -11545,7 +11651,7 @@ object functions {
     Column.fn("kll_sketch_get_n_double", e)
 
   /**
-   * Merges two KLL bigint sketch buffers together into one.
+   * Merges two KLL bigint sketch buffers together into one. The result has the k of `left`.
    *
    * @param left
    *   The first KLL bigint sketch. A column that evaluates to a binary.
@@ -11560,7 +11666,7 @@ object functions {
     Column.fn("kll_sketch_merge_bigint", left, right)
 
   /**
-   * Merges two KLL float sketch buffers together into one.
+   * Merges two KLL float sketch buffers together into one. The result has the k of `left`.
    *
    * @param left
    *   The first KLL float sketch. A column that evaluates to a binary.
@@ -11575,7 +11681,7 @@ object functions {
     Column.fn("kll_sketch_merge_float", left, right)
 
   /**
-   * Merges two KLL double sketch buffers together into one.
+   * Merges two KLL double sketch buffers together into one. The result has the k of `left`.
    *
    * @param left
    *   The first KLL double sketch. A column that evaluates to a binary.
@@ -11597,6 +11703,9 @@ object functions {
    * has element type DOUBLE, NULL elements are treated as 0.0, requesting the minimum quantile. A
    * NULL-containing array that needs an implicit element cast fails analysis. For example, SQL
    * `array(0.5D, NULL)` is accepted, but `array(0.5, NULL)` fails.
+   *
+   * An empty sketch, such as the one that `kll_sketch_agg_bigint` returns for no non-NULL input
+   * values, also returns NULL, but a rank outside [0, 1] still fails.
    *
    * @param sketch
    *   The KLL bigint sketch binary representation. A column that evaluates to a binary.
@@ -11620,6 +11729,9 @@ object functions {
    * NULL-containing array that needs an implicit element cast fails analysis. For example, SQL
    * `array(0.5D, NULL)` is accepted, but `array(0.5, NULL)` fails.
    *
+   * An empty sketch, such as the one that `kll_sketch_agg_float` returns for no non-NULL input
+   * values, also returns NULL, but a rank outside [0, 1] still fails.
+   *
    * @param sketch
    *   The KLL float sketch binary representation. A column that evaluates to a binary.
    * @param rank
@@ -11641,6 +11753,9 @@ object functions {
    * has element type DOUBLE, NULL elements are treated as 0.0, requesting the minimum quantile. A
    * NULL-containing array that needs an implicit element cast fails analysis. For example, SQL
    * `array(0.5D, NULL)` is accepted, but `array(0.5, NULL)` fails.
+   *
+   * An empty sketch, such as the one that `kll_sketch_agg_double` returns for no non-NULL input
+   * values, also returns NULL, but a rank outside [0, 1] still fails.
    *
    * @param sketch
    *   The KLL double sketch binary representation. A column that evaluates to a binary.
@@ -16344,7 +16459,6 @@ object functions {
    *   Affected by these public SQL configurations:
    *   - `spark.sql.columnNameOfCorruptRecord`
    *   - `spark.sql.session.timeZone`
-   *   - `spark.sql.xml.variant.respectInferSchema`
    */
   // scalastyle:on line.size.limit
   def from_xml(e: Column, schema: StructType, options: java.util.Map[String, String]): Column =
@@ -16374,7 +16488,6 @@ object functions {
    *   - `spark.sql.columnNameOfCorruptRecord`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
-   *   - `spark.sql.xml.variant.respectInferSchema`
    */
   // scalastyle:on line.size.limit
   def from_xml(e: Column, schema: String, options: java.util.Map[String, String]): Column = {
@@ -16400,7 +16513,6 @@ object functions {
    *   - `spark.sql.columnNameOfCorruptRecord`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
-   *   - `spark.sql.xml.variant.respectInferSchema`
    */
   // scalastyle:on line.size.limit
   def from_xml(e: Column, schema: Column): Column = {
@@ -16431,7 +16543,6 @@ object functions {
    *   - `spark.sql.columnNameOfCorruptRecord`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
-   *   - `spark.sql.xml.variant.respectInferSchema`
    */
   // scalastyle:on line.size.limit
   def from_xml(e: Column, schema: Column, options: java.util.Map[String, String]): Column =
@@ -16456,7 +16567,6 @@ object functions {
    *   Affected by these public SQL configurations:
    *   - `spark.sql.columnNameOfCorruptRecord`
    *   - `spark.sql.session.timeZone`
-   *   - `spark.sql.xml.variant.respectInferSchema`
    */
   def from_xml(e: Column, schema: StructType): Column =
     from_xml(e, schema, Map.empty[String, String].asJava)

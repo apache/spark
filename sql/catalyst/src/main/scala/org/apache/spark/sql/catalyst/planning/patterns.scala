@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.planning
 
+import scala.util.Try
+
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions._
@@ -228,7 +230,8 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
         case EqualTo(l, r) if canEvaluate(l, left) && canEvaluate(r, right) => Some((l, r))
         case EqualTo(l, r) if canEvaluate(l, right) && canEvaluate(r, left) => Some((r, l))
         // Replace null with default value for joining key, then those rows with null in it could
-        // be joined together
+        // be joined together. `nullSafeKeysWithNullDefault` recognizes this shape, so keep the two
+        // in sync.
         case EqualNullSafe(l, r) if canEvaluate(l, left) && canEvaluate(r, right) =>
           Seq((Coalesce(Seq(l, Literal.default(l.dataType))),
             Coalesce(Seq(r, Literal.default(r.dataType)))),
@@ -259,6 +262,27 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
         None
       }
   }
+
+  /**
+   * Returns the ordinals of the keys that the rewrite of `e <=> ...` above turns into
+   * `coalesce(e, default)`, followed by `isnull(e)`, when the default of e's type is NULL, as for
+   * NullType or a user-defined type stored as NullType. Such a key is NULL on every row of both
+   * sides, so a NULL in it does not keep a row from matching. A NULL literal of another type,
+   * e.g. in a key written as `coalesce(a, NULL)` on an integer column, never equals its type's
+   * default. `Literal.default` throws for a type without a default, so such a key is not returned.
+   */
+  def nullSafeKeysWithNullDefault(keys: Seq[Expression]): Set[Int] =
+    keys.indices.filter { i =>
+      keys(i) match {
+        case Coalesce(Seq(e, default @ Literal(null, _)))
+            if Try(Literal.default(e.dataType)).toOption.contains(default) =>
+          keys.lift(i + 1).exists {
+            case IsNull(c) => c.semanticEquals(e)
+            case _ => false
+          }
+        case _ => false
+      }
+    }.toSet
 }
 
 /**
@@ -696,7 +720,7 @@ object GroupBasedRowLevelOperation extends RowLevelOperationExtractor {
   type ReturnType = (ReplaceData, Expression, Option[Expression], LogicalPlan)
 
   def unapply(plan: LogicalPlan): Option[ReturnType] = plan match {
-    case rd @ ReplaceData(ExtractV2Table(table), cond, query, _, _, groupFilterCond, _) =>
+    case rd @ ReplaceData(ExtractV2Table(table), cond, query, _, _, _, groupFilterCond, _) =>
       // group-based UPDATEs that are rewritten as UNION read the table twice
       val allowMultipleReads = rd.operation.command == UPDATE
       val readRelation = findReadRelation(table, query, allowMultipleReads)
@@ -722,7 +746,7 @@ object DeltaBasedRowLevelOperation extends RowLevelOperationExtractor {
   type ReturnType = (WriteDelta, Expression, Option[Expression], LogicalPlan)
 
   def unapply(plan: LogicalPlan): Option[ReturnType] = plan match {
-    case wd @ WriteDelta(ExtractV2Table(table), cond, query, _, _, groupFilterCond, _) =>
+    case wd @ WriteDelta(ExtractV2Table(table), cond, query, _, _, _, groupFilterCond, _) =>
       val readRelation = findReadRelation(table, query, allowMultipleReads = false)
       readRelation.map((wd, cond, groupFilterCond, _))
 

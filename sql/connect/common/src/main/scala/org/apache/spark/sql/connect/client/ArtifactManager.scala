@@ -384,6 +384,7 @@ class ArtifactManager(
         }
       }
       override def onError(throwable: Throwable): Unit = {
+        stubState.responseValidator.invalidateSessionOnError(throwable)
         promise.failure(throwable)
       }
       override def onCompleted(): Unit = {

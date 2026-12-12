@@ -21,13 +21,17 @@ import java.util.concurrent.TimeUnit.NANOSECONDS
 
 import org.apache.hadoop.conf.Configuration
 
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
+import org.apache.spark.internal.LogKeys.{JOIN_SIDE, JOIN_TYPE}
 import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
+import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.analysis.WidenStatefulOpNullability
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, GenericInternalRow, JoinedRow, Literal, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
+import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -39,7 +43,7 @@ import org.apache.spark.sql.execution.streaming.operators.stateful.join.Symmetri
 import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.internal.{SessionState, SQLConf}
 import org.apache.spark.sql.streaming.OutputMode
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.apache.spark.util.{CompletionIterator, SerializableConfiguration}
 
 
@@ -220,6 +224,14 @@ case class StreamingSymmetricHashJoinExec(
       .forall(types => DataTypeUtils.sameType(types._1, types._2)),
     "Join keys from two sides should have same length and types")
 
+  // ExtractEquiJoinKeys rewrites both sides of `<=>` at the same ordinal, and both sides have the
+  // same key types, so the left keys give the ordinals of both sides that a NULL makes
+  // unmatchable.
+  private val nullCheckedKeyOrdinals: Seq[Int] = {
+    val alwaysNullKeys = ExtractEquiJoinKeys.nullSafeKeysWithNullDefault(leftKeys)
+    leftKeys.indices.filterNot(alwaysNullKeys.contains)
+  }
+
   private val storeConf = new StateStoreConf(conf)
   private val hadoopConfBcast =
     SerializableConfiguration.broadcast(
@@ -227,6 +239,44 @@ case class StreamingSymmetricHashJoinExec(
       SessionState.newHadoopConf(sparkContext.hadoopConfiguration, conf))
   private val allowMultipleStatefulOperators =
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
+
+  /**
+   * The eviction rules of this join, read when the planner builds it on the driver, from the confs
+   * that the checkpoint restores. They travel with the plan, so executors do not read them.
+   */
+  private[sql] val evictionRules: JoinEvictionRules = JoinEvictionRules.fromConf(conf)
+  private val accountsForKeyShiftInStateWatermark =
+    !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK)
+
+
+  private val joinKeyOrdinalForWatermark =
+    StreamingSymmetricHashJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
+
+  private def inputsOf(side: JoinSide): (Seq[Attribute], Seq[Attribute]) = side match {
+    case LeftSide => (left.output, right.output)
+    case RightSide => (right.output, left.output)
+  }
+
+  private def stateEviction(side: JoinSide, rules: JoinEvictionRules): JoinStateEviction = {
+    val (input, other) = inputsOf(side)
+    StreamingJoinHelper.stateEviction(
+      input, other, joinKeyOrdinalForWatermark, condition.full, rules)
+  }
+
+  /**
+   * The offsets, from the event time of the input of `probingSide`, of the range of the other
+   * input's event time whose state format 4 state that input's joiner scans for a match, see
+   * StreamingJoinHelper.getRangeScanOffsets. The joiner uses them only while it evicts its own
+   * input by a value predicate.
+   */
+  private def rangeScanOffsets(probingSide: JoinSide): Option[(Long, Long)] = {
+    val (probing, probed) = inputsOf(probingSide)
+    for {
+      thisTime <- WatermarkSupport.findEventTimeColumn(probing, !allowMultipleStatefulOperators)
+      otherTime <- WatermarkSupport.findEventTimeColumn(probed, !allowMultipleStatefulOperators)
+      offsets <- StreamingJoinHelper.getRangeScanOffsets(condition.full, thisTime, otherTime)
+    } yield offsets
+  }
 
   private val useVirtualColumnFamilies = stateFormatVersion >= 3
 
@@ -296,6 +346,81 @@ case class StreamingSymmetricHashJoinExec(
     }
   }
 
+  /**
+   * Checks how [[StreamingJoinHelper.stateEviction]] evicts each input with its own watermark,
+   * in the first micro-batch of a run:
+   *  - it fails a join that would never emit the unmatched rows of an input, because the
+   *    condition bounds that input only through a column or expression that eviction does not
+   *    accept;
+   *  - it warns when such an input's unmatched rows are not emitted, as its state then grows
+   *    without limit;
+   *  - an input that the condition does not bound at all, which the analysis accepts for one
+   *    input of a full outer join, is not evicted and gets neither, as in earlier versions;
+   *  - it warns when a restored checkpoint keeps the earlier eviction of an input by its event
+   *    time with a cutoff solved through another column, which can miss matches; an input whose
+   *    event time the condition bounds gets no warning, as that cutoff is then at or below the
+   *    event time's own one.
+   */
+  private[sql] def checkStateEviction(): Unit = {
+    Seq(LeftSide, RightSide).foreach { side =>
+      val input = inputsOf(side)._1
+      if (input.exists(_.metadata.contains(EventTimeWatermark.delayKey))) {
+        stateEviction(side, evictionRules) match {
+          // Only the cutoff solved over the whole input can evict it, through another column.
+          // An input that the condition does not bound at all is not evicted either, which the
+          // analysis accepts for one input of a full outer join, so it gets neither case.
+          case JoinStateEviction.NotEvicted
+              if stateEviction(side, evictionRules.copy(wholeInputFallback = true)) !=
+                JoinStateEviction.NotEvicted =>
+            if (emitsUnmatchedRows(side)) {
+              throw new AnalysisException(
+                errorClass = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.UNEVALUABLE_BOUND",
+                messageParameters = Map("side" -> side.toString, "joinType" -> joinType.sql))
+            }
+            logWarning(log"The ${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
+              log"${MDC(JOIN_TYPE, joinType.sql)} join is never evicted, so its state grows " +
+              log"without limit: its join condition bounds it only through a column or " +
+              log"expression that state eviction cannot evaluate exactly, such as a numeric " +
+              log"column, a cast to TIMESTAMP, or arithmetic inside a cast. Bound the event time " +
+              log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
+              log"for example a column that `timestamp_seconds` computes before the join.")
+          // A restored checkpoint evicts by the event time with the cutoff solved over the whole
+          // input. That cutoff is at or below the event time's own one when the condition bounds
+          // the event time, so only an input that a new checkpoint evicts otherwise can miss
+          // matches.
+          case JoinStateEviction.ByValue(column, false) if !evictionRules.legacyMode &&
+              newEviction(side) != JoinStateEviction.ByValue(column, true) =>
+            // With a new checkpoint, an input that the condition bounds only through what
+            // eviction can't evaluate is not evicted, so the query needs another bound too.
+            val remedy = if (newEviction(side) == JoinStateEviction.NotEvicted) {
+              log" Its join condition bounds that input only through a column or expression " +
+                log"that state eviction cannot evaluate exactly, so also bound the event time " +
+                log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
+                log"for example a column that `timestamp_seconds` computes before the join."
+            } else {
+              log""
+            }
+            logWarning(log"The checkpoint keeps the earlier eviction of the " +
+              log"${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
+              log"${MDC(JOIN_TYPE, joinType.sql)} join: its state is evicted by its event " +
+              log"time with a cutoff that the join condition gives only through another " +
+              log"column, so the join can miss matches of that input. Start the query from a " +
+              log"new checkpoint to use the new eviction." + remedy)
+          case _ =>
+        }
+      }
+    }
+  }
+
+  /** How a new checkpoint would evict the input. */
+  private def newEviction(side: JoinSide): JoinStateEviction = stateEviction(side,
+    evictionRules.copy(evictByBoundedColumn = true, wholeInputFallback = false))
+
+  private def emitsUnmatchedRows(side: JoinSide): Boolean = (side, joinType) match {
+    case (_, FullOuter) | (LeftSide, LeftOuter) | (RightSide, RightOuter) => true
+    case _ => false
+  }
+
   override def getColFamilySchemas(
       shouldBeNullable: Boolean): Map[String, StateStoreColFamilySchema] = {
     assert(useVirtualColumnFamilies)
@@ -327,6 +452,10 @@ case class StreamingSymmetricHashJoinExec(
       hadoopConf: Configuration,
       batchId: Long,
       stateSchemaVersion: Int): List[StateSchemaValidationResult] = {
+    val valueSchemaValidator = Option.when(
+      session.sessionState.conf.getConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS)) {
+      validateJoinValueSchema _
+    }
     if (useVirtualColumnFamilies) {
       val info = getStateInfo
       val stateSchemaDir = stateSchemaDirPath()
@@ -336,7 +465,8 @@ case class StreamingSymmetricHashJoinExec(
       // so we hardcode 3 here for the VCF path.
       val effectiveSchemaVersion = 3
       validateAndWriteStateSchema(
-        hadoopConf, batchId, effectiveSchemaVersion, info, stateSchemaDir, session
+        hadoopConf, batchId, effectiveSchemaVersion, info, stateSchemaDir, session,
+        valueSchemaValidator = valueSchemaValidator
       )
     } else {
       var result: Map[String, (StructType, StructType)] = Map.empty
@@ -356,8 +486,31 @@ case class StreamingSymmetricHashJoinExec(
           WidenStatefulOpNullability.widenStateSchema(keySchema), 0,
           WidenStatefulOpNullability.widenStateSchema(valueSchema)))
         StateSchemaCompatibilityChecker.validateAndMaybeEvolveStateSchema(getStateInfo, hadoopConf,
-          newStateSchema, session.sessionState, stateSchemaVersion, storeName = stateStoreName)
+          newStateSchema, session.sessionState, stateSchemaVersion, storeName = stateStoreName,
+          valueSchemaValidator = valueSchemaValidator)
       }.toList
+    }
+  }
+
+  private def validateJoinValueSchema(
+      storeId: StateStoreId,
+      storedSchema: StateStoreColFamilySchema,
+      newSchema: StateStoreColFamilySchema): Unit = {
+    // Changing join eligibility can swap a retained timestamp with another timestamp. The
+    // ordinary compatibility check accepts this because it compares fields by position and type.
+    // A rename that preserves the watermark is compatible. Detecting a swap between two
+    // watermarked columns would require persisting column identity.
+    storedSchema.valueSchema.fields.zip(newSchema.valueSchema.fields).find {
+      case (stored, current) =>
+        stored.dataType == TimestampType && stored.name != current.name &&
+          stored.metadata.contains(EventTimeWatermark.delayKey) !=
+            current.metadata.contains(EventTimeWatermark.delayKey)
+    }.foreach { case (stored, current) =>
+      val storeName = if (useVirtualColumnFamilies) newSchema.colFamilyName else storeId.storeName
+      throw new SparkUnsupportedOperationException(
+        errorClass = "STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED",
+        messageParameters = Map(
+          "storeName" -> storeName, "storedColumn" -> stored.name, "newColumn" -> current.name))
     }
   }
 
@@ -403,8 +556,6 @@ case class StreamingSymmetricHashJoinExec(
     // Create left and right side hash joiners and store in the joiner manager.
     // Both sides should use the same store generator if we are re-using the same store instance.
     val joinStateManagerStoreGenerator = new JoinStateManagerStoreGenerator()
-    val joinKeyOrdinalForWatermark =
-      StreamingSymmetricHashJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
     val joinerManager = OneSideHashJoinerManager(
       new OneSideHashJoiner(
         LeftSide, left.output, leftKeys, leftInputIter,
@@ -701,6 +852,16 @@ case class StreamingSymmetricHashJoinExec(
 
     private[this] val keyGenerator = UnsafeProjection.create(joinKeys, inputAttributes)
 
+    // Without the setting, only a NULL watermarked key is skipped, as before Spark 4.5.
+    private[this] val hasNullKey: UnsafeRow => Boolean =
+      if (!conf.getConf(SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS)) {
+        key => joinKeyOrdinalForWatermark.exists(key.isNullAt)
+      } else if (nullCheckedKeyOrdinals.size == joinKeys.size) {
+        _.anyNull
+      } else {
+        key => nullCheckedKeyOrdinals.exists(key.isNullAt)
+      }
+
     private[this] val stateKeyWatermarkPredicateFunc = stateWatermarkPredicate match {
       case Some(JoinStateKeyWatermarkPredicate(expr, _, _)) =>
         // inputSchema can be empty as expr should only have BoundReferences and does not require
@@ -710,21 +871,50 @@ case class StreamingSymmetricHashJoinExec(
         Predicate.create(Literal(false), Seq.empty).eval _ // false = do not remove if no predicate
     }
 
-    private[this] val stateValueWatermarkPredicateFunc = stateWatermarkPredicate match {
-      case Some(JoinStateValueWatermarkPredicate(expr, _, _)) =>
-        Predicate.create(expr, inputAttributes).eval _
-      case _ =>
-        Predicate.create(Literal(false), Seq.empty).eval _  // false = do not remove if no predicate
-    }
-
     private[this] var updatedStateRowsCount = 0
     private[this] var numRemovedFromOtherSideDuringJoinCount = 0
     private[this] val allowMultipleStatefulOperators: Boolean =
       conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
 
-    // V4 range scan for time-interval joins (SPARK-55147). Extracts constant interval
-    // offsets from the join condition using getStateValueWatermark(eventWatermark=0).
-    // The -1 eviction adjustment widens range by ~1ms/side; postJoinFilter handles exact bounds.
+    // When the join condition bounds the column that the value predicate tests, a row with a NULL
+    // in it can never match, and `column <= cutoff` never holds for it. For the exceptions, which
+    // test the event time that the condition need not bound, see StreamingJoinHelper.stateEviction.
+    private[this] val isEvictionColumnNull: UnsafeRow => Boolean = stateWatermarkPredicate match {
+      case Some(JoinStateValueWatermarkPredicate(LessThanOrEqual(column, _), _, _, true)) =>
+        Predicate.create(IsNull(column), inputAttributes).eval _
+      case _ => _ => false
+    }
+
+    // Such a row is not stored, but an earlier version or the legacy mode can have stored one.
+    // State format 4 evicts it through its index instead, which holds a NULL at timestamp 0: the
+    // first micro-batch of each run scans the index from its beginning (SPARK-62038), as every
+    // micro-batch in the legacy mode does, so it evicts such a row once its cutoff reaches 0.
+    private[this] val stateValueWatermarkPredicateFunc = stateWatermarkPredicate match {
+      case Some(JoinStateValueWatermarkPredicate(expr @ LessThanOrEqual(column, _), _, _, true)) =>
+        Predicate.create(Or(expr, IsNull(column)), inputAttributes).eval _
+      case Some(JoinStateValueWatermarkPredicate(expr, _, _, _)) =>
+        Predicate.create(expr, inputAttributes).eval _
+      case _ =>
+        Predicate.create(Literal(false), Seq.empty).eval _  // false = do not remove if no predicate
+    }
+
+    // For the right side of a left semi join: whether a cutoff at the late-events watermark that
+    // is exact today shows that no left row passing late filtering can match a key and row.
+    private[this] lazy val noLeftRowCanMatch: (UnsafeRow, UnsafeRow) => Boolean =
+      if (joinType == LeftSemi && joinSide == RightSide) {
+        val (keyCutoff, valueCutoff) = getLeftSemiExactRightCutoffs(left.output, right.output,
+          leftKeys, rightKeys, condition.full, eventTimeWatermarkForLateEvents,
+          useFirstEventTimeColumn = !allowMultipleStatefulOperators)
+        val keyFunc = keyCutoff.map(Predicate.create(_, Seq.empty).eval _)
+        val valueFunc = valueCutoff.map(Predicate.create(_, inputAttributes).eval _)
+        (key, row) => keyFunc.exists(_(key)) || valueFunc.exists(_(row))
+      } else {
+        (_, _) => false
+      }
+
+    // V4 range scan for time-interval joins (SPARK-55147). Takes the offsets of the other side's
+    // event time from the comparisons of the join condition that give them exactly; see
+    // StreamingJoinHelper.getRangeScanOffsets. postJoinFilter handles exact bounds.
     private[this] val scanRangeOffsets: Option[(Long, Long)] = {
       val isV4TimeIntervalJoin = stateFormatVersion >= 4 && (stateWatermarkPredicate match {
         case Some(_: JoinStateValueWatermarkPredicate) => true
@@ -734,28 +924,10 @@ case class StreamingSymmetricHashJoinExec(
       if (!isV4TimeIntervalJoin) {
         None
       } else {
-        val (thisSideAttrs, otherSideAttrs) = joinSide match {
-          case LeftSide => (left.output, right.output)
-          case RightSide => (right.output, left.output)
-        }
-
         // Scan bounds must constrain the event-time columns used by the index and probe.
         // Bounds on other columns cannot limit this scan. If either event-time bound is
         // missing, scan all rows for the join key.
-        val thisEventTime = WatermarkSupport.findEventTimeColumn(
-          thisSideAttrs, !allowMultipleStatefulOperators).toSeq
-        val otherEventTime = WatermarkSupport.findEventTimeColumn(
-          otherSideAttrs, !allowMultipleStatefulOperators).toSeq
-        val lowerBoundMs = StreamingJoinHelper.getStateValueWatermark(
-          AttributeSet(otherEventTime), AttributeSet(thisEventTime), condition.full, Some(0L))
-        val upperBoundMs = StreamingJoinHelper.getStateValueWatermark(
-          AttributeSet(thisEventTime), AttributeSet(otherEventTime), condition.full, Some(0L))
-
-        (lowerBoundMs, upperBoundMs) match {
-          case (Some(lower), Some(upper)) =>
-            Some((lower * 1000L, -upper * 1000L)) // ms -> us
-          case _ => None
-        }
+        rangeScanOffsets(joinSide)
       }
     }
 
@@ -843,12 +1015,23 @@ case class StreamingSymmetricHashJoinExec(
 
       nonLateRows.flatMap { row =>
         val thisRow = row.asInstanceOf[UnsafeRow]
-        // If this row fails the pre join filter, that means it can never satisfy the full join
-        // condition no matter what other side row it's matched with. This allows us to avoid
-        // adding it to the state, and generate an outer join row immediately (or do nothing in
-        // the case of inner join).
-        if (preJoinFilter(thisRow)) {
-          val key = keyGenerator(thisRow)
+        // If this row fails the pre join filter, or its eviction column is NULL where the join
+        // condition bounds that column, that means it can never satisfy the full join condition
+        // no matter what other side row it's matched with. This allows us to avoid adding it to
+        // the state, and generate an outer join row immediately (or do nothing in the case of
+        // inner join).
+        val key =
+          if (preJoinFilter(thisRow) && !isEvictionColumnNull(thisRow)) keyGenerator(thisRow)
+          else null
+        // A row whose join key has a NULL can never match, as in a batch join, and eviction by a
+        // NULL watermarked key may never reach it, so it is handled as a row that fails the pre
+        // join filter. Null-safe equality compares keys that are not NULL, except for operands
+        // whose type's default is NULL, whose coalesce keys `hasNullKey` leaves out.
+        // Rows with a NULL watermarked key that a checkpoint already holds stay in state on state
+        // formats V1 to V3, which never evict them, and they are not matched again. V4 evicts
+        // them in the first batch of each run, whose eviction scan starts at the beginning of its
+        // timestamp index.
+        if (key != null && !hasNullKey(key)) {
           // If the join type is Left Semi and this is the right side, we can remove the matched
           // row from the other (left) side's state, since the row won't be produced anymore for
           // the following input rows.
@@ -896,7 +1079,18 @@ case class StreamingSymmetricHashJoinExec(
         //   is done at this point. That said, input can be skipped to be added to the state store
         //   if input is going to be evicted in this batch. Though, input should be added to the
         //   state store if it's right outer join or full outer join, as unmatched output is
-        //   handled during state eviction.
+        //   handled during state eviction. A left semi join processes the right side first, so
+        //   the left input of this batch has not probed it yet: an input this batch evicts is
+        //   added, and the eviction at the end of the batch removes it, unless a cutoff at the
+        //   late-events watermark that is exact today shows no left row passing late filtering
+        //   can match it (see getLeftSemiExactRightCutoffs). Those cutoffs use the earlier
+        //   counting, which counts a day as 24 hours and reads truncating casts as exact, so they
+        //   leave out whole days in a time zone with daylight saving time and truncating casts.
+        //   Under either counting, a bound on another right column gives no exact cutoff, since
+        //   the join applies it to the right event time.
+        //   TODO(SPARK-61344): skip such inputs for a bound on another right column too once its
+        //   cutoff is exact. Skipping them for whole days and casts with the lower cutoffs of new
+        //   checkpoints is separate open work.
         val isLeftSemiWithMatch = joinType == LeftSemi && joinSide == LeftSide && iteratorNotEmpty
         val shouldAddToState = if (isLeftSemiWithMatch) {
           false
@@ -910,6 +1104,8 @@ case class StreamingSymmetricHashJoinExec(
             !stateKeyWatermarkPredicateFunc(key) && !stateValueWatermarkPredicateFunc(thisRow)
 
           isNotEvictingInThisBatch ||
+            // if a left row of this batch, which probes after this side, can still match it
+            (joinType == LeftSemi && !noLeftRowCanMatch(key, thisRow)) ||
             // if the input is producing "unmatched row" in this batch
             (
               (joinType == RightOuter && !iteratorNotEmpty) ||
@@ -934,6 +1130,20 @@ case class StreamingSymmetricHashJoinExec(
     }
 
     /**
+     * Whether the value predicate tests the column that state format 4 orders this input's state
+     * by: its first watermarked column, see SymmetricHashJoinStateManagerV4. The state is then
+     * evicted through its index. A predicate on another column, which the join condition bounds,
+     * see StreamingJoinHelper.stateEviction, evicts it by a scan of the whole state instead.
+     */
+    private[this] lazy val evictsByStateTimestamp: Boolean = stateWatermarkPredicate match {
+      case Some(JoinStateValueWatermarkPredicate(expr, _, _, _)) =>
+        WatermarkSupport.findEventTimeColumnIndex(
+          inputAttributes, allowMultipleEventTimeColumns = false)
+          .contains(inputAttributes.indexWhere(expr.references.contains))
+      case _ => true
+    }
+
+    /**
      * Remove the old state key-value pairs from this joiner's state manager based on the state
      * watermark predicate, and return the number of removed rows.
      */
@@ -949,10 +1159,13 @@ case class StreamingSymmetricHashJoinExec(
                 watermarkMsToStateTimestamp(stateWatermark),
                 prevStateWatermark.map(watermarkMsToStateTimestamp))
           }
-        case Some(JoinStateValueWatermarkPredicate(_, stateWatermark, prevStateWatermark)) =>
+        case Some(JoinStateValueWatermarkPredicate(_, stateWatermark, prevStateWatermark, _)) =>
           joinStateManager match {
             case s: SupportsEvictByCondition =>
               s.evictByValueCondition(stateValueWatermarkPredicateFunc)
+
+            case s: SupportsEvictByValueScan if !evictsByStateTimestamp =>
+              s.evictByValueScan(stateValueWatermarkPredicateFunc)
 
             case s: SupportsEvictByTimestamp =>
               s.evictByTimestamp(
@@ -986,10 +1199,13 @@ case class StreamingSymmetricHashJoinExec(
                 watermarkMsToStateTimestamp(stateWatermark),
                 prevStateWatermark.map(watermarkMsToStateTimestamp))
           }
-        case Some(JoinStateValueWatermarkPredicate(_, stateWatermark, prevStateWatermark)) =>
+        case Some(JoinStateValueWatermarkPredicate(_, stateWatermark, prevStateWatermark, _)) =>
           joinStateManager match {
             case s: SupportsEvictByCondition =>
               s.evictAndReturnByValueCondition(stateValueWatermarkPredicateFunc)
+
+            case s: SupportsEvictByValueScan if !evictsByStateTimestamp =>
+              s.evictAndReturnByValueScan(stateValueWatermarkPredicateFunc)
 
             case s: SupportsEvictByTimestamp =>
               s.evictAndReturnByTimestamp(
@@ -1129,7 +1345,7 @@ case class StreamingSymmetricHashJoinExec(
     val (leftStateWatermark, rightStateWatermark) =
       StreamingSymmetricHashJoinHelper.getStateWatermark(
         left.output, right.output, leftKeys, rightKeys, condition.full, Some(inputWatermarkMs),
-        !allowMultipleStatefulOperators)
+        evictionRules, accountsForKeyShiftInStateWatermark)
 
     if (joinType == LeftSemi) {
       // Only left columns are output. Without a watermarked left column, the watermark is lost;

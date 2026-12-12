@@ -240,6 +240,32 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * Adds a number of days to a date represented as days since 1970-01-01.
+   * @return a date value, expressed in days since 1970-01-01.
+   */
+  def dateAddDays(days: Int, numDays: Int, context: QueryContext): Int = {
+    try {
+      Math.addExact(days, numDays)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.dateAddDaysOverflowError(days, numDays, context)
+    }
+  }
+
+  /**
+   * Subtracts a number of days from a date represented as days since 1970-01-01.
+   * @return a date value, expressed in days since 1970-01-01.
+   */
+  def dateSubtractDays(days: Int, numDays: Int, context: QueryContext): Int = {
+    try {
+      Math.subtractExact(days, numDays)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.dateSubtractDaysOverflowError(days, numDays, context)
+    }
+  }
+
+  /**
    * Adds an year-month interval to a date represented as days since 1970-01-01.
    * @return a date value, expressed in days since 1970-01-01.
    */
@@ -970,6 +996,39 @@ object DateTimeUtils extends SparkDateTimeUtils {
     val months = Math.toIntExact(period.toTotalMonths)
     val days = period.getDays
     new CalendarInterval(months, days, 0)
+  }
+
+  /**
+   * Returns the number of days from `startDay` to `endDay`, both expressed as days since
+   * 1970-01-01.
+   *
+   * @throws SparkArithmeticException with the error condition `DATETIME_OVERFLOW` if the number
+   *         of days does not fit in an `Int`.
+   */
+  def daysBetween(endDay: Int, startDay: Int, context: QueryContext): Int = {
+    try {
+      Math.subtractExact(endDay, startDay)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.subtractDatesOverflowError(endDay, startDay, context)
+    }
+  }
+
+  /**
+   * Subtracts two dates expressed as days since 1970-01-01, and returns the difference in
+   * microseconds, as a day-time interval stores it.
+   *
+   * @throws SparkArithmeticException with the error condition `DATETIME_OVERFLOW` if the
+   *         difference does not fit in a `Long` number of microseconds.
+   */
+  def subtractDatesToMicros(endDay: Int, startDay: Int, context: QueryContext): Long = {
+    try {
+      // The difference of two Ints always fits in a Long.
+      Math.multiplyExact(endDay.toLong - startDay, MICROS_PER_DAY)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.subtractDatesOverflowError(endDay, startDay, context)
+    }
   }
 
   /**

@@ -23,6 +23,7 @@ import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import com.google.protobuf.{Any => ProtoAny}
@@ -33,11 +34,12 @@ import io.grpc.stub.StreamObserver
 import org.json4s.JsonDSL._
 import org.json4s.jackson.JsonMethods
 
-import org.apache.spark.{QueryContextType, SparkEnv, SparkException, SparkThrowable}
+import org.apache.spark.{QueryContextType, SparkEnv, SparkException, SparkThrowable, SparkThrowableHelper}
 import org.apache.spark.api.python.PythonException
 import org.apache.spark.connect.proto.FetchErrorDetailsResponse
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{OP_TYPE, SESSION_ID, USER_ID}
+import org.apache.spark.internal.config.ConfigEntry
 import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.connect.service.{ExecuteEventsManager, SessionHolder, SessionKey, SparkConnectService}
 import org.apache.spark.sql.internal.SQLConf
@@ -45,6 +47,32 @@ import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
 
 private[connect] object ErrorUtils extends Logging {
+
+  private def compatibleErrorClass(error: SparkThrowable): (String, Map[String, String]) = {
+    val parameters = Option(error.getMessageParameters)
+      .map(_.asScala.toMap)
+      .getOrElse(Map.empty[String, String])
+    if (error.getCondition == "FAILED_JDBC.WRITE") {
+      // Connect clients have no negotiated error-catalog capability. Keep the URL supplied
+      // by the WRITE error; it has already been redacted by JDBCOptions.
+      (
+        "FAILED_JDBC.UNCLASSIFIED",
+        Map(
+          "url" -> parameters.getOrElse("url", "jdbc:"),
+          "message" -> s"Write rows to the table ${parameters.getOrElse("tableName", "")}."))
+    } else {
+      (error.getCondition, parameters)
+    }
+  }
+
+  private def compatibleErrorMessage(error: Throwable): String = error match {
+    case sparkThrowable: SparkThrowable if sparkThrowable.getCondition == "FAILED_JDBC.WRITE" =>
+      val (errorClass, parameters) = compatibleErrorClass(sparkThrowable)
+      // Python clients retain the server message, while Scala clients render the condition.
+      // Both channels must name the projected condition that an older client can reconstruct.
+      SparkThrowableHelper.getMessage(errorClass, parameters)
+    case _ => error.getMessage
+  }
 
   private def allClasses(cl: Class[_]): Seq[Class[_]] = {
     val classes = ArrayBuffer.empty[Class[_]]
@@ -86,7 +114,7 @@ private[connect] object ErrorUtils extends Logging {
       val builder = FetchErrorDetailsResponse.Error
         .newBuilder()
         .setMessage(
-          Option(currentError.getMessage)
+          Option(compatibleErrorMessage(currentError))
             .filter(_.nonEmpty)
             .getOrElse(currentError.getClass.getName))
         .addAllErrorTypeHierarchy(
@@ -116,8 +144,9 @@ private[connect] object ErrorUtils extends Logging {
         case sparkThrowable: SparkThrowable =>
           val sparkThrowableBuilder = FetchErrorDetailsResponse.SparkThrowable
             .newBuilder()
-          if (sparkThrowable.getCondition != null) {
-            sparkThrowableBuilder.setErrorClass(sparkThrowable.getCondition)
+          val (errorClass, parameters) = compatibleErrorClass(sparkThrowable)
+          if (errorClass != null) {
+            sparkThrowableBuilder.setErrorClass(errorClass)
           }
           for (queryCtx <- sparkThrowable.getQueryContext) {
             val builder = FetchErrorDetailsResponse.QueryContext
@@ -169,7 +198,7 @@ private[connect] object ErrorUtils extends Logging {
           // FetchErrorDetails RPC doesn't crash with a NullPointerException.
           val messageParameters = sparkThrowable.getMessageParameters
           if (messageParameters != null) {
-            sparkThrowableBuilder.putAllMessageParameters(messageParameters)
+            sparkThrowableBuilder.putAllMessageParameters(parameters.asJava)
           }
           builder.setSparkThrowable(sparkThrowableBuilder.build())
         case _ =>
@@ -240,18 +269,26 @@ private[connect] object ErrorUtils extends Logging {
         }
         val errorClass = e.getCondition
         if (errorClass != null && errorClass.nonEmpty) {
-          val messageParameters = JsonMethods.compact(
-            JsonMethods.render(map2jvalue(e.getMessageParameters.asScala.toMap)))
+          val (compatibleClass, compatibleParameters) = compatibleErrorClass(e)
+          val messageParameters =
+            JsonMethods.compact(JsonMethods.render(map2jvalue(compatibleParameters)))
           if (messageParameters.length <= maxMetadataSize) {
-            errorInfo.putMetadata("errorClass", errorClass)
+            errorInfo.putMetadata("errorClass", compatibleClass)
             errorInfo.putMetadata("messageParameters", messageParameters)
           }
         }
       case _ =>
     }
 
-    val enrichErrorEnabled =
-      sessionHolderOpt.exists(_.session.sqlConf.getConf(Connect.CONNECT_ENRICH_ERROR_ENABLED))
+    // The SQLConf of a session throws on every access if it could not be built, e.g. when the
+    // server has an invalid value for a SQL config. Such a session has no configs of its own, so
+    // read the server's Spark config instead of failing again and hiding the original error.
+    def isEnabled(entry: ConfigEntry[Boolean]): Boolean = sessionHolderOpt.exists { holder =>
+      Try(holder.session.sqlConf.getConf(entry))
+        .orElse(Try(SparkEnv.get.conf.get(entry)))
+        .getOrElse(false)
+    }
+    val enrichErrorEnabled = isEnabled(Connect.CONNECT_ENRICH_ERROR_ENABLED)
     if (enrichErrorEnabled) {
       // Generate a new unique key for this exception.
       val errorId = UUID.randomUUID().toString
@@ -263,8 +300,7 @@ private[connect] object ErrorUtils extends Logging {
     }
 
     lazy val stackTrace = Option(Utils.stackTraceToString(st))
-    val stackTraceEnabled =
-      sessionHolderOpt.exists(_.session.sqlConf.getConf(SQLConf.PYSPARK_JVM_STACKTRACE_ENABLED))
+    val stackTraceEnabled = isEnabled(SQLConf.PYSPARK_JVM_STACKTRACE_ENABLED)
     val withStackTrace =
       if (stackTraceEnabled && stackTrace.nonEmpty) {
         val maxSize = Math.min(
@@ -297,7 +333,7 @@ private[connect] object ErrorUtils extends Logging {
    * an error whose description is empty.
    */
   private def errorDescription(e: Throwable): String = {
-    val message = e.getMessage
+    val message = compatibleErrorMessage(e)
     if (message != null && message.nonEmpty) {
       Utils.abbreviate(message, 2048)
     } else {
