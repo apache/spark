@@ -132,9 +132,10 @@ public class V2ExpressionSQLBuilder {
         case "IS_NULL" -> visitIsNull(visitIsNullOperand(e.children()[0]));
         case "IS_NOT_NULL" -> visitIsNotNull(visitIsNullOperand(e.children()[0]));
         case "STARTS_WITH", "ENDS_WITH", "CONTAINS" -> {
-          // The LIKE pattern is built from the value of the pattern argument, so it must be a
-          // string literal. Any other pattern, such as a column, is not supported.
-          if (!isNonNullStringLiteral(e.children()[1])) {
+          // The default visit methods build LIKE from the pattern rendered as a string literal,
+          // so a predicate whose pattern isSupportedLikePattern rejects, such as a column, is not
+          // supported.
+          if (!isSupportedLikePattern(name, e.children()[1])) {
             yield visitUnexpectedExpr(expr);
           }
           String l = build(e.children()[0]);
@@ -272,11 +273,24 @@ public class V2ExpressionSQLBuilder {
     return v + " IS NOT NULL";
   }
 
-  private static boolean isNonNullStringLiteral(Expression e) {
-    return e instanceof Literal<?> literal && literal.value() != null &&
+  /**
+   * Whether the predicate {@code name} (STARTS_WITH, ENDS_WITH or CONTAINS) is built with
+   * {@code pattern}, its second argument. {@link #visitStartsWith}, {@link #visitEndsWith} and
+   * {@link #visitContains} build LIKE from the pattern rendered as a string literal, with its
+   * quotes removed, so the default accepts only a non-null string literal. For any other pattern,
+   * such as a column, the predicate goes to {@link #visitUnexpectedExpr}. A subclass that
+   * overrides one of those methods to render the pattern another way, e.g. as an argument of a
+   * native function, can accept more patterns for that predicate here. JDBC dialects do not use
+   * this hook: the JDBC SQL builder renders these predicates itself.
+   */
+  protected boolean isSupportedLikePattern(String name, Expression pattern) {
+    return pattern instanceof Literal<?> literal && literal.value() != null &&
       literal.dataType() instanceof StringType;
   }
 
+  /**
+   * Builds STARTS_WITH for a pattern that {@link #isSupportedLikePattern} accepts.
+   */
   protected String visitStartsWith(String l, String r) {
     // Remove quotes at the beginning and end.
     // e.g. converts "'str'" to "str".
@@ -284,6 +298,9 @@ public class V2ExpressionSQLBuilder {
     return likeWithEscape(l, escapeSpecialCharsForLikePattern(value) + "%");
   }
 
+  /**
+   * Builds ENDS_WITH for a pattern that {@link #isSupportedLikePattern} accepts.
+   */
   protected String visitEndsWith(String l, String r) {
     // Remove quotes at the beginning and end.
     // e.g. converts "'str'" to "str".
@@ -291,6 +308,9 @@ public class V2ExpressionSQLBuilder {
     return likeWithEscape(l, "%" + escapeSpecialCharsForLikePattern(value));
   }
 
+  /**
+   * Builds CONTAINS for a pattern that {@link #isSupportedLikePattern} accepts.
+   */
   protected String visitContains(String l, String r) {
     // Remove quotes at the beginning and end.
     // e.g. converts "'str'" to "str".

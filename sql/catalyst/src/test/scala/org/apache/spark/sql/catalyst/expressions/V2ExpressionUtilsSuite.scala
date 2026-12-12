@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Literal => _, _}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => V2Predicate}
 import org.apache.spark.sql.connector.util.V2ExpressionSQLBuilder
-import org.apache.spark.sql.types.{BooleanType, DateType, Decimal, DecimalType, IntegerType, LongType, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, CharType, DateType, Decimal, DecimalType, IntegerType, LongType, StringType, StructType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class V2ExpressionUtilsSuite extends SparkFunSuite {
@@ -141,10 +141,13 @@ class V2ExpressionUtilsSuite extends SparkFunSuite {
     def predicate(name: String, pattern: V2Expression): V2Predicate =
       new V2Predicate(name, Array[V2Expression](FieldReference("email"), pattern))
 
-    val literal = LiteralValue(UTF8String.fromString("ab_"), StringType)
-    assert(builder.build(predicate("STARTS_WITH", literal)) === raw"email LIKE 'ab\_%' ESCAPE '\'")
-    assert(builder.build(predicate("ENDS_WITH", literal)) === raw"email LIKE '%ab\_' ESCAPE '\'")
-    assert(builder.build(predicate("CONTAINS", literal)) === raw"email LIKE '%ab\_%' ESCAPE '\'")
+    Seq(StringType, CharType(3), VarcharType(5)).foreach { dataType =>
+      val literal = LiteralValue(UTF8String.fromString("ab_"), dataType)
+      assert(builder.build(predicate("STARTS_WITH", literal)) ===
+        raw"email LIKE 'ab\_%' ESCAPE '\'")
+      assert(builder.build(predicate("ENDS_WITH", literal)) === raw"email LIKE '%ab\_' ESCAPE '\'")
+      assert(builder.build(predicate("CONTAINS", literal)) === raw"email LIKE '%ab\_%' ESCAPE '\'")
+    }
 
     Seq("STARTS_WITH", "ENDS_WITH", "CONTAINS").foreach { name =>
       Seq(
@@ -161,6 +164,28 @@ class V2ExpressionUtilsSuite extends SparkFunSuite {
           condition = "UNEXPECTED_V2_EXPRESSION",
           parameters = Map("expr" -> s"$name(email, $patternSQL)"))
       }
+    }
+  }
+
+  test("SPARK-61341: a builder subclass can accept other patterns for STARTS_WITH, ENDS_WITH " +
+      "and CONTAINS") {
+    // e.g. a builder for a source with a native STARTS_WITH function, which takes a column too
+    val builder = new V2ExpressionSQLBuilder() {
+      override protected def isSupportedLikePattern(name: String, pattern: V2Expression): Boolean =
+        name == "STARTS_WITH" && pattern.isInstanceOf[NamedReference]
+      override protected def visitStartsWith(l: String, r: String): String =
+        s"STARTS_WITH($l, $r)"
+    }
+    def predicate(name: String): V2Predicate =
+      new V2Predicate(name, Array[V2Expression](FieldReference("email"), FieldReference("prefix")))
+    assert(builder.build(predicate("STARTS_WITH")) === "STARTS_WITH(email, prefix)")
+    Seq("ENDS_WITH", "CONTAINS").foreach { name =>
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          builder.build(predicate(name))
+        },
+        condition = "UNEXPECTED_V2_EXPRESSION",
+        parameters = Map("expr" -> s"$name(email, prefix)"))
     }
   }
 
