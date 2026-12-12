@@ -138,6 +138,7 @@ object PushDownUtils extends Logging {
         // Normally translated filters (postScanFilters) are simple filters that can be evaluated
         // faster, while the untranslated filters are complicated filters that take more time to
         // evaluate, so we want to evaluate the postScanFilters filters first.
+        // V2ScanRelationPushDown may restore the original query order afterward.
         (Left(r.pushedFilters().toImmutableArraySeq),
           (postScanFilters ++ untranslatableExprs).toImmutableArraySeq)
 
@@ -745,6 +746,7 @@ object PushDownUtils extends Logging {
    * evaluated faster, while the untranslated filters are complicated filters
    * that take more time to evaluate, so we want to evaluate the translatable
    * filters first.
+   * V2ScanRelationPushDown may restore the original query order afterward.
    */
   private def prioritizeFilters(
       filters: Seq[Expression],

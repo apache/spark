@@ -47,7 +47,10 @@ import org.apache.spark.unsafe.types.CalendarInterval
  * @param evictByBoundedColumn an input with its own watermark is evicted by the TIMESTAMP column,
  *                             or the column cast to TIMESTAMP, that the condition bounds, see
  *                             [[StreamingJoinHelper.stateEviction]].
- *                             `spark.sql.streaming.join.legacy.evictByEventTime` turns it off.
+ *                             `spark.sql.streaming.join.legacy.evictByEventTime`, which a restored
+ *                             checkpoint keeps, turns it off: such a checkpoint keeps the earlier
+ *                             eviction in every batch, so that a batch that it runs again evicts
+ *                             what its first attempt evicted.
  * @param inexactTermsAsExact the cutoffs count whole days and casts to numbers as exact, see
  *                            `spark.sql.streaming.join.legacy.countInexactCutoffTermsAsExact`.
  * @param seesThroughUnixTimeFunctions the cutoffs see through unix_seconds, unix_millis and
@@ -78,23 +81,13 @@ object JoinEvictionRules {
     evictByBoundedColumn = false, inexactTermsAsExact = true, seesThroughUnixTimeFunctions = false,
     wholeInputFallback = true)
 
-  /**
-   * The rules of a join, from the confs that the checkpoint restores.
-   *
-   * @param fixRestoredCheckpoint the join can switch to eviction by the bounded column even for
-   *                              a checkpoint that restores the old eviction: its state format
-   *                              orders nothing by the evicting column (versions 1 to 3), and no
-   *                              stateful operator follows it, so no later operator depends on
-   *                              its old output watermark. It keeps `wholeInputFallback`.
-   */
-  def fromConf(
-      conf: SQLConf,
-      fixRestoredCheckpoint: Boolean = false): JoinEvictionRules = {
+  /** The rules of a join, from the confs that the checkpoint restores. */
+  def fromConf(conf: SQLConf): JoinEvictionRules = {
     val legacyMode = !conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
     val restoredEviction = conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME)
     JoinEvictionRules(
       legacyMode = legacyMode,
-      evictByBoundedColumn = !legacyMode && (!restoredEviction || fixRestoredCheckpoint),
+      evictByBoundedColumn = !legacyMode && !restoredEviction,
       inexactTermsAsExact =
         conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT),
       seesThroughUnixTimeFunctions =
@@ -224,33 +217,106 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * or an interval whose value is not known. Spark adds days and months in the session time zone,
    * where a day can be 23 or 25 hours long, but the solver counts a day as 24 hours, so a bound
    * it solves from that expression can be an hour or more too narrow. In a zone with a fixed
-   * offset, such as UTC, a day is always 24 hours.
+   * offset, such as UTC, a day is always 24 hours. This is an addition whose shift
+   * [[constantTimeShiftMicros]] does not know exactly; a TIMESTAMPADD in a unit up to HOUR adds
+   * an exact length whatever its quantity.
    */
-  def hasCalendarInterval(expr: Expression): Boolean = {
-    def hasFixedOffset(timeZoneId: Option[String]): Boolean =
-      zoneRules(timeZoneId).exists(_.isFixedOffset)
-    def isCalendarInterval(interval: Expression, timeZoneId: Option[String]): Boolean = {
-      // An interval that cannot be evaluated here counts as one with months.
-      val value = if (interval.foldable) {
-        try Option(interval.eval()) catch { case NonFatal(_) => None }
-      } else {
-        None
+  def hasCalendarInterval(expr: Expression): Boolean = expr.exists {
+    case TimestampAdd(unit, _, _, _) =>
+      !exactTimestampAddUnits.contains(unit.toUpperCase(Locale.ROOT))
+    case e: TimestampAddInterval =>
+      !constantTimeShiftMicros(e).exists { case (least, most) => least == most }
+    case _: TimestampAddYMInterval => true
+    case _ => false
+  }
+
+  // The microseconds of each unit of TIMESTAMPADD that Spark adds as an exact length.
+  private val exactTimestampAddUnits = Map("MICROSECOND" -> 1L,
+    "MILLISECOND" -> MICROS_PER_MILLIS, "SECOND" -> MICROS_PER_SECOND,
+    "MINUTE" -> MICROS_PER_MINUTE, "HOUR" -> MICROS_PER_HOUR)
+
+  /**
+   * The least and the most, in microseconds, by which `shift`, the addition of one constant to a
+   * time, moves that time, as Spark adds the constant in the time zone of the expression. This is
+   * the one place that decides which shifts have a known length, for the V4 range scan window
+   * (through [[hasCalendarInterval]]) and for the join's output watermark:
+   *  - a day-time interval shorter than a day, a calendar interval without months or days, and
+   *    a TIMESTAMPADD in a unit up to HOUR move it by exactly their length;
+   *  - Spark adds whole days in the time zone, where a day can last 23 or 25 hours, so a day-time
+   *    interval of a day or more, and a calendar interval with days, move it by their length give
+   *    or take the zone's range of UTC offsets, see [[wholeDaysMaxErrorMicros]]: exactly in a zone
+   *    with a fixed offset, such as UTC, an hour either way in America/Los_Angeles, and 36 hours
+   *    either way in a zone that cannot be resolved.
+   * None when `shift` is not such an addition, when its constant is not known, or when it adds
+   * months or a TIMESTAMPADD in DAY or a longer unit.
+   */
+  def constantTimeShiftMicros(shift: Expression): Option[(Long, Long)] = {
+    // A fresh copy, as ConstantFolding makes, keeps the state of a stateful expression unchanged.
+    def constant(e: Expression): Option[Any] = if (e.foldable) {
+      try Option(e.freshCopyIfContainsStatefulExpression().eval()) catch {
+        case NonFatal(_) => None
       }
-      value.forall {
-        case micros: Long =>
-          (micros <= -MICROS_PER_DAY || micros >= MICROS_PER_DAY) && !hasFixedOffset(timeZoneId)
-        case i: CalendarInterval => i.months != 0 || (i.days != 0 && !hasFixedOffset(timeZoneId))
-        case _ => true
-      }
+    } else {
+      None
     }
-    expr.exists {
-      case TimestampAddInterval(_, interval, timeZoneId) =>
-        isCalendarInterval(interval, timeZoneId)
-      case _: TimestampAddYMInterval => true
-      case TimestampAdd(unit, _, _, _) =>
-        !Set("MICROSECOND", "MILLISECOND", "SECOND", "MINUTE", "HOUR")
-          .contains(unit.toUpperCase(Locale.ROOT))
+    def around(micros: Long, addsDays: Boolean, timeZoneId: Option[String]): (Long, Long) = {
+      val margin = if (addsDays) math.ceil(wholeDaysMaxErrorMicros(timeZoneId)).toLong else 0L
+      (Math.subtractExact(micros, margin), Math.addExact(micros, margin))
+    }
+    try {
+      shift match {
+        case TimestampAddInterval(_, interval, timeZoneId) => constant(interval).collect {
+          case micros: Long =>
+            around(micros, micros <= -MICROS_PER_DAY || micros >= MICROS_PER_DAY, timeZoneId)
+          case i: CalendarInterval if i.months == 0 =>
+            around(Math.addExact(Math.multiplyExact(i.days.toLong, MICROS_PER_DAY),
+              i.microseconds), i.days != 0, timeZoneId)
+        }
+        case TimestampAdd(unit, quantity, _, _) =>
+          for {
+            unitMicros <- exactTimestampAddUnits.get(unit.toUpperCase(Locale.ROOT))
+            micros <- constant(quantity).collect {
+              case q: Long => Math.multiplyExact(q, unitMicros)
+            }
+          } yield (micros, micros)
+        case _ => None
+      }
+    } catch {
+      // A shift beyond the range of microseconds is not known.
+      case _: ArithmeticException => None
+    }
+  }
+
+  /**
+   * The most, in microseconds, by which `key` can shift an event time of `input` forward, when
+   * the expression of `key` is that event time plus one constant whose shift
+   * [[constantTimeShiftMicros]] bounds: a day-time interval, a calendar
+   * interval without months, or a TIMESTAMPADD in a unit up to HOUR. An interval with whole days
+   * counts the time zone's range of UTC offsets, as Spark adds days in that zone. None for every
+   * other key, which keeps the watermark: the event time itself, a zero or backward shift, a shift
+   * by months or by TIMESTAMPADD in DAY or a longer unit, more than one constant, a column
+   * without a watermark, and a key column that a projection computes before the join, whose
+   * expression is not visible here.
+   */
+  def forwardShiftOfEventTimeMicros(
+      key: Expression,
+      input: Seq[Attribute]): Option[Long] = {
+    // The watermark comes from the input's output, not from the key's reference, which keeps the
+    // metadata of the plan it was taken from.
+    def isEventTime(e: Expression): Boolean = e match {
+      case a: Attribute => a.dataType == TimestampType &&
+        input.exists(i => i.semanticEquals(a) && i.metadata.contains(delayKey))
       case _ => false
+    }
+    val shiftsEventTime = key match {
+      case TimestampAddInterval(start, _, _) => isEventTime(start)
+      case TimestampAdd(_, _, start, _) => isEventTime(start)
+      case _ => false
+    }
+    if (shiftsEventTime) {
+      constantTimeShiftMicros(key).map(_._2).filter(_ > 0)
+    } else {
+      None
     }
   }
 
@@ -262,7 +328,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * then it will never consider joining keys that are < state key watermark (i.e. event time
    * watermark). On the other side (i.e. right side), even if there is no watermark defined,
    * there has to be an equivalent column (i.e., timestamp). And any right side data that has the
-   * timestamp < watermark will not match with left side data, as the left side get
+   * timestamp < watermark will not match with left side data, as the left side gets
    * filtered with the explicitly defined watermark. So, the watermark in timestamp column in
    * left side keys effectively causes the timestamp on the right side to have a watermark.
    * We will use the ordinal of the left timestamp in the left keys to find the corresponding
@@ -278,6 +344,175 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
       }
     }
+  }
+
+  /**
+   * Whether `key`, the other input's side of the equality that eviction uses, is a column that
+   * late-row filtering of `other` compares, or the end of such a window, shifted strictly backward
+   * by constants: by intervals and TIMESTAMPADD quantities none of whose fields is above zero, one
+   * of them below zero. A later row of `other` passes late-row filtering only with that column
+   * above the watermark, but its key can still be at or below the watermark, so it can match a
+   * state row that eviction already removed.
+   *
+   * The watermark comes from the input's output, not from the key's reference, which keeps the
+   * metadata of the plan it was taken from. Late-row filtering compares the watermarked column of
+   * the output, or, with spark.sql.streaming.statefulOperator.allowMultiple false, only the first
+   * one; with more than one otherwise, the join fails with MULTIPLE_EVENT_TIME_COLUMNS.
+   */
+  def isBackwardShiftOfLateFilteredColumn(key: Expression, other: LogicalPlan): Boolean =
+    shiftOfLateFilteredColumn(key, other).exists { signs =>
+      signs.forall(_ <= 0) && signs.exists(_ < 0)
+    }
+
+  /**
+   * Whether `condition` bounds `stateKey` from below by a column that late-row filtering of
+   * `other` compares, shifted by constants none of whose fields is below zero, as in
+   * `lt >= rt`. With `stateKey` equal to a strictly backward shift of that column, no pair of rows
+   * satisfies both, so the join matches nothing and loses nothing.
+   */
+  def isBoundedFromBelowByLateFilteredColumn(
+      stateKey: Expression,
+      condition: Option[Expression],
+      other: LogicalPlan): Boolean = {
+    def isBound(bounded: Expression, bound: Expression): Boolean =
+      bounded.semanticEquals(stateKey) &&
+        shiftOfLateFilteredColumn(bound, other).exists(_.forall(_ >= 0))
+    condition.toSeq.flatMap(splitConjunctivePredicates).exists {
+      case GreaterThanOrEqual(bounded, bound) => isBound(bounded, bound)
+      case GreaterThan(bounded, bound) => isBound(bounded, bound)
+      case LessThanOrEqual(bound, bounded) => isBound(bounded, bound)
+      case LessThan(bound, bounded) => isBound(bounded, bound)
+      case _ => false
+    }
+  }
+
+  /** Whether `key` is a column of `input`, shifted by constants or not. */
+  def isColumnShiftedByConstants(key: Expression, input: LogicalPlan): Boolean = key match {
+    case a: Attribute => input.outputSet.contains(a)
+    case TimestampAddInterval(start, interval, _) =>
+      interval.foldable && isColumnShiftedByConstants(start, input)
+    case TimestampAddYMInterval(start, interval, _) =>
+      interval.foldable && isColumnShiftedByConstants(start, input)
+    case TimestampAdd(_, quantity, start, _) =>
+      quantity.foldable && isColumnShiftedByConstants(start, input)
+    case _ => false
+  }
+
+  /**
+   * The signs of the fields of each constant by which `e` shifts a column that late-row filtering
+   * of `other` compares, or the end of such a window, if `e` is such a shift.
+   */
+  private def shiftOfLateFilteredColumn(e: Expression, other: LogicalPlan): Option[Seq[Int]] = {
+    val watermarked = other.output.filter(_.metadata.contains(delayKey))
+    val compared = (if (SQLConf.get.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)) {
+      watermarked
+    } else {
+      watermarked.take(1)
+    }).map(_.exprId).toSet
+    // A fresh copy, as ConstantFolding makes, keeps the state of a stateful expression unchanged.
+    def signs(constant: Expression): Option[Seq[Int]] = if (!constant.foldable) {
+      None
+    } else {
+      constant.freshCopyIfContainsStatefulExpression().eval() match {
+        case i: CalendarInterval =>
+          Some(Seq(Integer.signum(i.months), Integer.signum(i.days),
+            java.lang.Long.signum(i.microseconds)))
+        case n: java.lang.Number => Some(Seq(java.lang.Long.signum(n.longValue)))
+        case _ => None
+      }
+    }
+    def shift(e: Expression): Option[Seq[Int]] = e match {
+      case a: AttributeReference
+          if compared.contains(a.exprId) && !a.dataType.isInstanceOf[StructType] =>
+        Some(Nil)
+      // Late-row filtering compares a watermarked struct by its end, see
+      // WatermarkSupport.watermarkExpression.
+      case GetStructField(a: AttributeReference, ordinal, _) if compared.contains(a.exprId) &&
+          (a.dataType match {
+            case struct: StructType =>
+              EventTimeWatermark.windowEndOrdinalByName(struct).getOrElse(1) == ordinal
+            case _ => false
+          }) =>
+        Some(Nil)
+      case TimestampAddInterval(start, interval, _) =>
+        for (s <- shift(start); i <- signs(interval)) yield s ++ i
+      case TimestampAddYMInterval(start, interval, _) =>
+        for (s <- shift(start); i <- signs(interval)) yield s ++ i
+      case TimestampAdd(_, quantity, start, _) =>
+        for (s <- shift(start); q <- signs(quantity)) yield s ++ q
+      case _ => None
+    }
+    shift(e)
+  }
+
+  /**
+   * The first comparison of the join condition that gives no cutoff only because it uses a
+   * column more than once, with that column: written with each column once, it gives a cutoff.
+   * The search keeps one term of each repeated column and asks the solver, through
+   * [[solveFromTerms]], as [[getStateValueWatermark]] would for that form. So a comparison in
+   * which a column has terms of both signs is not returned. One rule is stricter than the solver:
+   * the watermark must appear, and each of its terms must be positive, because the solver also
+   * gives cutoffs that do not rise with the watermark, or that fall as it rises when a term of a
+   * cast watermark is on the greater side. Each half of a BETWEEN is checked on its own, as by
+   * [[getStateValueWatermark]], so a returned BETWEEN can still give a cutoff from its other
+   * half. Returns None when the other input has no watermark.
+   */
+  def findComparisonWithRepeatedColumn(
+      attributesToFindStateWatermarkFor: AttributeSet,
+      attributesWithEventWatermark: AttributeSet,
+      joinCondition: Option[Expression],
+      seesThroughUnixTimeFunctions: Boolean): Option[(Expression, Attribute)] = {
+    if (!attributesWithEventWatermark.exists(_.metadata.contains(delayKey))) return None
+    def isNegative(term: Expression): Boolean = term.exists(_.isInstanceOf[UnaryMinus])
+
+    // Whether the comparison `smaller < greater`, with each column once, gives a cutoff.
+    def solvesWithEachColumnOnce(smaller: Expression, greater: Expression): Boolean = {
+      try {
+        val (terms, inexactMicros, floatRoundings) = collectTerms(Subtract(smaller, greater),
+          inexactTermsAsExact = false, seesThroughUnixTimeFunctions)
+        val termsByColumn = terms.filter(_.references.nonEmpty).groupBy(_.references)
+        val eachColumnOnce = terms.filter { term =>
+          term.references.isEmpty || termsByColumn(term.references).head.eq(term)
+        }
+        val watermarkTerms =
+          eachColumnOnce.filter(_.references.exists(attributesWithEventWatermark.contains))
+        termsByColumn.values.forall(_.map(isNegative).distinct.size == 1) &&
+          watermarkTerms.nonEmpty && !watermarkTerms.exists(isNegative) &&
+          solveFromTerms(eachColumnOnce, inexactMicros, floatRoundings,
+            smaller.exists(isUnixTimeFunction) || greater.exists(isUnixTimeFunction),
+            attributesToFindStateWatermarkFor, attributesWithEventWatermark, Some(1000000L),
+            seesThroughUnixTimeFunctions).isDefined
+      } catch {
+        case NonFatal(_) => false
+      }
+    }
+
+    joinCondition.toSeq.flatMap(splitConjunctivePredicates).iterator.flatMap { comparison =>
+      // Each pair is `smaller < greater`, oriented as in getStateValueWatermark.
+      val pairs = comparison match {
+        case LessThan(l, r) => Seq((l, r))
+        case LessThanOrEqual(l, r) => Seq((l, r))
+        case GreaterThan(l, r) => Seq((r, l))
+        case GreaterThanOrEqual(l, r) => Seq((r, l))
+        case Between(input, lower, upper, _) => Seq((lower, input), (input, upper))
+        case _ => Nil
+      }
+      pairs.iterator.flatMap { case (smaller, greater) =>
+        val occurrences = Seq(smaller, greater).flatMap(_.collect {
+          case a: AttributeReference => a
+        })
+        // As the solver requires, at most one column of each input.
+        val columns = AttributeSet(occurrences)
+        if (columns.count(attributesToFindStateWatermarkFor.contains) <= 1 &&
+            columns.count(attributesWithEventWatermark.contains) <= 1) {
+          occurrences.find(a => occurrences.count(_.exprId == a.exprId) > 1)
+            .filter(_ => solvesWithEachColumnOnce(smaller, greater))
+            .map(column => (comparison, column))
+        } else {
+          None
+        }
+      }
+    }.nextOption()
   }
 
   /**
@@ -474,23 +709,24 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * and the operator metadata all follow it. In particular, it owns the exceptions to the rule
    * that a row with a NULL in its eviction column can never match, which holds only for
    * [[JoinStateEviction.ByValue]] with `conditionBoundsColumn`:
-   *  - the legacy mode keeps applying a cutoff on any column of the input to its event time;
-   *  - without `evictByBoundedColumn`, which a restored checkpoint can keep, so does an input
-   *    that the condition bounds only through another column, or a column cast to TIMESTAMP, as
-   *    earlier versions did.
+   *  - the legacy mode and, without `evictByBoundedColumn`, a restored checkpoint pick no
+   *    bounded column: they keep evicting by the event time with the cutoff solved over the whole
+   *    input, as earlier versions did.
    * An input that the condition bounds through none of the columns or casts that eviction
    * accepts, such as only through a bare LONG column or a cast that can fail, is not evicted,
    * unless `wholeInputFallback` keeps the earlier eviction by its event time for it.
    *
-   * State format version 4 orders its state by the result and records that order, see
-   * `StreamingSymmetricHashJoinHelper.JoinStateOrder`. Any change to which column this picks must
-   * ship with a legacy conf that the offset log records, so that restored checkpoints keep their
-   * order; the test "state order of state format version 4 for each query shape" in
-   * `StreamingSymmetricHashJoinHelperSuite` pins the current picks.
+   * State format version 4 orders its state by the watermarked key or the event time whatever
+   * this picks, and evicts an input by any other column by a scan of its whole state. Any change
+   * to which column this picks must ship with a legacy conf that the offset log records, so that
+   * restored checkpoints keep their eviction.
    *
    * @param inputAttributes the output of the input
    * @param otherInputAttributes the output of the other input
-   * @param joinKeyOrdinalForWatermark the ordinal of the watermarked join key of this input
+   * @param joinKeyOrdinalForWatermark the ordinal that findJoinKeyOrdinalForWatermark returns
+   *                                   for both inputs: the equality key whose watermark, on
+   *                                   either input, evicts the state of both inputs, so this
+   *                                   input's key at that ordinal need not have a watermark
    */
   def stateEviction(
       inputAttributes: Seq[Attribute],
@@ -503,16 +739,15 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // Any watermark value gives the same answer on whether a cutoff exists.
     val anyWatermark = Some(0L)
     val other = AttributeSet(otherInputAttributes)
-    def bounded: Option[ByValue] = if (rules.legacyMode) None else {
-      getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
-        rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions).map(_._1)
-        .filter(c => rules.evictByBoundedColumn || eventTime.exists(_.semanticEquals(c)))
-        .map {
-          case c @ Cast(a: Attribute, _, _, _) =>
-            ByValue(a, conditionBoundsColumn = true, cast = Some(c))
-          case a: Attribute => ByValue(a, conditionBoundsColumn = true)
-        }
-    }
+    def bounded: Option[ByValue] =
+      if (rules.legacyMode || !rules.evictByBoundedColumn) None else {
+        getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
+          rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions).map(_._1).map {
+            case c @ Cast(a: Attribute, _, _, _) =>
+              ByValue(a, conditionBoundsColumn = true, cast = Some(c))
+            case a: Attribute => ByValue(a, conditionBoundsColumn = true)
+          }
+      }
     def wholeInput: Option[Attribute] = eventTime.filter { _ =>
       getStateValueWatermark(AttributeSet(inputAttributes), other, joinCondition,
         anyWatermark, rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions).isDefined
@@ -520,6 +755,14 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     joinKeyOrdinalForWatermark.map(ByKey).getOrElse {
       eventTime.flatMap { _ =>
         bounded.orElse {
+          // Without the whole-input fallback, as in a new checkpoint, an input that the condition
+          // bounds only through a numeric column, a cast that can fail outside TRY mode or
+          // arithmetic inside a cast is not evicted, so an inner or left semi join keeps its state
+          // and an outer join that emits its unmatched rows fails.
+          // TODO(SPARK-62696): evict an inner or left semi input bounded only through a numeric
+          // column by that column. That change must add a conf that the offset log records and
+          // that keeps the current behavior for checkpoints that lack it, so that their state does
+          // not change.
           if (rules.wholeInputFallback) wholeInput.map(ByValue(_, conditionBoundsColumn = false))
           else None
         }
@@ -575,15 +818,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       rightExpr.collect { case a: AttributeReference => a }
     if (attributesInCondition.count(attributesToFindStateWatermarkFor.contains) > 1 ||
         attributesInCondition.count(attributesWithEventWatermark.contains) > 1) {
-      // Multiple attribute occurrences on either side require coefficient handling.
+      // A repeated column is not solved by its coefficient. With event times cast to epoch
+      // seconds, n terms of leftTime against m of rightTime give a cutoff that moves at m / n of
+      // the watermark's rate: for n > m it lags by decades, so no state is evicted and the
+      // output watermark stalls; for n < m it evicts every row at once; and n == m reduces to
+      // the form with each column once. See SPARK-62622.
       return None
-    }
-
-    def containsAttributeToFindStateConstraintFor(e: Expression): Boolean = {
-      e.collectLeaves().collectFirst {
-        case a @ AttributeReference(_, _, _, _)
-          if attributesToFindStateWatermarkFor.contains(a) => a
-      }.nonEmpty
     }
 
     // Canonicalization step 1: convert to (rightTime-with-watermark + c1) - (leftTime + c2) < 0
@@ -596,6 +836,36 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     val (terms, inexactMicros, floatRoundings) =
       collectTerms(allOnLeftExpr, inexactTermsAsExact, seesThroughUnixTimeFunctions)
     logDebug("Terms extracted from join condition:\n\t" + terms.mkString("\n\t"))
+
+    solveFromTerms(terms, inexactMicros, floatRoundings,
+      leftExpr.exists(isUnixTimeFunction) || rightExpr.exists(isUnixTimeFunction),
+      attributesToFindStateWatermarkFor, attributesWithEventWatermark, eventWatermark,
+      seesThroughUnixTimeFunctions)
+  }
+
+  /**
+   * The steps of [[getStateWatermarkFromLessThenPredicate]] after it collects the terms of the
+   * comparison: pick the term of leftTime and check its sign, put the watermark in for rightTime,
+   * and evaluate. `usesUnixTimeFunction` is whether the comparison converts a time through a unix
+   * time function. It is taken by name, so that the comparison is walked only when the last check
+   * reads it.
+   */
+  private def solveFromTerms(
+      terms: Seq[Expression],
+      inexactMicros: Double,
+      floatRoundings: Int,
+      usesUnixTimeFunction: => Boolean,
+      attributesToFindStateWatermarkFor: AttributeSet,
+      attributesWithEventWatermark: AttributeSet,
+      eventWatermark: Option[Long],
+      seesThroughUnixTimeFunctions: Boolean): Option[Long] = {
+
+    def containsAttributeToFindStateConstraintFor(e: Expression): Boolean = {
+      e.collectLeaves().collectFirst {
+        case a @ AttributeReference(_, _, _, _)
+          if attributesToFindStateWatermarkFor.contains(a) => a
+      }.nonEmpty
+    }
 
     // Find the term that has leftTime (i.e. the one present in attributesToFindConstraintFor
     val constraintTerms = terms.filter(containsAttributeToFindStateConstraintFor)
@@ -630,8 +900,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // condition on unix time functions, so that one rule covers both.
     val watermarkTerms = terms.filter(_.references.exists(attributesWithEventWatermark.contains))
     if (seesThroughUnixTimeFunctions &&
-        watermarkTerms.exists(_.exists(_.isInstanceOf[UnaryMinus])) &&
-        (leftExpr.exists(isUnixTimeFunction) || rightExpr.exists(isUnixTimeFunction))) {
+        watermarkTerms.exists(_.exists(_.isInstanceOf[UnaryMinus])) && usesUnixTimeFunction) {
       return None
     }
 

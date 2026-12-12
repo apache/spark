@@ -19,18 +19,15 @@ package org.apache.spark.sql.streaming
 
 import java.time.Duration
 
-import org.json4s.jackson.JsonMethods.{compact, render}
-
-import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
+import org.apache.spark.sql.catalyst.analysis.JoinEvictionRules
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, Cast, EvalMode, Expression, Literal, TimestampAddInterval}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, Cast, EvalMode, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper
-import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateOrder, JoinStateValueWatermarkPredicate, JoinStateWatermarkPredicate}
-import org.apache.spark.sql.execution.streaming.state.StreamingJoinOperatorProperties
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateValueWatermarkPredicate, JoinStateWatermarkPredicate}
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.CalendarInterval
 
 class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
 
@@ -116,8 +113,8 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     assert(restored.prevStateWatermark === Some(99999L))
   }
 
-  test("a checkpoint without the join output watermark check keeps only a pick of the event " +
-      "time") {
+  test("a checkpoint that restores the earlier eviction evicts by the event time at the cutoff " +
+      "over the whole input") {
     val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
     val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermark)()
     val expiry = AttributeReference("expiry", TimestampType)()
@@ -127,124 +124,37 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
         Seq(leftTime, expiry), Seq(rightTime), Nil, Nil, Some(condition), Some(200000L), None,
         restoredRules)
         .left.get.asInstanceOf[JoinStateValueWatermarkPredicate]
-    // The event time keeps its own cutoff, above the one from expiry.
+    // Even when the condition bounds the event time, as earlier versions did, so that a batch
+    // that the restart runs again evicts what its first attempt evicted.
     val bothBounded = predicate(
       leftTime > TimestampAddInterval(rightTime, Literal(Duration.ofSeconds(10))) &&
         rightTime <= expiry)
     assert(bothBounded.expr.references === AttributeSet(leftTime))
-    assert(bothBounded.stateWatermark === 210000L)
-    assert(bothBounded.conditionBoundsColumn)
-    // Only expiry is bounded, so the event time takes the cutoff solved over the whole input.
+    assert(bothBounded.stateWatermark === 199999L)
+    assert(!bothBounded.conditionBoundsColumn)
     val expiryBounded = predicate(rightTime >= leftTime && rightTime <= expiry)
     assert(expiryBounded.expr.references === AttributeSet(leftTime))
     assert(expiryBounded.stateWatermark === 199999L)
     assert(!expiryBounded.conditionBoundsColumn)
   }
 
-  // GUARD: the state order that state format version 4 records for each shape, under the rules of
-  // earlier versions and under the current default rules. A checkpoint stores its state in this
-  // order and fails to restart when a query orders it otherwise, so a change to this table means
-  // that the rule changed. A change under the legacy rules, or for a query that an existing
-  // checkpoint restores, breaks that checkpoint: it must ship with a legacy conf that the offset
-  // log records, so that restored checkpoints keep their order (rule R2). Only the default column
-  // may change otherwise, for new checkpoints only, with a new legacy conf for the old behavior.
-  test("state order of state format version 4 for each query shape") {
-    val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
-    val lk = AttributeReference("lk", IntegerType)()
-    val lt = AttributeReference("lt", TimestampType, metadata = watermark)()
-    val le = AttributeReference("le", TimestampType)()
-    val ln = AttributeReference("ln", LongType)()
-    val ls = AttributeReference("ls", StringType)()
-    val rk = AttributeReference("rk", IntegerType)()
-    val rt = AttributeReference("rt", TimestampType, metadata = watermark)()
-    val left = Seq(lk, lt, le, ln, ls)
-    val right = Seq(rk, rt)
-    def minusSeconds(t: Expression, seconds: Long): Expression =
-      TimestampAddInterval(t, Literal(Duration.ofSeconds(-seconds)), Some("UTC"))
-    val byEventTime = """{"by":"eventTime","ordinal":1,"name":"lt"}"""
-    // (shape, input, condition, watermarked key ordinal, order under the legacy rules, order under
-    // the default rules)
-    val shapes = Seq[(String, Seq[AttributeReference], Expression, Option[Int], String, String)](
-      ("an event-time bound", left, lt >= minusSeconds(rt, 10), None, byEventTime, byEventTime),
-      ("a bound through another TIMESTAMP column", left, rt <= le, None, byEventTime,
-        """{"by":"column","ordinal":2,"name":"le"}"""),
-      ("both bounds", left, lt >= minusSeconds(rt, 10) && rt <= le, None, byEventTime,
-        byEventTime),
-      ("a watermarked join key", left, rt <= le, Some(0),
-        """{"by":"key","keyOrdinal":0,"name":"lk"}""",
-        """{"by":"key","keyOrdinal":0,"name":"lk"}"""),
-      ("no event time", Seq(lk, le), rt <= le, None, """{"by":"none"}""", """{"by":"none"}"""),
-      ("a bound through a number", left, rt.cast(LongType) <= ln, None, byEventTime,
-        byEventTime),
-      ("a bound through a cast that can fail", left, rt <= Cast(ls, TimestampType, Some("UTC")),
-        None, byEventTime, byEventTime),
-      ("a bound through arithmetic inside a cast", left,
-        rt <= Cast(ln + 60L, TimestampType, Some("UTC")), None, byEventTime, byEventTime),
-      ("no bound", left, rt >= lt, None, byEventTime, byEventTime))
-    val defaultRules = JoinEvictionRules.fromConf(new SQLConf)
-    shapes.foreach { case (shape, input, condition, keyOrdinal, legacyOrder, defaultOrder) =>
-      Seq(JoinEvictionRules.legacy -> legacyOrder, defaultRules -> defaultOrder).foreach {
-        case (rules, expected) =>
-          val order = JoinStateOrder(StreamingJoinHelper.stateEviction(
-            input, right, keyOrdinal, Some(lk === rk && condition), rules), input, Seq(lk))
-          assert(compact(render(order.json)) == expected, s"$shape under $rules")
-      }
-    }
-  }
-
-  test("operator properties record the state order of each input") {
-    import JoinStateOrder._
-    val orders = Seq(ByKey(0)("window"), ByEventTime(1)("leftTime"), ByColumn(2)("expiry"),
-      ByCast(2, "date", Some("UTC"))("leftDate"), ByCast(2, "bigint", None)("expirySec"),
-      Unordered)
-    for (left <- orders; right <- orders) {
-      val properties = StreamingJoinOperatorProperties(true, Some(left), Some(right))
-      assert(StreamingJoinOperatorProperties.fromJson(properties.json) === properties)
-    }
-    // `==`: the expression DSL gives strings another `===`.
-    assert(StreamingJoinOperatorProperties(true, Some(ByColumn(2)("expiry"))).json ==
-      """{"useVirtualColumnFamilies":true,""" +
-        """"leftStateOrder":{"by":"column","ordinal":2,"name":"expiry"}}""")
-    // Earlier versions record no order, and only the ordinals tell two orders apart.
-    assert(StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true}""") ===
-      StreamingJoinOperatorProperties(true))
-    assert(ByColumn(2)("expiry") === ByColumn(2)("deadline"))
-    assert(ByColumn(2)("expiry") !== ByEventTime(2)("expiry"))
-    assert(StreamingJoinOperatorProperties(true,
-        Some(ByCast(2, "date", Some("UTC"))("leftDate"))).json ==
-      """{"useVirtualColumnFamilies":true,"leftStateOrder":{"by":"cast","ordinal":2,""" +
-        """"fromType":"date","timeZone":"UTC","name":"leftDate"}}""")
-    // A cast differs from its column, and in its time zone.
-    assert(ByCast(2, "date", Some("UTC"))("leftDate") !== ByColumn(2)("leftDate"))
-    assert(ByCast(2, "date", Some("UTC"))("leftDate") !==
-      ByCast(2, "date", Some("America/Los_Angeles"))("leftDate"))
-    // An order of a later version never equals one of this version.
-    val later = StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true,""" +
-      """"leftStateOrder":{"by":"expression","ordinal":2}}""")
-    assert(later.leftStateOrder.get.isInstanceOf[Unrecognized])
-    assert(!orders.contains(later.leftStateOrder.get))
-  }
-
-  test("the state order of an input evicted by a cast records what its value depends on") {
-    import JoinStateOrder._
+  test("state watermark of an input evicted by its event time under each set of rules") {
     val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
     val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermark)()
-    def order(source: AttributeReference, mode: EvalMode.Value): JoinStateOrder = {
-      val cast = Cast(source, TimestampType, Some("UTC"), mode)
-      JoinStateOrder(JoinStateEviction.ByValue(source, conditionBoundsColumn = true, Some(cast)),
-        Seq(leftTime, source), Nil)
-    }
-    // The zone, for a cast whose value depends on it. The eval mode is not recorded: it changes
-    // neither the pick nor the value of a picked cast.
-    Seq(
-      (DateType, EvalMode.ANSI) -> ByCast(1, "date", Some("UTC"))("s"),
-      (TimestampNTZType, EvalMode.LEGACY) -> ByCast(1, "timestamp_ntz", Some("UTC"))("s"),
-      (StringType, EvalMode.TRY) -> ByCast(1, "string", Some("UTC"))("s"),
-      (DoubleType, EvalMode.TRY) -> ByCast(1, "double", None)("s"),
-      (LongType, EvalMode.ANSI) -> ByCast(1, "bigint", None)("s")).foreach {
-      case ((dataType, mode), expected) =>
-        assert(order(AttributeReference("s", dataType)(), mode) === expected)
-    }
+    val expiry = AttributeReference("expiry", TimestampType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = watermark)()
+    val condition = leftTime > TimestampAddInterval(rightTime, Literal(Duration.ofSeconds(10))) &&
+      rightTime <= expiry
+    def stateWatermark(rules: JoinEvictionRules): Option[Long] =
+      StreamingSymmetricHashJoinHelper.getStateWatermark(Seq(leftTime, expiry), Seq(rightTime),
+        Nil, Nil, Some(condition), Some(200000L), rules, accountsForKeyShift = true)._1
+    // The event time's own cutoff, which the join also evicts by.
+    assert(stateWatermark(defaultRules) === Some(210000L))
+    assert(stateWatermark(restoredRules.copy(evictByBoundedColumn = true)) === Some(210000L))
+    // The cutoff over the whole input, by which a restored checkpoint and the legacy mode evict
+    // too, as earlier versions did.
+    assert(stateWatermark(restoredRules) === Some(199999L))
+    assert(stateWatermark(JoinEvictionRules.legacy) === Some(199999L))
   }
 
   test("a cast that can fail outside TRY mode gives no cutoff") {
@@ -377,5 +287,113 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
         case _ => false
       })
     }
+  }
+
+  private val watermarked =
+    new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 10000L).build()
+  private val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermarked)()
+  private val rightTime = AttributeReference("rightTime", TimestampType, metadata = watermarked)()
+  private val rightOther = AttributeReference("rightOther", TimestampType)()
+  private def seconds(n: Long): Literal = Literal(n * 1000000L, DayTimeIntervalType())
+
+  private def days(n: Long): Literal = seconds(n * 86400L)
+  private def inZone(zone: String)(key: TimestampAddInterval): TimestampAddInterval =
+    key.copy(timeZoneId = Some(zone))
+  private val hour = 3600000L
+
+  // The state watermarks of a join on `leftKey = rightKey` over the inputs `leftTime` and
+  // `rightTime`, `rightOther`, evicted by the watermarked key, at watermark 50 s.
+  private def stateWatermarks(
+      leftKey: Expression,
+      rightKey: Expression,
+      accountsForKeyShift: Boolean = true): (Option[Long], Option[Long]) =
+    StreamingSymmetricHashJoinHelper.getStateWatermark(
+      Seq(leftTime), Seq(rightTime, rightOther), Seq(leftKey), Seq(rightKey), None,
+      Some(50000L), defaultRules, accountsForKeyShift = accountsForKeyShift)
+
+  Seq(
+    "rightTime + INTERVAL 1 SECOND" ->
+      (TimestampAddInterval(rightTime, seconds(1)), 49000L),
+    "rightTime + INTERVAL 2 HOURS" ->
+      (TimestampAddInterval(rightTime, seconds(7200)), 50000L - 2 * hour),
+    "timestampadd(SECOND, 1, rightTime)" ->
+      (TimestampAdd("SECOND", Literal(1L), rightTime), 49000L),
+    "timestampadd(minute, 1, rightTime)" ->
+      (TimestampAdd("minute", Literal(1L), rightTime), 50000L - 60000L),
+    "timestampadd(HOUR, 1, rightTime)" ->
+      (TimestampAdd("HOUR", Literal(1L), rightTime), 50000L - hour),
+    // Rounded up to whole milliseconds, so that the watermark stays below the held rows.
+    "timestampadd(MICROSECOND, 1500, rightTime)" ->
+      (TimestampAdd("MICROSECOND", Literal(1500L), rightTime), 49998L),
+    "timestampadd(MILLISECOND, 1500, rightTime)" ->
+      (TimestampAdd("MILLISECOND", Literal(1500L), rightTime), 48500L),
+    "rightTime + a CalendarInterval of 1 second" -> (TimestampAddInterval(rightTime,
+      Literal(new CalendarInterval(0, 0, 1000000L), CalendarIntervalType)), 49000L),
+    // Spark adds whole days in the time zone, where a day can last 23 or 25 hours, so a shift
+    // with days also counts the zone's range of UTC offsets: none in UTC, an hour in
+    // America/Los_Angeles, and 36 hours in a zone that is not known.
+    "rightTime + INTERVAL 1 DAY in UTC" ->
+      (inZone("UTC")(TimestampAddInterval(rightTime, days(1))), 50000L - 24 * hour),
+    "rightTime + INTERVAL 1 DAY in America/Los_Angeles" -> (inZone("America/Los_Angeles")(
+      TimestampAddInterval(rightTime, days(1))), 50000L - 25 * hour),
+    "rightTime + INTERVAL 36 HOURS in America/Los_Angeles" -> (inZone("America/Los_Angeles")(
+      TimestampAddInterval(rightTime, seconds(36 * 3600))), 50000L - 37 * hour),
+    "rightTime + INTERVAL 2 HOURS in America/Los_Angeles" -> (inZone("America/Los_Angeles")(
+      TimestampAddInterval(rightTime, seconds(7200))), 50000L - 2 * hour),
+    "rightTime + INTERVAL 1 DAY in a time zone that is not known" ->
+      (TimestampAddInterval(rightTime, days(1)), 50000L - 60 * hour),
+    "rightTime + a CalendarInterval of 1 day in America/Los_Angeles" ->
+      (inZone("America/Los_Angeles")(TimestampAddInterval(rightTime,
+        Literal(new CalendarInterval(0, 1, 0L), CalendarIntervalType))), 50000L - 25 * hour),
+    // Keys that the change does not count keep the watermark, as before: a shift by months or
+    // by TIMESTAMPADD in DAY or longer units, no forward shift of the event time, a shape left
+    // for later (more than one constant), or a column without a watermark.
+    "rightTime + INTERVAL 1 MONTH" ->
+      (TimestampAddYMInterval(rightTime, Literal(1, YearMonthIntervalType())), 50000L),
+    "rightTime + a CalendarInterval of 1 month" -> (TimestampAddInterval(rightTime,
+      Literal(new CalendarInterval(1, 0, 0L), CalendarIntervalType)), 50000L),
+    "timestampadd(DAY, 1, rightTime)" -> (TimestampAdd("DAY", Literal(1L), rightTime), 50000L),
+    "timestampadd(MONTH, 1, rightTime)" ->
+      (TimestampAdd("MONTH", Literal(1L), rightTime), 50000L),
+    "rightTime" -> (rightTime, 50000L),
+    "rightTime + INTERVAL 0 SECONDS" -> (TimestampAddInterval(rightTime, seconds(0)), 50000L),
+    "rightTime - INTERVAL 1 SECOND" -> (TimestampAddInterval(rightTime, seconds(-1)), 50000L),
+    "timestampadd(SECOND, -1, rightTime)" ->
+      (TimestampAdd("SECOND", Literal(-1L), rightTime), 50000L),
+    "rightTime + INTERVAL 1 SECOND + INTERVAL 1 SECOND" -> (TimestampAddInterval(
+      TimestampAddInterval(rightTime, seconds(1)), seconds(1)), 50000L),
+    "rightOther + INTERVAL 1 SECOND, without a watermark" ->
+      (TimestampAddInterval(rightOther, seconds(1)), 50000L)
+  ).foreach { case (rightKey, (key, expected)) =>
+    test(s"SPARK-62839: the right state watermark of a join on leftTime = $rightKey") {
+      assert(stateWatermarks(leftTime, key) === ((Some(50000L), Some(expected))))
+    }
+  }
+
+  // The watermark comes from the input's column, not from the key's reference to it, which a
+  // DataFrame query can take before withWatermark, or from another watermarked copy.
+  test("SPARK-62839: a key whose reference to the event time has no watermark is shifted") {
+    val reference = rightTime.withMetadata(Metadata.empty)
+    assert(stateWatermarks(leftTime, TimestampAddInterval(reference, seconds(1))) ===
+      ((Some(50000L), Some(49000L))))
+  }
+
+  test("SPARK-62839: a key whose reference carries a watermark that its column does not have " +
+      "is not shifted") {
+    val reference = rightOther.withMetadata(watermarked)
+    assert(stateWatermarks(leftTime, TimestampAddInterval(reference, seconds(1))) ===
+      ((Some(50000L), Some(50000L))))
+  }
+
+  test("SPARK-62839: the left state watermark of a join on leftTime + INTERVAL 1 SECOND = " +
+      "rightTime") {
+    assert(stateWatermarks(TimestampAddInterval(leftTime, seconds(1)), rightTime) ===
+      ((Some(49000L), Some(50000L))))
+  }
+
+  test("SPARK-62839: a checkpoint without the key shift in the state watermark reports the " +
+      "watermark") {
+    assert(stateWatermarks(leftTime, TimestampAddInterval(rightTime, seconds(1)),
+      accountsForKeyShift = false) === ((Some(50000L), Some(50000L))))
   }
 }

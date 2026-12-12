@@ -65,9 +65,13 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
   private val keyOnly = "leftKey = rightKey"
   private val oneSidedRange = "leftKey = rightKey AND rightTime <= leftTime + INTERVAL 10 SECONDS"
 
-  private def expectRejected(side: String): StreamAction = ExpectFailure[AnalysisException](
-    e => assert(e.getMessage.contains(
-      s"the state of the $side input of a stream-stream join has no cutoff")),
+  private def expectRejected(
+      side: String,
+      subClass: String = "NO_CUTOFF",
+      params: Map[String, String] = Map.empty): StreamAction = ExpectFailure[AnalysisException](
+    e => checkError(e.asInstanceOf[AnalysisException],
+      condition = s"STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.$subClass",
+      sqlState = Some("0A000"), parameters = Map("side" -> side) ++ params),
     typeIsSuperClass = true)
 
   // Only the right input has no cutoff. A window on the left time, which the output watermark
@@ -86,9 +90,10 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
-  // The traced window column leads through the Expand of a sliding window, and through a second
-  // window aggregation that groups by the window of the first, to the join's time columns. Each
-  // shape runs with the batch answer on the left time, and is rejected on the right time.
+  // The traced window column leads through the Expand of a sliding window to the join's time
+  // columns. With two window aggregations, the later aggregation's path ends at the earlier one,
+  // whose own check traces its window to the join's time columns. Each shape runs with the batch
+  // answer on the left time, and is rejected on the right time.
   Seq[(String, (DataFrame, String) => DataFrame, Seq[Row], Seq[Row])](
     ("a sliding window", (joined, t) => joined
       .groupBy(window(col(t), "10 seconds", "5 seconds")).count()
@@ -123,6 +128,100 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
+  private def windowSum(df: DataFrame): DataFrame =
+    df.groupBy(window($"t", "10 seconds")).agg(sum($"k").as("sum"))
+      .select($"window.start".cast("long"), $"sum")
+
+  // The later operator's time is computed from columns of both inputs: a field of a struct, or
+  // an element of an array, that the query builds from both, or a session window whose gap reads
+  // the other input. The check cannot tell which input's value such a time carries, so it counts
+  // no input there, and each query runs with the batch answer on the bounded left input's time
+  // with a column of the right input next to it. Built from the right input's columns only, the
+  // same query counts the right input, and is rejected.
+  Seq[(String, (DataFrame, String, String) => DataFrame, Seq[Row], Seq[Row])](
+    ("a session window whose gap reads the other input", (joined, time, other) => joined
+      .groupBy($"leftKey",
+        session_window(col(time), when(col(other) === 1, "5 seconds").otherwise("10 seconds")))
+      .count().select($"leftKey", $"session_window.start".cast("long"), $"count"),
+      Seq(Row(1, 5L, 1L)), Seq(Row(2, 40L, 2L))),
+    ("explode of a struct of both inputs", (joined, time, other) => joined
+      .select(explode(array(struct(col(time), col(other)))).as("s"))
+      .select(col(s"s.$time").as("t"), col(s"s.$other").as("k")).transform(windowSum),
+      Seq(Row(0L, 1L)), Seq(Row(40L, 4L))),
+    ("explode of an array that a projection builds", (joined, time, other) => joined
+      .select(array(struct(col(time), col(other))).as("a")).select(explode($"a").as("s"))
+      .select(col(s"s.$time").as("t"), col(s"s.$other").as("k")).transform(windowSum),
+      Seq(Row(0L, 1L)), Seq(Row(40L, 4L))),
+    ("posexplode of an array that a projection builds", (joined, time, other) => joined
+      .select(array(struct(col(time), col(other))).as("a"))
+      .select(posexplode($"a").as(Seq("p", "s")))
+      .select(col(s"s.$time").as("t"), col(s"s.$other").as("k")).transform(windowSum),
+      Seq(Row(0L, 1L)), Seq(Row(40L, 4L))),
+    ("a struct of both inputs through a deduplication without an event time",
+      (joined, time, other) => joined
+        .select($"leftKey", struct(col(time), col(other)).as("payload"))
+        .dropDuplicates("leftKey").select(col(s"payload.$time").as("t"))
+        .groupBy(window($"t", "10 seconds")).count()
+        .select($"window.start".cast("long"), $"count"),
+      Seq(Row(0L, 1L)), Seq(Row(40L, 1L)))
+  ).foreach { case (shape, query, firstAnswer, secondAnswer) =>
+    test(s"a range join bounded on one side only before $shape") {
+      withJoinConf {
+        val (leftInput, left) = input("left")
+        val (rightInput, right) = input("right")
+        testStream(query(left.join(right, expr(oneSidedRange)), "leftTime", "rightKey"))(
+          MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), CheckNewAnswer(),
+          MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), CheckNewAnswer(),
+          AddData(rightInput, (2, 41L)), CheckNewAnswer(firstAnswer: _*),
+          MultiAddData(leftInput, (3, 100L))(rightInput, (3, 100L)), CheckNewAnswer(),
+          AddData(rightInput, (3, 101L)), CheckNewAnswer(secondAnswer: _*))
+        val (otherLeftInput, otherLeft) = input("left")
+        val (_, otherRight) = input("right")
+        testStream(query(otherLeft.join(otherRight, expr(oneSidedRange)), "rightTime", "rightKey"))(
+          AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
+      }
+    }
+  }
+
+  // A time computed from a value of both inputs counts no input, also when a generator keeps the
+  // two computations apart and the later one reads the right time directly, so the query runs: the
+  // time is never below the left time. Computed from the right input's columns only, it counts the
+  // right input, and the query is rejected. The time is watermarked again above the join, as a
+  // computed column has no watermark.
+  test("a time computed through a generator from a value of both inputs") {
+    withJoinConf {
+      def query(inner: org.apache.spark.sql.Column)
+          : (MemoryStream[(Int, Long)], MemoryStream[(Int, Long)], DataFrame) = {
+        val (leftInput, left) = input("left")
+        val (rightInput, right) = input("right")
+        (leftInput, rightInput, left.join(right, expr(oneSidedRange))
+          .select(explode(array(inner)).as("x"), $"rightTime")
+          .select(greatest($"x", $"rightTime").as("t")).withWatermark("t", "10 seconds")
+          .groupBy(window($"t", "10 seconds")).count())
+      }
+      val (leftInput, rightInput, accepted) = query(greatest($"leftTime", $"rightTime"))
+      testStream(accepted)(
+        MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), ProcessAllAvailable())
+      val (otherLeftInput, _, rejected) = query($"rightTime" + expr("INTERVAL 1 SECOND"))
+      testStream(rejected)(AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
+    }
+  }
+
+  // An unwatermarked copy of the right time still reaches the window through a union with a
+  // watermarked stream, so the query is rejected.
+  test("a stream unioned with an unwatermarked copy of the unbounded time") {
+    withJoinConf {
+      val (leftInput, left) = input("left")
+      val (rightInput, right) = input("right")
+      val (_, other) = input("other")
+      val copied = left.join(right, expr(oneSidedRange))
+        .select($"leftKey", timestamp_seconds(unix_seconds($"rightTime")).as("copy"))
+      val result = other.union(copied).groupBy(window($"otherTime", "10 seconds")).count()
+      testStream(result)(
+        MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), expectRejected("right"))
+    }
+  }
+
   // The window reads the event-time column that transformWithState names, which Spark checks
   // against the watermark, so the query runs and counts every joined row.
   test("a range join bounded on one side only before transformWithState with an event-time " +
@@ -144,9 +243,10 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
-  // A typed map computes its rows only from the joined rows of the same micro-batch, so its
-  // time comes from the bounded left input here, and the union's first input gives it the
-  // watermark the window reads. The same map over the right input is rejected.
+  // The check cannot see which input a typed map's output time comes from, so the map counts no
+  // input of the join, and the query runs as before. Here the map reads the bounded left input,
+  // and the union's first input gives the window its watermark, so the window gets every joined
+  // row. The same map over the right input also runs, as before this check.
   test("a stream unioned with a typed map over a range join bounded on one side only") {
     withJoinConf {
       def query(key: String, time: String)
@@ -171,24 +271,83 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
         AddData(rightInput, (40, 41L)), CheckNewAnswer((0L, 2L)),
         addAll(100L, 100L, 100L), CheckNewAnswer(),
         AddData(rightInput, (100, 101L)), CheckNewAnswer((40L, 3L)))
-      val (otherLeftInput, _, _, rejected) = query("rightKey", "rightTime")
-      testStream(rejected)(AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
+      val (otherLeftInput, _, _, unchecked) = query("rightKey", "rightTime")
+      testStream(unchecked)(AddData(otherLeftInput, (1, 5L)), CheckNewAnswer())
     }
   }
 
-  // The left watermark is on a join key, so eviction removes right rows by their key rightTs,
-  // which does not bound their event time rightTime.
-  test("reject a join with a watermark in its keys before a window on another time") {
+  // transformWithState without a time mode is a stateful operator that the check does not follow,
+  // so the path through it counts no input of the join, and the query runs as before: here it
+  // reads only the bounded left input, and the window gets every joined row.
+  test("a stream unioned with transformWithState over a range join bounded on one side only") {
     withJoinConf {
       val (leftInput, left) = input("left")
-      val (_, right) = input("right")
-      val joined = left.join(
-        right.withColumn("rightTs", $"rightTime" + expr("INTERVAL 1 SECOND")),
-        expr("leftKey = rightKey AND leftTime = rightTs"))
-      val result = joined.groupBy(window($"rightTime", "10 seconds")).count()
-      testStream(result)(AddData(leftInput, (1, 5L)), ExpectFailure[AnalysisException](
-        e => assert(e.getMessage.contains("Its state is evicted by its join key rightTs")),
-        typeIsSuperClass = true))
+      val (rightInput, right) = input("right")
+      val (otherInput, other) = input("other")
+      val emitted = left.join(right, expr(oneSidedRange)).select($"leftKey", $"leftTime")
+        .as[(Int, Timestamp)].groupByKey(_._1)
+        .transformWithState(new EmitInputRowsProcessor, TimeMode.None(), OutputMode.Append())
+        .toDF("otherKey", "otherTime")
+      val result = other.union(emitted).groupBy(window($"otherTime", "10 seconds")).count()
+        .select($"window.start".cast("long"), $"count")
+      def addAll(other: Long, left: Long, right: Long): StreamAction =
+        StreamProgressLockedActions(Seq(AddData(otherInput, (7, other)),
+          AddData(leftInput, (left.toInt, left)), AddData(rightInput, (left.toInt, right))))
+      testStream(result)(
+        addAll(6L, 5L, 8L), CheckNewAnswer(),
+        addAll(40L, 40L, 40L), CheckNewAnswer(),
+        AddData(rightInput, (40, 41L)), CheckNewAnswer((0L, 2L)),
+        addAll(100L, 100L, 100L), CheckNewAnswer(),
+        AddData(rightInput, (100, 101L)), CheckNewAnswer((40L, 3L)))
+    }
+  }
+
+  // A join keyed on the right time plus a constant evicts right rows by that key, so the right
+  // state holds rows down to the watermark minus the shift, and the join's output watermark
+  // accounts for it (SPARK-62839). A right row at 19 seconds is stored, the watermark reaches 20
+  // seconds, and an on-time left row at 21 seconds matches it: the window [10, 20) gets that row,
+  // as in the batch answer. The check does not reject the query and logs nothing for it.
+  Seq("rightTime + INTERVAL 2 SECONDS", "timestampadd(SECOND, 2, rightTime)").foreach { shifted =>
+    test(s"a join keyed on $shifted before a window on the right time runs with the batch " +
+        "answer") {
+      withJoinConf {
+        val (leftInput, left) = input("left")
+        val (rightInput, right) = input("right")
+        val result = left.join(right, expr(s"leftKey = rightKey AND leftTime = $shifted"))
+          .groupBy(window($"rightTime", "10 seconds")).count()
+          .select($"window.start".cast("long"), $"count")
+        val logAppender = new LogAppender("join output watermark")
+        withLogAppender(logAppender, level = Some(Level.WARN)) {
+          testStream(result)(
+            MultiAddData(leftInput, (2, 19L))(rightInput, (1, 19L)), ProcessAllAvailable(),
+            MultiAddData(leftInput, (3, 30L))(rightInput, (4, 30L)), ProcessAllAvailable(),
+            MultiAddData(leftInput, (8, 25L))(rightInput, (9, 25L)), ProcessAllAvailable(),
+            AddData(leftInput, (1, 21L)), ProcessAllAvailable(),
+            MultiAddData(leftInput, (5, 60L))(rightInput, (6, 60L)), ProcessAllAvailable(),
+            AddData(leftInput, (7, 61L)), CheckAnswer((10L, 1L)))
+        }
+        assert(!logAppender.loggingEvents.exists(
+          _.getMessage.getFormattedMessage.contains("of a stream-stream join")))
+      }
+    }
+  }
+
+  // inline generates leftTime only from the left time, so the window gets every joined row,
+  // although the other field of the struct reads the right input, which has no cutoff.
+  test("a range join bounded on one side only before inline over a struct of both inputs") {
+    withJoinConf {
+      val (leftInput, left) = input("left")
+      val (rightInput, right) = input("right")
+      val result = left.join(right, expr(oneSidedRange))
+        .select(inline(array(struct($"leftTime", $"rightKey"))))
+        .groupBy(window($"leftTime", "10 seconds")).agg(sum($"rightKey").as("keys"))
+        .select($"window.start".cast("long"), $"keys")
+      testStream(result)(
+        MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), CheckNewAnswer(),
+        MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), CheckNewAnswer(),
+        AddData(rightInput, (2, 41L)), CheckNewAnswer((0L, 1L)),
+        MultiAddData(leftInput, (3, 100L))(rightInput, (3, 100L)), CheckNewAnswer(),
+        AddData(rightInput, (3, 101L)), CheckNewAnswer((40L, 4L)))
     }
   }
 
@@ -252,7 +411,7 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
-  // Needs SPARK-61381, which lets eviction solve a range through unix_micros. A right row can only
+  // Needs SPARK-62662, which lets eviction solve a range through unix_micros. A right row can only
   // join a left row with a smaller time, so an old right row such as (2, 3) never joins a new left
   // row, and the window on the right time gets every joined row.
   test("accept a range join bounded through unix_micros before a window on the bounded time") {
@@ -284,7 +443,8 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
   test("reject a join evicted by another column before a window aggregation") {
     withJoinConf {
       val (leftInput, _, result) = countJoinedByExpiry()
-      testStream(result)(AddData(leftInput, (1, 5L)), expectRejected("left"))
+      testStream(result)(AddData(leftInput, (1, 5L)),
+        expectRejected("left", "EVICTED_BY_ANOTHER_COLUMN", Map("column" -> "`expiry`")))
     }
   }
 
@@ -299,7 +459,8 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
           "rightTime BETWEEN leftTime AND CAST(leftDate AS TIMESTAMP)"))
         .groupBy(window($"leftTime", "10 seconds")).count()
         .select($"window.start".cast("long"), $"count")
-      testStream(result)(AddData(leftInput, (1, 5L)), expectRejected("left"))
+      testStream(result)(AddData(leftInput, (1, 5L)),
+        expectRejected("left", "EVICTED_BY_ANOTHER_COLUMN", Map("column" -> "`leftDate`")))
     }
   }
 
@@ -377,9 +538,52 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
           testStream(result)(start,
             MultiAddData(leftInput, (3, 50L))(rightInput, (3, 50L)), ProcessAllAvailable())
         }
-        // The check runs only on the first micro-batch of a run, here the replayed one.
+        // The check runs only on the first micro-batch of a run, here the replayed one, and says
+        // how to fix the query.
         assert(logAppender.loggingEvents.count(_.getMessage.getFormattedMessage.contains(
           "the state of the left input of a stream-stream join has no cutoff")) == 1)
+        assert(logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+          "change the query as described and start it from a new checkpoint location.")))
+      }
+    }
+  }
+
+  // A checkpoint written before SPARK-62839 has no value for its conf, which then restores true,
+  // so the join keeps reporting the watermark itself as the state watermark of an input evicted by
+  // its event time shifted forward, and a window on that time can drop joined rows as late. The
+  // check then logs a warning, once per run, and none for a new checkpoint or for a key that
+  // SPARK-62839 does not shift.
+  Seq(("rightTime + INTERVAL 1 SECOND", 1), ("timestampadd(SECOND, 1, rightTime)", 1),
+    ("rightTime", 0)
+  ).foreach { case (key, expected) =>
+    test(s"a join keyed on $key from a checkpoint that ignores the key's shift logs " +
+        s"$expected warning") {
+      withJoinConf {
+        withTempDir { checkpoint =>
+          val (leftInput, left) = input("left")
+          val (rightInput, right) = input("right")
+          val result = left.join(right, expr(s"leftKey = rightKey AND leftTime = $key"))
+            .groupBy(window($"rightTime", "10 seconds")).count()
+          val start = StartStream(checkpointLocation = checkpoint.getCanonicalPath)
+          def keyShiftWarnings(actions: StreamAction*): Int = {
+            val logAppender = new LogAppender("key shift")
+            withLogAppender(logAppender, level = Some(Level.WARN)) {
+              testStream(result)(actions: _*)
+            }
+            logAppender.loggingEvents.count(_.getMessage.getFormattedMessage.contains(
+              "This query restarted from a checkpoint written before Spark accounted for such a " +
+                "shift"))
+          }
+          assert(keyShiftWarnings(start,
+            MultiAddData(leftInput, (1, 5L))(rightInput, (1, 4L)), ProcessAllAvailable(),
+            StopStream) == 0)
+          removeLegacyConf(checkpoint,
+            SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK.key)
+          assert(keyShiftWarnings(start,
+            MultiAddData(leftInput, (2, 40L))(rightInput, (2, 39L)), ProcessAllAvailable(),
+            MultiAddData(leftInput, (3, 60L))(rightInput, (3, 59L)), ProcessAllAvailable(),
+            StopStream) == expected)
+        }
       }
     }
   }
