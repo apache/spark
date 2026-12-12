@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
+import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.LongType
@@ -473,5 +474,62 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
           |""".stripMargin)
       checkAnswer(df, Row(true))
     }
+  }
+
+  test("SPARK-62808: bloom_filter_agg with typed NULL size arguments") {
+    val internalFnContext = ExpectedContext(
+      fragment = "internalFn",
+      callSitePattern = getCurrentClassCallSitePattern)
+
+    val ex1 = intercept[AnalysisException] {
+      spark.range(1).select(
+        Column.internalFn("bloom_filter_agg", col("id"), lit(10L), lit(null).cast("bigint")))
+    }
+    checkError(
+      exception = ex1,
+      condition = "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+      parameters = Map(
+        "exprName" -> "numBits",
+        "sqlExpr" -> "\"bloom_filter_agg(id, 10, CAST(NULL AS BIGINT))\""),
+      context = internalFnContext)
+
+    val ex2 = intercept[AnalysisException] {
+      spark.range(1).select(
+        Column.internalFn("bloom_filter_agg", col("id"), lit(null).cast("bigint"), lit(10L)))
+    }
+    checkError(
+      exception = ex2,
+      condition = "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+      parameters = Map(
+        "exprName" -> "estimatedNumItems",
+        "sqlExpr" -> "\"bloom_filter_agg(id, CAST(NULL AS BIGINT), 10)\""),
+      context = internalFnContext)
+
+    val ex3 = intercept[AnalysisException] {
+      spark.range(1).select(
+        Column.internalFn("bloom_filter_agg", col("id"), lit(null).cast("bigint")))
+    }
+    checkError(
+      exception = ex3,
+      condition = "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+      parameters = Map(
+        "exprName" -> "estimatedNumItems",
+        "sqlExpr" -> ("\"bloom_filter_agg(id, CAST(NULL AS BIGINT), " +
+          "(CAST(NULL AS BIGINT) * 8))\"")),
+      context = internalFnContext)
+
+    val ex4 = intercept[AnalysisException] {
+      spark.sql("SELECT bloom_filter_agg(id, 10L, CAST(NULL AS BIGINT)) FROM range(1)")
+    }
+    checkError(
+      exception = ex4,
+      condition = "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+      parameters = Map(
+        "exprName" -> "numBits",
+        "sqlExpr" -> "\"bloom_filter_agg(id, 10, CAST(NULL AS BIGINT))\""),
+      context = ExpectedContext(
+        fragment = "bloom_filter_agg(id, 10L, CAST(NULL AS BIGINT))",
+        start = 7,
+        stop = 53))
   }
 }
