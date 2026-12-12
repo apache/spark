@@ -398,8 +398,7 @@ class PythonPipelineSuite
     }
 
     val (streamingFlows, batchFlows) = graph.resolvedFlows.partition(_.df.isStreaming)
-    assert(
-      batchFlows.map(_.identifier).toSet == Set(graphIdentifier("a"), graphIdentifier("c")))
+    assert(batchFlows.map(_.identifier).toSet == Set(graphIdentifier("a"), graphIdentifier("c")))
     assert(
       streamingFlows.map(_.identifier).toSet ==
         Set(graphIdentifier("src"), graphIdentifier("b"), graphIdentifier("d")))
