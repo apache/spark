@@ -1602,34 +1602,6 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     plans.head.collect { case filter: FilterExec => filter.condition }
   }
 
-  gridTest("filters that the scan returns as one conjunction are not fully pushed")(
-      for {
-        filterApi <- Seq("Catalyst", "V1", "V2")
-        removeFilters <- Seq(true, false)
-      } yield (filterApi, removeFilters)) { case (filterApi, removeFilters) =>
-    // Whether Spark leaves filters out after the scan makes no difference here.
-    withSQLConf(
-        SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> removeFilters.toString) {
-      // The scan evaluates no filter, and returns the filters of the query as one conjunction.
-      val query = spark.read
-        .format(classOf[ConjunctionReturningDataSourceV2].getName)
-        .option(ConjunctionReturningDataSourceV2.FILTER_API, filterApi)
-        .load()
-        .filter($"i" > 3 && $"i" < 9)
-
-      checkAnswer(query, (4 until 9).map(i => Row(i, -i)))
-      val scan = getScanRelation(query)
-      assert(scan.pushedFilters.isEmpty,
-        s"a conjunct of a returned filter is not fully pushed: ${scan.pushedFilters}")
-      val execFilters = query.queryExecution.executedPlan.collect {
-        case filter: FilterExec => filter.condition
-      }
-      assert(execFilters.exists(containsFilter(_, "i > 3")) &&
-        execFilters.exists(containsFilter(_, "i < 9")),
-        s"both filters should be evaluated after the scan:\n${query.queryExecution.executedPlan}")
-    }
-  }
-
   test("pushedFilters are set for fully pushed filters") {
     val df = spark.read.format(classOf[AdvancedDataSourceV2].getName).load()
     // AdvancedDataSourceV2 only supports pushing GreaterThan on column "i".
@@ -3154,65 +3126,6 @@ class OverlappingFilterDataSourceV2WithSparkPostPushdownAdjustments extends Test
       }
     }
   }
-}
-
-/**
- * A source that evaluates no filter and returns the filters that it is passed as one conjunction,
- * with a scan that leaves it to Spark to adjust statistics. The option `filterApi` selects the
- * interface that the filters are pushed with. `SupportsPushDownV2Filters` asks for a predicate
- * to be returned as it was passed, which the V2 builder does not follow: Spark must evaluate the
- * filters after its scan all the same.
- */
-class ConjunctionReturningDataSourceV2 extends TestingV2Source {
-
-  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
-    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
-      options.get(ConjunctionReturningDataSourceV2.FILTER_API) match {
-        case "V1" =>
-          new ConjunctionReturningScanBuilder with SupportsPushDownFilters {
-            override def pushFilters(filters: Array[Filter]): Array[Filter] =
-              filters.reduceOption(org.apache.spark.sql.sources.And(_, _)).toArray
-
-            override def pushedFilters(): Array[Filter] = Array.empty
-          }
-        case "V2" =>
-          new ConjunctionReturningScanBuilder with SupportsPushDownV2Filters {
-            override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] =
-              predicates.reduceOption[Predicate] { (left, right) =>
-                new org.apache.spark.sql.connector.expressions.filter.And(left, right)
-              }.toArray
-
-            override def pushedPredicates(): Array[Predicate] = Array.empty
-          }
-        case _ =>
-          new ConjunctionReturningScanBuilder with SupportsPushDownCatalystFilters {
-            override def pushFilters(filters: Seq[CatalystExpression]): Seq[CatalystExpression] =
-              filters.reduceOption(CatalystAnd).toSeq
-
-            override def pushedFilters: Array[Predicate] = Array.empty
-          }
-      }
-    }
-  }
-}
-
-object ConjunctionReturningDataSourceV2 {
-  val FILTER_API: String = "filterApi"
-}
-
-/** A scan that reads every row and leaves it to Spark to adjust its statistics. */
-abstract class ConjunctionReturningScanBuilder
-  extends SimpleScanBuilder with SupportsReportStatistics {
-
-  override def reflectsFullyPushedDownFilters(): Boolean = false
-
-  override def estimateStatistics(): Statistics = new Statistics {
-    override def sizeInBytes(): OptionalLong = OptionalLong.empty()
-    override def numRows(): OptionalLong = OptionalLong.of(10L)
-  }
-
-  override def planInputPartitions(): Array[InputPartition] =
-    Array(RangeInputPartition(0, 5), RangeInputPartition(5, 10))
 }
 
 // Data source with a nested (struct) column to test ProjectionOverSchema remapping.

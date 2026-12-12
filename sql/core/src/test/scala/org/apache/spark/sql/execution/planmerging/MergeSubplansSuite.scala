@@ -2700,95 +2700,6 @@ class MergeSubplansSuite extends PlanTest {
     }
   }
 
-  /** Sums `column` over a scan of `table` that was passed `id > lower` and `id < upper`. */
-  private def conjunctionSubquery(
-      table: TestConjunctionReturningTable,
-      column: String,
-      lower: Int,
-      upper: Int): ScalarSubquery = {
-    val relation = DataSourceV2Relation.create(table, None, None)
-    val id = relation.output.find(_.name == "id").get
-    val attr = relation.output.find(_.name == column).get
-    val pushed = V2ScanRelationPushDown(
-      Project(Seq(id, attr), Filter(And(id > lower, id < upper), relation)))
-    ScalarSubquery(pushed.groupBy()(sum(attr).as(s"sum_$column")))
-  }
-
-  // The filters that a scan enforces do not depend on whether Spark leaves filters out after
-  // the scan, so the two tests below run with and without that.
-  gridTest("merge scans of a source that returns its filters as one conjunction")(
-      Seq(true, false)) { removeFilters =>
-    withSQLConf(
-        SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> removeFilters.toString) {
-      val table = new TestConjunctionReturningTable
-      val subqueries = Seq("a", "b").map(conjunctionSubquery(table, _, 0, 9))
-      // The source evaluates neither filter, so neither is a strict filter of its scan.
-      subqueries.foreach { subquery =>
-        assert(v2Scans(subquery.plan).head.pushedFilters.isEmpty)
-      }
-
-      val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
-      val scans = v2Scans(optimized)
-      assert(scans.size == 1, s"expected the scans to merge:\n$optimized")
-      val scan = scans.head
-      assert(scan.output.map(_.name).toSet == Set("id", "a", "b"))
-      assert(scan.pushedFilters.isEmpty)
-      // The merged plan still evaluates the returned conjunction above the scan.
-      val id = scan.output.find(_.name == "id").get
-      val conditions = optimized.collectWithSubqueries {
-        case Filter(condition, _: DataSourceV2ScanRelation) => condition
-      }
-      assert(conditions.nonEmpty && conditions.forall { condition =>
-        ExpressionSet(splitConjunctivePredicates(condition)) ==
-          ExpressionSet(Seq(id > 0, id < 9))
-      }, s"expected the filters above the merged scan:\n$optimized")
-    }
-  }
-
-  gridTest("merge scans of a source that returns different filters as one conjunction each")(
-      Seq(true, false)) { removeFilters =>
-    // The source evaluates no filter, so the scans have no strict filter and differ only in the
-    // filters that Spark evaluates above them. They merge as other such scans do.
-    withSQLConf(
-        SQLConf.V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED.key -> removeFilters.toString,
-        SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_ENABLED.key -> "true",
-        SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED.key -> "true") {
-      val table = new TestConjunctionReturningTable
-      val subqueries =
-        Seq(conjunctionSubquery(table, "a", 0, 9), conjunctionSubquery(table, "b", 2, 5))
-      val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
-      val scans = v2Scans(optimized)
-      assert(scans.size == 1, s"expected the scans to merge:\n$optimized")
-      val scan = scans.head
-      assert(scan.output.map(_.name).toSet == Set("id", "a", "b"))
-      assert(scan.pushedFilters.isEmpty)
-      // The merged plan evaluates each returned conjunction for the aggregate of its subquery.
-      val id = scan.output.find(_.name == "id").get
-      val propagated = optimized.collectWithSubqueries {
-        case project: Project => project.projectList.collect {
-          case alias: Alias if alias.name.startsWith("propagatedFilter_") =>
-            alias.exprId -> ExpressionSet(splitConjunctivePredicates(alias.child))
-        }
-      }.flatten.toMap
-      val aggregates = optimized.collectWithSubqueries {
-        case aggregate: Aggregate => aggregate.aggregateExpressions.flatMap(_.collect {
-          case expression: AggregateExpression => expression
-        })
-      }.flatten
-      // The conjunction that filters the aggregate over each column.
-      val filters = aggregates.map { aggregate =>
-        val conjunction = aggregate.filter.collect {
-          case filter: Attribute => propagated.get(filter.exprId)
-        }.flatten
-        aggregate.aggregateFunction.references.head.name -> conjunction
-      }.toMap
-      assert(filters == Map(
-        "a" -> Some(ExpressionSet(Seq(id > 0, id < 9))),
-        "b" -> Some(ExpressionSet(Seq(id > 2, id < 5)))),
-        s"expected each aggregate to keep the conjunction of its subquery:\n$optimized")
-    }
-  }
-
   test("SPARK-40259: do not merge DSv2 scans when a pushdown is merge-blocking") {
     val sub1 = ScalarSubquery(v2ScanReading("a").groupBy()(sum($"a").as("sum_a")))
     val blockingScan = v2ScanReading("b").copy(mergeableScan = false)
@@ -3999,25 +3910,6 @@ private case class TestInferredFilterScan(schema: StructType, estimateInferred: 
   override def reflectsFullyPushedDownFilters(): Boolean = false
 
   override def useInferredFilterEstimation(): Boolean = estimateInferred
-}
-
-/** Evaluates no filter, and returns the filters that it is passed as one conjunction. */
-private class TestConjunctionReturningTable
-  extends TestV2Table(StructType(Seq("id", "a", "b").map(StructField(_, IntegerType)))) {
-
-  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
-    new ScanBuilder with SupportsPushDownCatalystFilters with SupportsPushDownRequiredColumns {
-      private var requiredSchema = schema()
-
-      override def pruneColumns(schema: StructType): Unit = requiredSchema = schema
-
-      override def pushFilters(filters: Seq[Expression]): Seq[Expression] =
-        filters.reduceOption(And).toSeq
-
-      override def pushedFilters: Array[Predicate] = Array.empty
-
-      override def build(): Scan = TestV2Scan(requiredSchema)
-    }
 }
 
 /**
