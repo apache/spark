@@ -625,6 +625,24 @@ class CheckpointStorageSuite extends SparkFunSuite with LocalSparkContext {
     }
   }
 
+  test("SPARK-62402: the largest preferred location expire time does not overflow") {
+    withTempDir { checkpointDir =>
+      val conf = new SparkConf()
+        .set(CACHE_CHECKPOINT_PREFERRED_LOCS_EXPIRE_TIME.key, Long.MaxValue.toString)
+        .set(UI_ENABLED.key, "false")
+      sc = new SparkContext("local", "test", conf)
+      sc.setCheckpointDir(checkpointDir.toString)
+      val rdd = sc.makeRDD(1 to 20, numSlices = 1)
+      rdd.checkpoint()
+      assert(rdd.collect().toSeq === (1 to 20))
+
+      val checkpointedRDD = rdd.firstParent.asInstanceOf[ReliableCheckpointRDD[_]]
+      val partition = checkpointedRDD.partitions(0)
+      val preferredLoc = checkpointedRDD.preferredLocations(partition)
+      assert(preferredLoc == checkpointedRDD.cachedPreferredLocations.get(partition))
+    }
+  }
+
   test("cache checkpoint preferred location") {
     withTempDir { checkpointDir =>
       val conf = new SparkConf()

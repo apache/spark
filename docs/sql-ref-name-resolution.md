@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Name Resolution
-displayTitle: Name Resolution
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -280,8 +279,8 @@ returning the first match:
 
 | `spark.sql.legacy.persistentCatalogFirst` | Mini-path tried in order |
 | :-------------------------------------- | :----------------------- |
-| `false` (default) | the system namespace (`system.session.x` / `system.builtin.x`), then the current catalog's `session.x` / `builtin.x` |
-| `true` (legacy)   | the current catalog's `session.x` / `builtin.x`, then the system namespace (`system.session.x` / `system.builtin.x`) |
+| `true` (default)  | the current catalog's `session.x` / `builtin.x`, then the system namespace (`system.session.x` / `system.builtin.x`) |
+| `false` (legacy)  | the system namespace (`system.session.x` / `system.builtin.x`), then the current catalog's `session.x` / `builtin.x` |
 
 ### Unqualified (1 part) &mdash; `object`
 
@@ -302,7 +301,10 @@ expression (CTE).
 Resolution follows [Object name resolution](#object-name-resolution), with one addition for
 unqualified references: when the reference is inside a `WITH` clause, Spark first matches the
 identifier against CTEs from the innermost `WITH` outward. If no CTE matches, Spark walks the
-SQL Path.
+SQL Path. The target of `INSERT`, `DELETE`, `UPDATE` and `MERGE` is an exception: it is never
+matched against a CTE, and resolves through the SQL Path as if no CTE were in scope. Every other
+reference to the same name in the statement, such as one in a `WHERE` subquery or the `MERGE`
+source, still matches the CTE.
 
 If the relation cannot be resolved, Spark raises `TABLE_OR_VIEW_NOT_FOUND`. The error includes
 the effective search path, for example

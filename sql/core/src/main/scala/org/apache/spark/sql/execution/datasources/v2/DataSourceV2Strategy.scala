@@ -29,11 +29,12 @@ import org.apache.spark.sql.catalyst.catalog.CatalogUtils
 import org.apache.spark.sql.catalyst.expressions
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
-import org.apache.spark.sql.catalyst.optimizer.UnwrapCastInBinaryComparison
+import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquery, UnwrapCastInBinaryComparison}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
-import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, toPrettySQL, GeneratedColumn, IdentityColumn, MetadataColumnHelper, ResolveDefaultColumns, ResolveTableConstraints, V2ExpressionBuilder, WriteDistributionAndOrdering}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, toPrettySQL, CharVarcharReadNormalization, CharVarcharUtils, GeneratedColumn, IdentityColumn, MetadataColumnHelper, ResolveDefaultColumns, ResolveTableConstraints, V2ExpressionBuilder, WriteDistributionAndOrdering}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Dependency, DependencyList, Identifier, StagingTableCatalog, SupportsDeleteV2, SupportsNamespaces, SupportsPartitionManagement, SupportsWrite, TableCapability, TableCatalog, TableSummary, TruncatableTable, V1Table, V1View, ViewCatalog}
 import org.apache.spark.sql.connector.catalog.TableChange
@@ -42,9 +43,9 @@ import org.apache.spark.sql.connector.expressions.{FieldReference, LiteralValue}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, And => V2And, Not => V2Not, Or => V2Or, Predicate}
 import org.apache.spark.sql.connector.read.LocalScan
 import org.apache.spark.sql.connector.read.streaming.{ContinuousStream, MicroBatchStream, SupportsRealTimeMode}
-import org.apache.spark.sql.connector.write.{RowLevelOperationTable, SupportsDelta, V1Write, Write}
+import org.apache.spark.sql.connector.write.{V1Write, Write}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.execution.{FilterExec, InSubqueryExec, LeafExecNode, LocalTableScanExec, ProjectExec, RowDataSourceScanExec, ScalarSubquery => ExecScalarSubquery, SparkPlan, SparkStrategy => Strategy}
+import org.apache.spark.sql.execution.{FilterExec, InSubqueryExec, LocalTableScanExec, ProjectExec, RowDataSourceScanExec, ScalarSubquery => ExecScalarSubquery, SparkPlan, SparkStrategy => Strategy}
 import org.apache.spark.sql.execution.command.{CommandUtils, MetricViewHelper}
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, LogicalRelationWithTable, PushableColumnAndNestedColumn, StorageFilterPlanning}
 import org.apache.spark.sql.execution.streaming.continuous.{WriteToContinuousDataSource, WriteToContinuousDataSourceExec}
@@ -157,15 +158,23 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case PhysicalOperation(project, filters, ExtractV2ScanInfo(
-      v2Relation, V1ScanWrapper(scan, pushed, pushedDownOperators), output)) =>
+      v2Relation, V1ScanWrapper(scan, pushed, pushedDownOperators, prunedRowFirstClassTypes),
+      output)) =>
       val v1Relation = scan.toV1TableScan[BaseRelation with TableScan](session.sqlContext)
-      if (v1Relation.schema != scan.readSchema()) {
+      val readSchema = scan.readSchema()
+      if (v1Relation.schema != readSchema) {
         throw QueryExecutionErrors.fallbackV1RelationReportsInconsistentSchemaError(
-          scan.readSchema(), v1Relation.schema)
+          readSchema, v1Relation.schema)
       }
       val rdd = v1Relation.buildScan()
-      val unsafeRowRDD = DataSourceStrategy.toCatalystRDD(v1Relation, output, rdd)
-
+      val normalization = DataSourceV2Strategy.readModeNormalization(v2Relation, output, project)
+      // Pruning used the reader's schema in the representation in force at pruning, before
+      // restoring the analyzed CHAR types for consumers. Only external Row conversion needs that
+      // original schema. The encoder itself is built under the ordinary physical-planning conf.
+      val encoderOutput = prunedRowFirstClassTypes.filter(_ => v1Relation.needConversion)
+        .map(firstClass => toAttributes(CharVarcharUtils.charVarcharSchema(readSchema, firstClass)))
+        .getOrElse(output)
+      val catalystRDD = DataSourceStrategy.toCatalystRDD(v1Relation, encoderOutput, rdd)
       val catalogName = v2Relation.catalog.map(_.name())
       val tableIdentifier = v2Relation.identifier.flatMap(_.asTableIdentifierOpt(catalogName))
 
@@ -175,16 +184,19 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         Set.empty,
         pushed.toSet,
         pushedDownOperators,
-        unsafeRowRDD,
+        catalystRDD,
         v1Relation,
         None,
-        tableIdentifier)
+        tableIdentifier,
+        normalization)
       DataSourceV2Strategy.withProjectAndFilter(
         project, filters, dsScan, needsUnsafeConversion = false) :: Nil
 
     case PhysicalOperation(project, filters,
-        ExtractV2ScanInfo(_, scan: LocalScan, output)) =>
-      val localScanExec = LocalTableScanExec(output, scan.rows().toImmutableArraySeq, None)
+        ExtractV2ScanInfo(v2Relation, scan: LocalScan, output)) =>
+      val normalization = DataSourceV2Strategy.readModeNormalization(v2Relation, output, project)
+      val localScanExec = LocalTableScanExec(output, scan.rows().toImmutableArraySeq, None,
+        normalization = normalization)
       DataSourceV2Strategy.withProjectAndFilter(
         project, filters, localScanExec, needsUnsafeConversion = false) :: Nil
 
@@ -192,7 +204,20 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       // projection and filters were already pushed down in the optimizer.
       // this uses PhysicalOperation to get the projection and ensure that if the batch scan does
       // not support columnar, a projection is added to convert the rows to UnsafeRow.
-      val (dynamicFilters, postScanFilters) = filters.partition {
+      // A per-partition bloom filter is not planned as a filter above the scan. The scan applies
+      // it, see below.
+      // PrepareV2ScanRead leaves the read mode only on unfiltered direct reads. The connector's
+      // partitioning and ordering still describe raw values, not the normalized output.
+      val normalization = DataSourceV2Strategy.readModeNormalization(
+        relation.relation, relation.output, project)
+      val normalizedAttrs = AttributeSet(
+        CharVarcharReadNormalization.normalizedAttributes(normalization, relation.output))
+      def onNormalized(expr: Expression): Boolean =
+        expr.references.intersect(normalizedAttrs).nonEmpty
+
+      val placeholders = filters.collect { case p: PerPartitionRuntimeFilterSubquery => p }
+      val scanFilters = filters.filterNot(_.isInstanceOf[PerPartitionRuntimeFilterSubquery])
+      val (dynamicFilters, postScanFilters) = scanFilters.partition {
         case _: DynamicPruning => true
         case _ => false
       }
@@ -215,10 +240,7 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       // RowLevelOperationRuntimeGroupFiltering prunes it instead, since it keeps every group that
       // has a matching row. A built-in file scan gets no group filter, so no runtime filter prunes
       // its read.
-      val groupBasedRead = relation.relation.table match {
-        case t: RowLevelOperationTable => !t.operation.isInstanceOf[SupportsDelta]
-        case _ => false
-      }
+      val groupBasedRead = relation.isGroupBasedRead
       val scalarSubqueryFilters = if (relation.runtimeFilterAttrs.nonEmpty && !groupBasedRead) {
         postScanFilters.filter { f =>
           f.deterministic &&
@@ -261,6 +283,7 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       // config again and drop the keyed layout the join was planned with (SPARK-60260).
       val keyGroupedPartitioning = relation.keyGroupedPartitioning
         .filter(_ => session.sessionState.conf.v2BucketingEnabled)
+        .filterNot(_.exists(onNormalized))
 
       // Whether the scan gets the checked column does not depend on whether it is columnar. Asking
       // that can plan the scan's partitions, which the node built afterwards would plan again. A
@@ -270,13 +293,27 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       val storageFilters = storageFiltersFor(relation, filtersAbove)
       val checked = StorageFilterPlanning.checkedColumn(
         session.sessionState.conf, storageFilters, relation.output)
-      val batchExec = BatchScanExec(relation.output ++ checked, relation.scan, runtimeFilters,
-        relation.ordering, relation.relation.table, keyGroupedPartitioning,
-        storageFilters, checked.isDefined)
+      // With a per-partition bloom filter, the scan has the aggregate of the creation side as its
+      // child. The join above the scan implies the filter. So one the scan cannot take is dropped,
+      // as is a second one.
+      val perPartition = placeholders.iterator.flatMap { p =>
+        PerPartitionRuntimeFilterSubquery.aggregateOf(p, relation).map { aggregate =>
+          (PerPartitionBloomFilter(PerPartitionRuntimeFilterSubquery.checkOf(p.key, aggregate),
+            p.sizing), planLater(aggregate))
+        }
+      }.nextOption()
+      // The order of the raw values is not that of the normalized ones: padding appends spaces, so
+      // 'a' sorts before 'a\t' raw but after it padded. The scan reports its order up to the first
+      // column it normalizes.
+      val ordering = relation.ordering.map(_.takeWhile(!onNormalized(_)))
+      val scanExec = BatchScanExec(relation.output ++ checked, relation.scan, runtimeFilters,
+        ordering, relation.relation.table, keyGroupedPartitioning,
+        storageFilters, checked.isDefined, perPartition.map(_._1), perPartition.map(_._2),
+        normalization)
       // With the checked column the scan's output differs from `project`, so a Project drops it.
       DataSourceV2Strategy.withProjectAndFilter(project,
         StorageFilterPlanning.skipCheckedRows(filtersAbove, storageFilters, checked),
-        batchExec, !batchExec.supportsColumnar) :: Nil
+        scanExec, normalization.isEmpty && !scanExec.supportsColumnar) :: Nil
 
     // StreamingV2ScanPushDown takes what each streaming scan reads with the same match.
     case ScanOfStream(p, f, r: StreamingDataSourceV2ScanRelation)
@@ -349,18 +386,19 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         writeDistributionMode,
         writeOrdering) :: Nil
 
-    case CreateTableAsSelect(ResolvedIdentifier(catalog, ident), parts, query, tableSpec: TableSpec,
-        options, ifNotExists, true, writeDistributionMode, writeOrdering) =>
+    case c @ CreateTableAsSelect(ResolvedIdentifier(catalog, ident), parts, query,
+        tableSpec: TableSpec, options, ifNotExists, true, writeDistributionMode, writeOrdering,
+        _) =>
       WriteDistributionAndOrdering.validateCatalogForWriteDistributionAndOrdering(
         catalog.asTableCatalog, ident, "CREATE TABLE AS SELECT",
         writeDistributionMode, writeOrdering)
       catalog match {
         case staging: StagingTableCatalog =>
-          AtomicCreateTableAsSelectExec(staging, ident, parts, query,
+          AtomicCreateTableAsSelectExec(c.output, staging, ident, parts, query,
             qualifyLocInTableSpec(tableSpec), options, ifNotExists,
             writeDistributionMode, writeOrdering) :: Nil
         case _ =>
-          CreateTableAsSelectExec(catalog.asTableCatalog, ident, parts, query,
+          CreateTableAsSelectExec(c.output, catalog.asTableCatalog, ident, parts, query,
             qualifyLocInTableSpec(tableSpec), options, ifNotExists,
             writeDistributionMode, writeOrdering) :: Nil
       }
@@ -574,15 +612,16 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       val invalidateFunc = () => CommandUtils.uncacheTableOrView(session, r)
       DropViewExec(catalog, ident, ifExists, invalidateFunc) :: Nil
 
-    case ReplaceTableAsSelect(ResolvedIdentifier(catalog, ident),
+    case r @ ReplaceTableAsSelect(ResolvedIdentifier(catalog, ident),
         parts, query, tableSpec: TableSpec, options, orCreate, true,
-        writeDistributionMode, writeOrdering) =>
+        writeDistributionMode, writeOrdering, _) =>
       WriteDistributionAndOrdering.validateCatalogForWriteDistributionAndOrdering(
         catalog.asTableCatalog, ident, "REPLACE TABLE AS SELECT",
         writeDistributionMode, writeOrdering)
       catalog match {
         case staging: StagingTableCatalog =>
           AtomicReplaceTableAsSelectExec(
+            r.output,
             staging,
             ident,
             parts,
@@ -595,6 +634,7 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
             writeOrdering) :: Nil
         case _ =>
           ReplaceTableAsSelectExec(
+            r.output,
             catalog.asTableCatalog,
             ident,
             parts,
@@ -607,45 +647,56 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
             writeOrdering) :: Nil
       }
 
-    case AppendWrite(r @ ExtractV2Table(v1: SupportsWrite), Some(write), analyzedQuery)
+    case a @ AppendWrite(
+        r @ ExtractV2Table(v1: SupportsWrite), Some(write), analyzedQuery, isInsertOnlyMerge)
         if v1.supports(TableCapability.V1_BATCH_WRITE) =>
       write match {
         case v1Write: V1Write =>
           assert(analyzedQuery.isDefined)
-          AppendDataExecV1(v1, analyzedQuery.get, refreshCache(r), v1Write) :: Nil
+          AppendDataExecV1(
+            a.output,
+            v1,
+            analyzedQuery.get,
+            refreshCache(r),
+            v1Write,
+            isInsertOnlyMerge) :: Nil
         case v2Write =>
           throw QueryCompilationErrors.batchWriteCapabilityError(
             v1, v2Write.getClass.getName, classOf[V1Write].getName)
       }
 
-    case AppendData(r: DataSourceV2Relation, query, _, _, _, Some(write), _) =>
-      AppendDataExec(planLater(query), refreshCache(r), write, r.name) :: Nil
+    case a @ AppendData(r: DataSourceV2Relation, query, _, _, _, Some(write), _, _) =>
+      AppendDataExec(a.output, planLater(query), refreshCache(r), write, r.name) :: Nil
 
-    case InsertOnlyMerge(r: DataSourceV2Relation, query, Some(write), _) =>
-      InsertOnlyMergeExec(planLater(query), refreshCache(r), write, r.name) :: Nil
+    case i @ InsertOnlyMerge(r: DataSourceV2Relation, query, _, Some(write), _) =>
+      InsertOnlyMergeExec(i.output, planLater(query), refreshCache(r), write, r.name) :: Nil
 
-    case OverwriteByExpression(r @ ExtractV2Table(v1: SupportsWrite), _, _,
-        _, _, _, Some(write), analyzedQuery) if v1.supports(TableCapability.V1_BATCH_WRITE) =>
+    case o @ OverwriteByExpression(r @ ExtractV2Table(v1: SupportsWrite), _, _,
+        _, _, _, Some(write), analyzedQuery, _) if v1.supports(TableCapability.V1_BATCH_WRITE) =>
       write match {
         case v1Write: V1Write =>
           assert(analyzedQuery.isDefined)
-          OverwriteByExpressionExecV1(v1, analyzedQuery.get, refreshCache(r), v1Write) :: Nil
+          OverwriteByExpressionExecV1(
+            o.output, v1, analyzedQuery.get, refreshCache(r), v1Write) :: Nil
         case v2Write =>
           throw QueryCompilationErrors.batchWriteCapabilityError(
             v1, v2Write.getClass.getName, classOf[V1Write].getName)
       }
 
-    case OverwriteByExpression(
-        r: DataSourceV2Relation, _, query, _, _, _, Some(write), _) =>
-      OverwriteByExpressionExec(planLater(query), refreshCache(r), write, r.name) :: Nil
+    case o @ OverwriteByExpression(
+        r: DataSourceV2Relation, _, query, _, _, _, Some(write), _, _) =>
+      OverwriteByExpressionExec(o.output, planLater(query), refreshCache(r), write, r.name) :: Nil
 
-    case OverwritePartitionsDynamic(r: DataSourceV2Relation, query, _, _, _, Some(write)) =>
-      OverwritePartitionsDynamicExec(planLater(query), refreshCache(r), write, r.name) :: Nil
+    case o @ OverwritePartitionsDynamic(
+        r: DataSourceV2Relation, query, _, _, _, Some(write), _) =>
+      OverwritePartitionsDynamicExec(
+        o.output, planLater(query), refreshCache(r), write, r.name) :: Nil
 
-    case DeleteFromTableWithFilters(r: DataSourceV2Relation, filters, options) =>
-      DeleteFromTableExec(r.table.asDeletable, filters.toArray, refreshCache(r), options) :: Nil
+    case d @ DeleteFromTableWithFilters(r: DataSourceV2Relation, filters, _, options) =>
+      DeleteFromTableExec(
+        d.output, r.table.asDeletable, filters.toArray, refreshCache(r), options) :: Nil
 
-    case DeleteFromTable(relation, condition) =>
+    case d @ DeleteFromTable(relation, condition, _) =>
       relation match {
         case ExtractV2ScanInfo(r, _, output) =>
           val table = r.table
@@ -662,11 +713,11 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
 
           table match {
             case t: SupportsDeleteV2 if t.canDeleteWhere(filters) =>
-              DeleteFromTableExec(t, filters, refreshCache(r), r.options) :: Nil
+              DeleteFromTableExec(d.output, t, filters, refreshCache(r), r.options) :: Nil
             case t: SupportsDeleteV2 =>
               throw QueryCompilationErrors.cannotDeleteTableWhereFiltersError(t, filters)
             case t: TruncatableTable if condition == TrueLiteral =>
-              TruncateTableExec(t, refreshCache(r), r.options) :: Nil
+              TruncateTableExec(d.output, t, refreshCache(r), r.options) :: Nil
             case _ =>
               throw QueryCompilationErrors.tableDoesNotSupportDeletesError(table)
           }
@@ -680,18 +731,21 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       }
 
     case rd @ ReplaceData(_: DataSourceV2Relation, _, query, r: DataSourceV2Relation, projections,
-        _, Some(write)) =>
+        _, _, Some(write)) =>
       ReplaceDataExec(
+        rd.output,
         planLater(query),
         refreshCache(r), // use the original relation to refresh the cache
         projections,
         write,
         rd.operation.command,
-        r.name) :: Nil
+        r.name,
+        useWriteColumnUpdate = V2Writes.hasNarrowRows(rd)) :: Nil
 
     case wd @ WriteDelta(_: DataSourceV2Relation, _, query, r: DataSourceV2Relation, projections,
-        _, Some(write)) =>
+        _, _, Some(write)) =>
       WriteDeltaExec(
+        wd.output,
         planLater(query),
         refreshCache(r), // use the original relation to refresh the cache
         projections,
@@ -853,8 +907,9 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       }
       ShowCreateTableExec(output, rt) :: Nil
 
-    case TruncateTable(r: ResolvedTable) =>
+    case t @ TruncateTable(r: ResolvedTable) =>
       TruncateTableExec(
+        t.output,
         r.table.asTruncatable,
         recacheTable(r, includeTimeTravel = false)) :: Nil
 
@@ -970,9 +1025,9 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
 private object AppendWrite {
   def unapply(
       plan: LogicalPlan
-  ): Option[(NamedRelation, Option[Write], Option[LogicalPlan])] = plan match {
-    case a: AppendData => Some((a.table, a.write, a.analyzedQuery))
-    case m: InsertOnlyMerge => Some((m.table, m.write, m.analyzedQuery))
+  ): Option[(NamedRelation, Option[Write], Option[LogicalPlan], Boolean)] = plan match {
+    case a: AppendData => Some((a.table, a.write, a.analyzedQuery, false))
+    case m: InsertOnlyMerge => Some((m.table, m.write, m.analyzedQuery, true))
     case _ => None
   }
 }
@@ -1135,6 +1190,18 @@ private[sql] object DataSourceV2Strategy extends Logging {
     translateFilterV2(ExecScalarSubquery.replaceWithLiterals(expr))
   }
 
+  // Only an unfiltered, full-row read in its original order keeps its mode.
+  private def readModeNormalization(
+      relation: DataSourceV2Relation,
+      output: Seq[Attribute],
+      project: Seq[NamedExpression]): Option[CharVarcharReadNormalization] = {
+    relation.charVarcharReadMode.flatMap { mode =>
+      val readColumns = AttributeSet(project.flatMap(_.references))
+      CharVarcharReadNormalization.fromScanOutput(
+        mode, output, relation.output, readColumns.contains)
+    }
+  }
+
   /**
    * Creates new spark plan that should apply given filters and projections to given scan node
    * @param project Projection list that should be output of returned spark plan
@@ -1146,7 +1213,7 @@ private[sql] object DataSourceV2Strategy extends Logging {
   protected[sql] def withProjectAndFilter(
       project: Seq[NamedExpression],
       filters: Seq[Expression],
-      scan: LeafExecNode,
+      scan: SparkPlan,
       needsUnsafeConversion: Boolean): SparkPlan = {
     val filterCondition = filters.reduceLeftOption(And)
     val withFilter = filterCondition.map(FilterExec(_, scan)).getOrElse(scan)

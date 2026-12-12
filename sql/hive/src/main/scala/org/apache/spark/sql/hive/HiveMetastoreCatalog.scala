@@ -86,16 +86,26 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
 
     catalogProxy.getCachedTable(tableIdentifier) match {
       case null => None // Cache miss
-      case logical @ LogicalRelationWithTable(relation: HadoopFsRelation, _) =>
+      case logical @ LogicalRelationWithTable(relation: HadoopFsRelation, catalogTable) =>
         val cachedRelationFileFormatClass = relation.fileFormat.getClass
 
         expectedFileFormat match {
           case `cachedRelationFileFormatClass` =>
+            val expectedSchema =
+              if (sparkSession.sessionState.conf.getConf(CONVERT_METASTORE_AS_NULLABLE)) {
+                schemaInMetastore.asNullable
+              } else {
+                schemaInMetastore
+              }
             // If we have the same paths, same schema, and same partition spec,
             // we will use the cached relation.
             val useCached =
               relation.location.rootPaths.toSet == pathsInMetastore.toSet &&
                 DataTypeUtils.sameType(logical.schema, schemaInMetastore) &&
+                // `sameType` ignores nullability. Compare it in the catalog table, to which
+                // `inferIfNeeded` applied `spark.sql.hive.convertMetastoreAsNullable`, so that a
+                // relation cached with the other value of the configuration is not reused.
+                catalogTable.exists(t => DataType.equalsStructurally(t.schema, expectedSchema)) &&
                 // We don't support hive bucketed tables. This function `getCached` is only used for
                 // converting supported Hive tables to data source tables.
                 relation.bucketSpec.isEmpty &&
@@ -222,7 +232,12 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
       }
 
     val result = if (relation.isPartitioned) {
-      val partitionSchema = relation.tableMeta.partitionSchema
+      val partitionSchema =
+        if (sparkSession.sessionState.conf.getConf(CONVERT_METASTORE_AS_NULLABLE)) {
+          relation.tableMeta.partitionSchema.asNullable
+        } else {
+          relation.tableMeta.partitionSchema
+        }
       val rootPaths: Seq[Path] = if (lazyPruningEnabled) {
         Seq(tablePath)
       } else {

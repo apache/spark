@@ -37,7 +37,7 @@ import org.apache.spark.sql.classic.UserDefinedFunctionUtils.toScalaUDF
 import org.apache.spark.sql.execution.datasources.v2.python.UserDefinedPythonDataSource
 import org.apache.spark.sql.execution.python.{UserDefinedPythonFunction, UserDefinedPythonTableFunction}
 import org.apache.spark.sql.expressions.SparkUserDefinedFunction
-import org.apache.spark.sql.types.{DataType, IntegerType, NullType, StringType, StructType, VariantType}
+import org.apache.spark.sql.types.{DataType, IntegerType, LongType, NullType, StringType, StructType, VariantType}
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -197,6 +197,30 @@ object IntegratedUDFTestUtils extends SQLHelper {
     throw new RuntimeException(s"Python executable [$pythonExec] and/or pyspark are unavailable.")
   }
 
+  // A Python function that fails (ZeroDivisionError) on 0, to test that a UDF is not evaluated
+  // on rows that do not need it (e.g. in a COUNT-bug zero-row branch).
+  private lazy val pythonFuncFailOnZero: Array[Byte] = if (shouldTestPythonUDFs) {
+    var binaryPythonFunc: Array[Byte] = null
+    withTempPath { path =>
+      Process(
+        Seq(
+          pythonExec,
+          "-c",
+          "from pyspark.sql.types import LongType; " +
+            "from pyspark.serializers import CloudPickleSerializer; " +
+            s"f = open('$path', 'wb');" +
+            "f.write(CloudPickleSerializer().dumps((" +
+            "lambda x: None if x is None else 100 // x, LongType())))"),
+        None,
+        "PYTHONPATH" -> s"$pysparkPythonPath:$pythonPath").!!
+      binaryPythonFunc = Files.readAllBytes(path.toPath)
+    }
+    assert(binaryPythonFunc != null)
+    binaryPythonFunc
+  } else {
+    throw new RuntimeException(s"Python executable [$pythonExec] and/or pyspark are unavailable.")
+  }
+
   private def createPythonUDTF(funcName: String, pythonScript: String): Array[Byte] = {
     if (!shouldTestPythonUDFs) {
       throw new RuntimeException(s"Python executable [$pythonExec] and/or pyspark are unavailable.")
@@ -223,33 +247,47 @@ object IntegratedUDFTestUtils extends SQLHelper {
     binaryPythonUDTF
   }
 
-  private def createPythonDataSource(dataSourceName: String, pythonScript: String): Array[Byte] = {
+  /**
+   * The pickled data source class `dataSourceName` of `pythonScript`, with whether it overrides
+   * `lookupReader()` and `reader()`, as the Python registration API finds them.
+   */
+  private def createPythonDataSource(
+      dataSourceName: String,
+      pythonScript: String): (Array[Byte], Boolean, Boolean) = {
     if (!shouldTestPythonUDFs) {
       throw new RuntimeException(s"Python executable [$pythonExec] and/or pyspark are unavailable.")
     }
     var binaryPythonDataSource: Array[Byte] = null
+    var lookupSupport: String = null
     withTempPath { codePath =>
       Files.write(codePath.toPath, pythonScript.getBytes(StandardCharsets.UTF_8))
       withTempPath { path =>
-        Process(
+        lookupSupport = Process(
           Seq(
             pythonExec,
             "-c",
             "from pyspark.serializers import CloudPickleSerializer; " +
+              "from pyspark.sql.datasource import _lookup_support; " +
               s"f = open('$path', 'wb');" +
               s"exec(open('$codePath', 'r').read());" +
               s"dataSourceCls = $dataSourceName;" +
-              "f.write(CloudPickleSerializer().dumps(dataSourceCls))"),
+              "f.write(CloudPickleSerializer().dumps(dataSourceCls));" +
+              "print(*map(int, _lookup_support(dataSourceCls)))"),
           None,
           "PYTHONPATH" -> s"$pysparkPythonPath:$pythonPath").!!
         binaryPythonDataSource = Files.readAllBytes(path.toPath)
       }
     }
     assert(binaryPythonDataSource != null)
-    binaryPythonDataSource
+    val Array(implementsLookupReader, implementsReader) =
+      lookupSupport.trim.split(" ").map(_ == "1")
+    (binaryPythonDataSource, implementsLookupReader, implementsReader)
   }
 
-  private lazy val pandasFunc: Array[Byte] = if (shouldTestPandasUDFs) {
+  private lazy val pandasFunc = pickleStringPandasFunc("lambda x: x.apply(" +
+    "lambda v: None if v is None else str(v))")
+
+  private def pickleStringPandasFunc(function: String): Array[Byte] = if (shouldTestPandasUDFs) {
     var binaryPandasFunc: Array[Byte] = null
     withTempPath { path =>
       Process(
@@ -259,9 +297,7 @@ object IntegratedUDFTestUtils extends SQLHelper {
           "from pyspark.sql.types import StringType; " +
             "from pyspark.serializers import CloudPickleSerializer; " +
             s"f = open('$path', 'wb');" +
-            "f.write(CloudPickleSerializer().dumps((" +
-            "lambda x: x.apply(" +
-            "lambda v: None if v is None else str(v)), StringType())))"),
+            s"f.write(CloudPickleSerializer().dumps(($function, StringType())))"),
         None,
         "PYTHONPATH" -> s"$pysparkPythonPath:$pythonPath").!!
       binaryPandasFunc = Files.readAllBytes(path.toPath)
@@ -271,6 +307,16 @@ object IntegratedUDFTestUtils extends SQLHelper {
   } else {
     throw new RuntimeException(s"Python executable [$pythonExec] and/or pyspark are unavailable.")
   }
+
+  private def stringPandasFunction(command: Array[Byte]): SimplePythonFunction =
+    SimplePythonFunction(
+      command = command.toImmutableArraySeq,
+      envVars = workerEnv.clone().asInstanceOf[java.util.Map[String, String]],
+      pythonIncludes = List.empty[String].asJava,
+      pythonExec = pythonExec,
+      pythonVer = pythonVer,
+      broadcastVars = List.empty[Broadcast[PythonBroadcast]].asJava,
+      accumulator = null)
 
   private lazy val pandasGroupedAggFunc: Array[Byte] = if (shouldTestPandasUDFs) {
     var binaryPandasFunc: Array[Byte] = null
@@ -510,12 +556,48 @@ object IntegratedUDFTestUtils extends SQLHelper {
     val prettyName: String = "Regular Python UDF"
   }
 
+  /**
+   * A Python UDF that takes a long and returns `100 / x` as a long, failing with a
+   * ZeroDivisionError on 0 (and returning null on null). Use it to check that a UDF is not
+   * evaluated on rows that do not need its result, e.g. the matched rows of a COUNT-bug rewrite.
+   */
+  case class TestFailingPythonUDF(name: String) extends TestUDF {
+    private[IntegratedUDFTestUtils] lazy val udf = new UserDefinedPythonFunction(
+      name = name,
+      func = SimplePythonFunction(
+        command = pythonFuncFailOnZero.toImmutableArraySeq,
+        envVars = workerEnv.clone().asInstanceOf[java.util.Map[String, String]],
+        pythonIncludes = List.empty[String].asJava,
+        pythonExec = pythonExec,
+        pythonVer = pythonVer,
+        broadcastVars = List.empty[Broadcast[PythonBroadcast]].asJava,
+        accumulator = null),
+      dataType = LongType,
+      pythonEvalType = PythonEvalType.SQL_BATCHED_UDF,
+      udfDeterministic = true) {
+
+      override def builder(e: Seq[Expression]): Expression = {
+        assert(e.length == 1, "Defined UDF only has one column")
+        new PythonUDFWithoutId(
+          super.builder(Cast(e.head, LongType) :: Nil).asInstanceOf[PythonUDF])
+      }
+    }
+
+    def apply(exprs: Column*): Column = udf(exprs: _*)
+
+    val prettyName: String = "Failing Python UDF"
+  }
+
   def createUserDefinedPythonDataSource(
       name: String,
       pythonScript: String): UserDefinedPythonDataSource = {
+    val (command, implementsLookupReader, implementsReader) =
+      createPythonDataSource(name, pythonScript)
     UserDefinedPythonDataSource(
+      implementsLookupReader = implementsLookupReader,
+      implementsReader = implementsReader,
       dataSourceCls = SimplePythonFunction(
-        command = createPythonDataSource(name, pythonScript).toImmutableArraySeq,
+        command = command.toImmutableArraySeq,
         envVars = workerEnv.clone().asInstanceOf[java.util.Map[String, String]],
         pythonIncludes = List.empty[String].asJava,
         pythonExec = pythonExec,
@@ -1379,14 +1461,7 @@ object IntegratedUDFTestUtils extends SQLHelper {
       returnType: Option[DataType] = None) extends TestUDF {
     private[IntegratedUDFTestUtils] lazy val udf = new UserDefinedPythonFunction(
       name = name,
-      func = SimplePythonFunction(
-        command = pandasFunc.toImmutableArraySeq,
-        envVars = workerEnv.clone().asInstanceOf[java.util.Map[String, String]],
-        pythonIncludes = List.empty[String].asJava,
-        pythonExec = pythonExec,
-        pythonVer = pythonVer,
-        broadcastVars = List.empty[Broadcast[PythonBroadcast]].asJava,
-        accumulator = null),
+      func = stringPandasFunction(pandasFunc),
       dataType = StringType,
       pythonEvalType = PythonEvalType.SQL_SCALAR_PANDAS_UDF,
       udfDeterministic = true) {
@@ -1408,6 +1483,13 @@ object IntegratedUDFTestUtils extends SQLHelper {
     def apply(exprs: Column*): Column = udf(exprs: _*)
 
     val prettyName: String = "Scalar Pandas UDF"
+  }
+
+  /** Expose the input batch size alongside each value without adding a cast to the UDF input. */
+  def batchSizePandasUDF(name: String): UserDefinedPythonFunction = {
+    val func = stringPandasFunction(pickleStringPandasFunc("lambda x: str(len(x)) + ':' + x"))
+    UserDefinedPythonFunction(name, func, StringType,
+      PythonEvalType.SQL_SCALAR_PANDAS_UDF, udfDeterministic = false)
   }
 
   /**
@@ -1605,6 +1687,7 @@ object IntegratedUDFTestUtils extends SQLHelper {
    */
   def registerTestUDF(testUDF: TestUDF, session: classic.SparkSession): Unit = testUDF match {
     case udf: TestPythonUDF => session.udf.registerPython(udf.name, udf.udf)
+    case udf: TestFailingPythonUDF => session.udf.registerPython(udf.name, udf.udf)
     case udf: TestScalarPandasUDF => session.udf.registerPython(udf.name, udf.udf)
     case udf: TestGroupedAggPandasUDF => session.udf.registerPython(udf.name, udf.udf)
     case udf: TestScalaUDF =>

@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.aggregate
 
 import org.apache.spark.{SparkEnv, SparkException, TaskContext}
 import org.apache.spark.internal.{config, Logging}
-import org.apache.spark.internal.LogKeys.{CONFIG, HASH_MAP_SIZE, OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD}
+import org.apache.spark.internal.LogKeys.{CONFIG, HASH_MAP_SIZE, MEMORY_THRESHOLD_SIZE, NUM_BYTES, OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
@@ -46,7 +46,11 @@ class ObjectAggregationIterator(
     fallbackCountThreshold: Int,
     numOutputRows: SQLMetric,
     spillSize: SQLMetric,
-    numTasksFallBacked: SQLMetric)
+    numTasksFallBacked: SQLMetric,
+    // The size fallback, off when the threshold is not positive: see startSizeAccounting.
+    fallbackSizeThreshold: Long,
+    numTasksFallBackedOnSize: SQLMetric,
+    peakAccountedHashMapSize: SQLMetric)
   extends AggregationIterator(
     partIndex,
     groupingExpressions,
@@ -61,6 +65,11 @@ class ObjectAggregationIterator(
   private[this] var sortBased: Boolean = false
 
   private[this] var aggBufferIterator: Iterator[AggregationBufferEntry] = _
+
+  // While the size threshold applies (see startSizeAccounting): the accounted size of the hash
+  // map, and the aggregates that add to it. Else null.
+  private[this] var accountedSize: AccountedSize = _
+  private[this] var accountedAggregates: Array[BufferSizeAccountedAggregate] = _
 
   // Remember spill data size of this task before execute this operator so that we can
   // figure out how many bytes we spilled for this operator.
@@ -141,9 +150,70 @@ class ObjectAggregationIterator(
     if (aggBuffer == null) {
       aggBuffer = createNewAggregationBuffer()
       hashMap.putAggregationBuffer(groupingKey.copy(), aggBuffer)
+      if (accountedSize != null) accountKey(groupingKey)
     }
 
     aggBuffer
+  }
+
+  /**
+   * Starts the size fallback of the hash phase, when the size threshold is set
+   * (`fallbackSizeThreshold` > 0) and some aggregate accounts its buffers: the hash phase then
+   * also falls back to sort-based aggregation once the hash map holds at least two groups and its
+   * accounted size reaches the threshold (a single group can't be split). The accounted size is a
+   * lower bound on the map's heap size: the grouping keys plus what the accounted aggregates count
+   * (see [[BufferSizeAccountedAggregate]]); other aggregates' buffers count 0. It uses no clock and
+   * no sampling: it follows the rows in the order the task reads them, the running JVM's object
+   * layout and, for a Final or PartialMerge collect_set, the order its partial buffers arrive in.
+   */
+  private def startSizeAccounting(): Unit = if (fallbackSizeThreshold > 0) {
+    val accounted: Array[BufferSizeAccountedAggregate] =
+      aggregateFunctions.collect { case a: BufferSizeAccountedAggregate => a }
+    if (accounted.nonEmpty && BufferElementSizer.loadJvmLayout()) {
+      accountedSize = new AccountedSize
+      accountedAggregates = accounted
+      accounted.foreach(_.startBufferAccounting(accountedSize))
+    }
+  }
+
+  private def accountKey(groupingKey: UnsafeRow): Unit = {
+    accountedSize.bytes += BufferElementSizer.copiedUnsafeRowBytes(groupingKey)
+  }
+
+  // TODO(SPARK-62616): count accounted bytes per group and skip the size fallback while the groups
+  // other than the largest stay well below the threshold, so that a task one group dominates stays
+  // in hash mode: the threshold applies to the map's total, so such a task falls back on the first
+  // row of a second group, although sorting then frees little memory.
+  private def sizeThresholdReached(numEntries: Int): Boolean =
+    accountedSize.bytes >= fallbackSizeThreshold && numEntries > 1 && inputRows.hasNext
+
+  private def fallBackOnSize(numEntries: Int): Unit = {
+    logInfo(
+      log"Aggregation hash map accounted size " +
+        log"${MDC(NUM_BYTES, accountedSize.bytes)} bytes with " +
+        log"${MDC(HASH_MAP_SIZE, numEntries)} entries reaches threshold " +
+        log"(${MDC(MEMORY_THRESHOLD_SIZE, fallbackSizeThreshold)} bytes), spilling and " +
+        log"falling back to sort based aggregation. You may change the threshold by " +
+        log"adjusting option " +
+        log"${MDC(CONFIG, SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key)}"
+    )
+    sortBased = true
+    numTasksFallBacked += 1
+    numTasksFallBackedOnSize += 1
+  }
+
+  /**
+   * Stops the size accounting before the hash map is dumped or output, and records the accounted
+   * size the hash phase ended with in the peak metric. A task that dies in the hash phase records
+   * nothing.
+   */
+  private def stopSizeAccounting(): Unit = {
+    if (accountedSize != null) {
+      accountedAggregates.foreach(_.stopBufferAccounting())
+      peakAccountedHashMapSize.set(math.max(peakAccountedHashMapSize.value, accountedSize.bytes))
+      accountedSize = null
+      accountedAggregates = null
+    }
   }
 
   // This function is used to read and process input rows. When processing input rows, it first uses
@@ -167,6 +237,7 @@ class ObjectAggregationIterator(
         processRow(buffer, inputRows.next())
       }
     } else {
+      startSizeAccounting()
       while (inputRows.hasNext && !sortBased) {
         val newInput = inputRows.next()
         val groupingKey = groupingProjection.apply(newInput)
@@ -187,8 +258,11 @@ class ObjectAggregationIterator(
           // Falls back to sort-based aggregation
           sortBased = true
           numTasksFallBacked += 1
+        } else if (accountedSize != null && sizeThresholdReached(hashMap.size)) {
+          fallBackOnSize(hashMap.size)
         }
       }
+      stopSizeAccounting()
 
       if (sortBased) {
         val sortIteratorFromHashMap = hashMap

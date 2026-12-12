@@ -28,7 +28,7 @@ import scala.reflect.{classTag, ClassTag}
 
 import com.google.common.base.Ticker
 
-import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable,
+import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable,
   SparkUnsupportedOperationException, TaskContext}
 import org.apache.spark.rdd.DeterministicLevel
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Encoders, Row, SaveMode,
@@ -51,6 +51,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, ExternalLookupC
 import org.apache.spark.sql.catalyst.trees.TreePattern.LOOKUP_ONLY_RELATION
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.classic.Dataset
+import org.apache.spark.sql.connector.ExternalLookupSelection.positionsWhere
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryBaseTable,
   InMemoryTableCatalog, MetadataColumn, SupportsMetadataColumns, SupportsRead, Table,
   TableCapability, TableCatalog, TableChange,
@@ -64,6 +65,7 @@ import org.apache.spark.sql.connector.read.{Batch, ExternalLookup, ExternalLooku
   PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsExternalLookup,
   SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
 import org.apache.spark.sql.execution.{CoalesceExec, LocalTableScanExec}
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{FileFormat, SaveIntoDataSourceCommand}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
@@ -99,6 +101,10 @@ import org.apache.spark.unsafe.types.UTF8String
 class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
 
   import testImplicits._
+
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key, "true")
 
   private val EXTERNAL_LOOKUP_CATALOG_NAME = "external_lookup_cat"
   // The supportedJoinTypes parameter of a JOIN_TYPE error.
@@ -768,9 +774,14 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     Seq(
       ("nullKeySelection", "true", "NULL_RESULT",
         Map("method" -> "SupportsExternalLookup.selectLookupPredicates()")),
-      ("selectionMode", "nullElement", "UNOFFERED_SELECTED_PREDICATE", Map("predicate" -> "null")),
-      ("selectionMode", "duplicate", "DUPLICATE_SELECTED_PREDICATE", Map("predicate" -> "id = ?")),
-      ("selectionMode", "copy", "UNOFFERED_SELECTED_PREDICATE", Map("predicate" -> "id = ?")),
+      ("selectionMode", "negative", "INVALID_SELECTED_PREDICATE_POSITION",
+        Map("position" -> "-1", "maxPosition" -> "0")),
+      ("selectionMode", "outOfRange", "INVALID_SELECTED_PREDICATE_POSITION",
+        Map("position" -> "1", "maxPosition" -> "0")),
+      ("selectionMode", "duplicate", "DUPLICATE_SELECTED_PREDICATE",
+        Map("position" -> "0", "predicate" -> "id = ?")),
+      ("selectionMode", "modifyCandidates", "MODIFIED_CANDIDATES",
+        Map("position" -> "0", "predicate" -> "id = ?")),
       ("maxBatchSize", "0", "NON_POSITIVE_MAX_PARAMETER_ROWS", Map("value" -> "0"))).foreach {
       case (option, value, subClass, parameters) =>
         val lookup = spark.read
@@ -1773,6 +1784,102 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("with external lookup joins disabled, Spark plans every join as an ordinary join") {
+    withSQLConf(
+        s"spark.sql.catalog.$EXTERNAL_LOOKUP_CATALOG_NAME" ->
+          classOf[ExternalLookupTestCatalog].getName) {
+      val dualFormat = classOf[DualCapabilityExternalLookupDataSource].getName
+      val lookupOnlyFormat = classOf[SimpleExternalLookupDataSource].getName
+      val swipes = streamOf(Seq((1, "lobby"), (3, "garage")).toDF("employee", "door"))
+      val expected = Seq(Row(1, "lobby", 1, "engineering"), Row(1, "lobby", 1, "research"))
+      def join(directory: DataFrame): DataFrame =
+        swipes.join(directory, swipes("employee") === directory("id"))
+      // DataFrames analyzed while external lookup joins are enabled, with a hint marker and a
+      // lookup-only relation in their plans.
+      val hintedWhileEnabled = spark.read.format(dualFormat).load().hint("external_lookup")
+      val lookupOnlyWhileEnabled = spark.read.format(lookupOnlyFormat).load()
+      assert(lookupOnlyWhileEnabled.queryExecution.analyzed.isInstanceOf[ExternalLookupRelation])
+
+      withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
+        withTempView("badge_swipes") {
+          swipes.createOrReplaceTempView("badge_swipes")
+          // The hint is ignored, so a table that also supports batch reads keeps an ordinary
+          // join, and the connector serves no lookup.
+          Seq(
+            join(spark.read.format(dualFormat).load().hint("external_lookup")),
+            join(hintedWhileEnabled),
+            join(spark.table(s"$EXTERNAL_LOOKUP_CATALOG_NAME.ns.dual").hint("external_lookup")),
+            sql(
+              s"""
+                |SELECT /*+ EXTERNAL_LOOKUP(d) */ *
+                |FROM badge_swipes s JOIN $EXTERNAL_LOOKUP_CATALOG_NAME.ns.dual d
+                |ON s.employee = d.id
+                |""".stripMargin)).foreach { joined =>
+            SimpleExternalLookupDataSource.resetCounters()
+            val run = runStream(joined)
+            assert(run.plan.exists(_.isInstanceOf[PreparedExternalLookupJoin]) === false)
+            QueryTest.sameRows(expected, run.rows).foreach(fail(_))
+            assert(SimpleExternalLookupDataSource.requestCount.get() === 0)
+          }
+        }
+
+        // A table that supports only lookups fails as a table without batch reads when the join
+        // is built, whether the table is read from a catalog or by a DataFrame that was analyzed
+        // while external lookup joins were enabled.
+        Seq(
+          () => join(spark.table(s"$EXTERNAL_LOOKUP_CATALOG_NAME.ns.lookup")),
+          () => join(lookupOnlyWhileEnabled)).foreach { joined =>
+          checkError(
+            exception = intercept[AnalysisException](joined()),
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            parameters = Map(
+              "tableName" -> "`SimpleExternalLookupTable`",
+              "operation" -> "batch scan"))
+        }
+        assert(SimpleExternalLookupDataSource.requestCount.get() === 0)
+        // A data source that supports only lookups has no batch read to fall back to.
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.read.format(lookupOnlyFormat).load()
+          },
+          condition = "_LEGACY_ERROR_TEMP_1135",
+          parameters = Map("className" -> lookupOnlyFormat))
+      }
+    }
+  }
+
+  test("with external lookup joins disabled, cached data replaces a hinted lookup side") {
+    withSQLConf(
+        s"spark.sql.catalog.$EXTERNAL_LOOKUP_CATALOG_NAME" ->
+          classOf[ExternalLookupTestCatalog].getName) {
+      val dualTable = s"$EXTERNAL_LOOKUP_CATALOG_NAME.ns.dual"
+      val swipes = streamOf(Seq((1, "lobby"), (3, "garage")).toDF("employee", "door"))
+      val dual = spark.table(dualTable).cache()
+      try {
+        assert(dual.count() === 3)
+        // Changes the directory after the cache has read it.
+        SimpleExternalLookupDataSource.departmentsById.set(
+          Map(1 -> Seq("legal"), 2 -> Seq("sales")))
+        // Analyzed while external lookup joins are enabled, so its plan keeps the hint marker.
+        val hinted = spark.table(dualTable).hint("external_lookup")
+        withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
+          val joined = swipes.join(hinted, swipes("employee") === hinted("id"))
+            .select(swipes("employee"), hinted("department"))
+          assert(joined.queryExecution.analyzed.exists(_.isInstanceOf[ExternalLookupHint]))
+          // The cache replaces the lookup side, as for an ordinary join.
+          assert(spark.sharedState.cacheManager.useCachedData(joined.queryExecution.analyzed)
+            .exists(_.isInstanceOf[InMemoryRelation]))
+          val run = runStream(joined)
+          assert(run.plan.exists(_.isInstanceOf[PreparedExternalLookupJoin]) === false)
+          QueryTest.sameRows(Seq(Row(1, "engineering"), Row(1, "research")), run.rows)
+            .foreach(fail(_))
+        }
+      } finally {
+        dual.unpersist(blocking = true)
+      }
+    }
+  }
+
   test("a lookup side that reads a metadata column of the table is rejected") {
     withSQLConf(
         s"spark.sql.catalog.$EXTERNAL_LOOKUP_CATALOG_NAME" ->
@@ -2769,6 +2876,33 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     checkStream(left.join(lookup, left("id") === lookup("id")), Seq(Row(1, 1, "ab   ")))
   }
 
+  test("a hinted external lookup on a batch-readable table filters and returns padded CHAR") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false") {
+      // Both readers return the stored, unpadded department names.
+      val table = new RenamedExternalLookupTable(DualCapabilityExternalLookupTable, "departments") {
+        override def schema(): StructType = StructType.fromDDL("id INT, department CHAR(12)")
+      }
+      val departments = Dataset.ofRows(spark, DataSourceV2Relation.create(table, None, None))
+      assert(departments.queryExecution.analyzed.asInstanceOf[DataSourceV2Relation]
+        .charVarcharReadMode.isDefined)
+      val filtered = departments.where($"department" === "research")
+      val expected = Seq(Row(1, "research    "))
+      checkAnswer(filtered, expected)
+
+      val lookup = filtered.hint("external_lookup")
+      val stream = streamOf(Seq(1, 2).toDF("employee"))
+      checkStream(stream.join(lookup, stream("employee") === lookup("id"))
+        .select(lookup("id"), lookup("department")), expected)
+      // The store can look up the id, but comparing its raw department with a padded literal
+      // would miss the matching row.
+      assert(SimpleExternalLookupDataSource.lookupCandidateDescriptions.get() === Seq("id = ?"))
+    }
+  }
+
   test("external lookup join supports left semi and left anti joins") {
     SimpleExternalLookupDataSource.resetCounters()
     val lookup = spark.read.format(classOf[SimpleExternalLookupDataSource].getName).load()
@@ -3437,6 +3571,27 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
           Seq(Row(1, "8", 1, "engineering"), Row(1, "8", 1, "research"),
             Row(99, "bad", null, null)),
           rows).foreach(fail(_))
+      }
+    }
+  }
+
+  test("SPARK-62137: a filter conjunct that can fail is not pushed below an inner, left semi or " +
+    "left anti lookup join ahead of a throwing conjunct of its condition") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val lookup = spark.read.format(classOf[SimpleExternalLookupDataSource].getName).load()
+      val left = streamOf(Seq(1, 2, 3).toDF("id"))
+      // The CASE WHEN of the condition rejects id 2, so the inner and left semi joins drop it,
+      // and the left anti join drops id 1, which has a match. The filter divides by zero only on
+      // the stream row that the join drops.
+      val condition = left("id") === lookup("id") &&
+        when(left("id") < 0, raise_error(lit("neg"))).otherwise(left("id") =!= 2)
+      Seq(
+        ("inner", 2, Seq(Row(1, 1, "engineering"), Row(1, 1, "research"))),
+        ("left_semi", 2, Seq(Row(1))),
+        ("left_anti", 1, Seq(Row(2), Row(3)))).foreach { case (joinType, dropped, expected) =>
+        checkStream(
+          left.join(lookup, condition, joinType).where(lit(10) / (left("id") - dropped) > -100),
+          expected)
       }
     }
   }
@@ -5560,6 +5715,10 @@ class ExternalLookupTestCatalog extends TableCatalog {
 class ExternalLookupJoinBatchTimeSuite extends StreamTest {
   import testImplicits._
 
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key, "true")
+
   private val day = TimeUnit.DAYS.toMillis(1)
 
   override def beforeEach(): Unit = {
@@ -5658,6 +5817,10 @@ class ExternalLookupJoinBatchTimeSuite extends StreamTest {
 @DataSourceV2Test
 class ExternalLookupJoinRealTimeModeSuite extends StreamRealTimeModeE2ESuiteBase {
   import testImplicits._
+
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key, "true")
 
   override def beforeEach(): Unit = {
     super.beforeEach()
@@ -5761,6 +5924,35 @@ class ExternalLookupJoinRealTimeModeSuite extends StreamRealTimeModeE2ESuiteBase
       }
     } finally {
       query.stop()
+    }
+  }
+
+  test("with external lookup joins disabled, real-time mode plans a hinted join as an ordinary " +
+      "join") {
+    val input = LowLatencyMemoryStream[Long](2)
+    val left = input.toDF().toDF("id")
+    // Analyzed while external lookup joins are enabled, so its plan keeps the hint marker. With
+    // them enabled, the query stops when it starts, as above.
+    val lookup = spark.read.format(classOf[DualCapabilityExternalLookupDataSource].getName)
+      .load().hint("external_lookup")
+    val joined = left.join(lookup, left("id") === lookup("id")).select(col("department"))
+    assert(joined.queryExecution.analyzed.exists(_.isInstanceOf[ExternalLookupHint]))
+    withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
+      val query = runStreamingQuery("external_lookup_rtm_disabled", joined)
+      try {
+        // The hint is ignored, so the join is a sort-merge join, which real-time mode does not
+        // run, as for the same join without the hint.
+        eventually(timeout(60.seconds)) {
+          assert(query.exception.isDefined)
+        }
+        val error = query.exception.get.getCause
+        assert(error.asInstanceOf[SparkThrowable].getCondition ===
+          "STREAMING_REAL_TIME_MODE.OPERATOR_OR_SINK_NOT_IN_ALLOWLIST")
+        assert(error.getMessage.contains("SortMergeJoinExec"), error.getMessage)
+        assert(SimpleExternalLookupDataSource.requestCount.get() === 0)
+      } finally {
+        query.stop()
+      }
     }
   }
 
@@ -6220,7 +6412,7 @@ object SimpleExternalLookupTable extends Table with SupportsRead {
       private var acceptedPredicates = Array.empty[Predicate]
       private var selectedLookupPredicates = Seq.empty[String]
 
-      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] = {
+      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] = {
         if (nullKeySelection) return null
         SimpleExternalLookupDataSource.lookupCandidates.set(candidates.map { candidate =>
           val field = candidate.children()(0).asInstanceOf[NamedReference]
@@ -6230,7 +6422,7 @@ object SimpleExternalLookupTable extends Table with SupportsRead {
         SimpleExternalLookupDataSource.lookupCandidateDescriptions.set(
           candidates.map(_.toString).toSeq)
         val supportedPredicates = Set("=", "<=>", "<", "<=", ">", ">=")
-        val supported = candidates.filter { candidate =>
+        val supported = positionsWhere(candidates) { candidate =>
           supportedPredicates.contains(candidate.name()) &&
             candidate.children()(0).asInstanceOf[NamedReference]
               .fieldNames().sameElements(Array("id"))
@@ -6240,14 +6432,18 @@ object SimpleExternalLookupTable extends Table with SupportsRead {
           case "last" => supported.takeRight(1)
           case "reversed" => supported.reverse
           case "duplicate" => supported.take(1) ++ supported.take(1)
-          // An equal-shaped predicate that is not one of the offered instances.
-          case "copy" => supported.take(1).map(p => new Predicate(p.name(), p.children()))
-          case "nullElement" => Array[Predicate](null)
+          case "negative" => Array(-1)
+          case "outOfRange" => Array(candidates.length)
+          case "modifyCandidates" => supported
         }
-        selectedLookupPredicates = selected.filter(_ != null).map(_.name()).map {
+        selectedLookupPredicates = selected.filter(candidates.indices.contains).map { index =>
+          candidates(index).name()
+        }.map {
           case "<" | "<=" | ">" | ">=" if ignoreSelectedRanges => "any"
           case name => name
         }.toSeq
+        // The input array is read-only; this mode writes into it.
+        if (selectionMode == "modifyCandidates") candidates(0) = null
         selected
       }
 
@@ -6506,14 +6702,15 @@ object CompositeExternalLookupTable extends Table with SupportsRead {
     private var requiredSchema = CompositeExternalLookupDataSource.outputSchema
     private var selectedLookupPredicates = Seq.empty[(String, String)]
 
-    override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] = {
-      val supported = candidates.filter { predicate =>
+    override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] = {
+      val supported = positionsWhere(candidates) { predicate =>
         val field = predicate.children()(0).asInstanceOf[NamedReference]
           .fieldNames().mkString(".")
         (field == "tenant" && predicate.name() == "=") ||
           (field == "id" && Set("=", "<", "<=", ">", ">=").contains(predicate.name()))
       }
-      val selected = supported.map { predicate =>
+      val selected = supported.map { index =>
+        val predicate = candidates(index)
         predicate.name() -> predicate.children()(0).asInstanceOf[NamedReference]
           .fieldNames().mkString(".")
       }.toSeq
@@ -6571,12 +6768,12 @@ object ValidityExternalLookupTable extends Table with SupportsRead {
     new SupportsExternalLookup {
       // With requireValidFrom, the source serves a lookup only with a predicate on validFrom.
       private val requireValidFrom = options.getBoolean("requireValidFrom", false)
-      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] = {
+      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] = {
         offered.set(candidates.map(_.toString).toSeq)
         if (requireValidFrom && !candidates.exists(_.toString.startsWith("validFrom"))) {
           Array.empty
         } else {
-          candidates
+          candidates.indices.toArray
         }
       }
       override def build(): Scan = new Scan {
@@ -6709,8 +6906,8 @@ case class SemanticKeyExternalLookupTable(keyType: String) extends Table with Su
     new SupportsExternalLookup with SupportsPushDownRequiredColumns {
       private var requiredSchema = schema()
 
-      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] =
-        candidates.filter { candidate =>
+      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] =
+        positionsWhere(candidates) { candidate =>
           candidate.name() == "=" &&
             candidate.children()(0).asInstanceOf[NamedReference]
               .fieldNames().sameElements(Array("key"))
@@ -6778,8 +6975,8 @@ object CaseInsensitiveExternalLookupTable extends Table with SupportsRead {
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
     val maxBatchSize = options.getInt("maxBatchSize", 100)
     new SupportsExternalLookup {
-      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] =
-        candidates.filter(_.name() == "=").take(1)
+      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] =
+        positionsWhere(candidates)(_.name() == "=").take(1)
       override def build(): Scan = new Scan {
         override def readSchema(): StructType = schema()
         override def toExternalLookup(): ExternalLookup =
@@ -6876,8 +7073,8 @@ case class ReadSchemaExternalLookupTable(kind: String) extends Table with Suppor
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
     new SupportsExternalLookup {
-      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] =
-        candidates.filter(_.name() == "=").take(1)
+      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] =
+        positionsWhere(candidates)(_.name() == "=").take(1)
       override def build(): Scan = ReadSchemaExternalLookupScan(readSchema, kind)
     }
 }
@@ -6942,8 +7139,8 @@ object MetricsExternalLookupTable extends Table with SupportsRead {
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
     new SupportsExternalLookup {
-      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] =
-        candidates.filter(_.name() == "=").take(1)
+      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] =
+        positionsWhere(candidates)(_.name() == "=").take(1)
       override def build(): Scan = MetricsExternalLookupScan
     }
 }
@@ -7017,8 +7214,8 @@ case class MisconfiguredExternalLookupTable(kind: String) extends Table with Sup
       SimpleExternalLookupScan(100, 0, failAt = "none", mutateAfterRequest = false,
         nullCursor = false, schema(), excludeResearch = false, Seq("="))
     case _ => new SupportsExternalLookup {
-      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] =
-        candidates.take(1)
+      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] =
+        Array(0)
       override def build(): Scan = kind match {
         case "unknownField" => NoExternalLookupScan(new StructType().add("unknown", "int"))
         case "duplicateField" =>
@@ -7249,8 +7446,8 @@ case class UserTypeExternalLookupTable(container: String, value: String)
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
     new SupportsExternalLookup {
-      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] =
-        candidates.filter(_.name() == "=").take(1)
+      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] =
+        positionsWhere(candidates)(_.name() == "=").take(1)
       override def build(): Scan = UserTypeExternalLookupScan(schema(), container, value)
     }
 }
@@ -7350,8 +7547,8 @@ case class TypedKeyExternalLookupTable(keyType: String, ranges: Boolean = false)
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
     new SupportsExternalLookup {
-      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] =
-        candidates.filter(candidate => (candidate.name() == "=") != ranges).take(1)
+      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] =
+        positionsWhere(candidates)(candidate => (candidate.name() == "=") != ranges).take(1)
       override def build(): Scan = new Scan {
         override def readSchema(): StructType = schema()
         override def toExternalLookup(): ExternalLookup = TestExternalLookup(
@@ -7421,8 +7618,8 @@ object ReusedRowExternalLookupTable extends Table with SupportsRead {
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
     new SupportsExternalLookup {
-      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] =
-        candidates.filter(_.name() == "=").take(1)
+      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] =
+        positionsWhere(candidates)(_.name() == "=").take(1)
       override def build(): Scan = new Scan {
         override def readSchema(): StructType = schema()
         override def toExternalLookup(): ExternalLookup =
@@ -7512,8 +7709,8 @@ case class EvolvingExternalLookupTable(lookupOnly: Boolean) extends Table with S
     new SupportsExternalLookup with SupportsPushDownRequiredColumns {
       private var requiredSchema = schema()
       override def pruneColumns(required: StructType): Unit = requiredSchema = required
-      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Predicate] =
-        candidates.filter(_.name() == "=").take(1)
+      override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] =
+        positionsWhere(candidates)(_.name() == "=").take(1)
       override def build(): Scan = EvolvingExternalLookupScan(requiredSchema)
     }
 }

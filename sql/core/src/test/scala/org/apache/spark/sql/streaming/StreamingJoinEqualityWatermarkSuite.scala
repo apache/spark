@@ -17,7 +17,12 @@
 
 package org.apache.spark.sql.streaming
 
+import java.io.File
+
+import org.apache.hadoop.fs.Path
+
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
+import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
@@ -28,6 +33,8 @@ import org.apache.spark.tags.SlowSQLTest
 class StreamingJoinEqualityWatermarkSuite extends StreamTest {
   import testImplicits._
 
+  private val sharedKeyConf = SQLConf.STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY.key
+
   private def withJoinConf(version: Int)(f: => Unit): Unit = {
     withSQLConf(
       SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION.key -> version.toString,
@@ -36,8 +43,8 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
   }
 
   // The watermarks are on different equality keys: la on the left and rb on the right. A
-  // negative left b gives a NULL lb, and a negative right a a NULL ra.
-  private def crossedKeyJoin()
+  // negative left b gives a NULL lb.
+  private def crossedKeyJoin(joinType: String = "full_outer")
       : (MemoryStream[(Int, Int)], MemoryStream[(Int, Int)], DataFrame) = {
     val leftInput = MemoryStream[(Int, Int)]
     val rightInput = MemoryStream[(Int, Int)]
@@ -46,13 +53,40 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
         when($"b" >= 0, timestamp_seconds($"b")).as("lb"))
       .withWatermark("la", "10 seconds")
     val right = rightInput.toDF().toDF("a", "b")
-      .select(when($"a" >= 0, timestamp_seconds($"a")).as("ra"), timestamp_seconds($"b").as("rb"))
+      .select(timestamp_seconds($"a").as("ra"), timestamp_seconds($"b").as("rb"))
       .withWatermark("rb", "10 seconds")
-    val joined = left.join(right, expr("la = ra AND lb = rb"), "full_outer")
+    val joined = left.join(right, expr("la = ra AND lb = rb"), joinType)
       .select($"la".cast("int"), $"lb".cast("int"), $"ra".cast("int"), $"rb".cast("int"))
     (leftInput, rightInput, joined)
   }
 
+  // Removes `key` from the latest offset log entry, as a version without it wrote that entry.
+  private def removeConf(checkpoint: File, key: String): Unit = {
+    val offsetsPath = new File(checkpoint, "offsets").getCanonicalPath
+    val log = new OffsetSeqLog(spark, offsetsPath)
+    val (batchId, offsets) = log.getLatest().get
+    val updated = offsets match {
+      case o: OffsetSeq =>
+        o.copy(metadataOpt = o.metadataOpt.map(m => m.copy(conf = m.conf - key)))
+      case o: OffsetMap =>
+        o.copy(metadata = o.metadata.copy(conf = o.metadata.conf - key))
+    }
+    val path = new Path(offsetsPath, batchId.toString)
+    assert(path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, false))
+    assert(log.add(batchId, updated))
+  }
+
+  private def latestConf(checkpoint: File, key: String): Option[String] = {
+    val log = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+    log.getLatest().get._2 match {
+      case o: OffsetSeq => o.metadataOpt.flatMap(_.conf.get(key))
+      case o: OffsetMap => o.metadata.conf.get(key)
+    }
+  }
+
+  // Later right rows are late-filtered on rb, so the left input is evicted by lb = rb, and the
+  // right input by la = ra. Earlier versions evicted both by la = ra, and so evicted left
+  // (5, 50) at watermark 40, although a later right row (5, 50) still matches it.
   for {
     version <- Seq(2, 3, 4)
     restart <- Seq(false, true)
@@ -73,11 +107,12 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
             MultiAddData(leftInput, (60, 100))(rightInput, (70, 50)),
             CheckNewAnswer(),
             AddData(leftInput, (70, 100)),
-            // At watermark 40, left (5, 50) can still match fresh right input on rb = 50.
+            // At watermark 40, left (5, 50) can still match a later right row on rb = 50.
             CheckNewAnswer()) ++ restartActions ++ Seq(
             AddData(rightInput, (5, 50)),
             CheckNewAnswer(Row(5, 50, 5, 50)),
-            // Fresh on la, but already expired on lb: V4 must visit it below the old cutoff.
+            // Not late on la, but already below the cutoff on lb: state format 4, which orders
+            // the left state by la, finds it by a scan of the whole state.
             AddData(leftInput, (90, 10)),
             CheckNewAnswer(Row(90, 10, null, null)),
             MultiAddData(leftInput, (200, 200))(rightInput, (200, 200)),
@@ -91,85 +126,101 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
     }
   }
 
-  // The legacy mode evicts both inputs by la and ra, as earlier versions did.
+  // The loss is easiest to see in an inner join: the later right row (5, 50) matches left
+  // (5, 50) only when the left input is evicted by lb.
+  for (version <- Seq(2, 4)) {
+    test(s"inner join with crossed watermarked keys keeps the match, V$version") {
+      withJoinConf(version) {
+        val (leftInput, rightInput, joined) = crossedKeyJoin("inner")
+        testStream(joined)(
+          MultiAddData(leftInput, (5, 50))(rightInput, (80, 50)),
+          CheckNewAnswer(),
+          MultiAddData(leftInput, (60, 100))(rightInput, (70, 50)),
+          CheckNewAnswer(),
+          AddData(leftInput, (70, 100)),
+          CheckNewAnswer(),
+          AddData(rightInput, (5, 50)),
+          CheckNewAnswer(Row(5, 50, 5, 50)))
+      }
+    }
+  }
+
+  // The legacy mode evicts both inputs by la = ra, as earlier versions did.
+  private def earlierEviction(
+      leftInput: MemoryStream[(Int, Int)],
+      rightInput: MemoryStream[(Int, Int)]): Seq[StreamAction] = Seq(
+    AddData(leftInput, (70, 100)),
+    CheckNewAnswer(Row(5, 50, null, null)),
+    AddData(rightInput, (5, 50)),
+    CheckNewAnswer(Row(null, null, 5, 50)),
+    MultiAddData(leftInput, (200, 200))(rightInput, (200, 200)),
+    CheckNewAnswer(Row(200, 200, 200, 200)))
+
   for (version <- Seq(2, 4)) {
     test(s"equality eviction in the legacy mode keeps the earlier behavior, V$version") {
       withJoinConf(version) {
         withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
           val (leftInput, rightInput, joined) = crossedKeyJoin()
-          testStream(joined)(
+          testStream(joined)((Seq(
             MultiAddData(leftInput, (5, 50))(rightInput, (80, 50)),
             CheckNewAnswer(),
             MultiAddData(leftInput, (60, 100))(rightInput, (70, 50)),
-            CheckNewAnswer(),
-            AddData(leftInput, (70, 100)),
-            CheckNewAnswer(Row(5, 50, null, null)),
-            AddData(rightInput, (5, 50)),
-            CheckNewAnswer(Row(null, null, 5, 50)),
-            MultiAddData(leftInput, (200, 200))(rightInput, (200, 200)),
-            CheckNewAnswer(Row(200, 200, 200, 200)))
+            CheckNewAnswer()) ++ earlierEviction(leftInput, rightInput)): _*)
         }
       }
     }
-  }
 
-  // An earlier version, like the legacy mode, stored a row whose lb is NULL and evicted it by la.
-  for (version <- Seq(2, 3)) {
-    test(s"a stored row whose eviction key is NULL is evicted, V$version") {
+    // A checkpoint written before evictBothInputsBySharedKey existed restores it as true, records
+    // it, and keeps evicting both inputs by la = ra, as the run that wrote it did.
+    test(s"restart from a checkpoint without evictBothInputsBySharedKey keeps the shared key, " +
+        s"V$version") {
       withJoinConf(version) {
         val (leftInput, rightInput, joined) = crossedKeyJoin()
         withTempDir { checkpoint =>
-          withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
+          withSQLConf(sharedKeyConf -> "true") {
             testStream(joined)(
               StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-              MultiAddData(leftInput, (5, -1))(rightInput, (80, 50)),
+              MultiAddData(leftInput, (5, 50))(rightInput, (80, 50)),
               CheckNewAnswer(),
               MultiAddData(leftInput, (60, 100))(rightInput, (70, 50)),
               CheckNewAnswer(),
               StopStream)
           }
-          testStream(joined)(
-            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-            AddData(leftInput, (70, 100)),
-            CheckNewAnswer(Row(5, null, null, null)))
+          removeConf(checkpoint, sharedKeyConf)
+          testStream(joined)((StartStream(checkpointLocation = checkpoint.getCanonicalPath) +:
+            earlierEviction(leftInput, rightInput)): _*)
+          assert(latestConf(checkpoint, sharedKeyConf) === Some("true"))
         }
       }
     }
   }
 
+  test("a new checkpoint records evictBothInputsBySharedKey as false") {
+    withJoinConf(2) {
+      val (leftInput, rightInput, joined) = crossedKeyJoin()
+      withTempDir { checkpoint =>
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          MultiAddData(leftInput, (5, 50))(rightInput, (80, 50)),
+          CheckNewAnswer(),
+          StopStream)
+        assert(latestConf(checkpoint, sharedKeyConf) === Some("false"))
+      }
+    }
+  }
+
+  // A row whose eviction key lb is NULL can never match, so it is not stored and is emitted at
+  // once. Only the two rows with key 6 are stored.
   for (version <- Seq(2, 4)) {
     test(s"a row whose eviction key is NULL is emitted on arrival, V$version") {
       withJoinConf(version) {
         val (leftInput, rightInput, joined) = crossedKeyJoin()
         testStream(joined)(
-          // The row can never match, so it is not stored, although the next eviction would remove
-          // it. Only the two rows with key 6 are stored.
           MultiAddData(leftInput, (5, -1), (6, 60))(rightInput, (6, 60)),
           CheckNewAnswer(Row(5, null, null, null), Row(6, 60, 6, 60)),
           AssertOnQuery { q =>
             q.lastProgress.stateOperators.head.numRowsUpdated == 2
           })
-      }
-    }
-  }
-
-  // The right input keeps the shared key ra, with the earlier handling of a NULL in it: the row is
-  // stored and never evicted. State format 4, like earlier versions, emits such a row at once.
-  for (version <- Seq(2, 3)) {
-    test(s"a right row whose shared key is NULL is stored as in earlier versions, V$version") {
-      withJoinConf(version) {
-        val (leftInput, rightInput, joined) = crossedKeyJoin()
-        testStream(joined)(
-          MultiAddData(leftInput, (6, 60))(rightInput, (-1, 50)),
-          CheckNewAnswer(),
-          AssertOnQuery { q =>
-            q.lastProgress.stateOperators.head.numRowsUpdated == 2
-          },
-          MultiAddData(leftInput, (200, 200))(rightInput, (200, 200)),
-          CheckNewAnswer(Row(200, 200, 200, 200)),
-          // The watermark is 190 s: the left row (6, 60) is evicted by lb, the NULL ra is kept.
-          AddData(leftInput, (300, 300)),
-          CheckNewAnswer(Row(6, 60, null, null)))
       }
     }
   }
@@ -199,11 +250,10 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
         testStream(result)(
           AddData(leftInput, (1, 5)),
           ExpectFailure[AnalysisException]({ e =>
-            assert(e.getMessage.contains(
-              "the state of the left input of a stream-stream join has no cutoff"))
-            // A range condition does not clear it.
-            assert(e.getMessage.contains("Add a watermark on the same join key of both inputs, " +
-              "or set"))
+            checkError(e.asInstanceOf[AnalysisException],
+              condition = "STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.EVICTED_BY_ANOTHER_KEY",
+              sqlState = "0A000",
+              parameters = Map("side" -> "left", "key" -> "\"lb\""))
           }, typeIsSuperClass = true))
       }
     }
