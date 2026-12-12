@@ -5513,6 +5513,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
+  def unsupportedUuidTypeError(): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_UUID_TYPE",
+      messageParameters = Map.empty)
+  }
+
   def asOfJoinMatchConditionTableReferenceError(
       expr1: Expression,
       expr2: Expression): Throwable = {

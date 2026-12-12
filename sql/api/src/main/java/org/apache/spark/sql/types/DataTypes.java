@@ -40,6 +40,13 @@ public class DataTypes {
   public static final DataType BinaryType = BinaryType$.MODULE$;
 
   /**
+   * Gets the UuidType object.
+   *
+   * @since 4.5.0
+   */
+  public static final DataType UuidType = UuidType$.MODULE$;
+
+  /**
    * Gets the BooleanType object.
    */
   public static final DataType BooleanType = BooleanType$.MODULE$;

@@ -11000,6 +11000,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_UUID_TYPE" : {
+    "message" : [
+      "The data type UUID is not supported. Set spark.sql.uuidType.enabled to true to enable preview UUID schema definitions."
+    ],
+    "sqlState" : "0A000"
+  },
   "UNSUPPORTED_XML_CHAR_VARCHAR_MAP_KEY" : {
     "message" : [
       "The XML name <key> is not a valid key for the map key type <dataType>.",

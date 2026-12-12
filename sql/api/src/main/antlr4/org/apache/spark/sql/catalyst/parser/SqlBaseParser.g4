@@ -2077,6 +2077,7 @@ trivialPrimitiveType
     | BINARY
     | VOID
     | VARIANT
+    | UUID
     ;
 
 withLocalTimeZone
@@ -2893,6 +2894,7 @@ ansiNonReserved
     | UPDATE
     | UPDATES
     | USE
+    | UUID
     | VALUE
     | VALUES
     | VARCHAR
@@ -3384,6 +3386,7 @@ nonReserved
     | UPDATES
     | USE
     | USER
+    | UUID
     | VALUE
     | VALUES
     | VARCHAR

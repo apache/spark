@@ -168,6 +168,9 @@ object TypeUtils extends QueryErrorsBase {
     if (!conf.isFileTypeEnabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
       throw QueryCompilationErrors.unsupportedFileTypeError()
     }
+    if (!conf.isUuidTypeEnabled && dataType.existsRecursively(_.isInstanceOf[UuidType])) {
+      throw QueryCompilationErrors.unsupportedUuidTypeError()
+    }
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
       throw new org.apache.spark.sql.AnalysisException(
         errorClass = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
