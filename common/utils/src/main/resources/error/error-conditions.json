@@ -132,6 +132,12 @@
     ],
     "sqlState" : "42846"
   },
+  "ARCHIVE_ENTRY_SIZE_MISMATCH" : {
+    "message" : [
+      "The archive entry <path> does not have the <size> bytes that its archive declares for it. The archive may be corrupted."
+    ],
+    "sqlState" : "KD003"
+  },
   "ARITHMETIC_OVERFLOW" : {
     "message" : [
       "<message>.<alternative> If necessary set <config> to \"false\" to bypass this error."
@@ -3518,6 +3524,12 @@
   "GRAPH_RESERVED_COLUMN_NAME" : {
     "message" : [
       "The <dataFrameKind> DataFrame has the column <columnName>, but <operation> uses this name for an internal column. Rename the column. Reserved names: <reservedNames>."
+    ],
+    "sqlState" : "42711"
+  },
+  "GRAPH_RESERVED_NEW_COLUMN_NAME" : {
+    "message" : [
+      "<operation> cannot add the column <columnName>, because it uses this name for an internal column. Rename the column. Reserved names: <reservedNames>."
     ],
     "sqlState" : "42711"
   },
@@ -8767,6 +8779,19 @@
     ],
     "sqlState" : "55019"
   },
+  "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED" : {
+    "message" : [
+      "The <side> input of a stream-stream <joinType> join would never be evicted, so the join would never emit its unmatched rows."
+    ],
+    "subClass" : {
+      "UNEVALUABLE_BOUND" : {
+        "message" : [
+          "Its join condition bounds that input only through a column or expression that state eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP, or arithmetic inside a cast. Bound the event time of that input, or a TIMESTAMP column of it, by the other input's watermark, for example a column that `timestamp_seconds` computes before the join."
+        ]
+      }
+    },
+    "sqlState" : "0A000"
+  },
   "STREAMING_OUTPUT_MODE" : {
     "message" : [
       "Invalid streaming output mode: <outputMode>."
@@ -9013,6 +9038,29 @@
       }
     },
     "sqlState" : "XXKST"
+  },
+  "STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF" : {
+    "message" : [
+      "Detected pattern of possible 'correctness' issue: the state of the <side> input of a stream-stream join has no cutoff on its event time, so the join can emit its old rows below its output watermark, and a later stateful operator drops them as late."
+    ],
+    "subClass" : {
+      "EVICTED_BY_ANOTHER_COLUMN" : {
+        "message" : [
+          "Its state is evicted by <column>, which the join condition bounds, not by its event time, so add a range condition that bounds the event time of that input by the other input's watermark, or a watermark in the join keys."
+        ]
+      },
+      "NESTED_EVENT_TIME" : {
+        "message" : [
+          "Its event time is only inside a struct, array or map column, which state eviction does not use, so keep it as a top-level column of that input and bound it by a range condition on the other input's watermark, or add a watermark in the join keys."
+        ]
+      },
+      "NO_CUTOFF" : {
+        "message" : [
+          "Add a watermark in the join keys or a range condition that bounds the event time of that input by the other input's watermark."
+        ]
+      }
+    },
+    "sqlState" : "0A000"
   },
   "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN" : {
     "message" : [

@@ -32,10 +32,11 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, Lea
 import org.apache.spark.sql.catalyst.plans.logical.PlanHelper
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Avg, Count, CountStar, Max, Min, Sum}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, ScanContext, Statistics => V2Statistics, SupportsPushDownAggregates, SupportsPushDownFilters, SupportsPushDownJoin, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsPushDownVariantExtractions, SupportsReportStatistics, V1Scan, VariantExtraction}
+import org.apache.spark.sql.connector.read.{LocalScan, Scan, ScanBuilder, ScanContext, Statistics => V2Statistics, SupportsPushDownAggregates, SupportsPushDownFilters, SupportsPushDownJoin, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsPushDownVariantExtractions, SupportsReportStatistics, V1Scan, VariantExtraction}
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, VariantInRelation, VariantMetadata}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SupportsPushDownCatalystFilters, VariantExtractionImpl}
@@ -89,9 +90,17 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       projectList: Seq[NamedExpression],
       conditions: Seq[Expression],
       isSubquery: Boolean): Option[DataSourceV2ScanRelation] = {
+    // A rebuild returns only the scan, not its surrounding projection. It must not turn a
+    // partial or filtered read into a whole-row normalization that PrepareV2ScanRead ruled out.
+    if (relation.charVarcharReadMode.isDefined &&
+        (conditions.nonEmpty || projectList != relation.output ||
+          !PrepareV2ScanRead.supportsSchema(relation.schema))) {
+      return None
+    }
     val child = conditions.reduceOption(And).map(Filter(_, relation)).getOrElse(relation)
     applyWithContext(Project(projectList, child), isSubquery).collectFirst {
-      case scan: DataSourceV2ScanRelation => scan
+      case scan: DataSourceV2ScanRelation
+          if scan.relation.charVarcharReadMode == relation.charVarcharReadMode => scan
     }
   }
 
@@ -1039,6 +1048,39 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       Project(rewrittenProjectList, withFilter)
   }
 
+  // Only a whole read in the declared order can own the projection. Local scans materialize all
+  // raw rows, and V1 fallback and columnar scans can copy a raw row before a check, depending on
+  // how their consumers execute. Preserve that boundary, including failures from lazy getters.
+  private def withConfirmedScanRead(scan: DataSourceV2ScanRelation): LogicalPlan = {
+    val relation = scan.relation
+    // A native row-only batch can apply a scalar check in its ordinary output projection.
+    // Do not plan input partitions to classify PARTITION_DEFINED readers, or guess codegen.
+    def nativeRowsOnly: Boolean = scan.scan match {
+      case _: LocalScan | _: V1ScanWrapper => false
+      case s => s.columnarSupportMode() == Scan.ColumnarSupportMode.UNSUPPORTED
+    }
+    def sameLayout: Boolean = {
+      val read = scan.scan.readSchema()
+      scan.output.map(_.exprId) == relation.output.map(_.exprId) &&
+        read.fieldNames.toSeq == relation.output.map(_.name) &&
+        PrepareV2ScanRead.supportsSchema(read)
+    }
+    val scanOwnsRead = relation.readNormalization.forall { norm =>
+      sameLayout && (norm.mode == CharVarcharReadMode.Padding || nativeRowsOnly)
+    }
+    if (scanOwnsRead) return scan
+
+    relation.withReadModeAsProjection match {
+      case Project(values, raw: DataSourceV2Relation) =>
+        val rawById = relation.output.map(_.exprId).zip(raw.output).toMap
+        val input = scan.output.map(a => rawById.get(a.exprId).fold(a) { attr =>
+          attr.withDataType(a.dataType).withNullability(a.nullable)
+        })
+        Project(values, scan.copy(relation = raw, output = input, mergeableScan = false))
+      case _ => scan
+    }
+  }
+
   def pruneColumns(plan: LogicalPlan): LogicalPlan = plan.transform {
     case ScanOperation(project, filtersStayUp, filtersPushDown, sHolder: ScanBuilderHolder) =>
       // column pruning
@@ -1058,7 +1100,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
             |Output: ${MDC(RELATION_OUTPUT, output.mkString(", "))}
            """.stripMargin)
 
-      val wrappedScan = getWrappedScan(scan, sHolder)
+      val wrappedScan = getWrappedScan(scan, sHolder,
+        pruned = sHolder.builder.isInstanceOf[SupportsPushDownRequiredColumns])
 
       val projectionOverSchema =
         ProjectionOverSchema(output.toStructType, AttributeSet(output))
@@ -1104,9 +1147,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         Seq(condition) ++ normalizedFilters.takeRight(filtersStayUp.length).map(projectionFunc)
       }.getOrElse(normalizedFilters.map(projectionFunc))
       // bottom-most filters are put in the left of the list.
-      val withFilter = finalFilters.foldLeft[LogicalPlan](scanRelation)((plan, cond) => {
+      val read = withConfirmedScanRead(scanRelation)
+      val withFilter = finalFilters.foldLeft(read) { (plan, cond) =>
         Filter(cond, plan)
-      })
+      }
       // For scans whose statistics do not reflect fully pushed filters
       // (reflectsFullyPushedDownFilters() returns false), re-add fully pushed predicates that
       // survive pruning as adjustment Filters. These are logical Filter nodes above the scan
@@ -1300,7 +1344,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     DataSourceStrategy.normalizeExprs(expressions, output)
   }
 
-  private def getWrappedScan(scan: Scan, sHolder: ScanBuilderHolder): Scan = {
+  private def getWrappedScan(
+      scan: Scan,
+      sHolder: ScanBuilderHolder,
+      pruned: Boolean = false): Scan = {
     scan match {
       case v1: V1Scan =>
         val pushedFilters = sHolder.builder match {
@@ -1309,7 +1356,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
           case _ => Array.empty[sources.Filter]
         }
         val pushedDownOperators = getPushedDownOperators(sHolder)
-        V1ScanWrapper(v1, pushedFilters.toImmutableArraySeq, pushedDownOperators)
+        V1ScanWrapper(v1, pushedFilters.toImmutableArraySeq, pushedDownOperators,
+          Option.when(pruned)(conf.charVarcharFirstClassTypes))
       case _ => scan
     }
   }
@@ -1530,11 +1578,13 @@ case class ScanBuilderHolder(
 }
 
 // A wrapper for v1 scan to carry the translated filters and the handled ones, along with
-// other pushed down operators. This is required by the physical v1 scan node.
+// other pushed down operators. A pruned external Row scan also needs the type representation
+// in force when pruning bound its reader schema; the analyzed output can differ.
 case class V1ScanWrapper(
     v1Scan: V1Scan,
     handledFilters: Seq[sources.Filter],
-    pushedDownOperators: PushedDownOperators) extends Scan with SupportsReportStatistics {
+    pushedDownOperators: PushedDownOperators,
+    prunedRowFirstClassTypes: Option[Boolean] = None) extends Scan with SupportsReportStatistics {
   override def readSchema(): StructType = v1Scan.readSchema()
 
   override def estimateStatistics(): V2Statistics = {
