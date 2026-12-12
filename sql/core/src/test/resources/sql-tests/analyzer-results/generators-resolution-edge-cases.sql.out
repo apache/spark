@@ -343,21 +343,10 @@ Project [id#x, index#x, value#x, index#x, value#x]
 -- !query
 SELECT array(1, 2, 3) as arr, explode(arr) as col
 -- !query analysis
-org.apache.spark.SparkException
-{
-  "errorClass" : "INTERNAL_ERROR",
-  "sqlState" : "XX000",
-  "messageParameters" : {
-    "message" : "Resolved plan should not contain any LateralColumnAliasReference.\nDebugging information: plan:\nGenerate explode(lateralAliasReference(arr)), false, [col#x]\n+- OneRowRelation\n"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 39,
-    "stopIndex" : 41,
-    "fragment" : "arr"
-  } ]
-}
+Project [_lca_arr#x AS arr#x, col#x]
++- Generate explode(_lca_arr#x), false, [col#x]
+   +- Project [array(1, 2, 3) AS _lca_arr#x]
+      +- OneRowRelation
 
 
 -- !query
@@ -414,21 +403,252 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 -- !query
 SELECT array(1, 2, 3) as arr, explode(arr) as col, col + 1 as col2
 -- !query analysis
-org.apache.spark.SparkException
+Project [_lca_arr#x AS arr#x, col#x, (col#x + 1) AS col2#x]
++- Generate explode(_lca_arr#x), false, [col#x]
+   +- Project [array(1, 2, 3) AS _lca_arr#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT id, array(id, id * 10) AS arr, explode(arr) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query analysis
+Project [id#x, _lca_arr#x AS arr#x, col#x]
++- Generate explode(_lca_arr#x), false, [col#x]
+   +- Project [id#x, array(id#x, (id#x * 10)) AS _lca_arr#x]
+      +- SubqueryAlias t
+         +- LocalRelation [id#x]
+
+
+-- !query
+SELECT split(s, ',') AS arr, posexplode(arr) AS (pos, val)
+FROM VALUES ('a,b'), ('c') AS t(s)
+-- !query analysis
+Project [_lca_arr#x AS arr#x, pos#x, val#x]
++- Generate posexplode(_lca_arr#x), false, [pos#x, val#x]
+   +- Project [s#x, split(s#x, ,, -1) AS _lca_arr#x]
+      +- SubqueryAlias t
+         +- LocalRelation [s#x]
+
+
+-- !query
+SELECT id, CASE WHEN id = 1 THEN array(10, 20) END AS arr, explode_outer(arr) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query analysis
+Project [id#x, _lca_arr#x AS arr#x, col#x]
++- Generate explode(_lca_arr#x), true, [col#x]
+   +- Project [id#x, CASE WHEN (id#x = 1) THEN array(10, 20) END AS _lca_arr#x]
+      +- SubqueryAlias t
+         +- LocalRelation [id#x]
+
+
+-- !query
+SELECT from_json('{"items":[{"k":1},{"k":2}]}', 'items ARRAY<STRUCT<k: INT>>') AS j,
+       inline(j.items)
+-- !query analysis
+Project [_lca_j#x AS j#x, k#x]
++- Generate inline(_lca_j#x.items), false, [k#x]
+   +- Project [from_json(StructField(items,ArrayType(StructType(StructField(k,IntegerType,true)),true),true), {"items":[{"k":1},{"k":2}]}, Some(America/Los_Angeles), false, false) AS _lca_j#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT '{"a":1,"b":2}' AS js, json_tuple(js, 'a', 'b')
+-- !query analysis
+Project [_lca_js#x AS js#x, c0#x, c1#x]
++- Generate json_tuple(_lca_js#x, a, b), false, [c0#x, c1#x]
+   +- Project [{"a":1,"b":2} AS _lca_js#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT 'x' AS a, stack(2, a, upper(a)) AS s
+-- !query analysis
+Project [_lca_a#x AS a#x, s#x]
++- Generate stack(2, _lca_a#x, upper(_lca_a#x)), false, [s#x]
+   +- Project [x AS _lca_a#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT 1 AS a, a + 1 AS b, explode(array(a, b)) AS col
+-- !query analysis
+Project [_lca_a#x AS a#x, _lca_b#x AS b#x, col#x]
++- Generate explode(array(_lca_a#x, _lca_b#x)), false, [col#x]
+   +- Project [_lca_a#x, (_lca_a#x + 1) AS _lca_b#x]
+      +- Project [1 AS _lca_a#x]
+         +- OneRowRelation
+
+
+-- !query
+SELECT 1 AS a, a + 1 AS b, explode(array(b)) AS col
+-- !query analysis
+Project [_lca_a#x AS a#x, _lca_b#x AS b#x, col#x]
++- Generate explode(array(_lca_b#x)), false, [col#x]
+   +- Project [_lca_a#x, (_lca_a#x + 1) AS _lca_b#x]
+      +- Project [1 AS _lca_a#x]
+         +- OneRowRelation
+
+
+-- !query
+SELECT 1 AS a, 2 AS b, explode(array(a)) AS x, b + 1 AS c
+-- !query analysis
+Project [_lca_a#x AS a#x, b#x, x#x, (b#x + 1) AS c#x]
++- Project [_lca_a#x, x#x, 2 AS b#x]
+   +- Generate explode(array(_lca_a#x)), false, [x#x]
+      +- Project [1 AS _lca_a#x]
+         +- OneRowRelation
+
+
+-- !query
+SELECT a AS z, 1 AS a, explode(array(a)) AS col
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "INTERNAL_ERROR",
-  "sqlState" : "XX000",
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
   "messageParameters" : {
-    "message" : "Resolved plan should not contain any LateralColumnAliasReference.\nDebugging information: plan:\nGenerate explode(lateralAliasReference(arr)), false, [col#x]\n+- OneRowRelation\n"
+    "objectName" : "`a`",
+    "proposal" : "`col`, `_lca_a`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 39,
-    "stopIndex" : 41,
-    "fragment" : "arr"
+    "startIndex" : 8,
+    "stopIndex" : 8,
+    "fragment" : "a"
   } ]
 }
+
+
+-- !query
+SELECT array(1, 2) AS arr, explode(arr) AS col, size(arr) AS n
+-- !query analysis
+Project [_lca_arr#x AS arr#x, col#x, size(_lca_arr#x, false) AS n#x]
++- Generate explode(_lca_arr#x), false, [col#x]
+   +- Project [array(1, 2) AS _lca_arr#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT array(1, 2) AS arr, explode(arr) AS x, explode(array(size(arr))) AS y
+-- !query analysis
+Project [_lca_arr#x AS arr#x, x#x, y#x]
++- Generate explode(array(size(_lca_arr#x, false))), false, [y#x]
+   +- Generate explode(_lca_arr#x), false, [x#x]
+      +- Project [array(1, 2) AS _lca_arr#x]
+         +- OneRowRelation
+
+
+-- !query
+SELECT * FROM (SELECT array(1, 2) AS arr, explode(arr) AS col) WHERE col > 1
+-- !query analysis
+Project [arr#x, col#x]
++- Filter (col#x > 1)
+   +- SubqueryAlias __auto_generated_subquery_name
+      +- Project [_lca_arr#x AS arr#x, col#x]
+         +- Generate explode(_lca_arr#x), false, [col#x]
+            +- Project [array(1, 2) AS _lca_arr#x]
+               +- OneRowRelation
+
+
+-- !query
+VALUES (1), (2) tab(id)
+|> SELECT array(id, id * 10) AS arr, explode(arr) AS col
+-- !query analysis
+Project [_lca_arr#x AS arr#x, col#x]
++- Generate explode(_lca_arr#x), false, [col#x]
+   +- Project [id#x, array(id#x, (id#x * 10)) AS _lca_arr#x]
+      +- SubqueryAlias tab
+         +- LocalRelation [id#x]
+
+
+-- !query
+VALUES (1), (2) tab(id)
+|> EXTEND array(id, id * 10) AS arr, explode(arr) AS col
+-- !query analysis
+Project [id#x, _lca_arr#x AS arr#x, col#x]
++- Generate explode(_lca_arr#x), false, [col#x]
+   +- Project [id#x, array(id#x, (id#x * 10)) AS _lca_arr#x]
+      +- SubqueryAlias tab
+         +- LocalRelation [id#x]
+
+
+-- !query
+SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query analysis
+Project [id#x, _lca_cnt#xL AS cnt#xL, col#xL]
++- Generate explode(array(_lca_cnt#xL)), false, [col#xL]
+   +- Project [id#x, _lca_cnt#xL]
+      +- Project [id#x, _lca_cnt#xL, _lca_cnt#xL]
+         +- Window [count(1) windowspecdefinition(specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS _lca_cnt#xL]
+            +- Project [id#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [id#x]
+
+
+-- !query
+SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col, explode(array(1, 2)) AS x
+FROM VALUES (1), (2) AS t(id)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "generatorExpr" : "\"explode(array(cnt))\"",
+    "lca" : "`cnt`"
+  }
+}
+
+
+-- !query
+SELECT id, count(*) OVER () AS cnt, explode(array(1, 2)) AS x, explode(array(cnt)) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "generatorExpr" : "\"explode(array(cnt))\"",
+    "lca" : "`cnt`"
+  }
+}
+
+
+-- !query
+SELECT count(*) AS cnt, explode(array(cnt, cnt + 1)) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query analysis
+Project [cnt#xL, col#xL]
++- Generate explode(_gen_input_0#x), false, [col#xL]
+   +- Project [cnt#xL, array(cnt#xL, (cnt#xL + cast(1 as bigint))) AS _gen_input_0#x]
+      +- Project [count(1)#xL, count(1)#xL AS cnt#xL]
+         +- Aggregate [count(1) AS count(1)#xL]
+            +- SubqueryAlias t
+               +- LocalRelation [id#x]
+
+
+-- !query
+SELECT t1.c1 AS a, explode(array(a, t2.c1)) AS x
+FROM (VALUES (1), (2)) AS t1(c1)
+FULL OUTER JOIN (VALUES (2), (3)) AS t2(c1)
+USING (c1)
+-- !query analysis
+Project [_lca_a#x AS a#x, x#x]
++- Project [c1#x, _lca_a#x, x#x]
+   +- Generate explode(array(_lca_a#x, c1#x)), false, [x#x]
+      +- Project [c1#x, c1#x AS _lca_a#x, c1#x]
+         +- Project [coalesce(c1#x, c1#x) AS c1#x, c1#x, c1#x]
+            +- Join FullOuter, (c1#x = c1#x)
+               :- SubqueryAlias t1
+               :  +- Project [col1#x AS c1#x]
+               :     +- LocalRelation [col1#x]
+               +- SubqueryAlias t2
+                  +- Project [col1#x AS c1#x]
+                     +- LocalRelation [col1#x]
 
 
 -- !query

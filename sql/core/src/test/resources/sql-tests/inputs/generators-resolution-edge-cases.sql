@@ -104,7 +104,7 @@ FROM (VALUES (1), (2), (3)) AS t1(c1)
 SELECT id, posexplode(arr) AS (index, value), index, value
 FROM (VALUES (42, array('a', 'b', 'c')), (42, array('t'))) AS t(id, arr);
 
--- generator with LCA in argument should fail
+-- generator with LCA in argument should work
 SELECT array(1, 2, 3) as arr, explode(arr) as col;
 
 -- generator with LCA in argument + aggregate should work
@@ -116,8 +116,81 @@ SELECT array(1, 2, 3) as arr, explode(arr) as col, count(*), col + 1 as col2;
 -- generator output LCA + aggregate should fail
 SELECT explode(array(1, 2, 3)) as col, col + 1 as col2, count(*);
 
--- generator with LCA in argument + generator output LCA should fail
+-- generator with LCA in argument + generator output LCA should work
 SELECT array(1, 2, 3) as arr, explode(arr) as col, col + 1 as col2;
+
+-- generator with LCA in argument over a table should evaluate the alias once per input row
+SELECT id, array(id, id * 10) AS arr, explode(arr) AS col
+FROM VALUES (1), (2) AS t(id);
+
+-- posexplode with LCA in argument and multi-alias should work
+SELECT split(s, ',') AS arr, posexplode(arr) AS (pos, val)
+FROM VALUES ('a,b'), ('c') AS t(s);
+
+-- explode_outer with LCA in argument should work
+SELECT id, CASE WHEN id = 1 THEN array(10, 20) END AS arr, explode_outer(arr) AS col
+FROM VALUES (1), (2) AS t(id);
+
+-- inline with a struct field of an LCA in argument should work
+SELECT from_json('{"items":[{"k":1},{"k":2}]}', 'items ARRAY<STRUCT<k: INT>>') AS j,
+       inline(j.items);
+
+-- json_tuple with LCA in argument should work
+SELECT '{"a":1,"b":2}' AS js, json_tuple(js, 'a', 'b');
+
+-- stack with LCA in argument should work
+SELECT 'x' AS a, stack(2, a, upper(a)) AS s;
+
+-- generator with chained LCA in argument should work
+SELECT 1 AS a, a + 1 AS b, explode(array(a, b)) AS col;
+
+-- generator with an LCA in argument that reads another LCA should work
+SELECT 1 AS a, a + 1 AS b, explode(array(b)) AS col;
+
+-- generator with LCA in argument and another LCA in the SELECT list should work
+SELECT 1 AS a, 2 AS b, explode(array(a)) AS x, b + 1 AS c;
+
+-- reference to an LCA that a generator reads, before the LCA, should fail
+SELECT a AS z, 1 AS a, explode(array(a)) AS col;
+
+-- generator with LCA in argument and the same LCA after the generator should work
+SELECT array(1, 2) AS arr, explode(arr) AS col, size(arr) AS n;
+
+-- multiple generators with LCA in argument should work
+SELECT array(1, 2) AS arr, explode(arr) AS x, explode(array(size(arr))) AS y;
+
+-- generator with LCA in argument in a subquery should work
+SELECT * FROM (SELECT array(1, 2) AS arr, explode(arr) AS col) WHERE col > 1;
+
+-- generator with LCA in argument in pipe SELECT should work
+VALUES (1), (2) tab(id)
+|> SELECT array(id, id * 10) AS arr, explode(arr) AS col;
+
+-- generator with LCA in argument in pipe EXTEND should work
+VALUES (1), (2) tab(id)
+|> EXTEND array(id, id * 10) AS arr, explode(arr) AS col;
+
+-- generator with LCA on a window function in argument should evaluate the window first
+SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col
+FROM VALUES (1), (2) AS t(id);
+
+-- generator with LCA on a window function in argument and another generator should fail
+SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col, explode(array(1, 2)) AS x
+FROM VALUES (1), (2) AS t(id);
+
+-- generator with LCA on a window function in argument after another generator should fail
+SELECT id, count(*) OVER () AS cnt, explode(array(1, 2)) AS x, explode(array(cnt)) AS col
+FROM VALUES (1), (2) AS t(id);
+
+-- generator with LCA on an aggregate function in argument should work
+SELECT count(*) AS cnt, explode(array(cnt, cnt + 1)) AS col
+FROM VALUES (1), (2) AS t(id);
+
+-- generator with LCA in argument should be able to reference columns from hidden output
+SELECT t1.c1 AS a, explode(array(a, t2.c1)) AS x
+FROM (VALUES (1), (2)) AS t1(c1)
+FULL OUTER JOIN (VALUES (2), (3)) AS t2(c1)
+USING (c1);
 
 -- generator output LCA should work
 SELECT explode(array(1, 2, 3)) as col, col + 1 as col2;

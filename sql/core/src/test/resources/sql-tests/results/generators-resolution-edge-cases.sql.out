@@ -337,23 +337,11 @@ struct<id:int,index:int,value:string,index:int,value:string>
 -- !query
 SELECT array(1, 2, 3) as arr, explode(arr) as col
 -- !query schema
-struct<>
+struct<arr:array<int>,col:int>
 -- !query output
-org.apache.spark.SparkException
-{
-  "errorClass" : "INTERNAL_ERROR",
-  "sqlState" : "XX000",
-  "messageParameters" : {
-    "message" : "Resolved plan should not contain any LateralColumnAliasReference.\nDebugging information: plan:\nGenerate explode(lateralAliasReference(arr)), false, [col#x]\n+- OneRowRelation\n"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 39,
-    "stopIndex" : 41,
-    "fragment" : "arr"
-  } ]
-}
+[1,2,3]	1
+[1,2,3]	2
+[1,2,3]	3
 
 
 -- !query
@@ -413,23 +401,240 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 -- !query
 SELECT array(1, 2, 3) as arr, explode(arr) as col, col + 1 as col2
 -- !query schema
+struct<arr:array<int>,col:int,col2:int>
+-- !query output
+[1,2,3]	1	2
+[1,2,3]	2	3
+[1,2,3]	3	4
+
+
+-- !query
+SELECT id, array(id, id * 10) AS arr, explode(arr) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query schema
+struct<id:int,arr:array<int>,col:int>
+-- !query output
+1	[1,10]	1
+1	[1,10]	10
+2	[2,20]	2
+2	[2,20]	20
+
+
+-- !query
+SELECT split(s, ',') AS arr, posexplode(arr) AS (pos, val)
+FROM VALUES ('a,b'), ('c') AS t(s)
+-- !query schema
+struct<arr:array<string>,pos:int,val:string>
+-- !query output
+["a","b"]	0	a
+["a","b"]	1	b
+["c"]	0	c
+
+
+-- !query
+SELECT id, CASE WHEN id = 1 THEN array(10, 20) END AS arr, explode_outer(arr) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query schema
+struct<id:int,arr:array<int>,col:int>
+-- !query output
+1	[10,20]	10
+1	[10,20]	20
+2	NULL	NULL
+
+
+-- !query
+SELECT from_json('{"items":[{"k":1},{"k":2}]}', 'items ARRAY<STRUCT<k: INT>>') AS j,
+       inline(j.items)
+-- !query schema
+struct<j:struct<items:array<struct<k:int>>>,k:int>
+-- !query output
+{"items":[{"k":1},{"k":2}]}	1
+{"items":[{"k":1},{"k":2}]}	2
+
+
+-- !query
+SELECT '{"a":1,"b":2}' AS js, json_tuple(js, 'a', 'b')
+-- !query schema
+struct<js:string,c0:string,c1:string>
+-- !query output
+{"a":1,"b":2}	1	2
+
+
+-- !query
+SELECT 'x' AS a, stack(2, a, upper(a)) AS s
+-- !query schema
+struct<a:string,s:string>
+-- !query output
+x	X
+x	x
+
+
+-- !query
+SELECT 1 AS a, a + 1 AS b, explode(array(a, b)) AS col
+-- !query schema
+struct<a:int,b:int,col:int>
+-- !query output
+1	2	1
+1	2	2
+
+
+-- !query
+SELECT 1 AS a, a + 1 AS b, explode(array(b)) AS col
+-- !query schema
+struct<a:int,b:int,col:int>
+-- !query output
+1	2	2
+
+
+-- !query
+SELECT 1 AS a, 2 AS b, explode(array(a)) AS x, b + 1 AS c
+-- !query schema
+struct<a:int,b:int,x:int,c:int>
+-- !query output
+1	2	1	3
+
+
+-- !query
+SELECT a AS z, 1 AS a, explode(array(a)) AS col
+-- !query schema
 struct<>
 -- !query output
-org.apache.spark.SparkException
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "INTERNAL_ERROR",
-  "sqlState" : "XX000",
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
   "messageParameters" : {
-    "message" : "Resolved plan should not contain any LateralColumnAliasReference.\nDebugging information: plan:\nGenerate explode(lateralAliasReference(arr)), false, [col#x]\n+- OneRowRelation\n"
+    "objectName" : "`a`",
+    "proposal" : "`col`, `_lca_a`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 39,
-    "stopIndex" : 41,
-    "fragment" : "arr"
+    "startIndex" : 8,
+    "stopIndex" : 8,
+    "fragment" : "a"
   } ]
 }
+
+
+-- !query
+SELECT array(1, 2) AS arr, explode(arr) AS col, size(arr) AS n
+-- !query schema
+struct<arr:array<int>,col:int,n:int>
+-- !query output
+[1,2]	1	2
+[1,2]	2	2
+
+
+-- !query
+SELECT array(1, 2) AS arr, explode(arr) AS x, explode(array(size(arr))) AS y
+-- !query schema
+struct<arr:array<int>,x:int,y:int>
+-- !query output
+[1,2]	1	2
+[1,2]	2	2
+
+
+-- !query
+SELECT * FROM (SELECT array(1, 2) AS arr, explode(arr) AS col) WHERE col > 1
+-- !query schema
+struct<arr:array<int>,col:int>
+-- !query output
+[1,2]	2
+
+
+-- !query
+VALUES (1), (2) tab(id)
+|> SELECT array(id, id * 10) AS arr, explode(arr) AS col
+-- !query schema
+struct<arr:array<int>,col:int>
+-- !query output
+[1,10]	1
+[1,10]	10
+[2,20]	2
+[2,20]	20
+
+
+-- !query
+VALUES (1), (2) tab(id)
+|> EXTEND array(id, id * 10) AS arr, explode(arr) AS col
+-- !query schema
+struct<id:int,arr:array<int>,col:int>
+-- !query output
+1	[1,10]	1
+1	[1,10]	10
+2	[2,20]	2
+2	[2,20]	20
+
+
+-- !query
+SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query schema
+struct<id:int,cnt:bigint,col:bigint>
+-- !query output
+1	2	2
+2	2	2
+
+
+-- !query
+SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col, explode(array(1, 2)) AS x
+FROM VALUES (1), (2) AS t(id)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "generatorExpr" : "\"explode(array(cnt))\"",
+    "lca" : "`cnt`"
+  }
+}
+
+
+-- !query
+SELECT id, count(*) OVER () AS cnt, explode(array(1, 2)) AS x, explode(array(cnt)) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "generatorExpr" : "\"explode(array(cnt))\"",
+    "lca" : "`cnt`"
+  }
+}
+
+
+-- !query
+SELECT count(*) AS cnt, explode(array(cnt, cnt + 1)) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query schema
+struct<cnt:bigint,col:bigint>
+-- !query output
+2	2
+2	3
+
+
+-- !query
+SELECT t1.c1 AS a, explode(array(a, t2.c1)) AS x
+FROM (VALUES (1), (2)) AS t1(c1)
+FULL OUTER JOIN (VALUES (2), (3)) AS t2(c1)
+USING (c1)
+-- !query schema
+struct<a:int,x:int>
+-- !query output
+1	1
+1	NULL
+2	2
+2	2
+NULL	3
+NULL	NULL
 
 
 -- !query

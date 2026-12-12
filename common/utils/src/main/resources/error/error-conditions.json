@@ -10225,6 +10225,11 @@
           "Referencing a lateral column alias <lca> in generator expression <generatorExpr>."
         ]
       },
+      "LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR" : {
+        "message" : [
+          "Referencing lateral column alias <lca> with a window function in the generator <generatorExpr> while the SELECT list holds another generator. Compute the window function in a subquery in FROM, or keep one generator in the SELECT list."
+        ]
+      },
       "LATERAL_COLUMN_ALIAS_IN_GROUP_BY" : {
         "message" : [
           "Referencing a lateral column alias via GROUP BY alias/ALL is not supported yet."
