@@ -21,6 +21,8 @@ import scala.beans.BeanProperty
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.{SparkConf, SparkRuntimeException}
+import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.plans.logical.Generate
 import org.apache.spark.sql.connector.catalog.InMemoryCatalog
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -383,6 +385,170 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
         val scanned = plan.collect { case s: DataSourceV2ScanRelation => s.schema }
         assert(scanned == Seq(StructType(Seq(StructField("docs",
           ArrayType(StructType(Seq(StructField("f", FileType.external)))))))), plan)
+      }
+    }
+  }
+
+  test("a FILE field read in an exploded struct prunes the scan to the FILE") {
+    withTable("testcat.docs") {
+      sql("CREATE TABLE testcat.docs (id INT, " +
+        "docs ARRAY<STRUCT<name: STRING, f: FILE EXTERNAL, payload: BINARY>>)")
+      sql("INSERT INTO testcat.docs SELECT 1, array(named_struct('name', 'a', 'f', " +
+        "CAST(named_struct('uri', 's3://bucket/a.txt', 'offset', CAST(NULL AS BIGINT), " +
+        "'size', 5L, 'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) " +
+        "AS FILE), 'payload', X'01'))")
+      val queries = Seq(
+        "SELECT d.f.uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+        "SELECT d.f.uri, d.f.size FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+        "SELECT d.f FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+        "SELECT id, d.f.uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+        "SELECT d.f.uri, d.name FROM testcat.docs LATERAL VIEW explode(docs) e AS d")
+      queries.foreach { query =>
+        // Both settings are off for the baseline, so that its explode takes `docs` whole.
+        val expected = withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false",
+            SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+          checkAnswer(sql(query), expected)
+        }
+      }
+      // The FILE is read whole, with its mode, while the other fields of the element are pruned.
+      withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+        val fileOnly = Some(StructType(Seq(StructField("docs",
+          ArrayType(StructType(Seq(StructField("f", FileType.external))))))))
+        Seq("SELECT d.f.uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+          "SELECT d.f.uri, d.f.size FROM testcat.docs LATERAL VIEW explode(docs) e AS d",
+          "SELECT d.f FROM testcat.docs LATERAL VIEW explode(docs) e AS d").foreach { query =>
+          val plan = sql(query).queryExecution.optimizedPlan
+          assert(plan.collectFirst { case s: DataSourceV2ScanRelation => s.schema } == fileOnly,
+            plan)
+        }
+      }
+    }
+  }
+
+
+  test("FILE reads of an exploded struct that differ in letter case return the FILE fields") {
+    withTable("testcat.docs") {
+      sql("CREATE TABLE testcat.docs (id INT, " +
+        "docs ARRAY<STRUCT<name: STRING, f: FILE EXTERNAL, payload: BINARY>>, " +
+        "nested ARRAY<STRUCT<s: STRUCT<f: FILE EXTERNAL, x: INT>, name: STRING, n: INT>>)")
+      // The offset is non-NULL, so that a read of the wrong field shows in the rows. The struct
+      // `s` comes first, as the in-memory test table reads a pruned nested struct by position.
+      val file = "CAST(named_struct('uri', 's3://bucket/a.txt', 'offset', 7L, 'size', 5L, " +
+        "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE)"
+      sql("INSERT INTO testcat.docs SELECT 1, " +
+        s"array(named_struct('name', 'a', 'f', $file, 'payload', X'01')), " +
+        s"array(named_struct('s', named_struct('f', $file, 'x', 3), 'name', 'a', 'n', 4))")
+      val cases = Seq(
+        "SELECT d.f, d.F.uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          "s3://bucket/a.txt",
+        "SELECT d.F, d.f.uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          "s3://bucket/a.txt",
+        "SELECT p, d.f, d.F.uri FROM testcat.docs LATERAL VIEW posexplode(docs) e AS p, d" ->
+          "s3://bucket/a.txt",
+        "SELECT d.s.f, d.S.f.uri FROM testcat.docs LATERAL VIEW explode(nested) e AS d" ->
+          "s3://bucket/a.txt",
+        "SELECT d.s, d.S.f.uri FROM testcat.docs LATERAL VIEW explode(nested) e AS d" ->
+          "s3://bucket/a.txt")
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        cases.foreach { case (query, uri) =>
+          val expected = withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false",
+              SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "false") {
+            sql(query).collect().toSeq
+          }
+          // The explicit rows hold the URI, and an unpushed plan agrees with them.
+          assert(expected.map(_.toSeq.last) == Seq(uri), query)
+          withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+            checkAnswer(sql(query), expected)
+          }
+        }
+      }
+      // A plain struct field read whole and through a differently cased path.
+      withTable("testcat.plain") {
+        sql("CREATE TABLE testcat.plain (docs ARRAY<STRUCT<s: STRUCT<x: INT, y: INT>, " +
+          "name: STRING, n: INT>>)")
+        sql("INSERT INTO testcat.plain SELECT array(named_struct(" +
+          "'s', named_struct('x', 3, 'y', 4), 'name', 'a', 'n', 5))")
+        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+          checkAnswer(
+            sql("SELECT d.s, d.S.x FROM testcat.plain LATERAL VIEW explode(docs) e AS d"),
+            Row(Row(3, 4), 3))
+        }
+      }
+    }
+  }
+
+  test("a lookup keyed by the pushed field of an exploded struct returns the looked up value") {
+    withTable("testcat.docs") {
+      sql("CREATE TABLE testcat.docs (docs ARRAY<STRUCT<f: FILE EXTERNAL, " +
+        "m: MAP<STRING, STRUCT<x: INT, y: INT>>, a: ARRAY<STRUCT<x: INT, y: INT>>, " +
+        "k: INT, n: INT>>)")
+      // The offset is NULL, so that a read of the FILE in place of the map shows as NULL.
+      val file = "CAST(named_struct('uri', 's3://bucket/a.txt', 'offset', CAST(NULL AS BIGINT), " +
+        "'size', 1L, 'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) " +
+        "AS FILE)"
+      sql("INSERT INTO testcat.docs SELECT array(named_struct('f', " + file + ", " +
+        "'m', map('s3://bucket/a.txt', named_struct('x', 11, 'y', 12)), " +
+        "'a', array(named_struct('x', 21, 'y', 22), named_struct('x', 23, 'y', 24)), " +
+        "'k', 1, 'n', 5))")
+      val cases = Seq(
+        "SELECT d.f.uri, d.m[d.f.uri].x FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          Row("s3://bucket/a.txt", 11),
+        "SELECT p, d.f.uri, d.m[d.f.uri].x FROM testcat.docs " +
+          "LATERAL VIEW posexplode(docs) e AS p, d" -> Row(0, "s3://bucket/a.txt", 11),
+        "SELECT d.f.size, d.a[d.f.size].x FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          Row(1L, 23),
+        // No FILE: the same mismatch existed for any pushed field.
+        "SELECT d.k, d.m['s3://bucket/a.txt'].x, d.a[d.k].y FROM testcat.docs " +
+          "LATERAL VIEW explode(docs) e AS d" -> Row(1, 11, 24))
+      cases.foreach { case (query, row) =>
+        val baseline = withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false",
+            SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        assert(baseline == Seq(row), query)
+        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+          checkAnswer(sql(query), Seq(row))
+        }
+      }
+    }
+  }
+
+  test("a FILE read through an array lookup of an exploded struct returns the FILE field") {
+    withTable("testcat.docs") {
+      sql("CREATE TABLE testcat.docs (docs ARRAY<STRUCT<files: ARRAY<FILE EXTERNAL>, " +
+        "payload: BINARY>>)")
+      def file(uri: String, size: Long): String =
+        s"CAST(named_struct('uri', '$uri', 'offset', CAST(NULL AS BIGINT), 'size', ${size}L, " +
+          "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE)"
+      sql("INSERT INTO testcat.docs SELECT array(named_struct('files', array(" +
+        file("s3://bucket/a.txt", 5) + ", " + file("s3://bucket/b.txt", 6) + "), " +
+        "'payload', X'01'))")
+      val cases = Seq(
+        "SELECT d.files[0].uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          Row("s3://bucket/a.txt"),
+        "SELECT d.files[1].size FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          Row(6L),
+        "SELECT element_at(d.files, 2).uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
+          Row("s3://bucket/b.txt"),
+        "SELECT p, d.files[0].uri FROM testcat.docs LATERAL VIEW posexplode(docs) e AS p, d" ->
+          Row(0, "s3://bucket/a.txt"))
+      cases.foreach { case (query, row) =>
+        val baseline = withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false",
+            SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        assert(baseline == Seq(row), query)
+        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+          val df = sql(query)
+          checkAnswer(df, Seq(row))
+          // The generator takes the array of structs whole, with no field pushed into it.
+          val generators = df.queryExecution.optimizedPlan.collect { case g: Generate => g }
+          assert(generators.size == 1, query)
+          assert(generators.head.generator.children.head.isInstanceOf[Attribute], query)
+        }
       }
     }
   }
