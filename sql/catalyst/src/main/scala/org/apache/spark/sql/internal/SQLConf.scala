@@ -1856,6 +1856,18 @@ object SQLConf {
         "'trace', 'debug', 'info', 'warn' and 'error'.")
     .createWithDefault("trace")
 
+  val DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED =
+    buildConf("spark.sql.dataframeCache.showPlanOnce.enabled")
+      .internal()
+      .doc("When true, a plan string, e.g. of explain or of the plan description in the SQL UI, " +
+        "shows a cached plan read more than once in full only at its first read, and each " +
+        "later read as a single line referring back to it. Otherwise the cached plan is shown " +
+        "in full at every read, which makes the plan string grow exponentially when caches " +
+        "nest and each one reads the previous one more than once.")
+      .version("4.0.6")
+      .booleanConf
+      .createWithDefault(false)
+
   val CROSS_JOINS_ENABLED = buildConf("spark.sql.crossJoin.enabled")
     .internal()
     .doc("When false, we will throw an error if a query contains a cartesian product without " +
