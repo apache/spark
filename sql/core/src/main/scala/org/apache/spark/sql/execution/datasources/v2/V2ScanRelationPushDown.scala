@@ -150,17 +150,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       val postScanFilters = postScanFiltersWithoutSubquery ++ normalizedFiltersWithSubquery
 
       // Compute the pushed filter expressions: the normalized filters that were fully pushed
-      // down (i.e., neither a post-scan filter nor a conjunct of one). These are stored on the
-      // scan relation for potential future use in constraint propagation, and are read by a
-      // Spark-side scan merge (see TableCapability.SCAN_MERGING) to compare and re-enforce a
-      // scan's filters. A source can return several filters as one conjunction, and none of
-      // them is fully pushed. If they were taken as fully pushed, DataSourceV2Strategy, which
-      // can leave a fully pushed filter out after the scan, would leave out the conjuncts of
-      // the returned conjunction. This does not depend on the config that lets the strategy
-      // leave filters out, since the config can change between this rule and the planning of
-      // the scan.
-      val postScanFilterSet =
-        ExpressionSet(postScanFiltersWithoutSubquery.flatMap(splitConjunctivePredicates))
+      // down (i.e., not in postScanFilters). These are stored on the scan relation for potential
+      // future use in constraint propagation, and are read by a Spark-side scan merge (see
+      // TableCapability.SCAN_MERGING) to compare and re-enforce a scan's filters.
+      val postScanFilterSet = ExpressionSet(postScanFiltersWithoutSubquery)
       sHolder.pushedFilterExpressions = normalizedFiltersWithoutSubquery
         .filterNot(postScanFilterSet.contains)
         .filter(_.deterministic)
@@ -1118,8 +1111,6 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // (reflectsFullyPushedDownFilters() returns false), re-add fully pushed predicates that
       // survive pruning as adjustment Filters. These are logical Filter nodes above the scan
       // for predicates it already guarantees, so Spark can account for their effect on statistics.
-      // By default, DataSourceV2Strategy does not evaluate the ones that are still above the
-      // scan.
       //
       // If the scan opts out of inferred filter estimation (useInferredFilterEstimation() returns
       // false), or no inferred filters survive pruning, re-add fully pushed predicates that survive

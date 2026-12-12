@@ -162,11 +162,11 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
    * filter is true, so evaluating it again cannot drop a row. The logical plan keeps these
    * filters, and only the physical plan leaves them out.
    *
-   * This is best effort. A conjunct is left out only if it is semantically equal to a conjunct
-   * of a fully pushed filter. One that an optimizer rule rewrote after the pushdown, for example
-   * by factoring it with another predicate, is evaluated. A conjunct that a rule adds after the
-   * pushdown is evaluated unless it is equal to a conjunct of a fully pushed filter, even when
-   * a fully pushed filter implies it.
+   * This is best effort. A filter is left out only if it is semantically equal to a fully pushed
+   * filter. One that an optimizer rule rewrote after the pushdown, for example by factoring it
+   * with another predicate, is evaluated. A filter that a rule adds after the pushdown is
+   * evaluated unless it is equal to a fully pushed filter, even when a fully pushed filter
+   * implies it.
    */
   private def removeFullyPushedFilters(
       relation: DataSourceV2ScanRelation,
@@ -180,8 +180,7 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       case _ => Nil
     }
     if (fullyPushedFilters.isEmpty) return filters
-    // `filters` are conjuncts, so compare them with the conjuncts of the fully pushed filters.
-    val redundant = ExpressionSet(fullyPushedFilters.flatMap(splitConjunctivePredicates))
+    val redundant = ExpressionSet(fullyPushedFilters)
     filters.filterNot(f => f.deterministic && redundant.contains(f))
   }
 

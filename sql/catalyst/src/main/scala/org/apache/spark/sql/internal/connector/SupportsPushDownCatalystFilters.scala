@@ -31,12 +31,6 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
   /**
    * Pushes down catalyst Expression filters (which will be separated into partition filters and
    * data filters), and returns data filters that need to be evaluated after scanning.
-   *
-   * Spark takes a filter that is neither one of the returned filters nor a conjunct of one of
-   * them as fully evaluated by the scan, and may leave it out of the filters that it evaluates
-   * in a batch query. So the scan and the returned filters together must enforce every filter
-   * that was passed in, also when the scan returns a filter in a form other than the one it was
-   * passed in.
    */
   def pushFilters(filters: Seq[Expression]): Seq[Expression]
 
