@@ -150,7 +150,7 @@ object DataSourceUtils extends PredicateHelper {
 
   // UUID is a schema-only preview. Even formats that accept arbitrary AtomicTypes must not
   // silently persist it (for example, as an all-null column) before value support is available.
-  private[datasources] def checkNoUuidWrite(format: String, schema: StructType): Unit = {
+  private[sql] def checkNoUuidWrite(format: String, schema: StructType): Unit = {
     schema.foreach { field =>
       if (field.dataType.existsRecursively(_.isInstanceOf[UuidType])) {
         throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format, field)
