@@ -212,6 +212,23 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   - State format version 4 still orders the state of each input by its watermarked join key or
     its event time. It evicts an input by another column by a scan of that input's whole state
     in each micro-batch, instead of through the index of its state.
+- Since Spark 4.5, a stream-stream join whose watermarks are on different equality keys of its
+  two inputs evicts the state of the left input by the key that the right input's watermark
+  bounds. For example, in `la = ra AND lb = rb` with watermarks on `la` and `rb`, the left input
+  is evicted by `lb`, and the right input by `ra`. Earlier versions evicted both inputs by
+  `la = ra`, so they could evict a left row that a later right row still matches.
+  - New queries: an operator that drops late rows, such as a window aggregation, fails a new query
+    at its first micro-batch when it follows such a join and its event time can come from the
+    left input, as that input's state keeps rows of any event time, with
+    `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.EVICTED_BY_ANOTHER_KEY`. Add a watermark on
+    the right input's side of the equality that the left watermark is on, or bound the event time
+    of the left input by a range condition on the right input's watermark.
+  - Restarted queries: a query restarted from a checkpoint of an earlier version keeps evicting
+    both inputs by the same key in every micro-batch. Start it from a new checkpoint to use the
+    new eviction.
+  - State format version 4 still orders the state of both inputs by the first watermarked key.
+    It evicts a left input by another key by a scan of that input's whole state in each
+    micro-batch.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

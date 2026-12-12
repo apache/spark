@@ -193,13 +193,13 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     WatermarkSupport.findEventTimeColumn(rightAttributes,
       allowMultipleEventTimeColumns = rules.legacyMode)
 
-    val joinKeyOrdinalForWatermark: Option[Int] = findJoinKeyOrdinalForWatermark(
-      leftKeys, rightKeys)
-
     def getOneSideStateWatermark(
+        forLeftInput: Boolean,
         oneSideInputAttributes: Seq[Attribute],
         otherSideInputAttributes: Seq[Attribute],
         oneSideKeys: Seq[Expression]): Option[Long] = {
+      val joinKeyOrdinalForWatermark = StreamingJoinHelper.stateKeyOrdinalForWatermark(
+        forLeftInput, leftKeys, rightKeys, rules)
       StreamingJoinHelper.stateEviction(oneSideInputAttributes, otherSideInputAttributes,
           joinKeyOrdinalForWatermark, condition, rules) match {
         // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
@@ -225,9 +225,10 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       }
     }
 
-    val leftStateWatermark = getOneSideStateWatermark(leftAttributes, rightAttributes, leftKeys)
+    val leftStateWatermark =
+      getOneSideStateWatermark(forLeftInput = true, leftAttributes, rightAttributes, leftKeys)
     val rightStateWatermark =
-      getOneSideStateWatermark(rightAttributes, leftAttributes, rightKeys)
+      getOneSideStateWatermark(forLeftInput = false, rightAttributes, leftAttributes, rightKeys)
 
     (leftStateWatermark, rightStateWatermark)
   }
@@ -252,13 +253,13 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     WatermarkSupport.findEventTimeColumn(rightAttributes,
       allowMultipleEventTimeColumns = rules.legacyMode)
 
-    val joinKeyOrdinalForWatermark: Option[Int] = findJoinKeyOrdinalForWatermark(
-      leftKeys, rightKeys)
-
     def getOneSideStateWatermarkPredicate(
+        forLeftInput: Boolean,
         oneSideInputAttributes: Seq[Attribute],
         oneSideJoinKeys: Seq[Expression],
         otherSideInputAttributes: Seq[Attribute]): Option[JoinStateWatermarkPredicate] = {
+      val joinKeyOrdinalForWatermark = StreamingJoinHelper.stateKeyOrdinalForWatermark(
+        forLeftInput, leftKeys, rightKeys, rules)
       StreamingJoinHelper.stateEviction(oneSideInputAttributes, otherSideInputAttributes,
           joinKeyOrdinalForWatermark, condition, rules) match {
         // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
@@ -328,9 +329,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     }
 
     val leftStateWatermarkPredicate =
-      getOneSideStateWatermarkPredicate(leftAttributes, leftKeys, rightAttributes)
+      getOneSideStateWatermarkPredicate(forLeftInput = true, leftAttributes, leftKeys,
+        rightAttributes)
     val rightStateWatermarkPredicate =
-      getOneSideStateWatermarkPredicate(rightAttributes, rightKeys, leftAttributes)
+      getOneSideStateWatermarkPredicate(forLeftInput = false, rightAttributes, rightKeys,
+        leftAttributes)
     JoinStateWatermarkPredicates(leftStateWatermarkPredicate, rightStateWatermarkPredicate)
   }
 

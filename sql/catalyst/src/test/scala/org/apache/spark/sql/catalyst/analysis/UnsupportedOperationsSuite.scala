@@ -1767,6 +1767,42 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     assert(!e.getMessage.contains("allowLateRowDropAfterJoin"))
   }
 
+  // With watermarks on la and rb, the left input is evicted by lb = rb, which the right
+  // watermark bounds, so its state keeps rows of any la. A checkpoint that keeps evicting both
+  // inputs by la = ra, and the legacy mode, flag nothing, as earlier versions did.
+  test("join output watermark: a left input evicted by the right input's watermarked key") {
+    val lb = AttributeReference("lb", TimestampType)()
+    val ra = AttributeReference("ra", TimestampType)()
+    val crossed = joinOf(Seq(leftTime, lb), Seq(ra, rightTime), leftTime === ra && lb === rightTime)
+    val check = () => UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
+      Aggregate(Seq(leftTime), Seq(leftTime), crossed))
+    checkError(intercept[AnalysisException](check()),
+      condition = "STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.EVICTED_BY_ANOTHER_KEY",
+      sqlState = Some("0A000"), parameters = Map("side" -> "left", "key" -> "\"lb\""))
+    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY.key -> "true") {
+      check()
+    }
+    withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
+      check()
+    }
+    // The left input's side of that key is its event time, so it has a cutoff on it.
+    val sameKey = joinOf(Seq(leftTime, lb), Seq(ra, rightTime), lb === ra && leftTime === rightTime)
+    UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
+      Aggregate(Seq(leftTime), Seq(leftTime), sameKey))
+  }
+
+  // The watermark direction check reads the key that evicts each input, so it accepts a full
+  // outer join on la = ra AND lb = rb with watermarks on la and rb: the right watermark bounds
+  // lb, which evicts the left input, and the left watermark bounds ra, which evicts the right one.
+  test("watermark direction check reads the key that evicts each input") {
+    val lb = AttributeReference("lb", TimestampType)()
+    val ra = AttributeReference("ra", TimestampType)()
+    val crossed = Join(TestStreamingRelation(Seq(leftTime, lb)),
+      TestStreamingRelation(Seq(ra, rightTime)), FullOuter,
+      Some(leftTime === ra && lb === rightTime), JoinHint.NONE)
+    UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(crossed)
+  }
+
   // The warnings that the join output watermark check logs for `plan`, which it does not reject.
   private def assertNoCutoff(
       e: AnalysisException, side: String, subClass: String = "NO_CUTOFF"): Unit =

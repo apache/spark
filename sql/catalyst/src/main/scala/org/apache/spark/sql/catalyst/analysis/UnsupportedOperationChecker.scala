@@ -242,29 +242,40 @@ object UnsupportedOperationChecker extends Logging {
   // times, `sources`, can come from, and that has no cutoff on that event time, as
   // StreamingJoinHelper.stateEviction decides it. With a watermark in the join keys, eviction
   // removes the rows of each input by its key at the position that
-  // [[StreamingJoinHelper.findJoinKeyOrdinalForWatermark]] finds, and the check does not decide
-  // such an input: when the key is the input's event time plus one constant, the join's output
-  // watermark is lowered by the shift (SPARK-62839), and other keys are not checked yet
-  // (SPARK-62766). Otherwise, an input that eviction removes by its event time has a cutoff on
-  // it. One that eviction removes by another column, which the condition bounds, has none, since
+  // [[StreamingJoinHelper.stateKeyOrdinalForWatermark]] finds. At the position that
+  // [[StreamingJoinHelper.findJoinKeyOrdinalForWatermark]] finds for both inputs, the check does
+  // not decide such an input: when the key is the input's event time plus one constant, the
+  // join's output watermark is lowered by the shift (SPARK-62839), and other keys are not checked
+  // yet (SPARK-62766). A left input evicted by another key, the right input's watermarked one,
+  // whose left side does not refer to the left input's event time, has no cutoff on it.
+  // Otherwise, an input that eviction removes by its event time has a cutoff on it. One that
+  // eviction removes by another column, which the condition bounds, has none, since
   // its state keeps rows of any event time, and neither has one that eviction never removes.
   // Eviction only uses a top-level event-time column, so an input whose event time is only
   // nested in a struct, array or map has no cutoff then.
   private def inputWithoutCutoff(
       join: Join, sources: => AttributeSet): Option[WithoutCutoff] = join match {
     case Join(left, right, _, condition, _) if left.isStreaming && right.isStreaming =>
-      val keyOrdinal = join match {
-        case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) =>
-          StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
-        case _ => None
+      val (leftKeys, rightKeys) = join match {
+        case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) => (leftKeys, rightKeys)
+        case _ => (Nil, Nil)
       }
+      val keyOrdinal = StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
       // The confs of the checkpoint are restored here, so this follows eviction.
       val rules = JoinEvictionRules.fromConf(SQLConf.get)
       def counts(input: LogicalPlan) = sources.exists(input.outputSet.contains)
       def finding(side: String, input: LogicalPlan, other: LogicalPlan): Option[WithoutCutoff] =
         if (input.output.exists(hasEventTimeCol)) {
+          val keys = if (side == "left") leftKeys else rightKeys
+          val inputKeyOrdinal = StreamingJoinHelper.stateKeyOrdinalForWatermark(
+            side == "left", leftKeys, rightKeys, rules)
           StreamingJoinHelper.stateEviction(
-              input.output, other.output, keyOrdinal, condition, rules) match {
+              input.output, other.output, inputKeyOrdinal, condition, rules) match {
+            case JoinStateEviction.ByKey(i) if !keyOrdinal.contains(i) &&
+                !keys(i).references.exists(r => input.output.exists(a =>
+                  a.semanticEquals(r) && hasEventTimeCol(a))) =>
+              Some(WithoutCutoff(side, "EVICTED_BY_ANOTHER_KEY",
+                Map("key" -> toSQLExpr(keys(i)))))
             case JoinStateEviction.ByKey(_) => None
             case JoinStateEviction.ByValue(column, _) if hasEventTimeCol(column) => None
             case JoinStateEviction.ByValue(column, _) =>
@@ -1157,17 +1168,20 @@ object UnsupportedOperationChecker extends Logging {
    *  ordinal that its own input's watermark does not bound, such as `lt - INTERVAL 10 SECONDS =
    *  rt`; and, without a watermarked key, a range condition on a column other than the
    *  watermarked one, which eviction does not compare.
-   * TODO: [SPARK-61989] When eviction picks a key per input, read that per-input ordinal here
-   *  under the same conditions, so the check accepts joins such as `la = ra AND lb = rb` with
-   *  watermarks on `la` and `rb`, whose left and right inputs such per-input eviction would
-   *  evict by `lb` and `ra`, which the right and the left watermarks bound.
+   * The check reads the ordinal that eviction uses for each input, see
+   * [[StreamingJoinHelper.stateKeyOrdinalForWatermark]], so it accepts joins such as
+   * `la = ra AND lb = rb` with watermarks on `la` and `rb`, whose left and right inputs are
+   * evicted by `lb` and `ra`, which the right and the left watermarks bound.
    */
   private def checkJoinWatermarkDirection(join: Join): Unit = {
     val (leftKeys, rightKeys) = join match {
       case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) => (leftKeys, rightKeys)
       case _ => (Nil, Nil)
     }
-    val keyOrdinal = StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
+    val sharedKeyOrdinal =
+      StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
+    // The confs of the checkpoint are restored here, so this follows eviction.
+    val rules = JoinEvictionRules.fromConf(SQLConf.get)
 
     def checkInput(
         stateSide: String,
@@ -1176,6 +1190,8 @@ object UnsupportedOperationChecker extends Logging {
         otherSide: String,
         other: LogicalPlan,
         otherKeys: Seq[Expression]): Unit = {
+      val keyOrdinal = StreamingJoinHelper.stateKeyOrdinalForWatermark(
+        stateSide == "left", leftKeys, rightKeys, rules)
       val rejection = keyOrdinal match {
         case Some(ordinal) if !hasWatermark(other) &&
             StreamingJoinHelper.isColumnShiftedByConstants(otherKeys(ordinal), other) =>
@@ -1222,7 +1238,7 @@ object UnsupportedOperationChecker extends Logging {
         checkInput("right", join.right, rightKeys, "left", join.left, leftKeys)
       // A later row of an input without a watermark can be arbitrarily late, and without a
       // watermarked key, the join evicts by range conditions, whose gaps the TODO above defers.
-      case Inner if keyOrdinal.isDefined =>
+      case Inner if sharedKeyOrdinal.isDefined =>
         if (hasWatermark(join.right)) {
           checkInput("left", join.left, leftKeys, "right", join.right, rightKeys)
         }

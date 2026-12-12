@@ -28,7 +28,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.analysis.WidenStatefulOpNullability
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
@@ -89,7 +89,11 @@ import org.apache.spark.util.{CompletionIterator, SerializableConfiguration}
  *    where window >= 12:00 - 1:00 and all buffered rows with join window < 12:00 can be
  *    discarded. In other words, the operator will discard all state where
  *    window in state key (i.e. join key) < event time watermark. This threshold is called
- *    State Key Watermark.
+ *    State Key Watermark. Each input's state is discarded by the join key that the other input's
+ *    watermark bounds, since only the other input's later rows can match it: when the
+ *    watermarks are on different join keys, as in `la = ra AND lb = rb` with watermarks on `la`
+ *    and `rb`, the left state is discarded by `lb` and the right state by `ra`, see
+ *    StreamingJoinHelper.stateKeyOrdinalForWatermark.
  *
  * 2. When timestamp range conditions are provided (no time/window + watermark in join keys). E.g.
  *
@@ -249,8 +253,15 @@ case class StreamingSymmetricHashJoinExec(
     !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK)
 
 
+  // The equality key that state format 4 orders the state of both inputs by.
   private val joinKeyOrdinalForWatermark =
     StreamingSymmetricHashJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
+
+  // The equality key that evicts the state of each input, see
+  // StreamingJoinHelper.stateKeyOrdinalForWatermark.
+  private def evictionKeyOrdinal(side: JoinSide): Option[Int] =
+    StreamingJoinHelper.stateKeyOrdinalForWatermark(
+      side == LeftSide, leftKeys, rightKeys, evictionRules)
 
   private def inputsOf(side: JoinSide): (Seq[Attribute], Seq[Attribute]) = side match {
     case LeftSide => (left.output, right.output)
@@ -260,7 +271,9 @@ case class StreamingSymmetricHashJoinExec(
   private def stateEviction(side: JoinSide, rules: JoinEvictionRules): JoinStateEviction = {
     val (input, other) = inputsOf(side)
     StreamingJoinHelper.stateEviction(
-      input, other, joinKeyOrdinalForWatermark, condition.full, rules)
+      input, other,
+      StreamingJoinHelper.stateKeyOrdinalForWatermark(side == LeftSide, leftKeys, rightKeys, rules),
+      condition.full, rules)
   }
 
   /**
@@ -561,12 +574,14 @@ case class StreamingSymmetricHashJoinExec(
         LeftSide, left.output, leftKeys, leftInputIter,
         condition.leftSideOnly, postJoinFilter, stateWatermarkPredicates.left, partitionId,
         checkpointIds.left.keyToNumValues, checkpointIds.left.keyWithIndexToValue,
-        skippedNullValueCount, joinStateManagerStoreGenerator, joinKeyOrdinalForWatermark),
+        skippedNullValueCount, joinStateManagerStoreGenerator, joinKeyOrdinalForWatermark,
+        evictionKeyOrdinal(LeftSide)),
       new OneSideHashJoiner(
         RightSide, right.output, rightKeys, rightInputIter,
         condition.rightSideOnly, postJoinFilter, stateWatermarkPredicates.right, partitionId,
         checkpointIds.right.keyToNumValues, checkpointIds.right.keyWithIndexToValue,
-        skippedNullValueCount, joinStateManagerStoreGenerator, joinKeyOrdinalForWatermark))
+        skippedNullValueCount, joinStateManagerStoreGenerator, joinKeyOrdinalForWatermark,
+        evictionKeyOrdinal(RightSide)))
 
     //  Join one side input using the other side's buffered/state rows. Here is how it is done.
     //
@@ -829,7 +844,8 @@ case class StreamingSymmetricHashJoinExec(
       keyWithIndexToValueStateStoreCkptId: Option[String],
       skippedNullValueCount: Option[SQLMetric],
       joinStateManagerStoreGenerator: JoinStateManagerStoreGenerator,
-      joinKeyOrdinalForWatermark: Option[Int]) {
+      joinKeyOrdinalForWatermark: Option[Int],
+      evictionKeyOrdinal: Option[Int]) {
 
     // Filter the joined rows based on the given condition.
     val preJoinFilter =
@@ -855,11 +871,29 @@ case class StreamingSymmetricHashJoinExec(
     // Without the setting, only a NULL watermarked key is skipped, as before Spark 4.5.
     private[this] val hasNullKey: UnsafeRow => Boolean =
       if (!conf.getConf(SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS)) {
-        key => joinKeyOrdinalForWatermark.exists(key.isNullAt)
+        key => (joinKeyOrdinalForWatermark ++ evictionKeyOrdinal).exists(key.isNullAt)
       } else if (nullCheckedKeyOrdinals.size == joinKeys.size) {
         _.anyNull
       } else {
         key => nullCheckedKeyOrdinals.exists(key.isNullAt)
+      }
+
+    // A left input that the right input's watermarked key evicts, when that is not the key that
+    // state format 4 orders the state of both inputs by, see
+    // StreamingJoinHelper.stateKeyOrdinalForWatermark. State format 4 evicts it by a scan of its
+    // whole state, which tests that key of each stored row.
+    private[this] val evictsByAnotherKey: Boolean =
+      evictionKeyOrdinal != joinKeyOrdinalForWatermark && (stateWatermarkPredicate match {
+        case Some(_: JoinStateKeyWatermarkPredicate) => true
+        case _ => false
+      })
+
+    private[this] lazy val anotherKeyValuePredicateFunc: UnsafeRow => Boolean =
+      stateWatermarkPredicate match {
+        case Some(JoinStateKeyWatermarkPredicate(expr, _, _)) if evictsByAnotherKey =>
+          val onValue = expr.transform { case b: BoundReference => joinKeys(b.ordinal) }
+          Predicate.create(onValue, inputAttributes).eval _
+        case _ => _ => false
       }
 
     private[this] val stateKeyWatermarkPredicateFunc = stateWatermarkPredicate match {
@@ -1154,6 +1188,9 @@ case class StreamingSymmetricHashJoinExec(
             case s: SupportsEvictByCondition =>
               s.evictByKeyCondition(stateKeyWatermarkPredicateFunc)
 
+            case s: SupportsEvictByValueScan if evictsByAnotherKey =>
+              s.evictByValueScan(anotherKeyValuePredicateFunc)
+
             case s: SupportsEvictByTimestamp =>
               s.evictByTimestamp(
                 watermarkMsToStateTimestamp(stateWatermark),
@@ -1193,6 +1230,9 @@ case class StreamingSymmetricHashJoinExec(
           joinStateManager match {
             case s: SupportsEvictByCondition =>
               s.evictAndReturnByKeyCondition(stateKeyWatermarkPredicateFunc)
+
+            case s: SupportsEvictByValueScan if evictsByAnotherKey =>
+              s.evictAndReturnByValueScan(anotherKeyValuePredicateFunc)
 
             case s: SupportsEvictByTimestamp =>
               s.evictAndReturnByTimestamp(

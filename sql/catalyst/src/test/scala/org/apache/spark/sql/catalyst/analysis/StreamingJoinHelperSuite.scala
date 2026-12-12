@@ -410,7 +410,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
     val left = Seq(leftTime, expiry, leftDate)
     val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false)
+      evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+      wholeInputFallback = false)
     // The rules that a checkpoint of an earlier version restores.
     val withoutFix = defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true)
     def eviction(
@@ -466,9 +467,11 @@ class StreamingJoinHelperSuite extends AnalysisTest {
 
   test("eviction rules from the confs") {
     val fixed = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false)
+      evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+      wholeInputFallback = false)
     val earlier = fixed.copy(evictByBoundedColumn = false, wholeInputFallback = true)
-    val legacyMode = earlier.copy(legacyMode = true)
+    // The legacy mode keeps evicting both inputs by the shared key.
+    val legacyMode = earlier.copy(legacyMode = true, evictByOppositeKey = false)
     // A restored checkpoint keeps the earlier eviction, with the whole-input fallback.
     Seq(
       (true, false) -> fixed,
@@ -490,6 +493,9 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key -> "true") {
       assert(JoinEvictionRules.fromConf(SQLConf.get) ===
         fixed.copy(seesThroughUnixTimeFunctions = false))
+    }
+    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY.key -> "true") {
+      assert(JoinEvictionRules.fromConf(SQLConf.get) === fixed.copy(evictByOppositeKey = false))
     }
   }
 
@@ -865,5 +871,29 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(cutoff(leftTime >
       plus(plus(rightTime, oneDay, Some("UTC")), oneDay, Some("America/Los_Angeles"))) ===
       Some(10000L + 2 * day - hour))
+  }
+
+  test("the equality key that evicts each input is the other input's watermarked key") {
+    val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
+    val la = AttributeReference("la", TimestampType, metadata = watermark)()
+    val lb = AttributeReference("lb", TimestampType)()
+    val ra = AttributeReference("ra", TimestampType)()
+    val rb = AttributeReference("rb", TimestampType, metadata = watermark)()
+    val rules = JoinEvictionRules.fromConf(new SQLConf)
+    def ordinal(forLeftInput: Boolean, leftKeys: Seq[Expression], rightKeys: Seq[Expression],
+        rules: JoinEvictionRules = rules): Option[Int] =
+      StreamingJoinHelper.stateKeyOrdinalForWatermark(forLeftInput, leftKeys, rightKeys, rules)
+    assert(ordinal(forLeftInput = true, Seq(la, lb), Seq(ra, rb)) === Some(1))
+    assert(ordinal(forLeftInput = false, Seq(la, lb), Seq(ra, rb)) === Some(0))
+    // Without a watermarked key of the other input, both inputs use the first watermarked key of
+    // the left input, or else of the right input.
+    assert(ordinal(forLeftInput = true, Seq(la, lb), Seq(ra, ra)) === Some(0))
+    assert(ordinal(forLeftInput = false, Seq(lb, lb), Seq(ra, rb)) === Some(1))
+    // So do the legacy mode and a checkpoint that keeps the shared key.
+    Seq(JoinEvictionRules.legacy, rules.copy(evictByOppositeKey = false)).foreach { r =>
+      Seq(true, false).foreach { forLeftInput =>
+        assert(ordinal(forLeftInput, Seq(la, lb), Seq(ra, rb), r) === Some(0))
+      }
+    }
   }
 }

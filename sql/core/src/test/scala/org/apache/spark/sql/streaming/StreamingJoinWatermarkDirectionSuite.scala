@@ -238,8 +238,10 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
   }
 
   test("a no-op cast does not move the key that the check reads") {
-    // The optimizer removes the cast, so eviction uses the key that shifts rt backward, not
-    // `lb = rt`, whichever way the condition spells it.
+    // The optimizer removes the cast, so whichever way the condition spells it, the right input's
+    // first watermarked key is `rt` of `lb = rt`, which evicts the left input. A checkpoint that
+    // keeps evicting both inputs by the first watermarked left key uses the key that shifts rt
+    // backward instead, and fails.
     Seq("CAST(lt AS TIMESTAMP) = rt - INTERVAL 10 SECONDS", "lt = rt - INTERVAL 10 SECONDS")
         .foreach { key =>
       val (leftInput, _, left, right) = watermarkedInputs()
@@ -247,7 +249,15 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       testStream(joined)(
         AddData(leftInput, (1, 5, 5)),
         StartStream(),
-        expectRejection(leftStateUnbounded, "by the equality \"(lt = "))
+        CheckNewAnswer())
+      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY.key -> "true") {
+        val (leftInput, _, left, right) = watermarkedInputs()
+        val joined = left.join(right, expr(s"lk = rk AND $key AND lb = rt"), "left_outer")
+        testStream(joined)(
+          AddData(leftInput, (1, 5, 5)),
+          StartStream(),
+          expectRejection(leftStateUnbounded, "by the equality \"(lt = "))
+      }
     }
   }
 

@@ -9049,6 +9049,11 @@
           "Its state is evicted by <column>, which the join condition bounds, not by its event time, so add a range condition that bounds the event time of that input by the other input's watermark, or a watermark in the join keys."
         ]
       },
+      "EVICTED_BY_ANOTHER_KEY" : {
+        "message" : [
+          "Its state is evicted by its join key <key>, which the other input's watermark bounds, not by its event time, so add a watermark on the other input's side of the same equality, or a range condition that bounds the event time of that input by the other input's watermark."
+        ]
+      },
       "NESTED_EVENT_TIME" : {
         "message" : [
           "Its event time is only inside a struct, array or map column, which state eviction does not use, so keep it as a top-level column of that input and bound it by a range condition on the other input's watermark, or add a watermark in the join keys."

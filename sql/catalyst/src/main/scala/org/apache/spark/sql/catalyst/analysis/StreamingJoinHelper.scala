@@ -50,6 +50,11 @@ import org.apache.spark.unsafe.types.CalendarInterval
  *                             checkpoint keeps, turns it off: such a checkpoint keeps the earlier
  *                             eviction in every batch, so that a batch that it runs again evicts
  *                             what its first attempt evicted.
+ * @param evictByOppositeKey with a watermark in the equality keys, the left input is evicted by
+ *                           the first watermarked key of the right input, see
+ *                           [[StreamingJoinHelper.stateKeyOrdinalForWatermark]].
+ *                           `spark.sql.streaming.join.legacy.evictBothInputsBySharedKey`, which a
+ *                           restored checkpoint keeps, turns it off.
  * @param inexactTermsAsExact the cutoffs count whole days and casts to numbers as exact, see
  *                            `spark.sql.streaming.join.legacy.countInexactCutoffTermsAsExact`.
  * @param seesThroughUnixTimeFunctions the cutoffs see through unix_seconds, unix_millis and
@@ -67,6 +72,7 @@ import org.apache.spark.unsafe.types.CalendarInterval
 case class JoinEvictionRules(
     legacyMode: Boolean,
     evictByBoundedColumn: Boolean,
+    evictByOppositeKey: Boolean,
     inexactTermsAsExact: Boolean,
     seesThroughUnixTimeFunctions: Boolean,
     wholeInputFallback: Boolean)
@@ -77,8 +83,8 @@ object JoinEvictionRules {
    * state format version 4 ordered it.
    */
   val legacy: JoinEvictionRules = JoinEvictionRules(legacyMode = true,
-    evictByBoundedColumn = false, inexactTermsAsExact = true, seesThroughUnixTimeFunctions = false,
-    wholeInputFallback = true)
+    evictByBoundedColumn = false, evictByOppositeKey = false, inexactTermsAsExact = true,
+    seesThroughUnixTimeFunctions = false, wholeInputFallback = true)
 
   /** The rules of a join, from the confs that the checkpoint restores. */
   def fromConf(conf: SQLConf): JoinEvictionRules = {
@@ -87,6 +93,8 @@ object JoinEvictionRules {
     JoinEvictionRules(
       legacyMode = legacyMode,
       evictByBoundedColumn = !legacyMode && !restoredEviction,
+      evictByOppositeKey = !legacyMode &&
+        !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY),
       inexactTermsAsExact =
         conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT),
       seesThroughUnixTimeFunctions =
@@ -325,15 +333,38 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    */
   def findJoinKeyOrdinalForWatermark(
       leftKeys: Seq[Expression],
-      rightKeys: Seq[Expression]): Option[Int] = {
-    leftKeys.zipWithIndex.collectFirst {
-      case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
-    } orElse {
-      rightKeys.zipWithIndex.collectFirst {
-        case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
-      }
-    }
+      rightKeys: Seq[Expression]): Option[Int] =
+    watermarkedKeyOrdinal(leftKeys).orElse(watermarkedKeyOrdinal(rightKeys))
+
+  /**
+   * The ordinal of the equality key that evicts the state of one input. A later row of the other
+   * input is late-filtered only on that input's event time, so the strongest key that can evict
+   * this input is the other input's first watermarked key. [[findJoinKeyOrdinalForWatermark]]
+   * already prefers the left keys, so it is that key for the right input, and only the left
+   * input can be evicted by another key: the right input's first watermarked key, when the right
+   * keys have one. Without `evictByOppositeKey`, as in the legacy mode and in a restored
+   * checkpoint, both inputs keep [[findJoinKeyOrdinalForWatermark]]. State format version 4
+   * orders the state of both inputs by that shared key either way, and evicts a left input whose
+   * key differs by a scan of its whole state.
+   *
+   * TODO: [SPARK-62883] A right input whose left keys carry no watermark keeps its own watermarked
+   *  key, which the left input's later rows are not late-filtered on, so the join can still lose
+   *  matches.
+   */
+  def stateKeyOrdinalForWatermark(
+      forLeftInput: Boolean,
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression],
+      rules: JoinEvictionRules): Option[Int] = {
+    val shared = findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
+    if (forLeftInput && rules.evictByOppositeKey) watermarkedKeyOrdinal(rightKeys).orElse(shared)
+    else shared
   }
+
+  private def watermarkedKeyOrdinal(keys: Seq[Expression]): Option[Int] =
+    keys.zipWithIndex.collectFirst {
+      case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
+    }
 
   /**
    * Whether `key`, the other input's side of the equality that eviction uses, is a column that
@@ -624,10 +655,10 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    *
    * @param inputAttributes the output of the input
    * @param otherInputAttributes the output of the other input
-   * @param joinKeyOrdinalForWatermark the ordinal that findJoinKeyOrdinalForWatermark returns
-   *                                   for both inputs: the equality key whose watermark, on
-   *                                   either input, evicts the state of both inputs, so this
-   *                                   input's key at that ordinal need not have a watermark
+   * @param joinKeyOrdinalForWatermark the ordinal that stateKeyOrdinalForWatermark returns for
+   *                                   this input: the equality key whose watermark, on either
+   *                                   input, evicts the state of this input, so this input's key
+   *                                   at that ordinal need not have a watermark
    */
   def stateEviction(
       inputAttributes: Seq[Attribute],

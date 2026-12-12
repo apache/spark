@@ -5008,6 +5008,24 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY =
+    buildConf("spark.sql.streaming.join.legacy.evictBothInputsBySharedKey")
+      .internal()
+      .doc("When true, a stream-stream join with a watermark in its equality keys evicts the " +
+        "state of both inputs by the same equality key, the first that carries a watermark in " +
+        "the left keys, else in the right keys, as Spark 4.4 and earlier do. When the left key " +
+        "of that equality carries the watermark and the right key does not, the left input is " +
+        "then evicted by a key that the right input's later rows are not late-filtered on, so " +
+        "the join can lose matches. When false, the left input is evicted by the first key that " +
+        "carries a watermark in the right keys, if there is one. A new checkpoint records false. " +
+        "A checkpoint written before this conf existed restores true, so that a query restarted " +
+        "from it keeps the eviction of its earlier version in every micro-batch, until the " +
+        "query starts from a new checkpoint.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val STATEFUL_OPERATOR_ALLOW_MULTIPLE =
     buildConf("spark.sql.streaming.statefulOperator.allowMultiple")
       .internal()
