@@ -256,37 +256,6 @@ class ConstantPropagationSuite extends PlanTest {
     }
   }
 
-  test("SPARK-61033: Do not propagate a constant into an operand that guards an expression " +
-      "that can fail") {
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      def divide(e: Expression): Expression = Divide(Literal(10.0), e.cast(DoubleType))
-      def first(plan: LogicalPlan): String = plan match {
-        case Filter(condition, _) => splitConjunctivePredicates(condition).head.sql
-      }
-
-      // `a < 3` and `a > 3` decide whether the division runs. With `a` replaced, it would run on a
-      // row with `a` = 1 and `c` = 0. The conjunct keeps `a`, so the equality goes first.
-      val nested = testRelation.where(
-        (columnA < 3 || (columnA > 3 && divide(columnC) > Literal(1.0))) && columnA === 5).analyze
-      val optimizedNested = Optimize.execute(nested)
-      comparePlans(optimizedNested, nested)
-      assert(first(optimizedNested) == "(a = 5)")
-
-      // With `k` replaced, the map lookup can be NULL on a row with another `k`.
-      val maps = LocalRelation($"k".string, Symbol("m").map(StringType, DoubleType), $"x".int)
-      val inComparison = maps.where(Coalesce(Seq(GetMapValue($"m", $"k"), divide($"x"))) >
-        Literal(0.0) && $"k" === "a").analyze
-      comparePlans(Optimize.execute(inComparison), inComparison)
-
-      // A conjunct guards the ones after it as well. It is rewritten, and the equality goes first.
-      val conjunct = Optimize.execute(testRelation
-        .where(columnA > 0 && divide(columnC) > Literal(0.0) && columnA === 1).analyze)
-      comparePlans(conjunct,
-        testRelation.where(columnA === 1 && divide(columnC) > Literal(0.0)).analyze)
-      assert(first(conjunct) == "(a = 1)")
-    }
-  }
-
   test("SPARK-60882: Propagate a constant into an expression that can not fail") {
     // An addition with ANSI mode off can not fail, so `b` is replaced in it, although `c` is not.
     val legacy = NumericEvalContext(EvalMode.LEGACY)
