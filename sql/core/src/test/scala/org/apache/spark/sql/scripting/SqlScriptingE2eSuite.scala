@@ -588,4 +588,83 @@ class SqlScriptingE2eSuite extends SharedSparkSession {
         |END""".stripMargin
     verifySqlScriptResult(sqlScript, Seq(Row(1)))
   }
+
+  test("SPARK-61945: a temporary view reads the session variable, not a local variable") {
+    withTempView("t", "tv", "tv2") {
+      spark.sql("CREATE TEMPORARY VIEW t AS SELECT id AS k FROM range(10)")
+      spark.sql("DECLARE OR REPLACE VARIABLE sv INT DEFAULT 5")
+      try {
+        spark.sql("CREATE TEMPORARY VIEW tv AS SELECT * FROM t WHERE k > sv")
+        verifySqlScriptResult("SELECT count(*) FROM tv", Seq(Row(4)))
+        Seq(0, 8).foreach { local =>
+          verifySqlScriptResult(
+            s"BEGIN DECLARE sv INT DEFAULT $local; SELECT count(*) FROM tv; END", Seq(Row(4)))
+        }
+        // In a nested scope, and through a view over the view created in the script.
+        verifySqlScriptResult(
+          """BEGIN
+            |  DECLARE sv INT DEFAULT 0;
+            |  lbl: BEGIN
+            |    DECLARE sv INT DEFAULT 1;
+            |    CREATE TEMPORARY VIEW tv2 AS SELECT * FROM tv;
+            |    SELECT count(*) FROM tv2;
+            |  END;
+            |END""".stripMargin,
+          Seq(Row(4)))
+        verifySqlScriptResult("SELECT count(*) FROM tv2", Seq(Row(4)))
+      } finally {
+        spark.sql("DROP TEMPORARY VARIABLE sv")
+      }
+    }
+  }
+
+  test("SPARK-61945: a temporary view created over a local variable reads the local variable") {
+    withTempView("t", "tv") {
+      spark.sql("CREATE TEMPORARY VIEW t AS SELECT id AS k FROM range(10)")
+      spark.sql("DECLARE OR REPLACE VARIABLE sv INT DEFAULT 5")
+      try {
+        Seq(
+          "CREATE TEMPORARY VIEW tv AS SELECT * FROM t WHERE k > lv",
+          "CREATE TEMPORARY VIEW tv AS SELECT * FROM t WHERE k > (SELECT max(lv) FROM t)",
+          "CREATE TEMPORARY VIEW tv AS SELECT * FROM IDENTIFIER(tbl) WHERE k > lv",
+          // The local variable hides the session variable of the same name.
+          "CREATE TEMPORARY VIEW tv AS SELECT * FROM t WHERE k > sv"
+        ).foreach { createView =>
+          verifySqlScriptResult(
+            s"""BEGIN
+               |  DECLARE lv INT DEFAULT 7;
+               |  DECLARE sv INT DEFAULT 7;
+               |  DECLARE tbl STRING DEFAULT 't';
+               |  $createView;
+               |  SELECT count(*) FROM tv;
+               |END""".stripMargin,
+            Seq(Row(2)))
+          spark.sql("DROP VIEW tv")
+        }
+
+        spark.sql("CREATE TEMPORARY VIEW tv AS SELECT * FROM t")
+        verifySqlScriptResult(
+          """BEGIN
+            |  DECLARE sv INT DEFAULT 7;
+            |  ALTER VIEW tv AS SELECT * FROM t WHERE k > sv;
+            |  SELECT count(*) FROM tv;
+            |END""".stripMargin,
+          Seq(Row(2)))
+
+        // A view over both kinds of variables reads the session variable as a session variable.
+        verifySqlScriptResult(
+          """BEGIN
+            |  DECLARE lv INT DEFAULT 7;
+            |  CREATE OR REPLACE TEMPORARY VIEW tv AS SELECT * FROM t WHERE k > sv AND k > lv;
+            |  BEGIN
+            |    DECLARE sv INT DEFAULT 8;
+            |    SELECT count(*) FROM tv;
+            |  END;
+            |END""".stripMargin,
+          Seq(Row(2)))
+      } finally {
+        spark.sql("DROP TEMPORARY VARIABLE sv")
+      }
+    }
+  }
 }

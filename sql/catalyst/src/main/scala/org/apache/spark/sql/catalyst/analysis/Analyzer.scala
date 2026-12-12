@@ -171,6 +171,9 @@ case class AnalysisContext(
     // keeps the name the error reports deterministic.
     boundTempFunctionNames: mutable.Set[String] = mutable.LinkedHashSet.empty,
     referredTempVariableNames: Seq[Seq[String]] = Seq.empty,
+    // The names among `referredTempVariableNames` that referred to local variables of a SQL script
+    // when the view was created. The others resolve only as session variables.
+    referredLocalVariableNames: Seq[Seq[String]] = Seq.empty,
     // The temporary variables that the analyzed plan does not mention: those that an IDENTIFIER
     // clause reads, which `ResolveIdentifierClause` records only in fixed-point analysis, like
     // `referredTempFunctionNames`, and those whose missing optional field (`v.missing?`) resolved
@@ -315,6 +318,7 @@ object AnalysisContext {
       referredTempViewNames = viewDesc.viewReferredTempViewNames,
       referredTempFunctionNames = mutable.Set(viewDesc.viewReferredTempFunctionNames: _*),
       referredTempVariableNames = viewDesc.viewReferredTempVariableNames,
+      referredLocalVariableNames = viewDesc.viewReferredLocalVariableNames,
       // Reset rather than share: a temporary nested view records its own IDENTIFIER-clause
       // variables in its own metadata, and a persisted one does not carry them at all, so in
       // neither case may they be attributed to the object whose creation is driving this analysis.

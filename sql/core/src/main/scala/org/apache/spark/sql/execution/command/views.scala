@@ -26,7 +26,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.{CapturesConfig, SQLConfHelper, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, GlobalTempView, LocalTempView, ResolvedIdentifier, ResolvedPersistentView, SchemaEvolution, SchemaUnsupported, ViewSchemaMode, ViewType}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, FakeLocalCatalog, GlobalTempView, LocalTempView, ResolvedIdentifier, ResolvedPersistentView, SchemaEvolution, SchemaUnsupported, VariableResolution, ViewSchemaMode, ViewType}
 import org.apache.spark.sql.catalyst.analysis.V2Reference
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, TemporaryViewRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, SubqueryExpression, VariableReference}
@@ -533,7 +533,8 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
     properties.filterNot { case (key, _) =>
       key.startsWith(VIEW_REFERRED_TEMP_VIEW_NAMES) ||
         key.startsWith(VIEW_REFERRED_TEMP_FUNCTION_NAMES) ||
-        key.startsWith(VIEW_REFERRED_TEMP_VARIABLE_NAMES)
+        key.startsWith(VIEW_REFERRED_TEMP_VARIABLE_NAMES) ||
+        key.startsWith(VIEW_REFERRED_LOCAL_VARIABLE_NAMES)
     }
   }
 
@@ -732,17 +733,51 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
   /**
    * Collect all temporary SQL variables and return the identifiers separately.
    */
-  def collectTemporaryVariables(child: LogicalPlan): Seq[Seq[String]] = {
-    def collectTempVars(child: LogicalPlan): Seq[Seq[String]] = {
+  def collectTemporaryVariables(child: LogicalPlan): Seq[Seq[String]] =
+    collectVariables(child, _ => true)
+
+  /**
+   * Collect the names of the variables in `child` that are local variables of a SQL script, and
+   * of those among `referredTempVariablesUnderIdentifier`, which `child` does not mention.
+   */
+  private def collectLocalVariables(
+      session: SparkSession,
+      child: LogicalPlan,
+      referredTempVariablesUnderIdentifier: Seq[Seq[String]]): Seq[Seq[String]] = {
+    val catalogManager = session.sessionState.catalogManager
+    val variableResolution =
+      new VariableResolution(catalogManager.tempVariableManager, catalogManager)
+    (collectVariables(child, _.catalog == FakeLocalCatalog) ++
+      referredTempVariablesUnderIdentifier.filter(
+        variableResolution.lookupVariable(_).exists(_.catalog == FakeLocalCatalog))).distinct
+  }
+
+  /**
+   * Convert the names of the referred local variables of a SQL script to `properties`. A view
+   * that refers to none has no such property.
+   */
+  private def localVariableNamesToProps(names: Seq[Seq[String]]): Map[String, String] = {
+    if (names.isEmpty) {
+      Map.empty
+    } else {
+      val json = JArray(names.map(nameParts => JArray(nameParts.map(JString).toList)).toList)
+      Map(VIEW_REFERRED_LOCAL_VARIABLE_NAMES -> compact(render(json)))
+    }
+  }
+
+  private def collectVariables(
+      child: LogicalPlan,
+      predicate: VariableReference => Boolean): Seq[Seq[String]] = {
+    def collectVars(child: LogicalPlan): Seq[Seq[String]] = {
       child.flatMap { plan =>
         plan.expressions.flatMap(_.flatMap {
-          case e: SubqueryExpression => collectTempVars(e.plan)
-          case r: VariableReference => Seq(r.originalNameParts)
+          case e: SubqueryExpression => collectVars(e.plan)
+          case r: VariableReference if predicate(r) => Seq(r.originalNameParts)
           case _ => Seq.empty
         })
       }.distinct
     }
-    collectTempVars(child)
+    collectVars(child)
   }
 
   /**
@@ -864,9 +899,11 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
     // collected during the analysis instead (see `AnalysisContext`).
     val tempVariables =
       (collectTemporaryVariables(analyzedPlan) ++ referredTempVariablesUnderIdentifier).distinct
+    val localVariables = collectLocalVariables(
+      session, analyzedPlan, referredTempVariablesUnderIdentifier)
     // TBLPROPERTIES is not allowed for temporary view, so we don't use it for
     // generating temporary view properties
-    val newProperties = generateViewProperties(
+    val newProperties = localVariableNamesToProps(localVariables) ++ generateViewProperties(
       Map.empty,
       session,
       analyzedPlan.schema.fieldNames,
