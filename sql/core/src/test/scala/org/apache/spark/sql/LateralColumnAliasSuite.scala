@@ -841,12 +841,24 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       assert(subquery.outerAttrs === SubExprUtils.getOuterReferences(subquery.plan))
       subquery.outerAttrs.map(_.asInstanceOf[Attribute].name)
     }
-    def query(item: String): String =
-      s"SELECT dept FROM (SELECT dept, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
+    // The decorrelated join of the subquery in the optimized plan of `df`.
+    def join(df: DataFrame): Join =
+      df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+    // The columns of its left input that the condition of the decorrelated join reads.
+    def joinInputs(df: DataFrame): Seq[String] = {
+      val j = join(df)
+      j.condition.get.references.filter(j.left.outputSet.contains).map(_.name).toSeq
+    }
+    def query(select: String, item: String): String =
+      s"SELECT $select FROM (SELECT dept, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
         s"FROM $testTable GROUP BY dept, dept * 10 HAVING $exists)"
-    // The nondeterministic item keeps the HAVING Filter above the Project that defines d10.
-    checkAnswer(sql(query("cnt * rand()")), Row(1) :: Row(2) :: Nil)
-    val df = sql(query("cnt > 1"))
+    // The enclosing query reads the nondeterministic item, which keeps the HAVING Filter above
+    // the Project that defines it, so the decorrelated join is above the Aggregate.
+    val nondeterministic = sql(query("dept, r >= 0", "cnt * rand()"))
+    checkAnswer(nondeterministic, Row(1, true) :: Row(2, true) :: Nil)
+    assert(outerAttrNames(nondeterministic) === Seq("dept"))
+    assert(join(nondeterministic).left.exists(_.isInstanceOf[Aggregate]))
+    val df = sql(query("dept", "cnt > 1"))
     checkAnswer(df, Row(1) :: Row(2) :: Nil)
     assert(outerAttrNames(df) === Seq("dept"))
     // The condition over cnt keeps the HAVING Filter above the Aggregate, so the decorrelated
@@ -856,20 +868,43 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       s"HAVING cnt > 100 OR $exists)")
     checkAnswer(dfOverCnt, Row(1, 2) :: Row(2, 2) :: Nil)
     assert(outerAttrNames(dfOverCnt) === Seq("dept"))
-    val join = dfOverCnt.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-    val joinInputs = join.condition.get.references.filter(join.left.outputSet.contains)
-    assert(joinInputs.map(_.name).toSeq === Seq("dept"))
-    // When the SELECT list renames dept, the Project directly under the HAVING Filter does not
-    // output dept, so the reference is pointed at d10, which the subquery then records as an
-    // outer attribute. The single-pass analyzer does not resolve the renamed form yet.
+    assert(joinInputs(dfOverCnt) === Seq("dept"))
+    // The reference also stays as written in a subquery that holds an aggregate, here in a nested
+    // scalar subquery, which the rule does not skip.
+    val nested = sql(s"SELECT dept, dept * 10 AS d10, count(*) AS cnt, cnt > 1 AS multi " +
+      s"FROM $testTable GROUP BY dept, dept * 10 HAVING EXISTS (SELECT 1 FROM " +
+      s"VALUES (10, 1), (20, 2) AS s(x, y) WHERE s.x = $testTable.dept * 10 AND " +
+      "s.y < (SELECT max(u.z) FROM VALUES (5) AS u(z)))")
+    checkAnswer(nested, Row(1, 10, 2, true) :: Row(2, 20, 2, true) :: Nil)
+    assert(outerAttrNames(nested) === Seq("dept"))
+    // A grouping expression over a column that the Projects do not carry, as with GROUP BY
+    // dept * 10 alone, is pointed at the output that carries it, d10. The single-pass analyzer
+    // does not resolve this form.
     withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
-      def renamed(item: String): String =
-        s"SELECT d FROM (SELECT dept AS d, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
-          s"FROM $testTable GROUP BY dept, dept * 10 HAVING $exists)"
-      checkAnswer(sql(renamed("cnt * rand()")), Row(1) :: Row(2) :: Nil)
-      val renamedDf = sql(renamed("cnt > 1"))
+      val overUncarried = sql(s"SELECT cnt FROM (SELECT dept * 10 AS d10, count(*) AS cnt, " +
+        s"cnt > 1 AS multi FROM $testTable GROUP BY dept * 10 HAVING cnt > 100 OR $exists)")
+      checkAnswer(overUncarried, Row(2) :: Row(2) :: Nil)
+      assert(outerAttrNames(overUncarried) === Seq("d10"))
+    }
+    // When the SELECT list renames dept, the Project directly under the HAVING Filter does not
+    // output dept, so the reference to dept is pointed at the renamed column d, which the subquery
+    // then records as an outer attribute, and the decorrelated join still computes `dept * 10`
+    // instead of reading d10. The single-pass analyzer does not resolve the renamed form yet.
+    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      def renamed(select: String, item: String, having: String): String =
+        s"SELECT $select FROM (SELECT dept AS d, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
+          s"FROM $testTable GROUP BY dept, dept * 10 HAVING $having)"
+      val renamedNondeterministic = sql(renamed("d, r >= 0", "cnt * rand()", exists))
+      checkAnswer(renamedNondeterministic, Row(1, true) :: Row(2, true) :: Nil)
+      assert(outerAttrNames(renamedNondeterministic) === Seq("d"))
+      assert(join(renamedNondeterministic).left.exists(_.isInstanceOf[Aggregate]))
+      val renamedDf = sql(renamed("d", "cnt > 1", exists))
       checkAnswer(renamedDf, Row(1) :: Row(2) :: Nil)
-      assert(outerAttrNames(renamedDf) === Seq("d10"))
+      assert(outerAttrNames(renamedDf) === Seq("d"))
+      val renamedOverCnt = sql(renamed("d", "cnt > 1", s"cnt > 100 OR $exists"))
+      checkAnswer(renamedOverCnt, Row(1) :: Row(2) :: Nil)
+      assert(outerAttrNames(renamedOverCnt) === Seq("d"))
+      assert(joinInputs(renamedOverCnt) === Seq("dept"))
     }
   }
 
