@@ -303,14 +303,13 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             // A row can pass late-input filtering but already be eligible for eviction in this
             // batch: when the previous join-derived cutoff is ahead of the late-input watermark, a
             // new row can fall at or below that cutoff. So the V4 scan must start at or below the
-            // late-input watermark. Late-input filtering bounds only the event time, so a cutoff
-            // on another column always scans from the beginning. The caller gives a late-input
+            // late-input watermark. Late-input filtering bounds only the event time. A cutoff on
+            // another column, or on a cast, needs no start: the input is then evicted by a scan
+            // of its whole state, see SupportsEvictByValueScan. The caller gives a late-input
             // watermark only after the first micro-batch of a run, whose scan starts at the
             // beginning (SPARK-62038), and that watermark is the previous micro-batch's eviction
             // watermark in this run. That micro-batch evicted the event time up to its cutoff at
             // it, so the scan starts there, capped at the late-input watermark.
-            // An input evicted by a column other than its event time, or by a cast, gets no scan
-            // start: state format 4 evicts it by a scan of its whole state in every micro-batch.
             val prevStateValueWatermark = eventTimeWatermarkForLateEvents.filter { _ =>
               cast.isEmpty && eventTime.exists(_.semanticEquals(column))
             }.flatMap { lateWatermark =>
