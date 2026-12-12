@@ -21,7 +21,7 @@ import org.apache.spark.{SparkConf, SparkThrowable}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row, SparkSession, SQLContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BoundReference, EqualTo, Expression, GenericInternalRow, IsNotNull, Literal}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BoundReference, EqualTo, Expression, GenericInternalRow, InferredFilter, IsNotNull, Literal}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharCodegenUtils, CharVarcharUtils, GenericArrayData}
@@ -1921,11 +1921,17 @@ class CharVarcharInferredFilterTableProvider extends SimpleTableProvider {
   override def getTable(options: CaseInsensitiveStringMap): Table = new CharVarcharColumnarTable {
     override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
       new ScanBuilder with SupportsPushDownCatalystFilters {
-        override def pushFilters(filters: Seq[Expression]): Seq[Expression] = filters
+        private var originalFilters = Seq.empty[Expression]
 
-        override def inferredFilters: Seq[Expression] = Seq(
+        override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
+          originalFilters = filters
+          filters
+        }
+
+        override def inferredFilters: Seq[InferredFilter] = Seq(
           IsNotNull(AttributeReference("id", IntegerType)()),
           IsNotNull(AttributeReference("c", StringType)()))
+          .map(InferredFilter(_, originalFilters))
 
         override def pushedFilters: Array[Predicate] = Array.empty
 

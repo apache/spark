@@ -23,7 +23,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, CreateNamedStruct, Expression, ExpressionSet, ExprId, GetStructField, GreaterThan, If, LessThan, Literal, Or, ScalarSubquery, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, CreateNamedStruct, Expression, ExpressionSet, ExprId, GetStructField, GreaterThan, If, InferredFilter, LessThan, Literal, Or, ScalarSubquery, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -2640,7 +2640,7 @@ class MergeSubplansSuite extends PlanTest {
     // The deferred rebuild can offer the same predicate as both strict and best-effort pruning.
     assert(ExpressionSet(scan.pushedFilters) == ExpressionSet(Seq(id > 0)))
     assert(scan.inferredFilters.size == 1 &&
-      scan.inferredFilters.head.semanticEquals(value < 0))
+      scan.inferredFilters.head.child.semanticEquals(value < 0))
     assert(scan.scan.asInstanceOf[TestInferredFilterScan].estimateInferred == estimateInferred)
     assert(optimized.resolved)
     assert(optimized.collectWithSubqueries {
@@ -2675,7 +2675,7 @@ class MergeSubplansSuite extends PlanTest {
         val scan = scans.head
         val value = scan.output.find(_.name == "value").get
         assert(scan.inferredFilters.size == 1 &&
-          scan.inferredFilters.head.semanticEquals(value < 0))
+          scan.inferredFilters.head.child.semanticEquals(value < 0))
         val propagated = optimized.collectWithSubqueries {
           case project: Project => project.projectList.collect {
             case alias: Alias if alias.name.startsWith("propagatedFilter_") => alias.child
@@ -3889,9 +3889,10 @@ private class TestInferredFilterTable(estimateInferred: Boolean)
 
       override def pushedFilters: Array[Predicate] = Array.empty
 
-      override def inferredFilters: Seq[Expression] = fullyPushed.collect {
-        case GreaterThan(_: AttributeReference, Literal(n: Int, _)) =>
-          LessThan(AttributeReference("value", IntegerType)(), Literal(-n))
+      override def inferredFilters: Seq[InferredFilter] = fullyPushed.collect {
+        case original @ GreaterThan(_: AttributeReference, Literal(n: Int, _)) =>
+          InferredFilter(LessThan(AttributeReference("value", IntegerType)(), Literal(-n)),
+            Seq(original))
       }
 
       override def build(): Scan = TestInferredFilterScan(requiredSchema, estimateInferred)

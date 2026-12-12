@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.internal.connector
 
-import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.{Expression, InferredFilter}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.ScanBuilder
 
@@ -41,16 +41,20 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    * `SupportsPushDownFilters` or `SupportsPushDownV2Filters`, Spark uses that API instead and does
    * not collect inferred filters through this interface.
    *
-   * Each inferred filter must be implied by those query filters and evaluate to SQL `true`
+   * Each inferred filter must identify the nonempty set of query filters in `originalFilters`
+   * whose conjunction implies its `child`. These must be filters passed to [[pushFilters]].
+   * The inferred predicate must evaluate to SQL `true`
    * (never `false` or `null`) for every row returned by the scan.
    *
    * When `SupportsReportStatistics.reflectsFullyPushedDownFilters` returns `false`, Spark adds
    * inferred predicates as logical filters for statistics adjustment by default. Scans can opt
    * into separate estimation with `SupportsReportStatistics.useInferredFilterEstimation`. For
-   * those scans, inferred filters remain metadata and are not evaluated by Spark. With CBO
-   * enabled, Spark estimates the original and inferred groups against the same scan statistics
-   * and takes the smaller estimate. Columns are not retained solely for statistics adjustment,
-   * and filters that reference pruned columns are dropped.
+   * those scans, inferred filters remain metadata. With CBO enabled, Spark compares each connected
+   * group of original and inferred predicates and combines the smaller estimates with unrelated
+   * filters. Spark attempts to remove inferred predicates from physical filters, including when
+   * the scan does not opt into separate estimation. Removal is best effort: predicates propagated
+   * into other operators may still be evaluated by Spark. Columns are not retained solely for
+   * stats adjustment, and filters that reference pruned columns are dropped.
    *
    * Spark discards inferred filters if a join, aggregate, or variant extraction replaces the scan
    * output.
@@ -68,7 +72,7 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    * Sources must not report ordinal-based field accessors such as `GetStructField` or
    * `GetArrayStructFields`; Spark resolves the dotted names against the relation's schema.
    */
-  def inferredFilters: Seq[Expression] = Nil
+  def inferredFilters: Seq[InferredFilter] = Nil
 
   /**
    * Returns the data filters that are pushed to the data source via
