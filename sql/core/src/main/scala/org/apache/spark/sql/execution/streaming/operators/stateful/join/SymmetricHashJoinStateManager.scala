@@ -177,6 +177,25 @@ trait SupportsEvictByCondition { self: SymmetricHashJoinStateManager =>
 }
 
 /**
+ * This trait is for state manager implementations that order the state by a timestamp but can
+ * also evict it by a predicate on a value column that does not give that timestamp, by scanning
+ * the whole state.
+ */
+trait SupportsEvictByValueScan { self: SymmetricHashJoinStateManager =>
+  import SymmetricHashJoinStateManager._
+
+  /** Evict the values that `removalCondition` holds for. Returns the number of values evicted. */
+  def evictByValueScan(removalCondition: UnsafeRow => Boolean): Long
+
+  /**
+   * Evict the values that `removalCondition` holds for, and return them.
+   *
+   * It is caller's responsibility to consume the whole iterator.
+   */
+  def evictAndReturnByValueScan(removalCondition: UnsafeRow => Boolean): Iterator[KeyToValuePair]
+}
+
+/**
  * This trait is for state manager implementations that support eviction by timestamp. This is for
  * the state manager implementations which maintain the state with event time and can efficiently
  * scan the keys with event time smaller than the given timestamp for eviction.
@@ -243,7 +262,8 @@ class SymmetricHashJoinStateManagerV4(
     joinStoreGenerator: JoinStateManagerStoreGenerator,
     joinKeyOrdinalForWatermark: Option[Int] = None,
     readOnly: Boolean = false)
-  extends SymmetricHashJoinStateManager with SupportsEvictByTimestamp with Logging {
+  extends SymmetricHashJoinStateManager with SupportsEvictByTimestamp
+  with SupportsEvictByValueScan with Logging {
 
   // TODO: [SPARK-55729] Once the new state manager is integrated to stream-stream join operator,
   //  we should support state data source to understand the state for state format version v4.
@@ -662,6 +682,44 @@ class SymmetricHashJoinStateManagerV4(
       values.map { value =>
         reusableKeyToValuePair.withNew(key, value)
       }
+    }
+  }
+
+  /**
+   * Evicts the values that `removalCondition` holds for, by a scan of the whole primary store. It
+   * first reads the store to find the (key, timestamp) entries with such a value, then rewrites
+   * each of them: the evicted values go, the other values stay with their matched flags, and the
+   * index keeps one entry for each value left, as it counts the values of an entry. Returns the
+   * evicted values.
+   */
+  private def evictEntriesByValueScan(
+      removalCondition: UnsafeRow => Boolean): Iterator[(UnsafeRow, ValueAndMatchPair)] = {
+    val entries = scala.collection.mutable.LinkedHashSet[(UnsafeRow, Long)]()
+    keyWithTsToValues.iterator().foreach { kv =>
+      if (removalCondition(kv.value)) entries += ((kv.key.copy(), kv.timestamp))
+    }
+    entries.iterator.flatMap { case (key, timestamp) =>
+      val values = keyWithTsToValues.get(key, timestamp)
+        .map(v => ValueAndMatchPair(v.value.copy(), v.matched)).toSeq
+      val (evicted, kept) = values.partition(v => removalCondition(v.value))
+      keyWithTsToValues.remove(key, timestamp)
+      if (hasEventTime) tsWithKey.remove(key, timestamp)
+      if (kept.nonEmpty) {
+        keyWithTsToValues.put(key, timestamp, kept.map(v => (v.value, v.matched)))
+        if (hasEventTime) kept.foreach(_ => tsWithKey.add(timestamp, key))
+      }
+      evicted.iterator.map(key -> _)
+    }
+  }
+
+  override def evictByValueScan(removalCondition: UnsafeRow => Boolean): Long =
+    evictEntriesByValueScan(removalCondition).size.toLong
+
+  override def evictAndReturnByValueScan(
+      removalCondition: UnsafeRow => Boolean): Iterator[KeyToValuePair] = {
+    val reusableKeyToValuePair = KeyToValuePair()
+    evictEntriesByValueScan(removalCondition).map { case (key, value) =>
+      reusableKeyToValuePair.withNew(key, value)
     }
   }
 
