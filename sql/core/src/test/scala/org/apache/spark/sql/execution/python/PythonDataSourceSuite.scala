@@ -28,7 +28,7 @@ import org.apache.spark.sql.connector.write.RequiresDistributionAndOrdering
 import org.apache.spark.sql.execution.{FilterExec, LimitExec, QueryExecution, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.DataSourceManager
-import org.apache.spark.sql.execution.datasources.v2.{AppendDataExec, BatchScanExec, DataSourceV2ScanRelation}
+import org.apache.spark.sql.execution.datasources.v2.{AppendDataExec, BatchScanExec, DataSourceV2ScanRelation, PackScanPartitionsExec}
 import org.apache.spark.sql.execution.datasources.v2.python.PythonScan
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -52,6 +52,8 @@ abstract class PythonDataSourceSuiteBase
       |        yield (2, partition.value)
       |""".stripMargin
   protected val staticSourceName = "custom_source"
+  // A static data source that implements `lookupReader()` but not `reader()`.
+  protected val staticLookupOnlySourceName = "custom_lookup_only_source"
   protected var tempDir: File = _
 
   override def beforeAll(): Unit = {
@@ -81,6 +83,24 @@ abstract class PythonDataSourceSuiteBase
     assert(packageDir.mkdir())
     Utils.tryWithResource(
       new FileWriter(new File(packageDir, "__init__.py")))(_.write(dataSourceScript))
+    val lookupOnlyPackageDir = new File(tempDir, "pyspark_mylookuponlysource")
+    assert(lookupOnlyPackageDir.mkdir())
+    Utils.tryWithResource(new FileWriter(new File(lookupOnlyPackageDir, "__init__.py")))(
+      _.write(
+        s"""
+           |from pyspark.sql.datasource import DataSource
+           |
+           |class DefaultSource(DataSource):
+           |    def schema(self) -> str:
+           |        return "id BIGINT"
+           |
+           |    def lookupReader(self, schema):
+           |        raise NotImplementedError
+           |
+           |    @classmethod
+           |    def name(cls):
+           |        return "$staticLookupOnlySourceName"
+           |""".stripMargin))
     // So Spark Session initialization can lookup this temporary directory.
     DataSourceManager.dataSourceBuilders = None
     PythonUtils.additionalTestingPath = Some(tempDir.toString)
@@ -173,6 +193,36 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
       case _ => fail(s"Plan did not match the expected pattern. Actual plan:\n$plan")
     }
     checkAnswer(df, Seq(Row(0, 0), Row(0, 1), Row(1, 0), Row(1, 1), Row(2, 0), Row(2, 1)))
+  }
+
+  test("SPARK-60265: scan partition packing groups Python data source partitions by count") {
+    assume(shouldTestPandasUDFs)
+    val dataSourceScript =
+      s"""
+        |from pyspark.sql.datasource import DataSource
+        |$simpleDataSourceReaderScript
+        |
+        |class $dataSourceName(DataSource):
+        |    def reader(self, schema):
+        |        return SimpleDataSourceReader()
+        |""".stripMargin
+    spark.dataSource.registerPython(dataSourceName, createUserDefinedPythonDataSource(
+      name = dataSourceName, pythonScript = dataSourceScript))
+    // Python partitions report no size, so packing groups them only under the count cap.
+    Seq(None -> 2, Some(1) -> 1).foreach { case (maxPartitionNum, numPartitions) =>
+      val conf = Seq(SQLConf.V2_SCAN_PARTITION_PACKING_ENABLED.key -> "true") ++
+        maxPartitionNum.map(SQLConf.V2_SCAN_PARTITION_PACKING_MAX_PARTITION_NUM.key -> _.toString)
+      withSQLConf(conf: _*) {
+        val df = spark.read.format(dataSourceName).schema("id INT, partition INT").load()
+          .repartition(2)
+        val node = collectFirst(df.queryExecution.executedPlan) {
+          case p: PackScanPartitionsExec => p
+        }.get
+        assert(collectFirst(node) { case s: BatchScanExec => s.scan }.get.isInstanceOf[PythonScan])
+        assert(node.execute().getNumPartitions == numPartitions)
+        checkAnswer(df, Seq(Row(0, 0), Row(0, 1), Row(1, 0), Row(1, 1), Row(2, 0), Row(2, 1)))
+      }
+    }
   }
 
   test("simple data source with string schema") {
@@ -905,6 +955,46 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
     checkAnswer(df, Seq(Row(0, 1), Row(1, 2), Row(2, 3), Row(3, 4)))
   }
 
+  test("SPARK-62713: Python metrics should not accumulate across tasks and queries") {
+    assume(shouldTestPandasUDFs)
+    val dataSourceScript =
+      s"""
+         |from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
+         |class SimpleDataSourceReader(DataSourceReader):
+         |    def partitions(self):
+         |        return [InputPartition(i) for i in range(3)]
+         |
+         |    def read(self, partition):
+         |        yield (partition.value, )
+         |
+         |class $dataSourceName(DataSource):
+         |    def schema(self) -> str:
+         |        return "id INT"
+         |
+         |    def reader(self, schema):
+         |        return SimpleDataSourceReader()
+         |""".stripMargin
+    val dataSource = createUserDefinedPythonDataSource(dataSourceName, dataSourceScript)
+    spark.dataSource.registerPython(dataSourceName, dataSource)
+
+    // Reads the data source and returns the sizes that the UI shows for its Python metrics.
+    def readAndGetPythonMetrics(): Seq[String] = {
+      val df = spark.read.format(dataSourceName).load()
+      val execId = runAndWaitForExecution(df.collect())
+      val scan = df.queryExecution.executedPlan.collectFirst { case p: BatchScanExec => p }.get
+      val metrics = spark.sharedState.statusStore.executionMetrics(execId)
+      Seq("pythonDataSent", "pythonDataReceived").flatMap { name =>
+        """[\d.]+ \w*B""".r.findAllIn(metrics(scan.metrics(name).id))
+      }
+    }
+
+    // Each task sends and receives the same data in both reads, so both should show the same.
+    val first = readAndGetPythonMetrics()
+    val second = readAndGetPythonMetrics()
+    assert(first.nonEmpty && !first.contains("0.0 B"))
+    assert(second === first)
+  }
+
   test("SPARK-46424: Support Python metrics") {
     assume(shouldTestPandasUDFs)
     val dataSourceScript =
@@ -946,6 +1036,46 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
     assert(metrics(pythonDataSent.id).asInstanceOf[String].endsWith("B"))
     assert(metrics.contains(pythonDataReceived.id))
     assert(metrics(pythonDataReceived.id).asInstanceOf[String].endsWith("B"))
+  }
+
+  test("SPARK-62710: Python metrics of multiple tasks should not say driver") {
+    assume(shouldTestPandasUDFs)
+    val dataSourceScript =
+      s"""
+         |from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
+         |class SimpleDataSourceReader(DataSourceReader):
+         |    def partitions(self):
+         |        return [InputPartition(i) for i in range(3)]
+         |
+         |    def read(self, partition):
+         |        yield (partition.value, )
+         |
+         |class $dataSourceName(DataSource):
+         |    def schema(self) -> str:
+         |        return "id INT"
+         |
+         |    def reader(self, schema):
+         |        return SimpleDataSourceReader()
+         |""".stripMargin
+    val dataSource = createUserDefinedPythonDataSource(dataSourceName, dataSourceScript)
+    spark.dataSource.registerPython(dataSourceName, dataSource)
+    val df = spark.read.format(dataSourceName).load()
+
+    val statusStore = spark.sharedState.statusStore
+    val execId = runAndWaitForExecution(df.collect())
+
+    val scan = df.queryExecution.executedPlan.collectFirst {
+      case p: BatchScanExec => p
+    }
+    assert(scan.isDefined)
+
+    val metrics = statusStore.executionMetrics(execId)
+    val size = """[\d.]+ \w*B"""
+    Seq("pythonDataSent", "pythonDataReceived").foreach { name =>
+      val value = metrics(scan.get.metrics(name).id)
+      assert(value.matches(s"total \\(min, med, max \\(stageId: taskId\\)\\)\n" +
+        s"$size \\($size, $size, $size \\(stage \\d+\\.\\d+: task \\d+\\)\\)"), value)
+    }
   }
 
   test("simple data source write") {

@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import javax.annotation.concurrent.NotThreadSafe
 
 import scala.concurrent.duration.DurationInt
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 import io.netty.buffer.{ByteBuf, ByteBufOutputStream, CompositeByteBuf, Unpooled}
@@ -40,8 +41,9 @@ import org.apache.spark.internal.config.Network.RPC_IO_THREADS
 import org.apache.spark.memory.{MemoryConsumer, MemoryMode}
 import org.apache.spark.network.TransportContext
 import org.apache.spark.network.client.TransportClient
+import org.apache.spark.network.crypto.AuthServerBootstrap
 import org.apache.spark.network.netty.SparkTransportConf
-import org.apache.spark.network.server.TransportServer
+import org.apache.spark.network.server.{TransportServer, TransportServerBootstrap}
 import org.apache.spark.network.shuffle.streaming.{DataMessage, ShuffleChecksum, StreamingShuffleMessage, StreamingShuffleMessageType, TerminationControlMessage}
 import org.apache.spark.scheduler.MapStatus
 import org.apache.spark.serializer.{JavaSerializerInstance, SerializationStream}
@@ -115,7 +117,7 @@ class StreamingShuffleWriter[K, V](
         context,
         errorNotifier))
 
-  private[streaming] val server: TransportServer = startShuffleServer()
+  private[streaming] val (serverContext, server) = startShuffleServer()
 
   private val memoryConsumer = new MemoryConsumer(
     context.taskMemoryManager(), BUFFER_SIZE.longValue(), MemoryMode.OFF_HEAP) {
@@ -146,21 +148,28 @@ class StreamingShuffleWriter[K, V](
     cleanupResources()
   }
 
-  private def startShuffleServer(): TransportServer = {
+  private def startShuffleServer(): (TransportContext, TransportServer) = {
     val role = conf.get(EXECUTOR_ID).map { id =>
       if (SparkContext.isDriver(id)) "driver" else "executor"
     }
 
+    val securityManager = SparkEnv.get.securityManager
     val serverConf = SparkTransportConf.fromSparkConf(
       conf,
       s"streaming-shuffle-writer-${streamingShuffleHandle.shuffleId}-${shuffleWriterId}",
       conf.get(RPC_IO_THREADS).getOrElse(0), // zero will use default number of cores
-      role)
+      role,
+      Some(securityManager.getRpcSSLOptions()))
     val serverContext = new TransportContext(serverConf, transportServerHandler)
     logInfo(log"Creating shuffle server for shuffle writer" +
       log" ${MDC(LogKeys.SHUFFLE_WRITER_ID, shuffleWriterId)}" +
       log" for shuffle ${MDC(LogKeys.SHUFFLE_ID, streamingShuffleHandle.shuffleId)}")
-    val server = serverContext.createServer()
+    val bootstraps: Seq[TransportServerBootstrap] = if (securityManager.isAuthenticationEnabled()) {
+      Seq(new AuthServerBootstrap(serverConf, securityManager))
+    } else {
+      Nil
+    }
+    val server = serverContext.createServer(bootstraps.asJava)
     val hostname = if (SparkEnv.get.rpcEnv.address != null) {
       // used and not null when running in an actual cluster but may be null for running tests
       SparkEnv.get.rpcEnv.address.host
@@ -178,7 +187,7 @@ class StreamingShuffleWriter[K, V](
     logInfo(log"Created shuffle server for writer ${MDC(LogKeys.SHUFFLE_WRITER_ID,
       shuffleWriterId)} at ${MDC(LogKeys.TASK_LOCATION, taskLocation)}" +
       log" for shuffle ${MDC(LogKeys.SHUFFLE_ID, streamingShuffleHandle.shuffleId)}")
-    server
+    (serverContext, server)
   }
 
   /** A buffer with metadata. Not thread safe: only supports single-threaded access. */
@@ -408,6 +417,9 @@ class StreamingShuffleWriter[K, V](
     }
     Utils.tryLogNonFatalError {
       server.close()
+    }
+    Utils.tryLogNonFatalError {
+      serverContext.close()
     }
     Utils.tryLogNonFatalError {
       val list = new java.util.ArrayList[ByteBuf]()

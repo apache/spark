@@ -32,6 +32,7 @@ import org.apache.spark.scheduler._
 import org.apache.spark.sql.connector.metric.CustomMetric
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.SQLExecution
+import org.apache.spark.sql.execution.datasources.v2.python.PythonCustomMetric
 import org.apache.spark.sql.execution.metric._
 import org.apache.spark.sql.internal.StaticSQLConf._
 import org.apache.spark.status.{ElementTrackingStore, KVUtils, LiveEntity}
@@ -121,7 +122,7 @@ class SQLAppStatusListener(
 
     exec.jobs = exec.jobs + (jobId -> JobExecutionStatus.RUNNING)
     exec.stages ++= event.stageIds.toSet
-    update(exec, force = true)
+    update(exec, force = live)
   }
 
   override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit = {
@@ -216,8 +217,10 @@ class SQLAppStatusListener(
           // Try to initiate custom metric object
           try {
             val metric = Utils.loadExtensions(classOf[CustomMetric], Seq(className), conf).head
-            val method =
-              (metrics: Array[Long], _: Array[Long]) => metric.aggregateTaskMetrics(metrics)
+            val method: (Array[Long], Array[Long]) => String = metric match {
+              case _: PythonCustomMetric => MetricUtils.stringValue(MetricUtils.SIZE_METRIC, _, _)
+              case _ => (metrics, _) => metric.aggregateTaskMetrics(metrics)
+            }
             metricAggregationMap.put(className, method)
             method
           } catch {

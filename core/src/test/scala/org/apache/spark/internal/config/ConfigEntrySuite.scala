@@ -491,4 +491,35 @@ class ConfigEntrySuite extends SparkFunSuite {
         "confOptions" -> DBBackend.values.mkString(", "))
     )
   }
+
+  test("SPARK-62727: the value errors of a fallback conf name its key") {
+    val conf = new SparkConf()
+    val parentConf = ConfigBuilder(testKey("fallbackErrorParent"))
+      .intConf
+      .checkValue(_ >= 0, "value must be non-negative")
+      .createWithDefault(1)
+    val confWithFallback = ConfigBuilder(testKey("fallbackError")).fallbackConf(parentConf)
+
+    conf.set(confWithFallback.key, "abc")
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        conf.get(confWithFallback)
+      },
+      condition = "INVALID_CONF_VALUE.TYPE_MISMATCH",
+      parameters = Map(
+        "confName" -> confWithFallback.key,
+        "confValue" -> "abc",
+        "confType" -> "int"))
+
+    conf.set(confWithFallback.key, "-1")
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        conf.get(confWithFallback)
+      },
+      condition = "INVALID_CONF_VALUE.REQUIREMENT",
+      parameters = Map(
+        "confName" -> confWithFallback.key,
+        "confValue" -> "-1",
+        "confRequirement" -> "value must be non-negative"))
+  }
 }

@@ -20,11 +20,12 @@ package org.apache.spark.sql.hive.execution
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.{Row, SaveMode, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.plans.logical.{CTEInChildren, CTERelationDef, LogicalPlan, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, LogicalPlan, WithCTE}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.command.{DataWritingCommand, LeafRunnableCommand}
+import org.apache.spark.sql.execution.command.{DataWritingCommand, V1CreateTableAsSelectCommand}
 import org.apache.spark.sql.hive.HiveExternalCatalog
 import org.apache.spark.sql.hive.execution.InsertIntoHiveTable.BY_CTAS
 
@@ -40,11 +41,10 @@ case class CreateHiveTableAsSelectCommand(
     query: LogicalPlan,
     outputColumnNames: Seq[String],
     mode: SaveMode)
-  extends LeafRunnableCommand with CTEInChildren with V1WritesHiveUtils {
+  extends V1CreateTableAsSelectCommand with V1WritesHiveUtils {
   assert(query.resolved)
-  override def innerChildren: Seq[LogicalPlan] = query :: Nil
-
-  protected val tableIdentifier = tableDesc.identifier
+  override val tableIdentifier: TableIdentifier = tableDesc.identifier
+  override def useNullableQuerySchema: Boolean = false
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     val catalog = sparkSession.sessionState.catalog

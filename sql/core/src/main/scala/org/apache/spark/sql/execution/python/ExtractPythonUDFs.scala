@@ -296,6 +296,11 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
       case p: BatchEvalPython => p
       case p: ArrowEvalPython => p
 
+      // A DELETE that is not rewritten as a row-level operation does not read its table: the
+      // planner expects the table as its child, and translates the condition into filters for the
+      // data source or rejects the DELETE. A Python UDF left in the condition cannot be translated.
+      case d: DeleteFromTable => d
+
       case plan: LogicalPlan => extract(plan)
     }
   }
@@ -369,6 +374,7 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
                  | PythonEvalType.SQL_SCALAR_PANDAS_ITER_UDF
                  | PythonEvalType.SQL_ARROW_BATCHED_UDF
                  | PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF
+                 | PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF
                  | PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF
                  | PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF
                  | PythonEvalType.SQL_SCALAR_ARROW_ELEMENTWISE_UDF

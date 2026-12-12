@@ -883,7 +883,7 @@
       <dependency>
         <groupId>com.github.luben</groupId>
         <artifactId>zstd-jni</artifactId>
-        <version>1.5.7-23</version>
+        <version>1.6.0-1</version>
       </dependency>
       <dependency>
         <groupId>com.clearspring.analytics</groupId>
@@ -2612,6 +2612,10 @@
             <groupId>io.netty</groupId>
             <artifactId>netty-common</artifactId>
           </exclusion>
+          <exclusion>
+            <groupId>com.github.luben</groupId>
+            <artifactId>zstd-jni</artifactId>
+          </exclusion>
         </exclusions>
       </dependency>
       <dependency>
@@ -3303,10 +3307,6 @@
         </configuration>
         <dependencies>
           <dependency>
-            <!--
-              If you are changing the dependency setting for checkstyle plugin,
-              please check project/plugins.sbt too.
-            -->
             <groupId>com.puppycrawl.tools</groupId>
             <artifactId>checkstyle</artifactId>
             <version>14.4.0</version>
@@ -3679,9 +3679,6 @@
     </profile>
     <profile>
       <id>parquet-provided</id>
-    </profile>
-    <profile>
-      <id>sparkr</id>
     </profile>
     <profile>
       <id>jjwt-provided</id>

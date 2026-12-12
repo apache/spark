@@ -735,11 +735,12 @@ class QueryCompilationErrorsSuite
         sql("SELECT CAST(1)")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`cast`",
         "expectedNum" -> "0",
         "actualNum" -> "1",
-        "docroot" -> SPARK_DOC_ROOT),
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot),
       context = ExpectedContext("", "", 7, 13, "CAST(1)")
     )
   }
@@ -1170,6 +1171,22 @@ class QueryCompilationErrorsSuite
       },
       condition = "PARTITION_LOCATION_URI_NOT_SPECIFIED",
       parameters = Map("specString" -> "a=1, b=2")
+    )
+  }
+
+  test("TABLE_DATABASE_NOT_SPECIFIED: table does not specify database") {
+    val identifier = TableIdentifier("t", None)
+    val table = CatalogTable(
+      identifier = identifier,
+      tableType = CatalogTableType.MANAGED,
+      storage = CatalogStorageFormat.empty,
+      schema = new StructType())
+    checkError(
+      exception = intercept[AnalysisException] {
+        table.database
+      },
+      condition = "TABLE_DATABASE_NOT_SPECIFIED",
+      parameters = Map("identifier" -> identifier.toString)
     )
   }
 
