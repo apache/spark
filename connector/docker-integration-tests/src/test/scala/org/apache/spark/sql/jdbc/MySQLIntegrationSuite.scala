@@ -329,6 +329,19 @@ class MySQLIntegrationSuite extends SharedJDBCIntegrationSuite {
     checkAnswer(answer, expected)
   }
 
+  test("Timestamps keep their fractional seconds through a MySQL write and read") {
+    val expected = sql("select timestamp'2024-01-02 03:04:05.7' as ts, " +
+      "timestamp_ntz'2024-01-02 03:04:05.123456' as ntz")
+    expected.write.format("jdbc")
+      .option("url", jdbcUrl)
+      .option("dbtable", "TBL_TIMESTAMP_FSP")
+      .save()
+
+    val answer = spark.read
+      .option("preferTimestampNTZ", true).jdbc(jdbcUrl, "TBL_TIMESTAMP_FSP", new Properties)
+    checkAnswer(answer, expected)
+  }
+
   test("SPARK-47522: Read MySQL FLOAT as FloatType to keep consistent with the write side") {
     val df = spark.read.jdbc(jdbcUrl, "floats", new Properties)
     checkAnswer(df, Row(1.23f, 4.56f, 7.89d, 1.23d, 4.56d, 7.89d))
