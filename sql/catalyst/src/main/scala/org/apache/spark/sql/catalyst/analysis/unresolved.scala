@@ -162,6 +162,9 @@ case class UnresolvedRelation(
 
   override def name: String = tableName
 
+  /** Whether this relation is the target of a write, i.e. it requires write privileges. */
+  def isWriteTarget: Boolean = options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
+
   def requireWritePrivileges(privileges: Set[TableWritePrivilege]): UnresolvedRelation = {
     if (privileges.nonEmpty) {
       val newOptions = new java.util.HashMap[String, String]
@@ -846,8 +849,21 @@ case class UnresolvedStarExceptOrReplace(
                   col.toAttribute -> nestedExcept.tail
               }.get
           }
-          Alias(CreateStruct(
-            filterColumns(extractedFields.toImmutableArraySeq, newExcepts)), col.name)()
+          val newFields = filterColumns(extractedFields.toImmutableArraySeq, newExcepts)
+          val newStruct = CreateStruct(newFields)
+          // Dropping a nested field must not change the nullness of the enclosing struct.
+          // CreateStruct is never nullable, so a NULL struct would otherwise be rebuilt as a
+          // non-NULL struct whose remaining fields are NULL. Guard it the same way UpdateFields
+          // does for DropField. Excluding every field is the exception: the result is an empty
+          // struct, which carries nothing from the input, so it is produced unconditionally.
+          // TODO(SPARK-62637): guard a struct that grouping analytics later makes nullable.
+          // TODO(SPARK-62638): let the optimizer see through the guard.
+          val newCol = if (col.nullable && newFields.nonEmpty) {
+            If(IsNull(col), Literal(null, newStruct.dataType), newStruct)
+          } else {
+            newStruct
+          }
+          Alias(newCol, col.name)()
         // if there are multiple nestedExcepts but one is empty we must have overlapping except
         // columns. throw an error.
         case (_, Some(nestedExcepts)) if nestedExcepts.size > 1 =>

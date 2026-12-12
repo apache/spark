@@ -1540,30 +1540,37 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
   }
 
   test("SPARK-62022: NULL window watermark column is kept while a range can still match it") {
-    val leftInput = MemoryStream[(Int, Int, Int)]
-    val rightInput = MemoryStream[(Int, Int)]
-    val lt = timestamp_seconds($"t")
-    val left = leftInput.toDF().toDF("lk", "t", "u")
-      .select($"lk", when($"t" >= 0,
-        struct(lt.as("start"), (lt + expr("INTERVAL 10 SECONDS")).as("end"))).as("lw"),
-        timestamp_seconds($"u").as("lt2"))
-      .withWatermark("lw", "10 seconds")
-    val right = rightInput.toDF().toDF("rk", "s")
-      .select($"rk", timestamp_seconds($"s").as("rt"))
-      .withWatermark("rt", "10 seconds")
-    // The range on lt2 gives the left input a cutoff, which eviction applies to lw.
-    val joined = left.join(right,
-      expr("lk = rk AND lt2 BETWEEN rt + INTERVAL 5 SECONDS AND rt + INTERVAL 15 SECONDS"))
-      .select($"lk", $"lw".isNull, $"rt".cast("long"))
+    // The default rules evict the left input by lt2, which the range bounds. The legacy mode and
+    // a restored checkpoint apply lt2's cutoff to the window lw instead, which reads its NULL.
+    Seq(
+      Nil,
+      Seq(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false"),
+      Seq(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> "true")).foreach { confs =>
+      val leftInput = MemoryStream[(Int, Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val lt = timestamp_seconds($"t")
+      val left = leftInput.toDF().toDF("lk", "t", "u")
+        .select($"lk", when($"t" >= 0,
+          struct(lt.as("start"), (lt + expr("INTERVAL 10 SECONDS")).as("end"))).as("lw"),
+          timestamp_seconds($"u").as("lt2"))
+        .withWatermark("lw", "10 seconds")
+      val right = rightInput.toDF().toDF("rk", "s")
+        .select($"rk", timestamp_seconds($"s").as("rt"))
+        .withWatermark("rt", "10 seconds")
+      val joined = left.join(right,
+        expr("lk = rk AND lt2 BETWEEN rt + INTERVAL 5 SECONDS AND rt + INTERVAL 15 SECONDS"))
+        .select($"lk", $"lw".isNull, $"rt".cast("long"))
 
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
-      testStream(joined)(
-        AddData(leftInput, (1, -1, 100)),
-        CheckNewAnswer(),
-        AddData(rightInput, (1, 88)),
-        CheckNewAnswer(Row(1, true, 88L)))
+      withSQLConf(confs :+ (SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false"): _*) {
+        testStream(joined)(
+          AddData(leftInput, (1, -1, 100)),
+          CheckNewAnswer(),
+          AddData(rightInput, (1, 88)),
+          CheckNewAnswer(Row(1, true, 88L)))
+      }
     }
   }
+
 }
 
 /** Adds tests that are specific to state format V1-V3 (not compatible with V4). */
@@ -2645,9 +2652,12 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
       }
 
       // Without constraint propagation, no inferred IS NOT NULL filter removes the NULL keys
-      // before the join, so every side of each join type sees them.
+      // before the join, so every side of each join type sees them. The watermark direction
+      // check rejects an outer join with a right input without a watermark, so the test runs it
+      // as a query restarted from a checkpoint of an earlier version, which only warns.
       withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
-          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
         testStream(joined)(firstBatches ++ Seq(
           // The watermark moves to 90 seconds, and the next batch evicts the rows at 5 and 10.
           AddData(leftInput, (2, 100)),
@@ -2824,9 +2834,12 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
         case _ => Nil
       }
       // Without constraint propagation, no inferred IS NOT NULL filter removes the NULL keys
-      // before the join.
+      // before the join. The watermark direction check rejects an outer join with a right input
+      // without a watermark, so the test runs it as a query restarted from a checkpoint of an
+      // earlier version, which only warns.
       withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
-          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
         testStream(joined)(
           MultiAddData(leftInput, (1, 5), (-1, 5))(rightInput, (1, 5), (-1, 5)),
           CheckNewAnswer(Row(1, 5L, 1, 5L) +: nullRows: _*),
@@ -3171,7 +3184,11 @@ abstract class StreamingFullOuterJoinBase extends StreamingJoinSuite {
       // Left time 5 is in window [0, 10).
       val (matchingStart, length) = if (windowKey) (0, 10L) else (5, 0L)
 
-      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      // The watermark direction check rejects a full outer join with a right input without a
+      // watermark, so the test runs it as a query restarted from a checkpoint of an earlier
+      // version, which only warns.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
         testStream(joined)(
           StreamProgressLockedActions(Seq(
             AddData(leftInput, (1, 5)),
@@ -3412,8 +3429,11 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
   }
 
   test("left semi join skips evicted right rows below an exact key cutoff") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
-      // The right input has no watermark, so its rows are not late-filtered.
+    // The right input has no watermark, so its rows are not late-filtered. The watermark
+    // direction check rejects such a left semi join, so the test runs it as a query restarted
+    // from a checkpoint of an earlier version, which only warns.
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
       val (leftInput, rightInput, joined) =
         leftSemiJoin("leftTime = rightTime", rightWatermark = false)
       testStream(joined)(
@@ -3743,6 +3763,7 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   // A left semi join over a union. Only the first union input has a watermark, so the second
   // one, when it has no data in a micro-batch, is an empty relation the optimizer could prune.
+  // The watermark on rt bounds the state of the left input, as a left semi join requires.
   private def leftSemiJoinOverUnion(): (MemoryStream[(Int, Int)], MemoryStream[(Int, Int)],
       MemoryStream[(Int, Int)], DataFrame) = {
     val input1 = MemoryStream[(Int, Int)]
@@ -3753,6 +3774,7 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
     val left = withTime(input1).withWatermark("lt", "10 seconds").union(withTime(input2))
     val right = rightInput.toDF().toDF("rk", "s")
       .select($"rk", timestamp_seconds($"s").as("rt"))
+      .withWatermark("rt", "10 seconds")
     val joined = left.join(right, expr("lk = rk AND lt = rt"), "left_semi")
       .select($"lk", $"lt".cast("long"))
     (input1, input2, rightInput, joined)

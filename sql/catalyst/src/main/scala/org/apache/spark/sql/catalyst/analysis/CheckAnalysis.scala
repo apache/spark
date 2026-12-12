@@ -24,13 +24,14 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.analysis.ResolveWithCTE.checkIfSelfReferenceIsPlacedCorrectly
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, ListAgg, Measure}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, FileTypeDeduplicatingAggregates, ListAgg, Measure}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.catalyst.trees.TreeNode
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COLUMNAR_UDF, LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StoredExpressionText, StringUtils, TypeUtils}
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog, SupportsWrite, TableCapability}
 import org.apache.spark.sql.connector.catalog.constraints.Check
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
@@ -509,6 +510,22 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           errorClass = "UNSUPPORTED_FEATURE.OVERWRITE_BY_SUBQUERY",
           messageParameters = Map.empty)
 
+      case i: InsertIntoSuppliedRelation
+          if i.replaceWhere.exists(_.exists(_.isInstanceOf[SubqueryExpression])) =>
+        i.replaceWhere.get.failAnalysis(
+          errorClass = "UNSUPPORTED_FEATURE.OVERWRITE_BY_SUBQUERY",
+          messageParameters = Map.empty)
+
+      case i: InsertIntoSuppliedRelation
+          if i.replaceWhere.exists(c => c.resolved && c.dataType != BooleanType) =>
+        val condition = i.replaceWhere.get
+        condition.failAnalysis(
+          errorClass = "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN",
+          messageParameters = Map(
+            "sqlExpr" -> toSQLExpr(condition),
+            "filter" -> toSQLExpr(condition),
+            "type" -> toSQLType(condition.dataType)))
+
       case p: PlanWithUnresolvedIdentifier if !p.identifierExpr.resolved =>
         p.identifierExpr.failAnalysis(
           errorClass = "NOT_A_CONSTANT_STRING.NOT_CONSTANT",
@@ -685,6 +702,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           case agg @ AggregateExpression(listAgg: ListAgg, _, _, _, _)
             if agg.isDistinct && listAgg.hasDistinctOrderAmbiguity =>
               listAgg.throwDistinctOrderError()
+
+          case expr @ FileTypeDeduplicatingAggregates.RejectedDistinct(mismatch) =>
+            expr.dataTypeMismatch(expr, mismatch)
 
           // Like GAP FILL, INTERPOLATE rejects every streaming input, also a window per
           // micro-batch, because the rows around a value can arrive in a later batch.
@@ -1027,6 +1047,20 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               case _ =>
             }
             write.query.schema.foreach(f => TypeUtils.failWithIntervalType(f.dataType))
+            // A table that accepts any schema skips the check that the query matches the table,
+            // so a FILE without a qualifier in the query would reach the connector, which may
+            // evolve its schema from the data and store it.
+            if (write.table.skipSchemaResolution) {
+              TypeUtils.checkNoUnknownFileTypeWrite(write.query.schema)
+            }
+
+          // A streaming write also hands the schema of its query to the connector without
+          // matching it to the table, so the same applies to a sink that accepts any schema. A V1
+          // sink does not implement SupportsWrite and does not report capabilities.
+          case write: WriteToStream
+              if write.sink.isInstanceOf[SupportsWrite] &&
+                write.sink.capabilities.contains(TableCapability.ACCEPT_ANY_SCHEMA) =>
+            TypeUtils.checkNoUnknownFileTypeWrite(write.inputQuery.schema)
 
           case a: AddCheckConstraint if !a.checkConstraint.deterministic =>
             a.checkConstraint.child.failAnalysis(
