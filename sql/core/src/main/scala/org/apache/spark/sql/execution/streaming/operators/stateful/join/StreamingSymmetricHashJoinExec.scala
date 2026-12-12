@@ -28,7 +28,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.analysis.WidenStatefulOpNullability
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
@@ -381,14 +381,16 @@ case class StreamingSymmetricHashJoinExec(
               log"${MDC(JOIN_TYPE, joinType.sql)} join is never evicted, so its state grows " +
               log"without limit: its join condition bounds it only through a column or " +
               log"expression that state eviction cannot evaluate exactly, such as a numeric " +
-              log"column, a cast to TIMESTAMP, or arithmetic inside a cast. Bound the event time " +
-              log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
-              log"for example a column that `timestamp_seconds` computes before the join.")
+              log"column, a cast to TIMESTAMP that can fail on a malformed value outside TRY " +
+              log"mode, or arithmetic inside a cast. Bound the event time of that input, or a " +
+              log"TIMESTAMP column of it, by the other input's watermark, for example a column " +
+              log"that `timestamp_seconds` computes before the join, or use `try_cast` for a " +
+              log"cast that can fail.")
           // A restored checkpoint evicts by the event time with the cutoff solved over the whole
           // input. That cutoff is at or below the event time's own one when the condition bounds
           // the event time, so only an input that a new checkpoint evicts otherwise can miss
           // matches.
-          case JoinStateEviction.ByValue(column, false) if !evictionRules.legacyMode &&
+          case JoinStateEviction.ByValue(column, false, _) if !evictionRules.legacyMode &&
               newEviction(side) != JoinStateEviction.ByValue(column, true) =>
             // With a new checkpoint, an input that the condition bounds only through what
             // eviction can't evaluate is not evicted, so the query needs another bound too.
@@ -396,7 +398,8 @@ case class StreamingSymmetricHashJoinExec(
               log" Its join condition bounds that input only through a column or expression " +
                 log"that state eviction cannot evaluate exactly, so also bound the event time " +
                 log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
-                log"for example a column that `timestamp_seconds` computes before the join."
+                log"for example a column that `timestamp_seconds` computes before the join, or " +
+                log"use `try_cast` for a cast that can fail."
             } else {
               log""
             }
@@ -881,7 +884,7 @@ case class StreamingSymmetricHashJoinExec(
     // test the event time that the condition need not bound, see StreamingJoinHelper.stateEviction.
     private[this] val isEvictionColumnNull: UnsafeRow => Boolean = stateWatermarkPredicate match {
       case Some(JoinStateValueWatermarkPredicate(LessThanOrEqual(column, _), _, _, true)) =>
-        Predicate.create(IsNull(column), inputAttributes).eval _
+        Predicate.create(StreamingJoinHelper.evictionNullTest(column), inputAttributes).eval _
       case _ => _ => false
     }
 
@@ -891,7 +894,8 @@ case class StreamingSymmetricHashJoinExec(
     // micro-batch in the legacy mode does, so it evicts such a row once its cutoff reaches 0.
     private[this] val stateValueWatermarkPredicateFunc = stateWatermarkPredicate match {
       case Some(JoinStateValueWatermarkPredicate(expr @ LessThanOrEqual(column, _), _, _, true)) =>
-        Predicate.create(Or(expr, IsNull(column)), inputAttributes).eval _
+        Predicate.create(Or(expr, StreamingJoinHelper.evictionNullTest(column)), inputAttributes)
+          .eval _
       case Some(JoinStateValueWatermarkPredicate(expr, _, _, _)) =>
         Predicate.create(expr, inputAttributes).eval _
       case _ =>

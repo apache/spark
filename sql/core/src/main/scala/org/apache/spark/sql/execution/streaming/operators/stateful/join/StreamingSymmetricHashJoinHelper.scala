@@ -217,7 +217,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           val shiftMillis = shiftMicros.map(micros => -Math.floorDiv(-micros, MICROS_PER_MILLIS))
           eventTimeWatermarkForEviction.map(_ - shiftMillis.getOrElse(0L))
         // case 2 in the StreamingSymmetricHashJoinExec docs
-        case eviction @ JoinStateEviction.ByValue(column, _)
+        case eviction @ JoinStateEviction.ByValue(column, _, _)
             if column.metadata.contains(delayKey) =>
           StreamingJoinHelper.stateValueCutoff(eviction, oneSideInputAttributes,
             otherSideInputAttributes, condition, eventTimeWatermarkForEviction, rules)
@@ -290,7 +290,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
               prevStateKeyWatermark)
           }
         // case 2 in the StreamingSymmetricHashJoinExec docs
-        case eviction @ JoinStateEviction.ByValue(column, bounds) =>
+        // A cast of arithmetic over a column, such as CAST(expirySec + 3600 AS TIMESTAMP), and a
+        // cast that can fail outside TRY mode are not picked, so such an input is not evicted.
+        // Only the legacy mode and a restored checkpoint keep evicting it by its event time with
+        // the cutoff solved over the whole input; see StreamingJoinHelper.stateEviction.
+        case eviction @ JoinStateEviction.ByValue(column, bounds, cast) =>
           val eventTime = oneSideInputAttributes.find(_.metadata.contains(delayKey))
           def cutoff(watermark: Option[Long]): Option[Long] = StreamingJoinHelper.stateValueCutoff(
             eviction, oneSideInputAttributes, otherSideInputAttributes, condition, watermark, rules)
@@ -304,12 +308,12 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             // beginning (SPARK-62038), and that watermark is the previous micro-batch's eviction
             // watermark in this run. That micro-batch evicted the event time up to its cutoff at
             // it, so the scan starts there, capped at the late-input watermark.
-            // TODO: An input evicted by a column other than its event time scans its index from
-            //  the beginning in every micro-batch. A start just below the lower of the previous
-            //  cutoff and the smallest value of that column appended since the previous eviction
-            //  needs bookkeeping of that value in each micro-batch.
+            // TODO: An input evicted by a column other than its event time, or by a cast, scans
+            //  its index from the beginning in every micro-batch. A start just below the lower of
+            //  the previous cutoff and the smallest value of that column or cast appended since
+            //  the previous eviction needs bookkeeping of that value in each micro-batch.
             val prevStateValueWatermark = eventTimeWatermarkForLateEvents.filter { _ =>
-              eventTime.exists(_.semanticEquals(column))
+              cast.isEmpty && eventTime.exists(_.semanticEquals(column))
             }.flatMap { lateWatermark =>
               // With the whole-input fallback, a row whose event time is NULL is kept and indexed
               // at time 0, so the scan starts at the beginning when the cutoff is above the
@@ -318,7 +322,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
               if (bounds) previousCutoff.map(math.min(_, lateWatermark))
               else previousCutoff.filter(_ <= lateWatermark)
             }
-            watermarkExpression(Some(column), Some(stateValueWatermark)).map { e =>
+            // TODO: For a cast from DATE outside TRY mode, every state format converts every
+            //  stored row's date in each eviction. The start of a day never decreases with the
+            //  date, so `date <= d`, with d the latest date whose start of day in the cast's time
+            //  zone is at or below the cutoff, computed once per micro-batch, evicts the same rows.
+            watermarkExpression(Some(eviction.evicted), Some(stateValueWatermark)).map { e =>
               JoinStateValueWatermarkPredicate(
                 e, stateValueWatermark, prevStateValueWatermark, conditionBoundsColumn = bounds)
             }

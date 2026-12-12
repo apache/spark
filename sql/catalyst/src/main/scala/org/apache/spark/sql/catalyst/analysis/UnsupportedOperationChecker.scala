@@ -266,8 +266,8 @@ object UnsupportedOperationChecker extends Logging {
           StreamingJoinHelper.stateEviction(
               input.output, other.output, keyOrdinal, condition, rules) match {
             case JoinStateEviction.ByKey(_) => None
-            case JoinStateEviction.ByValue(column, _) if hasEventTimeCol(column) => None
-            case JoinStateEviction.ByValue(column, _) =>
+            case JoinStateEviction.ByValue(column, _, _) if hasEventTimeCol(column) => None
+            case JoinStateEviction.ByValue(column, _, _) =>
               Some(WithoutCutoff(side, "EVICTED_BY_ANOTHER_COLUMN",
                 Map("column" -> QueryCompilationErrors.toSQLId(Seq(column.name)))))
             case JoinStateEviction.NotEvicted => Some(WithoutCutoff(side, "NO_CUTOFF"))

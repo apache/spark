@@ -182,21 +182,27 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 - Since Spark 4.5, a stream-stream join evicts the state of an input with its own watermark by
   the TIMESTAMP column of that input that the join condition bounds, for example by `expiry` in
-  `rightTime BETWEEN leftTime AND expiry`. Earlier versions evicted by the event time with the
-  cutoff of that column, and could emit outer join rows too early and lose matches.
+  `rightTime BETWEEN leftTime AND expiry`, or by a column of it cast to TIMESTAMP that the
+  condition bounds, for example by `CAST(leftDate AS TIMESTAMP)`. Earlier versions evicted by the
+  event time with the cutoff of that column, and could emit outer join rows too early and lose
+  matches. A cast from STRING, FLOAT, DOUBLE or VARIANT, which can fail on a malformed value, unless
+  it is in TRY mode as `try_cast` writes it, and a cast of an expression over a column, such as
+  `CAST(expirySec + 3600 AS TIMESTAMP)`, give the input no cutoff. A cast from DATE or TIMESTAMP_NTZ
+  fails only for a value beyond the TIMESTAMP range: eviction never evicts a row whose value lies
+  above that range, and evicts one whose value lies below it at once.
   - New queries: an operator that drops late rows, such as a window aggregation, fails a new query
     at its first micro-batch when it follows such a join and its event time can come from that
     input, as described above for an input without a state cutoff. Bound the event time of that
     input by the other input's watermark too.
   - Inputs bounded only through other values: a query started from a new checkpoint no longer evicts
     an input with its own watermark that the condition bounds only through a column or expression
-    that eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP or
-    arithmetic inside a cast. Earlier versions applied that cutoff to the event time, which could
-    evict rows that still match. An inner or left semi join keeps such an input's state and logs a
-    warning at its first micro-batch, and an outer join that emits its unmatched rows fails at its
-    first micro-batch with `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. A new query in which an
-    operator that drops late rows by that input's event time follows the join also fails at its
-    first micro-batch, as described above. Bound the event time of that input, or a TIMESTAMP
+    that eviction cannot evaluate exactly, such as a numeric column, a cast that can fail outside
+    TRY mode, or arithmetic inside a cast. Earlier versions applied that cutoff to the event time,
+    which could evict rows that still match. An inner or left semi join keeps such an input's state
+    and logs a warning at its first micro-batch, and an outer join that emits its unmatched rows
+    fails at its first micro-batch with `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. A new query in
+    which an operator that drops late rows by that input's event time follows the join also fails at
+    its first micro-batch, as described above. Bound the event time of that input, or a TIMESTAMP
     column of it, by the other input's watermark.
   - NULL eviction columns: in such a join, and in a time-interval join such as
     `rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES`, a row whose eviction column
@@ -210,8 +216,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     eviction can miss matches, so the query logs a warning at its first micro-batch; start it
     from a new checkpoint to use the new eviction.
   - State format version 4 still orders the state of each input by its watermarked join key or
-    its event time. It evicts an input by another column by a scan of that input's whole state
-    in each micro-batch, instead of through the index of its state.
+    its event time. It evicts an input by another column, or by a column cast to TIMESTAMP, by a
+    scan of that input's whole state in each micro-batch, instead of through the index of its
+    state.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

@@ -1911,8 +1911,10 @@ Some of them are as follows.
     after a stream-stream join when its event time can come from an input of the join that has a
     watermark but no state cutoff on that event time: no watermark in the join keys and no time
     range that bounds the event time of the input by the other input's watermark. That includes a
-    time range that bounds the input only through another TIMESTAMP column, by which the join then
-    evicts it, and one that bounds it only through a numeric column, a cast to TIMESTAMP or
+    time range that bounds the input only through another TIMESTAMP column, or through one of its
+    columns cast to TIMESTAMP, as `rightTime BETWEEN leftTime AND CAST(leftDate AS TIMESTAMP)`
+    bounds the left input, by which the join then evicts it, and one that bounds it only through
+    a numeric column, a cast from STRING, FLOAT, DOUBLE or VARIANT outside TRY mode, or
     arithmetic inside a cast, by which the join does not evict it. The join can emit old rows of
     that input, which the operator would drop as late. An input that has its event time only
     inside a struct, array or map column counts as having no cutoff. Add a watermark in the join
