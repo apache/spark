@@ -29,8 +29,9 @@ import org.apache.spark.sql.types.{AtomicType, BinaryType, StringType, StructTyp
 /**
  * Keep the analyzed table bare for cache lookup. Only materialize its normalized columns in the
  * scan for an unfiltered read of the whole row in source order. Otherwise restore the ordinary
- * projection before optimizing any consumer. Even padding that cannot fail can change what a
- * connector pushes down, and thus which rows reach a Spark expression or an external Row encoder.
+ * projection before optimizing any consumer. A CHAR filter moved below that projection carries
+ * the read-side padding into V2 predicate pushdown, just as on a read analyzed with the projection.
+ * Omitting it can change which rows reach a Spark expression or an external Row encoder.
  */
 private[sql] class PrepareV2ScanRead(allowDirectRead: () => Boolean) extends Rule[LogicalPlan] {
 

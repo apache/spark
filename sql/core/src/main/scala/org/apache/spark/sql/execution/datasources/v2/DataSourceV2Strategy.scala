@@ -17,8 +17,6 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import scala.collection.mutable
-
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
@@ -26,7 +24,6 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.EXPR
 import org.apache.spark.sql.catalyst.analysis.{NamedRelation, ResolvedIdentifier, ResolvedNamespace, ResolvedPartitionSpec, ResolvedPersistentView, ResolvedTable, ResolvedTempView}
 import org.apache.spark.sql.catalyst.catalog.CatalogUtils
-import org.apache.spark.sql.catalyst.expressions
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquery, UnwrapCastInBinaryComparison}
@@ -1050,35 +1047,11 @@ private object AddCheckConstraintTarget {
 
 private[sql] object DataSourceV2Strategy extends Logging {
 
-  private def translateLeafNodeFilterV2(predicate: Expression): Option[Predicate] = {
-    predicate match {
-      case PushablePredicate(expr) => Some(expr)
-      case _ => None
-    }
-  }
-
   /**
-   * Tries to translate a Catalyst [[Expression]] into data source [[Filter]].
-   *
-   * @return a `Some[Filter]` if the input [[Expression]] is convertible, otherwise a `None`.
+   * Translates a Catalyst [[Expression]] to a data source V2 [[Predicate]] if the entire
+   * expression can be translated.
    */
   protected[sql] def translateFilterV2(predicate: Expression): Option[Predicate] = {
-    translateFilterV2WithMapping(predicate, None)
-  }
-
-  /**
-   * Tries to translate a Catalyst [[Expression]] into data source [[Filter]].
-   *
-   * @param predicate The input [[Expression]] to be translated as [[Filter]]
-   * @param translatedFilterToExpr An optional map from leaf node filter expressions to its
-   *                               translated [[Filter]]. The map is used for rebuilding
-   *                               [[Expression]] from [[Filter]].
-   * @return a `Some[Filter]` if the input [[Expression]] is convertible, otherwise a `None`.
-   */
-  protected[sql] def translateFilterV2WithMapping(
-      predicate: Expression,
-      translatedFilterToExpr: Option[mutable.HashMap[Predicate, Expression]])
-  : Option[Predicate] = {
     predicate match {
       case And(left, right) =>
         // See SPARK-12218 for detailed discussion
@@ -1091,46 +1064,21 @@ private[sql] object DataSourceV2Strategy extends Logging {
         // Pushing one leg of AND down is only safe to do at the top level.
         // You can see ParquetFilters' createFilter for more details.
         for {
-          leftFilter <- translateFilterV2WithMapping(left, translatedFilterToExpr)
-          rightFilter <- translateFilterV2WithMapping(right, translatedFilterToExpr)
+          leftFilter <- translateFilterV2(left)
+          rightFilter <- translateFilterV2(right)
         } yield new V2And(leftFilter, rightFilter)
 
       case Or(left, right) =>
         for {
-          leftFilter <- translateFilterV2WithMapping(left, translatedFilterToExpr)
-          rightFilter <- translateFilterV2WithMapping(right, translatedFilterToExpr)
+          leftFilter <- translateFilterV2(left)
+          rightFilter <- translateFilterV2(right)
         } yield new V2Or(leftFilter, rightFilter)
 
       case Not(child) =>
-        translateFilterV2WithMapping(child, translatedFilterToExpr).map(new V2Not(_))
+        translateFilterV2(child).map(new V2Not(_))
 
-      case other =>
-        val filter = translateLeafNodeFilterV2(other)
-        if (filter.isDefined && translatedFilterToExpr.isDefined) {
-          translatedFilterToExpr.get(filter.get) = predicate
-        }
-        filter
-    }
-  }
-
-  protected[sql] def rebuildExpressionFromFilter(
-      predicate: Predicate,
-      translatedFilterToExpr: mutable.HashMap[Predicate, Expression]): Expression = {
-    predicate match {
-      case and: V2And =>
-        expressions.And(
-          rebuildExpressionFromFilter(and.left(), translatedFilterToExpr),
-          rebuildExpressionFromFilter(and.right(), translatedFilterToExpr))
-      case or: V2Or =>
-        expressions.Or(
-          rebuildExpressionFromFilter(or.left(), translatedFilterToExpr),
-          rebuildExpressionFromFilter(or.right(), translatedFilterToExpr))
-      case not: V2Not =>
-        expressions.Not(rebuildExpressionFromFilter(not.child(), translatedFilterToExpr))
-      case _ =>
-        translatedFilterToExpr.getOrElse(predicate,
-          throw SparkException.internalError(
-            "Failed to rebuild Expression for filter: " + predicate))
+      case PushablePredicate(expr) => Some(expr)
+      case _ => None
     }
   }
 

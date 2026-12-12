@@ -24,7 +24,7 @@ import scala.collection.mutable
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAME, COLUMN_NAMES, EXPR, GROUP_BY_EXPRS, JOIN_CONDITION, JOIN_TYPE, POST_SCAN_FILTERS, PUSHED_FILTERS, RELATION_NAME, RELATION_OUTPUT}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, Expression, ExpressionSet, ExprId, GetArrayStructFields, GetStructField, IntegerLiteral, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, Expression, ExpressionSet, ExprId, ExprUtils, GetArrayStructFields, GetStructField, IntegerLiteral, IsNotNull, IsNull, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{CollapseGroupedSumOfCount, CollapseProject}
 import org.apache.spark.sql.catalyst.planning.{PhysicalOperation, ScanOperation}
@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.plans.logical.PlanHelper
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{ReadSidePadding, ReadSidePaddingOrCheck}
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Avg, Count, CountStar, Max, Min, Sum}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
@@ -121,6 +122,47 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       ScanBuilderHolder(r.output, r, r.table.asReadable.newScanBuilder(context, r.options))
   }
 
+  // Filtered reads have the ordinary projection, so predicates that Catalyst moved below it
+  // already contain the padding. Screen both the V2 translation and the iterative partition
+  // pass: the latter can evaluate Catalyst expressions that have no V2 translation.
+  private def splitV2ReadFilters(
+      holder: ScanBuilderHolder,
+      condition: Expression,
+      filters: Seq[Expression]): (Seq[Expression], Seq[Expression]) = {
+    if (!holder.builder.isInstanceOf[SupportsPushDownV2Filters] ||
+        holder.builder.isInstanceOf[SupportsPushDownFilters] ||
+        !condition.exists(e => ReadSidePaddingOrCheck.unapply(e).isDefined)) {
+      return (filters, Nil)
+    }
+
+    // A V1 fallback may trim first-class CHAR when encoding its external Rows. Non-pruning
+    // readers use the table input (which may be cached); pruning readers use the reported
+    // schema in the representation in force at pruning.
+    val mayEncodeChar = if (holder.builder.isInstanceOf[SupportsPushDownRequiredColumns]) {
+      conf.charVarcharFirstClassTypes
+    } else {
+      holder.relation.readPolicy.tableFirstClassTypes
+    }
+    def requiresSpark(e: Expression): Boolean = e match {
+      // Neither padding nor the Row encoder changes whether the column is null.
+      case IsNull(ReadSidePadding(_: AttributeReference, _)) |
+          IsNotNull(ReadSidePadding(_: AttributeReference, _)) => false
+      case ReadSidePadding(_: AttributeReference, _) => mayEncodeChar
+      case ReadSidePaddingOrCheck(_, _, _) => true
+      case _ => e.children.exists(requiresSpark)
+    }
+    // A connector can accept any subset. Plain padding is total, unlike length checks and
+    // rebuilding a map. A guard may prune ahead of other total conjuncts, but never across
+    // a possible error. Before an error it must also be two-valued: only FALSE stops AND.
+    def isTotal(e: Expression): Boolean = ExprUtils.canEvaluateUnconditionally(
+      e.transformUp { case ReadSidePadding(child, _) => child })
+    val (prefix, suffix) = filters.span(isTotal)
+    val (eligible, kept) = prefix.partition { f =>
+      (suffix.isEmpty || !f.nullable) && !requiresSpark(f)
+    }
+    (eligible, kept ++ suffix)
+  }
+
   private def pushDownFilters(plan: LogicalPlan) = plan.transform {
     // update the scan builder with filter push down and return a new plan with filter pushed
     case Filter(condition, sHolder: ScanBuilderHolder) =>
@@ -134,15 +176,15 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         DataSourceStrategy.normalizeExprs(
           splitConjunctivePredicates(condition), sHolder.relation.output)
       }
-      val (normalizedFiltersWithSubquery, normalizedFiltersWithoutSubquery) =
-        normalizedFilters.partition(SubqueryExpression.hasSubquery)
+      val (eligible, kept) = splitV2ReadFilters(sHolder, condition, normalizedFilters)
+      val (filtersWithSubquery, offers) = eligible.partition(SubqueryExpression.hasSubquery)
 
       // `pushedFilters` will be pushed down and evaluated in the underlying data sources.
       // `postScanFilters` need to be evaluated after the scan.
       // `postScanFilters` and `pushedFilters` can overlap, e.g. the parquet row group filter.
       val partitionPredicateFields = PushDownUtils.getPartitionPredicateSchema(sHolder.relation)
-      val (pushedFilters, postScanFiltersWithoutSubquery) = PushDownUtils.pushFilters(
-        sHolder.builder, normalizedFiltersWithoutSubquery, partitionPredicateFields)
+      val (pushedFilters, residuals) = PushDownUtils.pushFilters(
+        sHolder.builder, offers, partitionPredicateFields)
       val pushedFiltersStr = if (pushedFilters.isLeft) {
         pushedFilters.swap
           .getOrElse(throw new NoSuchElementException("The left node doesn't have pushedFilters"))
@@ -156,20 +198,27 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // Keep inferred filters off the plan until the other source pushdowns have run. Their
       // interactions with Spark-side filters vary, but they must not block an otherwise
       // independent pushdown.
-      val postScanFilters = postScanFiltersWithoutSubquery ++ normalizedFiltersWithSubquery
+      val postScanFilters = if (kept.nonEmpty) {
+        // Only the V2 predicate path withholds filters. Its residuals are whole original
+        // conjuncts, so put them back alongside the withheld ones in query order.
+        val remaining = ExpressionSet(residuals ++ kept ++ filtersWithSubquery)
+        normalizedFilters.filter(f => !f.deterministic || remaining.contains(f))
+      } else {
+        residuals ++ filtersWithSubquery
+      }
 
       // Compute the pushed filter expressions: the normalized filters that were fully pushed
       // down (i.e., not in postScanFilters). These are stored on the scan relation for potential
       // future use in constraint propagation, and are read by a Spark-side scan merge (see
       // TableCapability.SCAN_MERGING) to compare and re-enforce a scan's filters.
-      val postScanFilterSet = ExpressionSet(postScanFiltersWithoutSubquery)
-      sHolder.pushedFilterExpressions = normalizedFiltersWithoutSubquery
+      val postScanFilterSet = ExpressionSet(residuals)
+      sHolder.pushedFilterExpressions = offers
         .filterNot(postScanFilterSet.contains)
         .filter(_.deterministic)
       val fullyPushedFilterSet = ExpressionSet(sHolder.pushedFilterExpressions)
       // Collect inferred filters only after an eligible Catalyst callback; V1/V2 interfaces take
       // precedence when a builder implements multiple filter APIs.
-      val catalystFiltersPushed = normalizedFiltersWithoutSubquery.exists(_.deterministic) &&
+      val catalystFiltersPushed = offers.exists(_.deterministic) &&
         pushedFilters.isRight &&
         sHolder.builder.isInstanceOf[SupportsPushDownCatalystFilters] &&
         !sHolder.builder.isInstanceOf[SupportsPushDownV2Filters]

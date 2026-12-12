@@ -115,7 +115,8 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *    columns. A filter may run first if it uses only safe predicates on unnormalized scalars.
  *  - PrepareV2ScanRead admits unfiltered whole rows of strings, binary values and JVM primitives
  *    in source order. Local scans and V1 fallback can pad; only native row-only batch scans run
- *    length checks in the scan.
+ *    length checks in the scan. In padding mode, V2 batch readers may be offered filters with
+ *    explicit padding on top-level CHAR columns analyzed without first-class CHAR/VARCHAR types.
  *
  * Hive and V2 restore the projection before optimization for other query shapes, excluded rules,
  * or optimizer and planner extensions. This preserves which values are decoded and checked.

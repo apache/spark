@@ -42,8 +42,11 @@ public interface SupportsPushDownV2Filters extends ScanBuilder {
 
   /**
    * Pushes down predicates, and returns predicates that need to be evaluated after scanning.
-   * Any predicate that the data source cannot fully push down must be returned as-is so that
-   * Spark can evaluate it after the scan; the data source must not modify or drop such predicates.
+   * For each predicate the data source cannot fully push down, return the whole input predicate,
+   * not just the part that still needs evaluation. Prefer returning the original instance: an
+   * equal copy is sufficient only if it unambiguously identifies the original Spark expression.
+   * If Spark cannot tell which inputs still need evaluation, it rechecks all original filters
+   * after the scan and skips the iterative pushdown pass.
    * <p>
    * Rows should be returned from the data source if and only if all of the predicates match.
    * That is, predicates must be interpreted as ANDed together.
@@ -85,8 +88,9 @@ public interface SupportsPushDownV2Filters extends ScanBuilder {
    *  <li>non-pushable predicates.</li>
    * </ol>
    * <p>
-   * Both case 1 and 2 should be considered as pushed predicates and should be returned
-   * by this method.
+   * This method must report every input predicate the data source accepted, fully or partially
+   * (cases 1 and 2). A partially accepted predicate must therefore appear both here and in the
+   * result of {@link #pushPredicates(Predicate[])}.
    * <p>
    * When iterative pushdown is supported and {@link #pushPredicates(Predicate[])} was called
    * multiple times, this method must return predicates from <i>all</i> calls.
