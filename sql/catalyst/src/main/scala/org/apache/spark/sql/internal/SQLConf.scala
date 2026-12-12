@@ -3387,6 +3387,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED =
+    buildConf("spark.sql.dataframeCache.showPlanOnce.enabled")
+      .internal()
+      .doc("When true, a plan string, e.g. of explain or of the plan description in the SQL UI, " +
+        "shows a cached plan read more than once in full only at its first read, and each " +
+        "later read as a single line referring back to it. Otherwise the cached plan is shown " +
+        "in full at every read, which makes the plan string grow exponentially when caches " +
+        "nest and each one reads the previous one more than once.")
+      .version("4.0.6")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val DROP_TABLE_VIEW_ENABLED =
     buildConf("spark.sql.dropTableOnView.enabled")
       .doc("When true, DROP TABLE command will work on VIEW as well.")

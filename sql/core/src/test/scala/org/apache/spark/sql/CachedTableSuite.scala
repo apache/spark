@@ -1902,6 +1902,7 @@ class CachedTableSuite extends SharedSparkSession
     // repartition makes every cached plan adaptive, so that each one prints both its final and
     // its initial plan, which both read the previous cache.
     withSQLConf(
+        SQLConf.DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
         SQLConf.CAN_CHANGE_CACHED_PLAN_OUTPUT_PARTITIONING.key -> "true") {
       val numCaches = 5
@@ -1950,6 +1951,37 @@ class CachedTableSuite extends SharedSparkSession
       // The operator id in that line refers to an operator in the details section.
       formattedRepeatedReads.foreach { operatorId =>
         assert(formatted.exists(_.startsWith(s"($operatorId) ")), operatorId)
+      }
+    }
+  }
+
+  test("SPARK-59204: plan strings show a cached plan at every read unless enabled") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      // A union of a cached DataFrame with itself reads the same cached plan twice.
+      val cached = spark.range(10).toDF("id").cache()
+      cached.count()
+      val plan = cached.union(cached).queryExecution.executedPlan
+      val relations = plan.collect { case InMemoryTableScanExec(_, _, relation) => relation }
+      assert(relations.size === 2)
+      assert(relations.head.cachedPlan eq relations.last.cachedPlan)
+      val cachedPlanLine = relations.head.cachedPlan.treeString.split("\n").head
+
+      Seq(true, false).foreach { enabled =>
+        withSQLConf(SQLConf.DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED.key -> enabled.toString) {
+          val lines = plan.treeString.split("\n").toSeq
+          val formatted = cached.union(cached).queryExecution.explainString(FormattedMode)
+          if (enabled) {
+            assert(lines.count(_.endsWith(s"- $cachedPlanLine")) === 1)
+            assert(lines.count(_.contains("(already shown")) === 1)
+            assert(formatted.contains("(already shown above)"))
+          } else {
+            // Without the config, plan strings are unchanged: the cached plan is shown in full
+            // under every relation reading it, and no read refers back to another.
+            assert(lines.count(_.endsWith(s"- $cachedPlanLine")) === 2)
+            assert(!lines.exists(_.contains("(already shown")))
+            assert(!formatted.contains("(already shown"))
+          }
+        }
       }
     }
   }
