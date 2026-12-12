@@ -60,8 +60,14 @@ object FlowAnalysis {
         flowConf = spark.sessionState.conf.clone()
       )
       val df = SQLConf.withExistingConf(ctx.flowConf) {
-        confs.foreach { case (k, v) => ctx.setConf(k, v) }
-        Try(FlowAnalysis.analyze(ctx, plan))
+        Try {
+          // A flow-level conf that the session cannot modify fails the flow here, with the error
+          // `spark.conf.set` raises, instead of being analyzed with a value the session refuses
+          // when the flow runs. Every key is checked before any conf is applied.
+          confs.keys.foreach(spark.conf.requireNonStaticConf)
+          confs.foreach { case (k, v) => ctx.setConf(k, v) }
+          FlowAnalysis.analyze(ctx, plan)
+        }
       }
       FlowFunctionResult(
         requestedInputs = ctx.requestedInputs.toSet,
