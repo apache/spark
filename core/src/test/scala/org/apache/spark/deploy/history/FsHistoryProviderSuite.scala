@@ -2974,6 +2974,74 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     }
   }
 
+  test("SPARK-62786: release the memory of a hybrid store that fails to switch to the disk store") {
+    withTempDir { storeDir =>
+      val logSizes = Seq("app1", "app2").map { appId =>
+        val log = newLogFile(appId, None, inProgress = false)
+        writeFile(log, None,
+          SparkListenerApplicationStart(appId, Some(appId), 1L, "test", None),
+          SparkListenerApplicationEnd(5L))
+        log.length()
+      }
+      // The memory limit fits the in-memory store of one app (half the size of its log).
+      val conf = createTestConf(useHybridStore = true)
+        .set(LOCAL_STORE_DIR, storeDir.getAbsolutePath())
+        .set(MAX_IN_MEMORY_STORE_USAGE, logSizes.max / 2)
+      val provider = new FsHistoryProvider(conf)
+      try {
+        provider.checkForLogs()
+        // A file at the store path of app1 makes the switch fail to move the store into place.
+        val extension = if (diskBackend == HybridStoreDiskBackend.LEVELDB) "ldb" else "rdb"
+        createEmptyFile(new File(storeDir, s"apps/app1.$extension"))
+
+        val ui1 = provider.getAppUI("app1", None).get
+        // Closing the store waits for the switch, which leaves the store of app1 in memory.
+        provider.onUIDetached("app1", None, ui1.ui)
+        assert(ui1.ui.store.store.asInstanceOf[HybridStore].getStore().isInstanceOf[InMemoryStore])
+
+        val ui2 = provider.getAppUI("app2", None).get
+        assert(ui2.ui.store.store.isInstanceOf[HybridStore])
+      } finally {
+        provider.stop()
+      }
+    }
+  }
+
+  test("SPARK-62786: closing a hybrid store again keeps the memory of a newer one leased") {
+    withTempDir { storeDir =>
+      val logSizes = Seq("app1", "app2").map { appId =>
+        val log = newLogFile(appId, None, inProgress = false)
+        writeFile(log, None,
+          SparkListenerApplicationStart(appId, Some(appId), 1L, "test", None),
+          SparkListenerApplicationEnd(5L))
+        log.length()
+      }
+      // The memory limit fits the in-memory store of one app (half the size of its log).
+      val conf = createTestConf(useHybridStore = true)
+        .set(LOCAL_STORE_DIR, storeDir.getAbsolutePath())
+        .set(MAX_IN_MEMORY_STORE_USAGE, logSizes.max / 2)
+      val provider = new FsHistoryProvider(conf)
+      try {
+        provider.checkForLogs()
+        // A file at the store path of app1 keeps every store of app1 in memory.
+        val extension = if (diskBackend == HybridStoreDiskBackend.LEVELDB) "ldb" else "rdb"
+        createEmptyFile(new File(storeDir, s"apps/app1.$extension"))
+
+        val oldUI = provider.getAppUI("app1", None).get
+        provider.onUIDetached("app1", None, oldUI.ui)
+        val newUI = provider.getAppUI("app1", None).get
+        assert(newUI.ui.store.store.isInstanceOf[HybridStore])
+        // invalidateUI can close the old store again after the app is loaded again.
+        oldUI.ui.store.close()
+
+        val ui2 = provider.getAppUI("app2", None).get
+        assert(!ui2.ui.store.store.isInstanceOf[HybridStore])
+      } finally {
+        provider.stop()
+      }
+    }
+  }
+
   private class SafeModeTestProvider(conf: SparkConf, clock: Clock)
     extends FsHistoryProvider(conf, clock) {
 
