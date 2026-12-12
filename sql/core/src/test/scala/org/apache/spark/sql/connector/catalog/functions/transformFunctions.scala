@@ -235,6 +235,37 @@ case class BucketReducer(divisor: Int) extends Reducer[Int, Int] {
   override def displayName(): String = toString
 }
 
+/**
+ * A bucket function that reduces from the finer side, by the greatest common divisor of the two
+ * bucket counts as `BucketFunction` does, and implements no reducer from the coarser side. A gcd
+ * reducer is two-sided when neither count divides the other: `bucket(12)` and `bucket(8)` meet
+ * only on `bucket(4)`, so the `bucket(8)` side needs a reducer too, which this function lacks.
+ */
+object UnimplementedDirectionBucketFunction extends ScalarFunction[Int]
+    with ReducibleFunction[Int, Int] {
+  override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+  override def resultType(): DataType = IntegerType
+  override def name(): String = "bucket"
+  override def canonicalName(): String = name()
+  override def toString: String = name()
+  override def produceResult(input: InternalRow): Int = BucketFunction.produceResult(input)
+  override def reducer(
+      thisNumBuckets: Int,
+      otherFunc: ReducibleFunction[_, _],
+      otherNumBuckets: Int): Reducer[Int, Int] = {
+    if (thisNumBuckets < otherNumBuckets) {
+      throw new UnsupportedOperationException("no reducer from the coarser side")
+    }
+    BucketFunction.reducer(thisNumBuckets, BucketFunction, otherNumBuckets)
+  }
+}
+
+object UnboundUnimplementedDirectionBucketFunction extends UnboundFunction {
+  override def bind(inputType: StructType): BoundFunction = UnimplementedDirectionBucketFunction
+  override def description(): String = name()
+  override def name(): String = "bucket"
+}
+
 object UnboundNonScalarBucketFunction extends UnboundFunction {
   override def bind(inputType: StructType): BoundFunction = NonScalarBucketFunction
   override def description(): String = name()

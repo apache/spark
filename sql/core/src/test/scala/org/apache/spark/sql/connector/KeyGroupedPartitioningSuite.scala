@@ -7404,6 +7404,37 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62858: a reducer from one direction does not pair with one that implements none") {
+    // `UnimplementedDirectionBucketFunction` reduces `bucket(12, id)` onto `bucket(8, id)` by the
+    // gcd 4, from the finer side only, and implements no reducer from the coarser side. Read as a
+    // one-side reduce, the join would pair `bucket(12)` reduced by % 4 with `bucket(8)`'s raw keys
+    // and return 24 of the 48 rows. The pair is not reducible, so the join shuffles both sides.
+    withFunction(UnboundUnimplementedDirectionBucketFunction) {
+      val ids = (0 until 48).map(i => s"($i, 'v$i', CAST('2022-01-01' AS timestamp))")
+      Seq(12, 8).foreach { numBuckets =>
+        createTable(s"b$numBuckets", columns, Array(bucket(numBuckets, "id")))
+        sql(s"INSERT INTO testcat.ns.b$numBuckets VALUES ${ids.mkString(", ")}")
+      }
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+            SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+          // Both orders, so that each side is the one with the reducer.
+          Seq(("b12", "b8"), ("b8", "b12")).foreach { case (left, right) =>
+            val df = sql(s"SELECT $left.id FROM testcat.ns.$left " +
+              s"JOIN testcat.ns.$right ON $left.id = $right.id")
+            checkAnswer(df, (0 until 48).map(Row(_)))
+            assert(collectAllShuffles(df.queryExecution.executedPlan).size == 2,
+              s"AQE $aqe, $left JOIN $right:\n${df.queryExecution.executedPlan}")
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-44647: test join key is the second cluster key") {
     val table1 = "tab1e1"
     val table2 = "table2"
