@@ -17,7 +17,10 @@
 
 package org.apache.spark.deploy.history
 
-import java.util.Properties
+import java.io.File
+import java.net.URL
+import java.nio.file.Files
+import java.util.{Collections, Properties}
 
 import scala.collection.mutable
 import scala.io.{Codec, Source}
@@ -307,6 +310,26 @@ class EventLogFileCompactorSuite extends SparkFunSuite {
     }
   }
 
+  test("SPARK-62852: Don't compact files if an event filter builder fails to process an event") {
+    // The builder throws on the job start, which the bus only logs. Its filter would not know
+    // that the job is live and the rewrite would drop the job start. Compaction must not proceed.
+    withLiveJobCompactor(classOf[FailingEventFilterBuilder]) { (fs, files, compactor) =>
+      assertNoCompaction(fs, files, compactor.compact(files),
+        CompactionResultCode.INCOMPLETE_REPLAY)
+    }
+  }
+
+  test("SPARK-62852: Don't compact files if an event filter builder is removed from the bus") {
+    // The thread is interrupted while the builder processes the job start, as
+    // FsHistoryProvider.stop() can do, so the bus removes the builder. Its filter would not know
+    // the stage and tasks of the live job and the rewrite would drop them. Compaction must not
+    // proceed, and the caller must see the interrupt.
+    withLiveJobCompactor(classOf[InterruptedEventFilterBuilder]) { (fs, files, compactor) =>
+      intercept[InterruptedException](compactor.compact(files))
+      files.foreach { status => assert(fs.exists(status.getPath)) }
+    }
+  }
+
   test("rewrite files with test filters") {
     class TestEventFilter1 extends EventFilter {
       override def acceptFn(): PartialFunction[SparkListenerEvent, Boolean] = {
@@ -425,6 +448,43 @@ class EventLogFileCompactorSuite extends SparkFunSuite {
     originalFiles.foreach { status => assert(fs.exists(status.getPath)) }
   }
 
+  /**
+   * Writes the events of a live job, and runs `fn` with a compactor which finds only the given
+   * builder through ServiceLoader.
+   */
+  private def withLiveJobCompactor(builder: Class[_ <: EventFilterBuilder])(
+      fn: (FileSystem, Seq[FileStatus], EventLogFileCompactor) => Unit): Unit = {
+    withTempDir { dir =>
+      val fs = new Path(dir.getAbsolutePath).getFileSystem(hadoopConf)
+      val stage = createStage(1, createRddsWithId(1 to 2), Nil)
+      val tasks = createTasks(4, Array("exec1"), 0L).map(createTaskStartEvent(_, 1, 0))
+
+      // 1 is the candidate to compact, 2~4 are dummies to ensure max files to retain
+      val fileStatuses = writeEventsToRollingWriter(fs, "app", dir, sparkConf, hadoopConf,
+        Seq(SparkListenerJobStart(1, 0, Seq(stage)), SparkListenerStageSubmitted(stage)) ++ tasks,
+        testEvent,
+        testEvent,
+        testEvent)
+
+      // Make ServiceLoader find only the given builder, in place of the ones on the classpath.
+      val serviceFile = new File(dir, "builders")
+      Files.writeString(serviceFile.toPath, builder.getName)
+      val loader = new ClassLoader(getClass.getClassLoader) {
+        override def getResources(name: String): java.util.Enumeration[URL] = {
+          if (name == "META-INF/services/" + classOf[EventFilterBuilder].getName) {
+            Collections.enumeration(Collections.singletonList(serviceFile.toURI.toURL))
+          } else {
+            super.getResources(name)
+          }
+        }
+      }
+      Utils.withContextClassLoader(loader) {
+        fn(fs, fileStatuses, new EventLogFileCompactor(sparkConf, hadoopConf, fs,
+          TEST_ROLLING_MAX_FILES_TO_RETAIN, TEST_COMPACTION_SCORE_THRESHOLD))
+      }
+    }
+  }
+
   private def testEvent: Seq[SparkListenerEvent] =
     Seq(SparkListenerApplicationStart("app", Some("app"), 0, "user", None))
 }
@@ -435,4 +495,19 @@ object EventLogFileCompactorSuite {
   // To simplify the tests, we set the score threshold as 0.0d.
   // Individual test can use the other value to verify the functionality.
   val TEST_COMPACTION_SCORE_THRESHOLD = 0.0d
+}
+
+/** Throws on a job start instead of tracking the job. */
+private class FailingEventFilterBuilder extends BasicEventFilterBuilder {
+  override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+    throw new IllegalStateException(s"Failed to process the start of job ${jobStart.jobId}")
+  }
+}
+
+/** Interrupts its thread while processing a job start, so that the bus removes it. */
+private class InterruptedEventFilterBuilder extends BasicEventFilterBuilder {
+  override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+    super.onJobStart(jobStart)
+    Thread.currentThread().interrupt()
+  }
 }
