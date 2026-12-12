@@ -401,16 +401,21 @@ case class GetArrayItem(
 
   protected override def nullSafeEval(value: Any, ordinal: Any): Any = {
     val baseValue = value.asInstanceOf[ArrayData]
-    val index = ordinal.asInstanceOf[Number].intValue()
     if (failOnError) {
-      ArrayExpressionUtils.checkArrayIndex(baseValue.numElements(), index, getContextOrNull())
+      // Check the bounds on the ordinal itself, before narrowing it to an Int: narrowed first, a
+      // BIGINT ordinal outside the INT range could wrap around into a valid position.
+      val index = ArrayExpressionUtils.checkArrayIndex(
+        baseValue.numElements(), ordinal.asInstanceOf[Number].longValue(), getContextOrNull())
       if (baseValue.isNullAt(index)) null else baseValue.get(index, dataType)
-    } else if (index >= baseValue.numElements() || index < 0) {
-      null
-    } else if (baseValue.isNullAt(index)) {
-      null
     } else {
-      baseValue.get(index, dataType)
+      val index = ordinal.asInstanceOf[Number].intValue()
+      if (index >= baseValue.numElements() || index < 0) {
+        null
+      } else if (baseValue.isNullAt(index)) {
+        null
+      } else {
+        baseValue.get(index, dataType)
+      }
     }
   }
 
@@ -436,8 +441,11 @@ case class GetArrayItem(
         } else {
           assignment
         }
+        // `$eval2` keeps the Java type of the index, so a TINYINT, SMALLINT or INT index binds
+        // to the int overload of `checkArrayIndex`, and a BIGINT index to the long overload,
+        // which checks it before narrowing it.
         s"""
-           |int $index = $utils.checkArrayIndex($eval1.numElements(), (int) $eval2, $errorContext);
+           |int $index = $utils.checkArrayIndex($eval1.numElements(), $eval2, $errorContext);
            |$body
          """.stripMargin
       })
