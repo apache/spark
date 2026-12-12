@@ -79,14 +79,6 @@ public interface SupportsReportStatistics extends Scan {
    * Spark requests schema pruning through {@link SupportsPushDownRequiredColumns}, retain the
    * columns referenced only by that fully pushed filter; otherwise those columns are pruned and the
    * filter is dropped from the adjustment.
-   * <p>
-   * Spark re-applies a fully pushed filter only to adjust statistics. It relies on the data source
-   * to evaluate the filter, and does not evaluate it again after the scan as long as it still
-   * matches a filter that was fully pushed down to this scan. Leaving it out is best-effort too:
-   * when an optimizer rule rewrites a re-applied filter into another predicate, for example by
-   * factoring out what it has in common with another filter, Spark evaluates the rewritten
-   * predicate after the scan. Columns that the scan retains only for such a filter are still
-   * read, and projected away after the scan, when Spark leaves the filter out.
    *
    * @since 4.3.0
    */
