@@ -1071,10 +1071,10 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     Seq("-infinity", "-infiniTy", "  -infinity  ", "  -inf  ").foreach { value =>
       checkEvaluation(cast(value, DoubleType), Double.NegativeInfinity)
     }
-    Seq("nan", "nAn", " nan ").foreach { value =>
+    Seq("nan", "nAn", " nan ", "+nan", "-nan", "+NAN", "-nAn", " -nan ").foreach { value =>
       checkEvaluation(cast(value, FloatType), Float.NaN)
     }
-    Seq("nan", "nAn", " nan ").foreach { value =>
+    Seq("nan", "nAn", " nan ", "+nan", "-nan", "+NAN", "-nAn", " -nan ").foreach { value =>
       checkEvaluation(cast(value, DoubleType), Double.NaN)
     }
   }
