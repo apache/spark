@@ -238,6 +238,7 @@ public class ReadAheadInputStream extends InputStream {
         asyncReadComplete.await();
       }
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       InterruptedIOException iio = new InterruptedIOException(e.getMessage());
       iio.initCause(e);
       throw iio;
@@ -393,6 +394,7 @@ public class ReadAheadInputStream extends InputStream {
       executorService.shutdownNow();
       executorService.awaitTermination(Long.MAX_VALUE, TimeUnit.SECONDS);
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       InterruptedIOException iio = new InterruptedIOException(e.getMessage());
       iio.initCause(e);
       throw iio;

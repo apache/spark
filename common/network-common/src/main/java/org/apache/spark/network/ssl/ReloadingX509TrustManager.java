@@ -202,6 +202,7 @@ public final class ReloadingX509TrustManager
       try {
         Thread.sleep(reloadInterval);
       } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
         running = false;
       }
       try {
