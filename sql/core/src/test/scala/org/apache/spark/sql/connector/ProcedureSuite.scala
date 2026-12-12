@@ -128,11 +128,18 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
         "paramType" -> toSQLType("INT")))
   }
 
-  test("SPARK-59962: an argument reading a value twice") {
-    // NULLIF reads the scalar subquery twice. Pre-evaluating it in a `Project` over the procedure
-    // would leave a plan `InvokeProcedures` does not expect.
+  test("a scalar subquery in an argument nested inside a function call") {
+    // The subquery sits inside `nullif`, which reads its value twice. The optimizer used to fold
+    // it into a literal before the procedure ran; it is now rejected like a subquery that is a
+    // whole argument.
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
-    checkAnswer(sql("CALL cat.ns.sum(nullif((SELECT 5), 3), 1)"), Row(6) :: Nil)
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("CALL cat.ns.sum(nullif((SELECT 5), 3), 1)")
+      },
+      condition = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_CALL",
+      parameters = Map("procedureName" -> toSQLId("sum")),
+      context = ExpectedContext(fragment = "(SELECT 5)", start = 23, stop = 32))
   }
 
   test("SPARK-61656: an argument with an IN subquery") {
@@ -148,19 +155,20 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
   }
 
   test("SPARK-61669: an argument with an IN subquery inside a scalar subquery") {
-    // Unlike the case above, `CheckAnalysis` accepts the IN subquery inside the scalar subquery.
-    // The optimizer inlines the scalar subquery, and `RewritePredicateSubquery` then evaluates
-    // the IN subquery in a join under the `Call`.
+    // Like the case above, `CheckAnalysis` accepts the IN subquery inside the scalar subquery,
+    // but the scalar subquery itself is rejected before the optimizer would inline it and
+    // `RewritePredicateSubquery` would evaluate the IN subquery in a join under the `Call`.
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
     checkError(
       exception = intercept[AnalysisException] {
         sql("CALL cat.ns.sum(1, (SELECT CAST(1 IN (SELECT 1) AS INT)))")
       },
-      condition = "NON_FOLDABLE_ARGUMENT",
-      parameters = Map(
-        "funcName" -> toSQLId("sum"),
-        "paramName" -> toSQLId("in2"),
-        "paramType" -> toSQLType("INT")))
+      condition = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_CALL",
+      parameters = Map("procedureName" -> toSQLId("sum")),
+      context = ExpectedContext(
+        fragment = "(SELECT CAST(1 IN (SELECT 1) AS INT))",
+        start = 19,
+        stop = 55))
   }
 
   test("SPARK-61669: an argument with a Python UDF") {
@@ -235,6 +243,62 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
   test("SPARK-61885: an argument with a valid uncorrelated EXISTS subquery") {
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
     checkAnswer(sql("CALL cat.ns.sum(CAST(EXISTS (SELECT 1) AS INT), 2)"), Row(3) :: Nil)
+  }
+
+  test("a scalar subquery argument") {
+    // The optimizer used to fold this one-row subquery into the literal 5 before the procedure
+    // ran. It is rejected up front, so that the result does not depend on that folding rule,
+    // which a planned single-pass resolver deliberately does not run.
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("CALL cat.ns.sum((SELECT 5), 1)")
+      },
+      condition = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_CALL",
+      parameters = Map("procedureName" -> toSQLId("sum")),
+      context = ExpectedContext(fragment = "(SELECT 5)", start = 16, stop = 25))
+  }
+
+  test("a scalar subquery in a named argument") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("CALL cat.ns.sum(in2 => (SELECT 5), in1 => 1)")
+      },
+      condition = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_CALL",
+      parameters = Map("procedureName" -> toSQLId("sum")),
+      context = ExpectedContext(fragment = "(SELECT 5)", start = 23, stop = 32))
+  }
+
+  test("a scalar subquery argument over a table") {
+    withTempView("src") {
+      spark.range(1, 3).createOrReplaceTempView("src")
+      catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("CALL cat.ns.sum((SELECT max(id) FROM src), 1)")
+        },
+        condition = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_CALL",
+        parameters = Map("procedureName" -> toSQLId("sum")),
+        context = ExpectedContext(
+          fragment = "(SELECT max(id) FROM src)",
+          start = 16,
+          stop = 40))
+    }
+  }
+
+  test("EXPLAIN rejects a scalar subquery argument without invoking the procedure") {
+    // `NonExecutableSum` throws if it runs. `ExplainCommand` reports an analysis failure of the
+    // explained statement in its output instead of throwing, so the error message in the output
+    // proves that the non-invoking path rejects the CALL without running the procedure.
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundNonExecutableSum)
+    def explainOutput(sqlText: String): String =
+      sql(s"EXPLAIN $sqlText").collect().map(_.getString(0)).mkString("\n")
+    val explain1 = explainOutput("CALL cat.ns.sum((SELECT 5), 1)")
+    assert(explain1.contains("SCALAR_SUBQUERY_IN_CALL"), explain1)
+    val explain2 =
+      explainOutput("EXECUTE IMMEDIATE 'CALL cat.ns.sum((SELECT 5), 1)'")
+    assert(explain2.contains("SCALAR_SUBQUERY_IN_CALL"), explain2)
   }
 
   test("type coercion") {
@@ -762,7 +826,6 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     catalog.createProcedure(Identifier.of(Array("ns"), "simple_ts"), SimpleTimestampProcedure)
     val expected = Row(Timestamp.valueOf("2026-01-01 00:00:00"), "x") :: Nil
     Seq(
-      "(SELECT TIMESTAMP '2026-01-01 00:00:00')",
       "CAST('2026-01-01 00:00:00' AS TIMESTAMP)",
       // A DATE, which needs an implicit cast to the TIMESTAMP parameter once bound.
       "DATE '2026-01-02' - INTERVAL '1' DAY").foreach { ts =>

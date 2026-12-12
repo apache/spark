@@ -10951,6 +10951,11 @@
           "<treeNode>"
         ]
       },
+      "SCALAR_SUBQUERY_IN_CALL" : {
+        "message" : [
+          "Scalar subqueries in the arguments of a CALL of the procedure <procedureName>. Pass the value directly instead, e.g. as a literal or a variable."
+        ]
+      },
       "SCALAR_SUBQUERY_IN_VALUES" : {
         "message" : [
           "Scalar subqueries in the VALUES clause."

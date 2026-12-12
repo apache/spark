@@ -39,12 +39,13 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
   }
 
   private def invokeProcedures(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
-    // A CALL with an IN or correlated EXISTS subquery, or an aggregate, window function,
-    // grouping function or generator, in an argument is left for the analyzer to reject. The
-    // optimizer would rewrite the subquery into a join under the `Call`, or could fold away the
-    // other expressions.
+    // A CALL with an IN or correlated EXISTS subquery, a scalar subquery, or an aggregate, window
+    // function, grouping function or generator, in an argument is left for the analyzer to reject.
+    // The optimizer would rewrite the subquery into a join under the `Call`, fold a one-row scalar
+    // subquery into a literal, or fold away the other expressions.
     case c: Call if c.resolved && c.bound && c.execute && c.checkArgTypes().isSuccess &&
         !c.args.exists(SubqueryExpression.hasInOrCorrelatedExistsSubquery) &&
+        !c.args.exists(SubqueryExpression.hasScalarSubquery) &&
         PlanHelper.specialExpressionsInUnsupportedOperator(c).isEmpty &&
         !c.args.exists(hasGroupingOrWindowFunctionWithoutOver) =>
       checkSubqueries(c)

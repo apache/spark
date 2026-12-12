@@ -5378,6 +5378,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     )
   }
 
+  def scalarSubqueryInCallError(procedureName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_CALL",
+      messageParameters = Map("procedureName" -> toSQLId(procedureName)),
+      origin = origin)
+  }
+
   def ordinalOutOfBoundsError(
       ordinal: Int,
       attributes: Seq[Attribute]): Throwable = {
