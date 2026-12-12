@@ -82,6 +82,34 @@ class ParseSqlResultSuite extends SparkFunSuite {
     assert(SqlStatementCodes.CreateMetricViewStmt.statementCode === -37)
   }
 
+  test("script cursor commands report their statement identifiers and codes") {
+    SQLConf.withExistingConf(new SQLConf) {
+      SQLConf.get.setConf(SQLConf.SQL_SCRIPTING_ENABLED, true)
+      SQLConf.get.setConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED, true)
+      val script = "BEGIN DECLARE c CURSOR FOR SELECT 1; OPEN c; FETCH c INTO v; CLOSE c; END"
+      val statements = (obj(script) \ "statements").children
+      assert(statements.map(s => (s \ "statement_identifier", s \ "statement_code")) === Seq(
+        (JString("DECLARE CURSOR"), JInt(-38)), (JString("OPEN"), JInt(53)),
+        (JString("FETCH"), JInt(45)), (JString("CLOSE CURSOR"), JInt(9))))
+    }
+  }
+
+  test("cursor declaration metadata uses the current call's parser settings") {
+    val script = """BEGIN DECLARE c CURSOR FOR SELECT "col"; END"""
+    SQLConf.withExistingConf(new SQLConf) {
+      SQLConf.get.setConf(SQLConf.SQL_SCRIPTING_ENABLED, true)
+      SQLConf.get.setConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED, true)
+      SQLConf.get.setConf(SQLConf.ANSI_ENABLED, true)
+      def columnName(quotedIdentifiers: Boolean): JValue = {
+        SQLConf.get.setConf(SQLConf.DOUBLE_QUOTED_IDENTIFIERS, quotedIdentifiers)
+        val declaration = (obj(script) \ "statements").children.head
+        (declaration \ "select_list").children.head \ "name"
+      }
+      assert(columnName(false) === JArray(Nil))
+      assert(columnName(true) === JArray(List(JString("col"))))
+    }
+  }
+
   test("batches return one statement object per statement with source spans") {
     Seq("select 1; select 2", "select 1; select 2;").foreach { sql =>
       val statements = objs(sql)

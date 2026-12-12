@@ -2911,7 +2911,12 @@ class AstBuilder extends DataTypeAstBuilder
       throw QueryParsingErrors.tableSampleSystemRepeatableError(ctx)
     }
 
-    val seed: Option[Long] = Option(ctx.seed).map(_.getText.toLong)
+    val seed = Option(ctx.seed).map { s =>
+      s.getText.toLongOption.getOrElse {
+        throw QueryParsingErrors.invalidNumericLiteralRangeError(
+          s.getText, Long.MinValue, Long.MaxValue, LongType.simpleString, s)
+      }
+    }
 
     ctx.sampleMethod() match {
       case ctx: SampleByRowsContext =>

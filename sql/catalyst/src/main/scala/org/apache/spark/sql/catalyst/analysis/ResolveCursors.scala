@@ -21,11 +21,11 @@ import java.util.Locale
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.SqlScriptingContextManager
-import org.apache.spark.sql.catalyst.expressions.{CursorReference, UnresolvedCursor}
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.expressions.{CursorDefinition, CursorReference, SubqueryExpression, UnresolvedCursor}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OpenCursor}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_CURSOR
-import org.apache.spark.sql.errors.DataTypeErrorsBase
+import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -33,77 +33,62 @@ import org.apache.spark.sql.internal.SQLConf
  * This rule:
  * 1. Normalizes cursor names based on case sensitivity configuration
  * 2. Separates qualified cursor names (label.cursor) into scope label and cursor name
- * 3. Looks up the cursor definition from the scripting context
+ * 3. Looks up the cursor in the scripting context or the scopes supplied for analysis
  * 4. Fails early if cursor is not found
  */
 class ResolveCursors extends Rule[LogicalPlan] with DataTypeErrorsBase {
 
-  override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveExpressionsWithPruning(
+  override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsWithPruning(
     _.containsPattern(UNRESOLVED_CURSOR)) {
-    case uc: UnresolvedCursor =>
-      resolveCursor(uc)
+    case p =>
+      p.transformExpressionsWithPruning(_.containsPattern(UNRESOLVED_CURSOR)) {
+        case uc: UnresolvedCursor =>
+          val ref = resolveCursor(uc)
+          p match {
+            case open: OpenCursor =>
+              // OPEN accepts only variables and foldable expressions. Its USING clause is
+              // not a subquery host, so reject a subquery before CheckAnalysis visits it.
+              open.args.find(SubqueryExpression.hasSubquery).foreach { arg =>
+                throw QueryCompilationErrors.unsupportedParameterExpression(arg)
+              }
+            case _ =>
+          }
+          ref
+      }
   }
 
   private def resolveCursor(uc: UnresolvedCursor): CursorReference = {
     val nameParts = uc.nameParts
-    val caseSensitive = SQLConf.get.caseSensitiveAnalysis
 
     // Parser already validates this, so we can assert
     assert(nameParts.length <= 2,
       s"Cursor reference has too many parts: ${nameParts.mkString(".")}")
 
-    // Split qualified name into scope label and cursor name
-    val (scopeLabel, cursorName) = if (nameParts.length == 2) {
-      // Qualified cursor: "label.cursor"
-      (Some(nameParts.head), nameParts.last)
+    val normalized = if (SQLConf.get.caseSensitiveAnalysis) {
+      nameParts
     } else {
-      // Unqualified cursor: "cursor"
-      (None, nameParts.head)
+      nameParts.map(_.toLowerCase(Locale.ROOT))
     }
-
-    // Normalize cursor name and scope label based on case sensitivity
-    val normalizedName = if (caseSensitive) {
-      cursorName
-    } else {
-      cursorName.toLowerCase(Locale.ROOT)
-    }
-
-    val normalizedScopeLabel = scopeLabel.map { label =>
-      if (caseSensitive) {
-        label
-      } else {
-        label.toLowerCase(Locale.ROOT)
+    val name = normalized.last
+    val scopeLabel = normalized.dropRight(1).headOption
+    val scriptingContext = SqlScriptingContextManager.get()
+    val definition = scriptingContext match {
+      case Some(manager) =>
+        scopeLabel match {
+          case Some(label) => manager.getContext.findCursorInScope(label, name)
+          case None => manager.getContext.findCursorByName(name)
+        }
+      case None => SuppliedLocalScopeRegistry.lookupCursor(normalized).map { cursor =>
+        // Resolving a name does not open it. Only the consumer of the body needs a unique query.
+        CursorDefinition(name, cursor.queryText)
       }
     }
-
-    // Look up cursor definition from scripting context using the extension API
-    val context = SqlScriptingContextManager.get()
-      .map(_.getContext)
-      .getOrElse {
-        // Cursors are only allowed within SQL scripts
-        throw new AnalysisException(
-          errorClass = "CURSOR_OUTSIDE_SCRIPT",
-          messageParameters = Map("cursorName" -> toSQLId(nameParts)))
-      }
-
-    // Use the SqlScriptingExecutionContextExtension API for cursor lookup
-    val cursorDef = normalizedScopeLabel match {
-      case Some(label) =>
-        // Qualified cursor: look up in specific labeled scope
-        context.findCursorInScope(label, normalizedName)
+    definition match {
+      case Some(cursor) => CursorReference(nameParts, name, scopeLabel, cursor)
       case None =>
-        // Unqualified cursor: search current and parent scopes
-        context.findCursorByName(normalizedName)
-    }
-
-    // If cursor not found, fail with appropriate error
-    cursorDef match {
-      case Some(definition) =>
-        // Create CursorReference with the cursor definition
-        CursorReference(nameParts, normalizedName, normalizedScopeLabel, definition)
-      case None =>
+        val inScript = scriptingContext.isDefined || SuppliedLocalScopeRegistry.inScript
         throw new AnalysisException(
-          errorClass = "CURSOR_NOT_FOUND",
+          errorClass = if (inScript) "CURSOR_NOT_FOUND" else "CURSOR_OUTSIDE_SCRIPT",
           messageParameters = Map("cursorName" -> toSQLId(nameParts)))
     }
   }

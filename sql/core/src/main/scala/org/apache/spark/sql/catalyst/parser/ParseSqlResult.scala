@@ -17,10 +17,14 @@
 
 package org.apache.spark.sql.catalyst.parser
 
-import java.util.Locale
+import java.util.{Locale, UUID}
 
+import scala.collection.immutable.VectorMap
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 
+import org.antlr.v4.runtime.{ParserRuleContext, TokenStreamRewriter}
+import org.antlr.v4.runtime.tree.{ParseTree, Trees}
 import org.json4s._
 import org.json4s.jackson.JsonMethods.{compact, parse => parseJson, render}
 
@@ -33,7 +37,7 @@ import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog.{HiveTableRelation, SessionCatalog}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext, TreeNodeTag}
 import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.classic.{SparkSession => ClassicSparkSession}
@@ -45,7 +49,9 @@ import org.apache.spark.sql.errors.{
   QueryCompilationErrors, QueryExecutionErrors, SqlScriptingErrors
 }
 import org.apache.spark.sql.exceptions.SqlScriptingException
-import org.apache.spark.sql.execution.{CommandExecutionMode, QueryExecution, SparkSqlParser}
+import org.apache.spark.sql.execution.{
+  CommandExecutionMode, QueryExecution, SparkSqlAstBuilder, SparkSqlParser
+}
 import org.apache.spark.sql.execution.command.{
   AlterViewAsCommand,
   CreateDataSourceTableCommand,
@@ -68,7 +74,7 @@ import org.apache.spark.sql.execution.datasources.{
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.metricview.logical.ResolvedMetricView
-import org.apache.spark.sql.types.{BooleanType, DataType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, MapType, StructType}
 
 /**
  * Mode for [[ParseSqlResult.fromSql]]. `PARSE` is unresolved. `ANALYZE` types
@@ -142,8 +148,139 @@ object ParseSqlAnalyzeContext {
  */
 object ParseSqlResult {
 
-  private val parser: ThreadLocal[SparkSqlParser] =
-    ThreadLocal.withInitial(() => new SparkSqlParser())
+  private case class CursorSyntax(refs: PlanReferences, columns: Seq[JObject])
+  private val cursorSyntaxTag = TreeNodeTag[CursorSyntax]("parseSqlCursorSyntax")
+  private case class OpenedCursor(parsed: LogicalPlan, analyzed: LogicalPlan)
+
+  private class BatchParser extends SparkSqlParser {
+    import SqlBaseParser._
+
+    // The declaration and its enclosing blocks share this parsed node within one fromSql call.
+    def cursorSyntax(d: DeclareCursor): CursorSyntax = d.getTagValue(cursorSyntaxTag).getOrElse {
+      val syntax = parseCursorSyntax(d.queryText)
+      d.setTagValue(cursorSyntaxTag, syntax)
+      syntax
+    }
+
+    // DECLARE stores SQL text, not a child plan. Inspect its syntax without binding any names.
+    private def parseCursorSyntax(text: String): CursorSyntax = parse(text) { p =>
+      val ctx = p.singleQuery()
+      val locations = new SubstituteParmsAstBuilder().extractParameterLocations(ctx)
+      val names = locations.namedParameterLocations.toSeq.sortBy(_._2.map(_.start).min).map(_._1)
+      val markers = markerJson(names, locations.positionalParameterLocations.size)
+      withErrorHandling(ctx, Some(text)) {
+        // Unlike expression markers, literal-only markers have no AST until OPEN substitutes
+        // their values. Do not visit them as numbers, data types, string literals, etc.
+        try {
+          val literals = if (markers.isEmpty) Nil else {
+            Trees.findAllRuleNodes(ctx, RULE_parameterMarker).asScala.toSeq
+          }
+          val unknown = if (literals.nonEmpty) UUID.randomUUID().toString.replace("-", "") else ""
+          def unknownName(name: String): Boolean = unknown.nonEmpty && name.contains(unknown)
+          val query = if (literals.isEmpty) astBuilder.visitSingleQuery(ctx) else {
+            cursorShape(p, literals, unknown)
+          }
+          val refs = collectPlanReferences(query)
+          val columns = collectSelectList(query).map { col =>
+            val parts = (col \ "name").children.collect { case JString(s) => s }
+            if (parts.exists(unknownName)) JObject("name" -> partsToJArray(Nil)) else col
+          }
+          CursorSyntax(refs.copy(sourceTables = refs.sourceTables.filterNot(_.exists(unknownName)),
+            pathNames = refs.pathNames.filterNot(unknownName),
+            routines = refs.routines.filterNot(_.parts.exists(unknownName)),
+            parameterMarkers = markers), columns)
+        } catch {
+          // The grammar can accept a body whose AST builder rejects it (e.g. DECIMAL(99)).
+          // That error belongs to OPEN. Without a buildable plan we can still report the markers.
+          case e: SparkThrowable with Throwable if !isInternalError(e) =>
+            CursorSyntax(PlanReferences(Nil, Nil, Set.empty, Nil, markers), Nil)
+        }
+      }
+    }
+
+    // Keep the stock AST's CTE scoping, projection and routine rules, including special syntax
+    // such as JSON_VALUE. String-built names that depend on a marker are tagged and omitted.
+    // This plan is for collecting syntax only; it is never passed to analysis or execution.
+    private def cursorShape(
+        p: SqlBaseParser,
+        literals: Seq[ParseTree],
+        unknown: String): LogicalPlan = {
+      val rewriter = new TokenStreamRewriter(p.getTokenStream)
+      literals.map { marker =>
+        val slot = marker.getParent.asInstanceOf[ParserRuleContext]
+        val ancestors = Trees.getAncestors(marker).asScala
+        ancestors.reverseIterator.collectFirst {
+          // Precision and scale, or a bucket numerator and denominator, are not independent.
+          case c: PrimitiveDataTypeContext => (c, "INT")
+          case c: SampleByBucketContext => (c, "0 PERCENT")
+          case c: SampleByPercentileContext => (c, "0 PERCENT")
+          case c: IntervalContext => (c, "INTERVAL '1' DAY")
+        }.getOrElse {
+          val inName = ancestors.exists {
+            case _: IdentifierLiteralContext | _: IdentifierReferenceContext |
+                 _: FunctionNameContext => true
+            case f: FunctionCallContext => f.functionName().identFunc != null
+            case _ => false
+          }
+          val value = if (slot.isInstanceOf[ParameterIntegerValueContext]) {
+            "1"
+          } else if (inName) {
+            s"'__${unknown}_${slot.start.getTokenIndex}'"
+          } else {
+            "'1'"
+          }
+          (slot, value)
+        }
+      }.distinct.foreach { case (site, value) =>
+        rewriter.replace(site.start, site.stop, s" $value ")
+      }
+      parseQuery(rewriter.getText())
+    }
+  }
+
+  private val parser = ThreadLocal.withInitial(() => new BatchParser)
+
+  // IDENTIFIER(expr)(args) has no routine name until the analyzer invokes its builder.
+  // Retain the call it builds so OPEN can report the routine in source order without
+  // evaluating expr again or guessing the routine from its resolved implementation.
+  private class OpenedRoutine[A, R](build: (Seq[String], Seq[A]) => R)
+    extends ((Seq[String], Seq[A]) => R) {
+    var result: Option[R] = None
+
+    override def apply(name: Seq[String], args: Seq[A]): R = {
+      val call = build(name, args)
+      result = Some(call)
+      call
+    }
+  }
+
+  private class CursorQueryParser extends SparkSqlParser {
+    def parseCursor(
+        text: String,
+        params: AnalyzeParameterContext): LogicalPlan = parseWithParameters(text, params) { p =>
+      // Substitution has finished. A type-only argument can bind as an expression, but it does
+      // not provide a value for literal-only grammar such as TABLESAMPLE or DECIMAL precision.
+      if (params.deferredPositions.nonEmpty) p.parameter_substitution_enabled = false
+      val ctx = p.singleQuery()
+      withErrorHandling(ctx, Some(text))(astBuilder.visitSingleQuery(ctx))
+    }
+
+    override val astBuilder: SparkSqlAstBuilder = new SparkSqlAstBuilder {
+      override protected def withFuncIdentClause(
+          ctx: SqlBaseParser.FunctionNameContext,
+          args: Seq[Expression],
+          builder: (Seq[String], Seq[Expression]) => Expression): Expression =
+        super.withFuncIdentClause(ctx, args, new OpenedRoutine(builder))
+
+      override protected def withFuncIdentClause(
+          ctx: SqlBaseParser.FunctionNameContext,
+          args: Seq[LogicalPlan],
+          builder: (Seq[String], Seq[LogicalPlan]) => LogicalPlan): LogicalPlan =
+        super.withFuncIdentClause(ctx, args, new OpenedRoutine(builder))
+    }
+  }
+
+  private val cursorQueryParser = ThreadLocal.withInitial(() => new CursorQueryParser)
 
   /** Parse `sql` as a batch and render the JSON result array. */
   def fromSql(
@@ -249,7 +386,7 @@ object ParseSqlResult {
       case scala.Right(s) => s.statement(plan, span, scopes, isCondition)
     }
     // The batch is analyzed on its own: a SQL script that calls parse_sql does
-    // not lend it its locals, and CALL is not run.
+    // not lend it its locals or cursors, and CALL is not run.
     SqlScriptingContextManager.create(null).runWith {
       InvokeProcedures.withoutInvocation {
         inCallConf(callConf) {
@@ -502,18 +639,44 @@ object ParseSqlResult {
       case _ => parent
     }
 
-  /** A lexical SQL script scope whose locals are known so far. */
+  /** A lexical SQL script scope whose locals and cursors are known so far. */
   private final class LocalScope(val label: String) {
-    private val declared = mutable.LinkedHashMap.empty[String, DataType]
+    private var declared = VectorMap.empty[String, DataType]
+    var cursors = Map.empty[String, SuppliedCursor]
+    private var changed = Set.empty[String]
+
     def declare(name: String, dataType: DataType): Unit =
-      declared.update(SuppliedVariableRegistry.variableNameKey(name), dataType)
+      declared = declared.updated(SuppliedVariableRegistry.variableNameKey(name), dataType)
     def contains(name: String): Boolean = declared.contains(name)
-    def snapshot: SuppliedLocalScope = SuppliedLocalScope(label, declared.toList)
+
+    def snapshot: SuppliedLocalScope = SuppliedLocalScope(label, declared.toList, cursors)
 
     def fork(): LocalScope = {
       val result = new LocalScope(label)
-      result.declared ++= declared
+      result.declared = declared
+      result.cursors = cursors
       result
+    }
+
+    def putCursor(name: String, cursor: SuppliedCursor): Unit = {
+      cursors += name -> cursor
+      changed += name
+    }
+
+    // A branch contributes its final state for each changed name once, even after redeclarations.
+    def cursorChanges: List[(String, SuppliedCursor)] =
+      changed.iterator.map(name => name -> cursors(name)).toList
+
+    def joinCursors(paths: Seq[List[(String, SuppliedCursor)]]): Unit = {
+      val pathCount = paths.size
+      paths.flatten.groupMap(_._1)(_._2).foreach { case (name, definitions) =>
+        val common = definitions.reduce(_.join(_))
+        val joined = if (definitions.size == pathCount) common else {
+          // Arms that did not touch this name still carry its entry state.
+          cursors.get(name).fold(common.copy(definite = false))(_.join(common))
+        }
+        putCursor(name, joined)
+      }
     }
   }
 
@@ -557,8 +720,10 @@ object ParseSqlResult {
    * `operand = value` condition per WHEN, as the interpreter evaluates it.
    *
    * Bindings propagate in order through ordinary blocks. After IF or CASE only identical
-   * bindings on every arm survive, including a no-op arm for a missing ELSE. Loops are visited
-   * once for coverage; after a loop we keep only bindings unchanged throughout the visit.
+   * bindings on every arm survive, including a no-op arm for a missing ELSE. Cursor names are
+   * tracked separately from their bodies: FETCH and CLOSE need a definite name, but OPEN also
+   * needs a single query text. Conditional names can still shadow an outer cursor. Loops are
+   * visited once for coverage; after a loop only unchanged bindings are certain.
    * Handlers start with bindings unchanged along the normal path of their block. EXIT handler
    * outcomes join the normal exit; a CONTINUE handler can resume in the middle of the block, so
    * only untouched bindings survive that block. We do not execute conditions, replay iterations
@@ -597,6 +762,8 @@ object ParseSqlResult {
     }
 
     // Visit even the suffix after a jump, but do not assume it ran at the target's exit.
+    // Jump targets are loops (whose additions are conditional) or blocks (which pop their scope).
+    // Only batch-wide bindings need to travel with the jump.
     val jumps = mutable.Map.empty[String, KnownBindings]
     def jump(label: String): Unit = state.foreach { _ =>
       val exit = snapshot
@@ -609,17 +776,31 @@ object ParseSqlResult {
       def statement(
           plan: LogicalPlan,
           origin: Origin,
-          isCondition: Boolean): Option[LogicalPlan] = {
-        val analyzed = visit(plan, origin, scopes, isCondition)
+          isCondition: Boolean,
+          localScopes: List[LocalScope] = scopes): Option[LogicalPlan] = {
+        val analyzed = visit(plan, origin, localScopes, isCondition)
         invariant = invariant.map(_.intersect(snapshot, unchangedOnly = true))
         analyzed
       }
       def walkCondition(s: SingleStatement): Unit =
         statement(s.parsedPlan, s.origin, isCondition = true)
       def branches(bodies: Seq[CompoundBody], otherwise: Option[CompoundBody]): Unit = {
+        val scope = scopes.head
         val entry = snapshot
-        alternatives(bodies ++ otherwise, entry, Option.when(otherwise.isEmpty)(entry))(
-          walk(_, scopes))
+        val paths = Seq.newBuilder[List[(String, SuppliedCursor)]]
+        if (otherwise.isEmpty) paths += Nil
+        alternatives(bodies ++ otherwise, entry, Option.when(otherwise.isEmpty)(entry)) { body =>
+          val arm = scope.fork()
+          walk(body, arm :: scopes.tail)
+          paths += arm.cursorChanges
+        }
+        scope.joinCursors(paths.result())
+      }
+      def loop(label: Option[String])(f: List[LocalScope] => Unit): Unit = {
+        val iteration = scopes.head.fork()
+        restore(stableDuring { f(iteration :: scopes.tail) })
+        scopes.head.joinCursors(Seq(Nil, iteration.cursorChanges))
+        joinJumps(label)
       }
       node match {
         case s: SingleStatement =>
@@ -634,11 +815,44 @@ object ParseSqlResult {
             body.collection.foreach(walk(_, inner))
           } else {
             def walkHandledBlock(): Unit = {
-              val handlerEntry = stableDuring { body.collection.foreach(walk(_, inner)) }
+              // Handlers are active from block entry. Successful cursor declarations just
+              // register their text, but a failed declaration or a variable initializer can
+              // dispatch before later cursors are declared.
+              var handlerCursors = inner.head.cursors
+              var inSafeHeader = true
+              val handlerEntry = stableDuring {
+                body.collection.foreach {
+                  case s: SingleStatement if inSafeHeader =>
+                    val resolved =
+                      statement(s.parsedPlan, s.origin, isCondition = false, localScopes = inner)
+                    resolved match {
+                      case Some(_: DeclareCursor) => handlerCursors = inner.head.cursors
+                      case Some(v: CreateVariable) =>
+                        inSafeHeader = v.defaultExpr.child match {
+                          case _: Literal => true
+                          case c: Cast if c.child.isInstanceOf[Literal] =>
+                            Cast.canUpCast(c.child.dataType, c.dataType)
+                          case _ => false
+                        }
+                      case _ => inSafeHeader = false
+                    }
+                  case child =>
+                    inSafeHeader = false
+                    walk(child, inner)
+                }
+              }
+              // Later declarations may shadow an outer cursor before an exception is raised.
+              val handlerScope = inner.head.fork()
+              handlerScope.cursors = handlerCursors
+              val later = inner.head.cursorChanges.filterNot { case (name, cursor) =>
+                handlerCursors.get(name).contains(cursor)
+              }
+              handlerScope.joinCursors(Seq(Nil, later))
               alternatives(body.handlers, handlerEntry, Some(snapshot)) { handler =>
                 // A single-statement handler can itself be a DECLARE without a BEGIN scope.
-                walk(handler, inner.map(_.fork()))
+                walk(handler, handlerScope.fork() :: inner.tail)
               }
+              inner.head.cursors = handlerScope.cursors
             }
             if (body.handlers.exists(_.handlerType == ExceptionHandlerType.CONTINUE)) {
               restore(stableDuring { walkHandledBlock() })
@@ -678,20 +892,18 @@ object ParseSqlResult {
           branches(c.conditionalBodies, c.elseBody)
         case w: WhileStatement =>
           walkCondition(w.condition)
-          restore(stableDuring { walk(w.body, scopes) })
-          joinJumps(w.label)
+          loop(w.label) { walk(w.body, _) }
         case r: RepeatStatement =>
-          restore(stableDuring {
-            walk(r.body, scopes)
-            walkCondition(r.condition)
-          })
-          joinJumps(r.label)
+          loop(r.label) { iteration =>
+            walk(r.body, iteration)
+            statement(r.condition.parsedPlan, r.condition.origin, isCondition = true,
+              localScopes = iteration)
+          }
         case l: LoopStatement =>
-          restore(stableDuring { walk(l.body, scopes) })
-          joinJumps(l.label)
+          loop(l.label) { walk(l.body, _) }
         case f: ForStatement =>
           val analyzed = statement(f.query.parsedPlan, f.query.origin, isCondition = false)
-          val loopScope = new LocalScope(f.variableName.getOrElse(""))
+          val loopScope = new LocalScope(f.variableName.getOrElse(UUID.randomUUID().toString))
           analyzed.foreach(_.output.foreach(a => loopScope.declare(a.name, a.dataType)))
           restore(stableDuring { walk(f.body, loopScope :: scopes) })
           joinJumps(f.label)
@@ -742,28 +954,116 @@ object ParseSqlResult {
         isCondition: Boolean = false): (JObject, Option[LogicalPlan]) = {
       val scope = AnalysisScope(session, analyzerOpt.getOrElse(session.sessionState.analyzer),
         relations.map(_._1))
-      val (analyzed, error) = CallAnalyzerRegistry.create(analyzerOpt).runWith {
-        SuppliedVariableRegistry.create(variables).runWith {
-          SuppliedRelationRegistry.create(relations).runWith {
-            SuppliedLocalScopeRegistry.create(scopes.reverse.map(_.snapshot)).runWith {
-              if (isCondition) {
-                analyzeCondition(session, analyzerOpt, plan, markers, span)
-              } else {
-                analyze(session, analyzerOpt, resolveTempDrop(plan), markers)
+      val (result, failure, opened) = try {
+        val (analyzed, query) = CallAnalyzerRegistry.create(analyzerOpt).runWith {
+          SuppliedVariableRegistry.create(variables).runWith {
+            SuppliedRelationRegistry.create(relations).runWith {
+              SuppliedLocalScopeRegistry.create(scopes.reverse.map(_.snapshot)).runWith {
+                val resolved = analyze(session, analyzerOpt, resolveTempDrop(plan), markers)
+                if (isCondition) checkCondition(resolved, span)
+                (resolved, openedCursorBody(resolved))
               }
             }
           }
         }
-      }
-      // Only a successfully analyzed declaration contributes a type. In particular a DECLARE
-      // with an explicit type and an invalid DEFAULT must not make its name visible.
-      val (result, failure) = try {
-        analyzed.foreach(record(_, scopes))
-        (analyzed, error)
+        // Record only effects possible on paths where the analyzed statement succeeds.
+        record(analyzed, scopes)
+        (Some(analyzed), None, query)
       } catch {
-        case e: SparkThrowable with Throwable if !isInternalError(e) => (None, Some(e))
+        case e: SparkThrowable with Throwable if !isInternalError(e) => (None, Some(e), None)
       }
-      (successJson(plan, result, failure, Some(scope), span), result)
+      (successJson(plan, result, failure, Some(scope), span, opened), result)
+    }
+
+    // A dynamic OPEN's USING expressions were resolved with script locals hidden. At execution
+    // the cursor body sees the OPEN site's locals again. Follow only commands that would run it:
+    // an OPEN inside EXPLAIN, for example, does not open the cursor.
+    @scala.annotation.tailrec
+    private def openedCursorBody(plan: LogicalPlan): Option[OpenedCursor] = plan match {
+      case ExecuteImmediateCommand(payload) => openedCursorBody(payload)
+      case OpenCursor(ref: CursorReference, args, names) =>
+        val name = ref.scopeLabel.toSeq :+ ref.normalizedName
+        if (SuppliedLocalScopeRegistry.lookupCursor(name).exists(!_.uniqueBody)) {
+          throw new AnalysisException("PARSE_SQL_ANALYZE_AMBIGUOUS_CURSOR",
+            Map("cursorName" -> toSQLId(ref.nameParts)), ref.origin)
+        }
+        Some(analyzeOpenCursor(ref.definition, args, names))
+      case _ => None
+    }
+
+    private def recordCursor(d: DeclareCursor, scope: Option[LocalScope]): Unit = {
+      val name = SuppliedVariableRegistry.variableNameKey(d.cursorName)
+      def reject(condition: String): Nothing =
+        throw new AnalysisException(condition, Map("cursorName" -> toSQLId(d.cursorName)), d.origin)
+      val local = scope.getOrElse(reject("CURSOR_OUTSIDE_SCRIPT"))
+      val declaration = SuppliedCursor(d.queryText)
+      local.cursors.get(name).foreach { previous =>
+        if (previous.definite) reject("CURSOR_ALREADY_EXISTS")
+        // Where the cursor existed it keeps its body; everywhere else DECLARE installs this one.
+        local.putCursor(name, previous.join(declaration).copy(definite = true))
+        reject("PARSE_SQL_ANALYZE_AMBIGUOUS_CURSOR")
+      }
+      local.putCursor(name, declaration)
+    }
+
+    /**
+     * OPEN resolves USING expressions in its own scope. The cursor query has a separate marker
+     * namespace: only those arguments, never the outer script's supplied markers, bind it.
+     * Keep literals, but stand in for every other permitted argument by type, without eval.
+     */
+    private def analyzeOpenCursor(
+        definition: CursorDefinition,
+        args: Seq[Expression],
+        names: Seq[String]): OpenedCursor = {
+      val legacy = SQLConf.get.legacyParameterSubstitutionConstantsOnly
+      val arguments = args.map {
+        // Literal.sql drops complex types on NULL, and CAST cannot spell element nullability.
+        case lit @ Literal(null, _: ArrayType | _: MapType | _: StructType) =>
+          lit -> !legacy
+        case lit: Literal => lit -> false
+        case e if e.foldable || e.isInstanceOf[VariableReference] =>
+          Literal.create(null, e.dataType) -> !legacy
+        case e => throw QueryCompilationErrors.unsupportedParameterExpression(e)
+      }
+      val text = definition.queryText
+      // Repeated aliases must select the last argument's value and deferred status together.
+      val normalized = HybridParameterContext.normalize(arguments, names)(identity)
+      val values = normalized.map(_._1)
+      val deferred = normalized.indices.filter(i => normalized(i)._2)
+      val params = AnalyzeParameterContext(HybridParameterContext(values, names), deferred.toSet)
+      val origin = Origin(
+        objectType = Some(CursorDefinition.OriginObjectType),
+        objectName = Some(definition.name),
+        sqlText = Some(text),
+        startIndex = Some(0),
+        stopIndex = Some(text.codePointCount(0, text.length) - 1))
+      CurrentOrigin.withOrigin(origin) {
+        val query = try {
+          cursorQueryParser.get().parseCursor(text, params)
+        } catch {
+          // The parameter pre-parser supplies its own contexts (e.g. for an unbound marker).
+          case e: AnalysisException if !isInternalError(e) =>
+            throw e.copy(context = e.getQueryContext.map {
+              case c: SQLQueryContext
+                  if c.originObjectType.isEmpty && c.sqlText.exists(_ eq text) =>
+                c.copy(originObjectType = origin.objectType, originObjectName = origin.objectName)
+              case c => c
+            })
+        }
+        val bound = if (arguments.nonEmpty && legacy) {
+          val optional = SQLConf.get.optionalReferencesEnabled &&
+            OptionalReferences.hasOptionalReferences(query)
+          // Legacy positional binding uses the original argument order even for repeated names.
+          GeneralParameterizedQuery(query, arguments.map(_._1), names, optional)
+        } else if (deferred.nonEmpty) {
+          // The pre-parser already validated the original argument list against optional markers.
+          GeneralParameterizedQuery(
+            query, deferred.map(values), deferred.map(names), hasOptionalReferences = false)
+        } else {
+          query
+        }
+        OpenedCursor(query, analyzePlan(session, analyzerOpt, bound))
+      }
     }
 
     private def sameName(left: Seq[String], right: Seq[String]): Boolean =
@@ -993,6 +1293,7 @@ object ParseSqlResult {
      * DROP removes a stand-in and never hides or removes the underlying catalog object.
      */
     private def record(analyzed: LogicalPlan, scopes: List[LocalScope]): Unit = analyzed match {
+      case d: DeclareCursor => recordCursor(d, scopes.headOption)
       case c: CreateVariable => recordDeclaration(c, scopes.headOption)
       case DropVariable(ResolvedIdentifier(_, ident), _) if scopes.isEmpty =>
         val id = SuppliedVariableRegistry.sessionIdentity(ident.name())
@@ -1053,24 +1354,14 @@ object ParseSqlResult {
     }
   }
 
-  private def analyzeCondition(
-      session: ClassicSparkSession,
-      analyzerOpt: Option[Analyzer],
-      plan: LogicalPlan,
-      markers: Seq[(String, DataType)],
-      span: StatementSpan): (Option[LogicalPlan], Option[SparkThrowable with Throwable]) = {
-    val (analyzed, error) = analyze(session, analyzerOpt, plan, markers)
-    analyzed match {
-      case Some(a) if a.output.map(_.dataType) != Seq(BooleanType) =>
-        val text = span.text
-        val origin = Origin(
-          startIndex = Some(0),
-          stopIndex = Some(span.length - 1),
-          sqlText = Some(text))
-        val e = SqlScriptingErrors.invalidBooleanStatement(origin, text)
-          .asInstanceOf[SparkThrowable with Throwable]
-        (None, Some(e))
-      case _ => (analyzed, error)
+  private def checkCondition(analyzed: LogicalPlan, span: StatementSpan): Unit = {
+    if (analyzed.output.map(_.dataType) != Seq(BooleanType)) {
+      val text = span.text
+      val origin = Origin(
+        startIndex = Some(0),
+        stopIndex = Some(span.length - 1),
+        sqlText = Some(text))
+      throw SqlScriptingErrors.invalidBooleanStatement(origin, text)
     }
   }
 
@@ -1147,18 +1438,12 @@ object ParseSqlResult {
       session: ClassicSparkSession,
       analyzerOpt: Option[Analyzer],
       plan: LogicalPlan,
-      markers: Seq[(String, DataType)])
-      : (Option[LogicalPlan], Option[SparkThrowable with Throwable]) = {
-    try {
-      // Refuse a script before any binding wraps it, as [[analyzePlan]] does after.
-      if (QueryExecution.isUnresolvedPlanSqlScript(plan)) {
-        throw QueryExecutionErrors.parseSqlAnalyzeUnsupportedScript()
-      }
-      val toAnalyze = bindSuppliedParameterMarkers(plan, markers)
-      (Some(analyzePlan(session, analyzerOpt, toAnalyze)), None)
-    } catch {
-      case e: SparkThrowable with Throwable if !isInternalError(e) => (None, Some(e))
+      markers: Seq[(String, DataType)]): LogicalPlan = {
+    // Refuse a script before any binding wraps it, as [[analyzePlan]] does after.
+    if (QueryExecution.isUnresolvedPlanSqlScript(plan)) {
+      throw QueryExecutionErrors.parseSqlAnalyzeUnsupportedScript()
     }
+    analyzePlan(session, analyzerOpt, bindSuppliedParameterMarkers(plan, markers))
   }
 
   private def parseKnownVariable(spec: (String, String)): (Seq[String], DataType) = {
@@ -1302,7 +1587,8 @@ object ParseSqlResult {
       analyzed: Option[LogicalPlan],
       analyzeError: Option[SparkThrowable with Throwable],
       scope: Option[AnalysisScope],
-      span: StatementSpan): JObject = {
+      span: StatementSpan,
+      opened: Option[OpenedCursor] = None): JObject = {
     val classification = SqlStatementCodes.classify(plan)
     val fields = mutable.ListBuffer.empty[JField]
     fields += "start" -> JInt(span.start)
@@ -1316,8 +1602,20 @@ object ParseSqlResult {
     // Omit unused collections / markers so consumers can treat absence as empty.
     // Parse names decide which references exist and in which role. ANALYZE
     // qualifies those names from the analyzed plan when it can match them.
-    val parseRefs = collectPlanReferences(plan)
-    val analyzedRefs = analyzed.map(collectPlanReferences)
+    val declaration = plan match {
+      case d: DeclareCursor => Some(parser.get().cursorSyntax(d))
+      case _ => None
+    }
+    // DECLARE has syntactic lineage in PARSE only. In ANALYZE the same definition may read
+    // different objects at each OPEN, depending on the scope and bindings at that statement.
+    val ownRefs = declaration.filter(_ => scope.isEmpty).map(_.refs)
+      .getOrElse(collectPlanReferences(plan))
+    val parseRefs = opened.fold(ownRefs)(o => ownRefs.withLineage(collectPlanReferences(o.parsed)))
+    val openedRefs = opened.map(o => collectPlanReferences(o.analyzed))
+    val analyzedRefs = analyzed.map { p =>
+      val refs = collectPlanReferences(p)
+      openedRefs.fold(refs)(refs.withLineage)
+    }
     val (targetTables, sourceTables, functions) = try {
       scope.map { s =>
         val analyzedTargets = analyzedRefs.map(_.targetTables).getOrElse(Nil)
@@ -1334,7 +1632,7 @@ object ParseSqlResult {
           uniqueIdentities(
             qualifyParseIdentities(
               parseRefs.sourceTables, analyzedSources, analysisSucceeded, s,
-              existing),
+              existing) ++ openedRefs.toSeq.flatMap(_.sourceTables),
             s),
           uniqueIdentities(qualifyRoutines(parseRefs.routines, s), s)
         )
@@ -1355,12 +1653,17 @@ object ParseSqlResult {
     if (functions.nonEmpty) {
       fields += "function_references" -> JArray(functions.map(partsToJArray).toList)
     }
-    val selectList = analyzed.map(collectTypedSelectList(_, plan))
-      .getOrElse(collectSelectList(plan))
+    val selectList = opened match {
+      case Some(body) => collectTypedSelectList(body.analyzed, body.parsed)
+      case None => declaration.map(_.columns).getOrElse {
+        analyzed.map(collectTypedSelectList(_, plan)).getOrElse(collectSelectList(plan))
+      }
+    }
     if (selectList.nonEmpty) {
       fields += "select_list" -> JArray(selectList.toList)
     }
-    parseRefs.parameterMarkers.foreach(markers => fields += "parameter_markers" -> markers)
+    val markers = declaration.fold(ownRefs.parameterMarkers)(_.refs.parameterMarkers)
+    markers.foreach(m => fields += "parameter_markers" -> m)
     analyzeError.foreach { e =>
       fields += "error" -> errorObject(e, span)
     }
@@ -1505,6 +1808,10 @@ object ParseSqlResult {
       role: TableRefRole)(f: (LogicalPlan, CteScope, TableRefRole) => Unit): Unit = {
     f(plan, scope, role)
     plan match {
+      case PlanWithUnresolvedIdentifier(_, _, call: OpenedRoutine[_, _]) =>
+        // A dynamic TVF builds its arguments together with the named plan, not as children of
+        // the placeholder. Walk that plan just as for a statically named TVF.
+        call.result.collect { case p: LogicalPlan => p }.foreach(visitPlan(_, scope, role)(f))
       case s: SingleStatement =>
         visitPlan(s.parsedPlan, scope, role)(f)
       case _ =>
@@ -1661,6 +1968,13 @@ object ParseSqlResult {
       routines: Seq[RoutineReference],
       parameterMarkers: Option[JObject]) {
     def functionNames: Seq[Seq[String]] = routines.map(_.parts).distinct
+
+    // Combine OPEN's USING references with its cursor query, keeping their markers separate.
+    def withLineage(other: PlanReferences): PlanReferences = copy(
+      targetTables = (targetTables ++ other.targetTables).distinct,
+      sourceTables = (sourceTables ++ other.sourceTables).distinct,
+      pathNames = pathNames ++ other.pathNames,
+      routines = (routines ++ other.routines).distinct)
   }
 
   /**
@@ -1704,6 +2018,8 @@ object ParseSqlResult {
 
     def visitExpr(e: Expression): Unit = e.foreach {
       case f: UnresolvedFunction => addFunction(f.nameParts)
+      case ExpressionWithUnresolvedIdentifier(_, _, call: OpenedRoutine[_, _]) =>
+        call.result.collect { case f: UnresolvedFunction => f.nameParts }.foreach(addFunction(_))
       // A routed JSON constructor is a function call too (a routine may own it).
       case j: UnresolvedJsonConstructor if j.routeThroughResolution =>
         addFunction(Seq(j.prettyName))
@@ -1720,6 +2036,13 @@ object ParseSqlResult {
       foreachExpressionDeep(p)(visitExpr)
       def add(parts: Seq[String]): Unit = addTable(parts, scope, role)
       p match {
+        case d: DeclareCursor if d ne plan =>
+          // A script reads the cursor's tables and routines. Its parameter bindings, however,
+          // do not extend into a cursor body; those markers belong to the DECLARE alone.
+          val refs = parser.get().cursorSyntax(d).refs
+          sourceTables ++= refs.sourceTables
+          routines ++= refs.routines
+          pathNames ++= refs.pathNames
         case u: UnresolvedRelation =>
           val parts = u.multipartIdentifier
           add(parts)
@@ -1789,19 +2112,16 @@ object ParseSqlResult {
       }
     }
 
-    val markers =
-      if (namedParams.isEmpty && unnamedCount == 0) {
-        None
-      } else {
-        val markerFields = mutable.ListBuffer.empty[JField]
-        if (namedParams.nonEmpty) {
-          markerFields += "named" -> JArray(namedParams.toList.map(JString))
-        }
-        if (unnamedCount > 0) markerFields += "unnamed_count" -> JInt(unnamedCount)
-        Some(JObject(markerFields.toList))
-      }
-    PlanReferences(
-      targetTables.toSeq, sourceTables.toSeq, pathNames.toSet, routines.toSeq, markers)
+    PlanReferences(targetTables.toSeq, sourceTables.toSeq, pathNames.toSet, routines.toSeq,
+      markerJson(namedParams.toSeq, unnamedCount))
+  }
+
+  private def markerJson(names: Seq[String], unnamedCount: Int): Option[JObject] = {
+    if (names.isEmpty && unnamedCount == 0) return None
+    val fields = mutable.ListBuffer.empty[JField]
+    if (names.nonEmpty) fields += "named" -> JArray(names.toList.map(JString))
+    if (unnamedCount > 0) fields += "unnamed_count" -> JInt(unnamedCount)
+    Some(JObject(fields.toList))
   }
 
   /**
