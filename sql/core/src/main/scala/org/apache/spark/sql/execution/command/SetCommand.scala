@@ -201,6 +201,15 @@ case class SetCommand(kv: Option[(String, Option[String])])
 
   override val output: Seq[Attribute] = _output
 
+  // The plan string goes to the event log and the SQL tab of the UI. Redact the value the same
+  // way as `SET key` does when it shows the value.
+  override protected def stringArgs: Iterator[Any] = kv match {
+    case Some((key, Some(value))) =>
+      val (_, redactedValue) = SQLConf.get.redactOptions(Seq((key, value))).head
+      Iterator(Some((key, Some(redactedValue))))
+    case _ => super.stringArgs
+  }
+
   override def run(sparkSession: SparkSession): Seq[Row] = runFunc(sparkSession)
 
 }
