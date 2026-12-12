@@ -22,6 +22,55 @@ Note that this migration guide describes the items specific to Structured Stream
 Many items of SQL migration can be applied when migrating Structured Streaming to higher versions.
 Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-guide.html).
 
+## Upgrading from Structured Streaming 4.5 to 5.0
+
+- Since Spark 5.0, the internal config
+  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled`, which Spark 4.5 deprecated (see
+  [SPARK-62866](https://issues.apache.org/jira/browse/SPARK-62866)), is removed. Spark always fails
+  a streaming query in which a stateful operator follows one of these operators, because the query
+  can return wrong results:
+  - A streaming aggregation or `distinct` in Update or Complete output mode. In Update mode, an
+    aggregation emits a group's row again in every trigger in which the group gets new rows, and a
+    `distinct` emits a row again in each later trigger in which a duplicate of it arrives; in
+    Complete mode, both emit every row at each trigger. The downstream operator takes each emitted
+    row as a new row, and can also drop rows older than the watermark as late.
+  - `flatMapGroupsWithState`, `mapGroupsWithState` or `applyInPandasWithState` with an event time
+    timeout. Its user function can emit rows with event times older than the watermark, which the
+    downstream operator can drop as late, and it can emit a row for a key again in a later trigger,
+    which the downstream operator takes as a new row. This holds in any output mode of the operator:
+    Spark cannot check what the function emits.
+
+  A `distinct` here is a SQL `SELECT DISTINCT` or `UNION`. The Dataset method `distinct()` is an
+  alias for `dropDuplicates()`, which emits each row only once, and does not count as such an
+  upstream operator. A `dropDuplicates` whose columns do not include the event time column does not
+  count as such a downstream operator. The only exception to the failure is a session that turns off
+  all streaming unsupported-operation checks with `spark.sql.streaming.unsupportedOperationCheck`.
+  Earlier versions let such a query run, with only a warning, when the config was set to `false`.
+  Some of those queries returned correct results, because their downstream operator dropped or
+  re-counted no rows; they fail now too. Setting the config to `false` now fails with an error, also
+  when it is set in the Spark configuration of an application, as for other removed configs; remove
+  the setting. Setting it to `true`, the old default, is accepted and has no effect. Such a query
+  also fails when it restarts from an existing checkpoint. The error names the upstream operator and
+  the primary fix. The fixes are:
+  - For an aggregation or `distinct`, run the query in Append output mode. In that mode, each
+    streaming aggregation and `distinct` must group by a column that has a watermark,
+    `mapGroupsWithState` must be replaced with `flatMapGroupsWithState` in Append mode, streaming
+    data cannot be sorted, and a real-time trigger cannot be used.
+  - For an event time timeout, use `transformWithState` with an event time column instead. It fails
+    the query when its function emits a row older than the watermark. If the logic does not need
+    event time, use a processing time timeout or no timeout instead, replace `mapGroupsWithState`,
+    whose output rows are updates, with `flatMapGroupsWithState` in Append mode, and run the query
+    in Append output mode if it has no streaming aggregation or `distinct`. Either way, Spark cannot
+    check what the function emits: make it emit each row once, and never with an event time older
+    than the watermark.
+  - In all cases, you can instead run the downstream stateful operator in a separate query that
+    reads the output of the upstream operator from a sink. After an aggregation or `distinct` in
+    Update or Complete output mode, or a function that emits a row for a key again, that query reads
+    a row again each time it is written, so it must handle updated rows.
+
+  A rewrite that adds, removes or replaces a stateful operator must start from a new checkpoint
+  location. (See [SPARK-62617](https://issues.apache.org/jira/browse/SPARK-62617) for more details.)
+
 ## Upgrading from Structured Streaming 4.4 to 4.5
 
 - Since Spark 4.5, the results of `kll_sketch_get_quantile_bigint`, `kll_sketch_get_quantile_float`
@@ -212,6 +261,26 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   - State format version 4 still orders the state of each input by its watermarked join key or
     its event time. It evicts an input by another column by a scan of that input's whole state
     in each micro-batch, instead of through the index of its state.
+- Since Spark 4.5, the internal config
+  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` is deprecated, and it will be
+  removed in Spark 5.0. Setting it logs a deprecation warning; its behavior does not change. Setting
+  it to `false` lets a streaming query that the correctness check for chained stateful operators
+  rejects run with only a warning, and such a query can return wrong results. A stateful operator
+  after a streaming aggregation or SQL `DISTINCT` (such as `SELECT DISTINCT`, or `UNION` without
+  `ALL`) in Update or Complete output mode takes each row that the upstream operator emits again as
+  a new row. The DataFrame and Dataset method `distinct()` is `dropDuplicates()`, which emits each
+  distinct row only once, so the check does not reject a stateful operator after it. A stateful
+  operator after `flatMapGroupsWithState`, `mapGroupsWithState` or `applyInPandasWithState` with an
+  event time timeout can drop rows of its output as late, or take a row that the function emits
+  again for a key as a new row. Instead of setting the config, change the query: run an aggregation
+  or SQL `DISTINCT` in Append output mode; use `transformWithState` with an event time column
+  instead of an event time timeout; or run the downstream stateful operator in a separate query that
+  handles updated rows. `transformWithState` with an event time column fails the query when its
+  function emits a row older than the watermark, but nothing stops its function from emitting a row
+  for a key again in a later trigger, which a downstream aggregation then counts again. Spark cannot
+  check what the function emits: make it emit each row once, and never with an event time older than
+  the watermark. (See [SPARK-62866](https://issues.apache.org/jira/browse/SPARK-62866) for more
+  details.)
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
@@ -417,7 +486,7 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 3.0 to 3.1
 
-- In Spark 3.0 and before, for the queries that have stateful operation which can emit rows older than the current watermark plus allowed late record delay, which are "late rows" in downstream stateful operations and these rows can be discarded, Spark only prints a warning message. Since Spark 3.1, Spark will check for such queries with possible correctness issue and throw AnalysisException for it by default. For the users who understand the possible risk of correctness issue and still decide to run the query, please disable this check by setting the config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false.
+- In Spark 3.0 and before, for the queries that have stateful operation which can emit rows older than the current watermark plus allowed late record delay, which are "late rows" in downstream stateful operations and these rows can be discarded, Spark only prints a warning message. Since Spark 3.1, Spark will check for such queries with possible correctness issue and throw AnalysisException for it by default. For the users who understand the possible risk of correctness issue and still decide to run the query, please disable this check by setting the config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false. This config was deprecated in Spark 4.5 and removed in Spark 5.0, and such queries always fail unless all streaming unsupported-operation checks are turned off with `spark.sql.streaming.unsupportedOperationCheck`.
 
 - In Spark 3.0 and before Spark uses `KafkaConsumer` for offset fetching which could cause infinite wait in the driver.
   In Spark 3.1 a new configuration option added `spark.sql.streaming.kafka.useDeprecatedOffsetFetching` (default: `true`)
