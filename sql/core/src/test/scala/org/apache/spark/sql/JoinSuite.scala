@@ -2117,6 +2117,129 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-62515: do not evaluate a condition that can fail above a lower inner join " +
+    "before its throwable condition") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("qa4", "qa3", "qa1", "qa2", "qa5", "qs") {
+        Seq((1, 1)).toDF("k", "z").write.saveAsTable("qa4")
+        Seq(2).toDF("w").write.saveAsTable("qa3")
+        Seq(1).toDF("k").write.saveAsTable("qa1")
+        Seq((1, 1)).toDF("k", "y").write.saveAsTable("qa2")
+        Seq(1).toDF("k").write.saveAsTable("qa5")
+        Seq((1, 5)).toDF("k", "v").write.saveAsTable("qs")
+        // The lower join keeps its only row, and `10 / (t1.k - t3.w) > 0` is false on it, so the
+        // divisions by zero written after it are not evaluated. They are in the WHERE clause, in
+        // the ON clause, over one side or both, or in an equality that could be a join key.
+        val c = "CASE WHEN t3.w < 0 THEN raise_error('neg') ELSE t3.w > t4.z END"
+        val lower = s"qa4 t4 JOIN qa3 t3 ON $c AND 10 / (t3.w - t4.z) > 0"
+        val withT1 = s"$lower JOIN qa1 t1 ON t1.k = t4.k"
+        Seq(
+          s"$lower JOIN qa1 t1 ON 10 / (t1.k - t3.w) > 0 AND t1.k = t4.k " +
+            "WHERE 10 / (t1.k - t4.z) > 0",
+          s"$lower JOIN qa1 t1 ON 10 / (t1.k - t3.w) > 0 AND t1.k = t4.k " +
+            "WHERE 10 / (t4.z - 1) > 0",
+          s"$lower JOIN qa1 t1 ON 10 / (t1.k - t3.w) > 0 AND t1.k = t4.k AND 10 / (t1.k - 1) > 0",
+          s"$lower JOIN qa1 t1 ON 10 / (t1.k - t3.w) > 0 AND 10 / (t1.k - 1) = t4.z",
+          // The barrier below a join without one of its own, or on the right side.
+          s"qa4 t4 JOIN qa3 t3 ON $c JOIN qa1 t1 ON t1.k = t4.k " +
+            "JOIN qa2 t2 ON t2.k = t1.k AND 10 / (t1.k - t3.w) > 0 WHERE 10 / (t2.y - 1) > 0",
+          s"qa5 t5 JOIN (qa4 t4 JOIN qa3 t3 ON $c) ON t5.k = t4.k " +
+            "JOIN qa1 t1 ON t1.k = t4.k AND 10 / (t1.k - t3.w) > 0 WHERE 10 / (t1.k - 1) > 0",
+          // Subqueries in the WHERE clause, which are rewritten to joins above the inner joins.
+          // Each one is false on the row of t1, which removes it before the division.
+          s"$withT1 WHERE (SELECT max(s.v) FROM qs s WHERE s.k = t1.k) IS NULL " +
+            "AND 10 / (t1.k - t4.z) > 0",
+          s"$withT1 WHERE EXISTS (SELECT 1 FROM qs s WHERE s.k = t1.k + 10) " +
+            "AND 10 / (t1.k - t4.z) > 0",
+          s"$withT1 WHERE NOT EXISTS (SELECT 1 FROM qs s WHERE s.k = t1.k) " +
+            "AND 10 / (t1.k - t4.z) > 0",
+          s"$withT1 WHERE t1.k NOT IN (SELECT s.k FROM qs s) AND 10 / (t1.k - t4.z) > 0",
+          // Two subqueries, or a left or right outer join over the inner joins, which leave a
+          // semi, left outer or right outer join between the condition and the lower join.
+          s"$withT1 WHERE EXISTS (SELECT 1 FROM qs s WHERE s.k = t1.k) " +
+            "AND EXISTS (SELECT 1 FROM qs s WHERE s.k = t1.k + 10) AND 10 / (t1.k - t4.z) > 0",
+          s"$withT1 WHERE (SELECT max(s.v) FROM qs s WHERE s.k = t1.k + 10) IS NULL " +
+            "AND (SELECT max(s.v) FROM qs s WHERE s.k = t1.k) IS NULL AND 10 / (t1.k - t4.z) > 0",
+          s"$withT1 LEFT JOIN qa2 t2 ON t2.k = t1.k " +
+            "WHERE EXISTS (SELECT 1 FROM qs s WHERE s.k = t1.k + 10) AND 10 / (t1.k - t4.z) > 0",
+          s"qa2 t2 RIGHT JOIN ($withT1) ON t2.k = t1.k " +
+            "WHERE EXISTS (SELECT 1 FROM qs s WHERE s.k = t1.k + 10) AND 10 / (t1.k - t4.z) > 0"
+        ).foreach { query =>
+          Seq("10MB", "-1").foreach { threshold =>
+            withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> threshold) {
+              checkAnswer(sql(s"SELECT * FROM $query"), Nil)
+              // With fewer output columns, `ColumnPruning` adds projections above the joins.
+              checkAnswer(sql(s"SELECT t1.k FROM $query"), Nil)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62515: do not evaluate a condition that can fail ahead of a Python UDF condition " +
+    "above a lower inner join with a throwable condition") {
+    import IntegratedUDFTestUtils._
+    assume(shouldTestPythonUDFs)
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("qa4", "qa3", "qa1", "qa2", "qs") {
+        Seq((1, 1)).toDF("k", "z").write.saveAsTable("qa4")
+        Seq(2).toDF("w").write.saveAsTable("qa3")
+        Seq(1).toDF("k").write.saveAsTable("qa1")
+        Seq((1, 1)).toDF("k", "y").write.saveAsTable("qa2")
+        Seq((1, 5)).toDF("k", "v").write.saveAsTable("qs")
+        registerTestUDF(TestPythonUDF(name = "pyUDF"), spark)
+        registerTestUDF(TestPythonUDF(name = "pyND", deterministic = false), spark)
+        // Returns 100 // x, so it fails on 0.
+        registerTestUDF(TestFailingPythonUDF(name = "pyFail"), spark)
+        // The UDF returns str(x). In all but the last four forms, the last UDF condition is false
+        // on the only row, and the division by zero after it is not evaluated. The UDF condition is
+        // evaluated on its side first, as without the barrier: also over a left outer join, with
+        // the UDF over its own result, with subqueries or a left outer join between two UDF
+        // conditions, and when the barrier is a filter with a UDF condition after it, has a UDF
+        // in it, is a UDF over a throwable argument, or is a non-deterministic UDF. The last four
+        // forms write a condition that is false on the row before a UDF condition that would fail
+        // on it: it is evaluated first, in the written order.
+        val lower = """qa4 t4 JOIN qa3 t3
+          |  ON CASE WHEN t3.w < 0 THEN raise_error('neg') ELSE t3.w > t4.z END
+          |  AND 10 / (t3.w - t4.z) > 0""".stripMargin
+        val withT1 = s"$lower JOIN qa1 t1 ON t1.k = t4.k"
+        val div = "10 / (t1.k - t4.z) > 0"
+        Seq(
+          s"$withT1 WHERE pyUDF(t1.k) = '5' AND $div" -> "t4.k",
+          s"$lower JOIN qa1 t1 ON t1.k = t4.k AND pyUDF(t1.k) = '5' AND $div" -> "t4.k",
+          s"$withT1 LEFT JOIN qa2 t2 ON t2.k = t1.k WHERE pyUDF(t1.k) = '5' AND $div" -> "t4.k",
+          s"$withT1 JOIN qa2 t2 ON t2.k = t1.k " +
+            s"WHERE pyUDF(concat(pyUDF(t2.y), 'x')) = '5' AND $div" -> "t4.k",
+          s"$withT1 WHERE EXISTS (SELECT 1 FROM qs s WHERE s.k = t1.k) AND pyUDF(t1.k) = '1' " +
+            s"AND t1.k IN (SELECT s.k FROM qs s) AND pyUDF(t1.k + 1) = '5' AND $div" -> "t4.k",
+          s"(SELECT t1.k AS k, t4.z AS z FROM $withT1 WHERE pyUDF(t1.k) = '1') x " +
+            "LEFT JOIN qa2 t2 ON t2.k = x.k " +
+            "WHERE pyUDF(x.k + 1) = '5' AND 10 / (x.k - x.z) > 0" -> "x.k",
+          "(SELECT * FROM qa4 t4 JOIN qa3 t3 ON t3.w > t4.z WHERE CASE WHEN t3.w < 0 " +
+            "THEN raise_error('neg') ELSE t3.w > t4.z END AND pyUDF(t3.w) = '2') l " +
+            "JOIN qa1 t1 ON t1.k = l.k WHERE pyUDF(t1.k) = '5' AND 10 / (t1.k - l.z) > 0" -> "t1.k",
+          "qa4 t4 JOIN qa3 t3 ON t3.w > t4.z AND CASE WHEN pyUDF(t3.w + t4.z) = '0' " +
+            "THEN raise_error('neg') ELSE true END JOIN qa1 t1 ON t1.k = t4.k " +
+            s"WHERE pyUDF(t1.k) = '5' AND $div" -> "t1.k",
+          "(SELECT * FROM qa4 t4 JOIN qa3 t3 ON t3.w > t4.z WHERE pyND(t3.w) = '2') l " +
+            "JOIN qa1 t1 ON t1.k = l.k WHERE pyUDF(t1.k) = '5' AND 10 / (t1.k - l.z) > 0" -> "t1.k",
+          "(SELECT * FROM qa4 t4 JOIN qa3 t3 ON t3.w > t4.z WHERE pyUDF(CASE WHEN t3.w < 0 " +
+            "THEN raise_error('neg') ELSE t3.w - t4.z END) = '1') l " +
+            "JOIN qa1 t1 ON t1.k = l.k WHERE pyUDF(t1.k) = '5' AND 10 / (t1.k - l.z) > 0" -> "t1.k",
+          s"$withT1 WHERE 10 / (t1.k - 2) > 0 AND pyFail(t1.k - 1) > 0" -> "t1.k",
+          s"$withT1 WHERE 10 / (t1.k - t3.w) > 0 AND (pyUDF(t1.k) = '5' OR $div)" -> "t1.k",
+          s"$withT1 WHERE 10 / (t1.k - t3.w) > 0 AND pyFail(t1.k - t4.z) > 0" -> "t1.k",
+          s"$lower JOIN qa1 t1 ON 10 / (t1.k - t3.w) > 0 AND t1.k = t4.k " +
+            "WHERE pyFail(t1.k - 1) > 0" -> "t1.k"
+        ).foreach { case (query, column) =>
+          checkAnswer(sql(s"SELECT * FROM $query"), Nil)
+          checkAnswer(sql(s"SELECT $column FROM $query"), Nil)
+        }
+      }
+    }
+  }
+
   test("SPARK-62241: do not compute an equality that can fail after a throwable join " +
     "condition as a join key") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {

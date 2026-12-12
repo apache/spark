@@ -3375,8 +3375,10 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
       condition: Seq[Expression],
       left: LogicalPlan,
       right: LogicalPlan,
-      afterBarrier: Boolean = false) = {
-    val (pushDownCandidates, stayUp) = splitMovable(condition, Seq(left, right), afterBarrier)
+      afterBarrier: Boolean = false,
+      udfsCanMove: Boolean = false) = {
+    val (pushDownCandidates, stayUp) =
+      splitMovable(condition, Seq(left, right), afterBarrier, udfsCanMove)
     val (leftEvaluateCondition, rightEvaluateCondition, commonCondition) =
       splitBySide(pushDownCandidates, left, right)
 
@@ -3451,12 +3453,6 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
   }
 
   /**
-   * Returns true if `e` is non-deterministic or throwable, so that it keeps the conjuncts written
-   * after it that can fail in place (see [[splitMovable]]).
-   */
-  private def isBarrier(e: Expression): Boolean = !e.deterministic || e.throwable
-
-  /**
    * Returns true if the conditions of a filter over a join of `joinType` with `conditions` are
    * written after a conjunct that keeps the ones that can fail in place (see the `afterBarrier`
    * parameter of [[splitMovable]]). An inner join, including an inner as-of join and an inner
@@ -3473,6 +3469,27 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
       conditions.exists(isBarrier)
 
   /**
+   * Returns true if the conditions of a filter over a join of `joinType` are written after a
+   * non-deterministic or throwable condition of an inner join, or of a filter over one, below
+   * the join (see `hasBarrierBelow`), which removes rows before them. For an inner join, it can be
+   * on either side. For a left outer, left single, left semi, left anti or existence join, it is
+   * on the left side, and for a right outer join on the right side: the side on which it also
+   * removes rows from the join's output. Below a non-inner join, it is also found through the left
+   * side of a left outer, left single, left semi, left anti or existence join and the right side
+   * of a right outer join, such as the ones that a subquery or an outer join leaves between the
+   * filter and such an inner join (`throughOuter` of `hasBarrierBelow`).
+   */
+  private def isAfterBarrierBelow(
+      joinType: JoinType,
+      left: LogicalPlan,
+      right: LogicalPlan): Boolean = joinType match {
+    case _: InnerLike => hasBarrierBelow(left) || hasBarrierBelow(right)
+    case LeftOuter | LeftSingle | LeftExistence(_) => hasBarrierBelow(left, throughOuter = true)
+    case RightOuter => hasBarrierBelow(right, throughOuter = true)
+    case _ => false
+  }
+
+  /**
    * The expressions that an as-of join evaluates to choose a match, before its ON condition: the
    * comparison of its MATCH_CONDITION or as-of keys, and the keys that it sorts its inputs by. A
    * nearest join that allows exact matches without a tolerance has its keys only in the latter.
@@ -3487,8 +3504,12 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
     // push the where condition down into join filter
     case f @ Filter(filterCondition, Join(left, right, joinType, joinCondition, hint))
         if canPushThrough(joinType) =>
+      // With a barrier below, a Python or external UDF condition may also move (see
+      // `splitMovable`), but not with a barrier in the join's own condition, as before.
+      val ownBarrier = isAfterBarrier(joinType, joinCondition)
+      val barrierBelow = !ownBarrier && isAfterBarrierBelow(joinType, left, right)
       val (movable, stayUp) = splitMovable(splitConjunctivePredicates(filterCondition),
-        Seq(left, right), isAfterBarrier(joinType, joinCondition))
+        Seq(left, right), ownBarrier || barrierBelow, udfsCanMove = barrierBelow)
       val (leftFilterConditions, rightFilterConditions, commonMovable) =
         splitBySide(movable, left, right)
       val commonFilterCondition = commonMovable ++ stayUp
@@ -3500,8 +3521,10 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
           val newRight = rightFilterConditions.
             reduceLeftOption(And).map(Filter(_, right)).getOrElse(right)
           // don't push throwable expressions into join condition, nor the other conjuncts that
-          // may not move. The ones that move may go ahead of the join condition: when it has a
-          // non-deterministic or throwable conjunct, only the ones that can not fail move.
+          // may not move. The ones that move may go ahead of the join condition: when it, or the
+          // condition of an inner join or a filter over one below it (see `hasBarrierBelow`), has
+          // a non-deterministic or throwable conjunct, only the ones that can not fail move, and,
+          // with such a conjunct below, the UDF conditions that `splitMovable` lets move.
           val (newJoinConditions, notInJoin) = commonMovable.partition(canEvaluateWithinJoin)
           val others = notInJoin ++ stayUp
           val newJoinCond = (newJoinConditions ++ joinCondition).reduceLeftOption(And)
@@ -3539,8 +3562,13 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
 
     // push down the join filter into sub query scanning if applicable
     case j @ Join(left, right, joinType, joinCondition, hint) if canPushThrough(joinType) =>
+      // The condition of an inner join is written after a barrier below it, as the conditions of
+      // a filter over it are.
+      val barrierBelow =
+        joinType.isInstanceOf[InnerLike] && isAfterBarrierBelow(joinType, left, right)
       val (leftJoinConditions, rightJoinConditions, commonJoinCondition) =
-        split(joinCondition.map(splitConjunctivePredicates).getOrElse(Nil), left, right)
+        split(joinCondition.map(splitConjunctivePredicates).getOrElse(Nil), left, right,
+          barrierBelow, udfsCanMove = barrierBelow)
 
       joinType match {
         case _: InnerLike | LeftSemi =>

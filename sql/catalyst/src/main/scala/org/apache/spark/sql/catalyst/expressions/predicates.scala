@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
+import org.apache.spark.sql.catalyst.plans.{InnerLike, LeftExistence, LeftOuter, LeftSingle, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LeafNode, LocalLimit, LogicalPlan, Offset, Project, Sample, Sort, Union}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.{CollationFactory, TypeUtils}
@@ -302,22 +303,42 @@ trait PredicateHelper extends AliasHelper with Logging {
    *
    * If `afterBarrier` is true, the conjuncts are treated as written after a conjunct outside
    * `conditions` that keeps the ones that can fail in place, such as a throwable one in the
-   * condition of the join below them, so only the ones that can not fail may move.
+   * condition of the join below them, so only the ones that can not fail may move. With
+   * `udfsCanMove` too, a deterministic conjunct that calls a Python or external UDF and is not
+   * throwable also moves, if every conjunct written before it moves. Kept above, such a conjunct
+   * would not keep the ones after it in place: `PushPredicateThroughNonJoin` may push them below
+   * the node that evaluates the UDF.
    */
   protected def splitMovable(
       conditions: Seq[Expression],
       plans: Seq[LogicalPlan],
-      afterBarrier: Boolean = false): (Seq[Expression], Seq[Expression]) = {
+      afterBarrier: Boolean = false,
+      udfsCanMove: Boolean = false): (Seq[Expression], Seq[Expression]) = {
     val (leading, following) = if (afterBarrier) {
       (Nil, conditions)
     } else {
       conditions.span(cond => cond.deterministic && !cond.throwable)
     }
     lazy val failable = AttributeSet.fromAttributeSets(plans.map(failableOutput))
-    val (cannotFail, stayUp) = following.partition { cond =>
+    def cannotFail(cond: Expression): Boolean =
       ExprUtils.canEvaluateUnconditionally(cond) && !cond.references.exists(failable.contains)
+    def movableUdf(cond: Expression): Boolean =
+      cond.deterministic && !cond.throwable && callsExternalUdf(cond)
+    val udfPrefix = if (afterBarrier && udfsCanMove) {
+      conditions.takeWhile(cond => cannotFail(cond) || movableUdf(cond)).length
+    } else {
+      0
     }
-    (leading ++ cannotFail, stayUp)
+    val (moving, stayUp) = following.zipWithIndex.partition { case (cond, i) =>
+      i < udfPrefix || cannotFail(cond)
+    }
+    (leading ++ moving.map(_._1), stayUp.map(_._1))
+  }
+
+  /** Returns true if `e` calls a Python or external UDF. */
+  private def callsExternalUdf(e: Expression): Boolean = e.exists {
+    case _: PythonUDF | _: ExternalUserDefinedFunction => true
+    case _ => false
   }
 
   /**
@@ -326,6 +347,45 @@ trait PredicateHelper extends AliasHelper with Logging {
    */
   protected def hasImmovableConjunct(condition: Expression, plans: Seq[LogicalPlan]): Boolean =
     splitMovable(splitConjunctivePredicates(condition), plans)._2.nonEmpty
+
+  /**
+   * Returns true if `e` is non-deterministic or throwable, so that it keeps the conjuncts written
+   * after it that can fail in place (see [[splitMovable]]).
+   */
+  protected def isBarrier(e: Expression): Boolean = !e.deterministic || e.throwable
+
+  /**
+   * Returns true if `plan` is, or has below it through inner joins, filters and projections, an
+   * inner join whose condition is non-deterministic or throwable, or a filter with such a
+   * condition over an inner join, possibly through filters and projections. The conditions of an
+   * inner join or a filter above `plan` are written after that condition, so it removes rows
+   * before they are evaluated (see the `afterBarrier` parameter of [[splitMovable]]). A filter
+   * with no inner join below it, e.g. one over a scan, does not count.
+   *
+   * With `throughOuter`, it also looks through the left side of a left outer, left single, left
+   * semi, left anti or existence join and the right side of a right outer join, on which such a
+   * condition also removes rows from the join's output, e.g. a join that a subquery is rewritten
+   * to over such an inner join.
+   */
+  protected def hasBarrierBelow(plan: LogicalPlan, throughOuter: Boolean = false): Boolean = {
+    def hasInnerJoin(plan: LogicalPlan): Boolean = plan match {
+      case Join(_, _, _: InnerLike, _, _) => true
+      case _: Filter | _: Project => hasInnerJoin(plan.children.head)
+      case _ => false
+    }
+    def below(plan: LogicalPlan): Boolean = hasBarrierBelow(plan, throughOuter)
+    plan match {
+      case Join(left, right, _: InnerLike, condition, _) =>
+        condition.exists(isBarrier) || below(left) || below(right)
+      case Join(left, _, LeftOuter | LeftSingle | LeftExistence(_), _, _) if throughOuter =>
+        below(left)
+      case Join(_, right, RightOuter, _, _) if throughOuter => below(right)
+      case Filter(condition, child) =>
+        (isBarrier(condition) && hasInnerJoin(child)) || below(child)
+      case Project(_, child) => below(child)
+      case _ => false
+    }
+  }
 
   /**
    * Returns a filter that its reference is a subset of `outputSet` and it contains the maximum
