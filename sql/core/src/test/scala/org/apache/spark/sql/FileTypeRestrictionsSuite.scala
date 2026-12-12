@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryCatalog, TableInfo}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.execution.python.{UserDefinedPythonFunction, UserDefinedPythonTableFunction}
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.expressions.{MutableAggregationBuffer, UserDefinedAggregateFunction}
 import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.internal.SQLConf
@@ -39,6 +40,7 @@ import org.apache.spark.sql.types.{ArrayType, DataType, FileType, IntegerType, L
  * routines declare a plain FILE, and FILE is not comparable.
  */
 class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
+  import testImplicits._
 
   override protected def sparkConf: SparkConf =
     super.sparkConf.set("spark.sql.catalog.testcat", classOf[InMemoryCatalog].getName)
@@ -187,6 +189,126 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
       sql("INSERT WITH SCHEMA EVOLUTION INTO testcat.t " +
         "SELECT 1 AS id, named_struct('a', 1) AS s, CAST(NULL AS FILE EXTERNAL) AS f")
       assert(spark.table("testcat.t").schema === schema.add("f", FileType.external))
+    }
+  }
+
+  test("a write to a table that accepts any schema cannot carry a FILE without a qualifier") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      Seq(
+        "SELECT 1 AS id, CAST(NULL AS FILE) AS f" -> "[`f`]",
+        "SELECT 1 AS id, named_struct('a', CAST(NULL AS FILE)) AS s" -> "[`s`.`a`]"
+      ).foreach { case (query, colNames) =>
+        val df = sql(query)
+        def checkRejected(body: => Unit): Unit = {
+          checkError(
+            exception = intercept[AnalysisException](body),
+            condition = "FILE_TYPE_UNKNOWN_WRITE",
+            sqlState = Some("42K01"),
+            parameters = Map("colNames" -> colNames))
+        }
+        checkRejected(sql(s"INSERT INTO testcat.t $query"))
+        checkRejected(sql(s"INSERT OVERWRITE testcat.t $query"))
+        checkRejected(sql(s"INSERT INTO testcat.t REPLACE WHERE id = 1 $query"))
+        checkRejected(df.writeTo("testcat.t").append())
+        checkRejected(df.writeTo("testcat.t").overwrite(col("id") === 1))
+        checkRejected(df.writeTo("testcat.t").overwritePartitions())
+        checkRejected(df.write.insertInto("testcat.t"))
+        // The table is not changed.
+        assert(spark.table("testcat.t").schema === new StructType().add("id", IntegerType))
+        assert(spark.table("testcat.t").count() === 0)
+      }
+    }
+  }
+
+  test("a write to a table that accepts any schema checks a FILE it declares as FILE EXTERNAL") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT, f FILE EXTERNAL) " +
+        "TBLPROPERTIES ('accept-any-schema' = 'true')")
+      val query = "SELECT 1 AS id, CAST(NULL AS FILE) AS f"
+      Seq(
+        () => sql(s"INSERT INTO testcat.t $query"),
+        () => sql(query).writeTo("testcat.t").append()
+      ).foreach { write =>
+        checkError(
+          exception = intercept[AnalysisException](write()),
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          sqlState = Some("42K01"),
+          parameters = Map("colNames" -> "[`f`]"))
+      }
+      assert(spark.table("testcat.t").count() === 0)
+    }
+  }
+
+  test("a write to a table that accepts any schema can carry a FILE EXTERNAL") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      sql(s"INSERT INTO testcat.t SELECT 1 AS id, CAST(NULL AS FILE EXTERNAL) AS f")
+      sql(s"INSERT INTO testcat.t SELECT 2 AS id, CAST(NULL AS FILE EXTERNAL) AS f")
+      sql("SELECT 3 AS id, CAST(NULL AS FILE EXTERNAL) AS f").writeTo("testcat.t").append()
+      assert(spark.table("testcat.t").count() === 3)
+    }
+  }
+
+  test("a streaming write to a table that accepts any schema checks its FILE") {
+    def startStream(exprs: Seq[String]): Unit = {
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        input.toDF().selectExpr(exprs: _*)
+          .writeStream
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .toTable("testcat.t")
+          .stop()
+      }
+    }
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      Seq(
+        Seq("value AS id", "CAST(NULL AS FILE) AS f") -> "[`f`]",
+        Seq("value AS id", "named_struct('a', CAST(NULL AS FILE)) AS s") -> "[`s`.`a`]"
+      ).foreach { case (exprs, colNames) =>
+        checkError(
+          exception = intercept[AnalysisException](startStream(exprs)),
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          sqlState = Some("42K01"),
+          parameters = Map("colNames" -> colNames))
+      }
+      // The table is not changed.
+      assert(spark.table("testcat.t").schema === new StructType().add("id", IntegerType))
+      assert(spark.table("testcat.t").count() === 0)
+    }
+  }
+
+  test("a streaming write to a table that accepts any schema can carry a FILE EXTERNAL") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        val query = input.toDF().selectExpr("value AS id", "CAST(NULL AS FILE EXTERNAL) AS f")
+          .writeStream
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .toTable("testcat.t")
+        try {
+          input.addData(1, 2)
+          query.processAllAvailable()
+        } finally {
+          query.stop()
+        }
+      }
+      assert(spark.table("testcat.t").count() === 2)
+    }
+  }
+
+  test("a streaming write to a sink that does not accept any schema is not checked") {
+    withTempDir { checkpointDir =>
+      val input = MemoryStream[Int]
+      val query = input.toDF().selectExpr("value AS id", "CAST(NULL AS FILE) AS f")
+        .writeStream
+        .format("memory")
+        .queryName("file_memory_sink")
+        .option("checkpointLocation", checkpointDir.getCanonicalPath)
+        .start()
+      query.stop()
     }
   }
 

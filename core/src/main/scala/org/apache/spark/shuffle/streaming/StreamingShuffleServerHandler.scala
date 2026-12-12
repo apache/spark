@@ -25,7 +25,7 @@ import io.netty.buffer.{ByteBuf, Unpooled}
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.LogKeys
 import org.apache.spark.network.client.{RpcResponseCallback, TransportClient}
-import org.apache.spark.network.server.{RpcHandler, StreamManager}
+import org.apache.spark.network.server.{OneForOneStreamManager, RpcHandler, StreamManager}
 import org.apache.spark.network.shuffle.streaming.{CreditControlMessage, StreamingShuffleMessage, TerminationAckMessage}
 import org.apache.spark.util.ErrorNotifier
 
@@ -58,7 +58,17 @@ class StreamingShuffleServerHandler(
   val futureClients: Array[CompletableFuture[TransportClient]] =
     Array.fill(numReaders)(new CompletableFuture[TransportClient]())
 
+  private val streamManager = new OneForOneStreamManager()
+
   setShuffleIdForLogging(shuffleId)
+
+  private def isConnectionOf(readerId: Int, client: TransportClient): Boolean = {
+    val f = futureClients(readerId)
+    f.isDone && !f.isCompletedExceptionally && (f.join() eq client)
+  }
+
+  private def isRegisteredReader(client: TransportClient): Boolean =
+    futureClients.indices.exists(isConnectionOf(_, client))
 
   override def receive(
       client: TransportClient,
@@ -71,8 +81,16 @@ class StreamingShuffleServerHandler(
 
       shuffleMessage match {
         case creditControlMessage: CreditControlMessage =>
-          futureClients(creditControlMessage.shuffleReaderId).complete(client)
+          val readerId = creditControlMessage.shuffleReaderId
+          if (!isConnectionOf(readerId, client) && !futureClients(readerId).complete(client)) {
+            throw new IllegalStateException(s"Shuffle reader $readerId cannot register on this " +
+              "connection: it is registered on another connection or no longer awaited.")
+          }
         case terminationAck: TerminationAckMessage =>
+          if (!isConnectionOf(terminationAck.shuffleReaderId, client)) {
+            throw new IllegalStateException("Termination ack for shuffle reader " +
+              s"${terminationAck.shuffleReaderId} is not from the connection of that reader.")
+          }
           logInfo(
             log"Received termination ack message from shuffle reader " +
               log"${MDC(LogKeys.SHUFFLE_READER_ID, terminationAck.shuffleReaderId)}"
@@ -85,9 +103,14 @@ class StreamingShuffleServerHandler(
           )
       }
     } catch {
-      case (ex: Throwable) =>
+      case (ex: Throwable) if isRegisteredReader(client) =>
         logError(log"Streaming shuffle server handler receive failed", ex)
         errorNotifier.markError(ex)
+      case (ex: Throwable) =>
+        logWarning(log"Streaming shuffle server handler closes the connection from " +
+          log"${MDC(LogKeys.SOCKET_ADDRESS, client.getSocketAddress)}, which is not a registered " +
+          log"shuffle reader, after a message on it failed: ${MDC(LogKeys.ERROR, ex)}")
+        client.getChannel.close()
     } finally {
       if (buf != null) {
         buf.release()
@@ -100,10 +123,7 @@ class StreamingShuffleServerHandler(
     // e.g. a client of another service that reached this port after the OS reused it, carries
     // none of this writer's data. The transport layer closes it after this call, so a reader
     // that has not registered yet sees the close and fails its own task.
-    val isRegisteredReader = futureClients.exists { f =>
-      f.isDone && !f.isCompletedExceptionally && (f.join() eq client)
-    }
-    if (isRegisteredReader) {
+    if (isRegisteredReader(client)) {
       logError(log"Streaming shuffle server handler caught exception.", cause)
       errorNotifier.markError(cause)
     } else {
@@ -116,5 +136,6 @@ class StreamingShuffleServerHandler(
   // not needed for streaming shuffle
   // cannot throw UnsupportedException because this function will be called
   // even if this feature is not used.
-  override def getStreamManager: StreamManager = null
+  // It must not be null either: with authentication, it is called when a connection closes.
+  override def getStreamManager: StreamManager = streamManager
 }

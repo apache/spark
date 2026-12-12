@@ -85,8 +85,11 @@ class StreamingShuffleClientHandler(
     channel = client.getChannel
     channel.config.setOption(ChannelOption.SO_RCVBUF, RECVBUF_SIZE)
     channel.config.setOption(ChannelOption.SO_SNDBUF, SENDBUF_SIZE)
-    sendCreditControlMessage(client, shuffleWriterId, 1) // Tell upstream writer that we're ready.
   }
+
+  // Tell upstream writer that we're ready. Called once the client bootstraps have run.
+  private[streaming] def register(client: TransportClient): Unit =
+    sendCreditControlMessage(client, shuffleWriterId, 1)
 
   // Update the number of outstanding bytes from this writer, toggling auto-read if necessary.
   // Can be called from main or Netty threads, so synchronization is required.

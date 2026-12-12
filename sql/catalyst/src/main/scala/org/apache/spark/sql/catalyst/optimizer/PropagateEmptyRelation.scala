@@ -84,7 +84,14 @@ abstract class PropagateEmptyRelationBase extends Rule[LogicalPlan] with CastSup
         val outputs = newPlan.output.zip(p.output)
         // the original Union may produce different output attributes than the new one so we alias
         // them if needed
-        if (outputs.forall { case (newAttr, oldAttr) => newAttr.exprId == oldAttr.exprId }) {
+        if (outputs.exists { case (newAttr, oldAttr) =>
+            newAttr.exprId == oldAttr.exprId && newAttr.metadata != oldAttr.metadata }) {
+          // The declared VARCHAR type of a union depends on all its children, see
+          // Union.mergeChildOutputs, so removing a child can change it. An alias cannot keep the
+          // union's metadata under the same expression ID, and a command such as a V2 write may
+          // have been resolved against it, so keep the union.
+          p
+        } else if (outputs.forall { case (newAttr, oldAttr) => newAttr.exprId == oldAttr.exprId }) {
           newPlan
         } else {
           val newOutput = outputs.map { case (newAttr, oldAttr) =>
