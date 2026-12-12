@@ -368,6 +368,8 @@ class CatalystTranspiler(AbstractTranspiler):
         non-null when proven so by an enclosing ``is not None`` guard recorded
         in ``self._nonnull_params``. ``len(x)`` is non-null when ``x`` is non-null
         because ``length`` of a non-null string always returns a non-null integer.
+        A lowered string method returns a non-null value or raises on a null
+        receiver or argument.
         """
         match node:
             case ast.Constant(value=v):
@@ -376,6 +378,10 @@ class CatalystTranspiler(AbstractTranspiler):
                 return name in self._nonnull_params
             case ast.Call(func=ast.Name(id="len"), args=[arg], keywords=[]):
                 return self._is_nonnull_node(params, arg)
+            case ast.Call(func=ast.Attribute(attr=method), args=args, keywords=[]) if (
+                method in _STRING_METHODS and len(args) == _STRING_METHODS[method][1]
+            ):
+                return True
             case _:
                 return False
 
@@ -743,11 +749,13 @@ class CatalystTranspiler(AbstractTranspiler):
                         "ternary with all-None branches has no usable column category"
                     )
                 return result_cat
+            case ast.Compare():
+                # A supported comparison lowers to a boolean column even when its
+                # operands are expressions such as lowered string-method calls.
+                return "bool"
             case _ if _is_definitely_boolean(node):
-                # Comparisons, `not`, and boolean ops produce a boolean column.
-                # Labeling them "numeric" (the old catch-all) let booleans into
-                # arithmetic/equality lowerings where ANSI analysis fails (e.g.
-                # `(x > 0) + 1`, valid Python) instead of falling back.
+                # Keep other boolean expressions, such as `not` and boolean ops,
+                # out of numeric lowerings that cannot accept boolean columns.
                 return "bool"
             case _:
                 # Remaining nodes (unsupported calls, subscripts, ...) don't

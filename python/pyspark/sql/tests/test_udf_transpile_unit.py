@@ -2619,6 +2619,79 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
             df = self.spark.createDataFrame([("a",)], "s string")
             self.assertNotIn("raise_error", self._optimized_plan(df.select(u("s"))))
 
+    def test_udf_transpile_string_method_comparison_return(self):
+        def return_comparison(s):
+            return s.lower() == "spark"
+
+        rows = [("Spark",), ("PySpark",), ("",)]
+        self.assertEqual(
+            self._vals(return_comparison, BooleanType(), "s string", rows),
+            [True, False, False],
+        )
+
+    def test_udf_transpile_string_method_comparisons_in_conditions(self):
+        def if_statement(s):
+            if s.lower() == "spark":
+                return 1
+            else:
+                return 0
+
+        def ternary(s):
+            return 1 if s.lower() == "spark" else 0
+
+        rows = [("Spark",), ("PySpark",), ("",)]
+        for func in (if_statement, ternary):
+            with self.subTest(case=func.__name__):
+                self.assertEqual(self._vals(func, LongType(), "s string", rows), [1, 0, 0])
+
+    def test_udf_transpile_guarded_string_method_results(self):
+        def startswith_lower(s):
+            return s.lower().startswith("http") if s is not None else False
+
+        def len_lower(s):
+            return len(s.lower()) if s is not None else 0
+
+        def compare_lower(s):
+            return s.lower() < "http" if s is not None else False
+
+        rows = [("HTTP://spark",), ("ftp://spark",), (None,)]
+        strict_transpilation = {
+            **_TRANSPILE_ON,
+            "spark.sql.experimental.optimizer.transpileNullStrictness": "strict",
+        }
+        with self.sql_conf(strict_transpilation):
+            df = self.spark.createDataFrame(rows, "s string")
+            for func, return_type in (
+                (startswith_lower, BooleanType()),
+                (len_lower, LongType()),
+                (compare_lower, BooleanType()),
+            ):
+                with self.subTest(case=func.__name__):
+                    udf, warnings = self._udf_and_warnings(func, return_type)
+                    self.assertTrue(udf.transpiled, warnings)
+                    self.assertNotIn("includes a NULL guard", warnings)
+                    projected = df.select(udf("s"))
+                    self.assertNotIn("raise_error", self._optimized_plan(projected))
+                    self.assertEqual(0, self._eval_python_count(projected))
+                    self.assertEqual(
+                        [row[0] for row in projected.collect()],
+                        [func(*row) for row in rows],
+                    )
+
+    def test_udf_transpile_nested_string_methods_keep_required_null_guard(self):
+        def startswith_lower(s):
+            return s.lower().startswith("http")
+
+        with self.sql_conf(_TRANSPILE_ON):
+            udf = self._transpiled_udf(startswith_lower, BooleanType())
+            df = self.spark.createDataFrame([(None,)], "s string")
+            projected = df.select(udf("s"))
+            plan = self._optimized_plan(projected)
+            self.assertNotIn("str.startswith()", plan)
+            self.assertIn("str.lower()", plan)
+            with self.assertRaisesRegex(Exception, r"cannot call str\.lower\(\) with a NULL"):
+                projected.collect()
+
     def test_udf_transpile_string_operands_fall_back(self):
         # Operand/type combos with no valid string lowering for the bound column
         # types fall back to the Python UDF, which raises the same way CPython does:
