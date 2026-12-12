@@ -281,11 +281,12 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
    * Some expressions that look alike are not total: GetArrayItem and ElementAt raise on an invalid
    * ordinal in ANSI mode, Like and RLike on an invalid pattern, and CreateMap on a NULL or a
    * duplicate key.
-   * Being total is more than not raising: `InferFiltersFromConstraints` and `ConstantPropagation`
-   * replace an attribute with a value equal to it under the operators this check accepts
-   * (`isTotalOperator`), so e.g. a cast of a value with a FLOAT or DOUBLE in it to a type with a
-   * STRING or a VARIANT in it is left out, although it can not fail: it tells -0.0 from 0.0,
-   * which are equal.
+   * Being total is more than not raising: `InferFiltersFromConstraints` turns a constraint inferred
+   * by replacing an attribute with a value equal to it into a filter only if this check accepts it
+   * (unless `spark.sql.legacy.inferFailableFiltersFromConstraints` is set), so the operators it
+   * accepts (`isTotalOperator`) leave out e.g. a cast of a value with a FLOAT or DOUBLE in it to a
+   * type with a STRING or a VARIANT in it, although it can not fail: it tells -0.0 from 0.0, which
+   * are equal.
    * Anything else (other functions, UDFs, nested IF/CASE WHEN, ...) conservatively returns false.
    * On top of that, the expression must be deterministic and must not contain subqueries.
    *
@@ -309,10 +310,11 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
    * their current types. Each expression declares it itself, see [[Expression.isTotal]]: one that
    * is always total mixes in [[NoThrow]], and one that is total only for some input types or in
    * some eval modes, such as [[Cast]] and the arithmetic expressions, overrides the method.
-   * `ConstantPropagation` replaces a child with a value equal to it under such an expression, so
-   * it must also give equal results for equal children, e.g. a cast of a DOUBLE to a STRING is
-   * left out, as it tells -0.0 from 0.0, and so is a cast of a UDT. Strings of a non-binary
-   * collation are guarded by the callers instead.
+   * `InferFiltersFromConstraints` relies on it, through [[canEvaluateUnconditionally]], for
+   * constraints inferred by replacing a child with a value equal to it, so it must also give equal
+   * results for equal children, e.g. a cast of a DOUBLE to a STRING is left out, as it tells -0.0
+   * from 0.0, and so is a cast of a UDT. Strings of a non-binary collation are guarded where the
+   * constraints are inferred instead.
    */
   def isTotalOperator(e: Expression): Boolean = e.isTotal
 }
