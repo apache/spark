@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
 import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, CreateTableAsSelect, Filter, LogicalPlan, ReplaceTableAsSelect}
-import org.apache.spark.sql.catalyst.util.V2ExpressionBuilder
+import org.apache.spark.sql.catalyst.util.{GenericArrayData, V2ExpressionBuilder}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, CachingInMemoryTableCatalog, CatalogV2Util, Column, ColumnDefaultValue, DefaultValue, GenerationExpression, Identifier, InMemoryBaseTable, InMemoryTableCatalog, MixedColumnIdTableCatalog, NullColumnIdInMemoryTableCatalog, NullTableIdAndNullColumnIdInMemoryTableCatalog, NullTableIdInMemoryTableCatalog, SupportsV1OverwriteWithSaveAsTable, TableCatalog, TableInfo, TypeChangeResetsColIdTableCatalog}
 import org.apache.spark.sql.connector.catalog.TableChange
 import org.apache.spark.sql.connector.catalog.TableChange.{AddColumn, UpdateColumnDefaultValue}
@@ -1980,6 +1980,31 @@ class DataSourceV2DataFrameSuite
         Row(1, Row("Alice")),
         Row(2, Row("Bob")),
         Row(3, null)))
+    }
+  }
+
+  test("refresh checks only the captured CHAR/VARCHAR fields of an array element") {
+    val t = "testcat.ns1.ns2.tbl"
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t (id INT, n ARRAY<STRUCT<c: CHAR(3)>>) USING foo")
+        val captured = spark.table(t)
+        assert(captured.queryExecution.analyzed.resolved)
+
+        sql(s"ALTER TABLE $t ADD COLUMN n.element.bad VARCHAR(1)")
+        // Bypass write-side normalization so the fresh read has to reject this row.
+        val element = InternalRow(UTF8String.fromString("x"), UTF8String.fromString("long"))
+        val row = InternalRow(1, new GenericArrayData(Seq(element)))
+        externalAppend(catalog("testcat"), testIdent, row)
+
+        checkAnswer(captured, Row(1, Seq(Row("x  "))))
+        checkError(
+          exception = intercept[SparkRuntimeException] { spark.table(t).collect() },
+          condition = "EXCEED_LIMIT_LENGTH",
+          parameters = Map("limit" -> "1"))
+      }
     }
   }
 

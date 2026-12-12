@@ -49,7 +49,7 @@ import org.apache.spark.sql.connector.catalog.{
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation}
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 
@@ -359,33 +359,33 @@ class RelationResolution(
    * carrying them through the analyzer instead would hand that state between components, where
    * losing it would silently drop the stand-ins.
    */
-  private def lookupSuppliedRelation(identity: => Seq[String]): Option[LogicalPlan] = {
-    if (SuppliedRelationRegistry.get().isEmpty) {
-      None
-    } else {
-      // Built once: the same identity is matched and then names the stand-in.
-      val name = identity
-      SuppliedRelationRegistry.lookup(name, conf.resolver).map { schema =>
-        val local = LocalRelation(schema)
-        local.setTagValue(SuppliedRelationRegistry.IDENTITY_TAG, name)
-        SubqueryAlias(name, local)
+  private def lookupSuppliedRelation(
+      identity: => Seq[String])(checkMode: => Unit): Option[LogicalPlan] = {
+    if (SuppliedRelationRegistry.get().isEmpty) return None
+    val name = identity
+    SuppliedRelationRegistry.lookup(name, conf.resolver).map { relation =>
+      checkMode
+      val schema = relation.schema.getOrElse {
+        throw QueryCompilationErrors.dataSchemaNotSpecifiedError(toSQLId(name))
       }
+      val local = LocalRelation(schema)
+      local.setTagValue(SuppliedRelationRegistry.IDENTITY_TAG, name)
+      SubqueryAlias(name, local)
     }
   }
 
   /**
-   * The stand-in for a supplied temp view identity, if one is supplied. A temp view never supports
-   * streaming reads (the stand-in is a batch relation) or time travel, so either fails with the
-   * error the view lookup it eclipses raises, and `identifier` names the relation in that error as
-   * the view lookup does.
+   * The stand-in for a supplied temp view identity, if one is supplied. The stand-in is a batch
+   * relation with no versions, so a streaming or time-travel read of it fails with the error the
+   * view lookup it eclipses raises for a non-streaming view or for time travel, and `identifier`
+   * names the relation in that error as the view lookup does.
    */
   private def lookupSuppliedTempView(
       identity: => Seq[String],
       identifier: Seq[String],
       isStreaming: Boolean,
       isTimeTravel: Boolean): Option[LogicalPlan] = {
-    val supplied = lookupSuppliedRelation(identity)
-    if (supplied.isDefined) {
+    lookupSuppliedRelation(identity) {
       if (isStreaming) {
         throw QueryCompilationErrors.readNonStreamingTempViewError(identifier.quoted)
       }
@@ -393,7 +393,6 @@ class RelationResolution(
         throw QueryCompilationErrors.timeTravelUnsupportedError(toSQLId(identifier))
       }
     }
-    supplied
   }
 
   /**
@@ -426,12 +425,12 @@ class RelationResolution(
       u: UnresolvedRelation,
       identifier: Seq[String],
       finalTimeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
-    val supplied = lookupSuppliedPersistentRelation(identifier)
     expandIdentifier(identifier) match {
-      case CatalogAndIdentifier(catalog, ident) if supplied.isDefined =>
-        checkSuppliedPersistentRead(u, catalog, ident, finalTimeTravelSpec)
-        supplied
       case CatalogAndIdentifier(catalog, ident) =>
+        val supplied = lookupSuppliedRelation(ident.toQualifiedNameParts(catalog)) {
+          checkSuppliedPersistentRead(u, catalog, ident, finalTimeTravelSpec)
+        }
+        if (supplied.isDefined) return supplied
         val planId = u.getTagValue(LogicalPlan.PLAN_ID_TAG)
         val writePrivileges = u.options.get(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
         val finalOptions = u.clearWritePrivileges.options
@@ -575,19 +574,6 @@ class RelationResolution(
     }
   }
 
-  /** A caller-supplied relation whose identity is `identifier` qualified as persistent. */
-  private def lookupSuppliedPersistentRelation(identifier: Seq[String]): Option[LogicalPlan] = {
-    if (SuppliedRelationRegistry.get().isEmpty) {
-      None
-    } else {
-      expandIdentifier(identifier) match {
-        case CatalogAndIdentifier(catalog, ident) =>
-          lookupSuppliedRelation(ident.toQualifiedNameParts(catalog))
-        case _ => None
-      }
-    }
-  }
-
   /**
    * Resolve a CDC (CHANGES) query: look up the catalog, call loadChangelog(), wrap in
    * ChangelogTable, and return a DataSourceV2Relation.
@@ -618,8 +604,8 @@ class RelationResolution(
   }
 
   /**
-   * Whether a CHANGES read of `u` names a supplied relation: a persistent stand-in under its
-   * qualified name, or a temp view stand-in under the identity a read of it resolves to.
+   * Whether a CHANGES read of `u` names a supplied relation under an identity the changelog lookup
+   * reads: a persistent identity or a two-part global temp identity.
    */
   private def isSuppliedChangelogTarget(u: UnresolvedRelation): Boolean = {
     val parts = u.multipartIdentifier
@@ -628,14 +614,14 @@ class RelationResolution(
     } else {
       val persistent = expandIdentifier(parts) match {
         case CatalogAndIdentifier(catalog, ident) =>
-          lookupSuppliedRelation(ident.toQualifiedNameParts(catalog)).isDefined
+          SuppliedRelationRegistry.lookup(ident.toQualifiedNameParts(catalog), conf.resolver)
+            .isDefined
         case _ => false
       }
-      val sessionScoped = parts.length == 1 &&
-        lookupSuppliedRelation(SuppliedRelationRegistry.sessionIdentity(parts.head)).isDefined
-      persistent || sessionScoped ||
-        lookupSuppliedRelation(SuppliedRelationRegistry.canonicalize(catalogManager, parts))
-          .isDefined
+      val globalTempDb = conf.getConf(StaticSQLConf.GLOBAL_TEMP_DATABASE)
+      val globalTemp = parts.length == 2 && parts.head.equalsIgnoreCase(globalTempDb) &&
+        SuppliedRelationRegistry.lookup(Seq(globalTempDb, parts(1)), conf.resolver).isDefined
+      persistent || globalTemp
     }
   }
 
@@ -651,7 +637,10 @@ class RelationResolution(
   private def adaptCachedRelation(cached: LogicalPlan, planId: Option[Long]): LogicalPlan = {
     val plan = cached transform {
       case multi: MultiInstanceRelation =>
-        val newRelation = multi.newInstance()
+        val newRelation = multi match {
+          case r: DataSourceV2Relation => DataSourceV2Relation.newInstanceForRead(r)
+          case _ => multi.newInstance()
+        }
         newRelation.copyTagsFrom(multi)
         newRelation
     }
@@ -836,19 +825,14 @@ class RelationResolution(
       resolvedCatalog: TableCatalog,
       table: Table): DataSourceV2Relation = {
     V2ReferenceUtils.validateLoadedTable(table, ref)
-    DataSourceV2Relation(
-      table = table,
-      output = ref.output,
-      catalog = Some(resolvedCatalog),
-      identifier = Some(ref.identifier),
-      options = ref.options)
+    ref.toRelation(table, resolvedCatalog)
   }
 
   private def adaptCachedRelation(cached: LogicalPlan, ref: V2TableReference): LogicalPlan = {
     cached transform {
       case r: DataSourceV2Relation if matchesReference(r, ref) =>
         V2ReferenceUtils.validateLoadedTable(r.table, ref)
-        r.copy(output = ref.output, options = ref.options)
+        ref.toRelation(r.table, r.catalog.get.asTableCatalog)
     }
   }
 
