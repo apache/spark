@@ -29,11 +29,13 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Concatenate,
     Dict,
     Iterator,
     List,
     NoReturn,
     Optional,
+    Self,
     Sequence,
     Tuple,
     Type,
@@ -43,7 +45,6 @@ from typing import (
 )
 
 import pyarrow as pa
-
 import pyspark.sql.connect.plan as plan
 from pyspark import _NoValue
 from pyspark._globals import _NoValueType
@@ -78,6 +79,12 @@ from pyspark.sql.connect.readwriter import DataFrameWriter, DataFrameWriterV2
 from pyspark.sql.connect.streaming.readwriter import DataStreamWriter
 from pyspark.sql.conversion import ArrowTableToRowsConversion
 from pyspark.sql.dataframe import (
+    _P,
+    _validate_approx_quantile_probabilities,
+    _validate_approx_quantile_relative_error,
+    _validate_random_split_weights,
+)
+from pyspark.sql.dataframe import (
     DataFrame as ParentDataFrame,
 )
 from pyspark.sql.dataframe import (
@@ -85,11 +92,6 @@ from pyspark.sql.dataframe import (
 )
 from pyspark.sql.dataframe import (
     DataFrameStatFunctions as ParentDataFrameStatFunctions,
-)
-from pyspark.sql.dataframe import (
-    _validate_approx_quantile_probabilities,
-    _validate_approx_quantile_relative_error,
-    _validate_random_split_weights,
 )
 from pyspark.sql.pandas.functions import _validate_vectorized_udf  # type: ignore[attr-defined]
 from pyspark.sql.pandas.types import from_arrow_schema, to_arrow_schema
@@ -2142,7 +2144,10 @@ class DataFrame(ParentDataFrame):
         return DataFrame(plan.ToDF(self._plan, list(cols)), self._session)
 
     def transform(
-        self, func: Callable[..., ParentDataFrame], *args: Any, **kwargs: Any
+        self,
+        func: Callable[Concatenate[Self, _P], ParentDataFrame],
+        *args: _P.args,
+        **kwargs: _P.kwargs,
     ) -> ParentDataFrame:
         result = func(self, *args, **kwargs)
         assert isinstance(result, DataFrame), (
@@ -2593,7 +2598,6 @@ def _test() -> None:
         del pyspark.sql.dataframe.DataFrame.mapInArrow.__doc__
     else:
         import pyarrow as pa
-
         from pyspark.loose_version import LooseVersion
 
         if LooseVersion(pa.__version__) < LooseVersion("21.0.0"):
