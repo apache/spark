@@ -22,7 +22,7 @@ import java.util.{Collections, Optional, OptionalLong}
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.sql.catalyst.analysis.{MultiInstanceRelation, NamedRelation, TimeTravelSpec}
 import org.apache.spark.sql.catalyst.catalog.{CatalogColumnStat, CatalogStatistics}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSeq, AttributeSet, Expression, ExpressionSet, Literal, ProjectionOverSchema, SortOrder, V2ExpressionUtils}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSeq, AttributeSet, Expression, ExpressionSet, InferredFilter, Literal, ProjectionOverSchema, SortOrder, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, ExposesMetadataColumns, Histogram, HistogramBin, LeafNode, LogicalPlan, Project, Statistics}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{EstimationUtils, FilterEstimation}
@@ -359,7 +359,8 @@ object ExternalLookupRelations {
  * @param inferredFilters Source-guaranteed Catalyst expressions inferred from pushed query
  *                        filters. Spark may add matching logical Filters for statistics adjustment.
  *                        Scans that opt into `useInferredFilterEstimation` keep them as metadata
- *                        and take the smaller estimate from the original and inferred predicates.
+ *                        and compare each connected group of original and inferred predicates.
+ *                        Removal of inferred predicates from executable filters is best effort.
  *                        They are discarded by join, aggregate, or variant extraction pushdown,
  *                        and do not duplicate `pushedFilters`.
  * @param mergeableScan whether this scan may be fused with an equivalent scan by a Spark-side scan
@@ -393,7 +394,7 @@ case class DataSourceV2ScanRelation(
     keyGroupedPartitioning: Option[Seq[Expression]] = None,
     ordering: Option[Seq[SortOrder]] = None,
     pushedFilters: Seq[Expression] = Seq.empty,
-    inferredFilters: Seq[Expression] = Seq.empty,
+    inferredFilters: Seq[InferredFilter] = Seq.empty,
     mergeableScan: Boolean = false,
     onlyRowWisePushdowns: Boolean = false,
     repeatableRead: Boolean = false) extends LeafNode with NamedRelation {
@@ -559,9 +560,8 @@ case class DataSourceV2ScanRelation(
   }
 
   /**
-   * Include residual filters in the original predicate group before comparing it with the
-   * inferred group. Re-read the unadjusted scan statistics instead of filtering this node's
-   * already adjusted stats, which would count the inferred selectivity a second time.
+   * Includes residual predicates when comparing mapped original and inferred groups. Re-read
+   * unadjusted scan statistics so a parent filter does not count inferred selectivity twice.
    */
   private[sql] def estimateStatsWithFilters(filters: Seq[Expression]): Option[Statistics] = {
     estimateStatsWithFilters(computeScanStats(), filters)
@@ -573,7 +573,7 @@ case class DataSourceV2ScanRelation(
     val originalCondition = ExpressionSet(outputBoundPushedFilters ++ filters).toSeq
       .reduceLeftOption(And).getOrElse(Literal.TrueLiteral)
     FilterEstimation(originalCondition, scanStats, output, childIsLeaf = true)
-      .estimateWithInferredCondition(inferredFilters.reduceLeft(And))
+      .estimateWithInferredFilters(inferredFilters)
   }
 
   private def computeFullStats(): Statistics = {
@@ -675,8 +675,8 @@ case class DataSourceV2ScanRelation(
           .map(o => o.copy(child = QueryPlan.normalizeExpressions(o.child, attributes)))
       ),
       // pushedFilters may reference columns pruned out of `output` (see the field doc), so they are
-      // normalized against the relation's full output rather than `output`. inferredFilters only
-      // reference `output` (pruneColumns drops the rest), so the same normalization is safe.
+      // normalized against the relation's full output. Inferred predicates reference the pruned
+      // output, but their originals can also reference columns pruned from it.
       pushedFilters = pushedFilters.map(QueryPlan.normalizeExpressions(_, attributes)),
       inferredFilters = inferredFilters.map(QueryPlan.normalizeExpressions(_, attributes))
     )

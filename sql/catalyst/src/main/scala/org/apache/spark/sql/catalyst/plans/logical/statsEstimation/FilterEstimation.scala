@@ -39,7 +39,7 @@ case class FilterEstimation(
     condition: Expression,
     childStats: Statistics,
     output: Seq[Attribute],
-    childIsLeaf: Boolean) extends Logging {
+    childIsLeaf: Boolean) extends Logging with PredicateHelper {
 
   private val colStatsMap = ColumnStatsMap(childStats.attributeStats)
 
@@ -86,21 +86,58 @@ case class FilterEstimation(
   }
 
   /**
-   * An inferred condition is implied by the original condition, so their selectivities must not
-   * be multiplied. Estimate each against the same input, with separate mutable column statistics,
-   * and keep the smaller estimate together with its size and column statistics.
+   * Estimates connected groups of original and inferred predicates without double counting.
+   * Predicates shared by two mappings connect their groups. Unrelated predicates and independent
+   * groups compound, with each comparison using the same input and separate column statistics.
    */
-  def estimateWithInferredCondition(inferredCondition: Expression): Option[Statistics] = {
-    for {
-      originalStats <- estimate
-      inferredStats <- copy(condition = inferredCondition).estimate
-    } yield {
-      if (originalStats.rowCount.get <= inferredStats.rowCount.get) {
-        originalStats
-      } else {
-        inferredStats
+  def estimateWithInferredFilters(inferredFilters: Seq[InferredFilter]): Option[Statistics] = {
+    if (childStats.rowCount.isEmpty) return None
+
+    val originals = ExpressionSet(splitConjunctivePredicates(condition)
+      .filterNot(_ == TrueLiteral))
+    val outputTypes = AttributeMap(output.map(a => a -> a.dataType))
+    var pending = inferredFilters.map { filter =>
+      ExpressionSet(filter.originalFilters.flatMap(splitConjunctivePredicates)) ->
+        ExpressionSet(splitConjunctivePredicates(filter.child))
+    }
+    val groups = mutable.ArrayBuffer.empty[(ExpressionSet, ExpressionSet)]
+    while (pending.nonEmpty) {
+      var sources = pending.head._1
+      var inferred = pending.head._2
+      pending = pending.tail
+      var expanded = true
+      while (expanded) {
+        val (connected, rest) = pending.partition { case (moreSources, moreInferred) =>
+          moreSources.exists(sources.contains) || moreInferred.exists(inferred.contains)
+        }
+        connected.foreach { case (moreSources, moreInferred) =>
+          sources ++= moreSources
+          inferred ++= moreInferred
+        }
+        pending = rest
+        expanded = connected.nonEmpty
+      }
+      // A rewritten residual may no longer match its reported original. Keep its ordinary
+      // estimate instead of treating it as an unrelated predicate and counting it twice.
+      val missing = sources -- originals
+      val missingInputsPruned = missing.forall(_.references.exists { attr =>
+        !outputTypes.get(attr).contains(attr.dataType)
+      })
+      if (originals.isEmpty || missingInputsPruned) {
+        groups += ((sources.intersect(originals), inferred))
       }
     }
+
+    val groupedOriginals = groups.foldLeft(ExpressionSet(Nil))(_ ++ _._1)
+    val selected = groups.map { case (sources, inferred) =>
+      val originalCondition = sources.toSeq.reduceLeftOption(And).getOrElse(TrueLiteral)
+      val inferredCondition = inferred.toSeq.reduceLeft(And)
+      Seq(originalCondition, inferredCondition).minBy { candidate =>
+        copy(condition = candidate).estimate.get.rowCount.get
+      }
+    }
+    val conditions = (originals -- groupedOriginals).toSeq ++ selected
+    copy(condition = conditions.reduceLeftOption(And).getOrElse(TrueLiteral)).estimate
   }
 
   /**
@@ -121,6 +158,8 @@ case class FilterEstimation(
    */
   def calculateFilterSelectivity(condition: Expression, update: Boolean = true): Option[Double] = {
     condition match {
+      case InferredFilter(child, _) => calculateFilterSelectivity(child, update)
+
       case And(cond1, cond2) =>
         val percent1 = calculateFilterSelectivity(cond1, update).getOrElse(1.0)
         val percent2 = calculateFilterSelectivity(cond2, update).getOrElse(1.0)
