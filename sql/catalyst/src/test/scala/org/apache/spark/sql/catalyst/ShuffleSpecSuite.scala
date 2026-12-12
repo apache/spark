@@ -332,6 +332,61 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-62614: createShuffleSpec keeps an identity-form position") {
+    val a = $"a".int
+    val b = $"b".int
+    val d = $"d".int
+    val x = $"x".int
+    val key = a + b
+    val bucketD = TransformExpression(TestBucketFunction, Seq(d), Some(4))
+    val bucketX = TransformExpression(TestBucketFunction, Seq(x), Some(4))
+    val clustered = ClusteredDistribution(Seq(key, d))
+    // `a + b` is its own cluster key, which `keyPositions` maps to nothing, while `bucket(4, d)`
+    // maps through its reference. Deriving the projection from `keyPositions` alone dropped the
+    // identity-form position and left a layout that neither keeps the keyed side's arity nor
+    // pairs.
+    val member = KeyedPartitioning(Seq(key, bucketD), Seq(InternalRow(2, 0), InternalRow(3, 1)))
+    // A position covering no cluster key is still projected away. White-box: the planner's
+    // candidate path requires single-reference expressions, so it cannot request this projection;
+    // the fixture pins `project` and `joinKeyPositions`.
+    val withExtra = KeyedPartitioning(Seq(key, bucketX, bucketD),
+      Seq(InternalRow(2, 0, 0), InternalRow(3, 1, 1)))
+    assert(member.isGrouped && withExtra.isGrouped, "test setup")
+
+    withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val spec = member.createShuffleSpec(clustered)
+      assert(spec.joinKeyPositions.isEmpty, "both positions cover a cluster key")
+      assert(spec.partitioning == member, s"the identity-form position is not projected, got $spec")
+
+      val narrowed = withExtra.createShuffleSpec(clustered)
+      assert(narrowed.joinKeyPositions.contains(Seq(0, 2)),
+        s"only the uncovered position goes, got $narrowed")
+      assert(narrowed.partitioning.expressions == Seq(key, bucketD))
+    }
+  }
+
+  test("SPARK-62614: an identity-form layout serves as a template") {
+    // `bucket(4, a)` clustered on itself, as a scan bucketed by the join key is. Only the identity
+    // form places it, and it lays another child out on that child's key at the position. The
+    // transform is never rebuilt, so a function Spark cannot evaluate is no obstacle, and the
+    // requirement is met by the expression *being* the cluster key.
+    val a = $"a".int
+    val k = $"k".int
+    val identityKey = TransformExpression(NonScalarBucketFunction, Seq(a), Some(4))
+    val spec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(identityKey), Seq(InternalRow(1), InternalRow(2))),
+      ClusteredDistribution(Seq(identityKey)))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+      assert(spec.canCreatePartitioning, "the identity form places it")
+      assert(spec.canEvaluatePartitioning, "nothing is rebuilt, so nothing is evaluated")
+      val built = spec.createPartitioning(Seq(k)).asInstanceOf[KeyedPartitioning]
+      assert(built.expressions == Seq(k), "the other side's key, as it stands")
+    }
+  }
+
   test("SPARK-59671: the specs a side offers are the layouts it reports") {
     val a = AttributeReference("a", IntegerType)()
     val b = AttributeReference("b", IntegerType)()

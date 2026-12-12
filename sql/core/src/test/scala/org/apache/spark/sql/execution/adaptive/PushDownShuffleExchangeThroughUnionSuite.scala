@@ -37,7 +37,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.connector.catalog.functions.BucketFunction
+import org.apache.spark.sql.connector.catalog.functions.{BucketFunction, NonScalarBucketFunction}
 import org.apache.spark.sql.execution.{
   FilterExec, InputAdapter, LocalLimitExec, ProjectExec, QueryExecution, ScalarSubquery, SortExec,
   SparkPlan, SparkStrategy, StampUnionDecisions, SubqueryExec, UnaryExecNode, UnionConfSnapshot,
@@ -3668,6 +3668,34 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
           leaf(x, KeyedPartitioning(Seq(x), Seq(InternalRow(1), InternalRow(3))))))
         assert(pushDown(incompatible).fastEquals(incompatible))
       }
+    }
+  }
+
+  test("SPARK-62614: a keyed target is used only where its own keys are evaluable") {
+    // This rule lays the union's other children out on the target's OWN expressions, unlike
+    // `EnsureRequirements`, which rebuilds them through `createPartitioning`. An identity-form
+    // transform whose function Spark cannot evaluate is therefore no target here, although it is
+    // one there. SQL cannot name a transform as the consumer's cluster key, so this is the only
+    // shape that reaches the difference.
+    withKeyedLayouts {
+      val a = attr("id")
+      def parent(transform: TransformExpression): TestPartitioningPlan = {
+        val keyed = leaf(a, KeyedPartitioning(Seq(transform), Seq(InternalRow(0), InternalRow(1))))
+        TestPartitioningPlan(
+          children = Seq(ensureShuffle(hash(a, 2), UnionExec(Seq(keyed, leaf(a))))),
+          required = Seq(ClusteredDistribution(Seq(transform))),
+          output = Seq(a))
+      }
+      // An evaluable identity-form key is a target: the union's other child is laid out on it.
+      val used = pushDown(parent(TransformExpression(BucketFunction, Seq(a), Some(2))))
+      assert(used.children.head.isInstanceOf[GroupPartitionsExec],
+        s"a target Spark can evaluate is used:\n$used")
+      assert(ValidateRequirements.validate(used))
+      // One it cannot evaluate is declined, although `EnsureRequirements` takes it as a template.
+      val declined = parent(TransformExpression(NonScalarBucketFunction, Seq(a), Some(4)))
+      val planned = pushDown(declined)
+      assert(planned.fastEquals(declined),
+        s"a target Spark cannot evaluate is not used:\n$planned")
     }
   }
 

@@ -3529,11 +3529,11 @@ class EnsureRequirementsSuite extends SharedSparkSession {
 
   test("SPARK-59289: a partitioning is never projected onto no position") {
     // The join key is `years(ts)` itself, so each side's partition expression is its own
-    // clustering key, which `keyPositions` maps to nothing. The pair meets at that position through
-    // the identity form and is taken as it stands: no grouping, no collapse onto one partition, no
-    // shuffle. The V2 co-partition key requirement looks at the expression's reference, `ts`, which
-    // is not a key, so it refuses this form and is turned off here. The guard against projecting
-    // onto no position is pinned by the SPARK-62737 test of that name.
+    // clustering key, the identity form. `positionsCoveringClusterKeys` counts it, so the
+    // projection keeps it and `project(Seq(0))` leaves the layout as it stands; the pair is then
+    // taken as it stands. The V2 co-partition key requirement counts the expression itself too,
+    // so the shape is admitted under the default. The assertions pin that neither side groups nor
+    // collapses, the pair does not shuffle, and the plan validates.
     val exprTs = AttributeReference("ts", IntegerType)()
     val transform = years(exprTs)
     val keys = Seq(InternalRow(1), InternalRow(2))
@@ -3542,7 +3542,6 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     val smj = SortMergeJoinExec(transform :: Nil, transform :: Nil, Inner, None, left, right)
     withSQLConf(
         SQLConf.V2_BUCKETING_ENABLED.key -> "true",
-        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
         SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
       val planned = EnsureRequirements.apply(smj)
       assert(groupPartitionsNodes(planned).isEmpty,
@@ -3557,11 +3556,11 @@ class EnsureRequirementsSuite extends SharedSparkSession {
 
   test("SPARK-62737: a shuffle target is never projected onto no position") {
     // `bucket(4, b + c)` is a function of the cluster keys `b` and `c` together, so the left side
-    // satisfies the clustering as it stands, but `keyPositions` maps no position: it has two
-    // references. The shuffle step asks for its spec, and projecting it onto no position would
-    // coalesce every partition into one, a layout the co-partition key requirement (turned off
-    // here) would otherwise be the only thing to refuse. The guard keeps the spec unprojected,
-    // which cannot serve as a layout (`canCreatePartitioning`), so both sides are shuffled.
+    // satisfies the clustering as it stands. Its only position covers `b`, so
+    // `positionsCoveringClusterKeys` keeps it and `projectedOnto` leaves the spec unprojected.
+    // The spec cannot serve as a layout (`canCreatePartitioning`: neither template places a
+    // transform over several columns), so both sides are shuffled rather than coalesced onto one
+    // partition.
     val b = AttributeReference("b", IntegerType)()
     val c = AttributeReference("c", IntegerType)()
     val x = AttributeReference("x", IntegerType)()
@@ -3591,9 +3590,7 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     // The left side is partitioned by `bucket(4, a)`, its own join key, and the right side by
     // `bucket(4, b)`, a function of its join key `b`. The join `bucket(4, a) = b` is not
     // co-partitioned: a matching row sits under `bucket(4, a)` on the left and under
-    // `bucket(4, b)` on the right, so neither side can serve and both are shuffled. The V2
-    // co-partition key requirement reads the left expression's reference `a`, which is not a key,
-    // so it is turned off here to reach the pairing.
+    // `bucket(4, b)` on the right, so neither side can serve and both are shuffled.
     val keys = Seq(InternalRow(1), InternalRow(2))
     val left = new DummySparkPlanWithBatchScanChild(
       outputPartitioning = KeyedPartitioning(Seq(bucket(4, exprA)), keys))
@@ -3603,7 +3600,6 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       SortMergeJoinExec(bucket(4, exprA) :: Nil, exprB :: Nil, Inner, None, left, right)
     withSQLConf(
         SQLConf.V2_BUCKETING_ENABLED.key -> "true",
-        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false") {
       val planned = EnsureRequirements.apply(smj)
       val shuffles = planned.collect { case s: ShuffleExchangeExec => s }
@@ -3718,25 +3714,22 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-59289: pushed positions compose with the ones a node already carries") {
+  test("SPARK-62614: an identity-form position serves as the layout") {
     val aL = AttributeReference("aL", IntegerType)()
     val cL = AttributeReference("cL", IntegerType)()
     val tsL = AttributeReference("tsL", IntegerType)()
     val tsR = AttributeReference("tsR", IntegerType)()
     val aR = AttributeReference("aR", IntegerType)()
-    // Partitioned by [bucket(4, cL), years(tsL), aL] and clustered on [years(tsL), aL], so the two
-    // position derivations disagree twice over. `positionsCoveringClusterKeys` keeps 1 and 2,
-    // because `years(tsL)` *is* a clustering key while `cL` is not named at all.
-    // `KeyedShuffleSpec.keyPositions` reads an expression's reference instead, so over the
-    // projected report [years(tsL), aL] it keeps only position 1, `tsL` being no clustering key of
-    // its own.
+    // Partitioned by [bucket(4, cL), years(tsL), aL] and clustered on [years(tsL), aL], so
+    // projecting the source onto its cluster keys merges the first two partitions and the
+    // per-child step really does put a grouping node there.
     //
-    // The right side reports nothing, so the pairing declines and the shuffle step pushes that 1
-    // into the node the per-child step already built. Read as a raw position it means
-    // `years(tsL)`, and the join would run grouped on the wrong column. Composed through the
-    // node's own [1, 2] it means `aL`, which is what the clustering asked for.
-    // Projecting onto 1 and 2 merges the first two, so the source does not satisfy as it stands
-    // and the per-child step really does put a projecting node there.
+    // `years(tsL)` is its own cluster key, which only the identity form places. The spec over the
+    // node's report must keep it and still serve as the layout: the other child is laid out on its
+    // own key `tsR` at that position, not on `years(tsR)`. The right side reports nothing, so it
+    // is shuffled onto this side's keys and the left keeps its layout. `years` declares
+    // `TimestampType`, so over the `IntegerType` argument here it is not evaluable; the identity
+    // template serves it all the same.
     val keys = Seq(InternalRow(1, 1, 1), InternalRow(2, 1, 1), InternalRow(3, 2, 2))
     val left = new DummySparkPlanWithBatchScanChild(
       outputPartitioning =
@@ -3746,6 +3739,89 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       children = Seq(left, right),
       requiredChildDistribution = Seq(
         ClusteredDistribution(Seq(years(tsL), aL)), ClusteredDistribution(Seq(tsR, aR))),
+      requiredChildOrdering = Seq(Nil, Nil))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val planned = EnsureRequirements.apply(parent)
+      val reported = planned.children.head.outputPartitioning.asInstanceOf[Expression]
+        .collectFirst { case k: KeyedPartitioning => k.expressions }
+      assert(reported.contains(Seq(years(tsL), aL)),
+        s"the left must keep both of its keys, got $reported")
+      val shuffles = planned.collect { case s: ShuffleExchangeExec => s.outputPartitioning }
+      assert(shuffles.size == 1,
+        s"only the right side is shuffled, got $shuffles")
+      val rightKey =
+        shuffles.head.asInstanceOf[KeyedPartitioning].expressions
+      assert(rightKey == Seq(tsR, aR),
+        s"the right side is laid out on its own key tsR, not on years(tsR), got $rightKey")
+      assert(ValidateRequirements.validate(planned),
+        s"the planned tree has to satisfy its requirements, got " +
+          s"${planned.children.map(_.outputPartitioning)}")
+    }
+  }
+
+  test("SPARK-62614: the identity template is preferred over a rebuilt transform") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val k = AttributeReference("k", IntegerType)()
+    val transform = TransformExpression(NonScalarBucketFunction, Seq(a), Some(4))
+    // The keyed side is partitioned on `bucket(4, a)`, which is both its own key and a function of
+    // the second join key `a`. The other side reports nothing, so the layout must serve as the
+    // target and take its own key `k` at the identity position, without evaluating `bucket`.
+    val left = new DummySparkPlanWithBatchScanChild(
+      outputPartitioning = KeyedPartitioning(Seq(transform), Seq(InternalRow(1), InternalRow(2))))
+    val right = DummySparkPlan(outputPartitioning = UnknownPartitioning(3))
+    val parent = DummySparkPlan(
+      children = Seq(left, right),
+      requiredChildDistribution = Seq(
+        ClusteredDistribution(Seq(transform, a)), ClusteredDistribution(Seq(k, b))),
+      requiredChildOrdering = Seq(Nil, Nil))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val planned = EnsureRequirements.apply(parent)
+      val reported = planned.children.head.outputPartitioning.asInstanceOf[Expression]
+        .collectFirst { case kp: KeyedPartitioning => kp.expressions }
+      assert(reported.contains(Seq(transform)), s"the left keeps its layout, got $reported")
+      val shuffles = planned.collect { case s: ShuffleExchangeExec => s.outputPartitioning }
+      assert(shuffles.size == 1, s"only the right side is shuffled, got $shuffles")
+      val rightKey = shuffles.head.asInstanceOf[KeyedPartitioning].expressions
+      assert(rightKey == Seq(k), s"the right side is laid out on its own key k, got $rightKey")
+      assert(ValidateRequirements.validate(planned),
+        s"the planned tree has to satisfy its requirements, got " +
+          s"${planned.children.map(_.outputPartitioning)}")
+    }
+  }
+
+  test("SPARK-59289: pushed positions compose with the ones a node already carries") {
+    val aL = AttributeReference("aL", IntegerType)()
+    val cL = AttributeReference("cL", IntegerType)()
+    val tsL = AttributeReference("tsL", IntegerType)()
+    val aR = AttributeReference("aR", IntegerType)()
+    // An earlier pass grouped [bucket(4, cL), years(tsL), aL] onto [years(tsL), aL], positions 1
+    // and 2 of the raw report. The node reports those two expressions.
+    //
+    // The new requirement clusters on `aL` alone, which is position 1 of what the node reports and
+    // position 2 of the raw child. Read as a raw position it would mean `years(tsL)`, and the join
+    // would run grouped on the wrong column. Composed through the node's own [1, 2] it means
+    // `aL`, which is what the clustering asked for.
+    val keys = Seq(InternalRow(1, 1, 1), InternalRow(2, 1, 1), InternalRow(3, 2, 2))
+    val raw = new DummySparkPlanWithBatchScanChild(
+      outputPartitioning =
+        KeyedPartitioning(Seq(bucket(4, cL), years(tsL), aL), keys))
+    val left = GroupPartitionsExec(raw, joinKeyPositions = Some(Seq(1, 2)))
+    val right = DummySparkPlan(outputPartitioning = UnknownPartitioning(3))
+    val parent = DummySparkPlan(
+      children = Seq(left, right),
+      requiredChildDistribution = Seq(
+        ClusteredDistribution(Seq(aL)), ClusteredDistribution(Seq(aR))),
       requiredChildOrdering = Seq(Nil, Nil))
 
     withSQLConf(
