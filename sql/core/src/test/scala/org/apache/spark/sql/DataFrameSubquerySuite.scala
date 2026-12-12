@@ -232,6 +232,20 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
   }
 
+  test("EXISTS predicate subquery over a select of an aggregation that carries an outer " +
+    "aggregate") {
+    // The subquery compares with an expression over an aggregate of the outer query that the
+    // select carries as ck, so it is pointed at ck.
+    val data = Seq((1, 10), (1, 20), (2, 30), (3, 40)).toDF("dept", "v")
+    val s = Seq(3).toDF("x")
+    val df = data.groupBy($"dept").agg((count("*") + $"dept").as("ck"))
+      .select($"dept", $"ck")
+      .where(s.where($"x" < count("*") + $"dept".outer()).exists())
+    checkAnswer(df, Row(3, 4) :: Nil)
+    val exists = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+    assert(exists.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("ck"))
+  }
+
   test("SPARK-15677: Queries against local relations with scalar subquery in Select list") {
     withTempView("t1", "t2") {
       Seq((1, 1), (2, 2)).toDF("c1", "c2").createOrReplaceTempView("t1")
