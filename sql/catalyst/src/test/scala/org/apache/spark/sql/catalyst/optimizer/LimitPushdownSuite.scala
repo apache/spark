@@ -22,7 +22,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, GenericInternalRow, PythonUDF}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, ColumnarUDF, GenericInternalRow, PythonUDF}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
@@ -434,6 +434,17 @@ class LimitPushdownSuite extends PlanTest {
     comparePlans(
       Optimize.execute(Union(Limit(5, evalPython(sorted)), Limit(5, evalPython(sorted)))
         .limit(3).analyze),
+      Limit(3, Union(LocalLimit(3, kept), LocalLimit(3, kept))).analyze)
+  }
+
+  test("the GlobalLimit stays when a columnar UDF evaluation sits between it and the Sort") {
+    val sorted = testRelation.orderBy($"a".asc).analyze
+    val udf = ColumnarUDF("columnarUDF", None, Nil, Seq(IntegerType), IntegerType,
+      Seq(sorted.output.head))
+    val result = AttributeReference("f", IntegerType)()
+    val kept = Limit(5, EvalColumnarUDFs(Seq(udf), Seq(result), sorted))
+    comparePlans(
+      Optimize.execute(Union(kept, kept).limit(3).analyze),
       Limit(3, Union(LocalLimit(3, kept), LocalLimit(3, kept))).analyze)
   }
 

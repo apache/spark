@@ -540,6 +540,8 @@ trait NonSQLExpression extends Expression {
       case a: Attribute => new PrettyAttribute(a)
       case a: Alias => PrettyAttribute(a.sql, a.dataType)
       case p: PythonFuncExpression => PrettyPythonUDF(p.name, p.dataType, p.children)
+      // The string of a columnar UDF ends with its result id.
+      case c: ColumnarUDF => PrettyAttribute(c.sql, c.dataType)
       case udf: ExternalUserDefinedFunction =>
         PrettyPythonUDF(udf.name.getOrElse(udf.prettyName), udf.dataType, udf.children)
       // Render a transpiled UDF like the UDF it wraps (options must not leak

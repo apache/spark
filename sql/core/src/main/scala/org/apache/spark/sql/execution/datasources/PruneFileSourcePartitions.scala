@@ -75,8 +75,9 @@ private[sql] object PruneFileSourcePartitions extends Rule[LogicalPlan] {
         filters.filter { f =>
           f.deterministic &&
             !SubqueryExpression.hasSubquery(f) &&
-            // Python UDFs might exist because this rule is applied before ``ExtractPythonUDFs``.
-            !f.exists(_.isInstanceOf[PythonUDF])
+            // Python and columnar UDFs might exist because this rule is applied before the rules
+            // that extract them.
+            !f.exists(e => e.isInstanceOf[PythonUDF] || e.isInstanceOf[ColumnarUDF])
         }.map { f =>
           if (f.references.exists(normalizedOutput.contains)) {
             normalizeRefs(f)
