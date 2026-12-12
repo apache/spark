@@ -87,8 +87,10 @@ object NaturalAndUsingJoinResolution extends DataTypeErrorsBase with SQLConfHelp
 
   /**
    * Wraps a NATURAL or USING join in a [[Project]] that hides `hiddenList` (the duplicate join
-   * keys). It also passes up the hidden columns of nested NATURAL and USING joins, taken from
-   * `joinHiddenOutput`.
+   * keys). It also passes up everything in `joinHiddenOutput`, the metadata output of the join:
+   * the hidden columns of nested NATURAL and USING joins, and the metadata columns of the join
+   * inputs, such as the file `_metadata` column. Otherwise this [[Project]] would hide them from
+   * the operators above.
    */
   def buildUsingJoinProject(
       projectList: Seq[NamedExpression],
@@ -98,8 +100,7 @@ object NaturalAndUsingJoinResolution extends DataTypeErrorsBase with SQLConfHelp
     val project = Project(projectList, join)
     project.setTagValue(
       Project.hiddenOutputTag,
-      hiddenList.map(_.markAsQualifiedAccessOnly()) ++
-        joinHiddenOutput.filter(_.qualifiedAccessOnly))
+      hiddenList.map(_.markAsQualifiedAccessOnly()) ++ joinHiddenOutput)
     project
   }
 
