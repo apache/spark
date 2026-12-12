@@ -2151,8 +2151,9 @@ package object config {
       .internal()
       .doc("When true, before co-scheduling a pipelined-shuffle stage group the DAGScheduler " +
         "checks that the group's total task demand fits in the currently free slots of its " +
-        "resource profile (total capacity minus the outstanding -- running plus enqueued -- " +
-        "tasks of other work), and fails the job with CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT " +
+        "resource profile (the slots of the executors that accept tasks, minus the outstanding " +
+        "tasks of other work: enqueued, plus running except on a decommissioning executor), " +
+        "and fails the job with CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT " +
         "rather than co-scheduling a group that cannot fit and deadlocking. Set to false for " +
         "deployments that admit capacity out-of-band (e.g. a slot reservation), which then own " +
         "admission. Only applies to jobs that use a pipelined shuffle dependency.")
