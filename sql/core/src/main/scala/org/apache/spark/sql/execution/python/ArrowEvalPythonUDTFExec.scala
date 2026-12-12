@@ -102,6 +102,10 @@ case class ArrowEvalPythonUDTFExec(
     }
   }
 
+  override def withRequiredChildOutput(
+      requiredChildOutput: Seq[Attribute]): ArrowEvalPythonUDTFExec =
+    copy(requiredChildOutput = requiredChildOutput)
+
   override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
     copy(child = newChild)
 }

@@ -40,13 +40,13 @@ import org.apache.hadoop.hive.serde2.typeinfo.TypeInfoFactory
 import org.apache.hadoop.io.{LongWritable, Writable}
 
 import org.apache.spark.{SparkException, SparkFiles, SparkRuntimeException, TestUtils}
-import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{ApplyFunctionExpression, AttributeReference, BindReferences, CodegenObjectFactoryMode, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project}
 import org.apache.spark.sql.catalyst.util.{DateTimeUtils, GenericArrayData, RandomUUIDGenerator}
 import org.apache.spark.sql.connector.catalog.functions.{ScalarFunction, SimpleFunction}
-import org.apache.spark.sql.execution.WholeStageCodegenExec
+import org.apache.spark.sql.execution.{GenerateExec, GlobalLimitExec, ProjectExec, SortExec, WholeStageCodegenExec}
 import org.apache.spark.sql.functions.{call_function, max}
 import org.apache.spark.sql.hive.{HiveGenericUDF, HiveGenericUDTF}
 import org.apache.spark.sql.hive.HiveShim.HiveFunctionWrapper
@@ -728,6 +728,60 @@ class HiveUDFSuite extends QueryTest with TestHiveSingleton {
       checkAnswer(
         sql("SELECT udtf_count2(a) FROM (SELECT 1 AS a FROM src LIMIT 3) t"),
         Row(3) :: Row(3) :: Nil)
+    }
+  }
+
+  test("SPARK-61573: non-root LIMIT over a Hive UDTF keeps the sorted input's rows") {
+    withUserDefinedFunction("hive_explode" -> true) {
+      sql(s"CREATE TEMPORARY FUNCTION hive_explode AS '${classOf[GenericUDTFExplode].getName}'")
+      withTempView("t") {
+        (1 to 10).map(v => (v, v * 2, Seq(v, -v))).toDF("k", "c", "a")
+          .createOrReplaceTempView("t")
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+            SQLConf.TOP_K_SORT_FALLBACK_THRESHOLD.key -> "1") {
+          val sorted = "(SELECT * FROM t ORDER BY k DESC) s"
+          // Passes `c` through, so the rule adds the sort key `k` and re-sorts after the shuffle.
+          val withInput =
+            sql(s"SELECT c, e FROM $sorted LATERAL VIEW hive_explode(a) x AS e").limit(2)
+          assert(hasLocalSortAfterShuffle(withInput))
+          val expected = Seq(Row(20, 10), Row(20, -10))
+          checkAnswer(withInput.union(withInput), expected ++ expected)
+          // Selects only the UDTF's output, whose terminate() rows have no input row to pair
+          // with, so it keeps the previous plan.
+          val generatorOnly = sql(s"SELECT hive_explode(a) FROM $sorted").limit(2)
+          assert(!hasLocalSortAfterShuffle(generatorOnly))
+          val generate = generatorOnly.distinct().queryExecution.executedPlan.collectFirst {
+            case g: GenerateExec => g
+          }
+          assert(generate.exists(_.requiredChildOutput.isEmpty))
+        }
+      }
+    }
+  }
+
+  test("SPARK-61573: non-root LIMIT over a Hive UDTF that forwards rows from close() " +
+      "on an empty partition") {
+    withUserDefinedFunction("udtf_count2" -> true) {
+      sql(s"ADD JAR ${testUDTFJar.getCanonicalPath}")
+      sql("CREATE TEMPORARY FUNCTION udtf_count2 " +
+        "AS 'org.apache.spark.sql.hive.execution.GenericUDTFCount2'")
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        val df = sql("SELECT udtf_count2(value) FROM " +
+          "(SELECT key, value FROM src WHERE key < 0 ORDER BY key) s").limit(2)
+        checkAnswer(df.union(df), Seq.fill(4)(Row(0)))
+      }
+    }
+  }
+
+  // Whether the single-partition shuffle of a non-root LIMIT is followed by a local sort.
+  private def hasLocalSortAfterShuffle(limited: DataFrame): Boolean = {
+    // DISTINCT makes the LIMIT non-root, so it is planned as GlobalLimitExec over a shuffle.
+    val plan = limited.distinct().queryExecution.executedPlan
+    plan.exists {
+      case GlobalLimitExec(_, s: SortExec, _) => !s.global
+      case GlobalLimitExec(_, ProjectExec(_, s: SortExec), _) => !s.global
+      case _ => false
     }
   }
 
