@@ -214,7 +214,15 @@ class SparkEnv (
    * @param envVars The environment variables for the worker.
    */
   private case class PythonWorkersKey(
-      pythonExec: String, workerModule: String, daemonModule: String, envVars: Map[String, String])
+      pythonExec: String,
+      workerModule: String,
+      daemonModule: String,
+      envVars: Map[String, String]) {
+    /** Whether the workers' environment carries `sessionUUID`, see [[releasePythonWorkers]]. */
+    def belongsToSession(sessionUUID: String): Boolean =
+      envVars.get("SPARK_JOB_ARTIFACT_UUID").contains(sessionUUID) ||
+        envVars.get("PYSPARK_SPARK_SESSION_UUID").contains(sessionUUID)
+  }
   private val pythonWorkers = mutable.HashMap[PythonWorkersKey, PythonWorkerFactory]()
 
   /**
@@ -300,16 +308,18 @@ class SparkEnv (
     new AtomicReference[VersionedCredentials]()
 
   private[spark] def stop(): Unit = {
-    val shouldStop = synchronized {
+    // A worker given back during the stop can remove its stopped factory from `pythonWorkers`,
+    // so the factories to stop are copied under the lock.
+    val factoriesToStop = synchronized {
       if (isStopped) {
-        false
+        None
       } else {
         isStopped = true
-        true
+        Some(pythonWorkers.values.toSeq)
       }
     }
-    if (shouldStop) {
-      pythonWorkers.values.foreach(_.stop())
+    factoriesToStop.foreach { factories =>
+      factories.foreach(_.stop())
       // After the factories, whose workers import from it, have stopped.
       try {
         if (globalPythonModulesDirectoryMade) {
@@ -398,9 +408,8 @@ class SparkEnv (
       daemonModule: String,
       envVars: Map[String, String],
       worker: PythonWorker): Unit = {
-    synchronized {
-      val key = PythonWorkersKey(pythonExec, workerModule, daemonModule, envVars)
-      pythonWorkers.get(key).foreach(_.stopWorker(worker))
+    returnPythonWorker(PythonWorkersKey(pythonExec, workerModule, daemonModule, envVars), worker) {
+      _.stopWorker(worker)
     }
   }
 
@@ -419,9 +428,8 @@ class SparkEnv (
       daemonModule: String,
       envVars: Map[String, String],
       worker: PythonWorker): Unit = {
-    synchronized {
-      val key = PythonWorkersKey(pythonExec, workerModule, daemonModule, envVars)
-      pythonWorkers.get(key).foreach(_.releaseWorker(worker))
+    returnPythonWorker(PythonWorkersKey(pythonExec, workerModule, daemonModule, envVars), worker) {
+      _.releaseWorker(worker)
     }
   }
 
@@ -432,6 +440,91 @@ class SparkEnv (
       worker: PythonWorker): Unit = {
     releasePythonWorker(
       pythonExec, workerModule, PythonWorkerFactory.defaultDaemonModule, envVars, worker)
+  }
+
+  /**
+   * Closes the connection to a worker from [[createPythonWorker]] that is given back neither
+   * for reuse ([[releasePythonWorker]]) nor to be killed ([[destroyPythonWorker]]), as at the
+   * end of a task that does not reuse its worker. Every worker comes back through at least one
+   * of the three, so that its factory knows when none of its workers is in use (SPARK-61998). A
+   * worker that was destroyed or closed may come back once more through [[destroyPythonWorker]]
+   * or [[closePythonWorker]], as when a task that was killed has its worker destroyed and closed
+   * in either order, and that only kills or closes it again.
+   */
+  private[spark] def closePythonWorker(
+      pythonExec: String,
+      workerModule: String,
+      daemonModule: String,
+      envVars: Map[String, String],
+      worker: PythonWorker): Unit = {
+    returnPythonWorker(PythonWorkersKey(pythonExec, workerModule, daemonModule, envVars), worker) {
+      _.closeWorker(worker)
+    }
+  }
+
+  /**
+   * SPARK-61998: Stops the Python worker factories of the session with the given UUID, which has
+   * ended, and forgets them. These are the factories whose workers' environment carries the UUID
+   * as `SPARK_JOB_ARTIFACT_UUID`, which workers started under the session's artifact state do,
+   * or as `PYSPARK_SPARK_SESSION_UUID`, which the SQL runners set with worker logging, so that
+   * with worker logging a session gets factories of its own even where its workers start
+   * without its artifact state. A factory with a worker in use stops when the last of them comes
+   * back, and is kept until then so that the worker can come back to it; a new worker for the
+   * session cancels that. Does nothing for the "default" UUID, whose factories are shared by the
+   * Python workers started without a session's artifact state.
+   */
+  private[spark] def releasePythonWorkers(sessionUUID: String): Unit = {
+    if (sessionUUID != "default") {
+      synchronized {
+        if (!isStopped) {
+          pythonWorkers.keys.filter(_.belongsToSession(sessionUUID)).toSeq.foreach { key =>
+            Utils.tryLogNonFatalError(withPythonWorkerFactory(key)(_.stopWhenUnused()))
+          }
+        }
+      }
+    }
+  }
+
+  /** The Python worker factories that [[releasePythonWorkers]] stops for a UUID. For tests. */
+  private[spark] def pythonWorkerFactories(
+      sessionUUID: String): Seq[PythonWorkerFactory] = synchronized {
+    pythonWorkers.collect {
+      case (key, factory) if key.belongsToSession(sessionUUID) => factory
+    }.toSeq
+  }
+
+  /**
+   * Gives `worker` back to the factory for `key` with `f`. Without the factory, which is
+   * forgotten once it has stopped, this closes the worker's connection, so that no worker is
+   * left open. After [[stop]], a stopped factory stays registered until a worker comes back to
+   * it.
+   *
+   * Giving a worker back, and the factory stop it can cause, run under this object's lock, as
+   * [[releasePythonWorkers]] does, so that a factory cannot stop or be forgotten while
+   * [[createPythonWorker]] uses it. Callers can therefore wait for a concurrent worker creation,
+   * such as a daemon start.
+   */
+  private def returnPythonWorker(key: PythonWorkersKey, worker: PythonWorker)(
+      f: PythonWorkerFactory => Unit): Unit = synchronized {
+    if (pythonWorkers.contains(key)) {
+      withPythonWorkerFactory(key)(f)
+    } else {
+      worker.stop()
+    }
+  }
+
+  /** Calls `f` on the factory for `key`, if any, and forgets the factory once it has stopped. */
+  private def withPythonWorkerFactory(key: PythonWorkersKey)(
+      f: PythonWorkerFactory => Unit): Unit = synchronized {
+    pythonWorkers.get(key).foreach { factory =>
+      try {
+        f(factory)
+      } finally {
+        if (factory.isStopped) {
+          pythonWorkers.remove(key)
+        }
+      }
+    }
   }
 
   private[spark] def initializeShuffleManager(): Unit = {

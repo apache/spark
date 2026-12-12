@@ -58,7 +58,7 @@ private[python] class PythonWorkerLogCapture(
    *
    * @param workerId The worker ID (typically PID as string)
    */
-  def removeAndCloseWorkerLogWriter(workerId: String): Unit = {
+  def removeAndCloseWorkerLogWriter(workerId: String): Unit = synchronized {
     Option(workerLogWriters.remove(workerId)).foreach { case (writer, _) =>
       try {
         writer.close()
@@ -72,10 +72,20 @@ private[python] class PythonWorkerLogCapture(
   }
 
   /**
-   * Closes all active worker log writers.
+   * Closes all active worker log writers. Stopping a factory calls this while its stdout reader
+   * may still be processing a worker's last lines, so writing a line, closing one worker's writer
+   * and taking the writers to close hold this object's lock: a writer is never used by two
+   * threads at once, and a line processed after the close goes into a new writer, which the
+   * worker's end marker or the end of the stream closes. The writers are closed after the lock is
+   * released, so that the reader does not wait for them to be saved.
    */
   def closeAllWriters(): Unit = {
-    workerLogWriters.asScala.foreach { case (workerId, (writer, _)) =>
+    val writers = synchronized {
+      val all = workerLogWriters.asScala.toList
+      workerLogWriters.clear()
+      all
+    }
+    writers.foreach { case (workerId, (writer, _)) =>
       try {
         writer.close()
       } catch {
@@ -85,7 +95,6 @@ private[python] class PythonWorkerLogCapture(
             e)
       }
     }
-    workerLogWriters.clear()
   }
 
   /**
@@ -122,13 +131,15 @@ private[python] class PythonWorkerLogCapture(
         val json = parts(2)
 
         try {
-          if (json.isEmpty) {
-            removeAndCloseWorkerLogWriter(workerId)
-          } else {
-            val (writer, seqId) = getOrCreateLogWriter(workerId)
-            writer.writeLog(
-              PythonWorkerLogLine(System.currentTimeMillis(), seqId.getAndIncrement(), json)
-            )
+          synchronized {
+            if (json.isEmpty) {
+              removeAndCloseWorkerLogWriter(workerId)
+            } else {
+              val (writer, seqId) = getOrCreateLogWriter(workerId)
+              writer.writeLog(
+                PythonWorkerLogLine(System.currentTimeMillis(), seqId.getAndIncrement(), json)
+              )
+            }
           }
         } catch {
           case e: Exception =>

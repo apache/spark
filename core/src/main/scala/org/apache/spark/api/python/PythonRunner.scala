@@ -990,12 +990,21 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
     val releasedOrClosed = new AtomicBoolean(false)
 
     // Start a thread to feed the process input from our parent's iterator
-    val writer = newWriter(env, worker, inputIterator, partitionIndex, context)
+    val writer = try {
+      newWriter(env, worker, inputIterator, partitionIndex, context)
+    } catch {
+      case NonFatal(e) =>
+        // Give the worker back, so that its factory does not count it as in use (SPARK-61998).
+        Utils.tryLogNonFatalError(env.destroyPythonWorker(
+          pythonExec, workerModule, daemonModule, envVars.asScala.toMap, worker))
+        throw e
+    }
 
     context.addTaskCompletionListener[Unit] { _ =>
       if (!reuseWorker || releasedOrClosed.compareAndSet(false, true)) {
         try {
-          worker.stop()
+          env.closePythonWorker(
+            pythonExec, workerModule, daemonModule, envVars.asScala.toMap, worker)
         } catch {
           case e: Exception =>
             logWarning(log"Failed to stop worker", e)
