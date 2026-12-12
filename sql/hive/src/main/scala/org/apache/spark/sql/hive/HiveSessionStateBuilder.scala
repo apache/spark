@@ -101,6 +101,7 @@ class HiveSessionStateBuilder(
 
     override val singlePassPostHocResolutionRules: Seq[Rule[LogicalPlan]] =
       DetectAmbiguousSelfJoin +:
+      SinglePassRelationConversions(catalog, session) +:
       ApplyCharTypePadding +:
       new DetermineTableStats(session) +:
       singlePassCustomPostHocResolutionRules
