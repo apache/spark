@@ -302,6 +302,12 @@ class SparkSession private[sql] (
     throw ConnectClientUnsupportedErrors.baseRelationToDataFrame()
 
   /** @inheritdoc */
+  override def getOrCreateDataFrame(
+      path: String,
+      create: () => org.apache.spark.sql.DataFrame): DataFrame =
+    throw ConnectClientUnsupportedErrors.getOrCreateDataFrame()
+
+  /** @inheritdoc */
   override def executeCommand(
       runner: String,
       command: String,
@@ -350,6 +356,19 @@ class SparkSession private[sql] (
   }
 
   private def executeCommandWithDataFrameReturn(command: proto.Command): DataFrame = {
+    executeCommandWithCommandFlag(command)._1
+  }
+
+  /**
+   * Runs a SQL statement like `sql`, also returning whether the server executed it as a command.
+   * The flag is false if the server did not set it.
+   */
+  private[sql] def sqlWithCommandFlag(query: String): (DataFrame, Boolean) = {
+    val sqlCommand = proto.SqlCommand.newBuilder().setSql(query).build()
+    executeCommandWithCommandFlag(newCommand(_.setSqlCommand(sqlCommand)))
+  }
+
+  private def executeCommandWithCommandFlag(command: proto.Command): (DataFrame, Boolean) = {
     val plan = proto.Plan.newBuilder().setCommand(command)
     val responseIter = client.execute(plan.build())
 
@@ -358,7 +377,8 @@ class SparkSession private[sql] (
         .find(_.hasSqlCommandResult)
         .getOrElse(throw new RuntimeException("SQLCommandResult must be present"))
       // Update the builder with the values from the result.
-      newDataFrame(_.mergeFrom(response.getSqlCommandResult.getRelation))
+      val result = response.getSqlCommandResult
+      (newDataFrame(_.mergeFrom(result.getRelation)), result.getIsCommand)
     } finally {
       // consume the rest of the iterator
       responseIter.foreach(_ => ())

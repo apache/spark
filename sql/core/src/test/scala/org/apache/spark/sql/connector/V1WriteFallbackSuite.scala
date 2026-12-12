@@ -26,26 +26,29 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode, SparkSession, SQLContext}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
-import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
+import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, V2CommandOutputs}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.quoteIdentifier
-import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTable, SupportsRead, SupportsWrite, Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTable, SupportsRead, SupportsRowLevelOperations, SupportsWrite, Table, TableCapability}
 import org.apache.spark.sql.connector.expressions.{FieldReference, IdentityTransform, Transform}
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomSumMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, V1Scan}
-import org.apache.spark.sql.connector.write.{LogicalWriteInfo, LogicalWriteInfoImpl, SupportsOverwrite, SupportsTruncate, V1Write, WriteBuilder}
+import org.apache.spark.sql.connector.write.{LogicalWriteInfo, LogicalWriteInfoImpl, RowLevelOperationBuilder, RowLevelOperationInfo, SupportsOverwrite, SupportsTruncate, V1Write, WriteBuilder}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.DataSourceUtils
 import org.apache.spark.sql.execution.datasources.v2.{AppendDataExecV1, OverwriteByExpressionExecV1}
 import org.apache.spark.sql.functions.lit
-import org.apache.spark.sql.internal.SQLConf.{ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER, OPTIMIZER_MAX_ITERATIONS, V2_SESSION_CATALOG_IMPLEMENTATION}
+import org.apache.spark.sql.internal.SQLConf.{ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER, LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT, OPTIMIZER_MAX_ITERATIONS, V2_SESSION_CATALOG_IMPLEMENTATION}
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.util.ArrayImplicits._
 
+@DataSourceV2Test
 class V1WriteFallbackSuite extends SharedSparkSession with BeforeAndAfter {
 
   import testImplicits._
@@ -249,11 +252,140 @@ class V1WriteFallbackSuite extends SharedSparkSession with BeforeAndAfter {
       SparkSession.setDefaultSession(spark)
     }
   }
+
+  // Returns the INSERT and insert-only MERGE outputs of an append with the given write.
+  private def v1FallbackCommandOutputs(write: V1Write): (Seq[Seq[Long]], Seq[Seq[Long]]) = {
+    val table = new InMemoryTableWithV1Fallback(
+      "test",
+      StructType(Nil),
+      Array.empty,
+      Map.empty.asJava)
+
+    def commandOutput(output: Seq[Attribute], isInsertOnlyMerge: Boolean): Seq[Seq[Long]] = {
+      AppendDataExecV1(
+        output, table, LocalRelation(), () => (), write, isInsertOnlyMerge).run().map { row =>
+        output.indices.map(row.getLong)
+      }
+    }
+
+    withSQLConf(LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "false") {
+      (commandOutput(V2CommandOutputs.insertOutput, isInsertOnlyMerge = false),
+        commandOutput(V2CommandOutputs.mergeOutput, isInsertOnlyMerge = true))
+    }
+  }
+
+  test("V1 fallback writers return unknown command output without row metrics") {
+    val write = new V1Write {
+      override def toInsertableRelation: InsertableRelation = (_, _) => ()
+    }
+
+    val (insertOutput, mergeOutput) = v1FallbackCommandOutputs(write)
+    assert(insertOutput === Seq(Seq(-1L, -1L)))
+    assert(mergeOutput === Seq(Seq(-1L, 0L, 0L, -1L)))
+  }
+
+  test("V1 fallback writers return output rows minus copied rows as inserted rows") {
+    Seq((5L, 2L, 3L), (3L, 3L, 0L), (2L, 5L, -1L)).foreach { case (output, copied, expected) =>
+      val write = new V1Write {
+        override def toInsertableRelation: InsertableRelation = (_, _) => ()
+
+        override def supportedCustomMetrics(): Array[CustomMetric] = Array(
+          SupportedV1WriteMetric("numOutputRows", "Number of output rows"),
+          SupportedV1WriteMetric("numCopiedRows", "Number of copied rows"))
+
+        override def reportDriverMetrics(): Array[CustomTaskMetric] = Array(
+          ReportedV1WriteMetric("numOutputRows", output),
+          ReportedV1WriteMetric("numCopiedRows", copied))
+      }
+
+      val (insertOutput, mergeOutput) = v1FallbackCommandOutputs(write)
+      assert(insertOutput === Seq(Seq(expected, expected)))
+      assert(mergeOutput === Seq(Seq(expected, 0L, 0L, expected)))
+    }
+  }
+
+  test("V1 fallback writers treat declared but unreported metrics as zero") {
+    def writeWith(reported: CustomTaskMetric*): V1Write = new V1Write {
+      override def toInsertableRelation: InsertableRelation = (_, _) => ()
+
+      override def supportedCustomMetrics(): Array[CustomMetric] = Array(
+        SupportedV1WriteMetric("numOutputRows", "Number of output rows"),
+        SupportedV1WriteMetric("numCopiedRows", "Number of copied rows"))
+
+      override def reportDriverMetrics(): Array[CustomTaskMetric] = reported.toArray
+    }
+
+    val (insertOutput, mergeOutput) = v1FallbackCommandOutputs(writeWith())
+    assert(insertOutput === Seq(Seq(0L, 0L)))
+    assert(mergeOutput === Seq(Seq(0L, 0L, 0L, 0L)))
+
+    val (insertOutput2, mergeOutput2) =
+      v1FallbackCommandOutputs(writeWith(ReportedV1WriteMetric("numOutputRows", 5L)))
+    assert(insertOutput2 === Seq(Seq(5L, 5L)))
+    assert(mergeOutput2 === Seq(Seq(5L, 0L, 0L, 5L)))
+  }
 }
 
+@DataSourceV2Test
 class V1WriteFallbackSessionCatalogSuite
   extends InsertIntoTests(supportsDynamicOverwrite = false, includeSQLOnlyTests = true)
   with SessionCatalogTest[InMemoryTableWithV1Fallback, V1FallbackTableCatalog] {
+
+  import testImplicits._
+
+  test("insert-only merge returns command output with V1 fallback") {
+    withTable("target") {
+      withTempView("source") {
+        Seq((1, "matched"), (2, "new-2"), (3, "new-3"))
+          .toDF("id", "data")
+          .createOrReplaceTempView("source")
+        sql(s"CREATE TABLE target (id INT, data STRING) USING $v2Format")
+        sql("INSERT INTO target VALUES (1, 'original')")
+
+        val result = sql(
+          """MERGE INTO target t
+            |USING source s
+            |ON t.id = s.id
+            |WHEN NOT MATCHED THEN INSERT *
+            |""".stripMargin)
+
+        checkAnswer(
+          sql("SELECT * FROM target"),
+          Seq(Row(1, "original"), Row(2, "new-2"), Row(3, "new-3")))
+        checkAnswer(
+          result.select(
+            "num_affected_rows",
+            "num_updated_rows",
+            "num_deleted_rows",
+            "num_inserted_rows"),
+          Row(2L, 0L, 0L, 2L))
+      }
+    }
+  }
+
+  test("legacy V1 fallback write command output is empty") {
+    withSQLConf(LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "true") {
+      withTable("target") {
+        sql(s"CREATE TABLE target (id INT, data STRING) USING $v2Format")
+
+        def checkCommand(statement: String, expected: Row*): Unit = {
+          val result = sql(statement)
+          assert(result.schema.isEmpty, statement)
+          checkAnswer(result, Seq.empty[Row])
+          checkAnswer(sql("SELECT * FROM target"), expected)
+        }
+
+        checkCommand("INSERT INTO target VALUES (1, 'a')", Row(1, "a"))
+        checkCommand("INSERT OVERWRITE target VALUES (2, 'b')", Row(2, "b"))
+        checkCommand(
+          """MERGE INTO target t
+            |USING (SELECT 3 AS id, 'c' AS data) s
+            |ON t.id = s.id
+            |WHEN NOT MATCHED THEN INSERT *""".stripMargin,
+          Row(2, "b"), Row(3, "c"))
+      }
+    }
+  }
 
   // V1 fallback writes do not flow through V2TableWriteExec, so no InsertSummary is emitted.
   override protected def checkInsertMetrics(tableName: String, numInsertedRows: Long): Unit = ()
@@ -274,6 +406,7 @@ class V1WriteFallbackSessionCatalogSuite
       sql(s"INSERT $overwrite TABLE $tableName SELECT * FROM $tmpView")
     }
   }
+
 }
 
 class V1FallbackTableCatalog extends TestV2SessionCatalogBase[InMemoryTableWithV1Fallback] {
@@ -375,6 +508,8 @@ class InMemoryV1Provider
   }
 }
 
+case class ReportedV1WriteMetric(name: String, value: Long) extends CustomTaskMetric
+
 case class SupportedV1WriteMetric(name: String, description: String) extends CustomSumMetric {
   def this() = this("dummy", "")
 }
@@ -385,7 +520,7 @@ class InMemoryTableWithV1Fallback(
     override val partitioning: Array[Transform],
     override val properties: java.util.Map[String, String])
   extends Table
-  with SupportsWrite with SupportsRead {
+  with SupportsWrite with SupportsRead with SupportsRowLevelOperations {
 
   partitioning.foreach { t =>
     if (!t.isInstanceOf[IdentityTransform]) {
@@ -407,6 +542,12 @@ class InMemoryTableWithV1Fallback(
 
   override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
     new FallbackWriteBuilder(info.options)
+  }
+
+  override def newRowLevelOperationBuilder(
+      info: RowLevelOperationInfo): RowLevelOperationBuilder = {
+    throw new IllegalStateException(
+      "insert-only MERGE must be rewritten without a row-level operation")
   }
 
   private class FallbackWriteBuilder(options: CaseInsensitiveStringMap)

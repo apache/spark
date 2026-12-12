@@ -28,6 +28,8 @@ import scala.jdk.CollectionConverters._
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.format.converter.ParquetMetadataConverter.NO_FILTER
 import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.json4s.{JBool, JString}
+import org.json4s.jackson.JsonMethods.parse
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{spy, times, verify}
 
@@ -2962,6 +2964,26 @@ class HiveDDLSuite
     }
   }
 
+  test("parse_sql carries a Hive serde CTAS with a computed target without creating it") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val target = "IDENTIFIER('default.parse_sql_' || 'serde_ctas')"
+      val name = "default.parse_sql_serde_ctas"
+      val batch =
+        s"""CREATE TABLE $target STORED AS TEXTFILE AS SELECT array(1) AS items;
+           |CREATE TABLE IF NOT EXISTS $target STORED AS TEXTFILE AS SELECT 2 AS other;
+           |SELECT items FROM $name""".stripMargin
+      val json = spark.sql("SELECT parse_sql(:batch, 'ANALYZE')", Map("batch" -> batch))
+        .head().getString(0)
+      val statements = parse(json).children
+      assert(statements.map(_ \ "analyze_success") == List.fill(3)(JBool(true)), json)
+      assert(statements.head \ "select_list" == statements.last \ "select_list", json)
+      val dataType = (statements.last \ "select_list")(0) \ "type"
+      assert(dataType \ "element_type" \ "name" == JString("int"))
+      assert(dataType \ "element_nullable" == JBool(false))
+      assert(!spark.catalog.tableExists(name))
+    }
+  }
+
   test("Hive CTAS can't create partitioned table by specifying schema") {
     val sql1 =
       s"""CREATE TABLE t (a int)
@@ -3105,7 +3127,8 @@ class HiveDDLSuite
         exception = intercept[ParseException] {
           sql(sql3)
         },
-        condition = "_LEGACY_ERROR_TEMP_0047",
+        condition = "INVALID_SQL_SYNTAX.ROW_FORMAT_SERDE_WITHOUT_STORED_AS",
+        sqlState = "42000",
         parameters = Map.empty,
         context = ExpectedContext(fragment = sql3, start = 0, stop = 153)
       )

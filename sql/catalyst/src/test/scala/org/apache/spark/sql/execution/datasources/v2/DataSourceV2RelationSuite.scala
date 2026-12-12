@@ -27,6 +27,8 @@ import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Histogram, HistogramBin, Project}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, TreePattern}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadPolicy, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.catalyst.util.INTERNAL_METADATA_KEYS
 import org.apache.spark.sql.connector.catalog.{Column, MetadataColumn, SupportsMetadataColumns, Table, TableCapability}
@@ -34,7 +36,7 @@ import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReferenc
 import org.apache.spark.sql.connector.read.{Scan, Statistics => V2Statistics, SupportsReportStatistics}
 import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, IntegerType, MetadataBuilder, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{CharType, DataType, IntegerType, Metadata, MetadataBuilder, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
@@ -219,6 +221,35 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-60810: pushed and inferred filters on a read-side padded CHAR column") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val c = DataTypeUtils.toAttribute(CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+        StructType(Seq(StructField("c", CharType(5))))).head)
+      val schema = StructType(Seq(StructField("c", StringType)))
+      val scan = new Scan with SupportsReportStatistics {
+        override def readSchema(): StructType = schema
+        override def estimateStatistics(): V2Statistics = DataSourceV2Relation.v1StatsToV2Stats(
+          CatalogStatistics(sizeInBytes = 16000, rowCount = Some(BigInt(1000)), colStats = Map(
+            "c" -> CatalogColumnStat(distinctCount = Some(10), nullCount = Some(200),
+              avgLen = Some(5), maxLen = Some(5)))),
+          schema)
+        override def reflectsFullyPushedDownFilters(): Boolean = false
+        override def useInferredFilterEstimation(): Boolean = true
+      }
+      // Filters pushed into a scan compare the padding expression, like a Filter pushed below
+      // the padding Project. Of 1000 rows the equality keeps 100 and IS NOT NULL keeps 800, and
+      // the smaller estimate of the two groups wins; STARTSWITH cannot be estimated.
+      val padded = CharVarcharUtils.addPaddingForScan(c)
+      Seq(
+        EqualTo(padded, Literal("3    ")) -> 100,
+        StartsWith(padded, Literal("3")) -> 800).foreach { case (pushed, expectedRows) =>
+        val withFilters = scanRel(Seq(c), scan).copy(
+          pushedFilters = Seq(pushed), inferredFilters = Seq(IsNotNull(padded)))
+        assert(withFilters.stats.rowCount.contains(BigInt(expectedRows)), pushed)
+      }
+    }
+  }
+
   test("inferred filters improve estimates for opaque original predicates") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
       val base = scanWithCorrelatedColumns()
@@ -332,6 +363,14 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-61870: a scan with only row-wise pushdowns reads the same rows again") {
+    val scan = scanRel(Seq(AttributeReference("id", IntegerType)()),
+      newStatsScan(v2Statistics(rows = OptionalLong.of(1L))))
+    assert(!scan.isRepeatableRead)
+    assert(scan.copy(onlyRowWisePushdowns = true).isRepeatableRead)
+    assert(scan.copy(repeatableRead = true).isRepeatableRead)
+  }
+
   test("DataSourceV2ScanRelation.computeStats uses non-empty scan stats with CBO") {
     val idAttr = AttributeReference("id", IntegerType)()
     val output = Seq(idAttr)
@@ -348,6 +387,32 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       assert(stats.attributeStats(idAttr).avgLen.contains(4L))
       assert(stats.sizeInBytes ===
         EstimationUtils.getOutputSize(output, BigInt(42), stats.attributeStats))
+    }
+  }
+
+  test("a scan that pads a CHAR column reports the padded length, whatever its read schema says") {
+    // The relation declares CHAR(10). The scan's attribute lacks the declared type, as it does when
+    // the scan's read schema reports STRING, but has the relation attribute's exprId.
+    val declared = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+      StructType(Seq(StructField("c", CharType(10))))).head
+    val relationAttr = AttributeReference("c", StringType, metadata = declared.metadata)()
+    val scanAttr = relationAttr.withMetadata(Metadata.empty)
+    val scan = newStatsScan(
+      v2Statistics(
+        rows = OptionalLong.of(2L),
+        colStats = v2ColumnStatsMap("c" -> v2ColumnStat(distinct = Some(2L), avg = Some(3L)))),
+      schema = StructType(Seq(StructField("c", StringType))))
+    def relation(mode: Option[CharVarcharReadMode]): DataSourceV2Relation =
+      DataSourceV2Relation(new FakeTableWithSchema(), Seq(relationAttr), None, None,
+        CaseInsensitiveStringMap.empty()).copy(charVarcharReadMode = mode)
+
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val padded = DataSourceV2ScanRelation(
+        relation(Some(CharVarcharReadMode.Padding)), scan, Seq(scanAttr)).computeStats()
+      val unpadded = DataSourceV2ScanRelation(
+        relation(None), scan, Seq(scanAttr)).computeStats()
+      assert(padded.attributeStats(scanAttr).avgLen.contains(10L))
+      assert(unpadded.attributeStats(scanAttr).avgLen.contains(3L))
     }
   }
 
@@ -722,6 +787,76 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     // ... but the column ID is preserved.
     assert(field.id.contains("1"))
     assert(field.metadata.contains(FIELD_ID_METADATA_KEY))
+  }
+
+  test("V2 relations capture the read policy at construction and retain it across copies") {
+    val schema = new StructType().add("c", CharType(2))
+    val table = new FakeTableWithSchema(schema)
+    val output = DataTypeUtils.toAttributes(
+      CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(schema))
+    val options = CaseInsensitiveStringMap.empty()
+    val inScan = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
+    withSQLConf(inScan -> "true") {
+      val expected = CharVarcharReadPolicy.fromConf(SQLConf.get)
+      implicit val ambient: CharVarcharReadPolicy = expected.copy(inScan = false)
+      val raw = DataSourceV2Relation(table, output, None, None, options)
+      assert(raw.readPolicy == expected)
+
+      withSQLConf(inScan -> "false") {
+        val mode = Some(CharVarcharReadMode.Padding)
+        val read = raw.copy(charVarcharReadMode = mode)
+        val differentPolicy = DataSourceV2Relation(table, output, None, None, options, None,
+          mode)(ambient)
+        assert(read == differentPolicy)
+        assert(read.hashCode == differentPolicy.hashCode)
+        assert(read != raw)
+        Seq(read, read.newInstance(), read.clone(), read.canonicalized).foreach { plan =>
+          assert(plan.asInstanceOf[DataSourceV2Relation].readPolicy == expected)
+        }
+      }
+    }
+  }
+
+  test("canonical V2 reads distinguish only the declarations they normalize") {
+    val table = new FakeTableWithSchema()
+    def padded(a: DataType, b: DataType): DataSourceV2Relation = {
+      val schema = StructType(Seq(StructField("a", a), StructField("b", b)))
+      val output = DataTypeUtils.toAttributes(
+        CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(schema))
+      DataSourceV2Relation(table, output, None, None, CaseInsensitiveStringMap.empty())
+        .copy(charVarcharReadMode = Some(CharVarcharReadMode.Padding))
+    }
+
+    val read = padded(CharType(2), VarcharType(4))
+    val swapped = padded(VarcharType(4), CharType(2))
+    assert(!read.sameResult(swapped))
+    assert(!read.sameResult(padded(CharType(3), VarcharType(4))))
+    assert(read.sameResult(padded(CharType(2), VarcharType(5))))
+    assert(read.sameResult(read.newInstance()))
+    val a = read.output.head
+    val metadata = new MetadataBuilder().withMetadata(a.metadata)
+      .putString("comment", "code").build()
+    assert(read.sameResult(read.copy(output = Seq(a.withMetadata(metadata), read.output(1)))))
+    val raw = read.copy(charVarcharReadMode = None)
+    assert(raw.sameResult(swapped.copy(charVarcharReadMode = None)))
+
+    def nested(varcharWidth: Int): DataSourceV2Relation = {
+      val struct = new StructType().add("c", CharType(2)).add("v", VarcharType(varcharWidth))
+      padded(struct, StringType)
+    }
+    assert(nested(4).sameResult(nested(5)))
+    val check = Some(CharVarcharReadMode.Check)
+    assert(!nested(4).copy(charVarcharReadMode = check)
+      .sameResult(nested(5).copy(charVarcharReadMode = check)))
+
+    val scan = newStatsScan(v2Statistics())
+    def scanOf(r: DataSourceV2Relation, ordinal: Int): DataSourceV2ScanRelation =
+      DataSourceV2ScanRelation(r, scan, Seq(r.output(ordinal).withMetadata(Metadata.empty)))
+
+    assert(!scanOf(read, 0).sameResult(scanOf(swapped, 0)))
+    assert(!scanOf(read, 0).sameResult(scanOf(read, 1)))
+    assert(scanOf(read, 1).sameResult(scanOf(read.newInstance(), 1)))
+    assert(scanOf(read, 1).sameResult(scanOf(read, 1).canonicalized))
   }
 
   test("withMetadataColumns preserves tags") {

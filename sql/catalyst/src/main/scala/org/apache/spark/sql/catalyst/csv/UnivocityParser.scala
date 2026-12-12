@@ -95,6 +95,10 @@ class UnivocityParser(
   // Pre-allocated empty sequence returned when the parsed row cannot pass filters.
   // We preallocate it avoid unnecessary allocations.
   private val noRows = None
+  // Existence DEFAULT values of the required columns, analyzed at most once per parser instead of
+  // once per missing or malformed token.
+  private lazy val existenceDefaultValues =
+    ResolveDefaultColumns.existenceDefaultValues(requiredSchema)
 
   private lazy val timestampFormatter = TimestampFormatter(
     options.timestampFormatInRead,
@@ -435,7 +439,7 @@ class UnivocityParser(
         case NonFatal(e) =>
           badRecordException = badRecordException.orElse(Some(e))
           // Use the corresponding DEFAULT value associated with the column, if any.
-          row.update(i, ResolveDefaultColumns.existenceDefaultValues(requiredSchema)(i))
+          row.update(i, existenceDefaultValues(i))
       }
       i += 1
     }
@@ -463,6 +467,9 @@ class UnivocityParser(
    * type. The state is reset for every input file.
    *
    * Floating point types (double, float) are not considered to avoid precision loss.
+   *
+   * When `variantPrimitivesAsString` is enabled, no type is tried and every non-null value is
+   * stored as a string.
    */
   private final class VariantValueConverter extends ValueConverter {
     private var currentType: DataType = LongType
@@ -483,7 +490,7 @@ class UnivocityParser(
         return
       }
 
-      if (!options.inferSchemaFlag && options.variantRespectInferSchema) {
+      if (options.variantPrimitivesAsString) {
         builder.appendString(s)
         return
       }
