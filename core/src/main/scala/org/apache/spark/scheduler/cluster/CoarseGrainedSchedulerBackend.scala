@@ -588,6 +588,8 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
       // Only bother decommissioning executors which are alive.
       // Keep executor decommission info in case executor started, but not registered yet
       if (isExecutorActive(executorId)) {
+        // The pipelined group slot check (`DAGScheduler.pipelinedGroupFreeSlots`) relies on both
+        // records, in the task scheduler and here, being written while both locks are held.
         scheduler.executorDecommission(executorId, decomInfo)
         executorsPendingDecommission(executorId) = decomInfo
         Some(executorId)
