@@ -86,7 +86,7 @@ Data source options of CSV can be set via:
   <tr>
     <td><code>escape</code></td>
     <td>\</td>
-    <td>Sets a single character used for escaping quotes inside an already quoted value.</td>
+    <td>Sets a single character used for escaping quotes inside an already quoted value. For reading, if you would like to disable escaping, set an empty string (not <code>null</code>). For writing, if an empty string is set, it uses <code>\u0000</code> (null character).</td>
     <td>read/write</td>
   </tr>
   <tr>

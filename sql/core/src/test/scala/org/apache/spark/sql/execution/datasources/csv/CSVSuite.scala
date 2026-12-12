@@ -4480,6 +4480,154 @@ abstract class CSVSuite
       }
     }
   }
+
+  test("SPARK-46959: an empty escape reads an empty quoted value as empty in any column") {
+    val lines = Seq(
+      "\"a\";\"b\";\"c\";\"d\"",
+      "10;100,00;\"Some;String\";\"ok\"",
+      "20;200,00;\"\";\"still ok\"",
+      "30;300,00;\"also ok\";\"\"",
+      "40;400,00;\"\";\"\"")
+    // The empty quoted values in column `d` were read as `"`, unlike those in column `c`.
+    val expected = Seq(
+      Row("10", "100,00", "Some;String", "ok"),
+      Row("20", "200,00", null, "still ok"),
+      Row("30", "300,00", "also ok", null),
+      Row("40", "400,00", null, null))
+    val expectedEmpty = Seq(
+      Row("10", "100,00", "Some;String", "ok"),
+      Row("20", "200,00", "EMPTY", "still ok"),
+      Row("30", "300,00", "also ok", "EMPTY"),
+      Row("40", "400,00", "EMPTY", "EMPTY"))
+    // With `multiLine`, the last line without a line end, and lines that end with `\r\n`, were
+    // read wrongly. With `\r\n`, the last two records were read as one.
+    Seq("\n", "\r\n").foreach { lineEnd =>
+      Seq(true, false).foreach { lastLineEnd =>
+        withTempPath { path =>
+          val content = lines.mkString(lineEnd) + (if (lastLineEnd) lineEnd else "")
+          Files.write(path.toPath, content.getBytes(StandardCharsets.UTF_8))
+          Seq("", "\u0000").foreach { escape =>
+            Seq(false, true).foreach { multiLine =>
+              val base = spark.read
+                .option("header", "true")
+                .option("sep", ";")
+                .option("nullValue", "")
+                .option("quote", "\"")
+                .option("escape", escape)
+                .option("multiLine", multiLine.toString)
+              checkAnswer(base.csv(path.getCanonicalPath), expected)
+              checkAnswer(
+                base.option("emptyValue", "EMPTY").csv(path.getCanonicalPath),
+                expectedEmpty)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-46959: an empty escape reads quoted values as an escape not in the data does") {
+    Seq("\"", "'").foreach { q =>
+      // Quoted values that start with two quotes: at the end and the start of a line, before a
+      // space, after a value with a doubled quote, and as a value of four quotes.
+      val lines = Seq(
+        s"$q$q",
+        s"a,$q$q",
+        s"$q$q,a",
+        s"$q$q ,a",
+        s"${q}x$q${q}y$q,$q$q",
+        s"$q$q$q$q,$q$q")
+      withTempPath { path =>
+        lines.toDF().repartition(1).write.text(path.getCanonicalPath)
+        Seq(false, true).foreach { multiLine =>
+          def read(escape: String): DataFrame = spark.read
+            .schema("c0 STRING, c1 STRING")
+            .option("quote", q)
+            .option("escape", escape)
+            .option("multiLine", multiLine.toString)
+            .csv(path.getCanonicalPath)
+          // The lines have no backslash, so the default escape does not change how they are read.
+          checkAnswer(read(""), read("\\").collect().toSeq)
+        }
+      }
+    }
+  }
+
+  test("SPARK-46959: empty escape with multi-char delimiter and NUL inside quoted values") {
+    withTempPath { path =>
+      val content = "30||\"also ok\"||\"\"\n40||\"\"||\"\"\n"
+      Files.write(path.toPath, content.getBytes(StandardCharsets.UTF_8))
+      Seq("", "\u0000").foreach { escape =>
+        Seq(false, true).foreach { multiLine =>
+          val base = spark.read
+            .schema("a STRING, c STRING, d STRING")
+            .option("sep", "||")
+            .option("nullValue", "")
+            .option("escape", escape)
+            .option("multiLine", multiLine.toString)
+          checkAnswer(base.csv(path.getCanonicalPath),
+            Seq(Row("30", "also ok", null), Row("40", null, null)))
+          checkAnswer(base.option("emptyValue", "EMPTY").csv(path.getCanonicalPath),
+            Seq(Row("30", "also ok", "EMPTY"), Row("40", "EMPTY", "EMPTY")))
+        }
+      }
+    }
+    // A literal NUL before a closing quote is now read as a regular character, not an escape.
+    withTempPath { path =>
+      val content = "\"a\u0000\",c\n\"a\u0000b\",d\n"
+      Files.write(path.toPath, content.getBytes(StandardCharsets.UTF_8))
+      Seq("", "\u0000").foreach { escape =>
+        Seq(false, true).foreach { multiLine =>
+          val df = spark.read
+            .schema("c0 STRING, c1 STRING")
+            .option("escape", escape)
+            .option("multiLine", multiLine.toString)
+            .csv(path.getCanonicalPath)
+          checkAnswer(df, Seq(Row("a\u0000", "c"), Row("a\u0000b", "d")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-46959: legacy config restores NUL escape on read") {
+    // Round-trip of values containing quotes written with escape="" or "\u0000".
+    val data = Seq("a\"b", "x\",y")
+    val expected = data.map(Row(_))
+    Seq("", "\u0000").foreach { escape =>
+      withTempPath { path =>
+        data.toDF("v").coalesce(1).write
+          .option("escape", escape)
+          .csv(path.getCanonicalPath)
+        def readBack(): DataFrame = spark.read
+          .schema("v STRING")
+          .option("escape", escape)
+          .csv(path.getCanonicalPath)
+        withSQLConf(SQLConf.LEGACY_CSV_READ_NULL_CHAR_AS_ESCAPE.key -> "true") {
+          checkAnswer(readBack(), expected)
+        }
+        withSQLConf(SQLConf.LEGACY_CSV_READ_NULL_CHAR_AS_ESCAPE.key -> "false") {
+          assert(readBack().collect().toSet !== expected.toSet)
+        }
+      }
+    }
+    // A U+FFFF before a closing quote is a regular char under the legacy config and an escape
+    // by default.
+    val nonChar = 0xFFFF.toChar
+    withTempPath { path =>
+      val content = "\"a" + nonChar + "\",b\n"
+      Files.write(path.toPath, content.getBytes(StandardCharsets.UTF_8))
+      def readNonChar(): DataFrame = spark.read
+        .schema("c0 STRING, c1 STRING")
+        .option("escape", "")
+        .csv(path.getCanonicalPath)
+      withSQLConf(SQLConf.LEGACY_CSV_READ_NULL_CHAR_AS_ESCAPE.key -> "true") {
+        checkAnswer(readNonChar(), Seq(Row(s"a$nonChar", "b")))
+      }
+      withSQLConf(SQLConf.LEGACY_CSV_READ_NULL_CHAR_AS_ESCAPE.key -> "false") {
+        assert(readNonChar().collect().toSeq !== Seq(Row(s"a$nonChar", "b")))
+      }
+    }
+  }
 }
 
 class CSVv1Suite extends CSVSuite {
