@@ -2554,6 +2554,36 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
+  gridTest("SPARK-62532: MERGE assignments read padded target group keys")(
+      Seq(false, true)) { withNotMatchedBySource =>
+    createTable("pk INT NOT NULL, v STRING, dep CHAR(3)")
+    withCharReadPadding(inScan = true) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"INSERT INTO $tableNameAsString VALUES (1, '-', 'hr'), (2, '-', 'it'), (3, '-', 'x')")
+      }
+      withSQLConf(
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+          SQLConf.RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED.key -> "true") {
+        // A matched-only MERGE can prune on the stored key. NOT MATCHED BY SOURCE needs
+        // the other groups too, including the 'it' row whose assignment reads a padded value.
+        val bySource = if (withNotMatchedBySource) {
+          """WHEN NOT MATCHED BY SOURCE AND t.pk = 2 THEN
+            |UPDATE SET pk = t.pk, v = concat(t.dep, '?'), dep = t.dep""".stripMargin
+        } else {
+          ""
+        }
+        executeAndCheckTargetReadMode(
+          s"""MERGE INTO $tableNameAsString t USING (SELECT 'hr !' AS k) s
+             |ON concat(t.dep, '!') = s.k
+             |WHEN MATCHED THEN UPDATE SET pk = t.pk, v = CAST(t.dep AS STRING), dep = t.dep
+             |$bySource""".stripMargin,
+          Some(CharVarcharReadMode.Padding))
+        checkAnswer(sql(s"SELECT pk, v FROM $tableNameAsString"),
+          Seq(Row(1, "hr "), Row(2, if (withNotMatchedBySource) "it ?" else "-"), Row(3, "-")))
+      }
+    }
+  }
+
   Seq("true", "false").foreach { groupFilterEnabled =>
     test("SPARK-61462: delete-only merge with a condition on a CHAR column stored without " +
       s"padding (group filter enabled: $groupFilterEnabled)") {

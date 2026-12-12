@@ -14120,6 +14120,52 @@ class KeyGroupedPartitioningRuntimeFilterSuite
   after {
     catalog.clearTables()
   }
+
+  test("SPARK-62532: standalone DPP preserves RTRIM matches on a V1 runtime-filter scan") {
+    val keyType = VarcharType(2, "UTF8_BINARY_RTRIM")
+    val key = Column.create("k", keyType)
+    createTable("fact", Array(key, Column.create("id", IntegerType)), Array(identity("k")))
+    createTable("dim", Array(key, Column.create("fallback", keyType),
+      Column.create("flag", IntegerType)), Array.empty)
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+      sql("INSERT INTO testcat.ns.fact VALUES ('it', 1), ('hr', 2)")
+      sql("INSERT INTO testcat.ns.dim VALUES (NULL, 'it ', 1), ('hr', NULL, 0)")
+    }
+
+    Seq(false, true).foreach { dpp =>
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> dpp.toString,
+          SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "false",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_FALLBACK_FILTER_RATIO.key -> "10",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2") {
+        // Two bare attributes would be rewritten to binary CollationKeys, which cannot be
+        // translated to a source IN. COALESCE keeps the key bounded and the fact column bare.
+        val df = sql(
+          """SELECT f.id FROM testcat.ns.fact f JOIN testcat.ns.dim d
+            |ON f.k = coalesce(d.k, d.fallback) WHERE d.flag = 1""".stripMargin)
+        QueryTest.checkAnswer(df, Seq(Row(1)), checkToRDD = false)
+        val plan = df.queryExecution.executedPlan
+        val filters = collectScans(plan).filter(_.table.name().endsWith("fact"))
+          .flatMap(_.runtimeFilters).collect {
+            case DynamicPruningExpression(in: InSubqueryExec) => in
+          }
+        assert(filters.size == (if (dpp) 1 else 0), plan)
+        filters.foreach { in =>
+          assert(in.plan.isInstanceOf[SubqueryExec], plan)
+          assert(in.child.isInstanceOf[AttributeReference] && in.child.dataType == keyType, plan)
+          assert(in.values().exists(_.map(_.toString).toSeq == Seq("it ")), plan)
+        }
+      }
+    }
+  }
 }
 
 /**
