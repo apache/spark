@@ -27,10 +27,12 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 
 /**
- * A stream-stream join over a streaming union whose later input has its watermark on a column
- * that the first input has none on. The union's columns carry the first input's watermark only,
- * so one join over the union evicts the later input's rows by the first input's watermarked
- * column. A new query keeps one left semi join per union input, as earlier versions planned it.
+ * A stream-stream left semi join over a streaming union whose inputs have their watermarks on
+ * different columns. The union's columns carry the first input's watermark only, so one join over
+ * the union evicts every input by the first input's watermarked column. A new query keeps one left
+ * semi join per union input, as earlier versions planned it, when one join over the union would
+ * evict an input by a column that the condition does not bound and one join per input evicts no
+ * input worse.
  */
 class StreamingJoinUnionWatermarkSuite extends StreamTest {
   import testImplicits._
@@ -38,14 +40,26 @@ class StreamingJoinUnionWatermarkSuite extends StreamTest {
   private val canPushKey = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key
 
   // (input, k, t1, t2) in seconds; input 0 is a, 1 is b, 2 is the right side.
-  private def query(events: MemoryStream[(Int, Int, Long, Long)], joinType: String)
-      : DataFrame = {
-    def side(i: Int): DataFrame = events.toDF().filter($"_1" === i)
+  private def side(events: MemoryStream[(Int, Int, Long, Long)], i: Int): DataFrame =
+    events.toDF().filter($"_1" === i)
       .select($"_2".as("k"), timestamp_seconds($"_3").as("t1"), timestamp_seconds($"_4").as("t2"))
-    val a = side(0).withWatermark("t1", "0 seconds")
-    val b = side(1).withWatermark("t2", "0 seconds")
-    val right = side(2).select($"k".as("rk"), $"t1".as("rt")).withWatermark("rt", "0 seconds")
-    a.union(b).join(right, expr("k = rk AND rt < t2"), joinType)
+
+  private def withWatermarkOn(df: DataFrame, column: Option[String]): DataFrame =
+    column.fold(df)(df.withWatermark(_, "0 seconds"))
+
+  // a, with its watermark on `aWatermark`, UNION b, with its watermark on `bWatermark`, joined
+  // with the right side on `k = rk AND rt < bound`.
+  private def query(
+      events: MemoryStream[(Int, Int, Long, Long)],
+      joinType: String,
+      aWatermark: Option[String] = Some("t1"),
+      bWatermark: Option[String] = Some("t2"),
+      bound: String = "t2"): DataFrame = {
+    val a = withWatermarkOn(side(events, 0), aWatermark)
+    val b = withWatermarkOn(side(events, 1), bWatermark)
+    val right =
+      side(events, 2).select($"k".as("rk"), $"t1".as("rt")).withWatermark("rt", "0 seconds")
+    a.union(b).join(right, expr(s"k = rk AND rt < $bound"), joinType)
       .select($"k", $"t1".cast("long"), $"t2".cast("long"))
   }
 
@@ -98,6 +112,9 @@ class StreamingJoinUnionWatermarkSuite extends StreamTest {
           recordsCanPush(checkpoint, value = true),
           StopStream,
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          // The watermark is 200, at which one join over the union would evict b's row by t1.
+          AddData(events, (0, 6, 210L, 210L), (1, 2, 210L, 500L), (2, 10, 210L, 0L)),
+          CheckNewAnswer(),
           AddData(events, (2, 1, 350L, 0L)),
           CheckNewAnswer((1, 150L, 400L)),
           joins(2),
@@ -222,13 +239,14 @@ class StreamingJoinUnionWatermarkSuite extends StreamTest {
     }
   }
 
+  // Input 3, the view c, moves its watermark with a's, so that the watermark passes b's t1.
   private def keepsLaterInputsMatch(
       joined: DataFrame,
       events: MemoryStream[(Int, Int, Long, Long)],
       unionInputs: Int = 2): Unit = testStream(joined)(
-    AddData(events, (0, 8, 200L, 200L), (1, 1, 150L, 400L), (2, 9, 200L, 0L)),
+    AddData(events, (0, 8, 200L, 200L), (1, 1, 150L, 400L), (2, 9, 200L, 0L), (3, 5, 200L, 200L)),
     CheckNewAnswer(),
-    AddData(events, (0, 6, 210L, 210L), (1, 2, 210L, 500L), (2, 10, 210L, 0L)),
+    AddData(events, (0, 6, 210L, 210L), (1, 2, 210L, 500L), (2, 10, 210L, 0L), (3, 4, 210L, 210L)),
     CheckNewAnswer(),
     AddData(events, (2, 1, 350L, 0L)),
     CheckNewAnswer((1, 150L, 400L)),
@@ -273,6 +291,128 @@ class StreamingJoinUnionWatermarkSuite extends StreamTest {
             |      UNION ALL SELECT k, t1, t2 FROM b)
             |LEFT SEMI JOIN r ON k = rk AND rt < t2""".stripMargin)
         keepsLaterInputsMatch(joined, events, unionInputs = 3)
+      }
+    }
+  }
+
+  // Dataset.union flattens the unions into one with three inputs.
+  test("a left semi join over a three-input union keeps the third input's matches") {
+    withNoDataBatchesOff {
+      val events = MemoryStream[(Int, Int, Long, Long)]
+      val a = side(events, 0).withWatermark("t1", "0 seconds")
+      val b = side(events, 1).withWatermark("t2", "0 seconds")
+      val c = side(events, 3).withWatermark("t1", "0 seconds")
+      val right =
+        side(events, 2).select($"k".as("rk"), $"t1".as("rt")).withWatermark("rt", "0 seconds")
+      val joined = a.union(c).union(b).join(right, expr("k = rk AND rt < t2"), "left_semi")
+        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+      keepsLaterInputsMatch(joined, events, unionInputs = 3)
+    }
+  }
+
+  // b has no watermark, so one join per input does not evict b's rows, while one join over the
+  // union evicts them by a's t1.
+  test("a left semi join over a union whose later input has no watermark keeps its matches") {
+    withNoDataBatchesOff {
+      val events = MemoryStream[(Int, Int, Long, Long)]
+      testStream(query(events, "left_semi", bWatermark = None))(
+        AddData(events, (0, 8, 200L, 200L), (1, 1, 150L, 400L), (2, 9, 200L, 0L)),
+        CheckNewAnswer(),
+        AddData(events, (0, 6, 210L, 210L), (1, 2, 210L, 500L), (2, 10, 210L, 0L)),
+        CheckNewAnswer(),
+        AddData(events, (2, 1, 350L, 0L)),
+        CheckNewAnswer((1, 150L, 400L)),
+        joins(2))
+    }
+  }
+
+  // In each of these unions, one join over the union evicts every input correctly, or no worse
+  // than one join per input would: one join per input would evict b's row by t1 or t2 below the
+  // watermark 210 although it matches, so the query keeps one join, as Spark 4.4 plans it.
+  //  - swapped: a's watermark is on t2, which the condition bounds, and b's on t1;
+  //  - no watermark on a: one join over the union does not evict, and one join per input would
+  //    evict b by t1;
+  //  - a condition on t1: one join over the union evicts by a's t1, which the condition bounds,
+  //    and one join per input would evict b by t2.
+  Seq(
+    ("a on t2 and b on t1", Some("t2"), Some("t1"), "t2", (1, 150L, 400L)),
+    ("no watermark on a and b on t1", None, Some("t1"), "t2", (1, 150L, 400L)),
+    ("a on t1, b on t2 and a condition on t1", Some("t1"), Some("t2"), "t1", (1, 400L, 150L))
+  ).foreach { case (shape, aWatermark, bWatermark, bound, bRow) =>
+    test(s"a left semi join over a union with $shape keeps one join and its matches") {
+      withNoDataBatchesOff {
+        withTempDir { checkpoint =>
+          val events = MemoryStream[(Int, Int, Long, Long)]
+          testStream(query(events, "left_semi", aWatermark, bWatermark, bound))(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            AddData(events, (0, 8, 200L, 200L), (1, bRow._1, bRow._2, bRow._3), (2, 9, 200L, 0L)),
+            CheckNewAnswer(),
+            AddData(events, (0, 6, 210L, 210L), (1, 2, 210L, 500L), (2, 10, 210L, 0L)),
+            CheckNewAnswer(),
+            AddData(events, (2, 1, 350L, 0L)),
+            CheckNewAnswer(bRow),
+            joins(1),
+            recordsCanPush(checkpoint, value = false))
+        }
+      }
+    }
+  }
+
+  // c's watermark is on t3, which the condition does not bound: one join per input would evict
+  // c by t3, not by a's t1 as one join over the union does, so the query keeps one join.
+  test("a left semi join over a union whose third input has its watermark on a third column " +
+      "keeps one join") {
+    withNoDataBatchesOff {
+      withTempDir { checkpoint =>
+        val events = MemoryStream[(Int, Int, Long, Long)]
+        def withT3(i: Int): DataFrame = side(events, i).withColumn("t3", $"t1")
+        val a = withT3(0).withWatermark("t1", "0 seconds")
+        val b = withT3(1).withWatermark("t2", "0 seconds")
+        val c = withT3(3).withWatermark("t3", "0 seconds")
+        val right =
+          side(events, 2).select($"k".as("rk"), $"t1".as("rt")).withWatermark("rt", "0 seconds")
+        val joined = a.union(b).union(c).join(right, expr("k = rk AND rt < t2"), "left_semi")
+          .select($"k", $"t1".cast("long"))
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(events, (0, 8, 200L, 200L), (2, 9, 200L, 0L)),
+          CheckNewAnswer(),
+          joins(1),
+          recordsCanPush(checkpoint, value = false))
+      }
+    }
+  }
+
+  // The conf applies to every left semi join over a streaming union in the query. One join over
+  // c and d evicts both by c's watermarked column, which the second condition bounds, so the
+  // query keeps one join for each union when one join per input would evict d worse:
+  //  - by t1, which the second condition does not bound;
+  //  - not at all, as d has no watermark, which would keep d's rows in state without limit.
+  Seq(
+    ("by another column", Some("t1"), "t2", "t2"),
+    ("not at all", None, "t1", "t1")
+  ).foreach { case (dEviction, dWatermark, cWatermark, bound) =>
+    test("a query keeps one join over each union when one join per input would evict an input " +
+        s"of another left semi join $dEviction") {
+      withNoDataBatchesOff {
+        withTempDir { checkpoint =>
+          val events = MemoryStream[(Int, Int, Long, Long)]
+          val right =
+            side(events, 2).select($"k".as("rk"), $"t1".as("rt")).withWatermark("rt", "0 seconds")
+          val first = side(events, 0).withWatermark("t1", "0 seconds")
+            .union(side(events, 1).withWatermark("t2", "0 seconds"))
+            .join(right, expr("k = rk AND rt < t2"), "left_semi")
+          val second = side(events, 3).withWatermark(cWatermark, "0 seconds")
+            .union(withWatermarkOn(side(events, 4), dWatermark))
+            .join(right, expr(s"k = rk AND rt < $bound"), "left_semi")
+          val joined = first.union(second).select($"k", $"t1".cast("long"))
+          testStream(joined)(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            AddData(events, (0, 8, 200L, 200L), (2, 9, 200L, 0L)),
+            CheckNewAnswer(),
+            joins(2),
+            recordsCanPush(checkpoint, value = false))
+        }
       }
     }
   }
