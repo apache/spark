@@ -17,7 +17,10 @@
 
 package org.apache.spark.storage
 
+import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.reflect.ClassTag
 
@@ -25,6 +28,8 @@ import org.mockito.Mockito
 import org.mockito.Mockito.atLeastOnce
 import org.mockito.invocation.InvocationOnMock
 import org.scalatest.PrivateMethodTester
+import org.scalatest.concurrent.Eventually.{eventually, timeout}
+import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.{SparkConf, SparkException, SparkFunSuite, TaskContext, TaskContextImpl}
 import org.apache.spark.memory.MemoryMode
@@ -39,6 +44,8 @@ class PartiallySerializedBlockSuite
 
   private val blockId = new TestBlockId("test")
   private val conf = new SparkConf()
+  // The buffer stream of the latest partiallyUnroll() call, to verify how discard() frees it.
+  private var lastBbos: ChunkedByteBufferOutputStream = _
   private val memoryStore = Mockito.mock(classOf[MemoryStore], Mockito.RETURNS_SMART_NULLS)
   private val serializerManager = new SerializerManager(new JavaSerializer(conf), conf)
 
@@ -65,6 +72,7 @@ class PartiallySerializedBlockSuite
       }.when(spy).toChunkedByteBuffer
       spy
     }
+    lastBbos = bbos
 
     val serializer = serializerManager
       .getSerializer(implicitly[ClassTag[T]], autoPick = true).newInstance()
@@ -91,6 +99,47 @@ class PartiallySerializedBlockSuite
       bbos,
       rest = iter,
       classTag = implicitly[ClassTag[T]])
+  }
+
+  test("SPARK-62048: redirect waits for an in-flight write") {
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val detached = new CountDownLatch(1)
+    val error = new AtomicReference[Throwable]()
+    val stream = new RedirectableOutputStream
+    stream.setOutputStream(new OutputStream {
+      override def write(b: Int): Unit = {
+        entered.countDown()
+        assert(release.await(30, TimeUnit.SECONDS))
+      }
+    })
+    val writer = new Thread(() => {
+      try stream.write(1) catch { case t: Throwable => error.set(t) }
+    })
+    val redirect = new Thread(() => {
+      try {
+        stream.setOutputStream(OutputStream.nullOutputStream())
+        detached.countDown()
+      } catch { case t: Throwable => error.set(t) }
+    })
+    writer.setDaemon(true)
+    redirect.setDaemon(true)
+    writer.start()
+    try {
+      assert(entered.await(10, TimeUnit.SECONDS))
+      redirect.start()
+      eventually(timeout(10.seconds)) {
+        assert(redirect.getState === Thread.State.BLOCKED)
+      }
+      assert(detached.getCount === 1)
+    } finally {
+      release.countDown()
+      writer.join(10000)
+      redirect.join(10000)
+    }
+    assert(!writer.isAlive && !redirect.isAlive)
+    assert(error.get() == null)
+    assert(detached.getCount === 0)
   }
 
   test("valuesIterator() and finishWritingToStream() cannot be called after discard() is called") {
@@ -145,10 +194,33 @@ class PartiallySerializedBlockSuite
   test("buffers are deallocated in a TaskCompletionListener") {
     try {
       TaskContext.setTaskContext(TaskContext.empty())
-      val partiallySerializedBlock = partiallyUnroll((1 to 10).iterator, 2)
+      partiallyUnroll((1 to 10).iterator, 2)
       TaskContext.get().asInstanceOf[TaskContextImpl].markTaskCompleted(None)
-      Mockito.verify(partiallySerializedBlock.getUnrolledChunkedByteBuffer).dispose()
+      // A block that was never consumed frees its chunks without building the trimmed buffer,
+      // which allocates.
+      Mockito.verify(lastBbos).dispose()
+      Mockito.verify(lastBbos, Mockito.never()).toChunkedByteBuffer
       Mockito.verifyNoMoreInteractions(memoryStore)
+    } finally {
+      TaskContext.unset()
+    }
+  }
+
+  test("SPARK-62048: the TaskCompletionListener frees the chunks after " +
+    "toChunkedByteBuffer() failed") {
+    try {
+      TaskContext.setTaskContext(TaskContext.empty())
+      val partiallySerializedBlock = partiallyUnroll((1 to 10).iterator, 2)
+      // Stub the conversion to fail, like an allocation failure while copying the last chunk. The
+      // real dispose() under test still runs on the spy.
+      Mockito.doThrow(new OutOfMemoryError("direct memory")).when(lastBbos).toChunkedByteBuffer
+      intercept[OutOfMemoryError] {
+        partiallySerializedBlock.getUnrolledChunkedByteBuffer
+      }
+      // The listener must not evaluate the buffer again, which would throw again.
+      TaskContext.get().asInstanceOf[TaskContextImpl].markTaskCompleted(None)
+      Mockito.verify(lastBbos).dispose()
+      Mockito.verify(lastBbos, Mockito.times(1)).toChunkedByteBuffer
     } finally {
       TaskContext.unset()
     }
@@ -168,7 +240,9 @@ class PartiallySerializedBlockSuite
       Mockito.verify(partiallySerializedBlock.invokePrivate(getSerializationStream())).close()
       Mockito.verify(partiallySerializedBlock.invokePrivate(getRedirectableOutputStream())).close()
       Mockito.verifyNoMoreInteractions(memoryStore)
-      Mockito.verify(partiallySerializedBlock.getUnrolledChunkedByteBuffer, atLeastOnce).dispose()
+      // discard() frees the chunks without building the trimmed ChunkedByteBuffer, which allocates.
+      Mockito.verify(lastBbos).dispose()
+      Mockito.verify(lastBbos, Mockito.never()).toChunkedByteBuffer
     }
 
     test(s"$testCaseName with finishWritingToStream() and numBuffered = $numItemsToBuffer") {

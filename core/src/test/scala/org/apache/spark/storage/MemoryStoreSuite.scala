@@ -17,18 +17,25 @@
 
 package org.apache.spark.storage
 
+import java.io.{FilterOutputStream, IOException, NotSerializableException, OutputStream}
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.language.implicitConversions
 import scala.reflect.ClassTag
+import scala.util.Random
 
+import com.esotericsoftware.kryo.{KryoException, KryoSerializable}
+import com.esotericsoftware.kryo.io.{Input => KryoInput, Output => KryoOutput}
+import org.mockito.{ArgumentMatchers, Mockito}
 import org.scalatest._
 
 import org.apache.spark._
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Tests.TEST_USE_COMPRESSED_OOPS_KEY
+import org.apache.spark.io.ZStdCompressionCodec
 import org.apache.spark.memory.{MemoryMode, UnifiedMemoryManager}
-import org.apache.spark.serializer.{KryoSerializer, SerializerManager}
+import org.apache.spark.serializer.{JavaSerializer, KryoSerializer, Serializer, SerializerManager}
 import org.apache.spark.storage.memory.{BlockEvictionHandler, MemoryStore, PartiallySerializedBlock, PartiallyUnrolledIterator}
 import org.apache.spark.util._
 import org.apache.spark.util.io.ChunkedByteBuffer
@@ -57,10 +64,9 @@ class MemoryStoreSuite
   def rdd(rddId: Int, splitId: Int): RDDBlockId = RDDBlockId(rddId, splitId)
 
   // Save modified system properties so that we can restore them after tests.
-  val originalArch = Utils.osArch
   val originalCompressedOops = System.getProperty(TEST_USE_COMPRESSED_OOPS_KEY)
 
-  def reinitializeSizeEstimator(arch: String, useCompressedOops: String): Unit = {
+  def reinitializeSizeEstimator(useCompressedOops: String): Unit = {
     def set(k: String, v: String): Unit = {
       if (v == null) {
         System.clearProperty(k)
@@ -68,7 +74,6 @@ class MemoryStoreSuite
         System.setProperty(k, v)
       }
     }
-    set("os.arch", arch)
     set(TEST_USE_COMPRESSED_OOPS_KEY, useCompressedOops)
     val initialize = PrivateMethod[Unit](Symbol("initialize"))
     SizeEstimator invokePrivate initialize()
@@ -76,17 +81,20 @@ class MemoryStoreSuite
 
   override def beforeEach(): Unit = {
     super.beforeEach()
-    // Set the arch to 64-bit and compressedOops to true to get a deterministic test-case
-    reinitializeSizeEstimator("amd64", "true")
+    // Set compressedOops to true to get a deterministic test-case.
+    reinitializeSizeEstimator("true")
   }
 
   override def afterEach(): Unit = {
     super.afterEach()
     // Restore system properties and SizeEstimator to their original states.
-    reinitializeSizeEstimator(originalArch, originalCompressedOops)
+    reinitializeSizeEstimator(originalCompressedOops)
   }
 
-  def makeMemoryStore(maxMem: Long): (MemoryStore, BlockInfoManager) = {
+  def makeMemoryStore(
+      maxMem: Long,
+      serializerManager: SerializerManager = serializerManager)
+      : (MemoryStore, BlockInfoManager) = {
     val memManager = new UnifiedMemoryManager(conf, maxMem, maxMem / 2, 1)
     val blockInfoManager = new BlockInfoManager
     var memoryStore: MemoryStore = null
@@ -102,6 +110,32 @@ class MemoryStoreSuite
       new MemoryStore(conf, blockInfoManager, serializerManager, memManager, blockEvictionHandler)
     memManager.setMemoryStore(memoryStore)
     (memoryStore, blockInfoManager)
+  }
+
+  /** The serializers to test the compression stream handling with. */
+  private def testSerializers: Seq[Serializer] =
+    Seq(new JavaSerializer(new SparkConf(false)), new KryoSerializer(new SparkConf(false)))
+
+  /**
+   * Returns a SerializerManager that serializes with `ser` and compresses RDD blocks with
+   * [[CloseTrackingCompressionCodec]], after resetting the codec's counters.
+   */
+  private def closeTrackingSerializerManager(
+      failOnClose: Boolean = false,
+      ser: Serializer = new JavaSerializer(new SparkConf(false))): SerializerManager = {
+    CloseTrackingCompressionCodec.reset(failOnClose)
+    val compressionConf = conf.clone
+      .set(IO_COMPRESSION_CODEC, classOf[CloseTrackingCompressionCodec].getName)
+      .set(RDD_COMPRESS, true)
+    new SerializerManager(ser, compressionConf)
+  }
+
+  /** An iterator over `numValues` byte arrays that throws `error` instead of returning the last. */
+  private def failingIterator(numValues: Int, error: Throwable): Iterator[Any] = {
+    (1 to numValues).iterator.map { i =>
+      if (i == numValues) throw error
+      new Array[Byte](10)
+    }
   }
 
   private def assertSameContents[T](expected: Seq[T], actual: Seq[T], hint: String): Unit = {
@@ -615,6 +649,338 @@ class MemoryStoreSuite
       Thread.sleep(500)
     }
     assert(allocator.getAllocatedMemory == 0)
+  }
+
+  test("SPARK-62048: putIteratorAsBytes closes the compression stream when the input iterator " +
+      "throws") {
+    for (memoryMode <- Seq(MemoryMode.ON_HEAP, MemoryMode.OFF_HEAP); ser <- testSerializers) {
+      val hint = s"($memoryMode, ${ser.getClass.getSimpleName})"
+      val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager(ser = ser))
+      val error = new IllegalStateException("iterator failed")
+      val blockId = rdd(0, 0)
+      val e = intercept[IllegalStateException] {
+        memoryStore.putIteratorAsBytes(
+          blockId, failingIterator(5, error), ClassTag.Any, memoryMode)
+      }
+      assert(e eq error, s"original error should propagate unchanged $hint")
+      assert(e.getSuppressed.isEmpty, hint)
+      assert(CloseTrackingCompressionCodec.opened.get === 1, hint)
+      assert(CloseTrackingCompressionCodec.closed.get === 1,
+        s"compression stream should be closed on failure $hint")
+      assert(!memoryStore.contains(blockId), hint)
+    }
+  }
+
+  test("SPARK-62048: putIteratorAsBytes closes the compression stream when serializing a value " +
+      "fails") {
+    Seq(
+      new JavaSerializer(new SparkConf(false)) -> classOf[NotSerializableException],
+      new KryoSerializer(new SparkConf(false)) -> classOf[KryoException]
+    ).foreach { case (ser, expectedError) =>
+      val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager(ser = ser))
+      val values = Iterator[Any](new Array[Byte](10), new UnserializableValue)
+      val blockId = rdd(0, 0)
+      val e = intercept[Exception] {
+        memoryStore.putIteratorAsBytes(blockId, values, ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      assert(e.getClass === expectedError)
+      assert(CloseTrackingCompressionCodec.opened.get === 1)
+      assert(CloseTrackingCompressionCodec.closed.get === 1)
+      assert(!memoryStore.contains(blockId))
+    }
+  }
+
+  test("SPARK-62048: putIteratorAsBytes closes the compression stream when creating the " +
+      "serialization stream fails") {
+    // Kryo instances are created when the stream is, so a missing registrator fails at that point.
+    val ser = new KryoSerializer(
+      new SparkConf(false).set(Kryo.KRYO_USER_REGISTRATORS, Seq("this.class.does.not.exist")))
+    val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager(ser = ser))
+    val e = intercept[SparkException] {
+      memoryStore.putIteratorAsBytes(
+        rdd(0, 0), Iterator.fill[Any](10)(new Array[Byte](10)), ClassTag.Any, MemoryMode.ON_HEAP)
+    }
+    assert(e.getMessage.contains("Failed to register classes with Kryo"))
+    assert(CloseTrackingCompressionCodec.opened.get === 1)
+    assert(CloseTrackingCompressionCodec.closed.get === 1)
+    assert(!memoryStore.contains(rdd(0, 0)))
+  }
+
+  test("SPARK-62048: putIteratorAsBytes keeps the original error when closing the stream fails") {
+    val (memoryStore, _) =
+      makeMemoryStore(12000, closeTrackingSerializerManager(failOnClose = true))
+    val error = new IllegalStateException("iterator failed")
+    val e = intercept[IllegalStateException] {
+      memoryStore.putIteratorAsBytes(
+        rdd(0, 0), failingIterator(5, error), ClassTag.Any, MemoryMode.ON_HEAP)
+    }
+    assert(e eq error)
+    assert(e.getSuppressed.map(_.getMessage).toSeq ===
+      Seq(CloseTrackingCompressionCodec.closeFailureMessage))
+    assert(CloseTrackingCompressionCodec.closed.get === 1)
+  }
+
+  test("SPARK-62048: putIteratorAsBytes closes the compression stream when the task is killed " +
+      "while unrolling") {
+    // The store is large enough that unrolling does not stop before the kill.
+    val (memoryStore, _) = makeMemoryStore(1 << 20, closeTrackingSerializerManager())
+    val tc = TaskContext.empty()
+    TaskContext.setTaskContext(tc)
+    try {
+      // Task.kill() marks the context as interrupted before it interrupts the task thread. The
+      // kill happens inside the iterator, after enough random data has been written that the
+      // compression stream has emitted output into the buffer, so the discarded block is not empty.
+      val random = new Random(42)
+      var produced = 0
+      val values = Iterator.fill[Any](400) {
+        produced += 1
+        if (produced == 300) {
+          tc.markInterrupted("test kill")
+          Thread.currentThread().interrupt()
+        }
+        val bytes = new Array[Byte](1000)
+        random.nextBytes(bytes)
+        bytes
+      }
+      val e = intercept[TaskKilledException] {
+        memoryStore.putIteratorAsBytes(rdd(0, 0), values, ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      // Unrolling stopped at the interrupt check after the 300th value.
+      assert(produced === 300)
+      assert(e.reason === "test kill")
+      assert(e.getSuppressed.isEmpty)
+      assert(CloseTrackingCompressionCodec.opened.get === 1)
+      assert(CloseTrackingCompressionCodec.closed.get === 1)
+      assert(!memoryStore.contains(rdd(0, 0)))
+      // Checked while the task context is set, since unroll memory is tracked per task.
+      assert(memoryStore.currentUnrollMemoryForThisTask === 0)
+    } finally {
+      Thread.interrupted()
+      TaskContext.unset()
+    }
+  }
+
+  test("SPARK-62048: a killed put closes compression when discarding the serializer fails") {
+    val ser = new KryoSerializer(new SparkConf(false))
+    val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager(ser = ser))
+    val tc = TaskContext.empty()
+    TaskContext.setTaskContext(tc)
+    try {
+      // Kryo buffers this value, so the injected write failure occurs during discard's close.
+      val values = Iterator.fill[Any](10) {
+        tc.markInterrupted("test kill")
+        Thread.currentThread().interrupt()
+        CloseTrackingCompressionCodec.failWrites = true
+        new Array[Byte](10)
+      }
+      val e = intercept[TaskKilledException] {
+        memoryStore.putIteratorAsBytes(rdd(0, 0), values, ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      assert(e.reason === "test kill")
+      assert(e.getSuppressed.length === 1)
+      assert(e.getSuppressed.head.getMessage.contains(
+        CloseTrackingCompressionCodec.writeFailureMessage))
+      assert(CloseTrackingCompressionCodec.opened.get === 1)
+      assert(CloseTrackingCompressionCodec.closed.get === 1)
+      assert(memoryStore.currentUnrollMemoryForThisTask === 0)
+    } finally {
+      CloseTrackingCompressionCodec.failWrites = false
+      Thread.interrupted()
+      TaskContext.unset()
+    }
+  }
+
+  test("SPARK-62048: putIteratorAsBytes closes the compression stream when closing the " +
+      "serializer fails") {
+    // Kryo buffers its output until close, so a write failure surfaces when the serializer is
+    // closed. Java serialization writes each object out as it goes, so the failure would surface
+    // in writeObject instead, which is not what this test covers.
+    val ser = new KryoSerializer(new SparkConf(false))
+    val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager(ser = ser))
+    val error = new IllegalStateException("iterator failed")
+    // The values are small, so Kryo still buffers them. The iterator then makes writes to the
+    // compression stream fail, so closing the serializer fails while it flushes.
+    val values = (1 to 3).iterator.map { i =>
+      if (i == 3) {
+        CloseTrackingCompressionCodec.failWrites = true
+        throw error
+      }
+      new Array[Byte](10)
+    }
+    val blockId = rdd(0, 0)
+    val e = intercept[IllegalStateException] {
+      memoryStore.putIteratorAsBytes(blockId, values, ClassTag.Any, MemoryMode.ON_HEAP)
+    }
+    assert(e eq error)
+    assert(e.getSuppressed.length === 1)
+    assert(e.getSuppressed.head.getMessage.contains(
+      CloseTrackingCompressionCodec.writeFailureMessage))
+    assert(CloseTrackingCompressionCodec.opened.get === 1)
+    assert(CloseTrackingCompressionCodec.closed.get === 1,
+      "compression stream should be closed once when the serializer fails to close")
+    assert(!memoryStore.contains(blockId))
+  }
+
+  test("SPARK-62048: failed partial block handoff releases its resources") {
+    val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager())
+    // Inject a listener-registration failure without mocking the memory store or codec.
+    val tc = Mockito.spy(TaskContext.empty())
+    val error = new IllegalStateException("listener registration failed")
+    Mockito.doThrow(error).when(tc).addTaskCompletionListener(
+      ArgumentMatchers.any(classOf[TaskCompletionListener]))
+    TaskContext.setTaskContext(tc)
+    try {
+      val random = new Random(42)
+      val values = Iterator.fill[Any](400) {
+        val bytes = new Array[Byte](1000)
+        random.nextBytes(bytes)
+        bytes
+      }
+      val thrown = intercept[IllegalStateException] {
+        memoryStore.putIteratorAsBytes(rdd(0, 0), values, ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      assert(thrown eq error)
+      assert(memoryStore.currentUnrollMemoryForThisTask === 0)
+      assert(CloseTrackingCompressionCodec.opened.get === 1)
+      assert(CloseTrackingCompressionCodec.closed.get === 1)
+    } finally {
+      memoryStore.releaseUnrollMemoryForThisTask(MemoryMode.ON_HEAP)
+      TaskContext.unset()
+    }
+  }
+
+  test("SPARK-62048: a failed first serializer close still closes compression") {
+    val ser = new KryoSerializer(new SparkConf(false))
+    val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager(ser = ser))
+    val values = (1 to 3).iterator.map { i =>
+      if (i == 3) CloseTrackingCompressionCodec.failWrites = true
+      new Array[Byte](10)
+    }
+    try {
+      val error = intercept[KryoException] {
+        memoryStore.putIteratorAsBytes(rdd(0, 0), values, ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      assert(error.getMessage.contains(CloseTrackingCompressionCodec.writeFailureMessage))
+      assert(CloseTrackingCompressionCodec.opened.get === 1)
+      assert(CloseTrackingCompressionCodec.closed.get === 1)
+    } finally {
+      CloseTrackingCompressionCodec.failWrites = false
+    }
+  }
+
+  test("SPARK-62048: putIteratorAsBytes closes the compression stream when the input iterator " +
+      "throws after the buffer has chunks") {
+    // Random data does not compress, so the compressed output fills chunks before the throw. Only
+    // on-heap memory is tested: the suite's off-heap pool is too small for unrolling to reach
+    // the throw, so the block is returned as partially serialized instead.
+    val memoryMode = MemoryMode.ON_HEAP
+    for (ser <- testSerializers) {
+      val hint = s"($memoryMode, ${ser.getClass.getSimpleName})"
+      val (memoryStore, _) = makeMemoryStore(1 << 20, closeTrackingSerializerManager(ser = ser))
+      val random = new Random(42)
+      val error = new IllegalStateException("iterator failed")
+      val values = (1 to 400).iterator.map { i =>
+        if (i == 300) throw error
+        val bytes = new Array[Byte](1000)
+        random.nextBytes(bytes)
+        bytes
+      }
+      val blockId = rdd(0, 0)
+      val e = intercept[IllegalStateException] {
+        memoryStore.putIteratorAsBytes(blockId, values, ClassTag.Any, memoryMode)
+      }
+      assert(e eq error, hint)
+      assert(e.getSuppressed.isEmpty, hint)
+      assert(CloseTrackingCompressionCodec.opened.get === 1, hint)
+      assert(CloseTrackingCompressionCodec.closed.get === 1,
+        s"compression stream should be closed on failure $hint")
+      assert(!memoryStore.contains(blockId), hint)
+    }
+  }
+
+  test("SPARK-62048: putIteratorAsBytes hands the compression stream off on success and on " +
+      "partial unroll") {
+    val (memoryStore, _) = makeMemoryStore(8400, closeTrackingSerializerManager())
+
+    // Success: the stream is closed once the block has been fully unrolled and stored.
+    val smallValues = Iterator.fill[Any](10)(new Array[Byte](10))
+    assert(memoryStore.putIteratorAsBytes(
+      rdd(0, 0), smallValues, ClassTag.Any, MemoryMode.ON_HEAP).isRight)
+    assert(memoryStore.contains(rdd(0, 0)))
+    assert(CloseTrackingCompressionCodec.opened.get === 1)
+    assert(CloseTrackingCompressionCodec.closed.get === 1)
+
+    // Partial unroll: the still-open stream is owned by the PartiallySerializedBlock and is
+    // closed only when that block is discarded. zstd buffers its input before writing compressed
+    // blocks, so write enough incompressible data for the block to outgrow the memory store.
+    val random = new Random(42)
+    val bigValues = Iterator.fill[Any](400) {
+      val bytes = new Array[Byte](1000)
+      random.nextBytes(bytes)
+      bytes
+    }
+    val partial = memoryStore.putIteratorAsBytes(
+      rdd(0, 1), bigValues, ClassTag.Any, MemoryMode.ON_HEAP).swap.getOrElse(fail())
+    assert(CloseTrackingCompressionCodec.opened.get === 2)
+    assert(CloseTrackingCompressionCodec.closed.get === 1)
+    assert(memoryStore.currentUnrollMemoryForThisTask > 0)
+    partial.discard()
+    assert(CloseTrackingCompressionCodec.closed.get === 2)
+    assert(memoryStore.currentUnrollMemoryForThisTask === 0)
+  }
+}
+
+/**
+ * A zstd codec that counts the compressed output streams it opens and closes, so tests can check
+ * that callers close them. It is instantiated by class name, so it must be top-level.
+ */
+private class CloseTrackingCompressionCodec(conf: SparkConf) extends ZStdCompressionCodec(conf) {
+  import CloseTrackingCompressionCodec._
+
+  override def compressedOutputStream(s: OutputStream): OutputStream = {
+    val zstdStream = super.compressedOutputStream(s)
+    opened.incrementAndGet()
+    new FilterOutputStream(zstdStream) {
+      override def write(b: Int): Unit = {
+        if (failWrites) throw new IOException(writeFailureMessage)
+        out.write(b)
+      }
+
+      override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+        if (failWrites) throw new IOException(writeFailureMessage)
+        out.write(b, off, len)
+      }
+
+      override def close(): Unit = {
+        closed.incrementAndGet()
+        super.close()
+        if (failOnClose) throw new IOException(closeFailureMessage)
+      }
+    }
+  }
+}
+
+/** A value that both Java serialization and Kryo fail to write. */
+private class UnserializableValue extends KryoSerializable {
+  override def write(kryo: com.esotericsoftware.kryo.Kryo, output: KryoOutput): Unit =
+    throw new KryoException("write failed")
+
+  override def read(kryo: com.esotericsoftware.kryo.Kryo, input: KryoInput): Unit = {}
+}
+
+private object CloseTrackingCompressionCodec {
+  val closeFailureMessage = "close failed"
+  val writeFailureMessage = "write failed"
+  val opened = new AtomicInteger(0)
+  val closed = new AtomicInteger(0)
+  @volatile var failOnClose = false
+  @volatile var failWrites = false
+
+  def reset(failOnClose: Boolean): Unit = {
+    opened.set(0)
+    closed.set(0)
+    this.failOnClose = failOnClose
+    this.failWrites = false
   }
 }
 
