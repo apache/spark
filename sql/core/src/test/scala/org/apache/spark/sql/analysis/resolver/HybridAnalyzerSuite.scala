@@ -41,6 +41,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, MetadataBuilder}
+import org.apache.spark.util.Utils
 
 /**
  * Base trait for HybridAnalyzer test suites containing common test utilities and helper classes.
@@ -209,7 +210,8 @@ trait HybridAnalyzerSuiteBase extends QueryTest with SharedSparkSession {
 class HybridAnalyzerSuite extends HybridAnalyzerSuiteBase {
 
   test("analyzer mode defaults") {
-    assert(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.defaultValue.contains(true))
+    assert(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.defaultValue
+      .contains(Utils.isTesting))
     assert(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.defaultValue.contains(false))
   }
 

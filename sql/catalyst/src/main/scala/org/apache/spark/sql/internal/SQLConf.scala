@@ -520,7 +520,7 @@ object SQLConf {
       )
       .version("4.1.0")
       .booleanConf
-      .createWithDefault(true)
+      .createWithDefault(Utils.isTesting)
 
   val ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER =
     buildConf("spark.sql.analyzer.singlePassResolver.dualRunWithLegacy")
