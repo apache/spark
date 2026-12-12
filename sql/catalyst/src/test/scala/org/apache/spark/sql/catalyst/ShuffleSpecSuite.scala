@@ -297,6 +297,36 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     assert(halving.isCompatible(bucket(new SilentBucket)))
   }
 
+  test("SPARK-62877: with no reduce, a same-function pair is read as it stands only when its " +
+      "result types are alike") {
+    val a = $"a".long
+    def spec(reported: DataType, key: Any): KeyedShuffleSpec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(TransformExpression(new SilentBucketOf(reported), Seq(a), Some(4))),
+        Seq(InternalRow(key))),
+      ClusteredDistribution(Seq(a)))
+    // Without compatible transforms, and under partial clustering, nothing reduces the keys.
+    Seq(
+      Seq(SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "false"),
+      Seq(SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true")
+    ).foreach { confs =>
+      withSQLConf((SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true") +: confs: _*) {
+        // Naming and nullability aside, the types are alike, so the keys compare as they stand.
+        val named = spec(new StructType().add("x", IntegerType), InternalRow(0))
+        val renamed =
+          spec(new StructType().add("y", IntegerType, nullable = false), InternalRow(0))
+        assert(named.areKeysCompatible(renamed, allowReduce = true), confs)
+        assert(renamed.areKeysCompatible(named, allowReduce = true), confs)
+        assert(named.isCompatibleWith(renamed), confs)
+        // Two result types: nothing reduces them onto one, so the pair is refused.
+        val long = spec(LongType, 0L)
+        val int = spec(IntegerType, 0)
+        assert(!long.areKeysCompatible(int, allowReduce = true), confs)
+        assert(!int.areKeysCompatible(long, allowReduce = true), confs)
+      }
+    }
+  }
+
   test("SPARK-62858: a reducer that is not used is logged once per pair of transforms") {
     // Pairs of bucket counts no other test uses, since each line is logged once per JVM. Two pairs
     // of one class give two lines, so the line is keyed by the transforms, not only the classes.
@@ -316,7 +346,12 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       .map(_.getMessage.getFormattedMessage)
       .filter(_.contains("does not use the reducer"))
     assert(lines.size == 2, lines.mkString("\n"))
-    Seq("test.finerSideBucket(18)", "test.finerSideBucket(12)", "returning null").foreach { text =>
+    Seq(
+      "test.finerSideBucket(18)",
+      "test.finerSideBucket(12)",
+      classOf[FinerSideBucket].getName,
+      "returning it restores the reduce",
+      "returning null").foreach { text =>
       assert(lines.head.contains(text), s"$text in ${lines.head}")
     }
     assert(lines(1).contains("test.finerSideBucket(27)"), lines(1))

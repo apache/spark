@@ -3642,71 +3642,94 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62858: a same-function pair of two result types shuffles without a usable reducer") {
-    // Two functions that share a canonical name and a bucket count, so `isSameFunction` holds, with
-    // result types that differ, `BIGINT` and `INT`, so the two sides' keys cannot be read as they
-    // stand. The `BIGINT` side has a reducer that casts its keys onto the `INT` side's. When the
-    // `INT` side implements none back, Spark cannot tell that reducer from a two-sided one, so it
-    // does not use it, `isCompatible` refuses the pair, and both sides shuffle. When the `INT` side
-    // answers `null`, the reducer is one-sided and the `BIGINT` side is reduced, with no shuffle.
-    def castingBucket: ScalarFunction[Long] with ReducibleFunction[Long, Int] =
-      new ScalarFunction[Long] with ReducibleFunction[Long, Int] {
-        override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
-        override def resultType(): DataType = LongType
-        override def name(): String = "test.sameNameBucket"
-        override def canonicalName(): String = name()
-        override def produceResult(input: InternalRow): Long =
-          Math.floorMod(input.getLong(1), input.getInt(0).toLong)
-        override def reducer(
-            thisNumBuckets: Int,
-            other: ReducibleFunction[_, _],
-            otherNumBuckets: Int): Reducer[Long, Int] = new Reducer[Long, Int] {
-          override def reduce(bucket: Long): Int = bucket.toInt
-          override def resultType(): DataType = IntegerType
-        }
-      }
-    // The `INT` side, implementing no reducer, or answering `null` with `answersNull`.
-    def intBucket(answersNull: Boolean): ScalarFunction[Int] with ReducibleFunction[Int, Int] =
-      new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
-        override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+  /**
+   * The shuffles `EnsureRequirements` plans for a join of two sides partitioned by functions that
+   * share a canonical name and a bucket count, so `isSameFunction` holds, with result types that
+   * differ, `BIGINT` and `INT`, so the two sides' keys cannot be read as they stand. The `BIGINT`
+   * side has a reducer that casts its keys onto the `INT` side's. The `INT` side implements no
+   * reducer back, or answers `null` with `answersNull`.
+   */
+  private def sameNameTwoResultTypesShuffles(answersNull: Boolean, longSideFirst: Boolean): Int = {
+    val castingBucket = new ScalarFunction[Long] with ReducibleFunction[Long, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+      override def resultType(): DataType = LongType
+      override def name(): String = "test.sameNameBucket"
+      override def canonicalName(): String = name()
+      override def produceResult(input: InternalRow): Long =
+        Math.floorMod(input.getLong(1), input.getInt(0).toLong)
+      override def reducer(
+          thisNumBuckets: Int,
+          other: ReducibleFunction[_, _],
+          otherNumBuckets: Int): Reducer[Long, Int] = new Reducer[Long, Int] {
+        override def reduce(bucket: Long): Int = bucket.toInt
         override def resultType(): DataType = IntegerType
-        override def name(): String = "test.sameNameBucket"
-        override def canonicalName(): String = name()
-        override def produceResult(input: InternalRow): Int =
-          Math.floorMod(input.getLong(1), input.getInt(0))
-        override def reducer(
-            thisNumBuckets: Int,
-            other: ReducibleFunction[_, _],
-            otherNumBuckets: Int): Reducer[Int, Int] =
-          if (answersNull) null else throw new UnsupportedOperationException()
       }
+    }
+    val intBucket = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "test.sameNameBucket"
+      override def canonicalName(): String = name()
+      override def produceResult(input: InternalRow): Int =
+        Math.floorMod(input.getLong(1), input.getInt(0))
+      override def reducer(
+          thisNumBuckets: Int,
+          other: ReducibleFunction[_, _],
+          otherNumBuckets: Int): Reducer[Int, Int] =
+        if (answersNull) null else throw new UnsupportedOperationException()
+    }
     val a = AttributeReference("a", LongType)()
     val b = AttributeReference("b", LongType)()
     val longSide = new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
       Seq(TransformExpression(castingBucket, Seq(a), Some(4))),
       Seq(InternalRow(0L), InternalRow(1L), InternalRow(2L))))
-    def intSide(answersNull: Boolean): SparkPlan =
-      new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
-        Seq(TransformExpression(intBucket(answersNull), Seq(b), Some(4))),
-        Seq(InternalRow(0), InternalRow(1))))
-    def shuffles(answersNull: Boolean, longSideFirst: Boolean): Int = {
-      val (left, leftKey, right, rightKey) =
-        if (longSideFirst) (longSide, a, intSide(answersNull), b)
-        else (intSide(answersNull), b, longSide, a)
-      val smj = SortMergeJoinExec(Seq(leftKey), Seq(rightKey), Inner, None, left, right)
-      EnsureRequirements.apply(smj).collect { case s: ShuffleExchangeExec => s }.size
-    }
+    val intSide = new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(intBucket, Seq(b), Some(4))),
+      Seq(InternalRow(0), InternalRow(1))))
+    val smj =
+      if (longSideFirst) SortMergeJoinExec(Seq(a), Seq(b), Inner, None, longSide, intSide)
+      else SortMergeJoinExec(Seq(b), Seq(a), Inner, None, intSide, longSide)
+    EnsureRequirements.apply(smj).collect { case s: ShuffleExchangeExec => s }.size
+  }
 
+  test("SPARK-62858: a same-function pair of two result types shuffles without a usable reducer") {
+    // When the `INT` side implements no reducer, Spark cannot tell the cast from a two-sided
+    // reducer, so it does not use it, `isCompatible` refuses the pair, and both sides shuffle. When
+    // the `INT` side answers `null`, the reducer is one-sided and the `BIGINT` side is reduced.
     withSQLConf(
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
         SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
         SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
         SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
       Seq(true, false).foreach { longSideFirst =>
-        assert(shuffles(answersNull = false, longSideFirst) == 2,
+        assert(sameNameTwoResultTypesShuffles(answersNull = false, longSideFirst) == 2,
           s"no usable reducer, long side first: $longSideFirst")
-        assert(shuffles(answersNull = true, longSideFirst) == 0,
+        assert(sameNameTwoResultTypesShuffles(answersNull = true, longSideFirst) == 0,
           s"a one-sided reducer, long side first: $longSideFirst")
+      }
+    }
+  }
+
+  test("SPARK-62877: a same-function pair of two result types shuffles when nothing reduces") {
+    // Without compatible transforms, or under partial clustering, nothing reduces the keys, so the
+    // pair is read as it stands only if its result types compare alike. These differ, so both sides
+    // shuffle, whatever the `INT` side answers, rather than failing with
+    // STORAGE_PARTITION_JOIN_INCOMPATIBLE_REDUCED_TYPES.
+    Seq(
+      "no compatible transforms" -> Seq(
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "false",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false"),
+      "partial clustering" -> Seq(
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true")
+    ).foreach { case (mode, confs) =>
+      withSQLConf((Seq(
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true") ++ confs): _*) {
+        for (answersNull <- Seq(false, true); longSideFirst <- Seq(true, false)) {
+          assert(sameNameTwoResultTypesShuffles(answersNull, longSideFirst) == 2,
+            s"$mode, answers null: $answersNull, long side first: $longSideFirst")
+        }
       }
     }
   }

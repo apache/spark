@@ -2578,8 +2578,9 @@ case class KeyedShuffleSpec(
    * sides may.
    *
    * Which pairs are tried is decided in three steps. A matching over only the partners that pair
-   * as they stand (the identity form, or the same function in the reference form) is taken when
-   * it pairs as many positions as the largest matching, so sides whose positions pair as they
+   * as they stand (the identity form, or the same function of alike result types in the
+   * reference form, see `isTransformExpressionCompatible`) is taken when it pairs as many
+   * positions as the largest matching, so sides whose positions pair as they
    * stand position by position stay unprojected. Otherwise the index-aligned pairing is kept when
    * [[areKeysCompatible]] accepts it, which keeps every position in its place. Otherwise the
    * largest matching is taken. For example, `[bucket(8, a), bucket(4, a)]` against
@@ -2718,8 +2719,14 @@ case class KeyedShuffleSpec(
     } else {
       (left, right) match {
         case (left: TransformExpression, right: TransformExpression) =>
-          if (allowReduce && canReduceKeys) left.isCompatible(right)
-          else left.isSameFunction(right)
+          if (allowReduce && canReduceKeys) {
+            left.isCompatible(right)
+          } else {
+            // With no reduce, a pair is read as it stands, which takes one function and result
+            // types that compare alike, as `isCompatible` requires of that case. Two result types
+            // leave the two sides' keys of two types, which nothing reduces onto one.
+            left.isSameFunction(right) && left.hasComparableResultType(right)
+          }
         // The reduce evaluates the transform rebuilt over the identity side's column, see
         // `canEvaluate`.
         case (_: AttributeReference, _: TransformExpression) |
