@@ -17,8 +17,20 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
-import org.apache.spark.sql.catalyst.analysis.{AliasResolution, MultiAlias, UnresolvedAlias}
-import org.apache.spark.sql.catalyst.expressions.{Alias, AliasHelper, Expression, NamedExpression}
+import org.apache.spark.sql.catalyst.analysis.{
+  AliasResolution,
+  MultiAlias,
+  OptionalReferences,
+  UnresolvedAlias,
+  UnresolvedAttribute
+}
+import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
+  AliasHelper,
+  Expression,
+  NamedExpression,
+  PipeExpression
+}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 
 /**
@@ -59,6 +71,14 @@ class AliasResolver(expressionResolver: ExpressionResolver)
    * [[AttributeReference]]) when the child is already a [[NamedExpression]] with its own name.
    * In that case the expression IDs were already mapped during child resolution, so we return
    * the [[NamedExpression]] as-is.
+   *
+   * An optional reference (`x?`) that is an item of a SQL pipe EXTEND and matches nothing is a
+   * NULL named after the last part of its name, as in the fixed-point analyzer, see
+   * `ResolveOptionalReferences`:
+   * {{{
+   *   FROM t |> EXTEND missing?;
+   *   -- null AS missing
+   * }}}
    */
   override def resolve(unresolvedAlias: UnresolvedAlias): NamedExpression =
     scopes.current.lcaRegistry.withNewLcaScope(aliasKind = AliasKind.Implicit) {
@@ -75,8 +95,13 @@ class AliasResolver(expressionResolver: ExpressionResolver)
           previousResolvingUnresolvedAlias
       }
 
-      val resolvedNode =
-        AliasResolution.resolve(aliasWithResolvedChildren).asInstanceOf[NamedExpression]
+      val resolvedNode = (unresolvedAlias.child, aliasWithResolvedChildren.child) match {
+        case (PipeExpression(reference: UnresolvedAttribute, false, _), nullReference)
+            if OptionalReferences.isNullReference(nullReference) =>
+          OptionalReferences.implicitAlias(nullReference, reference.nameParts.last)
+        case _ =>
+          AliasResolution.resolve(aliasWithResolvedChildren).asInstanceOf[NamedExpression]
+      }
 
       resolvedNode match {
         case alias: Alias =>

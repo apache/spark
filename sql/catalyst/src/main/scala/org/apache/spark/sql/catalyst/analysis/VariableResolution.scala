@@ -84,9 +84,8 @@ class VariableResolution(
    *   When true, only variables explicitly referred to in the view definition are accessible.
    * @param referredTempVariableNames When resolving within a view, this contains the list of
    *   variable names that the view explicitly references and should have access to.
-   * @param optionalNamePartIndices The indices of the optional name parts of `nameParts`. A
-   *   missing nested field whose name part is optional resolves to a static NULL. A name with
-   *   an optional part resolves to no variable in the body of a persistent SQL function, see
+   * @param isOptionalReference Whether the name is an optional reference (`x?`), which resolves
+   *   to no variable in the body of a persistent SQL function, see
    *   `AnalysisContext.isPersistentSQLFunctionBody`.
    *
    * @return Some(Expression) if a variable is successfully resolved, potentially wrapped in
@@ -97,9 +96,9 @@ class VariableResolution(
       nameParts: Seq[String],
       resolvingView: Boolean,
       referredTempVariableNames: Seq[Seq[String]],
-      optionalNamePartIndices: Set[Int] = Set.empty): Option[Expression] = {
+      isOptionalReference: Boolean = false): Option[Expression] = {
     val canResolveToVariable =
-      optionalNamePartIndices.isEmpty || !AnalysisContext.get.isPersistentSQLFunctionBody
+      !isOptionalReference || !AnalysisContext.get.isPersistentSQLFunctionBody
     var resolvedVariable: Option[Expression] = None
     // We only support temp variables for now, so the variable name can at most have 3 parts.
     var numInnerFields: Int = math.max(0, nameParts.length - 3)
@@ -121,28 +120,8 @@ class VariableResolution(
     resolvedVariable.map { variable =>
       if (numInnerFields != 0) {
         val nestedFields = nameParts.takeRight(numInnerFields)
-        if (optionalNamePartIndices.nonEmpty) {
-          val extracted = OptionalReferences.extractNestedFields(
-            base = variable,
-            nestedFields = nestedFields,
-            firstNestedFieldIndex = nameParts.length - numInnerFields,
-            optionalNamePartIndices = optionalNamePartIndices,
-            resolver = conf.resolver,
-            voidBaseIsNull = false)
-          // The NULL of a missing optional field no longer mentions the variable, which a view or
-          // a SQL function that is being created still depends on, like a variable that an
-          // IDENTIFIER clause reads.
-          variable match {
-            case reference: VariableReference if OptionalReferences.isNullReference(extracted) =>
-              AnalysisContext.get.referredTempVariableNamesUnderIdentifier +=
-                reference.originalNameParts
-            case _ =>
-          }
-          extracted
-        } else {
-          nestedFields.foldLeft(variable: Expression) { (e, name) =>
-            ExtractValue(e, Literal(name), conf.resolver)
-          }
+        nestedFields.foldLeft(variable: Expression) { (e, name) =>
+          ExtractValue(e, Literal(name), conf.resolver)
         }
       } else {
         variable
@@ -300,6 +279,19 @@ class VariableResolution(
     !isForbiddenLabelOrForVariableName(qualifier.head) &&
     (SqlScriptingContextManager.get().flatMap(_.getVariableManager).exists(_.isScopeLabel(label)) ||
       SuppliedLocalScopeRegistry.get().exists(_.exists(_.label == label)))
+  }
+
+  /**
+   * Whether a label of a SQL script can qualify a name for [[isVariableQualifier]]. It cannot in
+   * the query of a view that is read or defined, in the body of a persistent SQL function that is
+   * called or created, or in the body of a procedure that runs with the namespace of its
+   * definition: they cannot see the variables of the script that runs them, so a definition that
+   * depends on a label fails when it is created rather than when it is read or called.
+   */
+  def canResolveScopeLabels: Boolean = {
+    val context = AnalysisContext.get
+    context.catalogAndNamespace.isEmpty && !context.isViewDefinition &&
+      !context.isPersistentSQLFunctionBody
   }
 
   // Variable names and scope labels are case insensitive unless the analysis is case sensitive.

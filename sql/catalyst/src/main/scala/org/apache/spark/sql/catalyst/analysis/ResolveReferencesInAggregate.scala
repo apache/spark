@@ -108,6 +108,10 @@ class ResolveReferencesInAggregate(val catalogManager: CatalogManager) extends S
       aggregateExpressions = resolvedAggExprsFinal)
   }
 
+  /**
+   * Resolves the names of `groupExprs` that are aliases of `selectList`. The name of an optional
+   * reference (`x?`) that is not found is not a GROUP BY alias.
+   */
   private def resolveGroupByAlias(
       selectList: Seq[NamedExpression],
       groupExprs: Seq[Expression]): Seq[Expression] = {
@@ -116,7 +120,6 @@ class ResolveReferencesInAggregate(val catalogManager: CatalogManager) extends S
       groupExprs.map { g =>
         g.transformWithPruning(_.containsPattern(UNRESOLVED_ATTRIBUTE)) {
           case u: UnresolvedAttribute =>
-            // The name of an optional reference that is not found is not a GROUP BY alias.
             selectList
               .find { ne =>
                 conf.resolver(ne.name, u.name) && !OptionalReferences.isNullReferenceAlias(ne)

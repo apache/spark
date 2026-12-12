@@ -68,9 +68,10 @@ class SparkSqlParser extends AbstractSqlParser {
    */
   def parseWithParameters[T](
       command: String,
-      parameterContext: ParameterContext)
+      parameterContext: ParameterContext,
+      optionalReferences: Boolean = false)
       (toResult: SqlBaseParser => T): T = {
-    parseInternal(command, Some(parameterContext))(toResult)
+    parseInternal(command, Some(parameterContext), optionalReferences)(toResult)
   }
 
   /**
@@ -84,7 +85,7 @@ class SparkSqlParser extends AbstractSqlParser {
   override def parsePlanWithParameters(
       sqlText: String,
       parameterContext: ParameterContext): LogicalPlan = {
-    parseWithParameters(sqlText, parameterContext) { parser =>
+    parseWithParameters(sqlText, parameterContext, optionalReferences = true) { parser =>
       val ctx = parser.compoundOrSingleStatement()
       withErrorHandling(ctx, Some(sqlText)) {
         astBuilder.visitCompoundOrSingleStatement(ctx) match {
@@ -98,8 +99,9 @@ class SparkSqlParser extends AbstractSqlParser {
     }
   }
 
-  protected override def parse[T](command: String)(toResult: SqlBaseParser => T): T = {
-    parseInternal(command, None)(toResult)
+  protected override def parse[T](command: String, optionalReferences: Boolean)(
+      toResult: SqlBaseParser => T): T = {
+    parseInternal(command, None, optionalReferences)(toResult)
   }
 
   /**
@@ -140,7 +142,8 @@ class SparkSqlParser extends AbstractSqlParser {
    */
   private def parseInternal[T](
       command: String,
-      parameterContext: Option[ParameterContext])
+      parameterContext: Option[ParameterContext],
+      optionalReferences: Boolean)
       (toResult: SqlBaseParser => T): T = {
 
     // Step 1: Apply variable substitution to expand any variable references.
@@ -155,16 +158,17 @@ class SparkSqlParser extends AbstractSqlParser {
           case PositionalParameterContext(params) => params.nonEmpty
           case HybridParameterContext(args, _) => args.nonEmpty
         }
+
         if (SQLConf.get.legacyParameterSubstitutionConstantsOnly) {
           // Legacy mode: Parameters are detected but substitution is deferred to analysis phase.
           // Only set hasParameters if the context actually contains parameters.
           (variableSubstituted, PositionMapper.identity(variableSubstituted), contextHasParams)
         } else {
           // Modern mode: Perform parameter substitution during parsing.
-          val substitution =
+          val (substituted, mapper) =
             ParameterHandler.substituteParameters(variableSubstituted, context)
           // Only set hasParameters if the context actually contains parameters.
-          (substitution.sqlText, substitution.positionMapper, contextHasParams)
+          (substituted, mapper, contextHasParams)
         }
       case None =>
         // No parameter context provided; skip parameter substitution.
@@ -191,7 +195,7 @@ class SparkSqlParser extends AbstractSqlParser {
     // Parse with the origin containing position mapper.
     // CurrentOrigin.withOrigin automatically restores the previous origin.
     CurrentOrigin.withOrigin(originToUse) {
-      super.parse(paramSubstituted)(toResult)
+      super.parse(paramSubstituted, optionalReferences)(toResult)
     }
   }
 }

@@ -1,6 +1,7 @@
--- Tests for optional column, field, variable, and named parameter references: a `?` directly
--- after an identifier makes that identifier optional, so that a reference that cannot be resolved
--- evaluates to a static NULL of type VOID instead of raising a not-found error.
+-- Tests for optional column and variable references: a `?` directly after the name of a column or
+-- variable makes the reference optional, so that a reference that cannot be resolved evaluates to a
+-- static NULL of type VOID instead of raising a not-found error. The `?` follows the last part of
+-- the name, and the parts before it are a qualifier: a field of a struct is not optional.
 
 --SET spark.sql.optionalReferences.enabled=true
 
@@ -12,11 +13,6 @@ CREATE TEMPORARY VIEW people AS SELECT * FROM VALUES
 CREATE TEMPORARY VIEW orgs AS SELECT * FROM VALUES
   (1, named_struct('addr', named_struct('city', 'SF', 'zip', '94105')))
   AS t(id, info);
-
-CREATE TEMPORARY VIEW orders AS SELECT * FROM VALUES
-  (1, array(named_struct('sku', 'a', 'qty', 5))),
-  (2, array(named_struct('sku', 'b', 'qty', 9)))
-  AS t(id, items);
 
 -- A missing column resolves to NULL and an existing column resolves normally. Either way, the
 -- output column of a reference that is a whole SELECT item keeps the name of the reference, and an
@@ -40,16 +36,16 @@ SELECT id FROM people WHERE coalesce(archived?, false) = false ORDER BY id;
 SELECT id FROM people ORDER BY missing?, id DESC;
 SELECT id, sum(id) OVER (PARTITION BY region? ORDER BY id) AS running FROM people;
 SELECT id FROM people GROUP BY id HAVING max(missing?) IS NULL ORDER BY id;
-SELECT id FROM people GROUP BY id HAVING max(addr.state?) IS NULL ORDER BY id;
-SELECT id FROM people GROUP BY id ORDER BY max(addr.state?), id;
+SELECT id FROM people GROUP BY id HAVING max(people.missing?) IS NULL ORDER BY id;
+SELECT id FROM people GROUP BY id ORDER BY max(people.missing?), id;
 SELECT id, CASE WHEN missing? IS NULL THEN 'none' ELSE 'some' END AS c FROM people;
 SELECT a.id FROM people a JOIN people b ON a.id = b.id AND a.missing? IS NULL ORDER BY a.id;
-SELECT a.id, b.missing?, b.addr.state? FROM people a JOIN people b USING (id) ORDER BY a.id;
+SELECT a.id, b.missing?, a.missing? FROM people a JOIN people b USING (id) ORDER BY a.id;
 SELECT id, missing?, count(*) FROM people GROUP BY ALL ORDER BY id;
 SELECT count(*) + missing? AS c FROM people GROUP BY ALL;
 SELECT missing?, count(*) FROM people;
 SELECT count(missing?), max(id?) FROM people;
-SELECT DISTINCT missing?, addr?.city FROM people ORDER BY city;
+SELECT DISTINCT missing?, addr.city FROM people ORDER BY city;
 SELECT id, row_number() OVER (ORDER BY id) AS rn FROM people QUALIFY rn = 1 AND missing? IS NULL;
 
 -- GROUP BY, HAVING, and ORDER BY can reference aliases of the SELECT list as usual.
@@ -61,16 +57,9 @@ SELECT coalesce(rank?, id) AS rank FROM people ORDER BY rank? DESC;
 -- Where a name can resolve in more than one way, an optional reference resolves like the same
 -- reference without `?`: ORDER BY falls back from the SELECT list to the columns of the FROM
 -- clause, and HAVING falls back from those columns to the SELECT list.
-SELECT id, named_struct('city', addr.city) AS addr FROM people ORDER BY addr.zip?;
-SELECT id, named_struct('city', addr.city) AS addr FROM people ORDER BY addr.state?, id DESC;
-SELECT id, named_struct('city', addr.city) AS addr FROM people ORDER BY addr?.state;
-SELECT named_struct('city', 'x') AS addr FROM people GROUP BY id ORDER BY addr.zip?;
-SELECT named_struct('state', 'CA') AS addr FROM people GROUP BY addr HAVING addr.state? = 'CA';
-SELECT named_struct('state', 'CA') AS addr FROM people GROUP BY addr
-HAVING addr.country? IS NULL;
--- `addr.city` exists below the SELECT list but is not grouped, so HAVING falls back to the alias
--- `addr` of the SELECT list, which has no `city`.
-SELECT named_struct('state', 'CA') AS addr FROM people GROUP BY id HAVING addr.city? IS NULL;
+SELECT id + 10 AS id FROM people ORDER BY id? DESC;
+SELECT id + 10 AS id FROM people ORDER BY people.id? DESC;
+SELECT max(id) AS m FROM people GROUP BY addr HAVING m? > 1;
 -- A column that is out of scope is not found.
 SELECT DISTINCT id FROM people ORDER BY addr?, id DESC;
 -- ORDER BY and WHERE do not reach below an aliased subquery or a pipe operator, like without `?`.
@@ -85,42 +74,28 @@ SELECT id?, missing? FROM people UNION ALL SELECT missing?, id? FROM people
 ORDER BY id NULLS FIRST, missing NULLS FIRST;
 
 -- An optional reference that resolves keeps its type and nullability.
-SELECT id? + 1 AS next_id, addr?.city AS city FROM people;
+SELECT id? + 1 AS next_id, addr? AS addr FROM people;
 
--- Qualified and nested references: `?` guards only the identifier that it follows.
+-- Qualified references: the parts before the `?` are a qualifier.
 SELECT p.name? FROM people AS p;
-SELECT people.name?, people.addr.state? FROM people;
-SELECT addr?.city FROM people;
-SELECT addr?.state FROM people;
-SELECT addr.state? FROM people;
-SELECT ghost?.city FROM people;
-SELECT ghost.city? FROM people;
-SELECT ghost?.city? FROM people;
-SELECT t.name? FROM people;
+SELECT people.name?, people.addr? FROM people;
 SELECT people?, p? FROM people AS p;
--- The qualifier of a table can include its namespace and catalog, like without `?`.
-CREATE TABLE qualified_t (id INT) USING parquet;
-INSERT INTO qualified_t VALUES (1);
-SELECT qualified_t.missing? AS a, default.qualified_t.missing? AS b,
-  spark_catalog.default.qualified_t.missing? AS c
-FROM qualified_t;
-SELECT other.qualified_t.missing? FROM qualified_t;
--- A namespace or catalog without the table, or a catalog and table without the namespace, is not
--- a qualifier, so these names fail as they do without `?`, whether or not the column exists.
-SELECT default.id? FROM qualified_t;
-SELECT default.missing? FROM qualified_t;
-SELECT spark_catalog.default.id? FROM qualified_t;
-SELECT spark_catalog.qualified_t?.id FROM qualified_t;
-DROP TABLE qualified_t;
+-- A field of a struct is not optional, so a missing field raises the error that it raises
+-- without `?`, and so does a qualifier that matches nothing.
+SELECT addr.state? FROM people;
+SELECT addr.state FROM people;
+SELECT people.addr.state? FROM people;
+SELECT ghost.city? FROM people;
+SELECT t.name? FROM people;
+-- A `?` after a part of a name other than the last one, or before an extraction from the reference,
+-- is a syntax error.
+SELECT addr?.city FROM people;
+SELECT ghost?.city FROM people;
+SELECT missing?[0] FROM people;
+SELECT missing?['key'] FROM people;
+SELECT missing?:a FROM people;
+SELECT array(named_struct('a', 1))[0].b?;
 
--- Three-part names: `?` binds to the immediately preceding identifier only.
-SELECT info.addr.zip? FROM orgs;
-SELECT info.addr.geo? FROM orgs;
-SELECT info.loc?.city FROM orgs;
-SELECT info.loc.city? FROM orgs;
-SELECT info?.addr.zip FROM orgs;
-SELECT a?.b?.c? FROM orgs;
-SELECT missing?.a.b, info.addr.geo?.x FROM orgs;
 -- The fields of a column of type VOID are NULL, like without `?`. Such a field is found, so its
 -- name is a lateral column alias.
 SELECT n.a, n.a? FROM VALUES (NULL) AS t(n);
@@ -151,7 +126,7 @@ FROM people;
 
 -- Lateral column aliases resolve as usual.
 SELECT id AS a, a? + 1 AS b, c? FROM people;
-SELECT named_struct('x', 1) AS s, s.x?, s.y? FROM people;
+SELECT named_struct('x', 1) AS s, s.x? FROM people;
 SELECT missing? AS a, a? AS b FROM people;
 SELECT missing? AS a, a + 1 AS b FROM people;
 SELECT id AS a, a? + 1 AS b FROM people WHERE missing? IS NULL;
@@ -161,24 +136,20 @@ SELECT id AS a, a? + 1 AS b FROM people WHERE missing? IS NULL;
 SELECT missing?, missing? IS NULL AS m, addr.city, upper(city) AS c FROM people;
 SELECT missing?, missing + 1 AS m FROM people;
 SELECT missing + 1 AS m, missing? FROM people;
-SELECT addr.state?, upper(state) AS s FROM people;
 SELECT missing?, count(*) AS c FROM people GROUP BY missing;
-SELECT addr.state?, count(*) AS c FROM people GROUP BY state;
 SELECT addr.city, count(*) AS c FROM people GROUP BY city ORDER BY city;
 SELECT missing?, count(*) AS c FROM people GROUP BY missing?;
 SELECT missing? AS m, count(*) AS c FROM people GROUP BY m;
 SELECT missing?, id FROM people ORDER BY missing, id;
 SELECT missing?, count(*) AS c FROM people GROUP BY ALL HAVING missing IS NULL;
--- A field that the column does not have is not looked up in a lateral column alias of the same
--- name, like without `?`.
-SELECT named_struct('state', 'CA') AS addr, addr.state? FROM people;
 
 -- Session variables resolve as usual.
 DECLARE OR REPLACE VARIABLE known INT DEFAULT 7;
 SELECT known?, unknown?;
 SELECT known? FROM people WHERE missing? IS NULL LIMIT 1;
 DECLARE OR REPLACE VARIABLE known_struct STRUCT<a: INT> DEFAULT named_struct('a', 1);
-SELECT known_struct.a?, known_struct.b?;
+SELECT known_struct.a?;
+SELECT known_struct.b?;
 SELECT session.known?, session.unknown?, system.session.unknown?;
 SELECT session?;
 -- `system` without `session` is not a qualifier, so these names fail as they do without `?`.
@@ -188,16 +159,8 @@ SELECT system.unknown?;
 -- The qualifiers of session variables are case insensitive, also in a case-sensitive analysis.
 SET spark.sql.caseSensitive=true;
 SELECT SESSION.known?, SESSION.unknown?, SYSTEM.SESSION.unknown?;
-RESET spark.sql.caseSensitive;
+SET spark.sql.caseSensitive=false;
 SELECT known_struct.b;
--- The name of a missing field of a variable is not a lateral column alias either.
-SELECT known_struct.b?, b + 1;
--- A view depends on the variable of a missing field, which its NULL does not mention: a
--- temporary view keeps the variable, and a persistent view cannot reference it.
-CREATE TEMPORARY VIEW known_struct_v AS SELECT known_struct.b? AS b;
-SELECT * FROM known_struct_v;
-DROP VIEW known_struct_v;
-CREATE VIEW known_struct_pv AS SELECT known_struct.b? AS b;
 -- The fields of a variable of type VOID are an error, like without `?`, unlike those of a column.
 DECLARE OR REPLACE VARIABLE void_var DEFAULT NULL;
 SELECT void_var.a;
@@ -207,9 +170,6 @@ SET VAR known = unknown?;
 SELECT known;
 SET VAR known = (SELECT max(id) + coalesce(max(bonus?), 10) FROM people);
 SELECT known;
-EXECUTE IMMEDIATE 'SET VAR known = :p?' USING 5 AS p;
-SELECT known;
-EXECUTE IMMEDIATE 'SET VAR known = coalesce(unknown?, :p?, ?)' USING 7;
 EXECUTE IMMEDIATE 'SET VAR known = coalesce(unknown?, ?)' USING 7;
 SELECT known;
 DROP TEMPORARY VARIABLE known;
@@ -229,7 +189,7 @@ BEGIN
   lbl: BEGIN
     DECLARE x INT DEFAULT 1;
     FOR r AS SELECT id, addr FROM people WHERE id = 1 DO
-      SELECT lbl.x?, lbl.y?, r.id?, r.addr.city?, r.missing?, r.addr.state?;
+      SELECT lbl.x?, lbl.y?, r.id?, r.addr.city?, r.missing?;
     END FOR;
   END;
 END;
@@ -239,17 +199,6 @@ BEGIN
   lbl: BEGIN
     DECLARE x INT DEFAULT 1;
     SELECT other.x?;
-  END;
-END;
---QUERY-DELIMITER-END
--- A label also qualifies the nested fields of a variable, and it matches in any case.
---QUERY-DELIMITER-START
-BEGIN
-  lbl: BEGIN
-    DECLARE x INT DEFAULT 1;
-    FOR r AS SELECT id, addr FROM people WHERE id = 1 DO
-      SELECT lbl.missing?.f, LBL.y?, r.missing?.city, r.addr.state?.code;
-    END FOR;
   END;
 END;
 --QUERY-DELIMITER-END
@@ -281,17 +230,7 @@ BEGIN
   END;
 END;
 --QUERY-DELIMITER-END
-DROP VIEW lbl_v;
---QUERY-DELIMITER-START
-BEGIN
-  lbl: BEGIN
-    DECLARE s STRUCT<a: INT> DEFAULT named_struct('a', 1);
-    CREATE TEMPORARY VIEW lbl_v AS SELECT lbl.s.missing? AS m;
-    SELECT * FROM lbl_v;
-  END;
-END;
---QUERY-DELIMITER-END
-DROP VIEW lbl_v;
+DROP VIEW IF EXISTS lbl_v;
 --QUERY-DELIMITER-START
 BEGIN
   lbl: BEGIN
@@ -369,7 +308,7 @@ BEGIN
   END;
 END;
 --QUERY-DELIMITER-END
-DROP VIEW lbl_v;
+DROP VIEW IF EXISTS lbl_v;
 --QUERY-DELIMITER-START
 BEGIN
   lbl: BEGIN
@@ -382,17 +321,12 @@ END;
 -- Correlated subqueries resolve against the same scopes as without `?`.
 SELECT id, (SELECT max(o.missing?) FROM people i WHERE i.id = o.id) AS m FROM people o ORDER BY id;
 SELECT id, (SELECT max(i.id) FROM people i WHERE i.id = o.id?) AS m FROM people o ORDER BY id;
-SELECT id, (SELECT max(i.id) FROM people i WHERE i.id = o.id AND o.addr.state? IS NULL) AS m
+SELECT id, (SELECT max(i.id) FROM people i WHERE i.id = o.id AND missing? IS NULL) AS m
 FROM people o ORDER BY id;
-SELECT id, (SELECT max(o.addr.state?) FROM people i WHERE i.id = o.id) AS m FROM people o
-ORDER BY id;
 SELECT id FROM people o WHERE EXISTS (
   SELECT 1 FROM people i WHERE i.id = o.id AND o.ghost? IS NULL) ORDER BY id;
 SELECT id FROM people GROUP BY id
 HAVING (SELECT max(i.id) FROM people i WHERE i.id = people.id AND people.ghost? IS NULL) > 0
-ORDER BY id;
-SELECT id FROM people GROUP BY id
-HAVING (SELECT max(i.id) FROM people i WHERE i.id = people.id AND people.addr.state? IS NULL) > 0
 ORDER BY id;
 SELECT p.id, l.next_id, l.m FROM people p, LATERAL (SELECT p.id + 1 AS next_id, p.missing? AS m) l
 ORDER BY p.id;
@@ -409,46 +343,25 @@ SELECT (SELECT (SELECT missing? AS a) AS b) AS c;
 SELECT id, (SELECT max(i.id) AS id FROM people i WHERE i.id = o.id GROUP BY i.addr
   HAVING id > 0 AND missing? IS NULL) AS m
 FROM people o ORDER BY id;
--- A field that the column of the subquery does not have is not looked up in the outer query.
-SELECT id, (SELECT addr.zip? FROM (SELECT named_struct('city', 'x') AS addr)) AS zip FROM people
-ORDER BY id;
 -- A subquery can reference the alias of a generator of the query around it.
 SELECT explode(array(1, 2)) AS e, (SELECT max(id) FROM people WHERE id = e?) AS m;
+-- The query of a view is not a part of a subquery that reads it, so an optional reference in it
+-- does not resolve to a column of the query around the subquery.
+CREATE TEMPORARY VIEW optional_v AS SELECT id, deleted_at? AS d FROM people;
+SELECT t.id FROM VALUES (1, 5) AS t(id, deleted_at)
+WHERE EXISTS (SELECT 1 FROM optional_v v WHERE v.id = t.id AND v.d IS NULL);
+SELECT t.id, (SELECT max(v.d) FROM optional_v v WHERE v.id = t.id) AS d
+FROM VALUES (1, 5) AS t(id, deleted_at);
+DROP VIEW optional_v;
 
 -- Lambda functions.
-SELECT transform(array(named_struct('a', 1)), x -> x.a?) AS a,
-  transform(array(named_struct('a', 1)), x -> x.b?) AS b;
+SELECT transform(array(named_struct('a', 1)), x -> x.a?) AS a;
 SELECT transform(array(1, 2), x -> x + missing?) AS t FROM people LIMIT 1;
 SELECT filter(array(1, 2), x -> x? > 1) AS f;
-SELECT transform(array(NULL), x -> x?.a) AS t;
 
--- Optional fields of expressions other than column references.
-SELECT array(named_struct('a', 1))[0].a?, array(named_struct('a', 1))[0].b?;
-SELECT missing?[0], missing?['key'] FROM people LIMIT 1;
-SELECT id, items[0].qty?, items[0].price? FROM orders ORDER BY items[0].qty? DESC;
-SELECT id FROM orders ORDER BY items[0].price?, id DESC;
-SELECT id FROM orders ORDER BY items?[0].price, id DESC;
--- Within an expression, a missing field is named after NULL, like a missing column.
-SELECT coalesce(items[0].price?, 0), map('k', named_struct('a', 1))['k'].b? IS NULL
-FROM orders;
--- A path extraction from a missing optional VARIANT column is NULL, like a field of a missing
--- struct column. A written NULL is not a VARIANT.
-SELECT CAST(v?:a AS STRING) AS a, CAST(missing?:a AS STRING) AS b, missing?:a::INT AS i
-FROM VALUES (parse_json('{"a": 1}')) AS t(v);
-SELECT NULL:a;
--- So is a path of a subscript or a field of a missing reference.
-SELECT CAST(arr?[0]:a AS STRING) AS a, CAST(missing?['k'].f:a AS STRING) AS b
-FROM VALUES (1) AS t(id);
-
--- IDENTIFIER clause.
-SELECT IDENTIFIER('id')?, IDENTIFIER('name')? FROM people;
-SELECT IDENTIFIER('people.name')? FROM people;
-SELECT IDENTIFIER('i' || 'd')?, IDENTIFIER('na' || 'me')? FROM people;
-SELECT IDENTIFIER('ghost')?.city, addr.IDENTIFIER('state')? FROM people;
-SELECT addr.IDENTIFIER('sta' || 'te')? FROM people;
-DECLARE OR REPLACE VARIABLE column_name STRING DEFAULT 'name';
-SELECT IDENTIFIER(column_name)? FROM people;
-DROP TEMPORARY VARIABLE column_name;
+-- A `?` after an IDENTIFIER clause is a positional parameter marker, as without optional
+-- references.
+SELECT IDENTIFIER('id')? FROM people;
 
 -- SQL user-defined functions.
 CREATE TEMPORARY FUNCTION optional_fn(a INT) RETURNS INT RETURN a? + coalesce(b?, 10);
@@ -456,22 +369,19 @@ SELECT optional_fn(1);
 CREATE TEMPORARY FUNCTION optional_qualified_fn(a INT) RETURNS INT
   RETURN optional_qualified_fn.a? + coalesce(optional_qualified_fn.b?, 10);
 SELECT optional_qualified_fn(1);
--- The body of a SQL function does not see the columns of the query that calls it, with or
--- without `?`.
+-- The body of a SQL function is not a part of the query that calls it, so an optional reference
+-- in it does not resolve to a column of the query around a subquery that calls the function.
+-- Other names of the body resolve as they do without optional references.
 SELECT (SELECT optional_fn(1)) AS r;
 SELECT (SELECT optional_fn(1)) AS r FROM VALUES (5) AS t(b);
 CREATE TEMPORARY FUNCTION optional_table_fn(a INT) RETURNS TABLE (x INT, y INT)
   RETURN SELECT a, coalesce(b?, 10);
 SELECT p.id, f.x, f.y FROM people p, LATERAL optional_table_fn(p.id) f ORDER BY p.id;
+SELECT p.id, f.x, f.y FROM VALUES (1, 5) AS p(id, b), LATERAL optional_table_fn(p.id) f;
 DECLARE OR REPLACE VARIABLE fn_variable INT DEFAULT 100;
 CREATE TEMPORARY FUNCTION variable_fn() RETURNS INT RETURN fn_variable;
+SELECT variable_fn() AS r FROM VALUES (5) AS t(fn_variable);
 SELECT (SELECT variable_fn()) AS r FROM VALUES (5) AS t(fn_variable);
--- The legacy conf restores the resolution against the query around the subquery, with or without
--- `?`.
-SET spark.sql.legacy.sqlFunctionBodyResolvesOuterReferences=true;
-SELECT (SELECT variable_fn()) AS r FROM VALUES (5) AS t(fn_variable);
-SELECT (SELECT optional_fn(1)) AS r FROM VALUES (5) AS t(b);
-RESET spark.sql.legacy.sqlFunctionBodyResolvesOuterReferences;
 DROP TEMPORARY FUNCTION optional_fn;
 DROP TEMPORARY FUNCTION optional_qualified_fn;
 DROP TEMPORARY FUNCTION optional_table_fn;
@@ -480,6 +390,8 @@ DROP TEMPORARY VARIABLE fn_variable;
 
 -- SQL pipe syntax.
 FROM people |> SELECT id, missing?;
+FROM people |> EXTEND missing?, id?;
+FROM people |> AGGREGATE count(*) AS c GROUP BY missing?, id?;
 FROM people |> WHERE missing? IS NULL |> EXTEND missing? AS m |> AGGREGATE count(m) AS cnt;
 
 -- Spark has no try-cast operator, so `?` followed by `::` is an optional reference that is cast.
@@ -487,17 +399,11 @@ SELECT id?::STRING FROM people;
 SELECT name?::STRING FROM people;
 SELECT name? ::STRING, (name?)::STRING, CAST(name? AS STRING) FROM people LIMIT 1;
 
--- Optional named parameter markers: `:name?` is NULL if no value is bound to `name`.
+-- A `?` after a named parameter marker is a positional parameter marker, as without optional
+-- references.
 EXECUTE IMMEDIATE 'SELECT id?, ? FROM people' USING 10;
-EXECUTE IMMEDIATE 'SELECT :x?, :y?' USING 1 AS x;
-EXECUTE IMMEDIATE 'SELECT id FROM people WHERE :city? IS NULL OR addr.city = :city? ORDER BY id';
-EXECUTE IMMEDIATE 'SELECT id FROM people WHERE :city? IS NULL OR addr.city = :city? ORDER BY id'
-  USING 'SF' AS city;
+EXECUTE IMMEDIATE 'SELECT :x?' USING 1 AS x;
 EXECUTE IMMEDIATE 'SELECT :x ?' USING 5 AS x;
-EXECUTE IMMEDIATE 'SELECT :x?::INT' USING '5' AS x;
-EXECUTE IMMEDIATE 'SELECT :x?AS v, :y?IS NULL AS w' USING 5 AS x;
-EXECUTE IMMEDIATE 'SELECT :y?, :y';
-EXECUTE IMMEDIATE 'SELECT :x?, ?' USING 1;
 SELECT :x?;
 SELECT :x;
 
@@ -517,13 +423,14 @@ EXECUTE IMMEDIATE
   USING 1, 2, '%F';
 -- A `?` directly after a keyword is a positional parameter marker where no reference to a
 -- column with the name of the keyword can be.
-EXECUTE IMMEDIATE 'SELECT CASE? WHEN ''x'' THEN? ELSE? END' USING 'x', 'a', 'b';
+EXECUTE IMMEDIATE 'SELECT CASE? WHEN \'x\' THEN? ELSE? END' USING 'x', 'a', 'b';
 EXECUTE IMMEDIATE 'SELECT id FROM people WHERE addr.city LIKE? ORDER BY id' USING '%F';
 EXECUTE IMMEDIATE
   'SELECT id FROM people WHERE addr.city BETWEEN? AND? AND addr.city LIKE? ORDER BY id'
   USING 'A', 'Z', '%F';
--- Where such a reference can be, as `distinct?` in `SELECT DISTINCT?`, the grammar mostly prefers
--- the keyword.
+-- Where such a reference can be, as `both?` in `TRIM(BOTH? FROM?)`, the grammar mostly prefers
+-- the keyword. After DISTINCT and ALL, the lexer itself makes the `?` a positional parameter
+-- marker.
 EXECUTE IMMEDIATE 'SELECT TRIM(BOTH? FROM?)' USING 'x', 'xabcx';
 EXECUTE IMMEDIATE 'SELECT INTERVAL? DAY' USING '1';
 EXECUTE IMMEDIATE 'SELECT DISTINCT? FROM people' USING 'a';
@@ -537,10 +444,10 @@ EXECUTE IMMEDIATE 'SELECT first(DISTINCT?) AS f FROM people' USING 5;
 EXECUTE IMMEDIATE
   'SELECT count(*) AS c FROM VALUES (true) AS v(`not`) WHERE NOT HAVING?'
   USING true;
-RESET spark.sql.legacy.parameterSubstitution.constantsOnly;
--- A column with the name of such a keyword is quoted to be optional, and the name of a field is
--- not such a keyword.
-SELECT `distinct`?, `select`?, addr.from? FROM people;
+SET spark.sql.legacy.parameterSubstitution.constantsOnly=false;
+-- A column with the name of such a keyword is quoted to be optional, and the last part of a
+-- qualified name is not such a keyword.
+SELECT `distinct`?, `select`?, people.from? FROM people;
 -- Parameter markers in a statement with optional references.
 EXECUTE IMMEDIATE
   'SELECT missing?, id FROM people WHERE id IN (SELECT ?) AND id BETWEEN ? AND ? LIMIT ?'
@@ -550,15 +457,13 @@ EXECUTE IMMEDIATE
 EXECUTE IMMEDIATE 'SELECT missing?, first(DISTINCT ?) AS f FROM people' USING 5;
 EXECUTE IMMEDIATE 'SELECT first(DISTINCT ?) AS f, ? AS g FROM people' USING 5, 6;
 EXECUTE IMMEDIATE 'SELECT missing?, first(DISTINCT ?) AS f, ? AS g FROM people' USING 5, 6;
--- A value that no marker takes is an error in a statement with optional references, so that the
--- markers do not take the values that were meant for a `?` that is an optional reference.
+-- A value that no marker takes is ignored, as in a statement without optional references: a `?`
+-- reads as an optional reference only where it could not be a positional parameter marker.
 EXECUTE IMMEDIATE 'SELECT missing? FROM people' USING 5;
 EXECUTE IMMEDIATE 'SELECT p.missing?, ? AS g FROM people p' USING 1, 2;
-EXECUTE IMMEDIATE "SELECT IDENTIFIER('miss' || 'ing')?, ? AS g FROM people" USING 1, 2;
 -- A marker before an optional reference.
 EXECUTE IMMEDIATE 'SELECT id FROM people WHERE id = ? AND deleted? IS NULL' USING 1;
--- Named values bind by name, so they are not unused positional values. Values that are named but
--- have no named marker to bind to are.
+-- Named values bind to named markers by name and to positional markers by position.
 EXECUTE IMMEDIATE 'SELECT id FROM people WHERE id = :x AND deleted? IS NULL' USING 1 AS x;
 EXECUTE IMMEDIATE 'SELECT missing?, ? AS g FROM people' USING 5 AS a, 6 AS b;
 
@@ -631,8 +536,6 @@ DROP TABLE ctas;
 -- not change which rows they modify.
 UPDATE target SET id = other? WHERE id = 1;
 UPDATE target SET id = 1 WHERE missing? IS NULL;
-EXECUTE IMMEDIATE 'UPDATE target SET id = :v? WHERE id = 1' USING 1 AS v;
-EXECUTE IMMEDIATE 'DELETE FROM target WHERE id = :v?';
 DELETE FROM target WHERE missing? IS NULL;
 DELETE FROM target WHERE id IN (SELECT id? FROM people);
 MERGE INTO target t USING people s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.id = s.missing?;
@@ -642,9 +545,6 @@ WITH s AS (SELECT id? AS id FROM people) MERGE INTO target t USING s ON t.id = s
   WHEN MATCHED THEN DELETE;
 WITH s AS (SELECT id? AS id FROM people) DELETE FROM target WHERE id IN (SELECT id FROM s);
 INSERT INTO target REPLACE WHERE missing? IS NULL SELECT * FROM target;
--- A partition specification rejects `:name?`, which would stand for the NULL partition.
-EXECUTE IMMEDIATE 'TRUNCATE TABLE target PARTITION (id = :p?)';
-EXECUTE IMMEDIATE 'INSERT INTO target PARTITION (id = :p?) SELECT NULL' USING 1 AS p;
 -- Write targets are column names rather than expressions, so `?` is a syntax error.
 UPDATE target SET missing? = 1;
 INSERT INTO target (id, missing?) VALUES (1, NULL);
@@ -660,20 +560,14 @@ ALTER TABLE ddl ALTER COLUMN a SET DEFAULT missing?;
 ALTER TABLE ddl ADD CONSTRAINT c CHECK (a? > 0);
 DROP TABLE ddl;
 
--- `?` is a syntax error on anything other than a column, field, or named parameter reference.
+-- `?` is a syntax error on anything other than a column or variable name.
 SELECT people.*? FROM people;
 SELECT abs?(1);
 SELECT abs(1)? FROM people;
 SELECT id FROM people?;
 SELECT id?? FROM people;
 
-CREATE TEMPORARY FUNCTION captured_fn() RETURNS INT RETURN coalesce(missing?, 10);
-CREATE TEMPORARY FUNCTION captured_table_fn() RETURNS TABLE (x INT)
-  RETURN SELECT coalesce(missing?, 10);
-
--- While the session disables optional references, `?` after an identifier is a syntax error, also
--- in a view or a SQL function that was created while they were enabled, and `?` after a named
--- parameter marker is a positional parameter marker.
+-- While the session disables optional references, `?` after an identifier is a syntax error.
 SET spark.sql.optionalReferences.enabled=false;
 SELECT id? FROM people;
 SELECT addr.city? FROM people;
@@ -681,16 +575,3 @@ SELECT IDENTIFIER('id')? FROM people;
 SELECT :x?;
 EXECUTE IMMEDIATE 'SELECT :x?' USING 1 AS x;
 EXECUTE IMMEDIATE 'SELECT id FROM people WHERE id IN (SELECT ?) ORDER BY id' USING 2;
-SELECT * FROM people_v ORDER BY id;
-SELECT captured_fn();
-SELECT * FROM captured_table_fn();
-
--- A session that does not set the config can still query a view or call a SQL function that was
--- created while optional references were enabled, because they capture the config.
-RESET spark.sql.optionalReferences.enabled;
-SELECT id? FROM people;
-SELECT * FROM people_v ORDER BY id;
-SELECT captured_fn();
-SELECT * FROM captured_table_fn();
-DROP TEMPORARY FUNCTION captured_fn;
-DROP TEMPORARY FUNCTION captured_table_fn;

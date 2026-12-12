@@ -142,37 +142,49 @@ class SQLFunctionSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-61494: the body of a SQL function does not reference the query around the " +
-    "subquery that calls the function") {
-    withUserDefinedFunction("outer_name_fn" -> true, "outer_col_fn" -> true) {
+  test("SPARK-61494: an optional reference in the body of a SQL function does not reference " +
+    "the query around the subquery that calls the function") {
+    withUserDefinedFunction(
+        "outer_name_fn" -> true,
+        "outer_col_fn" -> true,
+        "outer_col_table_fn" -> true,
+        "nested_outer_col_fn" -> true) {
       sql("DECLARE OR REPLACE VARIABLE outer_name INT DEFAULT 100")
       try {
         sql("CREATE TEMPORARY FUNCTION outer_name_fn() RETURNS INT RETURN outer_name")
-        // `outer_name` in the body is the variable, not the column of the calling query.
+        // A name without `?` in the body resolves to the variable when the function is called
+        // directly, and to the column of the query around a subquery that calls the function, as
+        // before optional references, also while they are enabled.
         checkAnswer(sql("SELECT outer_name_fn() FROM VALUES (5) AS t(outer_name)"), Row(100))
         val inSubquery = "SELECT (SELECT outer_name_fn()) FROM VALUES (5) AS t(outer_name)"
-        checkAnswer(sql(inSubquery), Row(100))
-        // The legacy conf restores the column of the calling query, also for a function that was
-        // created before it was set, and also while optional references are enabled.
-        withSQLConf(
-          SQLConf.LEGACY_SQL_FUNCTION_BODY_RESOLVES_OUTER_REFERENCES.key -> "true") {
-          checkAnswer(sql(inSubquery), Row(5))
-          withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
-            checkAnswer(sql(inSubquery), Row(5))
-          }
-        }
-        // So does an optional reference in the body, whose analysis replaces it like that of a
-        // function called outside of a subquery.
+        checkAnswer(sql(inSubquery), Row(5))
         withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
+          checkAnswer(sql(inSubquery), Row(5))
+
+          // An optional reference in the body is NULL wherever the function is called: the
+          // body is not a part of the query that calls it.
           sql("CREATE TEMPORARY FUNCTION outer_col_fn() RETURNS INT RETURN coalesce(outer_col?, 0)")
-          val optionalInSubquery = "SELECT (SELECT outer_col_fn()) FROM VALUES (5) AS t(outer_col)"
-          checkAnswer(sql(optionalInSubquery), Row(0))
-          withSQLConf(
-            SQLConf.LEGACY_SQL_FUNCTION_BODY_RESOLVES_OUTER_REFERENCES.key -> "true") {
-            checkAnswer(sql(optionalInSubquery), Row(5))
-            checkAnswer(sql("SELECT (SELECT outer_col_fn()) FROM VALUES (5) AS t(other_col)"),
-              Row(0))
-          }
+          checkAnswer(sql("SELECT outer_col_fn() FROM VALUES (5) AS t(outer_col)"), Row(0))
+          checkAnswer(
+            sql("SELECT (SELECT outer_col_fn()) FROM VALUES (5) AS t(outer_col)"), Row(0))
+          checkAnswer(
+            sql("SELECT (SELECT max(outer_col_fn()) FROM VALUES (1) AS s(c) HAVING max(c) > 0) " +
+              "FROM VALUES (5) AS t(outer_col)"),
+            Row(0))
+          // Also in a SQL function that the body calls, and in a SQL table function.
+          sql("CREATE TEMPORARY FUNCTION nested_outer_col_fn() RETURNS INT RETURN outer_col_fn()")
+          checkAnswer(
+            sql("SELECT (SELECT nested_outer_col_fn()) FROM VALUES (5) AS t(outer_col)"), Row(0))
+          sql("CREATE TEMPORARY FUNCTION outer_col_table_fn(a INT) RETURNS TABLE (x INT, y INT) " +
+            "RETURN SELECT a, coalesce(outer_col?, 10)")
+          checkAnswer(
+            sql("SELECT t.outer_col, f.x, f.y " +
+              "FROM VALUES (5) AS t(outer_col), LATERAL outer_col_table_fn(t.outer_col) f"),
+            Row(5, 5, 10))
+          // A subquery in the body resolves its optional references against the body.
+          sql("CREATE OR REPLACE TEMPORARY FUNCTION outer_col_fn() RETURNS INT " +
+            "RETURN SELECT (SELECT coalesce(c?, 0)) FROM VALUES (3) AS s(c)")
+          checkAnswer(sql("SELECT (SELECT outer_col_fn()) FROM VALUES (5) AS t(c)"), Row(3))
         }
       } finally {
         sql("DROP TEMPORARY VARIABLE IF EXISTS outer_name")
@@ -204,11 +216,14 @@ class SQLFunctionSuite extends SharedSparkSession {
             "RETURN SELECT coalesce(lbl.x?, 0)"
         ).foreach { createFunction =>
           Seq("", "DECLARE x INT DEFAULT 7; ").foreach { declare =>
-            val e = intercept[AnalysisException] {
-              sql(s"BEGIN lbl: BEGIN $declare$createFunction; END; END")
-            }
-            assert(e.getCondition.startsWith("UNRESOLVED_COLUMN"), e.getMessage)
-            assert(e.getMessageParameters.get("objectName") == "`lbl`.`x`", e.getMessage)
+            checkError(
+              exception = intercept[AnalysisException] {
+                sql(s"BEGIN lbl: BEGIN $declare$createFunction; END; END")
+              },
+              condition = "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+              sqlState = Some("42703"),
+              parameters = Map("objectName" -> "`lbl`.`x`"),
+              queryContext = Array(ExpectedContext(fragment = "lbl.x?")))
           }
         }
         assert(!spark.catalog.functionExists("persistent_label_var_fn"))

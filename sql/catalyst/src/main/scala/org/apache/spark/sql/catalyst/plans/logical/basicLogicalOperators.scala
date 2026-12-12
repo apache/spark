@@ -2736,10 +2736,9 @@ case class LateralJoin(
    */
   override def resolveChildren(
       nameParts: Seq[String],
-      resolver: Resolver,
-      optionalNamePartIndices: Set[Int]): Option[NamedExpression] = {
-    childAttributes.resolve(nameParts, resolver, optionalNamePartIndices)
-      .orElse(childMetadataAttributes.resolve(nameParts, resolver, optionalNamePartIndices))
+      resolver: Resolver): Option[NamedExpression] = {
+    childAttributes.resolve(nameParts, resolver)
+      .orElse(childMetadataAttributes.resolve(nameParts, resolver))
   }
 
   override def childrenResolved: Boolean = left.resolved && right.resolved

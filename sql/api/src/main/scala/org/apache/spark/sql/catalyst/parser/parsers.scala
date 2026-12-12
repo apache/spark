@@ -56,7 +56,15 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
   /** Get the builder (visitor) which converts a ParseTree into an AST. */
   protected def astBuilder: DataTypeAstBuilder
 
-  protected def parse[T](command: String)(toResult: SqlBaseParser => T): T = {
+  /**
+   * Parses `command` with `toResult`.
+   *
+   * @param optionalReferences
+   *   Whether `command` is a SQL statement or the body of a SQL function, the only text in which a
+   *   `?` after a name can make it an optional reference, see [[AbstractParser.configureLexer]].
+   */
+  protected def parse[T](command: String, optionalReferences: Boolean = false)(
+      toResult: SqlBaseParser => T): T = {
     logDebug(s"Parsing command: $command")
 
     val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(command)))
@@ -67,7 +75,7 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
     val parser = new SqlBaseParser(tokenStream)
 
     // Use shared parser configuration to ensure consistency.
-    AbstractParser.configureParser(parser, command, tokenStream, conf)
+    AbstractParser.configureParser(parser, command, tokenStream, conf, optionalReferences)
 
     try {
       AbstractParser.executeWithTwoStageStrategy(parser, tokenStream, toResult)
@@ -506,7 +514,8 @@ object AbstractParser extends Logging {
       parser: SqlBaseParser,
       command: String,
       tokenStream: CommonTokenStream,
-      conf: SqlApiConf): Unit = {
+      conf: SqlApiConf,
+      optionalReferences: Boolean = false): Unit = {
     // Install managed caches if enabled.
     if (conf.manageParserCaches) installCaches(parser)
 
@@ -528,7 +537,7 @@ object AbstractParser extends Logging {
     parser.single_character_pipe_operator_enabled = conf.singleCharacterPipeOperatorEnabled
     parser.file_type_enabled = conf.isFileTypeEnabled
     tokenStream.getTokenSource match {
-      case lexer: SqlBaseLexer => configureLexer(lexer, conf)
+      case lexer: SqlBaseLexer => configureLexer(lexer, conf, optionalReferences)
       case _ =>
     }
   }
@@ -536,9 +545,19 @@ object AbstractParser extends Logging {
   /**
    * Configures the settings of `lexer` that decide which tokens it creates. Call it before the
    * lexer creates a token after the first one.
+   *
+   * @param optionalReferences
+   *   Whether the text is a SQL statement or the body of a SQL function, the only text in which a
+   *   `?` after a name can make it an optional reference if they are enabled. Expression text that
+   *   an API parses on its own, such as `Dataset.selectExpr`, a column default or a pipeline
+   *   argument, has none, so the statements that reject them only need to check SQL text, which
+   *   the parser does, see `OptionalReferenceValidation`.
    */
-  def configureLexer(lexer: SqlBaseLexer, conf: SqlApiConf): Unit = {
-    lexer.optional_references_enabled = conf.optionalReferencesEnabled
+  def configureLexer(
+      lexer: SqlBaseLexer,
+      conf: SqlApiConf,
+      optionalReferences: Boolean = false): Unit = {
+    lexer.optional_references_enabled = optionalReferences && conf.optionalReferencesEnabled
     lexer.double_quoted_identifiers = conf.doubleQuotedIdentifiers
   }
 

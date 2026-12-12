@@ -402,7 +402,7 @@ object SqlStatementSplitter {
     val regionLexer = new SqlBaseLexer(
       new UpperCaseCharStream(CharStreams.fromString(preprocessed)))
     regionLexer.removeErrorListeners()
-    AbstractParser.configureLexer(regionLexer, conf)
+    AbstractParser.configureLexer(regionLexer, conf, optionalReferences = true)
     val regionTokens = new CommonTokenStream(regionLexer)
     regionTokens.fill()
     val parser = new SqlBaseParser(regionTokens)

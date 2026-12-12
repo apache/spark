@@ -1121,17 +1121,12 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
       ctx)
   }
 
-  def optionalReferenceInPartitionSpecNotSupportedError(ctx: ParserRuleContext): Throwable = {
-    new ParseException(
-      errorClass = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_PARTITION_SPEC",
-      messageParameters = Map("context" -> toSQLStmt("PARTITION")),
-      ctx)
-  }
-
   /**
    * The syntax error for the `?` optional-reference marker `marker` of the reference `ctx` where
-   * the grammar accepts the marker but it has no meaning, e.g. after a regular expression that
-   * selects columns. Like the syntax error that the parser raises for any other unexpected token,
+   * the grammar accepts the marker but it has no meaning: after a regular expression that selects
+   * columns, after a name part that is not the last one (`t?.c`), after a field of an expression
+   * that is not a name (`f(x).y?`), or before an extraction from the reference (`x?[0]`, `x?.f`,
+   * `x?:a`). Like the syntax error that the parser raises for any other unexpected token,
    * it points at the token.
    */
   def unexpectedOptionalReferenceMarkerError(ctx: ParserRuleContext, marker: Token): Throwable = {

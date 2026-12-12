@@ -36,17 +36,15 @@ class SubstituteParmsAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] {
   private val conditionalNamedParamLocations =
     mutable.ListBuffer[ConditionalNamedParameterLocation]()
   private val parameterEnds = mutable.Set[Int]()
-  private var hasOptionalReferences = false
 
   private def recordNamedParameter(
       paramName: String,
       startIndex: Int,
-      stopIndex: Int,
-      optional: Boolean = false): Unit = {
+      stopIndex: Int): Unit = {
     namedParams += paramName
     val locations =
       namedParamLocations.getOrElseUpdate(paramName, mutable.ListBuffer[ParameterLocation]())
-    locations += ParameterLocation(startIndex, stopIndex, optional)
+    locations += ParameterLocation(startIndex, stopIndex)
     parameterEnds += stopIndex
   }
 
@@ -62,7 +60,6 @@ class SubstituteParmsAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] {
     positionalParamLocations.clear()
     conditionalNamedParamLocations.clear()
     parameterEnds.clear()
-    hasOptionalReferences = false
 
     // Visit the context to collect parameters and their locations
     visit(ctx)
@@ -70,25 +67,7 @@ class SubstituteParmsAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] {
     ParameterLocationInfo(
       namedParamLocations.view.mapValues(_.toList).toMap,
       positionalParamLocations.toList,
-      hasOptionalReferences,
       conditionalNamedParamLocations.toList)
-  }
-
-  // The `?` of an optional reference (`x?`) is not a parameter marker. Record that the statement
-  // has one, see `ParameterLocationInfo.hasOptionalReferences`.
-  override def visitColumnReference(ctx: ColumnReferenceContext): AnyRef = {
-    hasOptionalReferences |= ctx.optionalMarker != null
-    visitChildren(ctx)
-  }
-
-  override def visitDereference(ctx: DereferenceContext): AnyRef = {
-    hasOptionalReferences |= ctx.optionalMarker != null
-    visitChildren(ctx)
-  }
-
-  override def visitOptionalIdentifierClause(ctx: OptionalIdentifierClauseContext): AnyRef = {
-    hasOptionalReferences = true
-    visitChildren(ctx)
   }
 
   /**
@@ -126,11 +105,7 @@ class SubstituteParmsAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] {
       val paramName = ctx.namedParameterMarker().simpleIdentifier().getText
       val startIndex = ctx.getStart.getStartIndex
       val stopIndex = ctx.getStop.getStopIndex + 1
-      recordNamedParameter(
-        paramName,
-        startIndex,
-        stopIndex,
-        optional = ctx.optionalMarker != null)
+      recordNamedParameter(paramName, startIndex, stopIndex)
 
       null // Return value not used
     }
@@ -254,12 +229,6 @@ class SubstituteParmsAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] {
         visitSemiStructuredExtract(ctx)
       case ctx: SingleStringLitContext =>
         visitSingleStringLit(ctx)
-      case ctx: ColumnReferenceContext =>
-        visitColumnReference(ctx)
-      case ctx: DereferenceContext =>
-        visitDereference(ctx)
-      case ctx: OptionalIdentifierClauseContext =>
-        visitOptionalIdentifierClause(ctx)
       case ruleNode: RuleNode =>
         // Continue traversing children for rule nodes (this handles ParameterStringValueContext,
         // ParameterIntegerValueContext, StringLiteralInContextContext, and other rule nodes
@@ -304,15 +273,10 @@ class SubstituteParmsAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] {
 
 /**
  * Data class to hold parameter location information for substitution.
- *
- * @param hasOptionalReferences
- *   Whether the statement has an optional column, field, or variable reference (`x?`). Its `?` is
- *   not a parameter marker.
  */
 case class ParameterLocationInfo(
     namedParameterLocations: Map[String, List[ParameterLocation]],
     positionalParameterLocations: List[ParameterLocation],
-    hasOptionalReferences: Boolean = false,
     conditionalNamedParameterLocations: List[ConditionalNamedParameterLocation] = Nil) {
 
   def isEmpty: Boolean =
@@ -332,8 +296,5 @@ case class ConditionalNamedParameterLocation(
 
 /**
  * Data class representing a parameter location in the source text.
- *
- * @param optional
- *   Whether this is an optional named parameter marker `:name?`; its location spans the `?`.
  */
-case class ParameterLocation(start: Int, end: Int, optional: Boolean = false)
+case class ParameterLocation(start: Int, end: Int)

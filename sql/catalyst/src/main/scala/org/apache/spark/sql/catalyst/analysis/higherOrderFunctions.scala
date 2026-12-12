@@ -48,6 +48,8 @@ object ResolveLambdaVariables extends Rule[LogicalPlan] {
 
   /**
    * Resolve lambda variables in the expression subtree, using the passed lambda variable registry.
+   * A name that is not a lambda variable keeps its tags, such as the optional marker of the
+   * reference.
    */
   private def resolve(e: Expression, parentLambdaMap: LambdaVariableMap): Expression = e match {
     case _ if e.resolved => e
@@ -89,22 +91,10 @@ object ResolveLambdaVariables extends Rule[LogicalPlan] {
     case u @ UnresolvedNamedLambdaVariable(name +: nestedFields) =>
       parentLambdaMap.get(conf.canonicalize(name)) match {
         case Some(lambda) =>
-          val optionalNamePartIndices = OptionalReferences.optionalNamePartIndices(u)
-          if (optionalNamePartIndices.nonEmpty) {
-            OptionalReferences.extractNestedFields(
-              base = lambda,
-              nestedFields = nestedFields,
-              firstNestedFieldIndex = 1,
-              optionalNamePartIndices = optionalNamePartIndices,
-              resolver = conf.resolver,
-              voidBaseIsNull = false)
-          } else {
-            nestedFields.foldLeft(lambda: Expression) { (expr, fieldName) =>
-              ExtractValue(expr, Literal(fieldName), conf.resolver)
-            }
+          nestedFields.foldLeft(lambda: Expression) { (expr, fieldName) =>
+            ExtractValue(expr, Literal(fieldName), conf.resolver)
           }
         case None =>
-          // Keep the tags, such as the optional name parts of the reference.
           val unresolvedAttribute = UnresolvedAttribute(u.nameParts)
           unresolvedAttribute.copyTagsFrom(u)
           unresolvedAttribute

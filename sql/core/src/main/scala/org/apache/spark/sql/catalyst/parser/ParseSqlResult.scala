@@ -1264,9 +1264,7 @@ object ParseSqlResult {
       val wrapped = if (usesNamed && namedArgs.nonEmpty) {
         NameParameterizedQuery(plan, namedArgs.toMap)
       } else if (usesPos && posArgs.nonEmpty) {
-        // Same flag as the session's sql(text, args) path, so the unused-argument check agrees.
-        PosParameterizedQuery(plan, posArgs,
-          SQLConf.get.optionalReferencesEnabled && OptionalReferences.hasOptionalReferences(plan))
+        PosParameterizedQuery(plan, posArgs)
       } else {
         plan
       }

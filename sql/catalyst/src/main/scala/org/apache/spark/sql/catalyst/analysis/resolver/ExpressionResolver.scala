@@ -602,7 +602,8 @@ class ExpressionResolver(
    *
    *   - If the resolved expression is an [[Alias]], register it on the current
    *     [[NameScope]] via `addTopAggregateExpression` so it can be used for grouping
-   *     expressions resolution, if needed.
+   *     expressions resolution, if needed. The alias of an optional reference (`x?`) that is not
+   *     found is not a GROUP BY alias, so it is not registered.
    *     Example of a query with an [[Alias]]:
    *       1. Implicit alias:
    *          {{{ SELECT col1 + col2 FROM VALUES(1, 2) GROUP BY `(col1 + col2)`; }}}
@@ -677,7 +678,6 @@ class ExpressionResolver(
       }
 
       namedExpression match {
-        // The name of an optional reference that is not found is not a GROUP BY alias.
         case alias: Alias if !OptionalReferences.isNullReferenceAlias(alias) =>
           scopes.current.addTopAggregateExpression(alias)
         case _ =>
@@ -1015,6 +1015,8 @@ class ExpressionResolver(
    * If the result of the previous step is [[Grouping]] or [[GroupingID]], we set the
    * [[ExpressionResolutionContext.hasGroupingAnalyticsExpression]] flag to `true`.
    *
+   * An optional reference (`x?`) that resolved to a static NULL does not reference any attribute.
+   *
    * Check whether the result of the previous step is [[Attribute]] and if so, throw if we are
    * resolving [[Pivot.aggregates]] and the attribute is not below an [[AggregateExpression]] (see
    * `checkAggregateExpressionRequiredForPivotError` doc for more details).
@@ -1043,7 +1045,6 @@ class ExpressionResolver(
 
       val candidate = nameTarget.pickCandidate(unresolvedAttribute)
 
-      // An optional reference that resolved to a static NULL does not reference any attribute.
       if (!OptionalReferences.isNullReference(candidate)) {
         if (nameTarget.lateralAttributeReference.isEmpty) {
           expressionResolutionContext.hasAttributeOutsideOfAggregateExpressions = true
@@ -1122,8 +1123,10 @@ class ExpressionResolver(
         resolvingExecuteImmediate = false,
         referredTempVariableNames = referredTempVariableNames,
         extractValueExtractionKey = extractValueExtractionKey,
-        optionalNamePartIndices = OptionalReferences.optionalNamePartIndices(unresolvedAttribute),
-        resolvingSortOrder = traversals.current.parentOperator.isInstanceOf[Sort],
+        // As in the fixed-point analyzer, the conf at analysis decides, since the plan may have
+        // been parsed while it had another value.
+        isOptionalReference =
+          conf.optionalReferencesEnabled && OptionalReferences.isOptional(unresolvedAttribute),
         planIdTaggedAttribute = planIdTaggedAttributeFor(unresolvedAttribute)
       )
     )
@@ -1200,7 +1203,8 @@ class ExpressionResolver(
   /**
    * Generate an [[Alias]] for the candidate expression from the [[NameTarget]]. This is
    * necessary because the candidate expression is not always an [[Attribute]] and this needs to
-   * be aliased if it's at the top of the project/aggregate list.
+   * be aliased if it's at the top of the project/aggregate list. The alias of an optional
+   * reference (`x?`) that is not found is not a lateral column alias.
    */
   private def generateAliasForCandidateFromNameTarget(
       candidate: Expression,
@@ -1213,7 +1217,6 @@ class ExpressionResolver(
       alias
     }
     if (OptionalReferences.isNullReference(candidate)) {
-      // The alias of an optional reference that is not found is not a lateral column alias.
       generateAlias()
     } else {
       scopes.current.lcaRegistry.withNewLcaScope()(generateAlias())

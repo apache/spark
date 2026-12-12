@@ -18,14 +18,14 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
   Attribute,
   Expression,
   LambdaFunction,
   LateralColumnAliasReference,
   NamedExpression,
-  SubqueryExpression,
-  UnaryExpression,
-  Unevaluable
+  PipeExpression,
+  SubqueryExpression
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
@@ -39,7 +39,6 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern.{PARAMETERIZED_QUERY, PLAN_EXPRESSION}
-import org.apache.spark.sql.types.DataType
 
 /**
  * Replaces the optional references that the fixed-point "Resolution" batch could not resolve
@@ -66,7 +65,9 @@ import org.apache.spark.sql.types.DataType
  * signals by wrapping the subquery plan in [[ResolveOptionalReferencesInSubquery]].
  *
  * The rule never changes the plan that it is given, which can be analyzed again later, e.g. from a
- * plan cache: its decisions are nodes of the plan that it returns.
+ * plan cache: its decisions are nodes of the plan that it returns. It does nothing while optional
+ * references are disabled; the body of a view or SQL function is analyzed with the configuration
+ * that it captured.
  */
 class ResolveOptionalReferences(
     resolveAgain: LogicalPlan => LogicalPlan,
@@ -78,7 +79,8 @@ class ResolveOptionalReferences(
     case subquery: ResolveOptionalReferencesInSubquery =>
       val resolvedPlan = replaceAndResolveAgain(subquery.child)
       if (resolvedPlan.fastEquals(subquery.child)) subquery.child else subquery.copy(resolvedPlan)
-    case _ if plan.resolved || isPlanOfSubquery || plan.containsPattern(PARAMETERIZED_QUERY) =>
+    case _ if !conf.optionalReferencesEnabled || plan.resolved || isPlanOfSubquery ||
+        plan.containsPattern(PARAMETERIZED_QUERY) =>
       plan
     case _ if hasUnresolvedOptionalReferences(plan) =>
       replaceAndResolveAgain(plan)
@@ -88,20 +90,10 @@ class ResolveOptionalReferences(
 
   private def replaceAndResolveAgain(plan: LogicalPlan): LogicalPlan = {
     val replacedPlan = replaceUnresolvableOptionalReferences(plan)
-    val resolvedPlan = if (replacedPlan.fastEquals(plan)) {
+    if (replacedPlan.fastEquals(plan)) {
       plan
     } else {
       unwrapSubqueryPlans(resolveAgain(replacedPlan))
-    }
-    if (!resolvedPlan.fastEquals(plan)) {
-      resolvedPlan
-    } else {
-      val wrappedPlan = wrapOptionalFieldsAsLastResort(plan)
-      if (wrappedPlan.fastEquals(plan)) {
-        plan
-      } else {
-        unwrapLastResortExtractValues(resolveAgain(wrappedPlan))
-      }
     }
   }
 
@@ -112,7 +104,9 @@ class ResolveOptionalReferences(
    * The traversal is top-down so that an operator is only considered while its children are the
    * ones that the "Resolution" batch resolved its references against. An operator above a
    * replaced one waits for `resolveAgain`, which can still resolve its references in other ways,
-   * for example as lateral column aliases or as variables.
+   * for example as lateral column aliases or as variables. A lateral join only wraps the plan of
+   * its subquery: its join condition can reference the output of the subquery, which is not known
+   * yet.
    */
   private def replaceUnresolvableOptionalReferences(plan: LogicalPlan): LogicalPlan = {
     plan.resolveOperatorsDown {
@@ -121,7 +115,6 @@ class ResolveOptionalReferences(
         replaceInAggregateExpressions(aggregate)
       case lateralJoin: LateralJoin
           if lateralJoin.left.resolved && !lateralJoin.right.plan.resolved =>
-        // The join condition can reference the output of the subquery, which is not known yet.
         if (hasUnresolvedOptionalReferences(lateralJoin.right.plan)) {
           lateralJoin.copy(right = wrapSubqueryPlan(lateralJoin.right))
         } else {
@@ -153,24 +146,33 @@ class ResolveOptionalReferences(
   /**
    * Replaces the optional references of `expression` that resolve to NULL against
    * `attributeGroups`.
-   * A top-level reference keeps its name through an [[Alias]] of its last name part.
+   * A top-level reference keeps its name through an [[Alias]] of its last name part, also as an
+   * item of a SQL pipe EXTEND, which the parser wraps in a [[PipeExpression]]. The wrapper is
+   * dropped then: it only checks that the item has no aggregate function, and a NULL has none. The
+   * NULL keeps the position of the reference, so that an error about it points there.
+   *
+   * {{{
+   *   -- `t` has no column `name`.
+   *   SELECT name?, t.name?, upper(name?) FROM t;
+   *   -- null AS name, null AS name, upper(null)
+   *   FROM t |> EXTEND name?;
+   *   -- null AS name
+   * }}}
    */
   private def replace(
       expression: Expression,
       attributeGroups: => Seq[Seq[Attribute]],
       isTopLevel: Boolean): Expression = expression match {
     case unresolvedAttribute: UnresolvedAttribute
-        if OptionalReferences.optionalNamePartIndices(unresolvedAttribute).nonEmpty &&
+        if OptionalReferences.isOptional(unresolvedAttribute) &&
         OptionalReferences.resolvesToNull(
           nameParts = unresolvedAttribute.nameParts,
-          optionalNamePartIndices = OptionalReferences.optionalNamePartIndices(unresolvedAttribute),
           attributeGroups = attributeGroups,
           resolver = conf.resolver,
           isVariableQualifier = variableResolution.isVariableQualifier(
             _,
-            includeScopeLabels = canResolveScopeLabels)
+            includeScopeLabels = variableResolution.canResolveScopeLabels)
         ) =>
-      // The NULL keeps the position of the reference, e.g. for `CheckOptionalReferences`.
       CurrentOrigin.withOrigin(unresolvedAttribute.origin) {
         val nullReference = OptionalReferences.nullReference()
         if (isTopLevel) {
@@ -179,8 +181,13 @@ class ResolveOptionalReferences(
           nullReference
         }
       }
-    case namedParameter: NamedParameter if OptionalReferences.isOptional(namedParameter) =>
-      CurrentOrigin.withOrigin(namedParameter.origin)(OptionalReferences.nullReference())
+    case unresolvedAlias @ UnresolvedAlias(
+          pipeExpression @ PipeExpression(reference: UnresolvedAttribute, false, _), _)
+        if isTopLevel =>
+      replace(reference, attributeGroups, isTopLevel = true) match {
+        case alias: Alias => alias
+        case other => unresolvedAlias.copy(child = pipeExpression.copy(child = other))
+      }
     case lambdaFunction: LambdaFunction if !lambdaFunction.bound =>
       lambdaFunction
     case lateralColumnAliasReference: LateralColumnAliasReference =>
@@ -213,42 +220,13 @@ class ResolveOptionalReferences(
   }
 
   /**
-   * Wraps the optional field extractions of the lowest operators of `plan` that are not resolved
-   * in [[LastResortExtractValue]].
-   */
-  private def wrapOptionalFieldsAsLastResort(plan: LogicalPlan): LogicalPlan = {
-    plan.resolveOperatorsDown {
-      case operator if operator.childrenResolved && !operator.resolved =>
-        operator.mapExpressions(wrapOptionalFields)
-    }
-  }
-
-  private def wrapOptionalFields(expression: Expression): Expression = expression match {
-    case lastResort: LastResortExtractValue =>
-      lastResort
-    case extractValue: UnresolvedExtractValue if OptionalReferences.isOptional(extractValue) =>
-      // The children are wrapped first, so the wrapped extraction is still an extraction.
-      LastResortExtractValue(
-        extractValue.mapChildren(wrapOptionalFields).asInstanceOf[UnresolvedExtractValue])
-    case other if !other.resolved =>
-      other.mapChildren(wrapOptionalFields)
-    case other =>
-      other
-  }
-
-  /** Unwraps the extractions of `plan` that the analyzer did not resolve. */
-  private def unwrapLastResortExtractValues(plan: LogicalPlan): LogicalPlan = {
-    plan.resolveExpressions {
-      case LastResortExtractValue(extractValue) => extractValue
-    }
-  }
-
-  /**
    * Returns the groups of attributes that the name resolution of `operator` can match a multipart
-   * name against, see `OptionalReferences.firstUnmatchedNamePartIndex`: the output of its children,
-   * with the output of the subquery of a lateral join, then the output of each operator below the
-   * child of a `Sort`, a `Filter`, DISTRIBUTE BY, or QUALIFY, or the input of the aggregate of
-   * HAVING, and then the attributes of the outer query of a subquery.
+   * name against, see `OptionalReferences.resolvesToNull`: the output of its children, with the
+   * output of the subquery of a lateral join, then the output of each operator below the child of
+   * a `Sort`, a `Filter`, DISTRIBUTE BY, or QUALIFY, or the input of the aggregate of HAVING, and
+   * then the attributes of the outer query of a subquery. The body of a SQL function does not
+   * resolve its optional references against the query around a subquery that calls it, see
+   * `AnalysisContext.isSQLFunctionBody`.
    */
   private def visibleAttributeGroups(operator: LogicalPlan): Seq[Seq[Attribute]] = {
     val localAttributes = operator.children.flatMap(namedAttributes) ++ (operator match {
@@ -264,7 +242,9 @@ class ResolveOptionalReferences(
       case UnresolvedHaving(_, aggregate: Aggregate) => Seq(namedAttributes(aggregate.child))
       case _ => Seq.empty
     }
-    val outerAttributeGroups = AnalysisContext.get.outerPlan.toSeq
+    val context = AnalysisContext.get
+    val outerAttributeGroups = context.outerPlan.toSeq
+      .filter(_ => !context.isSQLFunctionBody)
       .flatMap(ColumnResolutionHelper.outerReferenceSources)
       .map(_.children.flatMap(namedAttributes))
     localAttributes +: (attributeGroupsFromBelow ++ outerAttributeGroups)
@@ -292,11 +272,11 @@ object ResolveOptionalReferences {
 
   /**
    * Returns true if `plan` or the plan of one of its subquery expressions has an optional
-   * reference that is not resolved and that the rule can still replace or wrap: an attribute, a
-   * named parameter marker, or a field extraction. Other unresolved nodes with an optional marker,
-   * such as a [[TempResolvedColumn]] that HAVING or ORDER BY tried, hold a reference that was
-   * found, and the rule leaves them to the rules that report their errors. A resolved operator,
-   * expression, or subquery plan has no unresolved reference, so the search does not enter it.
+   * reference that is not resolved and that the rule can still replace: an attribute. Other
+   * unresolved nodes with an optional marker, such as a [[TempResolvedColumn]] that HAVING or
+   * ORDER BY tried, hold a reference that was found, and the rule leaves them to the rules that
+   * report their errors. A resolved operator, expression, or subquery plan has no unresolved
+   * reference, so the search does not enter it.
    */
   private def hasUnresolvedOptionalReferences(plan: LogicalPlan): Boolean = {
     !plan.resolved &&
@@ -307,29 +287,13 @@ object ResolveOptionalReferences {
   private def isOrHasUnresolvedOptionalReference(expression: Expression): Boolean = {
     !expression.resolved && (expression match {
       case attribute: UnresolvedAttribute =>
-        OptionalReferences.optionalNamePartIndices(attribute).nonEmpty
-      case namedParameter: NamedParameter =>
-        OptionalReferences.isOptional(namedParameter)
-      case extractValue: UnresolvedExtractValue if OptionalReferences.isOptional(extractValue) =>
-        true
+        OptionalReferences.isOptional(attribute)
       case subquery: SubqueryExpression =>
         hasUnresolvedOptionalReferences(subquery.plan) ||
         subquery.children.exists(isOrHasUnresolvedOptionalReference)
       case other =>
         other.children.exists(isOrHasUnresolvedOptionalReference)
     })
-  }
-
-  /**
-   * Whether a label of a SQL script can qualify a name. It cannot in the query of a view that is
-   * read or defined, or in the body of a persistent SQL function that is called or created: they
-   * cannot see the variables of a script, so a definition that depends on a label fails when it
-   * is created rather than when it is read or called.
-   */
-  private def canResolveScopeLabels: Boolean = {
-    val context = AnalysisContext.get
-    context.catalogAndNamespace.isEmpty && !context.isViewDefinition &&
-      !context.isPersistentSQLFunctionBody
   }
 
   private def isPlanOfSubquery: Boolean = AnalysisContext.get.isSubqueryPlan
@@ -342,38 +306,6 @@ object ResolveOptionalReferences {
    */
   def isUnfinishedSubqueryPlan(plan: LogicalPlan): Boolean =
     isPlanOfSubquery && !plan.resolved && hasUnresolvedOptionalReferences(plan)
-}
-
-/**
- * Wraps an optional [[UnresolvedExtractValue]] that no name resolution step of its operator could
- * resolve, so that its missing field is NULL in the next step that resolves its child. Until then,
- * a step whose errors are not final leaves the extraction unresolved, like the same extraction
- * without `?`, because a later step can still resolve it. For example, ORDER BY resolves names
- * against the SELECT list before the columns of the FROM clause:
- *
- * {{{
- *   -- `t.arr` is an ARRAY<STRUCT<a INT, b INT>>, so ORDER BY sorts by its field `b`.
- *   SELECT array(named_struct('a', 1)) AS arr FROM t ORDER BY arr[0].b?;
- * }}}
- *
- * [[ResolveOptionalReferences]] adds the wrapper to the plan that it returns and removes the ones
- * that are left after the analyzer resolved that plan again. A tag on the extraction would outlive
- * the analysis instead, and make the field NULL in a later analysis of the same unresolved plan,
- * e.g. from a plan cache, even once a column has the field.
- */
-case class LastResortExtractValue(child: UnresolvedExtractValue)
-    extends UnaryExpression
-    with Unevaluable {
-  override lazy val resolved: Boolean = false
-  override def dataType: DataType = throw new UnresolvedException("dataType")
-  override def nullable: Boolean = throw new UnresolvedException("nullable")
-  override def sql: String = child.sql
-  override def toString: String = child.toString
-  override protected def withNewChildInternal(newChild: Expression): Expression = newChild match {
-    case extractValue: UnresolvedExtractValue => copy(child = extractValue)
-    // The extraction is resolved, with or without the field.
-    case resolved => resolved
-  }
 }
 
 /**

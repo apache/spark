@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.optimizer.OptimizeUpdateFields
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
-import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, Origin}
+import org.apache.spark.sql.catalyst.trees.AlwaysProcess
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -171,10 +171,9 @@ case class AnalysisContext(
     // keeps the name the error reports deterministic.
     boundTempFunctionNames: mutable.Set[String] = mutable.LinkedHashSet.empty,
     referredTempVariableNames: Seq[Seq[String]] = Seq.empty,
-    // The temporary variables that the analyzed plan does not mention: those that an IDENTIFIER
-    // clause reads, which `ResolveIdentifierClause` records only in fixed-point analysis, like
-    // `referredTempFunctionNames`, and those whose missing optional field (`v.missing?`) resolved
-    // to NULL, which `VariableResolution` records. A temporary view, temporary ALTER VIEW, or
+    // The temporary variables that an IDENTIFIER clause reads, which the analyzed plan does not
+    // mention. `ResolveIdentifierClause` records them only in fixed-point analysis, like
+    // `referredTempFunctionNames`. A temporary view, temporary ALTER VIEW, or
     // CACHE TABLE AS SELECT stores the names in its metadata so they resolve when the stored view
     // text is analyzed again. A persisted CREATE/ALTER VIEW instead rejects them -- usually in
     // `ResolveIdentifierClause` while resolving the body, and otherwise (e.g. an IDENTIFIER nested
@@ -203,6 +202,12 @@ case class AnalysisContext(
     // `ResolveOptionalReferences`. The body of a SQL function that the subquery calls is not such
     // a plan, also when it resolves names against `outerPlan`.
     isSubqueryPlan: Boolean = false,
+    // Whether the plan under analysis is the body of a SQL function, and not the plan of a subquery
+    // in it. The body is not a part of the query that calls it, so its optional references (`x?`)
+    // do not resolve against `outerPlan`, the query around a subquery that calls the function:
+    // such a reference that matches nothing in the body is NULL wherever the function is called.
+    // Its other names resolve against `outerPlan` as before. See `resolveOuterRef`.
+    isSQLFunctionBody: Boolean = false,
     collation: Option[String] = None,
     // Whether the plan under analysis defines a view, i.e. stores the text of a query that is
     // analyzed again when the view is read: CREATE VIEW, ALTER VIEW ... AS, and CACHE TABLE ...
@@ -220,11 +225,6 @@ case class AnalysisContext(
     // on a label fails at CREATE FUNCTION. See `VariableResolution.resolveMultipartName` and
     // `ResolveOptionalReferences`.
     isPersistentSQLFunctionBody: Boolean = false,
-    // The origins of the optional references (`x?`) of the plan under analysis that this analysis
-    // resolved to NULL, in the order of `OptionalReferences.nullReference`. The contexts of
-    // subqueries share them. A view or SQL function body gets its own, because its optional
-    // references are not a part of the plan that reads it.
-    nullReferenceOrigins: mutable.Buffer[Origin] = mutable.ArrayBuffer.empty,
 
     /**
      * This is a bridge state between this fixed-point [[Analyzer]] and a single-pass [[Resolver]].
@@ -346,20 +346,12 @@ object AnalysisContext {
         } else {
           mutable.LinkedHashSet.empty
         },
-      // The body of a SQL function is not a part of the query that calls it. If the call is in a
-      // subquery, the body must not resolve its names as outer references of that query, unless
-      // the legacy conf restores that. Either way, the body is not the plan of the subquery.
-      outerPlan = if (
-        SQLConf.get.getConf(SQLConf.LEGACY_SQL_FUNCTION_BODY_RESOLVES_OUTER_REFERENCES)) {
-        originContext.outerPlan
-      } else {
-        None
-      },
+      // The body is not the plan of a subquery, also when the function is called in one.
       isSubqueryPlan = false,
+      isSQLFunctionBody = true,
       collation = function.collation,
       // A temporary SQL function has no database, see `SessionCatalog.registerUserDefinedFunction`.
-      isPersistentSQLFunctionBody = function.name.database.nonEmpty,
-      nullReferenceOrigins = mutable.ArrayBuffer.empty)
+      isPersistentSQLFunctionBody = function.name.database.nonEmpty)
     set(context)
     try withoutSuppliedObjects(f) finally { set(originContext) }
   }
@@ -392,7 +384,11 @@ object AnalysisContext {
   def withOuterPlan[A](outerPlan: LogicalPlan)(f: => A): A = {
     val originContext = value.get()
     val context =
-      originContext.copy(isDefault = false, outerPlan = Some(outerPlan), isSubqueryPlan = true)
+      originContext.copy(
+        isDefault = false,
+        outerPlan = Some(outerPlan),
+        isSubqueryPlan = true,
+        isSQLFunctionBody = false)
     set(context)
     try f finally { set(originContext) }
   }
@@ -499,6 +495,11 @@ object Analyzer {
    *  - `applySessionOverrides` overlays the active session's retained resolution configs via
    *    [[retainResolutionConfigsForAnalysis]], gated on
    *    [[SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION]].
+   *
+   * Under the same gate, and also when the body is parsed, an explicit setting of
+   * [[SQLConf.OPTIONAL_REFERENCES_ENABLED]] in the active session replaces the captured one, like
+   * for the body of a view: it decides whether the body is parsed and resolved with optional
+   * references (`x?`).
    */
   def buildSQLFunctionConf(
       function: SQLFunction,
@@ -512,6 +513,10 @@ object Analyzer {
     if (applySessionOverrides &&
         conf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION)) {
       retainResolutionConfigsForAnalysis(newConf = functionConf, existingConf = conf)
+    }
+    if (conf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION) &&
+        conf.contains(SQLConf.OPTIONAL_REFERENCES_ENABLED.key)) {
+      functionConf.setConf(SQLConf.OPTIONAL_REFERENCES_ENABLED, conf.optionalReferencesEnabled)
     }
     functionConf
   }
@@ -675,13 +680,11 @@ class Analyzer(
 
   override def execute(plan: LogicalPlan): LogicalPlan = {
     AnalysisContext.withNewAnalysisContext {
-      val analyzed = if (AnalysisContext.definesView(plan)) {
+      if (AnalysisContext.definesView(plan)) {
         AnalysisContext.withViewDefinition(executeSameContext(plan))
       } else {
         executeSameContext(plan)
       }
-      OptionalReferences.markResolvedNullReference(plan, analyzed)
-      analyzed
     }
   }
 
@@ -911,8 +914,7 @@ class Analyzer(
         ResolveExternalLookupHint) ++
         hintResolutionRules: _*),
     Batch("Simple Sanity Check", Once,
-      LookupFunctions,
-      CheckOptionalReferences),
+      LookupFunctions),
     Batch("Keep Legacy Outputs", Once,
       KeepLegacyOutputs),
     Batch("Unresolve Relations", Once,
@@ -3545,8 +3547,8 @@ class Analyzer(
     }
 
     /**
-     * Marks `t` as tried. A case class copy does not keep the tree node tags, such as the optional
-     * name parts of the column, which the re-resolution of the column needs.
+     * Marks `t` as tried. A case class copy does not keep the tree node tags, such as the
+     * optional-reference marker of the column, which the re-resolution of the column needs.
      */
     private def markTried(t: TempResolvedColumn): TempResolvedColumn = {
       val tried = t.copy(hasTried = true)
@@ -4586,9 +4588,7 @@ class Analyzer(
         // can resolve against this node's output.
         val resolved = cond.transformUp {
           case u: UnresolvedAttribute =>
-            other.output
-              .resolve(u.nameParts, conf.resolver, OptionalReferences.optionalNamePartIndices(u))
-              .getOrElse(u)
+            other.output.resolve(u.nameParts, conf.resolver).getOrElse(u)
         }
         (resolved, other)
     }
@@ -4885,12 +4885,16 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
  * If the expression hosting [[TempResolvedColumn]] is not resolved, [[TempResolvedColumn]] will
  * remain with `hasTried` as false. We should strip [[TempResolvedColumn]], so that users can see
  * the reason why the expression is not resolved, e.g. type mismatch.
+ *
+ * A subquery plan that still has unresolved optional references (`x?`) is left unchanged, see
+ * `ResolveOptionalReferences.isUnfinishedSubqueryPlan`: HAVING and ORDER BY can still resolve
+ * these columns when the plan is resolved again, after its unresolvable optional references are
+ * replaced.
  */
 object RemoveTempResolvedColumn extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (ResolveOptionalReferences.isUnfinishedSubqueryPlan(plan)) {
-      // HAVING and ORDER BY can still resolve these columns when the subquery plan is resolved
-      // again, after its unresolvable optional references are replaced.
+    if (conf.optionalReferencesEnabled &&
+        ResolveOptionalReferences.isUnfinishedSubqueryPlan(plan)) {
       plan
     } else {
       plan.resolveExpressionsWithPruning(_.containsPattern(TEMP_RESOLVED_COLUMN)) {

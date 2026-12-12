@@ -23,7 +23,6 @@ import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.{
   ExpandStarParameters,
@@ -771,13 +770,11 @@ class NameScope(
         canReferenceAggregatedAccessOnlyAttributes =
           parameters.canReferenceAggregatedAccessOnlyAttributes,
         extractValueExtractionKey = parameters.extractValueExtractionKey
-      ).orElse(tryResolveMissingOptionalFieldByOutput(multipartName, parameters))
-        .orElse(tryResolveMultipartNameAsLiteralFunction(multipartName))
+      ).orElse(tryResolveMultipartNameAsLiteralFunction(multipartName))
         .orElse(
           tryResolveMultipartNameAsLateralColumnReference(
             multipartName,
-            parameters.canLaterallyReferenceColumn,
-            parameters.optionalNamePartIndices
+            parameters.canLaterallyReferenceColumn
           )
         )
         .orElse(
@@ -811,9 +808,9 @@ class NameScope(
    * regardless of whether they can be referenced in the current clause, in the groups that
    * [[tryResolveMultipartNameByOutput]] tries one after the other: the main output, the metadata
    * columns, and the hidden output if this scope is marked for hidden output resolution (like in
-   * [[resolveMultipartName]], see [[canResolveNameByHiddenOutput]]). For example, used to find the
-   * first name part of an optional reference such as `t.col?` that does not resolve, see
-   * `OptionalReferences.firstUnmatchedNamePartIndex`.
+   * [[resolveMultipartName]], see [[canResolveNameByHiddenOutput]]). For example, used to decide
+   * whether an optional reference such as `t.col?` that does not resolve is NULL, see
+   * `OptionalReferences.resolvesToNull`.
    */
   def attributeGroupsForNameMatching(): Seq[Seq[Attribute]] = {
     val attributes = attributesForResolution.attrs
@@ -940,58 +937,6 @@ class NameScope(
     }
   }
 
-  /**
-   * Resolves the optional name `multipartName` that [[tryResolveMultipartNameByOutput]] could not
-   * resolve, if it matches columns of the output and none of them has the nested fields of the
-   * name, outside of ORDER BY. The result is NULL if the field that the only matching column does
-   * not have is optional, and all the matching columns, for the ambiguity error, if there are
-   * several. This mirrors the fixed-point analyzer, for which the error of the same name without
-   * `?` is final in that case. In ORDER BY, which falls back from the SELECT list to the columns
-   * of the FROM clause, the method returns None.
-   *
-   * {{{
-   *   -- `t.addr` has no field `zip`, so `addr.zip?` is NULL instead of the field of the alias.
-   *   SELECT named_struct('zip', '1') AS addr, addr.zip? FROM t;
-   * }}}
-   */
-  private def tryResolveMissingOptionalFieldByOutput(
-      multipartName: Seq[String],
-      parameters: NameResolutionParameters): Option[ResolvedMultipartName] = {
-    if (parameters.optionalNamePartIndices.isEmpty || parameters.resolvingSortOrder) {
-      None
-    } else {
-      val (candidates, nestedFields) =
-        attributesForResolution.getCandidatesForResolution(multipartName, nameComparator)
-      val outputCandidates = Seq(
-        getMainOutputCandidates(candidates),
-        getMetadataOutputCandidates(candidates)
-      ).find(_.nonEmpty).getOrElse(Seq.empty)
-      val resolvedCandidates = if (nestedFields.isEmpty || outputCandidates.isEmpty) {
-        Seq.empty
-      } else {
-        try {
-          attributesForResolution.resolveCandidates(
-            multipartName,
-            nameComparator,
-            outputCandidates,
-            nestedFields,
-            parameters.optionalNamePartIndices
-          )
-        } catch {
-          // The name does not resolve to a field of these columns, e.g. because a field that a
-          // column does not have is not optional. Like for a name without `?`, the other ways to
-          // resolve the name are tried next.
-          case _: AnalysisException => Seq.empty
-        }
-      }
-      if (resolvedCandidates.nonEmpty) {
-        Some(ResolvedMultipartName(candidates = resolvedCandidates, referencedAttribute = None))
-      } else {
-        None
-      }
-    }
-  }
-
   private def getCandidatesForResolution(
       multipartName: Seq[String],
       canReferenceAggregatedAccessOnlyAttributes: Boolean): (Seq[Attribute], Seq[String]) = {
@@ -1101,8 +1046,7 @@ class NameScope(
 
   private def tryResolveMultipartNameAsLateralColumnReference(
       multipartName: Seq[String],
-      canLaterallyReferenceColumn: Boolean,
-      optionalNamePartIndices: Set[Int]): Option[ResolvedMultipartName] = {
+      canLaterallyReferenceColumn: Boolean): Option[ResolvedMultipartName] = {
     val (candidatesForLca, nestedFields, referencedAttribute) =
       if (canLaterallyReferenceColumn) {
         getLcaCandidates(multipartName)
@@ -1114,8 +1058,7 @@ class NameScope(
       multipartName,
       nameComparator,
       candidatesForLca,
-      nestedFields,
-      optionalNamePartIndices
+      nestedFields
     )
     if (resolvedCandidatesForLca.nonEmpty) {
       planLogger.logNameResolutionEvent(
@@ -1631,7 +1574,7 @@ class NameScopeStack(
                 parameters.restrictTempVariableResolutionToReferredNames,
               resolvingExecuteImmediate = parameters.resolvingExecuteImmediate,
               referredTempVariableNames = parameters.referredTempVariableNames,
-              optionalNamePartIndices = parameters.optionalNamePartIndices
+              isOptionalReference = parameters.isOptionalReference
             )
           )
 
@@ -1775,9 +1718,8 @@ class NameScopeStack(
 
   /**
    * Resolves the optional reference `multipartName` that no resolution source could resolve to a
-   * static NULL of type VOID, aliased with its last name part, if its first name part that matches
-   * no attribute of the current and outer scopes is optional. See
-   * [[OptionalReferences.firstUnmatchedNamePartIndex]].
+   * static NULL of type VOID, aliased with its last name part, if the attributes of the current and
+   * outer scopes and the variables make it NULL, see [[OptionalReferences.resolvesToNull]].
    *
    * {{{
    *   -- `t` has no column `name`:
@@ -1788,19 +1730,19 @@ class NameScopeStack(
   private def tryResolveOptionalReferenceAsNull(
       multipartName: Seq[String],
       parameters: NameResolutionParameters): Option[NameTarget] = {
-    if (parameters.optionalNamePartIndices.isEmpty) {
+    if (!parameters.isOptionalReference) {
       None
     } else {
       val attributeGroups = current.attributeGroupsForNameMatching() ++
         outerScopes.flatMap(_.attributeGroupsForNameMatching())
       if (OptionalReferences.resolvesToNull(
           nameParts = multipartName,
-          optionalNamePartIndices = parameters.optionalNamePartIndices,
           attributeGroups = attributeGroups,
           resolver = conf.resolver,
           isVariableQualifier = variableResolution.isVariableQualifier(
             _,
-            includeScopeLabels = !parameters.restrictTempVariableResolutionToReferredNames)
+            includeScopeLabels = !parameters.restrictTempVariableResolutionToReferredNames &&
+              variableResolution.canResolveScopeLabels)
         )) {
         Some(
           NameTarget(
@@ -1832,7 +1774,7 @@ class NameScopeStack(
       nameParts = multipartName,
       resolvingView = parameters.restrictTempVariableResolutionToReferredNames,
       referredTempVariableNames = parameters.referredTempVariableNames,
-      optionalNamePartIndices = parameters.optionalNamePartIndices
+      isOptionalReference = parameters.isOptionalReference
     ) match {
       case Some(variable) =>
         NameTarget(candidates = Seq(variable), aliasName = Some(multipartName.last))

@@ -18,27 +18,25 @@
 package org.apache.spark.sql.catalyst.parser
 
 import java.util.Locale
+import java.util.regex.Pattern
 
 import scala.jdk.CollectionConverters._
 
+import org.antlr.v4.runtime.{CharStreams, Lexer}
+import org.antlr.v4.runtime.atn.LexerATNSimulator
+
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.{
-  ExpressionWithUnresolvedIdentifier,
-  NamedParameter,
   OptionalReferences,
   PosParameter,
   UnresolvedAttribute,
-  UnresolvedExtractValue,
   UnresolvedFunction
 }
 import org.apache.spark.sql.catalyst.expressions.{
-  Alias,
   Cast,
   Expression,
   InSubquery,
   LambdaFunction,
-  Literal,
-  SemiStructuredExtract,
   SubqueryExpression,
   UnresolvedNamedLambdaVariable
 }
@@ -48,8 +46,8 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.IntegerType
 
 /**
- * Tests the parsing of optional references: a `?` after an identifier of a column, field, or
- * variable reference, or after a named parameter marker.
+ * Tests the parsing of optional references: a `?` after the name of a column or variable
+ * reference.
  */
 class OptionalReferencesParserSuite extends PlanTest {
 
@@ -57,8 +55,9 @@ class OptionalReferencesParserSuite extends PlanTest {
     withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> enabled.toString)(f)
   }
 
+  /** Parses `sqlText` like the body of a SQL function, which can have optional references. */
   private def parseExpression(sqlText: String): Expression =
-    CatalystSqlParser.parseExpression(sqlText)
+    CatalystSqlParser.parseExpressionWithOptionalReferences(sqlText)
 
   private def parsePlan(sqlText: String, optionalReferences: Boolean): LogicalPlan = {
     var plan: LogicalPlan = null
@@ -79,33 +78,16 @@ class OptionalReferencesParserSuite extends PlanTest {
       .distinct
   }
 
-  /** Returns the expression that an `ExpressionWithUnresolvedIdentifier` builds for `nameParts`. */
-  private def buildIdentifierExpression(
-      expression: Expression,
-      nameParts: Seq[String]): Expression = expression match {
-    case expressionWithUnresolvedIdentifier: ExpressionWithUnresolvedIdentifier =>
-      expressionWithUnresolvedIdentifier
-        .exprBuilder(nameParts, expressionWithUnresolvedIdentifier.otherExprs)
-    case other =>
-      other
-  }
-
   private def assertMultipartName(
       expression: Expression,
       expectedNameParts: Seq[String],
-      expectedOptionalNamePartIndices: Set[Int]): Unit = expression match {
+      expectedOptional: Boolean): Unit = expression match {
     case unresolvedAttribute: UnresolvedAttribute =>
       assert(unresolvedAttribute.nameParts == expectedNameParts)
-      assert(
-        OptionalReferences.optionalNamePartIndices(unresolvedAttribute) ==
-        expectedOptionalNamePartIndices
-      )
+      assert(OptionalReferences.isOptional(unresolvedAttribute) == expectedOptional)
     case unresolvedNamedLambdaVariable: UnresolvedNamedLambdaVariable =>
       assert(unresolvedNamedLambdaVariable.nameParts == expectedNameParts)
-      assert(
-        OptionalReferences.optionalNamePartIndices(unresolvedNamedLambdaVariable) ==
-        expectedOptionalNamePartIndices
-      )
+      assert(OptionalReferences.isOptional(unresolvedNamedLambdaVariable) == expectedOptional)
     case other =>
       fail(s"Expected an unresolved multipart name, but got $other")
   }
@@ -128,24 +110,45 @@ class OptionalReferencesParserSuite extends PlanTest {
   private def checkUnexpectedMarker(sqlText: String, position: Int)(parse: String => Any): Unit = {
     assert(sqlText.charAt(position) == '?')
     val exception = intercept[ParseException](parse(sqlText))
-    assert(exception.getCondition == "PARSE_SYNTAX_ERROR")
-    assert(exception.getMessageParameters.get("error") == "'?'")
-    assert(exception.getQueryContext.isEmpty)
+    // The hint depends on whether the parser can recover at the `?`.
+    checkError(
+      exception = exception,
+      condition = "PARSE_SYNTAX_ERROR",
+      sqlState = Some("42601"),
+      parameters = Map("error" -> Pattern.quote("'?'"), "hint" -> "(: extra input '\\?')?"),
+      matchPVals = true)
+    // `checkError` does not check the position of a syntax error.
     assert(exception.start.line.contains(1))
     assert(exception.start.startPosition.contains(position))
-    assert(exception.getMessage.contains(sqlText))
   }
 
-  test("a ? after an identifier marks that name part as optional") {
+  /** Like [[checkUnexpectedMarker]], at the first `?` of `sqlText`. */
+  private def checkUnexpectedFirstMarker(sqlText: String)(parse: String => Any): Unit =
+    checkUnexpectedMarker(sqlText, sqlText.indexOf('?'))(parse)
+
+  test("a ? after the last part of a name marks the name as optional") {
     withOptionalReferences(enabled = true) {
-      assertMultipartName(parseExpression("x?"), Seq("x"), Set(0))
-      assertMultipartName(parseExpression("x"), Seq("x"), Set.empty)
-      assertMultipartName(parseExpression("s?.x"), Seq("s", "x"), Set(0))
-      assertMultipartName(parseExpression("s.x?"), Seq("s", "x"), Set(1))
-      assertMultipartName(parseExpression("s?.x?"), Seq("s", "x"), Set(0, 1))
-      assertMultipartName(parseExpression("a.b?.c"), Seq("a", "b", "c"), Set(1))
-      assertMultipartName(parseExpression("a?.b?.c?"), Seq("a", "b", "c"), Set(0, 1, 2))
-      assertMultipartName(parseExpression("`a.b`?"), Seq("a.b"), Set(0))
+      assertMultipartName(parseExpression("x?"), Seq("x"), expectedOptional = true)
+      assertMultipartName(parseExpression("x"), Seq("x"), expectedOptional = false)
+      assertMultipartName(parseExpression("t.x?"), Seq("t", "x"), expectedOptional = true)
+      assertMultipartName(parseExpression("a.b.c?"), Seq("a", "b", "c"), expectedOptional = true)
+      assertMultipartName(parseExpression("`a.b`?"), Seq("a.b"), expectedOptional = true)
+      assertMultipartName(parseExpression("(t.x?)"), Seq("t", "x"), expectedOptional = true)
+    }
+  }
+
+  test("? is a syntax error after a name part that is not the last one") {
+    withOptionalReferences(enabled = true) {
+      Seq("t?.x", "t?.x?", "a.b?.c", "a?.b.c", "(t?).x", "((t?)).x", "t? /* comment */ . x")
+        .foreach(checkUnexpectedFirstMarker(_)(parseExpression))
+    }
+  }
+
+  test("? is a syntax error before an extraction from the reference") {
+    withOptionalReferences(enabled = true) {
+      Seq("x?[0]", "x?['k']", "t.x?[0]", "(x?)[0]", "x?:a", "x?:a.b", "(x?):a", "x?[0]:a")
+        .foreach(checkUnexpectedFirstMarker(_)(parseExpression))
+      checkUnexpectedMarker("SELECT x?[0] FROM t", position = 8)(CatalystSqlParser.parsePlan)
     }
   }
 
@@ -155,74 +158,36 @@ class OptionalReferencesParserSuite extends PlanTest {
       checkUnexpectedMarker("s /* comment */ ?.x", position = 16)(parseExpression)
       checkUnexpectedMarker("SELECT a, b ? FROM t", position = 12)(CatalystSqlParser.parsePlan)
       // Whitespace and comments elsewhere in a reference are insignificant.
-      assertMultipartName(parseExpression("s . x?"), Seq("s", "x"), Set(1))
-      assertMultipartName(parseExpression("s? /* comment */ . x"), Seq("s", "x"), Set(0))
-    }
-  }
-
-  test("a ? after an IDENTIFIER clause marks its last name part as optional") {
-    withOptionalReferences(enabled = true) {
-      // A string literal is resolved by the parser.
-      assertMultipartName(parseExpression("IDENTIFIER('t.c')?"), Seq("t", "c"), Set(1))
-      assertMultipartName(parseExpression("IDENTIFIER('t')?.c"), Seq("t", "c"), Set(0))
-      assertMultipartName(parseExpression("s.IDENTIFIER('x')?"), Seq("s", "x"), Set(1))
-      // Any other expression is resolved by the analyzer.
-      Seq("IDENTIFIER(name)?", "IDENTIFIER('t' || '.c')?").foreach { sqlText =>
-        val identifierClause = parseExpression(sqlText)
-        assert(identifierClause.isInstanceOf[ExpressionWithUnresolvedIdentifier])
-        assert(OptionalReferences.hasOptionalMarker(identifierClause))
-        assertMultipartName(
-          buildIdentifierExpression(identifierClause, Seq("t", "c")),
-          Seq("t", "c"),
-          Set(1)
-        )
-      }
-      val identifierClause = parseExpression("IDENTIFIER(name)")
-      assert(!OptionalReferences.hasOptionalMarker(identifierClause))
+      assertMultipartName(parseExpression("s . x?"), Seq("s", "x"), expectedOptional = true)
       assertMultipartName(
-        buildIdentifierExpression(identifierClause, Seq("c")),
-        Seq("c"),
-        Set.empty
-      )
+        parseExpression("s /* comment */ . x?"), Seq("s", "x"), expectedOptional = true)
     }
   }
 
-  test("a ? after an IDENTIFIER clause with the legacy IDENTIFIER clause") {
+  test("? is a syntax error after an IDENTIFIER clause") {
+    withOptionalReferences(enabled = true) {
+      // As without optional references: a `?` after a `)` is a positional parameter marker.
+      Seq(
+        "IDENTIFIER('t.c')?",
+        "IDENTIFIER('t')?.c",
+        "s.IDENTIFIER('x')?",
+        "IDENTIFIER(name)?",
+        "IDENTIFIER('t' || '.c')?",
+        "s.IDENTIFIER('x' || 'y')?"
+      ).foreach(checkUnexpectedFirstMarker(_)(parseExpression))
+      checkUnexpectedFirstMarker("IDENTIFIER('abs')?(1)")(parseExpression)
+    }
     withSQLConf(
       SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
       SQLConf.LEGACY_IDENTIFIER_CLAUSE_ONLY.key -> "true") {
-      assertMultipartName(
-        buildIdentifierExpression(parseExpression("IDENTIFIER('t.c')?"), Seq("t", "c")),
-        Seq("t", "c"),
-        Set(1)
-      )
+      checkUnexpectedFirstMarker("IDENTIFIER('t.c')?")(parseExpression)
     }
   }
 
-  test("? is a syntax error after an IDENTIFIER clause that is not a column name") {
+  test("? is a syntax error after a field of an expression that is not a name") {
     withOptionalReferences(enabled = true) {
-      // Like without the `?`, a field name can only be a string literal.
-      checkUnexpectedMarker("s.IDENTIFIER('x' || 'y')?", position = 24)(parseExpression)
-      // A function name is not a reference.
-      intercept[ParseException](parseExpression("IDENTIFIER('abs')?(1)"))
-    }
-  }
-
-  test("a ? after a field of another expression marks the extraction as optional") {
-    withOptionalReferences(enabled = true) {
-      parseExpression("array(named_struct('a', 1))[0].b?") match {
-        case unresolvedExtractValue: UnresolvedExtractValue =>
-          assert(unresolvedExtractValue.extraction == Literal("b"))
-          assert(OptionalReferences.isOptional(unresolvedExtractValue))
-        case other =>
-          fail(s"Expected an UnresolvedExtractValue, but got $other")
-      }
-      parseExpression("array(named_struct('a', 1))[0].b") match {
-        case unresolvedExtractValue: UnresolvedExtractValue =>
-          assert(!OptionalReferences.isOptional(unresolvedExtractValue))
-        case other =>
-          fail(s"Expected an UnresolvedExtractValue, but got $other")
-      }
+      Seq("array(named_struct('a', 1))[0].a?", "named_struct('a', 1).a?", "f(x).y?")
+        .foreach(checkUnexpectedFirstMarker(_)(parseExpression))
     }
   }
 
@@ -232,7 +197,7 @@ class OptionalReferencesParserSuite extends PlanTest {
         parseExpression(sqlText) match {
           case cast: Cast =>
             assert(cast.dataType == IntegerType)
-            assertMultipartName(cast.child, Seq("x"), Set(0))
+            assertMultipartName(cast.child, Seq("x"), expectedOptional = true)
           case other =>
             fail(s"Expected a Cast, but got $other")
         }
@@ -246,49 +211,26 @@ class OptionalReferencesParserSuite extends PlanTest {
     }
   }
 
-  test("a ? before a semi-structured extraction path is an optional reference") {
+  test("a ? after a name in a lambda function marks the name as optional") {
     withOptionalReferences(enabled = true) {
-      parseExpression("v?:a") match {
-        case Alias(semiStructuredExtract: SemiStructuredExtract, "a") =>
-          assertMultipartName(semiStructuredExtract.child, Seq("v"), Set(0))
-        case other =>
-          fail(s"Expected an aliased SemiStructuredExtract, but got $other")
-      }
-    }
-  }
-
-  test("lambda variables keep their optional name parts") {
-    withOptionalReferences(enabled = true) {
-      parseExpression("transform(a, x -> x.f?)") match {
+      parseExpression("transform(a, x -> x + y?)") match {
         case unresolvedFunction: UnresolvedFunction =>
           unresolvedFunction.arguments(1) match {
             case lambdaFunction: LambdaFunction =>
-              assertMultipartName(lambdaFunction.function, Seq("x", "f"), Set(1))
+              // The names of the body are lambda variables until the analysis resolves them, and
+              // keep the marker.
+              val names = lambdaFunction.function.collect {
+                case variable: UnresolvedNamedLambdaVariable => variable
+              }
+              assert(names.map(_.nameParts) == Seq(Seq("x"), Seq("y")))
+              assertMultipartName(names.head, Seq("x"), expectedOptional = false)
+              assertMultipartName(names(1), Seq("y"), expectedOptional = true)
             case other =>
               fail(s"Expected a LambdaFunction, but got $other")
           }
         case other =>
           fail(s"Expected an UnresolvedFunction, but got $other")
       }
-    }
-  }
-
-  test("optional named parameter markers") {
-    withOptionalReferences(enabled = true) {
-      Seq(":p?" -> true, ":p" -> false).foreach {
-        case (sqlText, optional) =>
-          parseExpression(sqlText) match {
-            case namedParameter: NamedParameter =>
-              assert(namedParameter.name == "p")
-              assert(OptionalReferences.isOptional(namedParameter) == optional)
-            case other =>
-              fail(s"Expected a NamedParameter, but got $other")
-          }
-      }
-      assert(parseExpression("?").isInstanceOf[PosParameter])
-      // A `?` after whitespace is a positional parameter marker, as without optional references.
-      val exception = intercept[ParseException](parseExpression(":p ?"))
-      assert(exception.getCondition == "UNEXPECTED_USE_OF_PARAMETER_MARKER")
     }
   }
 
@@ -305,7 +247,7 @@ class OptionalReferencesParserSuite extends PlanTest {
         case (sqlText, position) =>
           checkUnexpectedMarker(sqlText, position)(parseExpression)
       }
-      assertMultipartName(parseExpression("s.x"), Seq("s", "x"), Set.empty)
+      assertMultipartName(parseExpression("s.x"), Seq("s", "x"), expectedOptional = false)
     }
   }
 
@@ -314,11 +256,24 @@ class OptionalReferencesParserSuite extends PlanTest {
     checkUnexpectedMarker("x?", position = 1)(parseExpression)
   }
 
+  test("only SQL statements and SQL function bodies have optional references") {
+    withOptionalReferences(enabled = true) {
+      // The expression text of an API, such as `Dataset.selectExpr`, is parsed on its own.
+      checkUnexpectedMarker("x?", position = 1)(CatalystSqlParser.parseExpression)
+      assertMultipartName(parseExpression("x?"), Seq("x"), expectedOptional = true)
+      Seq[String => LogicalPlan](CatalystSqlParser.parsePlan, CatalystSqlParser.parseQuery)
+        .foreach { parse =>
+          val Seq(name) = parse("SELECT x? FROM t").expressions
+          assertMultipartName(name, Seq("x"), expectedOptional = true)
+        }
+    }
+  }
+
   test("a ? after STRUCT<> is marked as the statement is lexed") {
     // See the `STRUCT<>` statements of the test that a valid statement keeps its meaning.
     val plan = parsePlan("SELECT CAST(NULL AS STRUCT<>), x? >> 1, ?", optionalReferences = true)
     assert(plan.expressions.exists(_.exists {
-      case a: UnresolvedAttribute => OptionalReferences.optionalNamePartIndices(a) == Set(0)
+      case a: UnresolvedAttribute => OptionalReferences.isOptional(a)
       case _ => false
     }))
     assert(positionalParameters(plan).size == 1)
@@ -337,9 +292,13 @@ class OptionalReferencesParserSuite extends PlanTest {
         case (sqlText, position) =>
           checkUnexpectedMarker(sqlText, position)(parseExpression)
       }
-      Seq("t.*?", "x? -> x").foreach { sqlText =>
-        intercept[ParseException](parseExpression(sqlText))
-      }
+      checkUnexpectedFirstMarker("t.*?")(parseExpression)
+      // The name of a lambda parameter is not a reference, so the error is at the arrow.
+      checkError(
+        exception = intercept[ParseException](parseExpression("x? -> x")),
+        condition = "PARSE_SYNTAX_ERROR",
+        sqlState = "42601",
+        parameters = Map("error" -> "'->'", "hint" -> ""))
     }
   }
 
@@ -433,19 +392,13 @@ class OptionalReferencesParserSuite extends PlanTest {
         assert(positionalParameters(plan).length == sqlText.count(_ == '?'), sqlText)
       }
 
-    // A column with the name of such a keyword is quoted to be optional, and the name of a field
-    // or of a named parameter marker is not such a keyword.
+    // A column with the name of such a keyword is quoted to be optional, and the last part of a
+    // qualified name is not such a keyword.
     withOptionalReferences(enabled = true) {
       statements.keys.toSeq.sorted.map(_.toLowerCase(Locale.ROOT)).foreach { name =>
-        assertMultipartName(parseExpression(s"`$name`?"), Seq(name), Set(0))
-        assertMultipartName(parseExpression(s"s.$name?"), Seq("s", name), Set(1))
-        parseExpression(s":$name?") match {
-          case namedParameter: NamedParameter =>
-            assert(namedParameter.name == name)
-            assert(OptionalReferences.isOptional(namedParameter))
-          case other =>
-            fail(s"Expected a NamedParameter, but got $other")
-        }
+        assertMultipartName(parseExpression(s"`$name`?"), Seq(name), expectedOptional = true)
+        assertMultipartName(
+          parseExpression(s"t.$name?"), Seq("t", name), expectedOptional = true)
       }
     }
   }
@@ -504,7 +457,7 @@ class OptionalReferencesParserSuite extends PlanTest {
           withOptionalReferences(enabled) {
             substituted = new SubstituteParamsParser()
               .substitute(sqlText, positionalParams = parameters)
-              .sqlText
+              ._1
           }
           substituted
         }
@@ -540,11 +493,12 @@ class OptionalReferencesParserSuite extends PlanTest {
     }
   }
 
-  test("a ? directly after a quoted keyword or a keyword that names a field is optional") {
+  test("a ? directly after a quoted keyword or the keyword of a qualified name is optional") {
     withOptionalReferences(enabled = true) {
       val plan = parsePlan("SELECT count(`distinct`?), `limit`? FROM t", optionalReferences = true)
       assert(positionalParameters(plan).isEmpty)
-      assertMultipartName(parseExpression("s . limit?"), Seq("s", "limit"), Set(1))
+      assertMultipartName(
+        parseExpression("t . limit?"), Seq("t", "limit"), expectedOptional = true)
     }
   }
 
@@ -561,18 +515,13 @@ class OptionalReferencesParserSuite extends PlanTest {
 
       // The parameter markers of such a statement are substituted.
       val substitutor = new SubstituteParamsParser()
-      def substitute(sqlText: String, namedParameters: Map[String, String]): String =
-        substitutor.substitute(sqlText, namedParameters).sqlText
-      assert(substitute("SET VAR v = :p?", Map("p" -> "1")) == "SET VAR v = 1")
-      // An unbound optional marker stays, so that the analysis resolves it to NULL.
-      assert(substitute("SET VAR v = :p?", Map("q" -> "1")) == "SET VAR v = :p?")
       assert(
         substitutor.substitute("SET VAR v = coalesce(a?, ?)", positionalParams = List("1"))
-          .sqlText == "SET VAR v = coalesce(a?, 1)"
+          ._1 == "SET VAR v = coalesce(a?, 1)"
       )
       // As before, a `?` in free text is not a parameter marker.
       assert(
-        substitutor.substitute("SET spark.a.b=c?d", positionalParams = List("1")).sqlText ==
+        substitutor.substitute("SET spark.a.b=c?d", positionalParams = List("1"))._1 ==
         "SET spark.a.b=c?d"
       )
     }
@@ -582,13 +531,13 @@ class OptionalReferencesParserSuite extends PlanTest {
     withSQLConf(
       SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
       SQLConf.LEGACY_PARSE_QUERY_WITHOUT_EOF.key -> "true") {
-      // The rule for a query stops before a `?` that is not a parameter marker.
+      // A `?` that makes a reference optional does not end a query that is parsed without its end.
       val sqlText = "SELECT a, b? FROM t WHERE c? IS NULL"
       val plan = CatalystSqlParser.parseQuery(sqlText)
       comparePlans(plan, CatalystSqlParser.parsePlan(sqlText), checkAnalysis = false)
       val optionalNames = plan.flatMap(_.expressions.flatMap(_.collect {
         case attribute: UnresolvedAttribute
-            if OptionalReferences.optionalNamePartIndices(attribute).nonEmpty =>
+            if OptionalReferences.isOptional(attribute) =>
           attribute.name
       }))
       assert(optionalNames.toSet == Set("b", "c"))
@@ -652,49 +601,6 @@ class OptionalReferencesParserSuite extends PlanTest {
     }
   }
 
-  test("optional named parameter markers are not supported in statements that modify data") {
-    withOptionalReferences(enabled = true) {
-      val sqlText = "UPDATE t SET a = :v? WHERE c = 1"
-      Seq[() => Any](
-        // Without parameter values, the marker is parsed as a named parameter.
-        () => CatalystSqlParser.parsePlan(sqlText),
-        // With parameter values, the marker is substituted before the statement is parsed.
-        () => new SubstituteParamsParser().substitute(sqlText, Map("v" -> "1"))
-      ).foreach { parse =>
-        checkError(
-          exception = intercept[ParseException](parse()),
-          condition = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
-          sqlState = Some("0A000"),
-          parameters = Map("context" -> "UPDATE"),
-          context = expectedContext(sqlText, ":v?")
-        )
-      }
-    }
-  }
-
-  test("optional named parameter markers are not supported in partition specifications") {
-    withOptionalReferences(enabled = true) {
-      Seq(
-        "TRUNCATE TABLE t PARTITION (p = :v?)",
-        "ALTER TABLE t DROP PARTITION (p = :v?)",
-        "INSERT INTO t PARTITION (p = :v?) SELECT a FROM s"
-      ).foreach { sqlText =>
-        Seq[() => Any](
-          () => CatalystSqlParser.parsePlan(sqlText),
-          () => new SubstituteParamsParser().substitute(sqlText, Map("v" -> "1"))
-        ).foreach { parse =>
-          checkError(
-            exception = intercept[ParseException](parse()),
-            condition = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_PARTITION_SPEC",
-            sqlState = Some("0A000"),
-            parameters = Map("context" -> "PARTITION"),
-            context = expectedContext(sqlText, ":v?")
-          )
-        }
-      }
-    }
-  }
-
   test("optional references are not supported in expressions that define table objects") {
     withOptionalReferences(enabled = true) {
       Seq(
@@ -715,40 +621,31 @@ class OptionalReferencesParserSuite extends PlanTest {
             context = expectedContext(sqlText, "a?")
           )
       }
-      // An optional field of an expression and an optional IDENTIFIER clause.
-      Seq(
-        ("CREATE TABLE t (a ARRAY<STRUCT<b: INT>>, CONSTRAINT c CHECK (a[0].b? > 0))", "CHECK",
-          "a[0].b?"),
-        ("CREATE TABLE t (a INT, b INT GENERATED ALWAYS AS (IDENTIFIER('a' || '')? + 1))",
-          "GENERATED ALWAYS AS", "IDENTIFIER('a' || '')?")
-      ).foreach {
-        case (sqlText, clause, fragment) =>
-          checkError(
-            exception = intercept[ParseException](CatalystSqlParser.parsePlan(sqlText)),
-            condition = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DDL",
-            sqlState = Some("0A000"),
-            parameters = Map("context" -> clause),
-            context = expectedContext(sqlText, fragment)
-          )
-      }
+      // A qualified name.
+      val sqlText = "CREATE TABLE t (a INT, CONSTRAINT c CHECK (t.a? > 0))"
+      checkError(
+        exception = intercept[ParseException](CatalystSqlParser.parsePlan(sqlText)),
+        condition = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DDL",
+        sqlState = Some("0A000"),
+        parameters = Map("context" -> "CHECK"),
+        context = expectedContext(sqlText, "t.a?")
+      )
     }
   }
 
   test("optional references are allowed in the arguments of CALL") {
     // The arguments of a procedure are values, like the arguments of a function in a query.
-    val plan = parsePlan("CALL cat.ns.p(a?, x => :b?)", optionalReferences = true)
+    val plan = parsePlan("CALL cat.ns.p(a?, x => t.b?)", optionalReferences = true)
     val optionalReferences = plan.expressions.flatMap(_.collect {
-      case reference if OptionalReferences.hasOptionalMarker(reference) => reference
+      case reference: UnresolvedAttribute if OptionalReferences.isOptional(reference) => reference
     })
-    assert(optionalReferences.length == 2, plan)
-    assert(optionalReferences.head.isInstanceOf[UnresolvedAttribute], plan)
-    assert(optionalReferences(1).isInstanceOf[NamedParameter], plan)
+    assert(optionalReferences.map(_.nameParts) == Seq(Seq("a"), Seq("t", "b")), plan)
   }
 
   test("optional references are allowed in queries that read data") {
     withOptionalReferences(enabled = true) {
       Seq(
-        "SELECT a?, t.b?, s?.c FROM t",
+        "SELECT a?, t.b?, db.t.c?, system.session.v? FROM t",
         "INSERT INTO t SELECT a? FROM s",
         "INSERT INTO t VALUES (a?)",
         "INSERT INTO t REPLACE WHERE c = 1 SELECT a? FROM s",
@@ -763,65 +660,53 @@ class OptionalReferencesParserSuite extends PlanTest {
     }
   }
 
+  test("the lexer caches its start state and how it lexes a ? with optional references " +
+      "on and off") {
+    // ANTLR does not cache a lexer state or a transition that a predicate decides, so a predicate
+    // that the start state reaches would make every token rebuild that state, and one after a `?`
+    // would make every `?` take the uncached path.
+    Seq(true, false).foreach { enabled =>
+      val lexer = new SqlBaseLexer(CharStreams.fromString("SELECT a?, b FROM t WHERE c = ?"))
+      lexer.optional_references_enabled = enabled
+      val tokenTypes = lexer.getAllTokens.asScala.map(_.getType)
+      assert(
+        tokenTypes.count(_ == SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES) ==
+          (if (enabled) 1 else 0),
+        s"enabled = $enabled")
+      val startState = lexer.getInterpreter.getDFA(Lexer.DEFAULT_MODE).s0
+      assert(startState != null, s"enabled = $enabled")
+      assert(
+        startState.edges != null &&
+          startState.edges('?' - LexerATNSimulator.MIN_DFA_EDGE) != null,
+        s"enabled = $enabled")
+    }
+  }
+
   test("a positional parameter marker of a DECLARE CURSOR query stays in the text") {
     withOptionalReferences(enabled = true) {
       // The marker of the cursor query is bound when the cursor is opened.
       val script = "BEGIN DECLARE c CURSOR FOR SELECT first(DISTINCT ?) FROM t; SELECT :x; END"
       val substitution = new SubstituteParamsParser().substitute(script, Map("x" -> "3"))
-      assert(substitution.sqlText == script.replace(":x", "3"))
+      assert(substitution._1 == script.replace(":x", "3"))
     }
   }
 
-  test("unbound optional named parameter markers stay in the text") {
-    withOptionalReferences(enabled = true) {
-      val substitutor = new SubstituteParamsParser()
-      def substitute(sqlText: String, namedParameters: Map[String, String]): String =
-        substitutor.substitute(sqlText, namedParameters).sqlText
-
-      // An unbound optional marker stays, so that the analysis resolves it to the NULL of a missing
-      // reference, as it does without parameter values.
-      assert(substitute("SELECT :x?, :y?", Map("x" -> "1")) == "SELECT 1, :y?")
-      // A `?` after whitespace is a positional parameter marker, which a named one cannot be
-      // mixed with.
-      val mixed = intercept[AnalysisException](substitute("SELECT :x ?", Map("x" -> "1")))
-      assert(mixed.getCondition == "INVALID_QUERY_MIXED_QUERY_PARAMETERS")
-      val unbound = "SELECT :x? WHERE :x? IS NULL"
-      assert(substitute(unbound, Map("y" -> "1")) == unbound)
-      assert(substitute("SELECT :x?::INT", Map("x" -> "'5'")) == "SELECT '5'::INT")
-      // A keyword or an identifier right after the `?` stays separate from the value.
-      assert(substitute("SELECT :x?AND true", Map("x" -> "false")) == "SELECT false AND true")
-      assert(substitute("SELECT :x?AS c, :y?_c", Map("x" -> "1")) == "SELECT 1 AS c, :y?_c")
-
-      val sqlText = "SELECT :y?, :y"
-      checkError(
-        exception = intercept[AnalysisException](substitute(sqlText, Map.empty)),
-        condition = "UNBOUND_SQL_PARAMETER",
-        parameters = Map("name" -> "y"),
-        context = ExpectedContext(fragment = ":y", start = 12, stop = 13)
-      )
-    }
-    // The name of a parameter can be a double-quoted identifier.
-    withSQLConf(
-      SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
-      SQLConf.ANSI_ENABLED.key -> "true",
-      SQLConf.DOUBLE_QUOTED_IDENTIFIERS.key -> "true") {
-      val substituted = new SubstituteParamsParser().substitute("SELECT :\"x\"?", Map("x" -> "1"))
-      assert(substituted.sqlText == "SELECT 1")
-    }
-  }
-
-  test(
-    "a ? after a named parameter marker is a positional parameter marker while optional " +
-    "references are disabled"
-  ) {
-    withOptionalReferences(enabled = false) {
-      // As before, the two markers are the parts of a string literal, which then is not valid.
-      val parseException = intercept[ParseException](parseExpression(":p?"))
-      assert(parseException.getCondition == "UNEXPECTED_USE_OF_PARAMETER_MARKER")
-      val substitutionException = intercept[AnalysisException] {
-        new SubstituteParamsParser().substitute("SELECT :x?", Map("x" -> "1"))
+  test("a ? after a named parameter marker is a positional parameter marker") {
+    Seq(true, false).foreach { enabled =>
+      withOptionalReferences(enabled) {
+        // As without optional references, the two markers are the parts of a string literal,
+        // which then is not valid.
+        val parseException = intercept[ParseException](parseExpression(":p?"))
+        assert(parseException.getCondition == "UNEXPECTED_USE_OF_PARAMETER_MARKER")
+        Seq("SELECT :x?", "SELECT :x ?", "UPDATE t SET a = :x? WHERE c = 1").foreach { sqlText =>
+          val substitutionException = intercept[AnalysisException] {
+            new SubstituteParamsParser().substitute(sqlText, Map("x" -> "1"))
+          }
+          assert(
+            substitutionException.getCondition == "INVALID_QUERY_MIXED_QUERY_PARAMETERS",
+            sqlText)
+        }
       }
-      assert(substitutionException.getCondition == "INVALID_QUERY_MIXED_QUERY_PARAMETERS")
     }
   }
 }

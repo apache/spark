@@ -538,18 +538,8 @@ class ResolverGuard(
 
   private def checkUnresolvedUpCast(upCast: UpCast) = checkExpression(upCast.child)
 
-  /**
-   * An optional field of an expression other than a name, e.g. `array_col[0].field?`, is
-   * unsupported: if the field is missing, the fixed-point analyzer resolves the reference to NULL
-   * without adding the columns of the expression to the operators below ORDER BY or HAVING.
-   */
-  private def checkUnresolvedExtractValue(unresolvedExtractValue: UnresolvedExtractValue) = {
-    if (OptionalReferences.isOptional(unresolvedExtractValue)) {
-      Some("optional field extraction")
-    } else {
-      unresolvedExtractValue.children.collectFirst { case CheckExpression(reason) => reason }
-    }
-  }
+  private def checkUnresolvedExtractValue(unresolvedExtractValue: UnresolvedExtractValue) =
+    unresolvedExtractValue.children.collectFirst { case CheckExpression(reason) => reason }
 
   /**
    * Recursively check the children of the [[Star]] expression.
@@ -584,17 +574,7 @@ class ResolverGuard(
       namedArgumentExpression: NamedArgumentExpression) =
     checkExpression(namedArgumentExpression.value)
 
-  /**
-   * The single-pass analyzer resolves named parameter markers, but not the optional ones
-   * (`:name?`), which resolve to NULL when they are not bound, so those are unsupported.
-   */
-  private def checkNamedParameter(namedParameter: NamedParameter) = {
-    if (OptionalReferences.isOptional(namedParameter)) {
-      Some("optional named parameter")
-    } else {
-      None
-    }
-  }
+  private def checkNamedParameter(namedParameter: NamedParameter) = None
 
   private def checkGetStructField(getStructField: GetStructField) = {
     checkExpression(getStructField.child)
@@ -605,8 +585,8 @@ class ResolverGuard(
   }
 
   /**
-   * Optional references in a lambda function body (e.g. `x -> x.b?` or `x -> x + missing?`) are
-   * unsupported: the single-pass analyzer does not resolve them to NULL in lambda functions yet.
+   * Optional references in a lambda function body (e.g. `x -> x + missing?`) are unsupported:
+   * the single-pass analyzer does not resolve them to NULL in lambda functions yet.
    */
   private def checkLambdaFunction(lambdaFunction: LambdaFunction) = {
     if (OptionalReferences.unresolvedOptionalReference(lambdaFunction.function).isDefined) {
@@ -634,7 +614,7 @@ class ResolverGuard(
    * Checks whether the provided attribute is supported. It's unsupported if:
    *  - Any of its name parts is in the [[ResolverGuard.UNSUPPORTED_ATTRIBUTE_NAMES]] list.
    *  - It has the `PLAN_ID_TAG` tag and is not supported by [[checkPlanIdTaggedReference]].
-   *  - It has an optional name part while optional reference resolution is disabled.
+   *  - It is an optional reference while optional reference resolution is disabled.
    */
   private def checkUnresolvedAttribute(unresolvedAttribute: UnresolvedAttribute) = {
     val unsupportedNameOption =
@@ -657,10 +637,10 @@ class ResolverGuard(
 
   /**
    * Checks whether the provided attribute is supported with respect to optional references. It's
-   * unsupported if it has an optional name part while optional reference resolution is disabled.
+   * unsupported if it is an optional reference while optional reference resolution is disabled.
    */
   private def checkOptionalReference(unresolvedAttribute: UnresolvedAttribute) = {
-    if (OptionalReferences.hasOptionalMarker(unresolvedAttribute) &&
+    if (OptionalReferences.isOptional(unresolvedAttribute) &&
         !conf.getConf(
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLE_OPTIONAL_REFERENCE_RESOLUTION
         )) {
@@ -867,20 +847,12 @@ class ResolverGuard(
    * [[SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY]] is true, positional parameters
    * are not bound before analysis, so the child plan will contain [[PosParameter]] nodes and
    * the guard will reject on the expression-level check instead.
-   *
-   * A [[PosParameterizedQuery]] of a statement with optional references is unsupported, because
-   * it must fail with `UNUSED_SQL_PARAMETER_VALUES` when it is given more values than it has
-   * markers, which only the fixed-point [[BindParameters]] rule checks.
    */
   private def checkPosParameterizedQuery(posParameterizedQuery: PosParameterizedQuery) = {
-    if (posParameterizedQuery.hasOptionalReferences) {
-      Some("positional parameters with optional references")
-    } else {
-      checkOperator(posParameterizedQuery.child)
-        .orElse {
-          posParameterizedQuery.args.collectFirst { case CheckExpression(reason) => reason }
-        }
-    }
+    checkOperator(posParameterizedQuery.child)
+      .orElse {
+        posParameterizedQuery.args.collectFirst { case CheckExpression(reason) => reason }
+      }
   }
 
   private def checkBinBy(unresolvedBinBy: UnresolvedBinBy): Option[String] = {
@@ -960,20 +932,11 @@ class ResolverGuard(
     }
   }
 
-  /**
-   * An optional reference through a non-literal IDENTIFIER clause (`IDENTIFIER(expr)?`) is
-   * unsupported: the single-pass analyzer does not keep the name of such a reference that
-   * resolves to NULL yet.
-   */
   private def checkExpressionWithUnresolvedIdentifier(
       expressionWithUnresolvedIdentifier: ExpressionWithUnresolvedIdentifier): Option[String] = {
-    if (OptionalReferences.isOptional(expressionWithUnresolvedIdentifier)) {
-      Some("optional reference through an IDENTIFIER clause")
-    } else {
-      checkExpression(expressionWithUnresolvedIdentifier.identifierExpr).orElse {
-        expressionWithUnresolvedIdentifier.otherExprs.collectFirst {
-          case CheckExpression(reason) => reason
-        }
+    checkExpression(expressionWithUnresolvedIdentifier.identifierExpr).orElse {
+      expressionWithUnresolvedIdentifier.otherExprs.collectFirst {
+        case CheckExpression(reason) => reason
       }
     }
   }

@@ -89,7 +89,8 @@ case class SQLFunction(
     // If the 'query' matches and parses as a SELECT clause of one item with no FROM clause, and
     // this is a scalar function, we skip a level of subquery expression wrapping by using the
     // referenced expression directly.
-    val parsedExpression = exprText.map(parser.parseExpression)
+    val parsedExpression =
+      exprText.map(parser.parseExpressionWithOptionalReferences)
     val parsedQuery = queryText.map(parser.parsePlan)
     (parsedExpression, parsedQuery) match {
       case (None, Some(Project(expr :: Nil, _: OneRowRelation)))

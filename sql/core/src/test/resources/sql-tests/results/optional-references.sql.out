@@ -21,17 +21,6 @@ struct<>
 
 
 -- !query
-CREATE TEMPORARY VIEW orders AS SELECT * FROM VALUES
-  (1, array(named_struct('sku', 'a', 'qty', 5))),
-  (2, array(named_struct('sku', 'b', 'qty', 9)))
-  AS t(id, items)
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
 SELECT id?, name? FROM people
 -- !query schema
 struct<id:int,name:void>
@@ -146,7 +135,7 @@ struct<id:int>
 
 
 -- !query
-SELECT id FROM people GROUP BY id HAVING max(addr.state?) IS NULL ORDER BY id
+SELECT id FROM people GROUP BY id HAVING max(people.missing?) IS NULL ORDER BY id
 -- !query schema
 struct<id:int>
 -- !query output
@@ -155,7 +144,7 @@ struct<id:int>
 
 
 -- !query
-SELECT id FROM people GROUP BY id ORDER BY max(addr.state?), id
+SELECT id FROM people GROUP BY id ORDER BY max(people.missing?), id
 -- !query schema
 struct<id:int>
 -- !query output
@@ -182,9 +171,9 @@ struct<id:int>
 
 
 -- !query
-SELECT a.id, b.missing?, b.addr.state? FROM people a JOIN people b USING (id) ORDER BY a.id
+SELECT a.id, b.missing?, a.missing? FROM people a JOIN people b USING (id) ORDER BY a.id
 -- !query schema
-struct<id:int,missing:void,state:void>
+struct<id:int,missing:void,missing:void>
 -- !query output
 1	NULL	NULL
 2	NULL	NULL
@@ -224,7 +213,7 @@ struct<count(NULL):bigint,max(id):int>
 
 
 -- !query
-SELECT DISTINCT missing?, addr?.city FROM people ORDER BY city
+SELECT DISTINCT missing?, addr.city FROM people ORDER BY city
 -- !query schema
 struct<missing:void,city:string>
 -- !query output
@@ -267,95 +256,29 @@ struct<rank:int>
 
 
 -- !query
-SELECT id, named_struct('city', addr.city) AS addr FROM people ORDER BY addr.zip?
+SELECT id + 10 AS id FROM people ORDER BY id? DESC
 -- !query schema
-struct<id:int,addr:struct<city:string>>
+struct<id:int>
 -- !query output
-2	{"city":"NYC"}
-1	{"city":"SF"}
+12
+11
 
 
 -- !query
-SELECT id, named_struct('city', addr.city) AS addr FROM people ORDER BY addr.state?, id DESC
+SELECT id + 10 AS id FROM people ORDER BY people.id? DESC
 -- !query schema
-struct<id:int,addr:struct<city:string>>
+struct<id:int>
 -- !query output
-2	{"city":"NYC"}
-1	{"city":"SF"}
+12
+11
 
 
 -- !query
-SELECT id, named_struct('city', addr.city) AS addr FROM people ORDER BY addr?.state
+SELECT max(id) AS m FROM people GROUP BY addr HAVING m? > 1
 -- !query schema
-struct<>
+struct<m:int>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`addr`.`state`",
-    "proposal" : "`addr`, `people`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 73,
-    "stopIndex" : 83,
-    "fragment" : "addr?.state"
-  } ]
-}
-
-
--- !query
-SELECT named_struct('city', 'x') AS addr FROM people GROUP BY id ORDER BY addr.zip?
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`addr`.`zip`",
-    "proposal" : "`addr`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 75,
-    "stopIndex" : 83,
-    "fragment" : "addr.zip?"
-  } ]
-}
-
-
--- !query
-SELECT named_struct('state', 'CA') AS addr FROM people GROUP BY addr HAVING addr.state? = 'CA'
--- !query schema
-struct<addr:struct<state:string>>
--- !query output
-{"state":"CA"}
-{"state":"CA"}
-
-
--- !query
-SELECT named_struct('state', 'CA') AS addr FROM people GROUP BY addr
-HAVING addr.country? IS NULL
--- !query schema
-struct<addr:struct<state:string>>
--- !query output
-{"state":"CA"}
-{"state":"CA"}
-
-
--- !query
-SELECT named_struct('state', 'CA') AS addr FROM people GROUP BY id HAVING addr.city? IS NULL
--- !query schema
-struct<addr:struct<state:string>>
--- !query output
-{"state":"CA"}
-{"state":"CA"}
+2
 
 
 -- !query
@@ -453,12 +376,12 @@ NULL	2
 
 
 -- !query
-SELECT id? + 1 AS next_id, addr?.city AS city FROM people
+SELECT id? + 1 AS next_id, addr? AS addr FROM people
 -- !query schema
-struct<next_id:int,city:string>
+struct<next_id:int,addr:struct<city:string,zip:string>>
 -- !query output
-2	SF
-3	NYC
+2	{"city":"SF","zip":"94105"}
+3	{"city":"NYC","zip":"10001"}
 
 
 -- !query
@@ -471,25 +394,25 @@ NULL
 
 
 -- !query
-SELECT people.name?, people.addr.state? FROM people
+SELECT people.name?, people.addr? FROM people
 -- !query schema
-struct<name:void,state:void>
+struct<name:void,addr:struct<city:string,zip:string>>
+-- !query output
+NULL	{"city":"NYC","zip":"10001"}
+NULL	{"city":"SF","zip":"94105"}
+
+
+-- !query
+SELECT people?, p? FROM people AS p
+-- !query schema
+struct<people:void,p:void>
 -- !query output
 NULL	NULL
 NULL	NULL
 
 
 -- !query
-SELECT addr?.city FROM people
--- !query schema
-struct<city:string>
--- !query output
-NYC
-SF
-
-
--- !query
-SELECT addr?.state FROM people
+SELECT addr.state? FROM people
 -- !query schema
 struct<>
 -- !query output
@@ -506,27 +429,55 @@ org.apache.spark.sql.AnalysisException
     "objectName" : "",
     "startIndex" : 8,
     "stopIndex" : 18,
-    "fragment" : "addr?.state"
+    "fragment" : "addr.state?"
   } ]
 }
 
 
 -- !query
-SELECT addr.state? FROM people
+SELECT addr.state FROM people
 -- !query schema
-struct<state:void>
+struct<>
 -- !query output
-NULL
-NULL
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`state`",
+    "fields" : "`city`, `zip`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 17,
+    "fragment" : "addr.state"
+  } ]
+}
 
 
 -- !query
-SELECT ghost?.city FROM people
+SELECT people.addr.state? FROM people
 -- !query schema
-struct<city:void>
+struct<>
 -- !query output
-NULL
-NULL
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`state`",
+    "fields" : "`city`, `zip`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 25,
+    "fragment" : "people.addr.state?"
+  } ]
+}
 
 
 -- !query
@@ -553,15 +504,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT ghost?.city? FROM people
--- !query schema
-struct<city:void>
--- !query output
-NULL
-NULL
-
-
--- !query
 SELECT t.name? FROM people
 -- !query schema
 struct<>
@@ -585,232 +527,99 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT people?, p? FROM people AS p
--- !query schema
-struct<people:void,p:void>
--- !query output
-NULL	NULL
-NULL	NULL
-
-
--- !query
-CREATE TABLE qualified_t (id INT) USING parquet
+SELECT addr?.city FROM people
 -- !query schema
 struct<>
 -- !query output
-
-
-
--- !query
-INSERT INTO qualified_t VALUES (1)
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SELECT qualified_t.missing? AS a, default.qualified_t.missing? AS b,
-  spark_catalog.default.qualified_t.missing? AS c
-FROM qualified_t
--- !query schema
-struct<a:void,b:void,c:void>
--- !query output
-NULL	NULL	NULL
-
-
--- !query
-SELECT other.qualified_t.missing? FROM qualified_t
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.sql.catalyst.parser.ParseException
 {
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
   "messageParameters" : {
-    "objectName" : "`other`.`qualified_t`.`missing`",
-    "proposal" : "`spark_catalog`.`default`.`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 33,
-    "fragment" : "other.qualified_t.missing?"
-  } ]
+    "error" : "'?'",
+    "hint" : ""
+  }
 }
 
 
 -- !query
-SELECT default.id? FROM qualified_t
+SELECT ghost?.city FROM people
 -- !query schema
 struct<>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.sql.catalyst.parser.ParseException
 {
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
   "messageParameters" : {
-    "objectName" : "`default`.`id`",
-    "proposal" : "`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 18,
-    "fragment" : "default.id?"
-  } ]
+    "error" : "'?'",
+    "hint" : ""
+  }
 }
 
 
 -- !query
-SELECT default.missing? FROM qualified_t
+SELECT missing?[0] FROM people
 -- !query schema
 struct<>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.sql.catalyst.parser.ParseException
 {
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
   "messageParameters" : {
-    "objectName" : "`default`.`missing`",
-    "proposal" : "`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 23,
-    "fragment" : "default.missing?"
-  } ]
+    "error" : "'?'",
+    "hint" : ""
+  }
 }
 
 
 -- !query
-SELECT spark_catalog.default.id? FROM qualified_t
+SELECT missing?['key'] FROM people
 -- !query schema
 struct<>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.sql.catalyst.parser.ParseException
 {
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
   "messageParameters" : {
-    "objectName" : "`spark_catalog`.`default`.`id`",
-    "proposal" : "`spark_catalog`.`default`.`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 32,
-    "fragment" : "spark_catalog.default.id?"
-  } ]
+    "error" : "'?'",
+    "hint" : ""
+  }
 }
 
 
 -- !query
-SELECT spark_catalog.qualified_t?.id FROM qualified_t
+SELECT missing?:a FROM people
 -- !query schema
 struct<>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.sql.catalyst.parser.ParseException
 {
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
   "messageParameters" : {
-    "objectName" : "`spark_catalog`.`qualified_t`.`id`",
-    "proposal" : "`spark_catalog`.`default`.`qualified_t`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 36,
-    "fragment" : "spark_catalog.qualified_t?.id"
-  } ]
+    "error" : "'?'",
+    "hint" : ""
+  }
 }
 
 
 -- !query
-DROP TABLE qualified_t
+SELECT array(named_struct('a', 1))[0].b?
 -- !query schema
 struct<>
 -- !query output
-
-
-
--- !query
-SELECT info.addr.zip? FROM orgs
--- !query schema
-struct<zip:string>
--- !query output
-94105
-
-
--- !query
-SELECT info.addr.geo? FROM orgs
--- !query schema
-struct<geo:void>
--- !query output
-NULL
-
-
--- !query
-SELECT info.loc?.city FROM orgs
--- !query schema
-struct<city:void>
--- !query output
-NULL
-
-
--- !query
-SELECT info.loc.city? FROM orgs
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
+org.apache.spark.sql.catalyst.parser.ParseException
 {
-  "errorClass" : "FIELD_NOT_FOUND",
-  "sqlState" : "42704",
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
   "messageParameters" : {
-    "fieldName" : "`loc`",
-    "fields" : "`addr`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 21,
-    "fragment" : "info.loc.city?"
-  } ]
+    "error" : "'?'",
+    "hint" : ""
+  }
 }
-
-
--- !query
-SELECT info?.addr.zip FROM orgs
--- !query schema
-struct<zip:string>
--- !query output
-94105
-
-
--- !query
-SELECT a?.b?.c? FROM orgs
--- !query schema
-struct<c:void>
--- !query output
-NULL
-
-
--- !query
-SELECT missing?.a.b, info.addr.geo?.x FROM orgs
--- !query schema
-struct<b:void,x:void>
--- !query output
-NULL	NULL
 
 
 -- !query
@@ -1059,12 +868,12 @@ struct<a:int,b:int,c:void>
 
 
 -- !query
-SELECT named_struct('x', 1) AS s, s.x?, s.y? FROM people
+SELECT named_struct('x', 1) AS s, s.x? FROM people
 -- !query schema
-struct<s:struct<x:int>,x:int,y:void>
+struct<s:struct<x:int>,x:int>
 -- !query output
-{"x":1}	1	NULL
-{"x":1}	1	NULL
+{"x":1}	1
+{"x":1}	1
 
 
 -- !query
@@ -1150,29 +959,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT addr.state?, upper(state) AS s FROM people
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`state`",
-    "proposal" : "`id`, `addr`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 27,
-    "stopIndex" : 31,
-    "fragment" : "state"
-  } ]
-}
-
-
--- !query
 SELECT missing?, count(*) AS c FROM people GROUP BY missing
 -- !query schema
 struct<>
@@ -1191,29 +977,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "startIndex" : 53,
     "stopIndex" : 59,
     "fragment" : "missing"
-  } ]
-}
-
-
--- !query
-SELECT addr.state?, count(*) AS c FROM people GROUP BY state
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`state`",
-    "proposal" : "`id`, `addr`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 56,
-    "stopIndex" : 60,
-    "fragment" : "state"
   } ]
 }
 
@@ -1261,15 +1024,6 @@ NULL	2
 
 
 -- !query
-SELECT named_struct('state', 'CA') AS addr, addr.state? FROM people
--- !query schema
-struct<addr:struct<state:string>,state:void>
--- !query output
-{"state":"CA"}	NULL
-{"state":"CA"}	NULL
-
-
--- !query
 DECLARE OR REPLACE VARIABLE known INT DEFAULT 7
 -- !query schema
 struct<>
@@ -1302,11 +1056,34 @@ struct<>
 
 
 -- !query
-SELECT known_struct.a?, known_struct.b?
+SELECT known_struct.a?
 -- !query schema
-struct<a:int,b:void>
+struct<a:int>
 -- !query output
-1	NULL
+1
+
+
+-- !query
+SELECT known_struct.b?
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`b`",
+    "fields" : "`a`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 22,
+    "fragment" : "known_struct.b?"
+  } ]
+}
 
 
 -- !query
@@ -1408,11 +1185,11 @@ struct<known:int,unknown:void,unknown:void>
 
 
 -- !query
-RESET spark.sql.caseSensitive
+SET spark.sql.caseSensitive=false
 -- !query schema
-struct<>
+struct<key:string,value:string>
 -- !query output
-
+spark.sql.caseSensitive	false
 
 
 -- !query
@@ -1435,70 +1212,6 @@ org.apache.spark.sql.AnalysisException
     "stopIndex" : 21,
     "fragment" : "known_struct.b"
   } ]
-}
-
-
--- !query
-SELECT known_struct.b?, b + 1
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`b`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 25,
-    "stopIndex" : 25,
-    "fragment" : "b"
-  } ]
-}
-
-
--- !query
-CREATE TEMPORARY VIEW known_struct_v AS SELECT known_struct.b? AS b
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SELECT * FROM known_struct_v
--- !query schema
-struct<b:void>
--- !query output
-NULL
-
-
--- !query
-DROP VIEW known_struct_v
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-CREATE VIEW known_struct_pv AS SELECT known_struct.b? AS b
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "INVALID_TEMP_OBJ_REFERENCE",
-  "sqlState" : "42K0F",
-  "messageParameters" : {
-    "obj" : "VIEW",
-    "objName" : "`spark_catalog`.`default`.`known_struct_pv`",
-    "tempObj" : "VARIABLE",
-    "tempObjName" : "`known_struct`"
-  }
 }
 
 
@@ -1589,34 +1302,6 @@ struct<known:int>
 
 
 -- !query
-EXECUTE IMMEDIATE 'SET VAR known = :p?' USING 5 AS p
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SELECT known
--- !query schema
-struct<known:int>
--- !query output
-5
-
-
--- !query
-EXECUTE IMMEDIATE 'SET VAR known = coalesce(unknown?, :p?, ?)' USING 7
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "INVALID_QUERY_MIXED_QUERY_PARAMETERS",
-  "sqlState" : "42613"
-}
-
-
--- !query
 EXECUTE IMMEDIATE 'SET VAR known = coalesce(unknown?, ?)' USING 7
 -- !query schema
 struct<>
@@ -1672,14 +1357,14 @@ BEGIN
   lbl: BEGIN
     DECLARE x INT DEFAULT 1;
     FOR r AS SELECT id, addr FROM people WHERE id = 1 DO
-      SELECT lbl.x?, lbl.y?, r.id?, r.addr.city?, r.missing?, r.addr.state?;
+      SELECT lbl.x?, lbl.y?, r.id?, r.addr.city?, r.missing?;
     END FOR;
   END;
 END
 -- !query schema
-struct<x:int,y:void,id:int,city:string,missing:void,state:void>
+struct<x:int,y:void,id:int,city:string,missing:void>
 -- !query output
-1	NULL	1	SF	NULL	NULL
+1	NULL	1	SF	NULL
 
 
 -- !query
@@ -1707,21 +1392,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "fragment" : "other.x?"
   } ]
 }
-
-
--- !query
-BEGIN
-  lbl: BEGIN
-    DECLARE x INT DEFAULT 1;
-    FOR r AS SELECT id, addr FROM people WHERE id = 1 DO
-      SELECT lbl.missing?.f, LBL.y?, r.missing?.city, r.addr.state?.code;
-    END FOR;
-  END;
-END
--- !query schema
-struct<f:void,y:void,city:void,code:void>
--- !query output
-NULL	NULL	NULL	NULL
 
 
 -- !query
@@ -1756,29 +1426,7 @@ struct<y:int,m:void>
 
 
 -- !query
-DROP VIEW lbl_v
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-BEGIN
-  lbl: BEGIN
-    DECLARE s STRUCT<a: INT> DEFAULT named_struct('a', 1);
-    CREATE TEMPORARY VIEW lbl_v AS SELECT lbl.s.missing? AS m;
-    SELECT * FROM lbl_v;
-  END;
-END
--- !query schema
-struct<m:void>
--- !query output
-NULL
-
-
--- !query
-DROP VIEW lbl_v
+DROP VIEW IF EXISTS lbl_v
 -- !query schema
 struct<>
 -- !query output
@@ -2033,7 +1681,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-DROP VIEW lbl_v
+DROP VIEW IF EXISTS lbl_v
 -- !query schema
 struct<>
 -- !query output
@@ -2086,23 +1734,13 @@ struct<id:int,m:int>
 
 
 -- !query
-SELECT id, (SELECT max(i.id) FROM people i WHERE i.id = o.id AND o.addr.state? IS NULL) AS m
+SELECT id, (SELECT max(i.id) FROM people i WHERE i.id = o.id AND missing? IS NULL) AS m
 FROM people o ORDER BY id
 -- !query schema
 struct<id:int,m:int>
 -- !query output
 1	1
 2	2
-
-
--- !query
-SELECT id, (SELECT max(o.addr.state?) FROM people i WHERE i.id = o.id) AS m FROM people o
-ORDER BY id
--- !query schema
-struct<id:int,m:void>
--- !query output
-1	NULL
-2	NULL
 
 
 -- !query
@@ -2118,17 +1756,6 @@ struct<id:int>
 -- !query
 SELECT id FROM people GROUP BY id
 HAVING (SELECT max(i.id) FROM people i WHERE i.id = people.id AND people.ghost? IS NULL) > 0
-ORDER BY id
--- !query schema
-struct<id:int>
--- !query output
-1
-2
-
-
--- !query
-SELECT id FROM people GROUP BY id
-HAVING (SELECT max(i.id) FROM people i WHERE i.id = people.id AND people.addr.state? IS NULL) > 0
 ORDER BY id
 -- !query schema
 struct<id:int>
@@ -2200,16 +1827,6 @@ struct<id:int,m:int>
 
 
 -- !query
-SELECT id, (SELECT addr.zip? FROM (SELECT named_struct('city', 'x') AS addr)) AS zip FROM people
-ORDER BY id
--- !query schema
-struct<id:int,zip:void>
--- !query output
-1	NULL
-2	NULL
-
-
--- !query
 SELECT explode(array(1, 2)) AS e, (SELECT max(id) FROM people WHERE id = e?) AS m
 -- !query schema
 struct<e:int,m:int>
@@ -2219,12 +1836,45 @@ struct<e:int,m:int>
 
 
 -- !query
-SELECT transform(array(named_struct('a', 1)), x -> x.a?) AS a,
-  transform(array(named_struct('a', 1)), x -> x.b?) AS b
+CREATE TEMPORARY VIEW optional_v AS SELECT id, deleted_at? AS d FROM people
 -- !query schema
-struct<a:array<int>,b:array<void>>
+struct<>
 -- !query output
-[1]	[null]
+
+
+
+-- !query
+SELECT t.id FROM VALUES (1, 5) AS t(id, deleted_at)
+WHERE EXISTS (SELECT 1 FROM optional_v v WHERE v.id = t.id AND v.d IS NULL)
+-- !query schema
+struct<id:int>
+-- !query output
+1
+
+
+-- !query
+SELECT t.id, (SELECT max(v.d) FROM optional_v v WHERE v.id = t.id) AS d
+FROM VALUES (1, 5) AS t(id, deleted_at)
+-- !query schema
+struct<id:int,d:void>
+-- !query output
+1	NULL
+
+
+-- !query
+DROP VIEW optional_v
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT transform(array(named_struct('a', 1)), x -> x.a?) AS a
+-- !query schema
+struct<a:array<int>>
+-- !query output
+[1]
 
 
 -- !query
@@ -2244,156 +1894,7 @@ struct<f:array<int>>
 
 
 -- !query
-SELECT transform(array(NULL), x -> x?.a) AS t
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "INVALID_EXTRACT_BASE_FIELD_TYPE",
-  "sqlState" : "42000",
-  "messageParameters" : {
-    "base" : "\"namedlambdavariable()\"",
-    "other" : "\"VOID\""
-  }
-}
-
-
--- !query
-SELECT array(named_struct('a', 1))[0].a?, array(named_struct('a', 1))[0].b?
--- !query schema
-struct<array(named_struct(a, 1))[0].a:int,array(named_struct(a, 1))[0].b:void>
--- !query output
-1	NULL
-
-
--- !query
-SELECT missing?[0], missing?['key'] FROM people LIMIT 1
--- !query schema
-struct<NULL[0]:void,NULL[key]:void>
--- !query output
-NULL	NULL
-
-
--- !query
-SELECT id, items[0].qty?, items[0].price? FROM orders ORDER BY items[0].qty? DESC
--- !query schema
-struct<id:int,items[0].qty:int,items[0].price:void>
--- !query output
-2	9	NULL
-1	5	NULL
-
-
--- !query
-SELECT id FROM orders ORDER BY items[0].price?, id DESC
--- !query schema
-struct<id:int>
--- !query output
-2
-1
-
-
--- !query
-SELECT id FROM orders ORDER BY items?[0].price, id DESC
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`items`",
-    "proposal" : "`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 32,
-    "stopIndex" : 37,
-    "fragment" : "items?"
-  } ]
-}
-
-
--- !query
-SELECT coalesce(items[0].price?, 0), map('k', named_struct('a', 1))['k'].b? IS NULL
-FROM orders
--- !query schema
-struct<coalesce(NULL, 0):int,(NULL IS NULL):boolean>
--- !query output
-0	true
-0	true
-
-
--- !query
-SELECT CAST(v?:a AS STRING) AS a, CAST(missing?:a AS STRING) AS b, missing?:a::INT AS i
-FROM VALUES (parse_json('{"a": 1}')) AS t(v)
--- !query schema
-struct<a:string,b:string,i:int>
--- !query output
-1	NULL	NULL
-
-
--- !query
-SELECT NULL:a
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "COLUMN_IS_NOT_VARIANT_TYPE",
-  "sqlState" : "42K09"
-}
-
-
--- !query
-SELECT CAST(arr?[0]:a AS STRING) AS a, CAST(missing?['k'].f:a AS STRING) AS b
-FROM VALUES (1) AS t(id)
--- !query schema
-struct<a:string,b:string>
--- !query output
-NULL	NULL
-
-
--- !query
-SELECT IDENTIFIER('id')?, IDENTIFIER('name')? FROM people
--- !query schema
-struct<id:int,name:void>
--- !query output
-1	NULL
-2	NULL
-
-
--- !query
-SELECT IDENTIFIER('people.name')? FROM people
--- !query schema
-struct<name:void>
--- !query output
-NULL
-NULL
-
-
--- !query
-SELECT IDENTIFIER('i' || 'd')?, IDENTIFIER('na' || 'me')? FROM people
--- !query schema
-struct<id:int,name:void>
--- !query output
-1	NULL
-2	NULL
-
-
--- !query
-SELECT IDENTIFIER('ghost')?.city, addr.IDENTIFIER('state')? FROM people
--- !query schema
-struct<city:void,state:void>
--- !query output
-NULL	NULL
-NULL	NULL
-
-
--- !query
-SELECT addr.IDENTIFIER('sta' || 'te')? FROM people
+SELECT IDENTIFIER('id')? FROM people
 -- !query schema
 struct<>
 -- !query output
@@ -2406,31 +1907,6 @@ org.apache.spark.sql.catalyst.parser.ParseException
     "hint" : ""
   }
 }
-
-
--- !query
-DECLARE OR REPLACE VARIABLE column_name STRING DEFAULT 'name'
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SELECT IDENTIFIER(column_name)? FROM people
--- !query schema
-struct<name:void>
--- !query output
-NULL
-NULL
-
-
--- !query
-DROP TEMPORARY VARIABLE column_name
--- !query schema
-struct<>
--- !query output
-
 
 
 -- !query
@@ -2501,6 +1977,14 @@ struct<id:int,x:int,y:int>
 
 
 -- !query
+SELECT p.id, f.x, f.y FROM VALUES (1, 5) AS p(id, b), LATERAL optional_table_fn(p.id) f
+-- !query schema
+struct<id:int,x:int,y:int>
+-- !query output
+1	1	10
+
+
+-- !query
 DECLARE OR REPLACE VARIABLE fn_variable INT DEFAULT 100
 -- !query schema
 struct<>
@@ -2517,19 +2001,11 @@ struct<>
 
 
 -- !query
-SELECT (SELECT variable_fn()) AS r FROM VALUES (5) AS t(fn_variable)
+SELECT variable_fn() AS r FROM VALUES (5) AS t(fn_variable)
 -- !query schema
 struct<r:int>
 -- !query output
 100
-
-
--- !query
-SET spark.sql.legacy.sqlFunctionBodyResolvesOuterReferences=true
--- !query schema
-struct<key:string,value:string>
--- !query output
-spark.sql.legacy.sqlFunctionBodyResolvesOuterReferences	true
 
 
 -- !query
@@ -2538,22 +2014,6 @@ SELECT (SELECT variable_fn()) AS r FROM VALUES (5) AS t(fn_variable)
 struct<r:int>
 -- !query output
 5
-
-
--- !query
-SELECT (SELECT optional_fn(1)) AS r FROM VALUES (5) AS t(b)
--- !query schema
-struct<r:int>
--- !query output
-6
-
-
--- !query
-RESET spark.sql.legacy.sqlFunctionBodyResolvesOuterReferences
--- !query schema
-struct<>
--- !query output
-
 
 
 -- !query
@@ -2606,6 +2066,24 @@ struct<id:int,missing:void>
 
 
 -- !query
+FROM people |> EXTEND missing?, id?
+-- !query schema
+struct<id:int,addr:struct<city:string,zip:string>,missing:void,id:int>
+-- !query output
+1	{"city":"SF","zip":"94105"}	NULL	1
+2	{"city":"NYC","zip":"10001"}	NULL	2
+
+
+-- !query
+FROM people |> AGGREGATE count(*) AS c GROUP BY missing?, id?
+-- !query schema
+struct<missing:void,id:int,c:bigint>
+-- !query output
+NULL	1	1
+NULL	2	1
+
+
+-- !query
 FROM people |> WHERE missing? IS NULL |> EXTEND missing? AS m |> AGGREGATE count(m) AS cnt
 -- !query schema
 struct<cnt:bigint>
@@ -2649,29 +2127,15 @@ struct<id:int,10:int>
 
 
 -- !query
-EXECUTE IMMEDIATE 'SELECT :x?, :y?' USING 1 AS x
+EXECUTE IMMEDIATE 'SELECT :x?' USING 1 AS x
 -- !query schema
-struct<1:int,NULL:void>
+struct<>
 -- !query output
-1	NULL
-
-
--- !query
-EXECUTE IMMEDIATE 'SELECT id FROM people WHERE :city? IS NULL OR addr.city = :city? ORDER BY id'
--- !query schema
-struct<id:int>
--- !query output
-1
-2
-
-
--- !query
-EXECUTE IMMEDIATE 'SELECT id FROM people WHERE :city? IS NULL OR addr.city = :city? ORDER BY id'
-  USING 'SF' AS city
--- !query schema
-struct<id:int>
--- !query output
-1
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_QUERY_MIXED_QUERY_PARAMETERS",
+  "sqlState" : "42613"
+}
 
 
 -- !query
@@ -2687,45 +2151,7 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
-EXECUTE IMMEDIATE 'SELECT :x?::INT' USING '5' AS x
--- !query schema
-struct<CAST(5 AS INT):int>
--- !query output
-5
-
-
--- !query
-EXECUTE IMMEDIATE 'SELECT :x?AS v, :y?IS NULL AS w' USING 5 AS x
--- !query schema
-struct<v:int,w:boolean>
--- !query output
-5	true
-
-
--- !query
-EXECUTE IMMEDIATE 'SELECT :y?, :y'
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNBOUND_SQL_PARAMETER",
-  "sqlState" : "42P02",
-  "messageParameters" : {
-    "name" : "y"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 13,
-    "stopIndex" : 14,
-    "fragment" : ":y"
-  } ]
-}
-
-
--- !query
-EXECUTE IMMEDIATE 'SELECT :x?, ?' USING 1
+SELECT :x?
 -- !query schema
 struct<>
 -- !query output
@@ -2734,14 +2160,6 @@ org.apache.spark.sql.AnalysisException
   "errorClass" : "INVALID_QUERY_MIXED_QUERY_PARAMETERS",
   "sqlState" : "42613"
 }
-
-
--- !query
-SELECT :x?
--- !query schema
-struct<NULL:void>
--- !query output
-NULL
 
 
 -- !query
@@ -2859,7 +2277,7 @@ struct<id:int>
 
 
 -- !query
-EXECUTE IMMEDIATE 'SELECT CASE? WHEN ''x'' THEN? ELSE? END' USING 'x', 'a', 'b'
+EXECUTE IMMEDIATE 'SELECT CASE? WHEN \'x\' THEN? ELSE? END' USING 'x', 'a', 'b'
 -- !query schema
 struct<CASE WHEN (x = x) THEN a ELSE b END:string>
 -- !query output
@@ -2943,15 +2361,15 @@ struct<c:bigint>
 
 
 -- !query
-RESET spark.sql.legacy.parameterSubstitution.constantsOnly
+SET spark.sql.legacy.parameterSubstitution.constantsOnly=false
 -- !query schema
-struct<>
+struct<key:string,value:string>
 -- !query output
-
+spark.sql.legacy.parameterSubstitution.constantsOnly	false
 
 
 -- !query
-SELECT `distinct`?, `select`?, addr.from? FROM people
+SELECT `distinct`?, `select`?, people.from? FROM people
 -- !query schema
 struct<distinct:void,select:void,from:void>
 -- !query output
@@ -2996,49 +2414,19 @@ NULL	5	6
 -- !query
 EXECUTE IMMEDIATE 'SELECT missing? FROM people' USING 5
 -- !query schema
-struct<>
+struct<missing:void>
 -- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNUSED_SQL_PARAMETER_VALUES",
-  "sqlState" : "07001",
-  "messageParameters" : {
-    "numMarkers" : "0",
-    "numValues" : "1"
-  }
-}
+NULL
+NULL
 
 
 -- !query
 EXECUTE IMMEDIATE 'SELECT p.missing?, ? AS g FROM people p' USING 1, 2
 -- !query schema
-struct<>
+struct<missing:void,g:int>
 -- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNUSED_SQL_PARAMETER_VALUES",
-  "sqlState" : "07001",
-  "messageParameters" : {
-    "numMarkers" : "1",
-    "numValues" : "2"
-  }
-}
-
-
--- !query
-EXECUTE IMMEDIATE "SELECT IDENTIFIER('miss' || 'ing')?, ? AS g FROM people" USING 1, 2
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNUSED_SQL_PARAMETER_VALUES",
-  "sqlState" : "07001",
-  "messageParameters" : {
-    "numMarkers" : "1",
-    "numValues" : "2"
-  }
-}
+NULL	1
+NULL	1
 
 
 -- !query
@@ -3060,17 +2448,10 @@ struct<id:int>
 -- !query
 EXECUTE IMMEDIATE 'SELECT missing?, ? AS g FROM people' USING 5 AS a, 6 AS b
 -- !query schema
-struct<>
+struct<missing:void,g:int>
 -- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNUSED_SQL_PARAMETER_VALUES",
-  "sqlState" : "07001",
-  "messageParameters" : {
-    "numMarkers" : "1",
-    "numValues" : "2"
-  }
-}
+NULL	5
+NULL	5
 
 
 -- !query
@@ -3514,50 +2895,6 @@ org.apache.spark.sql.catalyst.parser.ParseException
 
 
 -- !query
-EXECUTE IMMEDIATE 'UPDATE target SET id = :v? WHERE id = 1' USING 1 AS v
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.parser.ParseException
-{
-  "errorClass" : "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
-  "sqlState" : "0A000",
-  "messageParameters" : {
-    "context" : "UPDATE"
-  },
-  "queryContext" : [ {
-    "objectType" : "EXECUTE IMMEDIATE",
-    "objectName" : "",
-    "startIndex" : 24,
-    "stopIndex" : 26,
-    "fragment" : ":v?"
-  } ]
-}
-
-
--- !query
-EXECUTE IMMEDIATE 'DELETE FROM target WHERE id = :v?'
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.parser.ParseException
-{
-  "errorClass" : "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
-  "sqlState" : "0A000",
-  "messageParameters" : {
-    "context" : "DELETE"
-  },
-  "queryContext" : [ {
-    "objectType" : "EXECUTE IMMEDIATE",
-    "objectName" : "",
-    "startIndex" : 31,
-    "stopIndex" : 33,
-    "fragment" : ":v?"
-  } ]
-}
-
-
--- !query
 DELETE FROM target WHERE missing? IS NULL
 -- !query schema
 struct<>
@@ -3709,50 +3046,6 @@ org.apache.spark.sql.catalyst.parser.ParseException
     "startIndex" : 34,
     "stopIndex" : 41,
     "fragment" : "missing?"
-  } ]
-}
-
-
--- !query
-EXECUTE IMMEDIATE 'TRUNCATE TABLE target PARTITION (id = :p?)'
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.parser.ParseException
-{
-  "errorClass" : "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_PARTITION_SPEC",
-  "sqlState" : "0A000",
-  "messageParameters" : {
-    "context" : "PARTITION"
-  },
-  "queryContext" : [ {
-    "objectType" : "EXECUTE IMMEDIATE",
-    "objectName" : "",
-    "startIndex" : 39,
-    "stopIndex" : 41,
-    "fragment" : ":p?"
-  } ]
-}
-
-
--- !query
-EXECUTE IMMEDIATE 'INSERT INTO target PARTITION (id = :p?) SELECT NULL' USING 1 AS p
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.parser.ParseException
-{
-  "errorClass" : "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_PARTITION_SPEC",
-  "sqlState" : "0A000",
-  "messageParameters" : {
-    "context" : "PARTITION"
-  },
-  "queryContext" : [ {
-    "objectType" : "EXECUTE IMMEDIATE",
-    "objectName" : "",
-    "startIndex" : 36,
-    "stopIndex" : 38,
-    "fragment" : ":p?"
   } ]
 }
 
@@ -4026,23 +3319,6 @@ org.apache.spark.sql.catalyst.parser.ParseException
 
 
 -- !query
-CREATE TEMPORARY FUNCTION captured_fn() RETURNS INT RETURN coalesce(missing?, 10)
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-CREATE TEMPORARY FUNCTION captured_table_fn() RETURNS TABLE (x INT)
-  RETURN SELECT coalesce(missing?, 10)
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
 SET spark.sql.optionalReferences.enabled=false
 -- !query schema
 struct<key:string,value:string>
@@ -4128,137 +3404,3 @@ EXECUTE IMMEDIATE 'SELECT id FROM people WHERE id IN (SELECT ?) ORDER BY id' USI
 struct<id:int>
 -- !query output
 2
-
-
--- !query
-SELECT * FROM people_v ORDER BY id
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.parser.ParseException
-{
-  "errorClass" : "PARSE_SYNTAX_ERROR",
-  "sqlState" : "42601",
-  "messageParameters" : {
-    "error" : "'?'",
-    "hint" : ""
-  },
-  "queryContext" : [ {
-    "objectType" : "VIEW",
-    "objectName" : "people_v",
-    "startIndex" : 15,
-    "stopIndex" : 22,
-    "fragment" : "people_v"
-  } ]
-}
-
-
--- !query
-SELECT captured_fn()
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "PARSE_SYNTAX_ERROR",
-  "sqlState" : "42601",
-  "messageParameters" : {
-    "error" : "'?'",
-    "hint" : ""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 20,
-    "fragment" : "captured_fn()"
-  } ]
-}
-
-
--- !query
-SELECT * FROM captured_table_fn()
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.parser.ParseException
-{
-  "errorClass" : "PARSE_SYNTAX_ERROR",
-  "sqlState" : "42601",
-  "messageParameters" : {
-    "error" : "'?'",
-    "hint" : ""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 15,
-    "stopIndex" : 33,
-    "fragment" : "captured_table_fn()"
-  } ]
-}
-
-
--- !query
-RESET spark.sql.optionalReferences.enabled
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-SELECT id? FROM people
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.parser.ParseException
-{
-  "errorClass" : "PARSE_SYNTAX_ERROR",
-  "sqlState" : "42601",
-  "messageParameters" : {
-    "error" : "'?'",
-    "hint" : ""
-  }
-}
-
-
--- !query
-SELECT * FROM people_v ORDER BY id
--- !query schema
-struct<id:int,addr:struct<city:string,zip:string>,deleted_at:void>
--- !query output
-1	{"city":"SF","zip":"94105"}	NULL
-2	{"city":"NYC","zip":"10001"}	NULL
-
-
--- !query
-SELECT captured_fn()
--- !query schema
-struct<captured_fn():int>
--- !query output
-10
-
-
--- !query
-SELECT * FROM captured_table_fn()
--- !query schema
-struct<x:int>
--- !query output
-10
-
-
--- !query
-DROP TEMPORARY FUNCTION captured_fn
--- !query schema
-struct<>
--- !query output
-
-
-
--- !query
-DROP TEMPORARY FUNCTION captured_table_fn
--- !query schema
-struct<>
--- !query output
-

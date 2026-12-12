@@ -36,7 +36,7 @@ object MetricViewPlanner {
       sqlParser: ParserInterface): (MetricViewPlaceholder, MetricView) = {
     val (metricView, dataModelPlan) = parseYAML(yaml, sqlParser)
     val inputColumns = buildInputColumns(metricView, sqlParser)
-    rejectOptionalReferences(dataModelPlan, inputColumns)
+    rejectOptionalReferences(dataModelPlan)
     val placeholder = MetricViewPlaceholder(
       metadata,
       inputColumns,
@@ -48,26 +48,17 @@ object MetricViewPlanner {
   }
 
   /**
-   * Rejects the optional references (`x?`) of a metric view definition. Unlike the query of a
+   * Rejects the optional references (`x?`) of the SQL source of a metric view; its expressions
+   * are parsed without them, with `parseExpression`. Unlike the query of a
    * view, which is analyzed on its own, the definition is resolved as a part of each query that
-   * reads the metric view. A `?` that matched nothing when the metric view was created could then
-   * resolve against the session of a reader, e.g. to one of its variables, and would count as an
-   * optional reference of the reading query, e.g. in the source of a DataFrame MERGE.
+   * reads the metric view, so a `?` that matched nothing when the metric view was created could
+   * resolve against the session of a reader, e.g. to one of its variables.
    */
-  private def rejectOptionalReferences(
-      dataModelPlan: LogicalPlan,
-      inputColumns: Seq[InputColumn]): Unit = {
-    OptionalReferences
-      .unresolvedOptionalReference(dataModelPlan)
-      .orElse {
-        inputColumns.iterator
-          .flatMap(column => OptionalReferences.unresolvedOptionalReference(column.expr))
-          .nextOption()
-      }
-      .foreach { reference =>
-        throw QueryCompilationErrors.optionalReferenceInDdlNotSupportedError(
-          "METRIC VIEW", reference.origin)
-      }
+  private def rejectOptionalReferences(dataModelPlan: LogicalPlan): Unit = {
+    OptionalReferences.unresolvedOptionalReference(dataModelPlan).foreach { reference =>
+      throw QueryCompilationErrors.optionalReferenceInDdlNotSupportedError(
+        "METRIC VIEW", reference.origin)
+    }
   }
 
   def planRead(

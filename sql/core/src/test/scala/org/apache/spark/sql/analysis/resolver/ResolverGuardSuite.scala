@@ -948,22 +948,11 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase with SqlScriptingTestUti
           checkResolverGuard(
             plan = PosParameterizedQuery(
               spark.sessionState.sqlParser.parsePlan(query),
-              Seq(Literal(1)),
-              hasOptionalReferences = false
+              Seq(Literal(1))
             ),
             unsupportedReason = None
           )
         }
-      // Only the fixed-point Analyzer checks for unused values of a statement with optional
-      // references.
-      checkResolverGuard(
-        plan = PosParameterizedQuery(
-          spark.sessionState.sqlParser.parsePlan("SELECT 1"),
-          Seq(Literal(1)),
-          hasOptionalReferences = true
-        ),
-        unsupportedReason = Some("positional parameters with optional references")
-      )
     }
   }
 
@@ -1040,7 +1029,8 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase with SqlScriptingTestUti
     }
   }
 
-  gridTest("Optional references")(Seq(true, false)) { enabled =>
+  gridTest("Optional references are admitted only while their single-pass resolution is enabled")(
+      Seq(true, false)) { enabled =>
     val expectedReason = if (enabled) None else Some("optional reference")
     withSQLConf(
       SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
@@ -1048,54 +1038,18 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase with SqlScriptingTestUti
       enabled.toString
     ) {
       checkResolverGuard("SELECT col1?, col2? FROM VALUES (1)", expectedReason)
-      checkResolverGuard(
-        "SELECT col1.a?, col1.b? FROM VALUES (named_struct('a', 1))",
-        expectedReason
-      )
-    }
-  }
-
-  test("Optional field extractions are unsupported") {
-    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
-      checkResolverGuard(
-        "SELECT named_struct('a', 1).b?",
-        unsupportedReason = Some("optional field extraction")
-      )
-      checkResolverGuard(
-        "SELECT col1 FROM VALUES (array(named_struct('a', 1))) ORDER BY col1[0].b?",
-        unsupportedReason = Some("optional field extraction")
-      )
-    }
-  }
-
-  test("Optional named parameters are unsupported") {
-    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
-      checkResolverGuard("SELECT :param?", unsupportedReason = Some("optional named parameter"))
+      checkResolverGuard("SELECT t.col1?, t.col2? FROM VALUES (1) AS t(col1)", expectedReason)
     }
   }
 
   test("Optional references in lambda functions are unsupported") {
     withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
       checkResolverGuard(
-        "SELECT transform(array(named_struct('a', 1)), x -> x.b?)",
-        unsupportedReason = Some("optional reference in a lambda function")
-      )
-      checkResolverGuard(
         "SELECT transform(array(1, 2), x -> x + missing?) FROM VALUES (1)",
         unsupportedReason = Some("optional reference in a lambda function")
       )
     }
   }
-
-  test("Optional references through a non-literal IDENTIFIER clause are unsupported") {
-    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
-      checkResolverGuardOnly(
-        "SELECT IDENTIFIER('co' || 'l1')? FROM VALUES (1)",
-        unsupportedReason = Some("optional reference through an IDENTIFIER clause")
-      )
-    }
-  }
-
 }
 
 trait ResolverGuardSuiteBase extends SharedSparkSession {

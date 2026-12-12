@@ -4772,7 +4772,11 @@ class AstBuilder extends DataTypeAstBuilder
    * it can be [[UnresolvedExtractValue]].
    */
   override def visitDereference(ctx: DereferenceContext): Expression = withOrigin(ctx) {
-    val optionalMarker = ctx.optionalMarker
+    // Only the last part of a name can be optional, and a field of an optional reference cannot
+    // be extracted, see `OptionalReferences`.
+    if (!isCheckedForOptionalMarkers(ctx)) {
+      rejectOptionalMarker(ctx.base, Some(ctx))
+    }
     // Use getIdentifierText to handle both regular identifiers and IDENTIFIER('literal')
     val attr = getIdentifierText(ctx.fieldName)
     expression(ctx.base) match {
@@ -4782,24 +4786,16 @@ class AstBuilder extends DataTypeAstBuilder
           case escapedIdentifier(columnNameRegex)
             if conf.supportQuotedRegexColumnName &&
               isRegex(columnNameRegex) && canApplyRegex(ctx) =>
-            firstOptionalMarker(ctx).foreach { marker =>
-              throw QueryParsingErrors.unexpectedOptionalReferenceMarkerError(ctx, marker)
-            }
+            rejectOptionalMarker(ctx)
             UnresolvedRegex(columnNameRegex, Some(unresolved_attr.name),
               conf.caseSensitiveAnalysis)
           case _ =>
-            val dereference = UnresolvedAttribute(nameParts :+ attr)
-            OptionalReferences.markNamePartsOptional(
-              dereference, OptionalReferences.optionalNamePartIndices(unresolved_attr))
-            withOptionalNamePart(dereference, nameParts.length, optionalMarker, ctx)
+            withOptionalMarker(UnresolvedAttribute(nameParts :+ attr), ctx.optionalMarker, ctx)
         }
       case e =>
-        val extractValue = UnresolvedExtractValue(e, Literal(attr))
-        if (optionalMarker != null) {
-          OptionalReferenceValidation.validate(ctx)
-          OptionalReferences.markOptional(extractValue)
-        }
-        extractValue
+        // A field of an expression other than a name is not optional.
+        rejectOptionalMarker(ctx)
+        UnresolvedExtractValue(e, Literal(attr))
     }
   }
 
@@ -4820,6 +4816,8 @@ class AstBuilder extends DataTypeAstBuilder
         ctx = ctx)
     }
     val potentialAlias = parsedPath.get.collect { case Named(name) => name }.lastOption
+    // A path cannot be extracted from an optional reference, see `OptionalReferences`.
+    rejectOptionalMarker(ctx.col, Some(ctx))
     val node = SemiStructuredExtract(expression(ctx.col), path)
     potentialAlias.map { colName => Alias(node, colName)() }.getOrElse(node)
   }
@@ -4834,35 +4832,14 @@ class AstBuilder extends DataTypeAstBuilder
       case escapedIdentifier(columnNameRegex)
         if conf.supportQuotedRegexColumnName &&
           isRegex(columnNameRegex) && canApplyRegex(ctx) =>
-        firstOptionalMarker(ctx).foreach { marker =>
-          throw QueryParsingErrors.unexpectedOptionalReferenceMarkerError(ctx, marker)
-        }
+        rejectOptionalMarker(ctx)
         UnresolvedRegex(columnNameRegex, None, conf.caseSensitiveAnalysis)
       case _ =>
         // Use getIdentifierParts to handle IDENTIFIER('literal') correctly
         // This allows IDENTIFIER('t').c1 to work like t.c1
         val parts = getIdentifierParts(ctx.identifier)
-        withOptionalNamePart(UnresolvedAttribute(parts), parts.length - 1, ctx.optionalMarker, ctx)
+        withOptionalMarker(UnresolvedAttribute(parts), ctx.optionalMarker, ctx)
     }
-  }
-
-  /**
-   * Create an [[ExpressionWithUnresolvedIdentifier]] for `IDENTIFIER(expression)?`, an optional
-   * reference to the column that the expression names.
-   */
-  override def visitOptionalIdentifierClause(
-      ctx: OptionalIdentifierClauseContext): Expression = withOrigin(ctx) {
-    OptionalReferenceValidation.validate(ctx)
-    val identifierExpr = withOrigin(ctx.expression) { expression(ctx.expression) }
-    val identifierClause = new ExpressionWithUnresolvedIdentifier(
-      identifierExpr,
-      nameParts => {
-        val attribute = UnresolvedAttribute(nameParts)
-        OptionalReferences.markNamePartsOptional(attribute, Set(nameParts.length - 1))
-        attribute
-      })
-    OptionalReferences.markOptional(identifierClause)
-    identifierClause
   }
 
   /**
@@ -4889,17 +4866,42 @@ class AstBuilder extends DataTypeAstBuilder
   }
 
   /**
-   * Marks the name part at `index` of the multipart name `expression` as optional if
-   * `optionalMarker` is defined, after checking that the optional reference is allowed.
+   * Returns true if `ctx` is the base of a dereference, a subscript, or a path extraction, which
+   * checks the markers of all of `ctx` with [[rejectOptionalMarker]] before `ctx` is visited, so
+   * that a name with many parts is checked once and its error is raised for the whole name.
    */
-  private def withOptionalNamePart[T <: Expression](
+  private def isCheckedForOptionalMarkers(ctx: DereferenceContext): Boolean = ctx.getParent match {
+    case dereference: DereferenceContext => dereference.base eq ctx
+    case subscript: SubscriptContext => subscript.value eq ctx
+    case extract: SemiStructuredExtractContext => extract.col eq ctx
+    case _ => false
+  }
+
+  /**
+   * Throws the syntax error of an unexpected token for the first `?` optional-reference marker of
+   * the multipart name `ctx`, if it has one. `reference` is the parse tree for which the error is
+   * raised, `ctx` by default.
+   */
+  private def rejectOptionalMarker(
+      ctx: PrimaryExpressionContext,
+      reference: Option[ParserRuleContext] = None): Unit = {
+    firstOptionalMarker(ctx).foreach { marker =>
+      throw QueryParsingErrors.unexpectedOptionalReferenceMarkerError(
+        reference.getOrElse(ctx), marker)
+    }
+  }
+
+  /**
+   * Marks the name `expression` as an optional reference if `optionalMarker` is defined, after
+   * checking that the optional reference is allowed.
+   */
+  private def withOptionalMarker[T <: Expression](
       expression: T,
-      index: Int,
       optionalMarker: Token,
       ctx: ParserRuleContext): T = {
     if (optionalMarker != null) {
       OptionalReferenceValidation.validate(ctx)
-      OptionalReferences.markNamePartsOptional(expression, Set(index))
+      OptionalReferences.markOptional(expression)
     }
     expression
   }
@@ -4908,6 +4910,8 @@ class AstBuilder extends DataTypeAstBuilder
    * Create an [[UnresolvedExtractValue]] expression, this is used for subscript access to an array.
    */
   override def visitSubscript(ctx: SubscriptContext): Expression = withOrigin(ctx) {
+    // A subscript cannot be extracted from an optional reference, see `OptionalReferences`.
+    rejectOptionalMarker(ctx.value, Some(ctx))
     UnresolvedExtractValue(expression(ctx.value), expression(ctx.index))
   }
 
@@ -8247,12 +8251,7 @@ class AstBuilder extends DataTypeAstBuilder
   override def visitNamedParameterLiteral(
       ctx: NamedParameterLiteralContext): Expression = withOrigin(ctx) {
     // Named parameters use simpleIdentifier, so .getText() is correct.
-    val namedParameter = NamedParameter(ctx.namedParameterMarker().simpleIdentifier().getText)
-    if (ctx.optionalMarker != null) {
-      OptionalReferenceValidation.validate(ctx)
-      OptionalReferences.markOptional(namedParameter)
-    }
-    namedParameter
+    NamedParameter(ctx.namedParameterMarker().simpleIdentifier().getText)
   }
 
   /**

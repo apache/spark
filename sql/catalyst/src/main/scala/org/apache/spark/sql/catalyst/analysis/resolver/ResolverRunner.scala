@@ -21,8 +21,7 @@ import org.apache.spark.sql.catalyst.{QueryPlanningTracker, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{
   AnalysisContext,
   MaterializedCTECheck,
-  NanosTimestampSubtractionCheck,
-  OptionalReferences
+  NanosTimestampSubtractionCheck
 }
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -96,7 +95,6 @@ class ResolverRunner(
       plan: LogicalPlan,
       analyzerBridgeState: Option[AnalyzerBridgeState]): LogicalPlan = {
     val resolvedPlan = resolver.lookupMetadataAndResolve(plan, analyzerBridgeState)
-    OptionalReferences.markResolvedNullReference(plan, resolvedPlan)
 
     runValidator(resolvedPlan)
 

@@ -52,6 +52,14 @@ trait ParserInterface extends DataTypeParserInterface {
   def parseExpression(sqlText: String): Expression
 
   /**
+   * Parse a string to an [[Expression]] that is a part of SQL statement text, such as the body of
+   * a SQL function, in which a `?` after a name can make it an optional reference (`x?`) if they
+   * are enabled. A parser without optional references parses it like [[parseExpression]].
+   */
+  @throws[ParseException]("Text cannot be parsed to an Expression")
+  def parseExpressionWithOptionalReferences(sqlText: String): Expression = parseExpression(sqlText)
+
+  /**
    * Parse a string to a [[TableIdentifier]].
    */
   @throws[ParseException]("Text cannot be parsed to a TableIdentifier")
