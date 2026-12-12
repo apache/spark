@@ -370,7 +370,7 @@ private[spark] class MemoryStore(
     val res = putIterator(blockId, values, classTag, memoryMode, valuesHolder) match {
       case Right(storedSize) => Right(storedSize)
       case Left(unrollMemoryUsedByThisBlock) =>
-        Left(new PartiallySerializedBlock(
+        val block = new PartiallySerializedBlock(
           this,
           serializerManager,
           blockId,
@@ -380,7 +380,11 @@ private[spark] class MemoryStore(
           memoryMode,
           valuesHolder.bbos,
           values,
-          classTag))
+          classTag)
+        if (valuesHolder.serializationFinished) {
+          block.markSerializationFinished()
+        }
+        Left(block)
     }
 
     Option(TaskContext.get()).foreach(_.killTaskIfInterrupted())
@@ -751,6 +755,10 @@ private class SerializedValuesHolder[T](
     ser.serializeStream(serializerManager.wrapForCompression(blockId, sink))
   }
 
+  private var streamClosed = false
+
+  def serializationFinished: Boolean = streamClosed
+
   override def storeValue(value: T): Unit = {
     serializationStream.writeObject(value)(classTag)
   }
@@ -762,6 +770,7 @@ private class SerializedValuesHolder[T](
   override def getBuilder(): MemoryEntryBuilder[T] = new MemoryEntryBuilder[T] {
     // We successfully unrolled the entirety of this block
     serializationStream.close()
+    streamClosed = true
 
     override def preciseSize: Long = bbos.size
 
@@ -887,6 +896,18 @@ private[storage] class PartiallySerializedBlock[T](
 
   private[this] var discarded = false
   private[this] var consumed = false
+  private[this] var serializationFinished = false
+
+  private[memory] def markSerializationFinished(): Unit = {
+    serializationFinished = true
+  }
+
+  private def closeSerializationStream(): Unit = {
+    if (!serializationFinished) {
+      serializationFinished = true
+      serializationStream.close()
+    }
+  }
 
   private def verifyNotConsumedAndNotDiscarded(): Unit = {
     if (consumed) {
@@ -910,7 +931,7 @@ private[storage] class PartiallySerializedBlock[T](
         // serializer itself (such as Kryo's internal buffers). close() might cause data to be
         // written, so redirect the output stream to discard that data.
         redirectableOutputStream.setOutputStream(OutputStream.nullOutputStream())
-        serializationStream.close()
+        closeSerializationStream()
       } finally {
         discarded = true
         unrolledBuffer.dispose()
@@ -929,11 +950,15 @@ private[storage] class PartiallySerializedBlock[T](
     // `unrolled`'s underlying buffers will be freed once this input stream is fully read:
     unrolledBuffer.toInputStream(dispose = true).transferTo(os)
     memoryStore.releaseUnrollMemoryForThisTask(memoryMode, unrollMemory)
-    redirectableOutputStream.setOutputStream(os)
-    while (rest.hasNext) {
-      serializationStream.writeObject(rest.next())(classTag)
+    if (serializationFinished) {
+      os.close()
+    } else {
+      redirectableOutputStream.setOutputStream(os)
+      while (rest.hasNext) {
+        serializationStream.writeObject(rest.next())(classTag)
+      }
+      closeSerializationStream()
     }
-    serializationStream.close()
   }
 
   /**
@@ -948,7 +973,7 @@ private[storage] class PartiallySerializedBlock[T](
     consumed = true
     // Close the serialization stream so that the serializer's internal buffers are freed and any
     // "end-of-stream" markers can be written out so that `unrolled` is a valid serialized stream.
-    serializationStream.close()
+    closeSerializationStream()
     // `unrolled`'s underlying buffers will be freed once this input stream is fully read:
     val unrolledIter = serializerManager.dataDeserializeStream(
       blockId, unrolledBuffer.toInputStream(dispose = true))(classTag)
