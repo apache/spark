@@ -124,6 +124,8 @@ object FileFormatWriter extends Logging {
 
     val dataSchema = dataColumns.toStructType
     DataSourceUtils.verifySchema(fileFormat, dataSchema)
+    // The data schema excludes partition columns, but their values are persisted too.
+    DataSourceUtils.checkNoUuidWrite(fileFormat.toString, partitionColumns.toStructType)
     DataSourceUtils.checkFieldNames(fileFormat, dataSchema)
     // Note: prepareWrite has side effect. It sets "job".
     val outputWriterFactory =

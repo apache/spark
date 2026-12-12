@@ -2295,14 +2295,6 @@ object SchemaOfVariant {
     case _ => dataType.sql
   }
 
-  // Dummy class to use for UUID, which doesn't currently exist in Spark.
-  private class UuidType extends DataType {
-    override def defaultSize: Int = 16
-    override def typeName: String = "uuid"
-    private[spark] override def asNullable: UuidType = this
-  }
-  private case object UuidType extends UuidType
-
   /**
    * Return the schema of a variant. Struct fields are guaranteed to be sorted alphabetically.
    */

@@ -1,0 +1,139 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.execution.datasources
+
+import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType,
+  CatalogUtils}
+import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types._
+
+class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
+
+  test("SPARK-62609: file writes reject UUID schemas until value support is implemented") {
+    val types = Seq(
+      UuidType,
+      ArrayType(UuidType),
+      MapType(UuidType, StringType),
+      MapType(StringType, UuidType),
+      new StructType().add("id", UuidType))
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      for (format <- Seq("JSON", "CSV", "XML", "Parquet", "ORC"); dataType <- types) {
+        checkError(
+          exception = intercept[AnalysisException] {
+            DataSource.validateSchema(format, new StructType().add("id", dataType), SQLConf.get)
+          },
+          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+          parameters = Map(
+            "columnName" -> "`id`",
+            "columnType" -> s""""${dataType.sql}"""",
+            "format" -> format))
+      }
+      DataSource.validateSchema(
+        "JSON", new StructType().add("id", StringType).add("raw", BinaryType), SQLConf.get)
+    }
+  }
+
+  test("SPARK-62609: V1 write schema validation rejects UUID columns") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      checkError(
+        exception = intercept[AnalysisException] {
+          DataSourceUtils.verifySchema(
+            new JsonFileFormat, new StructType().add("id", ArrayType(UuidType)))
+        },
+        condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+        parameters = Map(
+          "columnName" -> "`id`",
+          "columnType" -> "\"ARRAY<UUID>\"",
+          "format" -> "JSON"))
+    }
+  }
+
+  test("SPARK-62609: UUID columns cannot be used as partition columns") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        Seq(
+          "CREATE TABLE t (id BIGINT, p UUID) USING parquet PARTITIONED BY (p)",
+          "CREATE TABLE t USING parquet PARTITIONED BY (p) AS " +
+            "SELECT 1L AS id, CAST(NULL AS UUID) AS p").foreach { statement =>
+          checkError(
+            exception = intercept[AnalysisException](sql(statement)),
+            condition = "INVALID_PARTITION_COLUMN_DATA_TYPE",
+            parameters = Map("type" -> "\"UUID\""))
+          assert(!spark.catalog.tableExists("t"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: file writes check UUID partition columns before deleting existing data") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        withTable("t") {
+          spark.range(3).write.parquet(dir.getCanonicalPath)
+          // DDL rejects a UUID partition column, so register the table directly to reach the
+          // write path.
+          spark.sessionState.catalog.createTable(
+            CatalogTable(
+              identifier = TableIdentifier("t"),
+              tableType = CatalogTableType.EXTERNAL,
+              storage = CatalogStorageFormat.empty.copy(
+                locationUri = Some(CatalogUtils.stringToURI(dir.getCanonicalPath))),
+              schema = new StructType().add("id", LongType).add("p", UuidType),
+              provider = Some("parquet"),
+              partitionColumnNames = Seq("p"),
+              tracksPartitionsInCatalog = true),
+            ignoreIfExists = false)
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("INSERT OVERWRITE TABLE t SELECT 3L, CAST(NULL AS UUID)")
+            },
+            condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+            parameters = Map(
+              "columnName" -> "`p`",
+              "columnType" -> "\"UUID\"",
+              "format" -> "Parquet"))
+          checkAnswer(spark.read.parquet(dir.getCanonicalPath), spark.range(3).toDF())
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: V1 ALTER TABLE ADD COLUMNS rejects UUID before changing the table") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (id BIGINT) USING parquet")
+        sql("INSERT INTO t VALUES (1)")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("ALTER TABLE t ADD COLUMNS (ids ARRAY<UUID>)")
+          },
+          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+          parameters = Map(
+            "columnName" -> "`ids`",
+            "columnType" -> "\"ARRAY<UUID>\"",
+            "format" -> "parquet"))
+        assert(spark.table("t").schema === new StructType().add("id", LongType))
+        checkAnswer(spark.table("t"), Row(1L))
+      }
+    }
+  }
+}

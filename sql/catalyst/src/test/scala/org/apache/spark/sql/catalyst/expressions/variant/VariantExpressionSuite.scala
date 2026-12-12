@@ -1389,6 +1389,18 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(SchemaOfVariant(array2), s"ARRAY<VARIANT>")
   }
 
+  test("SPARK-62609: schema_of_variant_agg keeps UUID across buffer serialization") {
+    val emptyMetadata = Array[Byte](VERSION, 0, 0)
+    val uuidVal = Array(primitiveHeader(UUID)) ++ createArray[Byte](16, 1.toByte)
+    val agg = new SchemaOfVariantAgg(Literal(new VariantVal(uuidVal, emptyMetadata)))
+    val buffer = agg.update(agg.createAggregationBuffer(), InternalRow.empty)
+    val deserialized = agg.deserialize(agg.serialize(buffer))
+    Seq(agg.merge(buffer, deserialized), agg.merge(deserialized, buffer)).foreach { merged =>
+      assert(agg.eval(merged) === UTF8String.fromString("UUID"))
+    }
+    assert(buffer === UuidType)
+  }
+
   test("schema_of_variant - schema merge") {
     val nul = Literal(null, StringType)
     val boolean = Literal.default(BooleanType)
