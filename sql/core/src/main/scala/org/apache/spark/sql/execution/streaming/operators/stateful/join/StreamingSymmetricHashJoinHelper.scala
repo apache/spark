@@ -199,7 +199,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
         otherSideInputAttributes: Seq[Attribute],
         oneSideKeys: Seq[Expression]): Option[Long] = {
       val joinKeyOrdinalForWatermark = StreamingJoinHelper.stateKeyOrdinalForWatermark(
-        forLeftInput, leftKeys, rightKeys, rules)
+        forLeftInput, leftKeys, rightKeys, rightAttributes, rules)
       StreamingJoinHelper.stateEviction(oneSideInputAttributes, otherSideInputAttributes,
           joinKeyOrdinalForWatermark, condition, rules) match {
         // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
@@ -259,7 +259,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
         oneSideJoinKeys: Seq[Expression],
         otherSideInputAttributes: Seq[Attribute]): Option[JoinStateWatermarkPredicate] = {
       val joinKeyOrdinalForWatermark = StreamingJoinHelper.stateKeyOrdinalForWatermark(
-        forLeftInput, leftKeys, rightKeys, rules)
+        forLeftInput, leftKeys, rightKeys, rightAttributes, rules)
       StreamingJoinHelper.stateEviction(oneSideInputAttributes, otherSideInputAttributes,
           joinKeyOrdinalForWatermark, condition, rules) match {
         // case 1 and 3 in the StreamingSymmetricHashJoinExec docs

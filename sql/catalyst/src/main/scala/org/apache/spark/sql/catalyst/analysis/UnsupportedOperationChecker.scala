@@ -197,9 +197,13 @@ object UnsupportedOperationChecker extends Logging {
    * written before it existed restores. It does not decide an
    * input evicted by a watermarked join key: when that key is the input's event time plus one
    * constant that moves it forward, the join's output watermark accounts for the shift
-   * (SPARK-62839), and other keys are not checked yet (SPARK-62766). For a query restarted from a
-   * checkpoint that keeps the join reporting the watermark itself for such a key, it logs a
-   * warning, as a later stateful operator can drop joined rows of that input as late.
+   * (SPARK-62839), and other keys are not checked yet (SPARK-62766). The exception is a left input
+   * that a new checkpoint evicts by the right input's watermarked key at another position, whose
+   * side of that key is not its event time or a shift of it that the join accounts for, see
+   * [[StreamingJoinHelper.keyBoundsEventTime]]: it is rejected as `EVICTED_BY_ANOTHER_KEY`. For a
+   * query restarted from a checkpoint that keeps the join reporting the watermark itself for such a
+   * key, it logs a warning, as a later stateful operator can drop joined rows of that input as
+   * late.
    */
   def checkStreamStreamJoinOutputWatermark(plan: LogicalPlan): Unit = {
     // Only a stream-stream join can be reported, and one without an equality predicate fails in
@@ -272,7 +276,9 @@ object UnsupportedOperationChecker extends Logging {
   // not decide such an input: when the key is the input's event time plus one constant, the
   // join's output watermark is lowered by the shift (SPARK-62839), and other keys are not checked
   // yet (SPARK-62766). A left input evicted by another key, the right input's watermarked one,
-  // whose left side does not refer to the left input's event time, has no cutoff on it.
+  // has no cutoff on its event time unless its side of that key is the event time, or a shift of
+  // it whose state watermark the join reports exactly, see
+  // [[StreamingJoinHelper.keyBoundsEventTime]].
   // Otherwise, an input that eviction removes by its event time has a cutoff on it. One that
   // eviction removes by another column, which the condition bounds, has none, since
   // its state keeps rows of any event time, and neither has one that eviction never removes.
@@ -293,12 +299,11 @@ object UnsupportedOperationChecker extends Logging {
         if (input.output.exists(hasEventTimeCol)) {
           val keys = if (side == "left") leftKeys else rightKeys
           val inputKeyOrdinal = StreamingJoinHelper.stateKeyOrdinalForWatermark(
-            side == "left", leftKeys, rightKeys, rules)
+            side == "left", leftKeys, rightKeys, right.output, rules)
           StreamingJoinHelper.stateEviction(
               input.output, other.output, inputKeyOrdinal, condition, rules) match {
             case JoinStateEviction.ByKey(i) if !keyOrdinal.contains(i) &&
-                !keys(i).references.exists(r => input.output.exists(a =>
-                  a.semanticEquals(r) && hasEventTimeCol(a))) =>
+                !StreamingJoinHelper.keyBoundsEventTime(keys(i), input.output) =>
               Some(WithoutCutoff(side, "EVICTED_BY_ANOTHER_KEY",
                 Map("key" -> toSQLExpr(keys(i)))))
             case JoinStateEviction.ByKey(_) => None
@@ -1189,7 +1194,7 @@ object UnsupportedOperationChecker extends Logging {
    *
    * TODO: [SPARK-62794] Decide the other forms of the other input's side of the equality, such as
    *  a column that the other input computes from its event time before the join.
-   * TODO: [SPARK-62002] [SPARK-61989] [SPARK-61990] The check still accepts, as earlier versions
+   * TODO: [SPARK-62002] [SPARK-62883] [SPARK-61990] The check still accepts, as earlier versions
    *  did, joins whose eviction can lose matches or never output unmatched rows: an input without
    *  its own watermark, whose state the other input's watermarked key evicts while its own later
    *  rows are not filtered, or, without such a key, is never evicted; a key at the eviction
@@ -1197,9 +1202,12 @@ object UnsupportedOperationChecker extends Logging {
    *  rt`; and, without a watermarked key, a range condition on a column other than the
    *  watermarked one, which eviction does not compare.
    * The check reads the ordinal that eviction uses for each input, see
-   * [[StreamingJoinHelper.stateKeyOrdinalForWatermark]], so it accepts joins such as
-   * `la = ra AND lb = rb` with watermarks on `la` and `rb`, whose left and right inputs are
-   * evicted by `lb` and `ra`, which the right and the left watermarks bound.
+   * [[StreamingJoinHelper.stateKeyOrdinalForWatermark]]. So on a new checkpoint it accepts a join
+   * such as `lk = rk AND lt = rt - INTERVAL 10 SECONDS AND lb = rt` with watermarks on `lt` and
+   * `rt`, whose left input is evicted by `lb = rt`, which the right watermark bounds, not by the
+   * backward-shifted key at the position that
+   * [[StreamingJoinHelper.findJoinKeyOrdinalForWatermark]] finds, by which a restored checkpoint
+   * keeps evicting it and which the check rejects.
    */
   private def checkJoinWatermarkDirection(join: Join): Unit = {
     val (leftKeys, rightKeys) = join match {
@@ -1219,7 +1227,7 @@ object UnsupportedOperationChecker extends Logging {
         other: LogicalPlan,
         otherKeys: Seq[Expression]): Unit = {
       val keyOrdinal = StreamingJoinHelper.stateKeyOrdinalForWatermark(
-        stateSide == "left", leftKeys, rightKeys, rules)
+        stateSide == "left", leftKeys, rightKeys, join.right.output, rules)
       val rejection = keyOrdinal match {
         case Some(ordinal) if !hasWatermark(other) &&
             StreamingJoinHelper.isColumnShiftedByConstants(otherKeys(ordinal), other) =>

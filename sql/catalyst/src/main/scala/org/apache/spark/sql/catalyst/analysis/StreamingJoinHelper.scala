@@ -344,19 +344,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   def forwardShiftOfEventTimeMicros(
       key: Expression,
       input: Seq[Attribute]): Option[Long] = {
-    // The watermark comes from the input's output, not from the key's reference, which keeps the
-    // metadata of the plan it was taken from.
-    def isEventTime(e: Expression): Boolean = e match {
-      case a: Attribute => a.dataType == TimestampType &&
-        input.exists(i => i.semanticEquals(a) && i.metadata.contains(delayKey))
-      case _ => false
-    }
-    val shiftsEventTime = key match {
-      case TimestampAddInterval(start, _, _) => isEventTime(start)
-      case TimestampAdd(_, _, start, _) => isEventTime(start)
-      case _ => false
-    }
-    if (shiftsEventTime) {
+    if (shiftsEventTime(key, input)) {
       constantTimeShiftMicros(key).map(_._2).filter(_ > 0)
     } else {
       None
@@ -364,7 +352,40 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   /**
-   * Find the ordinal of the equality key whose watermark evicts the state of both inputs.
+   * Whether eviction by `key`, a join key of `input`, keeps no row of `input` whose event time is
+   * below the state watermark that the join reports for it: `key` is a watermarked column of
+   * `input`, such as its event time or its window; that event time shifted forward by one
+   * constant that [[forwardShiftOfEventTimeMicros]] bounds, by which the state watermark is
+   * lowered; or that event time shifted by one constant that never moves it forward. False for
+   * every other key, such as a shift by months or by TIMESTAMPADD in DAY or a longer unit, or an
+   * expression that can take another column, such as `coalesce(lc, lt)`.
+   */
+  def keyBoundsEventTime(key: Expression, input: Seq[Attribute]): Boolean = (key match {
+      case a: Attribute => input.exists(i => i.semanticEquals(a) && i.metadata.contains(delayKey))
+      case _ => false
+    }) || forwardShiftOfEventTimeMicros(key, input).isDefined ||
+      (shiftsEventTime(key, input) && constantTimeShiftMicros(key).exists(_._2 <= 0))
+
+  // The watermark comes from the input's output, not from the key's reference, which keeps the
+  // metadata of the plan it was taken from.
+  private def isEventTimeOf(e: Expression, input: Seq[Attribute]): Boolean = e match {
+    case a: Attribute => a.dataType == TimestampType &&
+      input.exists(i => i.semanticEquals(a) && i.metadata.contains(delayKey))
+    case _ => false
+  }
+
+  // Whether `key` is an event time of `input` plus one constant.
+  private def shiftsEventTime(key: Expression, input: Seq[Attribute]): Boolean = key match {
+    case TimestampAddInterval(start, _, _) => isEventTimeOf(start, input)
+    case TimestampAdd(_, _, start, _) => isEventTimeOf(start, input)
+    case _ => false
+  }
+
+  /**
+   * Find the ordinal of the equality key whose watermark evicts the state of the right input, of
+   * the left input too when the right keys have no watermarked column, and of both inputs in the
+   * legacy mode and in a restored checkpoint; see [[stateKeyOrdinalForWatermark]]. State format
+   * version 4 orders the state of both inputs by it.
    *
    * Join keys of both sides generate rows of the same fields, that is, same sequence of data
    * types. If one side (say left side) has a column (say timestamp) that has a watermark on it,
@@ -387,9 +408,10 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * input is late-filtered only on that input's event time, so the strongest key that can evict
    * this input is the other input's first watermarked key. [[findJoinKeyOrdinalForWatermark]]
    * already prefers the left keys, so it is that key for the right input, and only the left
-   * input can be evicted by another key: the right input's first watermarked key, when the right
-   * keys have one. Without `evictByOppositeKey`, as in the legacy mode and in a restored
-   * checkpoint, both inputs keep [[findJoinKeyOrdinalForWatermark]]. State format version 4
+   * input can be evicted by another key: the first right key that is a watermarked column of the
+   * right input's output, `rightOutput`, when there is one. Without `evictByOppositeKey`, as in
+   * the legacy mode and in a restored checkpoint, both inputs keep
+   * [[findJoinKeyOrdinalForWatermark]]. State format version 4
    * orders the state of both inputs by that shared key either way, and evicts a left input whose
    * key differs by a scan of its whole state.
    *
@@ -401,10 +423,18 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       forLeftInput: Boolean,
       leftKeys: Seq[Expression],
       rightKeys: Seq[Expression],
+      rightOutput: Seq[Attribute],
       rules: JoinEvictionRules): Option[Int] = {
     val shared = findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
-    if (forLeftInput && rules.evictByOppositeKey) watermarkedKeyOrdinal(rightKeys).orElse(shared)
-    else shared
+    if (forLeftInput && rules.evictByOppositeKey) {
+      // The watermark comes from the right input's output, which late-row filtering compares, not
+      // from the key's reference, which keeps the metadata of the plan it was taken from.
+      val watermarked = rightOutput.filter(_.metadata.contains(delayKey))
+      Some(rightKeys.indexWhere(k => watermarked.exists(_.semanticEquals(k))))
+        .filter(_ >= 0).orElse(shared)
+    } else {
+      shared
+    }
   }
 
   private def watermarkedKeyOrdinal(keys: Seq[Expression]): Option[Int] =

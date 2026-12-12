@@ -91,7 +91,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   also applies to queries restarted from existing checkpoints, so a query whose earlier output
   contained such matches returns different rows after the upgrade. Null-safe equality (`<=>`)
   still matches NULL keys. To restore the previous behavior, set
-  `spark.sql.streaming.join.skipNullEqualityKeys.enabled` to `false`. (See
+  `spark.sql.streaming.join.skipNullEqualityKeys.enabled` to `false`. Then only a NULL in the
+  watermarked key is skipped, and, on a new checkpoint whose left input the join evicts by the
+  right input's watermarked key at another position, also a NULL in the left input's side of that
+  key. (See
   [SPARK-61382](https://issues.apache.org/jira/browse/SPARK-61382) for more details.)
 
 - Since Spark 4.5, a stream-stream join keeps each buffered row until no later row of the other
@@ -168,7 +171,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   input's side of the key is its event-time column plus one constant that moves it forward, the
   join's output watermark accounts for the shift (see the entry below on such keys), and other keys,
   including a key column that the input computes from its event time, are not checked yet (see
-  [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). A query restarted from a
+  [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)), except a left input evicted
+  by another key, as the entry below on equality keys of different watermarks describes. A query
+  restarted from a
   checkpoint written before Spark 4.5 keeps the earlier output watermark for such a key, so Spark
   logs a warning for it that names the input and the key; starting the query from a new checkpoint
   location fixes it. Nor is an input whose event time reaches the later operator only through an
@@ -243,7 +248,7 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
   The check does not decide other forms of the other input's side of the equality yet, and joins
   with them keep running as before (see SPARK-62794); nor does it decide the cases that
-  SPARK-62002, SPARK-61989 and SPARK-61990 track.
+  SPARK-62002, SPARK-62883 and SPARK-61990 track.
 
   A query restarted from a checkpoint written by an earlier version keeps running and only logs a
   warning. To fix such a query by changing its join condition, start the fixed query from a new
@@ -298,9 +303,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   - New queries: an operator that drops late rows, such as a window aggregation, fails a new query
     at its first micro-batch when it follows such a join and its event time can come from the
     left input, as that input's state keeps rows of any event time, with
-    `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.EVICTED_BY_ANOTHER_KEY`. Add a watermark on
-    the right input's side of the equality that the left watermark is on, or bound the event time
-    of the left input by a range condition on the right input's watermark.
+    `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.EVICTED_BY_ANOTHER_KEY`, unless the left
+    input's side of that key is its event time, or that event time shifted by a constant that
+    the join's output watermark accounts for. Move the right input's watermark to its side of the
+    equality on which the left watermark is set, such as `ra` for `la = ra`.
   - Restarted queries: a query restarted from a checkpoint of an earlier version keeps evicting
     both inputs by the same key in every micro-batch. Start it from a new checkpoint to use the
     new eviction.

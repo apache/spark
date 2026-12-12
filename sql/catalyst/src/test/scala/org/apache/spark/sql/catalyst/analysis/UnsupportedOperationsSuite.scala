@@ -29,7 +29,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayMax, Attribute, AttributeReference, CaseWhen, Cast, CreateArray, CreateNamedStruct, Explode, Expression, GetArrayItem, GetMapValue, GetStructField, Greatest, Inline, Least, Literal, MonotonicallyIncreasingID, NamedExpression, Subtract, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval, UnixMicros, UnixSeconds}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayMax, Attribute, AttributeReference, CaseWhen, Cast, Coalesce, CreateArray, CreateNamedStruct, Explode, Expression, GetArrayItem, GetMapValue, GetStructField, Greatest, Inline, Least, Literal, MonotonicallyIncreasingID, NamedExpression, Subtract, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval, UnixMicros, UnixSeconds}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Count
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -1921,16 +1921,48 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       Aggregate(Seq(leftTime), Seq(leftTime), sameKey))
   }
 
-  // The watermark direction check reads the key that evicts each input, so it accepts a full
-  // outer join on la = ra AND lb = rb with watermarks on la and rb: the right watermark bounds
-  // lb, which evicts the left input, and the left watermark bounds ra, which evicts the right one.
-  test("watermark direction check reads the key that evicts each input") {
-    val lb = AttributeReference("lb", TimestampType)()
+  // With watermarks on lt and rt, the left input of `lt = ra AND <key> = rt` is evicted by its key
+  // at the second position. The state watermark that the join reports for it accounts for that
+  // key only when it is the left event time shifted by one constant that
+  // StreamingJoinHelper.forwardShiftOfEventTimeMicros bounds, or never moves it forward. Any
+  // other key keeps left rows whose event time is below that watermark.
+  test("join output watermark: a left input evicted by another key that shifts its event time") {
     val ra = AttributeReference("ra", TimestampType)()
-    val crossed = Join(TestStreamingRelation(Seq(leftTime, lb)),
-      TestStreamingRelation(Seq(ra, rightTime)), FullOuter,
-      Some(leftTime === ra && lb === rightTime), JoinHint.NONE)
-    UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(crossed)
+    val lc = AttributeReference("lc", TimestampType)()
+    def shifted(interval: Any): Expression = TimestampAddInterval(leftTime, Literal(interval),
+      Some("UTC"))
+    def check(key: Expression): Unit = UnsupportedOperationChecker
+      .checkStreamStreamJoinOutputWatermark(Aggregate(Seq(leftTime), Seq(leftTime),
+        joinOf(Seq(leftTime, lc), Seq(ra, rightTime), leftTime === ra && key === rightTime)))
+    Seq(shifted(Duration.ofSeconds(10)), shifted(Duration.ofSeconds(-10))).foreach(check)
+    Seq(shifted(new CalendarInterval(1, 0, 0L)), Coalesce(Seq(lc, leftTime))).foreach { key =>
+      checkError(intercept[AnalysisException](check(key)),
+        condition = "STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.EVICTED_BY_ANOTHER_KEY",
+        sqlState = Some("0A000"),
+        parameters = Map("side" -> "left", "key" -> ".*"), matchPVals = true)
+    }
+  }
+
+  // The watermark direction check reads the key that evicts each input. In
+  // `lk = rk AND lt = rt - INTERVAL 10 SECONDS AND lb = rt` with watermarks on lt and rt, a new
+  // checkpoint evicts the left input by `lb = rt`, which the right watermark bounds, so the left
+  // outer join runs; a checkpoint that keeps the shared key evicts it by the backward-shifted
+  // `lt = rt - INTERVAL 10 SECONDS`, which the check rejects.
+  test("watermark direction check reads the key that evicts each input") {
+    val lk = AttributeReference("lk", IntegerType)()
+    val rk = AttributeReference("rk", IntegerType)()
+    val lb = AttributeReference("lb", TimestampType)()
+    val shiftedBack =
+      TimestampAddInterval(rightTime, Literal(Duration.ofSeconds(-10)), Some("UTC"))
+    val join = Join(TestStreamingRelation(Seq(lk, leftTime, lb)),
+      TestStreamingRelation(Seq(rk, rightTime)), LeftOuter,
+      Some(lk === rk && leftTime === shiftedBack && lb === rightTime), JoinHint.NONE)
+    UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(join)
+    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY.key -> "true") {
+      val e = intercept[AnalysisException](
+        UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(join))
+      assert(e.getCondition == "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.EQUALITY_KEY")
+    }
   }
 
   // The warnings that the join output watermark check logs for `plan`, which it does not reject.

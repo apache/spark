@@ -20,6 +20,7 @@ package org.apache.spark.sql.streaming
 import java.io.File
 
 import org.apache.hadoop.fs.Path
+import org.apache.logging.log4j.Level
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
@@ -187,9 +188,18 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
               StopStream)
           }
           removeConf(checkpoint, sharedKeyConf)
-          testStream(joined)((StartStream(checkpointLocation = checkpoint.getCanonicalPath) +:
-            earlierEviction(leftInput, rightInput)): _*)
+          val logAppender = new LogAppender("restored shared key")
+          withLogAppender(logAppender, level = Some(Level.WARN)) {
+            testStream(joined)((StartStream(checkpointLocation = checkpoint.getCanonicalPath) +:
+              earlierEviction(leftInput, rightInput)): _*)
+          }
           assert(latestConf(checkpoint, sharedKeyConf) === Some("true"))
+          // The first micro-batch says that a new checkpoint evicts the left input by lb.
+          assert(logAppender.loggingEvents.map(_.getMessage.getFormattedMessage).exists { w =>
+            w.contains("keeps the earlier eviction of the left input") &&
+              w.contains("Start the query from a new checkpoint to evict the left input by its " +
+                "join key") && w.contains("lb")
+          })
         }
       }
     }
@@ -205,6 +215,48 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
           CheckNewAnswer(),
           StopStream)
         assert(latestConf(checkpoint, sharedKeyConf) === Some("false"))
+      }
+    }
+  }
+
+  // The legacy mode with skipNullEqualityKeys false checks only the shared key la for NULLs, so it
+  // stores a left row with a NULL lb. After a restart in the default mode, the left input is
+  // evicted by lb, and the first eviction removes that row and emits it, as it can never match.
+  for (version <- Seq(2, 4)) {
+    test(s"a row that the legacy mode stored with a NULL moved key is evicted, V$version") {
+      withJoinConf(version) {
+        val (leftInput, rightInput, joined) = crossedKeyJoin()
+        withTempDir { checkpoint =>
+          withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false",
+              SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS.key -> "false") {
+            testStream(joined)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              MultiAddData(leftInput, (100, -1))(rightInput, (80, 50)),
+              CheckNewAnswer(),
+              StopStream)
+          }
+          testStream(joined)(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            MultiAddData(leftInput, (200, 200))(rightInput, (200, 200)),
+            CheckNewAnswer(Row(200, 200, 200, 200), Row(100, null, null, null)))
+        }
+      }
+    }
+  }
+
+  // With skipNullEqualityKeys false, a NULL in a key that eviction reads is still skipped: the
+  // left row's lb, by which a new checkpoint evicts the left input, is NULL, so the row is
+  // emitted at once and not stored. Only the right row is stored.
+  test("a row whose moved eviction key is NULL is skipped with skipNullEqualityKeys false") {
+    withJoinConf(2) {
+      withSQLConf(SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS.key -> "false") {
+        val (leftInput, rightInput, joined) = crossedKeyJoin()
+        testStream(joined)(
+          MultiAddData(leftInput, (6, -1))(rightInput, (80, 50)),
+          CheckNewAnswer(Row(6, null, null, null)),
+          AssertOnQuery { q =>
+            q.lastProgress.stateOperators.head.numRowsUpdated == 1
+          })
       }
     }
   }
