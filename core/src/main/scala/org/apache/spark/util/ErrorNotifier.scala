@@ -18,7 +18,10 @@
 package org.apache.spark.util
 
 import java.util.{ArrayDeque, Collections, IdentityHashMap}
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicReference
+
+import scala.util.control.NonFatal
 
 import org.apache.spark.internal.Logging
 
@@ -39,6 +42,30 @@ private[spark] class ErrorNotifier extends Logging {
 
   private val error = new AtomicReference[Throwable]
   private val suppressionLock = new Object
+  private val listeners = new ConcurrentLinkedQueue[() => Unit]()
+
+  private def notifyListeners(): Unit = {
+    listeners.forEach { listener =>
+      try {
+        listener()
+      } catch {
+        case NonFatal(e) =>
+          logWarning(log"ErrorNotifier listener failed.", e)
+      }
+    }
+  }
+
+  /**
+   * Registers a non-blocking callback invoked when the first error is recorded, or immediately
+   * if an error has already been recorded. The callback may be invoked more than once and must
+   * be idempotent.
+   */
+  def addListener(listener: () => Unit): Unit = {
+    listeners.add(listener)
+    if (error.get() != null) {
+      listener()
+    }
+  }
 
   /**
    * Record a fatal error. Only the first error is retained. Subsequent errors with disjoint
@@ -65,6 +92,7 @@ private[spark] class ErrorNotifier extends Logging {
   def tryMarkError(th: Throwable): Boolean = {
     if (error.compareAndSet(null, th)) {
       logError(log"A fatal error has occurred.", th)
+      notifyListeners()
       true
     } else {
       false
