@@ -987,6 +987,10 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  private val mapKeyTypes: Seq[DataType] = Seq(
+    MapType(FileType(), IntegerType),
+    ArrayType(MapType(FileType(), IntegerType)))
+
   test("a V2 catalog function declares a plain FILE in its return type") {
     val catalog = spark.sessionState.catalogManager.catalog("testcat").asInstanceOf[InMemoryCatalog]
     val ident = Identifier.of(Array("ns"), "file_fn")
@@ -999,6 +1003,17 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
         parameters = Map("routineName" -> "`file_fn`"),
         context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+      mapKeyTypes.foreach { returnType =>
+        catalog.createFunction(ident, new FileTypeFunction(returnType))
+        checkError(
+          exception = intercept[AnalysisException] {
+            analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
+          },
+          condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
+          sqlState = Some("42601"),
+          parameters = Map("routineName" -> "`file_fn`"),
+          context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+      }
       catalog.createFunction(ident, new FileTypeFunction(FileType()))
       analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
     } finally {
@@ -1029,6 +1044,19 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
           catalog.dropFunction(ident)
         }
       }
+      mapKeyTypes.foreach { returnType =>
+        catalog.createFunction(ident, new JavaFileTypeFunction(staticMagic, returnType))
+        try {
+          checkError(
+            exception = intercept[AnalysisException](analyze(query)),
+            condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
+            sqlState = Some("42601"),
+            parameters = Map("routineName" -> "`file_fn`"),
+            context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+        } finally {
+          catalog.dropFunction(ident)
+        }
+      }
       // A plain FILE is accepted.
       Seq(FileType(), ArrayType(FileType())).foreach { returnType =>
         catalog.createFunction(ident, new JavaFileTypeFunction(staticMagic, returnType))
@@ -1050,10 +1078,43 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
         sqlState = Some("42601"),
         parameters = Map("routineName" -> "`file_fn`"),
         context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+      catalog.createFunction(ident, new FileTypeAggregateFunction(
+        MapType(FileType(), IntegerType)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
+        },
+        condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
+        sqlState = Some("42601"),
+        parameters = Map("routineName" -> "`file_fn`"),
+        context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
       catalog.createFunction(ident, new FileTypeAggregateFunction(FileType()))
       analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
     } finally {
       catalog.dropFunction(ident)
+    }
+  }
+
+  test("SPARK-61303: a V2 function registered under another name reports the registered name") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      Seq(
+        (classOf[ExternalFileFn], "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER"),
+        (classOf[MapKeyFileFn], "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY")
+      ).foreach { case (clazz, condition) =>
+        Seq(true, false).foreach { isTemp =>
+          val create = if (isTemp) "CREATE TEMPORARY FUNCTION" else "CREATE FUNCTION"
+          val routineName = if (isTemp) "`my_fn`" else "`spark_catalog`.`default`.`my_fn`"
+          withUserDefinedFunction("my_fn" -> isTemp) {
+            sql(s"$create my_fn AS '${clazz.getName}'")
+            checkError(
+              exception = intercept[AnalysisException](sql("SELECT my_fn(id) FROM range(1)")),
+              condition = condition,
+              sqlState = Some("42601"),
+              parameters = Map("routineName" -> routineName),
+              context = ExpectedContext(fragment = "my_fn(id)", start = 7, stop = 15))
+          }
+        }
+      }
     }
   }
 
@@ -1118,6 +1179,12 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
       profile = None))
   }
 }
+
+/** A V2 function registered by class name that returns a FILE EXTERNAL. */
+class ExternalFileFn extends JavaFileTypeFunction(true, FileType.external)
+
+/** A V2 function registered by class name that returns a map with a FILE key. */
+class MapKeyFileFn extends JavaFileTypeFunction(false, MapType(FileType(), IntegerType))
 
 /** A V2 scalar function that returns `dataType`; only its return type is used by the tests. */
 private class FileTypeFunction(dataType: DataType) extends UnboundFunction {

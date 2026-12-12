@@ -297,7 +297,12 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
 
     // The return type is checked here, so that it covers a scalar function whichever way it is
     // invoked, such as through a magic method, and an aggregate function.
-    TypeUtils.checkNoQualifierInRegisteredRoutineReturnType(bound.resultType(), bound.name())
+    if (conf.isFileTypeEnabled) {
+      val resultType = bound.resultType()
+      val routineName = displayName.map(_.quotedString).getOrElse(toSQLId(Seq(bound.name())))
+      TypeUtils.checkNoQualifierInRoutineSignature(Seq(resultType), routineName)
+      TypeUtils.checkNoFileTypeMapKeyInReturnType(resultType, routineName)
+    }
 
     bound match {
       case scalarFunc: ScalarFunction[_] =>
