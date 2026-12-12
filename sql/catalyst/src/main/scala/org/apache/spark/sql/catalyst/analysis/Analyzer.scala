@@ -178,11 +178,12 @@ case class AnalysisContext(
     // optional field (`v.missing?`) resolved to NULL, which `VariableResolution` records. A
     // temporary view, temporary ALTER VIEW, or CACHE TABLE AS SELECT stores the names in its
     // metadata so they resolve when the stored view text is analyzed again. A persisted
-    // CREATE/ALTER VIEW instead rejects them -- usually in
-    // `ResolveIdentifierClause` while resolving the body, and otherwise (e.g. an IDENTIFIER nested
-    // in a scalar subquery) by persisted-view validation: `verifyTemporaryObjectsNotExists`, which
-    // the v1 runnable commands call while executing and the v2 commands reach during analysis via
-    // `CheckViewReferences`. When `spark.sql.legacy.allowSessionVariableInPersistedView` is set,
+    // CREATE/ALTER VIEW instead rejects them. `ResolveIdentifierClause` rejects most IDENTIFIER
+    // clause variables while resolving the body, and persisted-view validation rejects the others,
+    // such as a GAP FILL or `v.missing?` variable or an IDENTIFIER nested in a scalar subquery:
+    // `verifyTemporaryObjectsNotExists`, which the v1 runnable commands call while executing and
+    // the v2 commands reach during analysis via `CheckViewReferences`. When
+    // `spark.sql.legacy.allowSessionVariableInPersistedView` is set,
     // the persisted paths simply discard the set. SQL function creation consumes it the same way
     // (SPARK-59970): a persistent function rejects the names, or discards them under the legacy
     // flag, and a temporary function stores them as informational metadata in its
