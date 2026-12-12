@@ -5460,7 +5460,7 @@ object functions {
    * @param e
    *   angle in radians. A column that evaluates to a double.
    * @return
-   *   cosine of the angle, as if computed by `java.lang.Math.cos`. Returns a column that
+   *   cosine of the angle, as if computed by `java.lang.StrictMath.cos`. Returns a column that
    *   evaluates to a double.
    *
    * @group math_funcs
@@ -5472,7 +5472,7 @@ object functions {
    * @param columnName
    *   angle in radians. A column that evaluates to a double.
    * @return
-   *   cosine of the angle, as if computed by `java.lang.Math.cos`. Returns a column that
+   *   cosine of the angle, as if computed by `java.lang.StrictMath.cos`. Returns a column that
    *   evaluates to a double.
    * @group math_funcs
    * @since 1.4.0
@@ -6522,8 +6522,8 @@ object functions {
    * @param e
    *   angle in radians. A column that evaluates to a double.
    * @return
-   *   sine of the angle, as if computed by `java.lang.Math.sin`. Returns a column that evaluates
-   *   to a double.
+   *   sine of the angle, as if computed by `java.lang.StrictMath.sin`. Returns a column that
+   *   evaluates to a double.
    *
    * @group math_funcs
    * @since 1.4.0
@@ -6534,8 +6534,8 @@ object functions {
    * @param columnName
    *   angle in radians. A column that evaluates to a double.
    * @return
-   *   sine of the angle, as if computed by `java.lang.Math.sin`. Returns a column that evaluates
-   *   to a double.
+   *   sine of the angle, as if computed by `java.lang.StrictMath.sin`. Returns a column that
+   *   evaluates to a double.
    * @group math_funcs
    * @since 1.4.0
    */
@@ -6567,8 +6567,8 @@ object functions {
    * @param e
    *   angle in radians. A column that evaluates to a double.
    * @return
-   *   tangent of the given value, as if computed by `java.lang.Math.tan`. Returns a column that
-   *   evaluates to a double.
+   *   tangent of the given value, as if computed by `java.lang.StrictMath.tan`. Returns a column
+   *   that evaluates to a double.
    *
    * @group math_funcs
    * @since 1.4.0
@@ -6579,8 +6579,8 @@ object functions {
    * @param columnName
    *   angle in radians. A column that evaluates to a double.
    * @return
-   *   tangent of the given value, as if computed by `java.lang.Math.tan`. Returns a column that
-   *   evaluates to a double.
+   *   tangent of the given value, as if computed by `java.lang.StrictMath.tan`. Returns a column
+   *   that evaluates to a double.
    * @group math_funcs
    * @since 1.4.0
    */
@@ -6590,8 +6590,8 @@ object functions {
    * @param e
    *   hyperbolic angle. A column that evaluates to a double.
    * @return
-   *   hyperbolic tangent of the given value, as if computed by `java.lang.Math.tanh`. Returns a
-   *   column that evaluates to a double.
+   *   hyperbolic tangent of the given value, as if computed by `java.lang.StrictMath.tanh`.
+   *   Returns a column that evaluates to a double.
    * @group math_funcs
    * @since 1.4.0
    */
@@ -6601,8 +6601,8 @@ object functions {
    * @param columnName
    *   hyperbolic angle. A column that evaluates to a double.
    * @return
-   *   hyperbolic tangent of the given value, as if computed by `java.lang.Math.tanh`. Returns a
-   *   column that evaluates to a double.
+   *   hyperbolic tangent of the given value, as if computed by `java.lang.StrictMath.tanh`.
+   *   Returns a column that evaluates to a double.
    * @group math_funcs
    * @since 1.4.0
    */

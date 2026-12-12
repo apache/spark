@@ -9986,6 +9986,19 @@ object SQLConf {
     .booleanConf
     .createWithDefault(false)
 
+  val LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS =
+    buildConf("spark.sql.legacy.useJavaMathForTrigonometricFunctions")
+      .internal()
+      .doc("When set to true, sin, cos, tan, cot, sec, csc, tanh and cbrt use java.lang.Math, " +
+        "as before Spark 4.5. Its results can differ in the last bit across platforms and JDK " +
+        "versions, because the JVM replaces these functions with hardware-specific intrinsics. " +
+        "When false, they use java.lang.StrictMath, which returns the same result on every " +
+        "platform.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_UNIFORM_INTEGRAL_TRUNCATE =
     buildConf("spark.sql.legacy.uniformIntegralTruncate")
       .internal()

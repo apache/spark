@@ -127,12 +127,16 @@ class MathFunctionsSuite extends SharedSparkSession {
   }
 
   test("sin") {
-    testOneToOneMathFunction(sin, math.sin)
+    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+      testOneToOneMathFunction(sin, StrictMath.sin)
+    }
   }
 
   test("csc") {
-    testOneToOneMathFunction(csc,
-      (x: Double) => (1 / math.sin(x)) )
+    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+      testOneToOneMathFunction(csc,
+        (x: Double) => (1 / StrictMath.sin(x)) )
+    }
   }
 
   test("asin") {
@@ -157,12 +161,16 @@ class MathFunctionsSuite extends SharedSparkSession {
   }
 
   test("cos") {
-    testOneToOneMathFunction(cos, math.cos)
+    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+      testOneToOneMathFunction(cos, StrictMath.cos)
+    }
   }
 
   test("sec") {
-    testOneToOneMathFunction(sec,
-      (x: Double) => (1 / math.cos(x)) )
+    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+      testOneToOneMathFunction(sec,
+        (x: Double) => (1 / StrictMath.cos(x)) )
+    }
   }
 
   test("acos") {
@@ -185,12 +193,16 @@ class MathFunctionsSuite extends SharedSparkSession {
   }
 
   test("tan") {
-    testOneToOneMathFunction(tan, math.tan)
+    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+      testOneToOneMathFunction(tan, StrictMath.tan)
+    }
   }
 
   test("cot") {
-    testOneToOneMathFunction(cot,
-      (x: Double) => (1 / math.tan(x)) )
+    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+      testOneToOneMathFunction(cot,
+        (x: Double) => (1 / StrictMath.tan(x)) )
+    }
   }
 
   test("atan") {
@@ -198,7 +210,9 @@ class MathFunctionsSuite extends SharedSparkSession {
   }
 
   test("tanh") {
-    testOneToOneMathFunction(tanh, math.tanh)
+    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+      testOneToOneMathFunction(tanh, StrictMath.tanh)
+    }
   }
 
   test("atanh") {
@@ -223,7 +237,32 @@ class MathFunctionsSuite extends SharedSparkSession {
   }
 
   test("cbrt") {
-    testOneToOneMathFunction(cbrt, math.cbrt)
+    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+      testOneToOneMathFunction(cbrt, StrictMath.cbrt)
+    }
+  }
+
+  test("SPARK-62895: legacy config switches sin, cos, tan, cot, sec, csc, tanh and cbrt to Math") {
+    val conf = SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key
+    val fs: Seq[(Column => Column, Double => Double, Double => Double)] = Seq(
+      (sin, Math.sin, StrictMath.sin),
+      (cos, Math.cos, StrictMath.cos),
+      (tan, Math.tan, StrictMath.tan),
+      (cot, x => 1 / Math.tan(x), x => 1 / StrictMath.tan(x)),
+      (sec, x => 1 / Math.cos(x), x => 1 / StrictMath.cos(x)),
+      (csc, x => 1 / Math.sin(x), x => 1 / StrictMath.sin(x)),
+      (tanh, Math.tanh, StrictMath.tanh),
+      (cbrt, Math.cbrt, StrictMath.cbrt))
+    val inputs = Seq(0.08, 0.1, 0.22, 0.48, 0.7)
+    val df = inputs.toDF("x")
+    Seq(true, false).foreach { useMath =>
+      withSQLConf(conf -> useMath.toString) {
+        fs.foreach { case (c, math, strict) =>
+          val f = if (useMath) math else strict
+          checkAnswer(df.select(c($"x")), inputs.map(x => Row(f(x))))
+        }
+      }
+    }
   }
 
   test("ceil and ceiling") {

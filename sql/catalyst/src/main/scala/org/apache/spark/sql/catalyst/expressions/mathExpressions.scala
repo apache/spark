@@ -86,6 +86,21 @@ abstract class UnaryMathExpression(val f: Double => Double, name: String)
   }
 }
 
+/**
+ * Mixin for math functions that call java.lang.StrictMath, or java.lang.Math when
+ * `spark.sql.legacy.useJavaMathForTrigonometricFunctions` is true. The flag is read when the
+ * expression is created, so the interpreted function and the generated code agree.
+ */
+trait StrictMathFunction { self: UnaryMathExpression =>
+  def useJavaMath: Boolean
+  protected def mathClass: String = if (useJavaMath) "java.lang.Math" else "java.lang.StrictMath"
+}
+
+object StrictMathFunction {
+  def useJavaMathDefault: Boolean =
+    SQLConf.get.getConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS)
+}
+
 abstract class UnaryLogExpression(f: Double => Double, name: String)
     extends UnaryMathExpression(f, name) {
 
@@ -255,7 +270,10 @@ case class Atan(child: Expression) extends UnaryMathExpression(math.atan, "ATAN"
 }
 
 @ExpressionDescription(
-  usage = "_FUNC_(expr) - Returns the cube root of `expr`.",
+  usage = """
+    _FUNC_(expr) - Returns the cube root of `expr`, as if computed by
+      `java.lang.StrictMath._FUNC_`.
+  """,
   arguments = """
     Arguments:
       * expr - The expression to compute the cube root of.
@@ -268,7 +286,13 @@ case class Atan(child: Expression) extends UnaryMathExpression(math.atan, "ATAN"
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Cbrt(child: Expression) extends UnaryMathExpression(math.cbrt, "CBRT") {
+case class Cbrt(child: Expression, useJavaMath: Boolean = StrictMathFunction.useJavaMathDefault)
+  extends UnaryMathExpression(if (useJavaMath) Math.cbrt else StrictMath.cbrt, "CBRT")
+  with StrictMathFunction {
+  def this(child: Expression) = this(child, StrictMathFunction.useJavaMathDefault)
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    defineCodeGen(ctx, ev, c => s"$mathClass.cbrt($c)")
+  }
   override protected def withNewChildInternal(newChild: Expression): Cbrt = copy(child = newChild)
 }
 
@@ -384,7 +408,7 @@ case class RoundCeil(child: Expression, scale: Expression)
 @ExpressionDescription(
   usage = """
     _FUNC_(expr) - Returns the cosine of `expr`, as if computed by
-      `java.lang.Math._FUNC_`.
+      `java.lang.StrictMath._FUNC_`.
   """,
   arguments = """
     Arguments:
@@ -398,13 +422,20 @@ case class RoundCeil(child: Expression, scale: Expression)
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Cos(child: Expression) extends UnaryMathExpression(math.cos, "COS") {
+case class Cos(child: Expression, useJavaMath: Boolean = StrictMathFunction.useJavaMathDefault)
+  extends UnaryMathExpression(if (useJavaMath) Math.cos else StrictMath.cos, "COS")
+  with StrictMathFunction {
+  def this(child: Expression) = this(child, StrictMathFunction.useJavaMathDefault)
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    defineCodeGen(ctx, ev, c => s"$mathClass.cos($c)")
+  }
   override protected def withNewChildInternal(newChild: Expression): Cos = copy(child = newChild)
 }
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the secant of `expr`, as if computed by `1/java.lang.Math.cos`.
+    _FUNC_(expr) - Returns the secant of `expr`, as if computed by
+      `1/java.lang.StrictMath.cos`.
   """,
   arguments = """
     Arguments:
@@ -418,10 +449,13 @@ case class Cos(child: Expression) extends UnaryMathExpression(math.cos, "COS") {
   """,
   since = "3.3.0",
   group = "math_funcs")
-case class Sec(child: Expression)
-  extends UnaryMathExpression((x: Double) => 1 / math.cos(x), "SEC") {
+case class Sec(child: Expression, useJavaMath: Boolean = StrictMathFunction.useJavaMathDefault)
+  extends UnaryMathExpression(
+    (x: Double) => 1 / (if (useJavaMath) Math.cos(x) else StrictMath.cos(x)), "SEC")
+  with StrictMathFunction {
+  def this(child: Expression) = this(child, StrictMathFunction.useJavaMathDefault)
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    defineCodeGen(ctx, ev, c => s"${ev.value} = 1 / java.lang.Math.cos($c);")
+    defineCodeGen(ctx, ev, c => s"${ev.value} = 1 / $mathClass.cos($c);")
   }
   override protected def withNewChildInternal(newChild: Expression): Sec = copy(child = newChild)
 }
@@ -1042,7 +1076,9 @@ case class Signum(child: Expression) extends UnaryMathExpression(math.signum, "S
 }
 
 @ExpressionDescription(
-  usage = "_FUNC_(expr) - Returns the sine of `expr`, as if computed by `java.lang.Math._FUNC_`.",
+  usage = """
+    _FUNC_(expr) - Returns the sine of `expr`, as if computed by `java.lang.StrictMath._FUNC_`.
+  """,
   arguments = """
     Arguments:
       * expr - angle in radians
@@ -1055,13 +1091,20 @@ case class Signum(child: Expression) extends UnaryMathExpression(math.signum, "S
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Sin(child: Expression) extends UnaryMathExpression(math.sin, "SIN") {
+case class Sin(child: Expression, useJavaMath: Boolean = StrictMathFunction.useJavaMathDefault)
+  extends UnaryMathExpression(if (useJavaMath) Math.sin else StrictMath.sin, "SIN")
+  with StrictMathFunction {
+  def this(child: Expression) = this(child, StrictMathFunction.useJavaMathDefault)
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    defineCodeGen(ctx, ev, c => s"$mathClass.sin($c)")
+  }
   override protected def withNewChildInternal(newChild: Expression): Sin = copy(child = newChild)
 }
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the cosecant of `expr`, as if computed by `1/java.lang.Math.sin`.
+    _FUNC_(expr) - Returns the cosecant of `expr`, as if computed by
+      `1/java.lang.StrictMath.sin`.
   """,
   arguments = """
     Arguments:
@@ -1075,10 +1118,13 @@ case class Sin(child: Expression) extends UnaryMathExpression(math.sin, "SIN") {
   """,
   since = "3.3.0",
   group = "math_funcs")
-case class Csc(child: Expression)
-  extends UnaryMathExpression((x: Double) => 1 / math.sin(x), "CSC") {
+case class Csc(child: Expression, useJavaMath: Boolean = StrictMathFunction.useJavaMathDefault)
+  extends UnaryMathExpression(
+    (x: Double) => 1 / (if (useJavaMath) Math.sin(x) else StrictMath.sin(x)), "CSC")
+  with StrictMathFunction {
+  def this(child: Expression) = this(child, StrictMathFunction.useJavaMathDefault)
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    defineCodeGen(ctx, ev, c => s"${ev.value} = 1 / java.lang.Math.sin($c);")
+    defineCodeGen(ctx, ev, c => s"${ev.value} = 1 / $mathClass.sin($c);")
   }
   override protected def withNewChildInternal(newChild: Expression): Csc = copy(child = newChild)
 }
@@ -1149,7 +1195,8 @@ case class Sqrt(child: Expression) extends UnaryMathExpression(math.sqrt, "SQRT"
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the tangent of `expr`, as if computed by `java.lang.Math._FUNC_`.
+    _FUNC_(expr) - Returns the tangent of `expr`, as if computed by
+      `java.lang.StrictMath._FUNC_`.
   """,
   arguments = """
     Arguments:
@@ -1163,13 +1210,20 @@ case class Sqrt(child: Expression) extends UnaryMathExpression(math.sqrt, "SQRT"
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Tan(child: Expression) extends UnaryMathExpression(math.tan, "TAN") {
+case class Tan(child: Expression, useJavaMath: Boolean = StrictMathFunction.useJavaMathDefault)
+  extends UnaryMathExpression(if (useJavaMath) Math.tan else StrictMath.tan, "TAN")
+  with StrictMathFunction {
+  def this(child: Expression) = this(child, StrictMathFunction.useJavaMathDefault)
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    defineCodeGen(ctx, ev, c => s"$mathClass.tan($c)")
+  }
   override protected def withNewChildInternal(newChild: Expression): Tan = copy(child = newChild)
 }
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the cotangent of `expr`, as if computed by `1/java.lang.Math.tan`.
+    _FUNC_(expr) - Returns the cotangent of `expr`, as if computed by
+      `1/java.lang.StrictMath.tan`.
   """,
   arguments = """
     Arguments:
@@ -1183,10 +1237,13 @@ case class Tan(child: Expression) extends UnaryMathExpression(math.tan, "TAN") {
   """,
   since = "2.3.0",
   group = "math_funcs")
-case class Cot(child: Expression)
-  extends UnaryMathExpression((x: Double) => 1 / math.tan(x), "COT") {
+case class Cot(child: Expression, useJavaMath: Boolean = StrictMathFunction.useJavaMathDefault)
+  extends UnaryMathExpression(
+    (x: Double) => 1 / (if (useJavaMath) Math.tan(x) else StrictMath.tan(x)), "COT")
+  with StrictMathFunction {
+  def this(child: Expression) = this(child, StrictMathFunction.useJavaMathDefault)
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    defineCodeGen(ctx, ev, c => s"${ev.value} = 1 / java.lang.Math.tan($c);")
+    defineCodeGen(ctx, ev, c => s"${ev.value} = 1 / $mathClass.tan($c);")
   }
   override protected def withNewChildInternal(newChild: Expression): Cot = copy(child = newChild)
 }
@@ -1194,7 +1251,7 @@ case class Cot(child: Expression)
 @ExpressionDescription(
   usage = """
     _FUNC_(expr) - Returns the hyperbolic tangent of `expr`, as if computed by
-      `java.lang.Math._FUNC_`.
+      `java.lang.StrictMath._FUNC_`.
   """,
   arguments = """
     Arguments:
@@ -1208,7 +1265,13 @@ case class Cot(child: Expression)
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Tanh(child: Expression) extends UnaryMathExpression(math.tanh, "TANH") {
+case class Tanh(child: Expression, useJavaMath: Boolean = StrictMathFunction.useJavaMathDefault)
+  extends UnaryMathExpression(if (useJavaMath) Math.tanh else StrictMath.tanh, "TANH")
+  with StrictMathFunction {
+  def this(child: Expression) = this(child, StrictMathFunction.useJavaMathDefault)
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    defineCodeGen(ctx, ev, c => s"$mathClass.tanh($c)")
+  }
   override protected def withNewChildInternal(newChild: Expression): Tanh = copy(child = newChild)
 }
 
