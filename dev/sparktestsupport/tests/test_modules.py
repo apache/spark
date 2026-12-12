@@ -30,9 +30,6 @@ class IsIgnoredFileTests(unittest.TestCase):
         self.assertTrue(modules.is_ignored_file(".asf.yaml"))
         self.assertFalse(modules.is_ignored_file("xasfZyaml"))
 
-    def test_sparktestsupport_tests_are_ignored(self):
-        self.assertTrue(modules.is_ignored_file("dev/sparktestsupport/tests/test_modules.py"))
-
     def test_sparktestsupport_source_is_not_ignored(self):
         self.assertFalse(modules.is_ignored_file("dev/sparktestsupport/modules.py"))
 
@@ -42,7 +39,6 @@ class IsIgnoredFileTests(unittest.TestCase):
             "sql/core/.agents/x.md",
             ".ignore",
             "python/.ignore",
-            "dev/agent_docs_lint.py",
         ]:
             self.assertTrue(modules.is_ignored_file(path), path)
         self.assertFalse(modules.is_ignored_file("x.agents/y.md"))

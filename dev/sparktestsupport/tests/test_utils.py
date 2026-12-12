@@ -53,6 +53,7 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             "dev/lint-js": {modules.lint_js},
             "dev/spark-test-image/lint/Dockerfile": {
                 modules.lint_js,
+                modules.lint_python,
                 modules.lint_java,
                 modules.lint_workflows,
             },
@@ -66,6 +67,60 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             modules.lint_js,
             determine_modules_for_files(["python/docs/source/_static/copybutton.js"]),
         )
+
+    def test_lint_python_module_selection(self):
+        self.assertIn(
+            modules.ShellScriptTestGoal("dev/lint-python"),
+            determine_shell_script_test_goals([modules.root], modules.TestStage.PRE_BUILD),
+        )
+        cases = {
+            "python/pyspark/core/context.py": {
+                modules.lint_python,
+                modules.pyspark_core,
+                modules.pyspark_periodic,
+            },
+            "python/pyspark/_typing.pyi": {
+                modules.lint_python,
+                modules.pyspark_core,
+                modules.pyspark_periodic,
+            },
+            "python/pyspark/tests/typing/test_core.yml": {
+                modules.lint_python,
+                modules.pyspark_core,
+                modules.pyspark_periodic,
+            },
+            "pyproject.toml": {modules.lint_python, modules.pyspark_base},
+            "python/mypy.ini": {
+                modules.lint_python,
+                modules.pyspark_core,
+                modules.pyspark_periodic,
+            },
+            "dev/lint-python": {modules.lint_python},
+            # A Python file that used to be ignored.
+            "dev/merge_spark_pr.py": {modules.lint_python},
+            # Test infrastructure Python files select build (which escalates to root).
+            "dev/run-tests.py": {modules.build, modules.lint_python},
+            "dev/is-changed.py": {modules.build, modules.lint_python},
+            "dev/sparktestsupport/modules.py": {modules.build, modules.lint_python},
+            # These unit tests run in every `precondition` job, so they do not need build.
+            "dev/sparktestsupport/tests/test_modules.py": {modules.lint_python},
+            # Python files without an owning module keep selecting root.
+            "dev/pip-sanity-check.py": {modules.lint_python, modules.root},
+            "sql/gen-sql-api-docs.py": {modules.lint_python, modules.root},
+            "sql/gen-sql-config-docs.py": {modules.lint_python, modules.root},
+            "sql/gen-sql-functions-docs.py": {modules.lint_python, modules.root},
+        }
+        for filename, expected in cases.items():
+            with self.subTest(filename=filename):
+                self.assertEqual(determine_modules_for_files([filename]), expected)
+
+        scala_changed = determine_modules_for_files(
+            ["sql/core/src/main/scala/org/apache/spark/sql/classic/Dataset.scala"]
+        )
+        scala_to_test = determine_modules_to_test(scala_changed)
+        self.assertNotIn(modules.lint_python, scala_changed)
+        self.assertNotIn(modules.lint_python, scala_to_test)
+        self.assertNotIn(modules.root, scala_to_test)
 
     def test_lint_java_module_selection(self):
         cases = {

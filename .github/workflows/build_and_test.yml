@@ -115,7 +115,7 @@ jobs:
           pandas=`./dev/is-changed.py -m $pyspark_pandas_modules`
           pyspark_periodic=`./dev/is-changed.py -m pyspark-periodic`
           pyspark_connect_old_client="$pyspark"
-          lint_python=true
+          lint_python=`./dev/is-changed.py -m lint-python`
           lint_workflows=`./dev/is-changed.py -m lint-workflows`
           if [[ "${{ github.repository }}" != 'apache/spark' ]]; then
             yarn=`./dev/is-changed.py -m yarn`
@@ -144,17 +144,6 @@ jobs:
               for f in $changed_files; do
                 case "$f" in
                   *transpile*) transpile=true; break ;;
-                esac
-              done
-              # Run the Python linter only when the files it checks, its configurations, its
-              # tools, or its steps in this workflow change.
-              lint_python=false
-              for f in $changed_files; do
-                case "$f" in
-                  *.py|*.pyi|*/tests/typing/*) lint_python=true; break ;;
-                  pyproject.toml|python/mypy.ini) lint_python=true; break ;;
-                  dev/lint-python|dev/spark-test-image/lint/*) lint_python=true; break ;;
-                  .github/workflows/build_and_test.yml) lint_python=true; break ;;
                 esac
               done
             fi
@@ -868,16 +857,17 @@ jobs:
     # The callers that pass `jobs` without `lint-python`, e.g. scheduled builds, run these steps.
     - name: List Python packages
       if: fromJson(needs.precondition.outputs.required).lint-python != 'false'
-      shell: 'script -q -e -c "bash {0}"'
       run: |
         lsb_release -a
         python3.12 --version
         python3.12 -m pip list
     - name: Python linter
       if: fromJson(needs.precondition.outputs.required).lint-python != 'false'
-      shell: 'script -q -e -c "bash {0}"'
-      run: |
-        PYTHON_EXECUTABLE=python3.12 ./dev/lint-python
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+        PYTHON_EXECUTABLE: python3.12
+      run: ./dev/run-tests --modules lint-python
     - name: JS linter
       env:
         SKIP_SCALA_BUILD: true
