@@ -18,7 +18,10 @@
 package org.apache.spark.sql.pipelines.graph
 
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 import scala.util.control.{NonFatal, NoStackTrace}
+
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, LogKeys}
@@ -104,6 +107,27 @@ object DatasetManager extends Logging {
     val inferredSchemas = resolvedDataflowGraph.inferSchemas(sessionCaseSensitive)
     val auxiliaryTableSpecs = resolvedDataflowGraph.auxiliaryTableSpecs(inferredSchemas)
 
+    // Check every table before truncating any, so a run rejected for ownership changes nothing.
+    // The loaded handles are reused by `materializeTable` below.
+    val existingTables: Map[TableIdentifier, Option[V2Table]] = tablesToMaterialize.map {
+      case (identifier, TableRefreshType(table, isFullRefresh)) =>
+        try {
+          val (catalog, catalogIdentifier) =
+            PipelinesCatalogUtils.resolveTableCatalog(context.spark, identifier)
+          val existingTableOpt = loadTableIfExists(catalog, catalogIdentifier)
+          if (isRecomputedFromScratch(table, isFullRefresh)) {
+            existingTableOpt.foreach(validateTableOwnership(table, _, context))
+          }
+          identifier -> existingTableOpt
+        } catch {
+          case NonFatal(e) =>
+            throw TableMaterializationException(
+              table.displayName,
+              cause = e.addOrigin(table.origin)
+            )
+        }
+    }
+
     // materialized [[DataflowGraph]] where each table has been materialized and each table
     // has metadata (e.g., normalized table storage path) populated
     val materializedGraph: DataflowGraph = try {
@@ -127,6 +151,7 @@ object DatasetManager extends Logging {
                 val (tableWithMaterializationMetadata, catalogTableEntity) = materializeTable(
                   resolvedDataflowGraph = resolvedDataflowGraph,
                   table = table,
+                  existingTableOpt = existingTables(table.identifier),
                   inferredSchemas = inferredSchemas,
                   isFullRefresh = isFullRefresh,
                   auxiliaryTableSpecOpt = auxiliaryTableSpecOpt,
@@ -294,6 +319,8 @@ object DatasetManager extends Logging {
    * catalog based on the given table and context.
    * @param resolvedDataflowGraph The resolved [[DataflowGraph]] used for table metadata.
    * @param table The table to be materialized.
+   * @param existingTableOpt The catalog table at `table`'s identifier as loaded by the caller, or
+   *                         None if no table exists there yet.
    * @param inferredSchemas The schemas inferred from the resolved graph, keyed by table.
    * @param isFullRefresh Whether this table should be full refreshed or not.
    * @param auxiliaryTableSpecOpt The spec for the auxiliary table (if this table has one)
@@ -307,6 +334,7 @@ object DatasetManager extends Logging {
   private def materializeTable(
       resolvedDataflowGraph: DataflowGraph,
       table: Table,
+      existingTableOpt: Option[V2Table],
       inferredSchemas: Map[TableIdentifier, StructType],
       isFullRefresh: Boolean,
       auxiliaryTableSpecOpt: Option[AuxiliaryTableSpec],
@@ -320,7 +348,21 @@ object DatasetManager extends Logging {
     val outputSchema = table.specifiedSchema.getOrElse(
       inferredSchemas(table.identifier).asNullable
     )
-    val mergedProperties = resolveTableProperties(table, identifier)
+
+    // A streaming table on a non-full-refresh run is maintained incrementally: its existing data is
+    // preserved and its schema is merged with (not replaced by) the schema computed in this run.
+    // Every other case (materialized views, and any full refresh) is recomputed from scratch:
+    // existing data is wiped and the schema is taken directly from this run's computed schema.
+    val isTableIncrementallyUpdated = !isRecomputedFromScratch(table, isFullRefresh)
+
+    // Record this pipeline as the owner; see [[validateTableOwnership]]. An incremental run keeps
+    // the recorded owner so that several pipelines can append to one streaming table.
+    val ownershipProperty = if (existingTableOpt.isEmpty || !isTableIncrementallyUpdated) {
+      Map(PipelinesTableProperties.storageRootProperty -> new Path(context.storageRoot).toString)
+    } else {
+      Map.empty[String, String]
+    }
+    val mergedProperties = resolveTableProperties(table, identifier) ++ ownershipProperty
     val partitioning = table.partitionCols.toSeq.flatten.map(Expressions.identity)
     val clustering = table.clusterCols.map(cols =>
       ClusterByTransform(cols.map(col => Expressions.column(col)))
@@ -336,8 +378,6 @@ object DatasetManager extends Logging {
 
     val allTransforms = partitioning ++ clustering
 
-    val existingTableOpt = loadTableIfExists(catalog, identifier)
-
     // Error if partitioning/clustering doesn't match
     existingTableOpt.foreach { existingTable =>
       val existingTransforms = existingTable.partitioning().toSeq
@@ -351,12 +391,6 @@ object DatasetManager extends Logging {
         )
       }
     }
-
-    // A streaming table on a non-full-refresh run is maintained incrementally: its existing data is
-    // preserved and its schema is merged with (not replaced by) the schema computed in this run.
-    // Every other case (materialized views, and any full refresh) is recomputed from scratch:
-    // existing data is wiped and the schema is taken directly from this run's computed schema.
-    val isTableIncrementallyUpdated = table.isStreamingTable && !isFullRefresh
 
     // Wipe the data if we need to
     if (existingTableOpt.isDefined && !isTableIncrementallyUpdated) {
@@ -436,6 +470,54 @@ object DatasetManager extends Logging {
       )
 
     (tableWithMaterializationMetadata, catalogTableEntity)
+  }
+
+  /**
+   * Whether materializing `table` in this run discards its existing data and schema: true for a
+   * materialized view and for any full refresh. A streaming table on a non-full-refresh run is
+   * maintained incrementally instead.
+   */
+  private def isRecomputedFromScratch(table: Table, isFullRefresh: Boolean): Boolean = {
+    !table.isStreamingTable || isFullRefresh
+  }
+
+  /**
+   * Rejects recomputing `existingTable` from scratch (a materialized view refresh or a streaming
+   * table full refresh) when it belongs to a different pipeline, so that one pipeline cannot
+   * silently replace another pipeline's data.
+   *
+   * A table belongs to the pipeline whose storage root is recorded in its
+   * [[PipelinesTableProperties.storageRootProperty]] property. The pipeline that creates a table,
+   * or recomputes it from scratch, records its own storage root there. Roots are compared after
+   * normalization as Hadoop [[Path]]s, so `file:///x/` and `file:/x` are the same pipeline.
+   * A table with no recorded storage root (created by an earlier release, or outside any pipeline)
+   * is adopted by the pipeline that recomputes it. Incremental runs of streaming tables are not
+   * checked and do not change the recorded owner.
+   */
+  private def validateTableOwnership(
+      table: Table,
+      existingTable: V2Table,
+      context: PipelineUpdateContext): Unit = {
+    val storageRoot = new Path(context.storageRoot).toString
+    Option(existingTable.properties().get(PipelinesTableProperties.storageRootProperty)) match {
+      case None =>
+        logInfo(log"Table ${MDC(LogKeys.TABLE_NAME, table.identifier.quotedString)} records no " +
+          log"pipeline storage root; this pipeline, with storage root " +
+          log"${MDC(LogKeys.PATH, storageRoot)}, becomes its owner.")
+      case Some(recorded) =>
+        // A recorded value that is not a valid path is compared as written.
+        val recordedStorageRoot = Try(new Path(recorded).toString).getOrElse(recorded)
+        if (recordedStorageRoot != storageRoot) {
+          throw new AnalysisException(
+            errorClass = "PIPELINE_TABLE_OWNED_BY_ANOTHER_PIPELINE",
+            messageParameters = Map(
+              "tableName" -> table.identifier.quotedString,
+              "recordedStorageRoot" -> recordedStorageRoot,
+              "storageRoot" -> storageRoot
+            )
+          )
+        }
+    }
   }
 
   /**
