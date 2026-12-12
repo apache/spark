@@ -28,7 +28,7 @@ import org.apache.spark.sql.types._
 
 class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
 
-  test("SPARK-62609: file writes reject UUID schemas until value support is implemented") {
+  test("SPARK-62609: file writes reject UUID schemas pending datasource support") {
     val types = Seq(
       UuidType,
       ArrayType(UuidType),

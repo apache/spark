@@ -110,6 +110,7 @@ object TypeCoercion extends TypeCoercionBase {
 
   /** Promotes all the way to StringType. */
   private def stringPromotion(dt1: DataType, dt2: DataType): Option[DataType] = (dt1, dt2) match {
+    case (UuidType, _) | (_, UuidType) => None
     // [SPARK-50060] If a binary operation contains two collated string types with different
     // collation IDs, we can't decide which collation ID the result should have.
     case (st1: StringType, st2: StringType) if st1.collationId != st2.collationId => None
@@ -123,7 +124,7 @@ object TypeCoercion extends TypeCoercionBase {
     // If a binary comparison contains interval type and string type, we can't decide which
     // interval type the string should be promoted as. There are many possible interval
     // types, such as year interval, month interval, day interval, hour interval, etc.
-    case _: YearMonthIntervalType | _: DayTimeIntervalType => false
+    case _: YearMonthIntervalType | _: DayTimeIntervalType | UuidType => false
     // There is no need to add `Cast` for comparison between strings.
     case _: StringType => false
     case _: AtomicType => true
@@ -212,6 +213,9 @@ object TypeCoercion extends TypeCoercionBase {
 
       // Cast null type (usually from null literals) into target types
       case (NullType, target) => target.defaultConcreteType
+
+      case (UuidType, target) if !target.isInstanceOf[TypeCollection] => null
+      case (_, UuidType) => null
 
       case (s1: StringType, s2: StringType) =>
         if (s1.collationId == s2.collationId && StringHelper.isMoreConstrained(s1, s2)) {

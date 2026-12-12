@@ -138,9 +138,15 @@ object GenerateSafeProjection extends CodeGenerator[Seq[Expression], Projection]
   private def convertToSafe(
       ctx: CodegenContext,
       input: ExprValue,
-      dataType: DataType): ExprCode =
-    TypeOps(dataType).flatMap(_.rowRepresentationType).map(convertToSafe(ctx, input, _))
-      .getOrElse(convertToSafeDefault(ctx, input, dataType))
+      dataType: DataType): ExprCode = dataType match {
+    case UuidType =>
+      val output = ctx.freshName("uuid")
+      ExprCode(code"byte[] $output = $input.clone();",
+        FalseLiteral, JavaCode.variable(output, classOf[Array[Byte]]))
+    case _ =>
+      TypeOps(dataType).flatMap(_.rowRepresentationType).map(convertToSafe(ctx, input, _))
+        .getOrElse(convertToSafeDefault(ctx, input, dataType))
+  }
 
   private def convertToSafeDefault(
       ctx: CodegenContext,

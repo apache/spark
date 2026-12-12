@@ -58,9 +58,12 @@ class InterpretedSafeProjection(expressions: Seq[Expression]) extends Projection
   }
 
   // A framework type with a row representation is converted as that representation.
-  private def generateSafeValueConverter(dt: DataType): Any => Any =
-    TypeOps(dt).flatMap(_.rowRepresentationType).map(generateSafeValueConverter)
-      .getOrElse(generateSafeValueConverterDefault(dt))
+  private def generateSafeValueConverter(dt: DataType): Any => Any = dt match {
+    case UuidType => v => v.asInstanceOf[Array[Byte]].clone()
+    case _ =>
+      TypeOps(dt).flatMap(_.rowRepresentationType).map(generateSafeValueConverter)
+        .getOrElse(generateSafeValueConverterDefault(dt))
+  }
 
   // A nested value (an array element, a struct field, a map key or value) may be null, which the
   // array, struct and map converters cannot convert. The identity converter already keeps null.

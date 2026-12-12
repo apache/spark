@@ -42,8 +42,8 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
       // StringType binary equality support implies hashing support
       case s: StringType if s.supportsBinaryEquality => hashMap
       case _: StringType => treeMap
-      // Binary type data is `byte[]`, which can't use `==` to check equality.
-      case _: BinaryType => treeMap
+      // Binary-backed values use byte arrays, which have reference-based equality.
+      case _: BinaryType | _: UuidType => treeMap
       case _: AtomicType | _: CalendarIntervalType | _: NullType => hashMap
       case _ =>
         // for complex types, use interpreted ordering to be able to compare unsafe data with safe

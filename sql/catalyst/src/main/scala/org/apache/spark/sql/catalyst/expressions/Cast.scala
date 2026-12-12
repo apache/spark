@@ -95,6 +95,9 @@ object Cast extends QueryErrorsBase {
 
     case (NullType, _) => true
 
+    case (UuidType, s: StringType) => StringHelper.isPlainString(s)
+    case (UuidType, _) | (_, UuidType) => false
+
     // Geospatial types cannot be cast to/from other data types.
     case (fromType, toType) if isGeoSpatialType(fromType) != isGeoSpatialType(toType) => false
 
@@ -319,8 +322,19 @@ object Cast extends QueryErrorsBase {
       from: DataType,
       to: DataType,
       canCast: (DataType, DataType) => Boolean): Boolean = {
-    canCast(from, to) || (to.existsRecursively(_.isInstanceOf[FileType]) &&
-      canCast(from, to.transformRecursively { case _: FileType => FileType() }))
+    def convertsUuid(source: DataType, target: DataType): Boolean = (source, target) match {
+      case (UuidType, t) => t != UuidType
+      case (ArrayType(s, _), ArrayType(t, _)) => convertsUuid(s, t)
+      case (MapType(sk, sv, _), MapType(tk, tv, _)) =>
+        convertsUuid(sk, tk) || convertsUuid(sv, tv)
+      case (StructType(s), StructType(t)) =>
+        s.zip(t).exists { case (sf, tf) => convertsUuid(sf.dataType, tf.dataType) }
+      case (s, _) => s.existsRecursively(_ == UuidType)
+    }
+    // UUID requires an explicit conversion even under LEGACY store assignment.
+    !convertsUuid(from, to) && (canCast(from, to) ||
+      (to.existsRecursively(_.isInstanceOf[FileType]) &&
+        canCast(from, to.transformRecursively { case _: FileType => FileType() })))
   }
 
   /**
@@ -341,6 +355,9 @@ object Cast extends QueryErrorsBase {
     case (fromType, toType) if fromType == toType => true
 
     case (NullType, _) => true
+
+    case (UuidType, s: StringType) => StringHelper.isPlainString(s)
+    case (UuidType, _) | (_, UuidType) => false
 
     // Geospatial types cannot be cast to/from other data types.
     case (fromType, toType) if isGeoSpatialType(fromType) != isGeoSpatialType(toType) => false
@@ -636,6 +653,7 @@ object Cast extends QueryErrorsBase {
   def canANSIStoreAssign(from: DataType, to: DataType): Boolean = (from, to) match {
     case _ if from == to => true
     case (NullType, _) => true
+    case (UuidType, _) | (_, UuidType) => false
     case (_: NumericType, _: NumericType) => true
     case (_: AtomicType, _: StringType) => true
     case (_: CalendarIntervalType, _: StringType) => true

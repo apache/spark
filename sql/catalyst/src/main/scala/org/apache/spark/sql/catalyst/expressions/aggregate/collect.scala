@@ -240,7 +240,7 @@ case class CollectSet(
   override protected def bufferContainsNull: Boolean = !ignoreNulls
 
   override lazy val bufferElementType = child.dataType match {
-    case BinaryType => ArrayType(ByteType)
+    case BinaryType | UuidType => ArrayType(ByteType)
     // Float/double are keyed by their bit pattern (see convertToBufferElement), so the
     // buffer holds the integral bits; eval() converts them back to float/double.
     case DoubleType => LongType
@@ -356,11 +356,12 @@ case class CollectSet(
     new CollationKeyedElement(collationKeyBytes(value), complexNormalizer(value))
   } else child.dataType match {
     /*
-     * collect_set() of BinaryType should not return duplicate elements,
+     * collect_set() of binary-backed types should not return duplicate elements,
      * Java byte arrays use referential equality and identity hash codes
      * so we need to use a different catalyst value for arrays
      */
-    case BinaryType => UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
+    case BinaryType | UuidType =>
+      UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
     // mutable.HashSet[Any] compares boxed Double/Float with IEEE equality, where NaN != NaN,
     // so normalizing the value alone wouldn't collapse NaNs - keying on doubleToLongBits/
     // floatToIntBits does (and the NORMALIZER step keeps -0.0/0.0 deduped). Complex types
@@ -377,7 +378,7 @@ case class CollectSet(
 
   override def eval(buffer: mutable.HashSet[Any]): Any = {
     val array = child.dataType match {
-      case BinaryType =>
+      case BinaryType | UuidType =>
         buffer.iterator.map {
           case null => null
           case v => v.asInstanceOf[ArrayData].toByteArray()
@@ -540,7 +541,7 @@ case class CollectUnion(
   // The buffer stores distinct elements. Mirror CollectSet's keying so equality is correct
   // for float/double (bit pattern) and binary (byte array) element types.
   override lazy val bufferElementType: DataType = elementType match {
-    case BinaryType => ArrayType(ByteType)
+    case BinaryType | UuidType => ArrayType(ByteType)
     case DoubleType => LongType
     case FloatType => IntegerType
     case other => other
@@ -554,7 +555,8 @@ case class CollectUnion(
 
   override def convertToBufferElement(value: Any): Any = elementType match {
     // See CollectSet.convertToBufferElement for why binary/float/double are keyed specially.
-    case BinaryType => UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
+    case BinaryType | UuidType =>
+      UnsafeArrayData.fromPrimitiveArray(value.asInstanceOf[Array[Byte]])
     case DoubleType =>
       java.lang.Double.doubleToLongBits(
         NormalizeFloatingNumbers.DOUBLE_NORMALIZER(value).asInstanceOf[Double])
@@ -585,7 +587,7 @@ case class CollectUnion(
 
   override def eval(buffer: mutable.HashSet[Any]): Any = {
     val array = elementType match {
-      case BinaryType =>
+      case BinaryType | UuidType =>
         buffer.iterator.map {
           case null => null
           case v => v.asInstanceOf[ArrayData].toByteArray()

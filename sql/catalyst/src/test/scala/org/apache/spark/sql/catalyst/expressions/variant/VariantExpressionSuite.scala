@@ -1372,10 +1372,11 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkErrorInSchemaOf(Array(primitiveHeader(25)), 25)
   }
 
-  test("schema_of_variant - non-spark types") {
+  test("schema_of_variant - native UUID metadata") {
     val emptyMetadata = Array[Byte](VERSION, 0, 0)
 
-    // UUID
+    // Schema inspection recognizes UUID, but native Variant UUID casts remain unsupported.
+    assert(!VariantGet.checkDataType(UuidType))
     val uuidVal = Array(primitiveHeader(UUID)) ++ createArray[Byte](16, 1.toByte)
     val uuid = Literal(new VariantVal(uuidVal, emptyMetadata))
     checkEvaluation(SchemaOfVariant(uuid), s"UUID")
