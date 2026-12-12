@@ -225,7 +225,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
             s.children.forall(_.output.length == s.children.head.output.length) &&
             !s.resolvedExceptCharLengths =>
           val newChildren: Seq[LogicalPlan] = withOrigin(s.origin) {
-            buildNewChildrenWithWiderTypes(s.children)
+            buildNewChildrenWithWiderTypes(s.children, isUnion = true)
           }
           if (newChildren.isEmpty) {
             s -> Nil
@@ -253,7 +253,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
               if (widerType.isDefined && widerType.get == dt) {
                 if (attr.dataType != dt) {
                   Alias(Cast(attr, dt), attr.name)(
-                    explicitMetadata = CharVarcharUtils.metadataOfCast(attr.metadata, dt))
+                    explicitMetadata = Union.coercionCastMetadata(attr, dt)
+                      .orElse(CharVarcharUtils.metadataOfCast(attr.metadata, dt)))
                 } else {
                   attr
                 }
@@ -266,7 +267,9 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
     }
 
     /** Build new children with the widest types for each attribute among all the children */
-    private def buildNewChildrenWithWiderTypes(children: Seq[LogicalPlan]): Seq[LogicalPlan] = {
+    private def buildNewChildrenWithWiderTypes(
+        children: Seq[LogicalPlan],
+        isUnion: Boolean = false): Seq[LogicalPlan] = {
       require(children.forall(_.output.length == children.head.output.length))
 
       // Get a sequence of data types, each of which is the widest type of this specific attribute
@@ -279,7 +282,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
         val keepCharTypes =
           CharVarcharUtils.keepsCharTypesInCast(
             children.map(_.output), targetTypes, SetOperationCharPadding.isEnabled)
-        children.map(widenTypes(_, targetTypes, keepCharTypes))
+        children.map(widenTypes(_, targetTypes, keepCharTypes, isUnion))
       } else {
         Nil
       }
@@ -299,20 +302,24 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
       getWidestTypes(children, attrIndex + 1, castedTypes)
     }
 
-    /** Given a plan, add an extra project on top to widen some columns' data types. */
+    /**
+     * Given a plan, add an extra project on top to widen some columns' data types. For a union,
+     * a cast that changes only nullability keeps the column's declared CHAR/VARCHAR type, see
+     * Union.coercionCastMetadata. Otherwise a cast keeps the CHAR types of the value that it
+     * doesn't change where the set operation can pad them, see SetOperationCharPadding.
+     */
     private def widenTypes(
         plan: LogicalPlan,
         targetTypes: Seq[Option[DataType]],
-        keepCharTypes: Seq[Boolean]): LogicalPlan = {
+        keepCharTypes: Seq[Boolean],
+        isUnion: Boolean): LogicalPlan = {
       var changed = false
       val casted = plan.output.zip(targetTypes).zip(keepCharTypes).map {
         case ((e, Some(dt)), keepCharType) if e.dataType != dt =>
           changed = true
-          // The cast keeps the CHAR types of the value that it doesn't change, where the set
-          // operation can pad them, see SetOperationCharPadding.
-          Alias(Cast(e, dt, Some(conf.sessionLocalTimeZone)), e.name)(
-            explicitMetadata =
-              if (keepCharType) CharVarcharUtils.metadataOfCast(e.metadata, dt) else None)
+          val metadata = (if (isUnion) Union.coercionCastMetadata(e, dt) else None)
+            .orElse(if (keepCharType) CharVarcharUtils.metadataOfCast(e.metadata, dt) else None)
+          Alias(Cast(e, dt, Some(conf.sessionLocalTimeZone)), e.name)(explicitMetadata = metadata)
         case ((e, _), _) => e
       }
       if (changed) {
