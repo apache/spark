@@ -226,3 +226,11 @@ class AnalysisException protected (
 
   override lazy val origin: Origin = Origin(line, startPosition)
 }
+
+private[sql] class DisabledTypeException(condition: String, source: Origin)
+    extends AnalysisException(condition, Map.empty[String, String], source.forTypeError) {
+  private val hasOrigin = source != Origin()
+
+  override def withPosition(origin: Origin): AnalysisException =
+    if (hasOrigin) this else new DisabledTypeException(condition, origin)
+}

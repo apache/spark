@@ -168,11 +168,17 @@ case class PositionMapper(
  */
 object PositionMapper {
 
-  private[sql] final class TypeErrorSource(
+  private[sql] sealed class TypeErrorSource(
       parsedText: String,
       val submittedText: Option[String],
       val previous: Option[PositionMapper])
       extends PositionMapper(parsedText, parsedText, Nil)
+
+  private[sql] final class PreExpandedCommand(
+      val submitted: String,
+      expanded: String,
+      previous: Option[PositionMapper])
+      extends TypeErrorSource(expanded, None, previous)
 
   private[sql] def parameterMapper(mapper: Option[PositionMapper]): Option[PositionMapper] =
     mapper match {

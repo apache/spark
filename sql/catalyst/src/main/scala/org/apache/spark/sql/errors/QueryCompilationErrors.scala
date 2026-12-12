@@ -22,7 +22,7 @@ import java.util.Locale
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SPARK_DOC_ROOT, SparkException, SparkIllegalArgumentException, SparkThrowable, SparkUnsupportedOperationException}
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, DisabledTypeException}
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, FunctionIdentifier, InternalRow, QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, FunctionAlreadyExistsException, NamedRelation, NamespaceAlreadyExistsException, NoSuchFunctionException, NoSuchNamespaceException, NoSuchPartitionException, NoSuchTableException, Star, TableAlreadyExistsException, UnresolvedPlanId, UnresolvedRegex}
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, InvalidUDFClassException}
@@ -5472,15 +5472,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     disabledTypeError("UNSUPPORTED_FILE_TYPE", origin)
   }
 
-  def disabledTypeError(condition: String, source: Origin): AnalysisException = {
-    if (source == Origin()) {
-      new AnalysisException(condition, Map.empty[String, String], source)
-    } else {
-      new AnalysisException(condition, Map.empty[String, String], source.forTypeError) {
-        override def withPosition(origin: Origin): AnalysisException = this
-      }
-    }
-  }
+  def disabledTypeError(condition: String, source: Origin): AnalysisException =
+    new DisabledTypeException(condition, source)
 
   def fileTypeMissingQualifierError(colPath: Seq[String], dataType: DataType): Throwable = {
     new AnalysisException(

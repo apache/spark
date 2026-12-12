@@ -185,4 +185,13 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
       TypeUtils.failUnsupportedDataType(nested, SQLConf.get)
     }
   }
+
+  test("failUnsupportedDataType retains the condition without JVM stack frames") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+      val origin = Origin(stackTrace = Some(Array.empty[StackTraceElement]))
+      checkError(intercept[AnalysisException] {
+        TypeUtils.failUnsupportedDataType(FileType.external, SQLConf.get, origin)
+      }, "UNSUPPORTED_FILE_TYPE", sqlState = Some("0A000"))
+    }
+  }
 }

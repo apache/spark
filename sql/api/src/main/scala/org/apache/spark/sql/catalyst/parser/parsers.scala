@@ -28,7 +28,7 @@ import org.antlr.v4.runtime.tree.TerminalNodeImpl
 
 import org.apache.spark.{QueryContext, SparkException, SparkThrowable, SparkThrowableHelper}
 import org.apache.spark.internal.{Logging, LogKeys}
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, DisabledTypeException}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext, WithOrigin}
 import org.apache.spark.sql.catalyst.util.SparkParserUtils
 import org.apache.spark.sql.errors.QueryParsingErrors
@@ -56,19 +56,24 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
   /** Get the builder (visitor) which converts a ParseTree into an AST. */
   protected def astBuilder: DataTypeAstBuilder
 
-  protected def parse[T](command: String)(toResult: SqlBaseParser => T): T =
-    parse(command, Some(command), hasLocalMapper = false)(toResult)
+  protected def parse[T](command: String)(toResult: SqlBaseParser => T): T = {
+    val submitted = AbstractParser.submittedCommand(command)
+    parse(command, submitted, command != submitted, hasLocalMapper = false)(toResult)
+  }
 
-  protected def parse[T](command: String, submittedText: Option[String], hasLocalMapper: Boolean)(
-      toResult: SqlBaseParser => T): T = {
+  protected def parse[T](
+      command: String,
+      submitted: String,
+      variablesExpanded: Boolean,
+      hasLocalMapper: Boolean)(toResult: SqlBaseParser => T): T = {
     logDebug(s"Parsing command: $command")
 
     val ambient = CurrentOrigin.get.positionMapper
     val typeErrorSource =
-      Option.when(submittedText.isEmpty || (!hasLocalMapper && ambient.nonEmpty)) {
+      Option.when(variablesExpanded || (!hasLocalMapper && ambient.nonEmpty)) {
         new PositionMapper.TypeErrorSource(
           command,
-          submittedText,
+          Option.unless(variablesExpanded)(submitted),
           PositionMapper.parameterMapper(ambient))
       }
     val lexer = new SqlBaseLexer(
@@ -91,7 +96,7 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
         throw e.withCommand(command)
       case e: SparkThrowable with WithOrigin =>
         throw new ParseException(
-          command = Option(command),
+          command = Some(if (e.isInstanceOf[DisabledTypeException]) submitted else command),
           start = e.origin,
           errorClass = e.getCondition,
           messageParameters = e.getMessageParameters.asScala.toMap,
@@ -500,6 +505,23 @@ object DataTypeParser extends AbstractParser {
 }
 
 object AbstractParser extends Logging {
+  private[sql] def withPreExpandedCommand[T](submitted: String, expanded: String)(f: => T): T = {
+    if (expanded == submitted) return f
+    val origin = CurrentOrigin.get
+    val input = new PositionMapper.PreExpandedCommand(
+      submitted,
+      expanded,
+      PositionMapper.parameterMapper(origin.positionMapper))
+    CurrentOrigin.withOrigin(origin.copy(positionMapper = Some(input)))(f)
+  }
+
+  private[sql] def submittedCommand(command: String): String =
+    CurrentOrigin.get.positionMapper match {
+      case Some(input: PositionMapper.PreExpandedCommand) if input.substitutedText == command =>
+        input.submitted
+      case _ => command
+    }
+
   // Approximation based on experiments. Used to estimate the size of the DFA cache for the
   // `parserDfaCacheFlushRatio` threshold.
   final val BYTES_PER_DFA_STATE = 9700

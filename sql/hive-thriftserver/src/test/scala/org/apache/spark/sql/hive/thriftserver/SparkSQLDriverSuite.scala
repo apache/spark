@@ -19,33 +19,40 @@ package org.apache.spark.sql.hive.thriftserver
 
 import org.apache.spark.{SparkContext, SparkException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, MyParser, SparkSession}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.Utils.REDACTION_REPLACEMENT_TEXT
 
 class SparkSQLDriverSuite extends SharedSparkSession {
 
-  test("disabled types omit locations after CLI variable substitution") {
-    withSQLConf(SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key -> "true", "testvar" -> "t",
-        SQLConf.TIME_TYPE_ENABLED.key -> "false",
-        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
-      val driver = new SparkSQLDriver(spark)
-      try {
-        val column = intercept[AnalysisException] {
-          driver.run("ALTER TABLE ${testvar} REPLACE COLUMNS (ok INT, bad TIME)")
+  Seq(false, true).foreach { extension =>
+    test(s"disabled types omit locations after CLI variable substitution (extension=$extension)") {
+      val builder = SparkSession.builder().sparkContext(spark.sparkContext)
+        .config(SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key, true).config("testvar", "t")
+        .config(SQLConf.TIME_TYPE_ENABLED.key, false)
+        .config(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key, false)
+      if (extension) builder.withExtensions(_.injectParser(MyParser))
+      val session = builder.create()
+      session.withActive {
+        assert(session.sessionState.sqlParser.isInstanceOf[MyParser] == extension)
+        val driver = new SparkSQLDriver(session)
+        try {
+          val column = intercept[AnalysisException] {
+            driver.run("ALTER TABLE ${testvar} REPLACE COLUMNS (ok INT, bad TIME)")
+          }
+          checkError(column, "UNSUPPORTED_TIME_TYPE", sqlState = Some("0A000"))
+          assert(column.line.isEmpty && column.startPosition.isEmpty)
+          val timestamp = intercept[SparkException] {
+            driver.run("SELECT '${testvar}', CAST(NULL AS TIMESTAMP_NTZ(9))")
+          }
+          checkError(timestamp, "FEATURE_NOT_ENABLED", parameters = Map(
+            "featureName" -> "Nanosecond-precision timestamp types",
+            "configKey" -> "spark.sql.timestampNanosTypes.enabled", "configValue" -> "true"))
+          assert(!timestamp.getMessage.contains('^'))
+        } finally {
+          driver.close()
         }
-        checkError(column, "UNSUPPORTED_TIME_TYPE", sqlState = Some("0A000"))
-        assert(column.line.isEmpty && column.startPosition.isEmpty)
-        val timestamp = intercept[SparkException] {
-          driver.run("SELECT '${testvar}', CAST(NULL AS TIMESTAMP_NTZ(9))")
-        }
-        checkError(timestamp, "FEATURE_NOT_ENABLED", parameters = Map(
-          "featureName" -> "Nanosecond-precision timestamp types",
-          "configKey" -> "spark.sql.timestampNanosTypes.enabled", "configValue" -> "true"))
-        assert(!timestamp.getMessage.contains('^'))
-      } finally {
-        driver.close()
       }
     }
   }

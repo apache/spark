@@ -2302,6 +2302,29 @@ class ParametersSuite extends SharedSparkSession {
     }
   }
 
+  test("position mapping - disabled column errors show the submitted command") {
+    withSQLConf(SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key -> "true", "testvar" -> "t",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false",
+        SQLConf.TIME_TYPE_ENABLED.key -> "false") {
+      for (table <- Seq("t", "${testvar}")) {
+        val column = "bad TIME"
+        val query = s"ALTER TABLE $table ADD COLUMNS (ok STRING COMMENT :description, $column)"
+        val value = "sample description"
+        val error = intercept[ParseException](spark.sql(query, Map("description" -> value)))
+        assert(error.command.contains(query) && !error.getMessage.contains(value))
+        if (table == "t") {
+          val start = query.indexOf(column)
+          checkError(error, "UNSUPPORTED_TIME_TYPE", sqlState = "0A000",
+            context = ExpectedContext(column, start, start + column.length - 1))
+          assert(error.startPosition.contains(start))
+        } else {
+          checkError(error, "UNSUPPORTED_TIME_TYPE", sqlState = Some("0A000"))
+          assert(error.getMessage.contains(":description") && !error.getMessage.contains('^'))
+        }
+      }
+    }
+  }
+
   test("position mapping - disabled types omit an unmappable variable expansion") {
     withSQLConf(SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key -> "true",
         SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false",

@@ -40,7 +40,10 @@ case class Origin(
     pysparkErrorContext: Option[(String, String)] = None,
     positionMapper: Option[PositionMapper] = None) {
 
-  lazy val context: QueryContext = if (stackTrace.isDefined) {
+  private def hasDataFrameContext: Boolean =
+    stackTrace.exists(frames => frames.nonEmpty || pysparkErrorContext.nonEmpty)
+
+  lazy val context: QueryContext = if (hasDataFrameContext) {
     DataFrameQueryContext(stackTrace.get.toImmutableArraySeq, pysparkErrorContext)
   } else {
     // Apply position mapping if available
@@ -73,7 +76,7 @@ case class Origin(
   }
 
   private[sql] def forTypeError: Origin = positionMapper match {
-    case _ if stackTrace.isDefined => this
+    case _ if hasDataFrameContext => this
     case Some(input: PositionMapper.TypeErrorSource) =>
       input.submittedText match {
         case Some(text) => copy(sqlText = Some(text), positionMapper = None)

@@ -174,6 +174,7 @@ class SparkSqlParser extends AbstractSqlParser {
     // Step 3: Set up the origin with SQL text and position mapper to enable
     // parameter-aware error reporting.
     val currentOrigin = CurrentOrigin.get
+    val submitted = AbstractParser.submittedCommand(command)
     val originToUse = if (hasParameters) {
       // Set up origin with the substituted SQL text and position mapper for
       // proper error reporting.
@@ -191,8 +192,7 @@ class SparkSqlParser extends AbstractSqlParser {
     // Parse with the origin containing position mapper.
     // CurrentOrigin.withOrigin automatically restores the previous origin.
     CurrentOrigin.withOrigin(originToUse) {
-      val submitted = parameterContext.flatMap(_.submittedSqlText).getOrElse(command)
-      super.parse(paramSubstituted, Option.when(variableSubstituted == submitted)(submitted),
+      super.parse(paramSubstituted, submitted, variableSubstituted != submitted,
         hasLocalMapper = hasParameters)(toResult)
     }
   }
