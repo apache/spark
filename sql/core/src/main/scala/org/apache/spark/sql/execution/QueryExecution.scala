@@ -469,7 +469,14 @@ class QueryExecution(
     val rules = QueryExecution.preparations(sparkSession,
       Option(InsertAdaptiveSparkPlan(AdaptiveExecutionContext(sparkSession, this))), false,
       verifyCTEReuse = hasCTEReuse)
-    if (transactionOpt.isDefined) rules.filterNot(_ eq DistributedPipelinedShuffle) else rules
+    if (transactionOpt.isDefined) {
+      rules.map {
+        case DistributedPipelinedShuffle => DistributedPipelinedShuffle.inTransaction
+        case other => other
+      }
+    } else {
+      rules
+    }
   }
 
   /**

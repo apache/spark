@@ -1087,8 +1087,25 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
           val retried = observed.filter(_.pipelined).map(_.shuffleId)
           assert(retried.size == 2 && retried.intersect(failed).isEmpty)
           assert(!retried.exists(tracker.containsShuffle))
-          for (sql <- Seq(singleSource(3, 2), singleSource(2, 2, "REPARTITION_BY_RANGE"))) {
-            val fallback = spark.sql(sql)
+          for ((sql, expectedReason) <- Seq(
+              (singleSource(3, 2),
+                "estimated stage widths [3, 2, 2] (7 tasks) exceed 6 task slots"),
+              (singleSource(2, 2, "REPARTITION_BY_RANGE"),
+                "unsupported shuffle partitioning RangePartitioning"))) {
+            val skipLogs = new LogAppender(expectedReason)
+            var fallback: org.apache.spark.sql.DataFrame = null
+            withLogAppender(
+              skipLogs,
+              loggerNames = Seq(DistributedPipelinedShuffle.getClass.getName.stripSuffix("$")),
+              level = Some(Level.INFO)) {
+              fallback = spark.sql(sql)
+              fallback.queryExecution.executedPlan
+            }
+            assert(skipLogs.loggingEvents.exists { e =>
+              e.getLevel == Level.INFO &&
+                e.getMessage.getFormattedMessage.contains(
+                  s"Skipping distributed pipelined shuffle: $expectedReason.")
+            })
             assert(!fallback.queryExecution.executedPlan.treeString.contains(
               "batchPipelinedCandidate=true"))
             assert(fallback.collect().sortBy(_.getLong(0)).sameElements(actual))
@@ -1406,48 +1423,105 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
 
   test("planning skip reasons, AQE warning ordering, reuse, subqueries, and transactions") {
     val ruleLogger = Seq(DistributedPipelinedShuffle.getClass.getName.stripSuffix("$"))
+    val resultLogger = Seq(classOf[PipelinedShuffleResultExec].getName)
     withCluster(2) { spark =>
       import spark.implicits._
       val sc = spark.sparkContext
 
-      // 1. AQE warning does not fire on ineligible shapes (scan-only or join), and fires once
-      // across multiple eligible queries.
+      def assertPlansOrdinaryWithInfoReason(
+          expected: String)(planFn: => SparkPlan): SparkPlan = {
+        val logs = new LogAppender(expected)
+        var planned: SparkPlan = null
+        withLogAppender(logs, loggerNames = ruleLogger, level = Some(Level.INFO)) {
+          planned = planFn
+        }
+        assert(!planned.isInstanceOf[PipelinedShuffleResultExec])
+        assert(logs.loggingEvents.exists { e =>
+          e.getLevel == Level.INFO &&
+            e.getMessage.getFormattedMessage.contains(
+              s"Skipping distributed pipelined shuffle: $expected.")
+        })
+        planned
+      }
+
+      // 1. Shuffle-free plans log nothing; AQE warning does not fire on ineligible shapes (such
+      // as joins, which log their shape rejection at INFO instead), and fires once across multiple
+      // eligible queries while subsequent eligible queries log at INFO.
       DistributedPipelinedShuffle.resetAqeWarningForTests()
       spark.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, true)
-      val ineligibleLogs = new LogAppender("ineligible AQE plans")
-      withLogAppender(ineligibleLogs, loggerNames = ruleLogger, level = Some(Level.WARN)) {
+      val scanOnlyLogs = new LogAppender("scan-only AQE plan")
+      withLogAppender(scanOnlyLogs, loggerNames = ruleLogger, level = Some(Level.INFO)) {
         spark.range(1).queryExecution.executedPlan
+      }
+      assert(!scanOnlyLogs.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+        "Skipping distributed pipelined shuffle")))
+
+      val joinAqeLogs = new LogAppender("join AQE plan")
+      withLogAppender(joinAqeLogs, loggerNames = ruleLogger, level = Some(Level.INFO)) {
         spark.sql("SELECT /*+ MERGE(a, b) */ a.id FROM range(4) a JOIN range(4) b ON a.id = b.id")
           .queryExecution.executedPlan
       }
-      assert(!ineligibleLogs.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
-        "Skipping distributed pipelined shuffle")))
+      assert(!joinAqeLogs.loggingEvents.exists(_.getLevel == Level.WARN))
+      assert(joinAqeLogs.loggingEvents.exists { e =>
+        e.getLevel == Level.INFO &&
+          e.getMessage.getFormattedMessage.contains(
+            "Skipping distributed pipelined shuffle: multi-input operator SortMergeJoin is " +
+              "not supported.")
+      })
 
       val eligibleAqeLogs = new LogAppender("eligible AQE plans")
-      withLogAppender(eligibleAqeLogs, loggerNames = ruleLogger, level = Some(Level.WARN)) {
+      withLogAppender(eligibleAqeLogs, loggerNames = ruleLogger, level = Some(Level.INFO)) {
         spark.range(0, 10, 1, 2).repartition(2, $"id").queryExecution.executedPlan
         spark.range(0, 20, 1, 2).repartition(2, $"id").queryExecution.executedPlan
       }
-      val aqeWarnings = eligibleAqeLogs.loggingEvents.filter(
-        _.getMessage.getFormattedMessage.contains("Skipping distributed pipelined shuffle"))
+      val aqeWarnings = eligibleAqeLogs.loggingEvents.filter(e =>
+        e.getLevel == Level.WARN &&
+          e.getMessage.getFormattedMessage.contains("Skipping distributed pipelined shuffle"))
       assert(aqeWarnings.size == 1)
+      assert(eligibleAqeLogs.loggingEvents.exists { e =>
+        e.getLevel == Level.INFO &&
+          e.getMessage.getFormattedMessage.contains(
+            s"Skipping distributed pipelined shuffle: ${SQLConf.ADAPTIVE_EXECUTION_ENABLED.key} " +
+              "is enabled.")
+      })
       spark.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, false)
 
-      // 2. ReusedExchangeExec and subqueries stay on ordinary shuffle.
+      // 2. ReusedExchangeExec, subqueries, writes, and unsupported shapes log INFO skip reasons
+      // and stay on ordinary shuffle.
       val branch = spark.range(0, 20, 1, 2).repartition(2, $"id")
-      val reused = branch.union(branch)
-      assert(reused.queryExecution.executedPlan.collect {
-        case r: ReusedExchangeExec => r
-      }.nonEmpty)
-      assert(!reused.queryExecution.executedPlan.isInstanceOf[PipelinedShuffleResultExec])
+      val reusedPlan = assertPlansOrdinaryWithInfoReason("plan contains a reused exchange") {
+        branch.union(branch).queryExecution.executedPlan
+      }
+      assert(reusedPlan.collect { case r: ReusedExchangeExec => r }.nonEmpty)
 
-      val withSubquery = spark.sql(
-        "SELECT /*+ REPARTITION(2, id) */ id FROM range(0, 20, 1, 2) " +
-          "WHERE id >= (SELECT min(id) FROM range(0, 5, 1, 1))")
-      assert(!withSubquery.queryExecution.executedPlan.isInstanceOf[PipelinedShuffleResultExec])
+      assertPlansOrdinaryWithInfoReason("plan contains subqueries") {
+        spark.sql(
+          "SELECT /*+ REPARTITION(2, id) */ id FROM range(0, 20, 1, 2) " +
+            "WHERE id >= (SELECT min(id) FROM range(0, 5, 1, 1))").queryExecution.executedPlan
+      }
 
-      // 3. QueryExecution.preparations filters out DistributedPipelinedShuffle inside a
-      // transaction.
+      withTempDir { dir =>
+        val out = dir.toPath.resolve("write-skip").toString
+        val writeLogs = new LogAppender("write skip")
+        withLogAppender(writeLogs, loggerNames = ruleLogger, level = Some(Level.INFO)) {
+          spark.range(0, 10, 1, 2).repartition(2, $"id").write.parquet(out)
+        }
+        assert(writeLogs.loggingEvents.exists { e =>
+          e.getLevel == Level.INFO &&
+            e.getMessage.getFormattedMessage.contains(
+              "Skipping distributed pipelined shuffle: data writing commands are not supported.")
+        })
+      }
+
+      assertPlansOrdinaryWithInfoReason("unsupported operator Coalesce") {
+        spark.range(0, 20, 1, 2).repartition(2, $"id").coalesce(1).queryExecution.executedPlan
+      }
+
+      assertPlansOrdinaryWithInfoReason("unsupported source operator LocalTableScan") {
+        Seq(1L, 2L, 3L).toDF("id").repartition(2, $"id").queryExecution.executedPlan
+      }
+
+      // 3. QueryExecution.preparations logs an INFO skip reason inside a transaction.
       val dummyTxn = new Transaction {
         override def catalog(): CatalogPlugin = spark.sessionState.catalogManager.currentCatalog
         override def commit(): Unit = ()
@@ -1459,24 +1533,51 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
         spark.sessionState.catalogManager.withTransaction(dummyTxn))
       val candidateDf = spark.range(0, 20, 1, 2).repartition(2, $"id")
       assert(candidateDf.queryExecution.executedPlan.isInstanceOf[PipelinedShuffleResultExec])
-      val txnQe = new QueryExecution(
-        spark, candidateDf.queryExecution.logical, analyzerOpt = Some(txnAnalyzer))
-      assert(!txnQe.executedPlan.isInstanceOf[PipelinedShuffleResultExec])
+      assertPlansOrdinaryWithInfoReason("query is inside a transaction") {
+        new QueryExecution(
+          spark, candidateDf.queryExecution.logical, analyzerOpt = Some(txnAnalyzer)).executedPlan
+      }
 
-      // 4. SparkConf environment gates log DEBUG skip reasons and keep ordinary shuffle.
+      assertPlansOrdinaryWithInfoReason("unsupported operator DeserializeToObject") {
+        val dsRdd = spark.range(0, 10, 1, 2).repartition(2, $"id")
+        dsRdd.rdd
+        // Dataset.rdd plans a separate DeserializeToObject QueryExecution; check a direct
+        // DeserializeToObject plan to inspect its executedPlan directly.
+        spark.range(0, 10, 1, 2).repartition(2, $"id")
+          .mapPartitions(identity).queryExecution.executedPlan
+      }
+
+      // 4. Partial-read and internal RDD consumers (queryExecution.toRdd / execute()) on
+      // PipelinedShuffleResultExec log INFO ordinary-shuffle reasons.
+      val consumerLogs = new LogAppender("ordinary consumer")
+      withLogAppender(consumerLogs, loggerNames = resultLogger, level = Some(Level.INFO)) {
+        val rddActionDf = spark.range(0, 10, 1, 2).repartition(2, $"id")
+        assert(rddActionDf.queryExecution.toRdd.count() == 10L)
+        val iterActionDf = spark.range(0, 10, 1, 2).repartition(2, $"id")
+        val it = iterActionDf.toLocalIterator()
+        var iterCount = 0
+        while (it.hasNext) {
+          it.next()
+          iterCount += 1
+        }
+        assert(iterCount == 10)
+      }
+      assert(consumerLogs.loggingEvents.exists { e =>
+        e.getLevel == Level.INFO &&
+          e.getMessage.getFormattedMessage.contains("RDD consumer.")
+      })
+      assert(consumerLogs.loggingEvents.exists { e =>
+        e.getLevel == Level.INFO &&
+          e.getMessage.getFormattedMessage.contains("partition-at-a-time iterator consumer.")
+      })
+
+      // 5. SparkConf environment gates log INFO skip reasons and keep ordinary shuffle.
       def assertSkipsWithReason(mutate: () => Unit, restore: () => Unit, expected: String): Unit = {
         mutate()
         try {
-          val logs = new LogAppender(expected)
-          logs.setThreshold(Level.DEBUG)
-          var planned: SparkPlan = null
-          withLogAppender(logs, loggerNames = ruleLogger, level = Some(Level.DEBUG)) {
-            planned = spark.range(0, 20, 1, 2).repartition(2, $"id").queryExecution.executedPlan
+          assertPlansOrdinaryWithInfoReason(expected) {
+            spark.range(0, 20, 1, 2).repartition(2, $"id").queryExecution.executedPlan
           }
-          assert(!planned.isInstanceOf[PipelinedShuffleResultExec])
-          assert(logs.loggingEvents.exists(
-            _.getMessage.getFormattedMessage.contains(
-              s"Skipping distributed pipelined shuffle: $expected")))
         } finally {
           restore()
         }
@@ -1496,8 +1597,8 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
         "pipelined group slot check disabled")
     }
 
-    // 5. Local SparkContext, disabled context cleaner, and incompatible incremental shuffle
-    // manager each log their DEBUG skip reason and keep ordinary shuffle.
+    // 6. Local SparkContext, disabled context cleaner, and incompatible incremental shuffle
+    // manager each log their INFO skip reason and keep ordinary shuffle.
     def checkStartupGate(master: String, extra: Map[String, String], expected: String): Unit = {
       val conf = new SparkConf()
         .setMaster(master)
@@ -1513,15 +1614,16 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
       try {
         import spark.implicits._
         val logs = new LogAppender(expected)
-        logs.setThreshold(Level.DEBUG)
         var planned: SparkPlan = null
-        withLogAppender(logs, loggerNames = ruleLogger, level = Some(Level.DEBUG)) {
+        withLogAppender(logs, loggerNames = ruleLogger, level = Some(Level.INFO)) {
           planned = spark.range(0, 20, 1, 2).repartition(2, $"id").queryExecution.executedPlan
         }
         assert(!planned.isInstanceOf[PipelinedShuffleResultExec])
-        assert(logs.loggingEvents.exists(
-          _.getMessage.getFormattedMessage.contains(
-            s"Skipping distributed pipelined shuffle: $expected")))
+        assert(logs.loggingEvents.exists { e =>
+          e.getLevel == Level.INFO &&
+            e.getMessage.getFormattedMessage.contains(
+              s"Skipping distributed pipelined shuffle: $expected.")
+        })
       } finally {
         spark.stop()
       }

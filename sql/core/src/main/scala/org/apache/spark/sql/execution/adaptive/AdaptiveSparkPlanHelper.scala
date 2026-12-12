@@ -24,7 +24,8 @@ import org.apache.spark.sql.execution.exchange.PipelinedShuffleResultExec
  * This class provides utility methods related to tree traversal of an [[AdaptiveSparkPlanExec]]
  * plan. Unlike their counterparts in [[org.apache.spark.sql.catalyst.trees.TreeNode]] or
  * [[org.apache.spark.sql.catalyst.plans.QueryPlan]], these methods traverse down leaf nodes of
- * adaptive plans and the selected plan in [[PipelinedShuffleResultExec]].
+ * adaptive plans, i.e., [[AdaptiveSparkPlanExec]] and [[QueryStageExec]], as well as the selected
+ * plan in [[PipelinedShuffleResultExec]].
  */
 trait AdaptiveSparkPlanHelper {
 
@@ -146,8 +147,8 @@ trait AdaptiveSparkPlanHelper {
   }
 
   /**
-   * Strip the top adaptive stage and distributed pipelined result wrappers off
-   * the [[SparkPlan]].
+   * Strip the top [[AdaptiveSparkPlanExec]], [[ResultQueryStageExec]], and
+   * [[PipelinedShuffleResultExec]] nodes off the [[SparkPlan]].
    */
   def stripAQEPlan(p: SparkPlan): SparkPlan = p match {
     case a: AdaptiveSparkPlanExec => stripAQEPlan(a.executedPlan)

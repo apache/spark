@@ -27,12 +27,7 @@ import scala.util.Try
 import io.netty.buffer.{ByteBuf, ByteBufOutputStream, CompositeByteBuf, Unpooled}
 import io.netty.channel.{ChannelFuture, ChannelOption}
 
-import org.apache.spark.{
-  SparkContext,
-  SparkEnv,
-  StreamingShuffleTaskLocation,
-  TaskContext,
-  TaskKilledException}
+import org.apache.spark.{SparkContext, SparkEnv, StreamingShuffleTaskLocation, TaskContext}
 import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.config.{
   EXECUTOR_ID,
@@ -435,9 +430,6 @@ class StreamingShuffleWriter[K, V](
     context.getTaskFailure.foreach { throw _ }
     errorNotifier.throwErrorIfExists()
     context.killTaskIfInterrupted()
-    if (context.isInterrupted()) {
-      throw new TaskKilledException
-    }
   }
 
   private def newBuffer(): TimestampedBuffer = {

@@ -72,16 +72,26 @@ private[sql] object PipelinedShuffleEligibility extends Logging {
     fitsCapacity(plan, widths)
   }
 
-  def fitsCapacity(plan: SparkPlan, widths: Seq[Int]): Boolean = {
+  def capacityRejectionReason(plan: SparkPlan, widths: Seq[Int]): Option[String] = {
     val sc = plan.session.sparkContext
     val slots = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
     val demand = widths.map(_.toLong).sum
-    val fits = widths.forall(_ > 0) && demand <= slots
-    if (!fits) {
-      logDebug(s"Pipelined shuffle: estimated stage widths ${widths.mkString(",")} cannot " +
-        s"fit $slots task slots; retaining regular shuffles.")
+    if (!widths.forall(_ > 0)) {
+      Some(s"non-positive stage width in [${widths.mkString(", ")}]")
+    } else if (demand > slots) {
+      Some(s"estimated stage widths [${widths.mkString(", ")}] ($demand tasks) exceed " +
+        s"$slots task slots")
+    } else {
+      None
     }
-    fits
+  }
+
+  def fitsCapacity(plan: SparkPlan, widths: Seq[Int]): Boolean = {
+    val rejected = capacityRejectionReason(plan, widths)
+    rejected.foreach { reason =>
+      logDebug(s"Pipelined shuffle: $reason; retaining regular shuffles.")
+    }
+    rejected.isEmpty
   }
 
   /** Visit original node IDs before rebuilding nested exchanges. */
