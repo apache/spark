@@ -131,7 +131,8 @@ DESCRIBE describe_column_table s.a
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"
@@ -144,7 +145,8 @@ DESCRIBE describe_column_table describe_column_table.s.a
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"
@@ -217,7 +219,8 @@ DESCRIBE describe_column_view s.a
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"
@@ -262,7 +265,8 @@ DESCRIBE describe_column_temp_view s.a
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"
@@ -329,7 +333,8 @@ DESCRIBE global_temp.describe_column_global_temp_view s.a
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"
@@ -519,7 +524,8 @@ DESCRIBE IDENTIFIER(describe_column_name) s.a
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"

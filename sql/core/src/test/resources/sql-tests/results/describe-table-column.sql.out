@@ -190,7 +190,8 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"
@@ -205,7 +206,8 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"
@@ -305,7 +307,8 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"
@@ -373,7 +376,8 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"
@@ -458,7 +462,8 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"
@@ -696,7 +701,8 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "DESC_TABLE_COLUMN_NESTED",
+  "sqlState" : "0A000",
   "messageParameters" : {
     "column" : "s.a",
     "command" : "DESC TABLE COLUMN"
