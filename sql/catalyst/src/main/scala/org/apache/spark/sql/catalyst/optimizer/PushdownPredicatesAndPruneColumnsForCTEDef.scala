@@ -108,27 +108,25 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
         val newPredicates = if (isTruePredicate(preds)) {
           preds
         } else {
-          // Only push down deterministic predicates that do not contain forward CTE references.
-          // A reference keeps its own predicates, so a non-deterministic one pushed into the
-          // shared definition as well would be evaluated a second time.
+          // Only push down deterministic predicates whose CTE references are visible at the
+          // definition. A reference keeps its own predicates, so a non-deterministic one pushed
+          // into the shared definition as well would be evaluated a second time.
           val deterministicPredicates = predicates.filter(_.deterministic)
           val filteredPredicates = restoreCTEDefAttrs(deterministicPredicates.filter(_.find {
             case s: SubqueryExpression =>
-              // Definitions the subquery brings along travel with the predicate.
-              val definedInside = s.plan.collectWithSubqueries {
-                case WithCTE(_, defs) => defs.map(_.id)
-              }.flatten.toSet
+              // Definitions local to the subquery are not exempt: copying them into a definition
+              // too would multiply nested WithCTE plans while the reference keeps its predicate.
               s.plan.collectFirstWithSubqueries {
-                case r: CTERelationRef if !definedInside.contains(r.cteId) &&
-                    (!cteMap.contains(r.cteId) || cteMap(r.cteId)._2 >= precedence) => r
+                case r: CTERelationRef if !cteMap.contains(r.cteId) ||
+                    cteMap(r.cteId)._2 >= precedence => r
               }.nonEmpty
             case _ => false
-          }.isEmpty), attrMapping).filter(_.references.forall(cteDef.outputSet.contains))
+          } .isEmpty), attrMapping).filter(_.references.forall(cteDef.outputSet.contains))
           if (filteredPredicates.isEmpty) {
             Seq(Literal.TrueLiteral)
           } else {
             val newPred = filteredPredicates.reduce(And)
-            // Repeated subquery traversal can gather the same reference more than once.
+            // Distinct references can contribute the same predicate after attribute restoration.
             if (preds.exists(_.semanticEquals(newPred))) {
               preds
             } else {
@@ -141,11 +139,26 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
           AttributeSet(restoreCTEDefAttrs(predicates.flatMap(_.references), attrMapping))
 
         cteMap.update(ref.cteId, (cteDef, precedence, newPredicates, newAttributes))
-        plan.subqueriesAll.foreach(s => gatherPredicatesAndAttributes(s, cteMap, duplicated))
+        gatherSubqueriesInOperation(plan, cteMap, duplicated)
 
       case _ =>
         plan.children.foreach(c => gatherPredicatesAndAttributes(c, cteMap, duplicated))
         plan.subqueries.foreach(s => gatherPredicatesAndAttributes(s, cteMap, duplicated))
+    }
+  }
+
+  /**
+   * Gather subqueries from operators collapsed by [[PhysicalOperation]] without processing the
+   * CTE reference at the bottom of the operation again. Recursive gathering handles subqueries
+   * nested in each immediate subquery, so every subquery occurrence is visited exactly once.
+   */
+  private def gatherSubqueriesInOperation(
+      plan: LogicalPlan, cteMap: CTEMap, duplicated: mutable.Set[Long]): Unit = {
+    plan match {
+      case _: CTERelationRef =>
+      case _ =>
+        plan.subqueries.foreach(s => gatherPredicatesAndAttributes(s, cteMap, duplicated))
+        plan.children.foreach(c => gatherSubqueriesInOperation(c, cteMap, duplicated))
     }
   }
 

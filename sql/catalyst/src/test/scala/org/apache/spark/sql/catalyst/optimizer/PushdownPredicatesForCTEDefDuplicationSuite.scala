@@ -17,12 +17,10 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference}
-import org.apache.spark.sql.catalyst.expressions.{GreaterThan, ScalarSubquery}
-import org.apache.spark.sql.catalyst.expressions.aggregate.Max
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, GreaterThan, Literal}
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, CTERelationDef, CTERelationRef}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Filter}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.{Union, WithCTE}
 import org.apache.spark.sql.types.LongType
 
@@ -34,21 +32,12 @@ import org.apache.spark.sql.types.LongType
 class PushdownPredicatesForCTEDefDuplicationSuite extends PlanTest {
 
   test("SPARK-61957: duplicated CTE definitions do not share predicates") {
-    // The two inner definitions share cteId 1 but have different attributes.
-    // Each reference's predicate points at the outer r (cteId 0). A predicate
-    // gathered for one copy cannot be pushed into the other, so the rule must
-    // leave both copies unchanged.
-    val rId = AttributeReference("id", LongType, nullable = false)()
-    val rCteId = 0L
-    val rDef = CTERelationDef(LocalRelation(rId), rCteId, materialized = Some(true))
-    val plan = WithCTE(duplicatedDefsPlan(Seq(rId)) { ref =>
-      val rRef = CTERelationRef(rCteId, true, Seq(rId.newInstance()), false)
-      val maxR = Aggregate(
-        Nil,
-        Seq(Alias(Max(rRef.output.head).toAggregateExpression(), "max")()),
-        rRef)
-      Project(ref.output, Filter(GreaterThan(ref.output.head, ScalarSubquery(maxR)), ref))
-    }, Seq(rDef))
+    // Both copies accept this plain predicate, so only the duplicate-definition guard can
+    // prevent one copy's gathered state from being applied to the other.
+    val id = AttributeReference("id", LongType, nullable = false)()
+    val plan = duplicatedDefsPlan(Seq(id)) { ref =>
+      Project(ref.output, Filter(GreaterThan(ref.output.head, Literal(1L)), ref))
+    }
 
     comparePlans(plan, PushdownPredicatesAndPruneColumnsForCTEDef.apply(plan))
   }

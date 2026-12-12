@@ -1288,11 +1288,41 @@ abstract class CTEInlineSuiteBase
           |""".stripMargin)
       checkAnswer(df, Row(100))
 
-      // x once, and c2 twice: the predicate stays on the reference to x and is
-      // copied into x, and both copies contain c2. c1 has no filter to push.
+      // Only c2 absorbs a subquery predicate. The predicate on x carries the local c1/c2
+      // definitions, so it stays at x's reference rather than being copied into x as well.
       val defsWithSubquery = cteDefBodiesWithSubquery(df)
-      assert(defsWithSubquery.length == 3,
-        s"Expected x and two visits of c2: $defsWithSubquery")
+      assert(defsWithSubquery.length == 1,
+        s"Expected only c2 to absorb a subquery predicate: $defsWithSubquery")
+    }
+  }
+
+  test("SPARK-61957: nested WITH predicates keep plan size bounded") {
+    withTempView("t2", "small") {
+      spark.range(100).createOrReplaceTempView("t2")
+      spark.range(20).createOrReplaceTempView("small")
+
+      def nestedPredicate(level: Int): String = {
+        val previous = if (level == 1) {
+          "(select min(id) + 50 from a1)"
+        } else {
+          nestedPredicate(level - 1)
+        }
+        s"""(with a$level as materialized (select id from small),
+           |       b$level as materialized (select id from t2)
+           |       select count(*) - 40 from b$level where id > $previous)
+           |""".stripMargin
+      }
+
+      // Each predicate carries its own WithCTE. Copying one into an enclosing definition while
+      // retaining it at the reference multiplies all nested plans on subsequent optimizer passes.
+      val df = sql(
+        s"""select (with x as materialized (select id from t2)
+           |        select count(*) from x where id > ${nestedPredicate(5)}) r
+           |""".stripMargin)
+      checkAnswer(df, Row(90))
+
+      val nodeCount = df.queryExecution.optimizedPlan.collectWithSubqueries { case p => p }.size
+      assert(nodeCount == 46, s"Expected a linear-size plan but found $nodeCount nodes")
     }
   }
 
