@@ -58,36 +58,11 @@ ignored_file_patterns = (
     ".gitattributes",
     ".gitignore",
     ".ignore",
-    # Build and test workflow wrappers or schedulers.
-    "/.github/workflows/benchmark.yml",
-    "/.github/workflows/branch*_scheduler.yml",
-    "/.github/workflows/build_codegen_jdk.yml",
-    "/.github/workflows/build_coverage.yml",
-    "/.github/workflows/build_java*.yml",
-    "/.github/workflows/build_maven*.yml",
-    "/.github/workflows/build_non_ansi.yml",
-    "/.github/workflows/build_python_3*.yml",
-    "/.github/workflows/build_python_connect*.yml",
-    "/.github/workflows/build_python_minimum.yml",
-    "/.github/workflows/build_python_pypy3.10.yml",
-    "/.github/workflows/build_rockdb_as_ui_backend.yml",
-    "/.github/workflows/build_scala213.yml",
-    "/.github/workflows/build_uds.yml",
-    "/.github/workflows/maven_test.yml",
-    "/.github/workflows/python_hosted_runner_test.yml",
     # GitHub Pages.
     ".nojekyll",
-    "/.github/workflows/pages.yml",
-    # Release and publishing.
-    "/.github/workflows/publish_snapshot.yml",
-    "/.github/workflows/release.yml",
-    # GitHub housekeeping and repo automation.
-    "/.github/workflows/build_infra_images_cache.yml",
+    # GitHub metadata and workflow assets not checked by lint-workflows.
+    "/.github/labeler.yml",
     "/.github/workflows/images/",
-    "/.github/workflows/stale.yml",
-    "/.github/workflows/test_report.yml",
-    "/.github/workflows/update_build_status.js",
-    "/.github/workflows/update_build_status.yml",
     # Linters, formatters, and their configs. These are typically triggered by
     # the `precondition` job regardless of modifications to these files.
     ".pre-commit-config.yaml",
@@ -136,10 +111,6 @@ ignored_file_patterns = (
     "/conf/",
     # Binder infra. CI does not test this.
     "/binder/",
-    # UI test harness files. UI tests are typically triggered by the
-    # `precondition` job regardless of modifications to these files. Nested
-    # files under `ui-test/` are not ignored because `lint-js` claims them.
-    "/ui-test/*",
 )
 
 
@@ -752,6 +723,7 @@ pyspark_core = Module(
         "pyspark.taskcontext",
         "pyspark.util",
         # unittests
+        "pyspark.tests.test_accumulators",
         "pyspark.tests.test_appsubmit",
         "pyspark.tests.test_broadcast",
         "pyspark.tests.test_conf",
@@ -1944,10 +1916,15 @@ build = Module(
         "build/",
         "dev/deps/",
         "project/",
+        "tools/",
         r".*pom\.xml$",
         r"\.mvn/",
         r"\.sbtopts$",
         r"dev/test-dependencies\.sh$",
+        # Core PR CI workflows and composite actions affect every job.
+        r"\.github/workflows/build_and_test\.yml$",
+        r"\.github/workflows/build_main\.yml$",
+        r"\.github/actions/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/test-dependencies.sh")],
 )
@@ -1965,9 +1942,7 @@ lint_js = Module(
         r"dev/lint-js$",
         r"dev/eslint\.js$",
         r"dev/package(-lock)?\.json$",
-        # Broader than the lint targets so nested files do not fall through to
-        # the root module. Direct children of ui-test/ stay ignored above.
-        r"ui-test/",
+        r"ui-test/tests/.*\.js$",
         r"dev/spark-test-image/lint/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/lint-js")],
@@ -1994,6 +1969,35 @@ lint_java = Module(
         r"dev/spark-test-image/lint/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/lint-java")],
+)
+
+lint_workflows = Module(
+    name="lint-workflows",
+    dependencies=[],
+    source_file_regexes=[
+        # Broader than the lint targets so workflow docs, scripts, and tests do not fall through
+        # to the root module. README.md and images/ stay ignored above. actionlint only checks
+        # composite actions through the workflows that call them.
+        r"\.github/workflows/",
+        r"\.github/actions/",
+        r"dev/lint-workflows$",
+        # The image `dev/lint-workflows` runs in, which provides `actionlint` and `node`.
+        r"dev/spark-test-image/lint/",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/lint-workflows")],
+)
+
+ui_test = Module(
+    name="ui-test",
+    dependencies=[],
+    source_file_regexes=[
+        r"ui-test/",
+        r"core/src/main/resources/org/apache/spark/ui/static/",
+        # csp-compliance.test.js scans every CSS and Scala file in the repo.
+        r".*\.css$",
+        r".*\.scala$",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("ui-test/run-tests")],
 )
 
 yarn = Module(

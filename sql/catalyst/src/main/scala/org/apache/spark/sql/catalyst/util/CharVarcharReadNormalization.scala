@@ -20,7 +20,8 @@ package org.apache.spark.sql.catalyst.util
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringType, StructType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringHelper, StringType, StructType, VarcharType}
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * The read-side normalization that a scan applies to the CHAR and VARCHAR values it returns.
@@ -61,6 +62,28 @@ private[sql] object CharVarcharReadMode {
 }
 
 /**
+ * How an analyzed V2 table read would handle CHAR/VARCHAR, even if it has no such columns yet.
+ * A flag-off relation cache hit keeps the input types of the cached leaf (`tableFirstClassTypes`),
+ * while its read projection uses the current setting (`firstClassTypes`).
+ */
+private[sql] case class CharVarcharReadPolicy(
+    mode: Option[CharVarcharReadMode],
+    inScan: Boolean,
+    firstClassTypes: Boolean,
+    tableFirstClassTypes: Boolean)
+
+private[sql] object CharVarcharReadPolicy {
+  def fromConf(conf: SQLConf): CharVarcharReadPolicy = {
+    val firstClassTypes = conf.charVarcharFirstClassTypes
+    CharVarcharReadPolicy(
+      CharVarcharReadMode.fromConf(conf),
+      conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED),
+      firstClassTypes,
+      tableFirstClassTypes = firstClassTypes)
+  }
+}
+
+/**
  * A column of a scan output whose values the scan normalizes.
  *
  * @param ordinal the position of the column in the scan output
@@ -79,12 +102,27 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *
  * A scan is meant to derive it from its output attributes and to apply it to the rows or the
  * columnar batches it returns, so that the scan keeps ordinary attributes in the logical plan,
- * without a normalization projection above it. FileSourceScanExec uses it (SPARK-62526) when
- * spark.sql.charVarchar.readSideInScan.enabled is on, and only for V1 file source relations. With
- * the setting off, and for DSv2, Hive table, other V1 and external lookup relations,
- * ApplyCharTypePadding normalizes in a projection above the relation. The descriptor holds no
- * attributes, so it does not depend on the attribute IDs of the scan. It is only valid for the
- * output it was derived from, which a scan passes where the layout of its rows matters.
+ * without a normalization projection above it. With spark.sql.charVarchar.readSideInScan.enabled
+ * off, or for unsupported relations such as external lookups, ApplyCharTypePadding adds the
+ * ordinary projection. With it on:
+ *
+ *  - V1 legacy row scans copy their output and normalize the columns the query reads before a
+ *    Spark filter runs. A rejected row can therefore fail a length or duplicate-map-key check.
+ *  - V1 Parquet and ORC can normalize top-level values on access in a columnar batch. Nested
+ *    normalization uses rows. Storage filters can use columns the scan does not normalize.
+ *    The file-source metadata-only optimization cannot answer from a normalized partition column.
+ *  - PrepareHiveScanRead admits a direct selection of distinct columns, including partition
+ *    columns. A filter may run first if it uses only safe predicates on unnormalized scalars.
+ *  - PrepareV2ScanRead admits unfiltered whole rows of strings, binary values and JVM primitives
+ *    in source order. Local scans and V1 fallback can pad; only native row-only batch scans run
+ *    length checks in the scan.
+ *
+ * Hive and V2 restore the projection before optimization for other query shapes, excluded rules,
+ * or optimizer and planner extensions. This preserves which values are decoded and checked.
+ *
+ * The descriptor holds no attributes, so it does not depend on the attribute IDs of the scan.
+ * It is only valid for the output it was derived from, which a scan passes where the layout of
+ * its rows matters.
  *
  * @param mode the read-side normalization that applies to the columns
  * @param columns the columns to normalize, in ascending order of ordinal
@@ -146,6 +184,54 @@ private[sql] case class CharVarcharReadNormalization(
   def rowProjection(input: Seq[Attribute]): UnsafeProjection = {
     UnsafeProjection.create(normalizedExprs(input))
   }
+
+  /** All columns to normalize are CHAR or VARCHAR, not structs, arrays or maps containing them. */
+  def isTopLevel: Boolean =
+    columns.forall(c => c.rawType.isInstanceOf[CharType] || c.rawType.isInstanceOf[VarcharType])
+
+  /**
+   * Whether a scan can normalize its columnar batches as well as its rows. It can if each column
+   * to normalize is a top-level CHAR or VARCHAR column, which [[columnarFunctions]] normalizes one
+   * value at a time. A nested column (a struct, array or map with CHAR or VARCHAR fields) needs
+   * the expressions of [[normalizedExprs]]. A scan that checks values also uses the row path
+   * when its filter starts with a conjunct that can be evaluated unconditionally on raw columns
+   * (`filtersBeforeChecks`, see `FileSourceStrategy.hasFiltersBeforeChecks`). A null check that
+   * another conjunct implies neither counts as a raw filter nor ends the run of raw filters.
+   * A checking scan also uses rows when whole-stage code generation does not compile its filter
+   * (not `filterCompiles`), so it can apply the filter to raw values first. Top-level padding
+   * cannot fail, so a padding scan can still return batches. An uncompiled filter reads each
+   * batch row before it is copied; on rejected rows, only the values the filter reads are padded.
+   */
+  def supportsColumnar(filtersBeforeChecks: Boolean, filterCompiles: Boolean): Boolean = {
+    isTopLevel &&
+      (mode == CharVarcharReadMode.Padding || (!filtersBeforeChecks && filterCompiles))
+  }
+
+  /**
+   * The normalization of each column to normalize, as pairs of the ordinal of the column and the
+   * function that normalizes one of its non-null values. Every column must be top-level, see
+   * [[isTopLevel]]; otherwise it fails with an IllegalArgumentException. The caller decides with
+   * [[supportsColumnar]] whether the batch path applies, and handles nulls. The functions are the
+   * ones that the expressions of [[normalizedExprs]] call on a top-level column, so the batch and
+   * the row paths agree.
+   */
+  def columnarFunctions: Seq[(Int, UTF8String => UTF8String)] = {
+    require(isTopLevel, s"The columns to normalize are not top-level: $columns")
+    columns.map { column =>
+      val normalize: UTF8String => UTF8String = (column.rawType, mode) match {
+        case (c: CharType, CharVarcharReadMode.Padding) =>
+          value => CharVarcharCodegenUtils.readSidePadding(value, c.length)
+        case (c: CharType, CharVarcharReadMode.Check) =>
+          value => CharVarcharCodegenUtils.charTypeReadSideCheck(value, c.length)
+        case (v: VarcharType, CharVarcharReadMode.Check) =>
+          value => CharVarcharCodegenUtils.varcharTypeReadSideCheck(value, v.length)
+        case (rawType, _) =>
+          throw SparkException.internalError(
+            s"No read-side normalization of the type ${rawType.catalogString} under $mode")
+      }
+      column.ordinal -> normalize
+    }
+  }
 }
 
 private[sql] object CharVarcharReadNormalization {
@@ -155,9 +241,8 @@ private[sql] object CharVarcharReadNormalization {
    * output needs it. A column needs it if the normalization rewrites or checks its values, so that
    * a column of only VARCHAR under the padding mode does not.
    *
-   * The raw type of a column comes from its metadata, which describes the column as it was
-   * declared. It is restricted to the fields that the column has in `output`, so a column with
-   * pruned nested fields is normalized by the fields it still has.
+   * The column's metadata supplies its declared CHAR/VARCHAR leaves; `output` supplies the
+   * layout and the types of the values that normalization passes through.
    */
   def fromOutput(
       mode: CharVarcharReadMode,
@@ -176,12 +261,12 @@ private[sql] object CharVarcharReadNormalization {
   }
 
   /**
-   * The normalization of a file scan with output attributes `scanOutput`, given the output of its
-   * relation. The scan's attributes take their metadata from the file schema, which may lack the
-   * raw types that the relation output carries, so the raw types come from the relation attribute
-   * with the same exprId. A column that `isRead` rejects, such as a partition column that the
-   * query does not use, is left as it is: nothing consumes its value, so the scan does not pay
-   * for its normalization, or fail on its check.
+   * The normalization of a scan with output attributes `scanOutput`, given the output of its
+   * relation. The scan's attributes may take their metadata from the schema of the data, which may
+   * lack the raw types that the relation output carries, so the raw types come from the relation
+   * attribute with the same exprId. A column that `isRead` rejects, such as a partition column
+   * that the query does not use, is left as it is: nothing consumes its value, so the scan does
+   * not pay for its normalization, or fail on its check.
    */
   def fromScanOutput(
       mode: CharVarcharReadMode,
@@ -256,11 +341,8 @@ private[sql] object CharVarcharReadNormalization {
     }
   }
 
-  // Keeps `rawType`, with only the fields that `dataType` still has. Nested schema pruning keeps
-  // the metadata of the root field, so its raw type can have fields that the data type no longer
-  // has. Pruning only removes fields, so a field or a shape of `dataType` that `rawType` does not
-  // have means that the metadata does not describe the column. The nullability stays that of the
-  // raw type, as the normalization of an attribute has it.
+  // The reader can prune or reorder fields and report a different type for an untouched leaf
+  // (e.g. a collated STRING beside a CHAR). Only the declared bounds drive normalization.
   private def pruneRawType(rawType: DataType, dataType: DataType): DataType = {
     (rawType, dataType) match {
       case (StructType(rawFields), StructType(fields)) =>
@@ -268,23 +350,21 @@ private[sql] object CharVarcharReadNormalization {
           val rawField = rawFields.find(_.name == field.name).getOrElse {
             throw mismatch(rawType, dataType)
           }
-          rawField.copy(dataType = pruneRawType(rawField.dataType, field.dataType))
+          field.copy(dataType = pruneRawType(rawField.dataType, field.dataType))
         })
-      case (ArrayType(rawElementType, rawContainsNull), ArrayType(elementType, _)) =>
-        ArrayType(pruneRawType(rawElementType, elementType), rawContainsNull)
-      case (MapType(rawKeyType, rawValueType, rawValueContainsNull),
-          MapType(keyType, valueType, _)) =>
-        MapType(
-          pruneRawType(rawKeyType, keyType),
-          pruneRawType(rawValueType, valueType),
-          rawValueContainsNull)
-      case (_: CharType | _: VarcharType, _: StringType | _: CharType | _: VarcharType) =>
+      case (ArrayType(rawElement, _), a: ArrayType) =>
+        a.copy(elementType = pruneRawType(rawElement, a.elementType))
+      case (MapType(rawKey, rawValue, _), m: MapType) =>
+        m.copy(keyType = pruneRawType(rawKey, m.keyType),
+          valueType = pruneRawType(rawValue, m.valueType))
+      case (_: CharType | _: VarcharType, _: StringType) =>
         rawType
       case (_: CharType | _: VarcharType, _) |
           (_: StructType | _: ArrayType | _: MapType, _) |
           (_, _: StructType | _: ArrayType | _: MapType) =>
         throw mismatch(rawType, dataType)
-      case _ => rawType
+      // A bound that only the reader reported must not introduce a check or padding.
+      case _ => StringHelper.plainStringType(dataType)
     }
   }
 
