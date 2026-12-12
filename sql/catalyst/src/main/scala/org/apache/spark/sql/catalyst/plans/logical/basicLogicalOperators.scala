@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.analysis.{Analyzer, AnsiStringPromotionType
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_STORING_ANALYZED_PLAN
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, TypedImperativeAggregate}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Partial, TypedImperativeAggregate}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning, ShufflePartitionIdPassThrough, SinglePartition}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -1350,6 +1350,56 @@ object Aggregate {
       case _ => false
     }
   }
+}
+
+/**
+ * A map-side-only partial aggregation that runs within each input partition without a shuffle.
+ * It does not guarantee global uniqueness of `groupingExpressions` across partitions.
+ *
+ * Unlike [[Aggregate]], `groupingExpressions` has type `Seq[Attribute]` because
+ * `PartialAggregate` never introduces new aliases for its grouping keys and has no separate
+ * output projection list: its output schema is directly `groupingExpressions ++ bufferAttributes`,
+ * matching `BaseAggregateExec.groupingExpressions`.
+ *
+ * When `aggregateExpressions` is empty (and `bufferAttributes` is empty), this operator acts as
+ * a partition-local deduplicator over `groupingExpressions`.
+ *
+ * `bufferAttributes` carries stable [[ExprId]]s for the flattened `aggBufferAttributes` of
+ * `aggregateExpressions` so that downstream operators (e.g. a [[Join]] and an [[Aggregate]]
+ * merging those buffers) and AQE's `LogicalQueryStage` can reference them deterministically
+ * across tree copies.
+ */
+case class PartialAggregate(
+    groupingExpressions: Seq[Attribute],
+    aggregateExpressions: Seq[AggregateExpression],
+    bufferAttributes: Seq[Attribute],
+    child: LogicalPlan)
+  extends UnaryNode {
+
+  require(!child.isStreaming, "PartialAggregate does not support streaming plans.")
+  require(groupingExpressions.nonEmpty,
+    "PartialAggregate requires non-empty groupingExpressions; " +
+      "empty grouping would emit a row per empty partition.")
+  require(aggregateExpressions.forall(ae =>
+    ae.mode == Partial && !ae.isDistinct && ae.filter.isEmpty))
+  require(bufferAttributes.length ==
+    aggregateExpressions.flatMap(_.aggregateFunction.aggBufferAttributes).length)
+
+  override def output: Seq[Attribute] = groupingExpressions ++ bufferAttributes
+
+  override def metadataOutput: Seq[Attribute] = Nil
+
+  override def producedAttributes: AttributeSet = AttributeSet(bufferAttributes)
+
+  override def maxRows: Option[Long] = child.maxRows
+
+  override def maxRowsPerPartition: Option[Long] = child.maxRowsPerPartition
+
+  override lazy val validConstraints: ExpressionSet =
+    getAllValidConstraints(groupingExpressions)
+
+  override protected def withNewChildInternal(newChild: LogicalPlan): PartialAggregate =
+    copy(child = newChild)
 }
 
 case class Window(

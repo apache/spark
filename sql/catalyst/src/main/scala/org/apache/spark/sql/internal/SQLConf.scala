@@ -4106,6 +4106,34 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO =
+    buildConf("spark.sql.optimizer.partialAggregationOptimization.benefitRatio")
+      .internal()
+      .doc("A non-positive value (e.g. -1 or 0) disables introducing partial aggregations to " +
+        "optimize queries; otherwise, when the estimated reduction ratio (output rows / input " +
+        "rows) is at most this threshold, a map-side partial aggregation is introduced before a " +
+        "join. This optimization applies to: " +
+        "1. Push down partial numeric sum/avg and count, min, max, first and last (and row-count " +
+        "multiplicity on the other side when beneficial) through an inner equi-join, merging " +
+        "partial buffers in the post-join aggregate. " +
+        "2. Partially deduplicate join children when the parent aggregation is group-only or " +
+        "contains only single-group distinct aggregate expressions (not rewritten by " +
+        "RewriteDistinctAggregates). " +
+        "3. Partially deduplicate the right side of a left semi/anti join. " +
+        "These rules run late in SparkOptimizer (after join reorder, runtime filter injection, " +
+        "and subquery/distinct rewrites) and rely on cost-based statistics (see " +
+        "'spark.sql.cbo.enabled'); without collected statistics the estimated ratio defaults to " +
+        "1.0 (so values strictly below 1.0 are a no-op without stats, while 1.0 bypasses the " +
+        "CBO reduction-ratio threshold). A pushed partial aggregation whose estimated reduction " +
+        "does not materialize still hashes every row of its side and sends its buffer rows into " +
+        "the join; enabling 'spark.sql.execution.aggregate.adaptivePartialAggregation.enabled', " +
+        "off by default, lets it pass rows through once it observes that it is not reducing them.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doubleConf
+      .checkValue(v => v.isFinite && v <= 1.0, "The benefit ratio must be finite and at most 1.0.")
+      .createWithDefault(-1.0)
+
   val REMOVE_REDUNDANT_PROJECTS_ENABLED = buildConf("spark.sql.execution.removeRedundantProjects")
     .internal()
     .doc("Whether to remove redundant project exec node based on children's output and " +
@@ -11748,6 +11776,12 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def starSchemaDetection: Boolean = getConf(STARSCHEMA_DETECTION)
 
   def starSchemaFTRatio: Double = getConf(STARSCHEMA_FACT_TABLE_RATIO)
+
+  def partialAggregationOptimizationEnabled: Boolean =
+    partialAggregationOptimizationBenefitRatio > 0
+
+  def partialAggregationOptimizationBenefitRatio: Double =
+    getConf(PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO)
 
   def supportQuotedRegexColumnName: Boolean = getConf(SUPPORT_QUOTED_REGEX_COLUMN_NAME)
 
