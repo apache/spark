@@ -19,7 +19,7 @@ package org.apache.spark.sql.hive
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, FileTypeDriverAccessFileSystem, QueryTest, Row}
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.types.{ArrayType, DataType, FileRef, FileType, IntegerType, StructType}
@@ -51,6 +51,93 @@ class HiveFileTypeSuite extends QueryTest with TestHiveSingleton {
         "columnName" -> s"`$columnName`",
         "columnType" -> s""""${dataType.sql}"""",
         "format" -> "Hive"))
+  }
+
+  test("the cast of a FILE to BINARY and STRING is bound in Hive commands") {
+    withTempDir { dir =>
+      val path = new java.io.File(dir, "a.txt")
+      java.nio.file.Files.write(path.toPath, "abc".getBytes("UTF-8"))
+      val schema = new StructType().add("id", IntegerType).add("c", FileType.external)
+      spark.createDataFrame(
+        spark.sparkContext.parallelize(Seq(Row(1, new FileRef(path.toURI.toString, null, null,
+          null, null))), 1), schema).createOrReplaceTempView("refs")
+      try {
+        withTable("hive_ctas", "hive_ins") {
+          // The Hive commands hold the query out of reach of a rule that runs after them.
+          val ctas = sql("CREATE TABLE hive_ctas STORED AS PARQUET AS " +
+            "SELECT id, CAST(c AS STRING) AS s FROM refs")
+          val loads = ctas.queryExecution.analyzed.flatMap(_.innerChildren).flatMap {
+            case q: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan =>
+              q.flatMap(_.expressions).flatMap(_.collect {
+                case l: org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent => l
+              })
+            case _ => Nil
+          }
+          assert(loads.nonEmpty && loads.forall(_.hadoopConf.isDefined))
+          checkAnswer(spark.table("hive_ctas"), Row(1, "abc"))
+          sql("CREATE TABLE hive_ins (id INT, b BINARY) STORED AS PARQUET")
+          sql("INSERT INTO hive_ins SELECT id, CAST(c AS BINARY) FROM refs")
+          checkAnswer(spark.table("hive_ins"), Row(1, "abc".getBytes("UTF-8")))
+        }
+      } finally {
+        spark.catalog.dropTempView("refs")
+      }
+    }
+  }
+
+  test("a partition filter that reads a file is not used to prune Hive partitions") {
+    withTempDir { dir =>
+      val x = new java.io.File(dir, "x.txt")
+      java.nio.file.Files.write(x.toPath, "x".getBytes("UTF-8"))
+      val xUri = FileTypeDriverAccessFileSystem.uriOf(x)
+      val missing = FileTypeDriverAccessFileSystem.uriOf(new java.io.File(dir, "missing.txt"))
+      def assertNoDriverAccess(): Unit = {
+        assert(FileTypeDriverAccessFileSystem.driverAccesses.isEmpty,
+          FileTypeDriverAccessFileSystem.driverAccesses.mkString(", "))
+      }
+      def stringOf(uri: String): String =
+        s"CAST(CAST(named_struct('uri', '$uri', 'offset', CAST(NULL AS BIGINT), " +
+          "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
+          "'checksum', CAST(NULL AS STRING)) AS FILE) AS STRING)"
+      withSQLConf(FileTypeDriverAccessFileSystem.conf) {
+        FileTypeDriverAccessFileSystem.clear()
+        withTable("ht") {
+          sql("CREATE TABLE ht (id INT) PARTITIONED BY (p STRING, q STRING) STORED AS TEXTFILE")
+          sql("INSERT INTO ht PARTITION (p = 'x', q = 'a') VALUES (1)")
+          sql("INSERT INTO ht PARTITION (p = 'y', q = 'a') VALUES (2)")
+          sql("INSERT INTO ht PARTITION (p = 'x', q = 'b') VALUES (3)")
+          // The planning does not read the file, and the tasks fail on the missing one.
+          val df = sql(s"SELECT id FROM ht WHERE p = ${stringOf(missing)}")
+          df.queryExecution.optimizedPlan
+          df.queryExecution.executedPlan
+          df.explain(true)
+          // The driver does not look up or open the file while it plans, as the partition pruning
+          // of the Hive scan would if it evaluated the filter.
+          assertNoDriverAccess()
+          val e = intercept[Throwable](df.collect())
+          val conditions = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).collect {
+            case t: org.apache.spark.SparkThrowable => t.getCondition
+          }.toSeq
+          assert(conditions.contains("LOAD_FILE_ERROR.FILE_NOT_EXISTS"), conditions)
+          assertNoDriverAccess()
+          // The filter that reads a file stays above the scan, so that the rows of the partitions
+          // that it rejects are not returned, and the other partition filter still prunes.
+          checkAnswer(
+            sql(s"SELECT id FROM ht WHERE q = 'a' AND p = ${stringOf(xUri)}"),
+            Row(1))
+          checkAnswer(
+            sql(s"SELECT id FROM ht WHERE p = ${stringOf(xUri)}"),
+            Seq(Row(1), Row(3)))
+          withSQLConf("spark.sql.hive.metastorePartitionPruning" -> "false") {
+            checkAnswer(
+              sql(s"SELECT id FROM ht WHERE q = 'a' AND p = ${stringOf(xUri)}"),
+              Row(1))
+          }
+          assertNoDriverAccess()
+        }
+        FileTypeDriverAccessFileSystem.clear()
+      }
+    }
   }
 
   test("a data source Parquet table in the Hive catalog stores FILE") {

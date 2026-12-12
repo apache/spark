@@ -4576,6 +4576,25 @@ class DataSourceV2SQLSuiteV1Filter
         },
         condition = "INVALID_TIME_TRAVEL_SPEC")
 
+      // A timestamp that reads a file is rejected, as the analyzer reads no file, and the file
+      // is not looked up or opened.
+      withSQLConf(FileTypeDriverAccessFileSystem.conf) {
+        FileTypeDriverAccessFileSystem.clear()
+        val missing = FileTypeDriverAccessFileSystem.uriOf(new java.io.File("/no/such/dir/ts.txt"))
+        val file = s"CAST(named_struct('uri', '$missing', 'offset', CAST(NULL AS BIGINT), " +
+          "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
+          "'checksum', CAST(NULL AS STRING)) AS FILE)"
+        val query = s"SELECT * FROM t TIMESTAMP AS OF CAST($file AS STRING)"
+        val e = analysisException(query)
+        assert(e.getCondition === "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE")
+        // EXPLAIN reports a planning error in its output instead of throwing it.
+        val explain = sql(s"EXPLAIN $query").collect().map(_.getString(0)).mkString("\n")
+        assert(explain.contains("Error occurred during query planning"))
+        assert(explain.contains("INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE"))
+        assert(FileTypeDriverAccessFileSystem.driverAccesses.isEmpty)
+        FileTypeDriverAccessFileSystem.clear()
+      }
+
       checkError(
         exception = analysisException("SELECT * FROM t TIMESTAMP AS OF current_user()"),
         condition = "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE",

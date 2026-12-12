@@ -52,6 +52,7 @@ object TypeCoercion extends TypeCoercionBase {
     ProcedureArgumentCoercion ::
     DefaultValueExpressionCoercion ::
     new CombinedTypeCoercionRule(
+      FileCastCoercionRule ::
       CollationTypeCasts ::
       InConversion ::
       PromoteStrings ::

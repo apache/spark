@@ -910,13 +910,41 @@ object SQLConf {
         "tests enable it by default via Utils.isTesting. It also decides whether the Parquet " +
         "data sources store FILE columns. For a Parquet table whose data schema holds a FILE, " +
         "V2 aggregate pushdown answers an aggregation from the file footers only when every " +
-        "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. Enabling " +
-        "this flag does not guarantee full SQL support: casts and other operations may still " +
-        "fail until their respective features are implemented.")
+        "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. A cast of " +
+        "a FILE value to BINARY or STRING reads the file where the expression is evaluated, " +
+        "in the tasks except for operators that evaluate expressions on the driver while a " +
+        "query runs, such as the projection of a top-N collect and the keys of a broadcast " +
+        "hash join's build side, which read on the driver, with the Hadoop " +
+        "configuration of the session, which each analysis of a plan with such a cast " +
+        "broadcasts to the executors, also an analysis that only asks for the schema or " +
+        "explains the plan, and a subquery or view that is analyzed on its own broadcasts " +
+        "its own. A projection or filter with such a cast over a local relation is evaluated " +
+        "by a job instead of on the driver. A filter that reads a file is not used to prune " +
+        "partitions, so such a filter on a partition column scans every partition the other " +
+        "filters keep and is evaluated for each row. Enabling this flag does not guarantee full " +
+        "SQL support: casts and other operations may still fail until their respective features " +
+        "are implemented.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefaultFunction(() => Utils.isTesting)
+
+  val FILE_TYPE_MAX_BYTES_TO_READ =
+    buildConf("spark.sql.fileType.maxBytesToRead")
+      .internal()
+      .doc("The maximum number of bytes that a cast of a FILE value to BINARY or STRING reads " +
+        "from a file. The limit bounds the bytes that the value asks for, which are its range, " +
+        "or the whole file when it has no size. A larger request fails the cast, or gives NULL " +
+        "for TRY_CAST, before any byte is read, and a range of a larger file that fits is read. " +
+        "The value is also capped by the largest byte array that Spark supports, which is the " +
+        "default. The bytes that a FILE value stores inline are not limited.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v > 0 && v <= ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
+        "The value must be positive and at most the largest byte array, " +
+          s"${ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH} bytes.")
+      .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
 
   val EXTENDED_EXPLAIN_PROVIDERS = buildConf("spark.sql.extendedExplainProviders")
     .doc("A comma-separated list of classes that implement the" +

@@ -80,6 +80,7 @@ object AnsiTypeCoercion extends TypeCoercionBase {
     ProcedureArgumentCoercion ::
     DefaultValueExpressionCoercion ::
     new AnsiCombinedTypeCoercionRule(
+      FileCastCoercionRule ::
       CollationTypeCasts ::
       InConversion ::
       PromoteStrings ::

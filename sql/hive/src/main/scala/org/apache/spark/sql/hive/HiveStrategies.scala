@@ -26,6 +26,7 @@ import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.analysis.AnalysisContext
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.planning._
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, InsertIntoDir, InsertIntoStatement, LogicalPlan, ScriptTransformation, Statistics, SubqueryAlias}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -351,13 +352,17 @@ private[hive] trait HiveStrategies {
       case PhysicalOperation(projectList, filters, relation: HiveTableRelation) =>
         val partitionKeyIds = AttributeSet(relation.partitionCols)
         val sourceOutput = relation.output
+        // A filter that reads a file is not used for pruning, as the driver does not read files
+        // to prune partitions, so it stays above the scan for the tasks, as
+        // PruneHiveTablePartitions does not apply it either.
         val normalizedFilters = DataSourceStrategy.normalizeExprs(
-          filters.filter(_.deterministic), sourceOutput)
+          filters.filter(f => f.deterministic && !LoadFileContent.readsFile(f)), sourceOutput)
         val partitionFilters = DataSourceStrategy.getPushedDownFilters(
           relation.partitionCols, normalizedFilters).toSeq
         // A non-deterministic predicate on partition columns must still run once per row.
         val residual = filters.filterNot { f =>
-          f.deterministic && f.references.nonEmpty && f.references.subsetOf(partitionKeyIds)
+          f.deterministic && !LoadFileContent.readsFile(f) && f.references.nonEmpty &&
+            f.references.subsetOf(partitionKeyIds)
         }
         val directScan = relation.readNormalization.flatMap { normalization =>
           val normalized = AttributeMap(normalization.columns.map { column =>

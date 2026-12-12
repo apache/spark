@@ -185,6 +185,84 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "fieldName" -> toSQLId(fieldName)))
   }
 
+  def loadFileContentTooLargeError(path: String, size: Long, maxBytes: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.CONTENT_TOO_LARGE",
+      messageParameters = Map(
+        "path" -> path,
+        "size" -> size.toString,
+        "maxBytes" -> maxBytes.toString))
+  }
+
+  def loadFileContentFailedToReadError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.FAILED_TO_READ_FILE",
+      messageParameters = Map(
+        "path" -> path,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def loadFileContentNotExistsError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def loadFileContentInvalidByteRangeError(
+      path: String,
+      offset: Long,
+      length: Long,
+      fileLength: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.INVALID_BYTE_RANGE",
+      messageParameters = Map(
+        "path" -> path,
+        "offset" -> offset.toString,
+        "length" -> length.toString,
+        "fileLength" -> fileLength.toString))
+  }
+
+  def loadFileContentInvalidFileReferenceError(): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.INVALID_FILE_REFERENCE",
+      messageParameters = Map.empty)
+  }
+
+  def loadFileContentNegativeByteRangeError(offset: Long, size: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE",
+      messageParameters = Map("offset" -> offset.toString, "size" -> size.toString))
+  }
+
+  def loadFileContentOffsetWithoutSizeError(offset: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE",
+      messageParameters = Map("offset" -> offset.toString))
+  }
+
+  def loadFileContentReadUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.READ_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def loadFileContentShortReadError(
+      path: String,
+      offset: Long,
+      expectedBytes: Long,
+      actualBytes: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.SHORT_READ",
+      messageParameters = Map(
+        "path" -> path,
+        "offset" -> offset.toString,
+        "expectedBytes" -> expectedBytes.toString,
+        "actualBytes" -> actualBytes.toString))
+  }
+
   def cannotParseDecimalError(): Throwable = {
     new SparkRuntimeException(
       errorClass = "CANNOT_PARSE_DECIMAL",

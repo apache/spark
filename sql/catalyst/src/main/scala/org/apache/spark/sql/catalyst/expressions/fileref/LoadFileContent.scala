@@ -1,0 +1,202 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.spark.sql.catalyst.expressions.fileref
+
+import java.nio.channels.ClosedByInterruptException
+
+import org.apache.hadoop.conf.Configuration
+
+import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkThrowable, TaskContext}
+import org.apache.spark.broadcast.Broadcast
+import org.apache.spark.deploy.SparkHadoopUtil
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{ExpectsInputTypes, Expression, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{LOAD_FILE_CONTENT, TreePattern}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{AbstractDataType, BinaryType, DataType, FileType}
+import org.apache.spark.util.{SerializableConfiguration, Utils}
+
+/**
+ * Reads the bytes of a FILE value, see [[FileContentReader]] for which bytes it reads. The
+ * analyzer puts it under the user's `CAST(file AS BINARY|STRING)`, see
+ * [[org.apache.spark.sql.catalyst.analysis.FileCastCoercion]]; it is never written in a query.
+ *
+ * The expression reads when it is evaluated, in the tasks. It is marked expensive, as a UDF is,
+ * so that the optimizer does not copy it into a filter that it pushes below a projection, which
+ * would read each file twice, or into the subquery of a runtime filter. It is not foldable, so
+ * that the optimizer never folds a read into a constant.
+ *
+ * No planner reads a file while it analyzes, optimizes or explains a query: every planner path that
+ * evaluates a deterministic expression on the driver checks [[LoadFileContent.readsFile]] first,
+ * see there for the list. Operators that evaluate expressions on the driver while a query runs,
+ * such as the projection of a top-N collect and the build keys of a broadcast hash join, read
+ * there.
+ *
+ * A value near the largest size, 2147483632 bytes, can still fail after the read, when a row that
+ * holds it is written, as the size of a row is limited as well. That failure is not a
+ * `LOAD_FILE_ERROR`.
+ *
+ * It returns NULL for a NULL FILE. A failed read throws a `LOAD_FILE_ERROR` error, or returns
+ * NULL when `failOnError` is false, which is the case of `TRY_CAST`.
+ *
+ * @param child
+ *   the FILE value
+ * @param failOnError
+ *   whether a failed read throws instead of returning NULL
+ * @param hadoopConf
+ *   the Hadoop configuration of the session, which tasks read files with. The analyzer sets it,
+ *   see the rule `BindFileTypeHadoopConf`, so it is the configuration at the time of the
+ *   analysis: a Dataset that was analyzed before a setting changed keeps the old one. When it is
+ *   not set, the configuration is made from the Spark configuration and the SQL configuration of
+ *   the thread that evaluates the expression, which holds only the settings that propagate to
+ *   tasks.
+ */
+case class LoadFileContent(
+    child: Expression,
+    failOnError: Boolean,
+    hadoopConf: Option[Broadcast[SerializableConfiguration]] = None)
+  extends UnaryExpression with ExpectsInputTypes {
+
+  override def inputTypes: Seq[AbstractDataType] = Seq(FileType())
+
+  override def dataType: DataType = BinaryType
+
+  // Always nullable, whatever the child and `failOnError` are, as the plan does not depend on them.
+  override def nullable: Boolean = true
+
+  // Not foldable, as the result depends on a file that can change, and a file must not be read
+  // while the query is planned.
+  override def foldable: Boolean = false
+
+  override def nullIntolerant: Boolean = true
+
+  // Each evaluation is a status lookup, an open and a read, and under TRY_CAST two reads can
+  // disagree, so the optimizer must not evaluate it twice, see PushPredicateThroughNonJoin and
+  // InjectRuntimeFilter.
+  override def expensive: Boolean = true
+
+  final override val nodePatterns: Seq[TreePattern] = Seq(LOAD_FILE_CONTENT)
+
+  // The name of a column shows the read, such as `CAST(loadfilecontent(c) AS STRING)`.
+  override def prettyName: String = "loadfilecontent"
+
+  // Without the flag and the broadcast, which are noise in a plan.
+  override def toString: String = s"$prettyName($child)"
+
+  // The Hadoop configuration does not change the result, so that plans which differ only in it are
+  // the same, for the reuse of exchanges and subqueries.
+  override lazy val canonicalized: Expression =
+    copy(child = child.canonicalized, hadoopConf = None)
+
+  override protected def withNewChildInternal(newChild: Expression): LoadFileContent =
+    copy(child = newChild)
+
+  // The storage lives as long as the task that first reads, as an expression is copied for each
+  // task. The maximum size is read there too, so that it follows the configuration of the task.
+  @transient private lazy val storage: FileStorageInterface = {
+    if (hadoopConf.isEmpty && Utils.isTesting && TaskContext.get() != null) {
+      // The analyzer binds the configuration, so that a task never has to guess it.
+      throw SparkException.internalError("A task evaluates LoadFileContent without the Hadoop " +
+        "configuration of the session.")
+    }
+    val conf = hadoopConf.map(_.value.value).getOrElse(LoadFileContent.fallbackHadoopConf())
+    val fileStorage = FileStorageInterface.get(SQLConf.get, conf)
+    Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit](_ => fileStorage.close()))
+    fileStorage
+  }
+
+  @transient private lazy val maxBytes: Long =
+    SQLConf.get.getConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ)
+
+  /** Reads the bytes of the non-null FILE `row`. Called by the generated code. */
+  def readContent(row: InternalRow): Array[Byte] = {
+    try {
+      FileContentReader.read(row, storage, maxBytes)
+    } catch {
+      // Only a failed read is NULL, not a failure to set the reader up, such as the fetch of the
+      // Hadoop configuration, which fails the task. An interrupted task must stop, not turn into
+      // NULLs.
+      case e: SparkThrowable
+          if !failOnError && LoadFileContent.isReadError(e) && !LoadFileContent.isInterrupt(e) =>
+        null
+    }
+  }
+
+  override protected def nullSafeEval(input: Any): Any =
+    readContent(input.asInstanceOf[InternalRow])
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val expr = ctx.addReferenceObj("loadFileContent", this, classOf[LoadFileContent].getName)
+    nullSafeCodeGen(ctx, ev, row => {
+      // The result is NULL when the read fails and `failOnError` is false.
+      val nullCheck = if (failOnError) "" else s"${ev.isNull} = ${ev.value} == null;"
+      s"""
+        ${ev.value} = $expr.readContent($row);
+        $nullCheck
+      """
+    })
+  }
+}
+
+object LoadFileContent {
+
+  /**
+   * Whether evaluating `e` reads a file. A planner that evaluates a deterministic expression on
+   * the driver while a query is analyzed, optimized or explained checks this first, so that no
+   * file is read there. What each does with such an expression:
+   *  - Partition pruning of V1 and V2 file sources and of Hive tables, DSv2 partition
+   *    predicates, metadata-only queries, `ConvertToLocalRelation` and outer join elimination
+   *    leave the read to the tasks: the filter or projection stays where it is, and the query
+   *    loses the pruning or the optimization.
+   *  - The evaluation of the rows of VALUES leaves it to the tasks, or fails with
+   *    `INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE` when
+   *    `spark.sql.inlineTable.nonFoldableExpressions.enabled` is off.
+   *  - An OPTIONS value of a table fails with `INVALID_SQL_SYNTAX.OPTION_IS_INVALID`, and a
+   *    time-travel timestamp with `INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE`.
+   *
+   * A maintainer who adds an evaluator on the driver adds it to this list.
+   */
+  def readsFile(e: Expression): Boolean = e.containsPattern(LOAD_FILE_CONTENT)
+
+  private def isReadError(e: SparkThrowable): Boolean =
+    Option(e.getCondition).exists(_.startsWith("LOAD_FILE_ERROR"))
+
+  private def isInterrupt(e: Throwable): Boolean = {
+    val context = TaskContext.get()
+    val causes = Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(10)
+    (context != null && context.isInterrupted()) || causes.exists {
+      case _: InterruptedException | _: ClosedByInterruptException => true
+      case _ => false
+    }
+  }
+
+  // Used when the analyzer did not bind the Hadoop configuration of the session, for example when
+  // the driver evaluates the expression itself.
+  private def fallbackHadoopConf(): Configuration = {
+    val sparkConf = Option(SparkEnv.get).map(_.conf).getOrElse(new SparkConf(false))
+    val conf = SparkHadoopUtil.get.newConfiguration(sparkConf)
+    val hadoopPrefix = "spark.hadoop."
+    SQLConf.get.getAllConfs.foreach { case (key, value) =>
+      conf.set(key, value)
+      if (key.startsWith(hadoopPrefix)) {
+        conf.set(key.substring(hadoopPrefix.length), value)
+      }
+    }
+    conf
+  }
+}

@@ -1,0 +1,239 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.spark.sql.catalyst.expressions.fileref
+
+import java.io.{Closeable, EOFException, FileNotFoundException, IOException}
+import java.nio.file.AccessDeniedException
+
+import scala.util.control.NonFatal
+
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
+import org.apache.hadoop.security.AccessControlException
+import org.apache.hadoop.util.functional.FutureIO
+
+import org.apache.spark.SparkRuntimeException
+import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.unsafe.array.ByteArrayMethods
+import org.apache.spark.util.Utils
+
+/**
+ * The bytes of a file that a read asks for. [[FileContentReader]] builds it from the fields of a
+ * FILE value and checks them, so that every storage gets a valid request.
+ */
+sealed trait FileByteRequest
+
+object FileByteRequest {
+
+  /** All the bytes of the file. */
+  case object WholeFile extends FileByteRequest
+
+  /** The bytes in `[offset, offset + length)`. Neither `offset` nor `length` is negative. */
+  case class ByteRange(offset: Long, length: Long) extends FileByteRequest
+}
+
+/**
+ * The storage layer that reads the bytes a FILE value refers to. It sees paths, not FILE values:
+ * [[FileContentReader]] decides which bytes a value stands for and asks this interface for the
+ * ones that live in storage.
+ *
+ * An instance is not thread safe. The caller that creates it closes it, as
+ * [[LoadFileContent]] does at the end of its task.
+ */
+trait FileStorageInterface extends Closeable {
+
+  /**
+   * Reads the bytes of the file at `path` that `request` asks for into memory.
+   *
+   * The result never exceeds `min(maxBytes, ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH)` bytes,
+   * the largest byte array the engine supports, otherwise the read fails before any byte is
+   * read into memory. The limit applies to the bytes the request asks for: the length of a range,
+   * or the length of the file for the whole file.
+   *
+   * A range that starts at the beginning of the file and is longer than the file fails with
+   * `SHORT_READ`, as the stream ends before it, without a look at the length of the file. A range
+   * that starts after the beginning is checked against the length of the file first and fails
+   * with `INVALID_BYTE_RANGE`. A file that ends before the range, because it changed since its
+   * length was looked up, fails with `SHORT_READ` too, and never returns bytes from another
+   * position.
+   *
+   * Fails with a `LOAD_FILE_ERROR` error condition.
+   */
+  def getFileContent(path: String, maxBytes: Long, request: FileByteRequest): Array[Byte]
+
+  override def close(): Unit = {}
+}
+
+object FileStorageInterface {
+
+  /**
+   * Creates the storage that reads through the Hadoop FileSystem configured for the path, with
+   * the given Hadoop configuration, as for any other read of Spark.
+   */
+  def get(conf: SQLConf, hadoopConf: Configuration): FileStorageInterface =
+    new HadoopFileStorage(hadoopConf)
+}
+
+/**
+ * Reads files through the Hadoop FileSystem API. The FileSystem is found by the scheme of the
+ * path, `fs.<scheme>.impl` and the credentials come from the Hadoop configuration, and a path
+ * without a scheme resolves against the default file system.
+ */
+class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface {
+
+  override def getFileContent(
+      path: String,
+      maxBytes: Long,
+      request: FileByteRequest): Array[Byte] = {
+    val limit = math.min(maxBytes, ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
+    try {
+      // TODO: whether the uri of a FILE value is an encoded URI or a Hadoop path string is left to
+      // the FILE specification (SPARK-59132). Until then the uri is passed to `Path` as it is,
+      // without decoding percent-escapes, so `file:/data/Q1%20report.pdf` names a file called
+      // `Q1%20report.pdf`.
+      val hadoopPath = new Path(path)
+      val fs = hadoopPath.getFileSystem(hadoopConf)
+      request match {
+        case FileByteRequest.WholeFile => readWholeFile(fs, hadoopPath, path, limit)
+        case FileByteRequest.ByteRange(offset, length) =>
+          readRange(fs, hadoopPath, path, offset, length, limit)
+      }
+    } catch {
+      case e: SparkRuntimeException => throw e
+      case e: FileNotFoundException =>
+        // Only the open of a range from the start gets here, as the other reads look up the status
+        // first, see `getFileStatus`. A local file system reports a directory that is opened as a
+        // file that is not found.
+        if (isDirectory(path)) {
+          throw QueryExecutionErrors.loadFileContentFailedToReadError(
+            path, new IOException(s"$path is a directory"))
+        }
+        throw QueryExecutionErrors.loadFileContentNotExistsError(path, e)
+      case e @ (_: AccessDeniedException | _: AccessControlException) =>
+        throw QueryExecutionErrors.loadFileContentReadUnauthorizedError(path, e)
+      case NonFatal(e) =>
+        throw QueryExecutionErrors.loadFileContentFailedToReadError(path, e)
+    }
+  }
+
+  private def isDirectory(path: String): Boolean = {
+    try {
+      val hadoopPath = new Path(path)
+      hadoopPath.getFileSystem(hadoopConf).getFileStatus(hadoopPath).isDirectory
+    } catch {
+      case NonFatal(_) => false
+    }
+  }
+
+  // The status of the file, which is not a directory. A missing file fails here with
+  // `FILE_NOT_EXISTS`, without a second lookup to tell it from a directory.
+  private def getFileStatus(fs: FileSystem, hadoopPath: Path, path: String): FileStatus = {
+    val status = try fs.getFileStatus(hadoopPath) catch {
+      case e: FileNotFoundException =>
+        throw QueryExecutionErrors.loadFileContentNotExistsError(path, e)
+    }
+    if (status.isDirectory) {
+      throw new IOException(s"$path is a directory")
+    }
+    status
+  }
+
+  private def readWholeFile(
+      fs: FileSystem,
+      hadoopPath: Path,
+      path: String,
+      limit: Long): Array[Byte] = {
+    val status = getFileStatus(fs, hadoopPath, path)
+    val fileLength = status.getLen
+    if (fileLength > limit) {
+      throw QueryExecutionErrors.loadFileContentTooLargeError(path, fileLength, limit)
+    }
+    readFrom(fs, hadoopPath, path, 0L, fileLength, Some(status))
+  }
+
+  private def readRange(
+      fs: FileSystem,
+      hadoopPath: Path,
+      path: String,
+      start: Long,
+      length: Long,
+      limit: Long): Array[Byte] = {
+    if (length > limit) {
+      throw QueryExecutionErrors.loadFileContentTooLargeError(path, length, limit)
+    }
+    if (start > 0) {
+      // The range must lie inside the file, so that a wrong `size` cannot make us allocate memory
+      // for bytes the file does not have.
+      val status = getFileStatus(fs, hadoopPath, path)
+      val fileLength = status.getLen
+      if (start > fileLength || length > fileLength - start) {
+        throw QueryExecutionErrors.loadFileContentInvalidByteRangeError(
+          path, start, length, fileLength)
+      }
+      readFrom(fs, hadoopPath, path, start, length, Some(status))
+    } else {
+      // The length of the file is not checked, so that a range that ends beyond it fails with
+      // `SHORT_READ` when the stream ends.
+      readFrom(fs, hadoopPath, path, start, length, None)
+    }
+  }
+
+  // Reads `length` bytes at `start`, and fails if the file has fewer. `length` is at most the
+  // limit, so it fits an Int. When the status of the file is given, `length` has been checked
+  // against it, so the array is allocated once. Otherwise `length` may be forged, and the array
+  // grows with the bytes that are actually read.
+  private def readFrom(
+      fs: FileSystem,
+      hadoopPath: Path,
+      path: String,
+      start: Long,
+      length: Long,
+      status: Option[FileStatus]): Array[Byte] = {
+    val stream = status match {
+      case Some(s) => FutureIO.awaitFuture(fs.openFile(hadoopPath).withFileStatus(s).build())
+      case None => fs.open(hadoopPath)
+    }
+    Utils.tryWithResource(stream) { in =>
+      if (start > 0 && length > 0) {
+        try in.seek(start) catch {
+          // The position after a failed seek is not specified, so the stream is not read from it.
+          // The file ended before `start`, for example because it shrank since its status was
+          // read, so none of the range is there.
+          case _: EOFException =>
+            throw QueryExecutionErrors.loadFileContentShortReadError(path, start, length, 0L)
+        }
+      }
+      if (status.isDefined) {
+        val array = new Array[Byte](length.toInt)
+        val count = in.readNBytes(array, 0, array.length)
+        if (count < array.length) {
+          throw QueryExecutionErrors.loadFileContentShortReadError(
+            path, start, length, count.toLong)
+        }
+        array
+      } else {
+        val bytes = in.readNBytes(length.toInt)
+        if (bytes.length < length) {
+          throw QueryExecutionErrors.loadFileContentShortReadError(
+            path, start, length, bytes.length.toLong)
+        }
+        bytes
+      }
+    }
+  }
+}

@@ -28,6 +28,7 @@ import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.expressions
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.planning.ScanOperation
 import org.apache.spark.sql.catalyst.plans.logical.{ConstraintHelper, LogicalPlan}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{PLAN_EXPRESSION, SCALAR_SUBQUERY}
@@ -337,8 +338,10 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
         CharVarcharReadNormalization.normalizedAttributes(relationNormalization, l.output)
       val normalizedOutput = AttributeSet(normalizedColumns)
       val pushableFilters = filters.filterNot(_.references.exists(normalizedOutput.contains))
+      // A filter that reads a file is evaluated by the tasks above the scan: the driver does not
+      // read files to prune partitions.
       val normalizedFilters = DataSourceStrategy.normalizeExprs(
-        pushableFilters.filter(_.deterministic), l.output)
+        pushableFilters.filter(f => f.deterministic && !LoadFileContent.readsFile(f)), l.output)
 
       val partitionColumns =
         l.resolve(
@@ -352,9 +355,10 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       // PruneFileSourcePartitions
       val normalizeRefs =
         CharVarcharReadNormalization.refNormalizer(relationNormalization, l.output)
-      val partitionFilterPairs = filters.filter(_.deterministic).map { f =>
-        if (f.references.exists(normalizedOutput.contains)) f -> normalizeRefs(f) else f -> f
-      }
+      val partitionFilterPairs =
+        filters.filter(f => f.deterministic && !LoadFileContent.readsFile(f)).map { f =>
+          if (f.references.exists(normalizedOutput.contains)) f -> normalizeRefs(f) else f -> f
+        }
       val partitionKeyFilters = DataSourceStrategy.getPushedDownFilters(partitionColumns,
         if (normalizedOutput.isEmpty) {
           normalizedFilters

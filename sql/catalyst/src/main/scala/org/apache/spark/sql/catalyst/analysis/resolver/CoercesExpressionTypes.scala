@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.analysis.{
   CollationTypeCoercion,
   DecimalPrecisionTypeCoercion,
   DivisionTypeCoercion,
+  FileCastCoercion,
   IntegralDivisionTypeCoercion,
   StackTypeCoercion,
   StringLiteralTypeCoercion,
@@ -154,6 +155,7 @@ object CoercesExpressionTypes {
 
   // Ordering in the list of type coercions should be in sync with the list in [[AnsiTypeCoercion]].
   val DEFAULT_ANSI_TYPE_COERCION_TRANSFORMATIONS: Transformations = Seq(
+    FileCastCoercion.apply,
     CollationTypeCoercion.apply,
     AnsiTypeCoercion.InTypeCoercion.apply,
     AnsiStringPromotionTypeCoercion.apply,
@@ -175,6 +177,7 @@ object CoercesExpressionTypes {
 
   // Ordering in the list of type coercions should be in sync with the list in [[TypeCoercion]].
   val DEFAULT_NON_ANSI_TYPE_COERCION_TRANSFORMATIONS: Transformations = Seq(
+    FileCastCoercion.apply,
     CollationTypeCoercion.apply,
     TypeCoercion.InTypeCoercion.apply,
     StringPromotionTypeCoercion.apply,
