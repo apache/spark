@@ -5469,10 +5469,17 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def unsupportedFileTypeError(origin: Origin = Origin()): Throwable = {
-    new AnalysisException(
-      errorClass = "UNSUPPORTED_FILE_TYPE",
-      messageParameters = Map.empty,
-      origin = origin)
+    disabledTypeError("UNSUPPORTED_FILE_TYPE", origin)
+  }
+
+  def disabledTypeError(condition: String, source: Origin): AnalysisException = {
+    if (source == Origin()) {
+      new AnalysisException(condition, Map.empty[String, String], source)
+    } else {
+      new AnalysisException(condition, Map.empty[String, String], source.forTypeError) {
+        override def withPosition(origin: Origin): AnalysisException = this
+      }
+    }
   }
 
   def fileTypeMissingQualifierError(colPath: Seq[String], dataType: DataType): Throwable = {
@@ -5509,10 +5516,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def unsupportedTimeTypeError(origin: Origin = Origin()): Throwable = {
-    new AnalysisException(
-      errorClass = "UNSUPPORTED_TIME_TYPE",
-      messageParameters = Map.empty,
-      origin = origin)
+    disabledTypeError("UNSUPPORTED_TIME_TYPE", origin)
   }
 
   def asOfJoinMatchConditionTableReferenceError(

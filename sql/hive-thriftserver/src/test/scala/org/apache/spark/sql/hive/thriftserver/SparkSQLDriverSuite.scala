@@ -17,13 +17,38 @@
 
 package org.apache.spark.sql.hive.thriftserver
 
-import org.apache.spark.SparkContext
+import org.apache.spark.{SparkContext, SparkException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.Utils.REDACTION_REPLACEMENT_TEXT
 
 class SparkSQLDriverSuite extends SharedSparkSession {
+
+  test("disabled types omit locations after CLI variable substitution") {
+    withSQLConf(SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key -> "true", "testvar" -> "t",
+        SQLConf.TIME_TYPE_ENABLED.key -> "false",
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+      val driver = new SparkSQLDriver(spark)
+      try {
+        val column = intercept[AnalysisException] {
+          driver.run("ALTER TABLE ${testvar} REPLACE COLUMNS (ok INT, bad TIME)")
+        }
+        checkError(column, "UNSUPPORTED_TIME_TYPE", sqlState = Some("0A000"))
+        assert(column.line.isEmpty && column.startPosition.isEmpty)
+        val timestamp = intercept[SparkException] {
+          driver.run("SELECT '${testvar}', CAST(NULL AS TIMESTAMP_NTZ(9))")
+        }
+        checkError(timestamp, "FEATURE_NOT_ENABLED", parameters = Map(
+          "featureName" -> "Nanosecond-precision timestamp types",
+          "configKey" -> "spark.sql.timestampNanosTypes.enabled", "configValue" -> "true"))
+        assert(!timestamp.getMessage.contains('^'))
+      } finally {
+        driver.close()
+      }
+    }
+  }
 
   test("job description should be redacted by spark.sql.redaction.string.regex") {
     withSQLConf(SQLConf.SQL_STRING_REDACTION_PATTERN.key -> "password=([^\\s]+)") {

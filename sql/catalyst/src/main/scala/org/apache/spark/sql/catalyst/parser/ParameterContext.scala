@@ -24,7 +24,9 @@ import org.apache.spark.sql.catalyst.expressions.Expression
  * This allows parameter substitution to happen during the parsing phase
  * rather than during analysis.
  */
-sealed trait ParameterContext
+sealed trait ParameterContext {
+  private[sql] def submittedSqlText: Option[String] = None
+}
 
 /**
  * Context for named parameters (e.g., :paramName).

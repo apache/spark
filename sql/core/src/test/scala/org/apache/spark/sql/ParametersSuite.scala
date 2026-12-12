@@ -2238,6 +2238,70 @@ class ParametersSuite extends SharedSparkSession {
     }
   }
 
+  test("position mapping - disabled cast keeps its origin under either analyzer") {
+    Seq(false, true).foreach { singlePass =>
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.GEOSPATIAL_ENABLED.key -> "false",
+          SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key -> "true",
+          SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false", "testvar" -> "x") {
+        val cast = "CAST(NULL AS GEOMETRY(4326))"
+        val query = s"SELECT :p, array($cast)"
+        val start = query.indexOf(cast)
+        val mapped = intercept[AnalysisException](spark.sql(query, Map("p" -> 123456)))
+        checkError(mapped, "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED", sqlState = "0A000",
+          context = ExpectedContext(cast, start, start + cast.length - 1))
+        assert(mapped.line.contains(1) && mapped.startPosition.contains(start))
+        val expanded = intercept[AnalysisException] {
+          spark.sql(s"SELECT '$${testvar}', array($cast)")
+        }
+        checkError(expanded, "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED", sqlState = Some("0A000"))
+        assert(expanded.line.isEmpty && expanded.startPosition.isEmpty)
+      }
+    }
+  }
+
+  test("position mapping - disabled timestamp in a stored view uses its definition") {
+    val target = "TIMESTAMP_NTZ(9)"
+    val definition = s"SELECT CAST(NULL AS $target) AS col"
+    val start = definition.indexOf(target)
+    withTempView("type_view") {
+      withSQLConf(SQLConf.STORE_ANALYZED_PLAN_FOR_VIEW.key -> "false",
+          SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "true",
+          SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false") {
+        withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+          spark.sql(s"CREATE TEMP VIEW type_view AS $definition")
+        }
+        withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+          val query = "SELECT :parameter, * FROM type_view AS a_long_alias_for_the_outer_query"
+          val error = intercept[SparkException](spark.sql(query, Map("parameter" -> 1)))
+          checkError(error, "FEATURE_NOT_ENABLED", parameters = Map(
+            "featureName" -> "Nanosecond-precision timestamp types",
+            "configKey" -> "spark.sql.timestampNanosTypes.enabled", "configValue" -> "true"),
+            context = ExpectedContext(
+              "VIEW", "type_view", start, start + target.length - 1, target))
+          assert(error.getMessage.contains(definition) && !error.getMessage.contains(":parameter"))
+        }
+      }
+    }
+  }
+
+  test("position mapping - disabled column includes its entire trailing parameter") {
+    withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false",
+        SQLConf.TIME_TYPE_ENABLED.key -> "false") {
+      for ((operation, clause, value) <- Seq(("ADD", "COMMENT", "hello"),
+          ("REPLACE", "COMMENT", "hi"), ("ADD", "DEFAULT", 123))) {
+        val column = s"bad TIME $clause :description"
+        val query = s"ALTER TABLE t $operation COLUMNS (ok INT, $column)"
+        val start = query.indexOf(column)
+        val error = intercept[AnalysisException](spark.sql(query, Map("description" -> value)))
+        checkError(error, "UNSUPPORTED_TIME_TYPE", sqlState = "0A000",
+          context = ExpectedContext(column, start, start + column.length - 1))
+        assert(error.line.contains(1) && error.startPosition.contains(start))
+      }
+    }
+  }
+
   test("position mapping - disabled types omit an unmappable variable expansion") {
     withSQLConf(SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key -> "true",
         SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false",

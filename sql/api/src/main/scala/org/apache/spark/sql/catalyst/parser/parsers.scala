@@ -57,16 +57,22 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
   protected def astBuilder: DataTypeAstBuilder
 
   protected def parse[T](command: String)(toResult: SqlBaseParser => T): T =
-    parse(command, None)(toResult)
+    parse(command, Some(command), hasLocalMapper = false)(toResult)
 
-  protected def parse[T](
-      command: String,
-      variableMapper: Option[PositionMapper.AfterVariableSubstitution])(
+  protected def parse[T](command: String, submittedText: Option[String], hasLocalMapper: Boolean)(
       toResult: SqlBaseParser => T): T = {
     logDebug(s"Parsing command: $command")
 
+    val ambient = CurrentOrigin.get.positionMapper
+    val typeErrorSource =
+      Option.when(submittedText.isEmpty || (!hasLocalMapper && ambient.nonEmpty)) {
+        new PositionMapper.TypeErrorSource(
+          command,
+          submittedText,
+          PositionMapper.parameterMapper(ambient))
+      }
     val lexer = new SqlBaseLexer(
-      new UpperCaseCharStream(CharStreams.fromString(command), variableMapper))
+      new UpperCaseCharStream(CharStreams.fromString(command), typeErrorSource))
     lexer.removeErrorListeners()
     lexer.addErrorListener(ParseErrorListener)
 
@@ -130,7 +136,7 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
 
 private[sql] class UpperCaseCharStream(
     wrapped: CodePointCharStream,
-    val variableMapper: Option[PositionMapper.AfterVariableSubstitution])
+    val typeErrorSource: Option[PositionMapper.TypeErrorSource])
     extends CharStream {
   def this(wrapped: CodePointCharStream) = this(wrapped, None)
 

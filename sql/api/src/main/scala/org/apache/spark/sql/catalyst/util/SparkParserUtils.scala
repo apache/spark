@@ -258,12 +258,12 @@ trait SparkParserUtils {
       sqlText = text,
       objectType = objectType,
       objectName = objectName,
-      positionMapper = startOpt.flatMap(variableMapper).orElse(mapper))
+      positionMapper = startOpt.flatMap(typeErrorSource).orElse(mapper))
   }
 
-  private[sql] def variableMapper(token: Token): Option[PositionMapper] =
+  private[sql] def typeErrorSource(token: Token): Option[PositionMapper] =
     token.getInputStream match {
-      case input: UpperCaseCharStream => input.variableMapper
+      case input: UpperCaseCharStream => input.typeErrorSource
       case _ => None
     }
 

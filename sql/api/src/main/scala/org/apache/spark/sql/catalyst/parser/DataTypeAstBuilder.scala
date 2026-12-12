@@ -27,7 +27,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.util.CollationFactory
-import org.apache.spark.sql.catalyst.util.SparkParserUtils.{command, position, string, variableMapper, withOrigin}
+import org.apache.spark.sql.catalyst.util.SparkParserUtils.{command, position, string, typeErrorSource, withOrigin}
 import org.apache.spark.sql.connector.catalog.IdentityColumnSpec
 import org.apache.spark.sql.errors.{DataTypeErrors, DataTypeErrorsBase, QueryParsingErrors}
 import org.apache.spark.sql.internal.SqlApiConf
@@ -541,7 +541,7 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
             startIndex = Some(ctx.start.getStartIndex),
             stopIndex = Some(ctx.stop.getStopIndex),
             sqlText = Some(command(ctx)),
-            positionMapper = variableMapper(ctx.start))
+            positionMapper = typeErrorSource(ctx.start))
         case _ => CurrentOrigin.get
       }
       throw DataTypeErrors.timestampNanosTypesNotEnabledError(origin)

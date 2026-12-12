@@ -74,13 +74,17 @@ case class Origin(
 
   private[sql] def forTypeError: Origin = positionMapper match {
     case _ if stackTrace.isDefined => this
-    case Some(_: PositionMapper.AfterVariableSubstitution) => Origin()
+    case Some(input: PositionMapper.TypeErrorSource) =>
+      input.submittedText match {
+        case Some(text) => copy(sqlText = Some(text), positionMapper = None)
+        case None => Origin()
+      }
     case Some(mapper) if mapper.substitutions.nonEmpty =>
       (startIndex, stopIndex) match {
         case (Some(from), Some(to)) =>
           val text = mapper.originalText
           val start = mapper.mapToOriginal(from)
-          val end = mapper.mapToOriginal(to)
+          val end = mapper.mapToOriginalEnd(to)
           if (start < 0 || end < start || end >= text.codePointCount(0, text.length)) {
             return Origin()
           }

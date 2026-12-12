@@ -73,10 +73,18 @@ case class PositionMapper(
    * @return
    *   Position in the original text, or the same position if no mapping exists
    */
-  def mapToOriginal(substitutedPos: Int): Int = {
+  def mapToOriginal(substitutedPos: Int): Int = mapPosition(substitutedPos, inclusiveEnd = false)
+
+  private[sql] def mapToOriginalEnd(substitutedPos: Int): Int =
+    mapPosition(substitutedPos, inclusiveEnd = true)
+
+  private def mapPosition(substitutedPos: Int, inclusiveEnd: Boolean): Int = {
     // Linear scan for the range containing this position
     positionRanges.find(range =>
       substitutedPos >= range.substitutedStart && substitutedPos < range.substitutedEnd) match {
+      case Some(range) if inclusiveEnd =>
+        val originalLength = range.substitutedEnd - range.substitutedStart + range.offsetDelta
+        range.originalStart + originalLength - 1
       case Some(range) =>
         // Position is within a substitution range
         range.originalStart
@@ -160,14 +168,15 @@ case class PositionMapper(
  */
 object PositionMapper {
 
-  private[sql] final class AfterVariableSubstitution(
-      mapper: PositionMapper,
+  private[sql] final class TypeErrorSource(
+      parsedText: String,
+      val submittedText: Option[String],
       val previous: Option[PositionMapper])
-      extends PositionMapper(mapper.originalText, mapper.substitutedText, mapper.substitutions)
+      extends PositionMapper(parsedText, parsedText, Nil)
 
   private[sql] def parameterMapper(mapper: Option[PositionMapper]): Option[PositionMapper] =
     mapper match {
-      case Some(input: AfterVariableSubstitution) => input.previous
+      case Some(input: TypeErrorSource) => input.previous
       case _ => mapper
     }
 
