@@ -176,7 +176,7 @@ private[spark] class CoarseGrainedExecutorBackend(
           exitExecutor(1, "Unable to create executor due to " + e.getMessage, e)
       }
     case UpdateExecutorLogLevel(newLogLevel) =>
-      Utils.setLogLevelIfNeeded(newLogLevel)
+      Utils.setLogLevel(newLogLevel)
 
     case LaunchTask(data) =>
       if (executor == null) {
@@ -484,7 +484,7 @@ private[spark] object CoarseGrainedExecutorBackend extends Logging {
       }
 
       driverConf.set(EXECUTOR_ID, arguments.executorId)
-      cfg.logLevel.foreach(logLevel => Utils.setLogLevelIfNeeded(logLevel))
+      cfg.logLevel.foreach(logLevel => Utils.setLogLevel(logLevel))
       Utils.setLoggerLevels(driverConf)
 
       // Set executor memory related config here according to resource profile
