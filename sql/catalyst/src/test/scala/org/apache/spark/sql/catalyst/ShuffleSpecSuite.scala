@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst
 
+import org.apache.logging.log4j.Level
+
 import org.apache.spark.{SparkException, SparkFunSuite, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, BindReferences, DirectShufflePartitionID, Expression, GetStructField, SortOrder, TransformExpression}
@@ -260,6 +262,64 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
       }
     }
+  }
+
+  /**
+   * A `SilentBucket` that reports `reported` as its result type, for `isCompatible`'s comparison
+   * of result types. Never evaluated.
+   */
+  private class SilentBucketOf(reported: DataType) extends SilentBucket {
+    override def resultType(): DataType = reported
+  }
+
+  test("SPARK-62858: a same-function pair is read as it stands when its result types are alike") {
+    val a = $"a".long
+    def bucket(function: ScalarFunction[_]): TransformExpression =
+      TransformExpression(function, Seq(a), Some(4))
+    // Result types that differ only in naming and nullability compare alike as partition key types,
+    // so the pair is read as it stands. Neither side implements a reducer, so asking the connector
+    // would refuse it.
+    val named = bucket(new SilentBucketOf(new StructType().add("x", IntegerType)))
+    val renamed =
+      bucket(new SilentBucketOf(new StructType().add("y", IntegerType, nullable = false)))
+    assert(named.isCompatible(renamed))
+    assert(renamed.isCompatible(named))
+
+    // Result types that differ cannot be read as they stand, so the pair asks for reducers. The
+    // `LONG` side's reducer is not used, since the `INT` side implements none back.
+    val halving = bucket(new HalvingBucket)
+    val intSide = bucket(new SilentBucketOf(IntegerType))
+    assert(halving.isSameFunction(intSide), "test setup: one function to Spark")
+    Seq((halving, intSide), (intSide, halving)).foreach { case (left, right) =>
+      assert(!left.isCompatible(right), s"$left vs $right")
+    }
+    // Positive control: the same function with one result type is read as it stands.
+    assert(halving.isCompatible(bucket(new SilentBucket)))
+  }
+
+  test("SPARK-62858: a reducer that is not used is logged once per pair of transforms") {
+    // Pairs of bucket counts no other test uses, since each line is logged once per JVM. Two pairs
+    // of one class give two lines, so the line is keyed by the transforms, not only the classes.
+    val a = $"a".long
+    val fn = new FinerSideBucket
+    val bucket18 = TransformExpression(fn, Seq(a), Some(18))
+    val bucket12 = TransformExpression(fn, Seq(a), Some(12))
+    val bucket27 = TransformExpression(fn, Seq(a), Some(27))
+    val appender = new LogAppender("a reducer that is not used")
+    val logger = TransformExpression.getClass.getName.stripSuffix("$")
+    withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
+      assert(bucket18.pairReducers(bucket12) == ((None, None)))
+      assert(bucket12.pairReducers(bucket18) == ((None, None)))
+      assert(bucket27.pairReducers(bucket18) == ((None, None)))
+    }
+    val lines = appender.loggingEvents.filter(_.getLevel == Level.INFO)
+      .map(_.getMessage.getFormattedMessage)
+      .filter(_.contains("does not use the reducer"))
+    assert(lines.size == 2, lines.mkString("\n"))
+    Seq("test.finerSideBucket(18)", "test.finerSideBucket(12)", "returning null").foreach { text =>
+      assert(lines.head.contains(text), s"$text in ${lines.head}")
+    }
+    assert(lines(1).contains("test.finerSideBucket(27)"), lines(1))
   }
 
   test("SPARK-59289: createShuffleSpec keeps a member that only satisfies after a projection") {

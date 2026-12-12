@@ -50,13 +50,15 @@ import org.apache.spark.annotation.Evolving;
  *    <ul>
  *        <li>f_source(x) = hours(x)</li>
  *        <li>f_target(x) = days(x)</li>
- *        <li>r(x) = x / 24</li>
+ *        <li>r(x) = floor(x / 24)</li>
  *     </ul>
  * </ul>
  * <p>
  * A function implements only the overload for its kind: a bucket function the bucket overload,
  * and every other function the one-argument overload. Each overload throws
- * {@link UnsupportedOperationException} by default, which Spark reads as no reducer.
+ * {@link UnsupportedOperationException} by default, which Spark reads as not implemented: no
+ * reducer in this direction and, unlike {@code null}, no use of the other function's reducer
+ * either (see below).
  * <p>
  * Spark asks both functions of a pair for a reducer onto the other. A reducer from one of them,
  * with {@code null} from the other, is read as r(f_source(x)) = f_target(x), so only the source
@@ -91,7 +93,9 @@ public interface ReducibleFunction<I, O> {
    * @param thisNumBuckets parameter for this function
    * @param otherBucketFunction the other parameterized function
    * @param otherNumBuckets parameter for the other function
-   * @return a reduction function if it is reducible, null if not
+   * @return a reduction function if it is reducible, null if not. Return null rather than
+   *         keep the default when another function may reduce onto this one: the default's
+   *         exception also stops Spark from using that function's reducer.
    */
   default Reducer<I, O> reducer(
       int thisNumBuckets,
@@ -112,7 +116,9 @@ public interface ReducibleFunction<I, O> {
    * </ul>
    *
    * @param otherFunction the other function
-   * @return a reduction function if it is reducible, null if not.
+   * @return a reduction function if it is reducible, null if not. Return null rather than
+   *         keep the default when another function may reduce onto this one: the default's
+   *         exception also stops Spark from using that function's reducer.
    */
   default Reducer<I, O> reducer(ReducibleFunction<?, ?> otherFunction) {
     throw new UnsupportedOperationException();

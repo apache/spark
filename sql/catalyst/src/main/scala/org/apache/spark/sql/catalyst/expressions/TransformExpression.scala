@@ -25,10 +25,11 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.{SparkThrowable, SparkThrowableHelper}
 import org.apache.spark.internal.{Logging, MessageWithContext}
-import org.apache.spark.internal.LogKeys.{ARGS, CLASS_NAME, ERROR, FUNCTION_NAME, FUNCTION_PARAM}
+import org.apache.spark.internal.LogKeys.{ARGS, CLASS_NAME, ERROR, FUNCTION_NAME, FUNCTION_PARAM, LEFT_EXPR, RIGHT_EXPR}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback, ExprCode}
 import org.apache.spark.sql.catalyst.types.{PhysicalDataType, UninitializedPhysicalType}
+import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, Reducer, ReducibleFunction, ScalarFunction}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types.{AnsiIntervalType, ArrayType, DataType, DatetimeType, DayTimeIntervalType, DecimalType, MapType, StructType, TimestampFamily, TimeType, UpCastRule, UserDefinedType, YearMonthIntervalType}
@@ -109,19 +110,32 @@ case class TransformExpression(
    * Whether this [[TransformExpression]]'s function is compatible with the `other`
    * [[TransformExpression]]'s function.
    *
-   * This is true if both are the same function ([[isSameFunction]]). Otherwise it is true if both
-   * are instances of [[ReducibleFunction]] and there exists a [[Reducer]] r(x)
-   * such that r(t1(x)) = t2(x), or r(t2(x)) = t1(x), for all input x, or reducers r1(x) and r2(x)
-   * such that r1(t1(x)) = r2(t2(x)). It asks [[pairReducers]], so a reducer from one direction does
-   * not count when the other direction implements none.
+   * This is true if both are the same function ([[isSameFunction]]) with result types that compare
+   * alike, apart from nullability and naming as partition keys are compared: such a pair is
+   * admitted without asking the connector here, though `KeyedShuffleSpec.reducersBothWays` still
+   * asks it for reducers. Otherwise it is true if both are instances of
+   * [[ReducibleFunction]] and there exists a [[Reducer]] r(x) such that r(t1(x)) = t2(x), or
+   * r(t2(x)) = t1(x), for all input x, or reducers r1(x) and r2(x) such that
+   * r1(t1(x)) = r2(t2(x)). It asks [[pairReducers]], so a reducer from one direction does not count
+   * when the other direction implements none. That includes the same function with result types
+   * that differ, which cannot be read as it stands, since its two sides' keys differ in type.
    *
    * @param other the transform expression to compare to
    * @return true if compatible, false if not
    */
-  def isCompatible(other: TransformExpression): Boolean = isSameFunction(other) || {
-    val (thisReducer, otherReducer) = pairReducers(other)
-    thisReducer.isDefined || otherReducer.isDefined
-  }
+  def isCompatible(other: TransformExpression): Boolean =
+    (isSameFunction(other) && hasComparableResultType(other)) || {
+      val (thisReducer, otherReducer) = pairReducers(other)
+      thisReducer.isDefined || otherReducer.isDefined
+    }
+
+  /**
+   * Whether this transform's result type and `other`'s compare alike as partition key types, i.e.
+   * after `InternalRowComparableWrapper.comparableTypes`, which drops nullability and naming.
+   */
+  private[catalyst] def hasComparableResultType(other: TransformExpression): Boolean =
+    InternalRowComparableWrapper.comparableTypes(Seq(dataType)) ==
+      InternalRowComparableWrapper.comparableTypes(Seq(other.dataType))
 
   /**
    * The reducers of both directions: this transform's onto `other`, and `other`'s onto this one.
@@ -139,10 +153,10 @@ case class TransformExpression(
     import TransformExpression.{Reducible, Unimplemented}
     (reducerAnswer(other), other.reducerAnswer(this)) match {
       case (Reducible(_), Unimplemented) =>
-        TransformExpression.logOneDirection(function, other.function)
+        TransformExpression.logOneDirection(this, other)
         (None, None)
       case (Unimplemented, Reducible(_)) =>
-        TransformExpression.logOneDirection(other.function, function)
+        TransformExpression.logOneDirection(other, this)
         (None, None)
       case (a, b) => (a.reducer, b.reducer)
     }
@@ -159,7 +173,8 @@ case class TransformExpression(
    *
    * @return reducer function or None if not reducible on the other transform expression
    */
-  def reducers(other: TransformExpression): Option[Reducer[_, _]] = reducerAnswer(other).reducer
+  private[catalyst] def reducers(other: TransformExpression): Option[Reducer[_, _]] =
+    reducerAnswer(other).reducer
 
   /** What the connector answers when asked for a reducer from this transform onto `other`. */
   private def reducerAnswer(other: TransformExpression): TransformExpression.ReducerAnswer = {
@@ -340,7 +355,7 @@ object TransformExpression extends Logging {
    * method that cannot be invoked, since one class can declare other input types per instance,
    * e.g. one per column type, `failure:functionClass:failureClass`, so that a function class
    * that fails in another way is warned about again, `noreducer:functionClass:functionClass`,
-   * and `onedirection:functionClass:functionClass`.
+   * and `onedirection:functionClass:functionId:functionClass:functionId`.
    */
   private val loggedOnce: java.util.Set[String] = ConcurrentHashMap.newKeySet[String]()
 
@@ -463,16 +478,31 @@ object TransformExpression extends Logging {
 
   /**
    * Logs that `reducing` has a reducer onto `other` that Spark does not use, because `other`
-   * implements no reducer back, once per pair of function classes. See `pairReducers`.
+   * implements no reducer back, once per pair of function classes and transforms, so that one
+   * class with several bucket counts is logged per pair of counts. See `pairReducers`.
    */
-  private def logOneDirection(reducing: BoundFunction, other: BoundFunction): Unit = {
-    logOnce(s"onedirection:${reducing.getClass.getName}:${other.getClass.getName}",
-      log.isDebugEnabled) {
-      logDebug(s"${reducing.getClass.getName} has a reducer onto ${other.getClass.getName}, " +
-        "which implements no reducer back, so Spark cannot tell whether the reducer is " +
-        "one-sided and does not reduce the pair")
+  private def logOneDirection(reducing: TransformExpression, other: TransformExpression): Unit = {
+    val key = s"onedirection:${reducing.function.getClass.getName}:${reducing.functionId}:" +
+      s"${other.function.getClass.getName}:${other.functionId}"
+    logOnce(key, log.isInfoEnabled) {
+      logInfo(log"A storage-partitioned join does not use the reducer of the partition transform " +
+        log"${MDC(LEFT_EXPR, transformText(reducing))} onto the partition transform " +
+        log"${MDC(RIGHT_EXPR, transformText(other))}: the second implements no reducer back, so " +
+        log"Spark cannot tell whether the reducer is one-sided. If the second function has a " +
+        log"reducer onto the first for this pair, as when both reduce onto a common key space, " +
+        log"returning it restores the reduce. If it has none, returning null instead of leaving " +
+        log"it unimplemented says that the first one's reducer is one-sided.")
     }
   }
+
+  /**
+   * `t` for a log line by its canonical name, bucket count and function class, e.g.
+   * `bucket(12) (com.example.BucketFunction)`. One value per transform, so that the two sides of a
+   * pair do not repeat a key of the line's context, as two `transformLabel`s would.
+   */
+  private def transformText(t: TransformExpression): String =
+    t.functionId.canonicalName + t.numBucketsOpt.fold("")(n => s"($n)") +
+      s" (${t.function.getClass.getName})"
 
   /** Logs that a call of `function` failed to resolve, see `evaluableFunction`. */
   private def logCannotResolve(function: BoundFunction, e: Throwable): Unit = {
