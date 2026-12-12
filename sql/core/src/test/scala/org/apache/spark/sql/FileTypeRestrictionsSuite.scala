@@ -119,6 +119,20 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("saved ALTER column drops an unmappable disabled type location") {
+    val query = "ALTER TABLE ${testtable} REPLACE COLUMNS (id INT, files FILE EXTERNAL)"
+    val plan = withSQLConf(SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key -> "true",
+        "testtable" -> "t", SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      spark.sessionState.sqlParser.parsePlan(query).asInstanceOf[ReplaceColumns]
+    }
+    withSQLConf(SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key -> "false",
+        SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+      val error = intercept[AnalysisException](ReplaceColumns(plan.table, plan.columnsToAdd))
+      checkError(error, "UNSUPPORTED_FILE_TYPE", sqlState = Some("0A000"))
+      assert(error.line.isEmpty && error.startPosition.isEmpty)
+    }
+  }
+
   test("a table column definition requires FILE EXTERNAL") {
     Seq("testcat.t", "t").foreach { table =>
       val provider = if (table.startsWith("testcat")) "" else "USING parquet"

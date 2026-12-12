@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.trees.SQLQueryContext
 import org.apache.spark.sql.catalyst.trees.TreePattern.PARAMETER
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.functions.{array, call_function, expr, lit, map, map_from_arrays, map_from_entries, str_to_map, struct}
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{SQLConf, VariableSubstitution}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{CharType, DataType, DecimalType, StructField, TimeType, VarcharType}
 
@@ -2204,14 +2204,81 @@ class ParametersSuite extends SharedSparkSession {
       val target = "TIMESTAMP_NTZ(9)"
       val sqlText = s"SELECT :value, CAST(NULL AS $target)"
       val start = sqlText.indexOf(target)
+      val error = intercept[SparkException](spark.sql(sqlText, Map("value" -> 1)))
       checkError(
-        exception = intercept[SparkException](spark.sql(sqlText, Map("value" -> 1))),
+        exception = error,
         condition = "FEATURE_NOT_ENABLED",
         parameters = Map(
           "featureName" -> "Nanosecond-precision timestamp types",
           "configKey" -> "spark.sql.timestampNanosTypes.enabled",
           "configValue" -> "true"),
         context = ExpectedContext(target, start, start + target.length - 1))
+      assert(error.getMessage.contains(s"(line 1, position ${start + 1})"))
+    }
+  }
+
+  test("position mapping - disabled cast coordinates use original code points") {
+    withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false",
+        SQLConf.GEOSPATIAL_ENABLED.key -> "false") {
+      val cast = "CAST(NULL AS GEOMETRY(4326))"
+      Seq(":value", "?").foreach { marker =>
+        val prefix = s"  '\uD83D\uDE00', $marker, "
+        val column = prefix.codePointCount(0, prefix.length)
+        val start = "SELECT\n".length + column
+        val query = s"SELECT\n$prefix$cast"
+        val error = intercept[AnalysisException] {
+          if (marker == "?") spark.sql(query, Array[Any](12345))
+          else spark.sql(query, Map("value" -> 1))
+        }
+        checkError(error, "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED", sqlState = "0A000",
+          context = ExpectedContext(cast, start, start + cast.length - 1))
+        assert(error.line.contains(2) && error.startPosition.contains(column))
+        assert(error.getQueryContext.head.summary().contains(s"(line 2, position ${column + 1})"))
+      }
+    }
+  }
+
+  test("position mapping - disabled types omit an unmappable variable expansion") {
+    withSQLConf(SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false",
+        SQLConf.GEOSPATIAL_ENABLED.key -> "false", SQLConf.TIME_TYPE_ENABLED.key -> "false",
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false", "testvar" -> "t") {
+      Seq("ADD", "REPLACE").foreach { operation =>
+        val query = s"ALTER TABLE $${testvar} $operation COLUMNS (ok INT, bad TIME)"
+        val error = intercept[ParseException](spark.sessionState.sqlParser.parsePlan(query))
+        checkError(error, "UNSUPPORTED_TIME_TYPE", sqlState = Some("0A000"))
+        assert(error.line.isEmpty && error.startPosition.isEmpty && !error.getMessage.contains('^'))
+      }
+      val cast = "CAST(NULL AS GEOMETRY(4326))"
+      val query = "SELECT '${testvar}', :value, " + cast
+      val error = intercept[AnalysisException](spark.sql(query, Map("value" -> 1)))
+      checkError(error, "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED", sqlState = Some("0A000"))
+      assert(error.line.isEmpty && error.startPosition.isEmpty)
+
+      val nanos = "TIMESTAMP_NTZ(9)"
+      val parser = spark.sessionState.sqlParser
+      Seq(
+        intercept[SparkException](spark.sql("SELECT '${testvar}', CAST(NULL AS " + nanos + ")")),
+        intercept[SparkException](parser.parseTableSchema("${testvar} " + nanos))).foreach { err =>
+        checkError(err, "FEATURE_NOT_ENABLED", parameters = Map(
+          "featureName" -> "Nanosecond-precision timestamp types",
+          "configKey" -> "spark.sql.timestampNanosTypes.enabled", "configValue" -> "true"))
+        assert(!err.getMessage.contains('^') && !err.getMessage.contains("(line "))
+      }
+    }
+  }
+
+  test("position mapping - unchanged SQL keeps a disabled type location") {
+    Seq(true, false).foreach { substitute =>
+      withSQLConf(SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key -> substitute.toString,
+          SQLConf.GEOSPATIAL_ENABLED.key -> "false") {
+        val cast = "CAST(NULL AS GEOMETRY(4326))"
+        val query = "SELECT '${unbound:testvar}', " + cast
+        assert(new VariableSubstitution().substitute(query) == query)
+        val error = intercept[AnalysisException](spark.sql(query))
+        checkError(error, "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED", sqlState = "0A000",
+          context = ExpectedContext(cast, query.indexOf(cast), query.length - 1))
+      }
     }
   }
 

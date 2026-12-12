@@ -167,19 +167,19 @@ object TypeUtils extends QueryErrorsBase {
       conf: SQLConf,
       origin: Origin): Unit = {
     if (!conf.isTimeTypeEnabled && dataType.existsRecursively(_.isInstanceOf[TimeType])) {
-      throw QueryCompilationErrors.unsupportedTimeTypeError(origin)
+      throw QueryCompilationErrors.unsupportedTimeTypeError(origin.forTypeError)
     }
     if (!conf.timestampNanosTypesEnabled && containsTimestampNanosType(dataType)) {
       throw DataTypeErrors.timestampNanosTypesNotEnabledError(origin)
     }
     if (!conf.isFileTypeEnabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
-      throw QueryCompilationErrors.unsupportedFileTypeError(origin)
+      throw QueryCompilationErrors.unsupportedFileTypeError(origin.forTypeError)
     }
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
       throw new org.apache.spark.sql.AnalysisException(
         errorClass = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
         messageParameters = scala.collection.immutable.Map.empty,
-        origin = origin)
+        origin = origin.forTypeError)
     }
   }
 

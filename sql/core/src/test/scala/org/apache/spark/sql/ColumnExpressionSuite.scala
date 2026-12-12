@@ -3952,18 +3952,19 @@ class ColumnExpressionSuite extends SharedSparkSession {
     }
     // With the preview flag off, the string overloads reject the nanos spelling at call time.
     withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
-      Seq[() => Any](
-        () => $"id".cast("TIMESTAMP_NTZ(9)"),
-        () => $"id".try_cast("TIMESTAMP_LTZ(7)"),
-        () => spark.sessionState.sqlParser.parseDataType("TIMESTAMP_NTZ(9)")).foreach { f =>
+      def checkDisabled(spelling: String)(parse: String => Any): Unit = {
         checkError(
-          exception = intercept[SparkException](f()),
+          exception = intercept[SparkException](parse(spelling)),
           condition = "FEATURE_NOT_ENABLED",
           parameters = Map(
             "featureName" -> "Nanosecond-precision timestamp types",
             "configKey" -> "spark.sql.timestampNanosTypes.enabled",
-            "configValue" -> "true"))
+            "configValue" -> "true"),
+          context = ExpectedContext(spelling, 0, spelling.length - 1))
       }
+      checkDisabled("TIMESTAMP_NTZ(9)")($"id".cast)
+      checkDisabled("TIMESTAMP_LTZ(7)")($"id".try_cast)
+      checkDisabled("TIMESTAMP_NTZ(9)")(spark.sessionState.sqlParser.parseDataType)
     }
   }
 }

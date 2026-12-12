@@ -227,7 +227,8 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
         parameters = Map(
           "featureName" -> "Nanosecond-precision timestamp types",
           "configKey" -> "spark.sql.timestampNanosTypes.enabled",
-          "configValue" -> "true"))
+          "configValue" -> "true"),
+        context = ExpectedContext("TIMESTAMP_NTZ(9)", 2, 17))
     }
   }
 

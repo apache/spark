@@ -56,10 +56,17 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
   /** Get the builder (visitor) which converts a ParseTree into an AST. */
   protected def astBuilder: DataTypeAstBuilder
 
-  protected def parse[T](command: String)(toResult: SqlBaseParser => T): T = {
+  protected def parse[T](command: String)(toResult: SqlBaseParser => T): T =
+    parse(command, None)(toResult)
+
+  protected def parse[T](
+      command: String,
+      variableMapper: Option[PositionMapper.AfterVariableSubstitution])(
+      toResult: SqlBaseParser => T): T = {
     logDebug(s"Parsing command: $command")
 
-    val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(command)))
+    val lexer = new SqlBaseLexer(
+      new UpperCaseCharStream(CharStreams.fromString(command), variableMapper))
     lexer.removeErrorListeners()
     lexer.addErrorListener(ParseErrorListener)
 
@@ -121,7 +128,12 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
  * have the UpperCaseCharStream implementation.
  */
 
-private[parser] class UpperCaseCharStream(wrapped: CodePointCharStream) extends CharStream {
+private[sql] class UpperCaseCharStream(
+    wrapped: CodePointCharStream,
+    val variableMapper: Option[PositionMapper.AfterVariableSubstitution])
+    extends CharStream {
+  def this(wrapped: CodePointCharStream) = this(wrapped, None)
+
   override def consume(): Unit = wrapped.consume
   override def getSourceName(): String = wrapped.getSourceName
   override def index(): Int = wrapped.index

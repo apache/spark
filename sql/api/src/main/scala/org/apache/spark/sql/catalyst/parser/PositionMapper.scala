@@ -160,6 +160,17 @@ case class PositionMapper(
  */
 object PositionMapper {
 
+  private[sql] final class AfterVariableSubstitution(
+      mapper: PositionMapper,
+      val previous: Option[PositionMapper])
+      extends PositionMapper(mapper.originalText, mapper.substitutedText, mapper.substitutions)
+
+  private[sql] def parameterMapper(mapper: Option[PositionMapper]): Option[PositionMapper] =
+    mapper match {
+      case Some(input: AfterVariableSubstitution) => input.previous
+      case _ => mapper
+    }
+
   /**
    * Create an identity PositionMapper for when no substitutions occurred. This is used as an
    * optimization when no parameter markers are present.

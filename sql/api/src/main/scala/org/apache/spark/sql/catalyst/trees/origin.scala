@@ -45,7 +45,7 @@ case class Origin(
   } else {
     // Apply position mapping if available
     val (mappedStartIndex, mappedStopIndex, originalSqlText) =
-      positionMapper match {
+      PositionMapper.parameterMapper(positionMapper) match {
         case Some(mapper) =>
           // Map substituted positions back to original SQL positions
           val mappedStart = startIndex.map(mapper.mapToOriginal)
@@ -70,6 +70,32 @@ case class Origin(
       case s: SQLQueryContext => s.isValid
       case _ => true
     }.toArray
+  }
+
+  private[sql] def forTypeError: Origin = positionMapper match {
+    case _ if stackTrace.isDefined => this
+    case Some(_: PositionMapper.AfterVariableSubstitution) => Origin()
+    case Some(mapper) if mapper.substitutions.nonEmpty =>
+      (startIndex, stopIndex) match {
+        case (Some(from), Some(to)) =>
+          val text = mapper.originalText
+          val start = mapper.mapToOriginal(from)
+          val end = mapper.mapToOriginal(to)
+          if (start < 0 || end < start || end >= text.codePointCount(0, text.length)) {
+            return Origin()
+          }
+          val offset = text.offsetByCodePoints(0, start)
+          val lineStart = text.lastIndexOf('\n', offset - 1) + 1
+          copy(
+            line = Some(1 + text.view.take(lineStart).count(_ == '\n')),
+            startPosition = Some(text.codePointCount(lineStart, offset)),
+            startIndex = Some(start),
+            stopIndex = Some(end),
+            sqlText = Some(text),
+            positionMapper = None)
+        case _ => Origin()
+      }
+    case _ => this
   }
 
   /**

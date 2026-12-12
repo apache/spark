@@ -191,7 +191,12 @@ class SparkSqlParser extends AbstractSqlParser {
     // Parse with the origin containing position mapper.
     // CurrentOrigin.withOrigin automatically restores the previous origin.
     CurrentOrigin.withOrigin(originToUse) {
-      super.parse(paramSubstituted)(toResult)
+      val variableMapper = Option.when(variableSubstituted != command) {
+        val previous = PositionMapper.parameterMapper(originToUse.positionMapper)
+        new PositionMapper.AfterVariableSubstitution(
+          previous.getOrElse(PositionMapper.identity(command)), previous)
+      }
+      super.parse(paramSubstituted, variableMapper)(toResult)
     }
   }
 }

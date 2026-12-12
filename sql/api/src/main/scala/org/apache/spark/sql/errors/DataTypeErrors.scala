@@ -348,7 +348,7 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
   }
 
   def timestampNanosTypesNotEnabledError(origin: Origin = Origin()): Throwable = {
-    val context = origin.getQueryContext
+    val context = origin.forTypeError.getQueryContext
     new SparkException(
       errorClass = "FEATURE_NOT_ENABLED",
       messageParameters = Map(

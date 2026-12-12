@@ -22,6 +22,7 @@ import org.antlr.v4.runtime.{ParserRuleContext, Token}
 import org.antlr.v4.runtime.misc.Interval
 import org.antlr.v4.runtime.tree.TerminalNode
 
+import org.apache.spark.sql.catalyst.parser.{PositionMapper, UpperCaseCharStream}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 
 trait SparkParserUtils {
@@ -240,7 +241,7 @@ trait SparkParserUtils {
 
     // Don't map positions yet - store them as-is along with the mapper.
     // Position mapping will be applied when creating query context for errors.
-    val (text, mapper) = currentOrigin.positionMapper match {
+    val (text, mapper) = PositionMapper.parameterMapper(currentOrigin.positionMapper) match {
       case Some(mapper) =>
         // Store the mapper for later mapping.
         (Some(mapper.originalText), Some(mapper))
@@ -257,8 +258,14 @@ trait SparkParserUtils {
       sqlText = text,
       objectType = objectType,
       objectName = objectName,
-      positionMapper = mapper)
+      positionMapper = startOpt.flatMap(variableMapper).orElse(mapper))
   }
+
+  private[sql] def variableMapper(token: Token): Option[PositionMapper] =
+    token.getInputStream match {
+      case input: UpperCaseCharStream => input.variableMapper
+      case _ => None
+    }
 
   /** Get the command which created the token. */
   def command(ctx: ParserRuleContext): String = {
