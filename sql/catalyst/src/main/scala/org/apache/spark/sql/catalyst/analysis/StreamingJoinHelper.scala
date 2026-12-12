@@ -129,33 +129,106 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * or an interval whose value is not known. Spark adds days and months in the session time zone,
    * where a day can be 23 or 25 hours long, but the solver counts a day as 24 hours, so a bound
    * it solves from that expression can be an hour or more too narrow. In a zone with a fixed
-   * offset, such as UTC, a day is always 24 hours.
+   * offset, such as UTC, a day is always 24 hours. This is an addition whose shift
+   * [[constantTimeShiftMicros]] does not know exactly; a TIMESTAMPADD in a unit up to HOUR adds
+   * an exact length whatever its quantity.
    */
-  def hasCalendarInterval(expr: Expression): Boolean = {
-    def hasFixedOffset(timeZoneId: Option[String]): Boolean =
-      zoneRules(timeZoneId).exists(_.isFixedOffset)
-    def isCalendarInterval(interval: Expression, timeZoneId: Option[String]): Boolean = {
-      // An interval that cannot be evaluated here counts as one with months.
-      val value = if (interval.foldable) {
-        try Option(interval.eval()) catch { case NonFatal(_) => None }
-      } else {
-        None
+  def hasCalendarInterval(expr: Expression): Boolean = expr.exists {
+    case TimestampAdd(unit, _, _, _) =>
+      !exactTimestampAddUnits.contains(unit.toUpperCase(Locale.ROOT))
+    case e: TimestampAddInterval =>
+      !constantTimeShiftMicros(e).exists { case (least, most) => least == most }
+    case _: TimestampAddYMInterval => true
+    case _ => false
+  }
+
+  // The microseconds of each unit of TIMESTAMPADD that Spark adds as an exact length.
+  private val exactTimestampAddUnits = Map("MICROSECOND" -> 1L,
+    "MILLISECOND" -> MICROS_PER_MILLIS, "SECOND" -> MICROS_PER_SECOND,
+    "MINUTE" -> MICROS_PER_MINUTE, "HOUR" -> MICROS_PER_HOUR)
+
+  /**
+   * The least and the most, in microseconds, by which `shift`, the addition of one constant to a
+   * time, moves that time, as Spark adds the constant in the time zone of the expression. This is
+   * the one place that decides which shifts have a known length, for the V4 range scan window
+   * (through [[hasCalendarInterval]]) and for the join's output watermark:
+   *  - a day-time interval shorter than a day, a calendar interval without months or days, and
+   *    a TIMESTAMPADD in a unit up to HOUR move it by exactly their length;
+   *  - Spark adds whole days in the time zone, where a day can last 23 or 25 hours, so a day-time
+   *    interval of a day or more, and a calendar interval with days, move it by their length give
+   *    or take the zone's range of UTC offsets, see [[wholeDaysMaxErrorMicros]]: exactly in a zone
+   *    with a fixed offset, such as UTC, an hour either way in America/Los_Angeles, and 36 hours
+   *    either way in a zone that cannot be resolved.
+   * None when `shift` is not such an addition, when its constant is not known, or when it adds
+   * months or a TIMESTAMPADD in DAY or a longer unit.
+   */
+  def constantTimeShiftMicros(shift: Expression): Option[(Long, Long)] = {
+    // A fresh copy, as ConstantFolding makes, keeps the state of a stateful expression unchanged.
+    def constant(e: Expression): Option[Any] = if (e.foldable) {
+      try Option(e.freshCopyIfContainsStatefulExpression().eval()) catch {
+        case NonFatal(_) => None
       }
-      value.forall {
-        case micros: Long =>
-          (micros <= -MICROS_PER_DAY || micros >= MICROS_PER_DAY) && !hasFixedOffset(timeZoneId)
-        case i: CalendarInterval => i.months != 0 || (i.days != 0 && !hasFixedOffset(timeZoneId))
-        case _ => true
-      }
+    } else {
+      None
     }
-    expr.exists {
-      case TimestampAddInterval(_, interval, timeZoneId) =>
-        isCalendarInterval(interval, timeZoneId)
-      case _: TimestampAddYMInterval => true
-      case TimestampAdd(unit, _, _, _) =>
-        !Set("MICROSECOND", "MILLISECOND", "SECOND", "MINUTE", "HOUR")
-          .contains(unit.toUpperCase(Locale.ROOT))
+    def around(micros: Long, addsDays: Boolean, timeZoneId: Option[String]): (Long, Long) = {
+      val margin = if (addsDays) math.ceil(wholeDaysMaxErrorMicros(timeZoneId)).toLong else 0L
+      (Math.subtractExact(micros, margin), Math.addExact(micros, margin))
+    }
+    try {
+      shift match {
+        case TimestampAddInterval(_, interval, timeZoneId) => constant(interval).collect {
+          case micros: Long =>
+            around(micros, micros <= -MICROS_PER_DAY || micros >= MICROS_PER_DAY, timeZoneId)
+          case i: CalendarInterval if i.months == 0 =>
+            around(Math.addExact(Math.multiplyExact(i.days.toLong, MICROS_PER_DAY),
+              i.microseconds), i.days != 0, timeZoneId)
+        }
+        case TimestampAdd(unit, quantity, _, _) =>
+          for {
+            unitMicros <- exactTimestampAddUnits.get(unit.toUpperCase(Locale.ROOT))
+            micros <- constant(quantity).collect {
+              case q: Long => Math.multiplyExact(q, unitMicros)
+            }
+          } yield (micros, micros)
+        case _ => None
+      }
+    } catch {
+      // A shift beyond the range of microseconds is not known.
+      case _: ArithmeticException => None
+    }
+  }
+
+  /**
+   * The most, in microseconds, by which `key` can shift an event time of `input` forward, when
+   * the expression of `key` is that event time plus one constant whose shift
+   * [[constantTimeShiftMicros]] bounds: a day-time interval, a calendar
+   * interval without months, or a TIMESTAMPADD in a unit up to HOUR. An interval with whole days
+   * counts the time zone's range of UTC offsets, as Spark adds days in that zone. None for every
+   * other key, which keeps the watermark: the event time itself, a zero or backward shift, a shift
+   * by months or by TIMESTAMPADD in DAY or a longer unit, more than one constant, a column
+   * without a watermark, and a key column that a projection computes before the join, whose
+   * expression is not visible here.
+   */
+  def forwardShiftOfEventTimeMicros(
+      key: Expression,
+      input: Seq[Attribute]): Option[Long] = {
+    // The watermark comes from the input's output, not from the key's reference, which keeps the
+    // metadata of the plan it was taken from.
+    def isEventTime(e: Expression): Boolean = e match {
+      case a: Attribute => a.dataType == TimestampType &&
+        input.exists(i => i.semanticEquals(a) && i.metadata.contains(delayKey))
       case _ => false
+    }
+    val shiftsEventTime = key match {
+      case TimestampAddInterval(start, _, _) => isEventTime(start)
+      case TimestampAdd(_, _, start, _) => isEventTime(start)
+      case _ => false
+    }
+    if (shiftsEventTime) {
+      constantTimeShiftMicros(key).map(_._2).filter(_ > 0)
+    } else {
+      None
     }
   }
 

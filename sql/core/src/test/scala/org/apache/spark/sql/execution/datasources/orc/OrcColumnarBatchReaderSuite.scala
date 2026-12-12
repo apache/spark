@@ -159,4 +159,34 @@ class OrcColumnarBatchReaderSuite extends SharedSparkSession {
       InternalRow.empty)
     assert(reader.columnarBatch.column(2).isInstanceOf[OffHeapColumnVector])
   }
+
+  test("SPARK-62797: getArray and getMap of null slots") {
+    withTempPath { dir =>
+      val data: Seq[(Seq[Int], Map[Int, Int])] =
+        Seq((Seq(1, 2), Map(1 -> 2)), (null, null), (Seq(3), Map(3 -> 4)))
+      data.toDF("a", "m").coalesce(1).write.orc(dir.getCanonicalPath)
+
+      val schema = StructType.fromDDL("a array<int>, m map<int, int>")
+      val file = new File(TestUtils.listDirectory(dir).head)
+      val fileSplit = new FileSplit(new Path(file.getCanonicalPath), 0L, file.length, Array.empty)
+      val attemptId = new TaskAttemptID(new TaskID(new JobID(), TaskType.MAP, 0), 0)
+      val reader = new OrcColumnarBatchReader(4096, MemoryMode.ON_HEAP)
+      try {
+        reader.initialize(
+          fileSplit, new TaskAttemptContextImpl(spark.sessionState.newHadoopConf(), attemptId))
+        reader.initBatch(
+          TypeDescription.fromString(schema.simpleString),
+          schema.fields,
+          Array(0, 1),
+          Array(-1, -1),
+          InternalRow.empty)
+        assert(reader.nextKeyValue())
+        val batch = reader.getCurrentValue
+        assert(batch.column(0).getArray(1) == null)
+        assert(batch.column(1).getMap(1) == null)
+      } finally {
+        reader.close()
+      }
+    }
+  }
 }

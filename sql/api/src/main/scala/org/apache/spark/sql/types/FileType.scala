@@ -46,6 +46,14 @@ import org.apache.spark.annotation.Unstable
  * Parquet stores a FILE as a group of these fields, which a reader that does not know FILE reads
  * as a struct. The other file formats cannot store a FILE.
  *
+ * In Arrow, which Spark Connect uses for results and local data, a FILE is a struct of the fields
+ * above, in that order, each of them nullable; the struct itself is nullable exactly when the
+ * column, struct field, array element or map value that holds it is. The `uri` field is tagged in
+ * its Arrow metadata with `file` = `true`, which marks the struct as a FILE, and `file_mode` =
+ * `external` or `unknown`, which carries the mode; a missing or unrecognized mode reads as
+ * unknown. Any other Arrow struct, such as one whose fields are reordered, extended or not all
+ * nullable, or one without the `file` tag, is read as a plain struct.
+ *
  * FileType may be EXTERNAL (simple references, lifecycle independent of the table) or UNKNOWN
  * (mode not yet determined, such as the result of a cast or of a UDF). Mode is part of type
  * identity - files with different modes are distinct under `equals`.
