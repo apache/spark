@@ -558,12 +558,20 @@ class SparkSession(SparkConversionMixin):
                                 RemoteSparkSession.builder.config(map=opts).getOrCreate(),
                             )
                         elif "SPARK_LOCAL_REMOTE" in os.environ:
-                            url = "sc://localhost"
+                            requested_remote = opts.get("spark.remote")
+                            if requested_remote is not None and not requested_remote.startswith(
+                                "sc://"
+                            ):
+                                requested_remote = None
                             os.environ["SPARK_CONNECT_MODE_ENABLED"] = "1"
-                            opts["spark.remote"] = url
+                            opts["spark.remote"] = "sc://localhost"
+                            # Preserve the requested URI for the reuse warning while keeping the
+                            # embedded endpoint for session creation.
                             return cast(
                                 SparkSession,
-                                RemoteSparkSession.builder.config(map=opts).getOrCreate(),
+                                RemoteSparkSession.builder.config(map=opts)._get_or_create(
+                                    remote_for_warning=requested_remote
+                                ),
                             )
                         else:
                             raise PySparkRuntimeError(

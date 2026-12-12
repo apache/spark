@@ -18,6 +18,7 @@
 import os
 import unittest
 import uuid
+import warnings
 from typing import Optional
 
 from pyspark.errors import PySparkException
@@ -60,6 +61,13 @@ class SparkConnectSessionTests(ReusedConnectTestCase):
 
     def tearDown(self):
         self.spark.stop()
+
+    def test_warns_when_embedded_session_ignores_requested_remote(self):
+        with self.assertWarnsRegex(UserWarning, "ignoring the requested 'spark.remote'"):
+            session = PySparkSession.builder.remote("sc://other.invalid:15002").getOrCreate()
+
+        self.assertIs(session, self.spark)
+        self.assertEqual(session.range(3).count(), 3)
 
     @timeout(10)
     def test_progress_handler(self):
@@ -378,11 +386,38 @@ class SparkConnectSessionBuilderTests(unittest.TestCase):
 
     def test_session_create_sets_active_session(self):
         session = RemoteSparkSession.builder.remote("sc://abc").create()
-        session2 = RemoteSparkSession.builder.remote("sc://other").getOrCreate()
+        session.release_session_on_close = False
+        self.addCleanup(session.stop)
+
+        with self.assertWarnsRegex(UserWarning, "ignoring the requested 'spark.remote'"):
+            session2 = RemoteSparkSession.builder.remote("sc://other").getOrCreate()
 
         self.assertIs(session, session2)
+
+    def test_get_or_create_does_not_warn_for_same_or_unspecified_remote(self):
+        session = RemoteSparkSession.builder.remote("sc://abc:15003").create()
         session.release_session_on_close = False
-        session.stop()
+        self.addCleanup(session.stop)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.assertIs(
+                session, RemoteSparkSession.builder.remote("sc://abc:15003/").getOrCreate()
+            )
+            self.assertIs(session, RemoteSparkSession.builder.getOrCreate())
+
+        self.assertEqual(caught, [])
+
+    def test_get_or_create_warns_for_different_session_id_at_same_endpoint(self):
+        remote = "sc://abc:15003/;session_id="
+        session = RemoteSparkSession.builder.remote(remote + str(uuid.uuid4())).create()
+        session.release_session_on_close = False
+        self.addCleanup(session.stop)
+
+        with self.assertWarnsRegex(UserWarning, "ignoring the requested 'spark.remote'"):
+            reused = RemoteSparkSession.builder.remote(remote + str(uuid.uuid4())).getOrCreate()
+
+        self.assertIs(session, reused)
 
     def test_active_session_expires_when_client_closes(self):
         s1 = RemoteSparkSession.builder.remote("sc://other").getOrCreate()

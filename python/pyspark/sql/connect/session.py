@@ -291,13 +291,51 @@ class SparkSession:
             self._apply_options(session)
             return session
 
+        def _warn_if_remote_changed(self, session: "SparkSession", remote: Optional[str]) -> None:
+            """Warn when session reuse ignores the requested endpoint or connection parameters.
+
+            ``remote`` preserves the caller's request when the public builder substitutes the
+            embedded server's address. If omitted, use ``spark.remote`` from this builder.
+            """
+            if remote is None:
+                with self._lock:
+                    remote = self._options.get("spark.remote")
+            if remote is None:
+                return
+
+            current = session._client._builder
+            try:
+                requested = DefaultChannelBuilder(remote)
+            except ValueError:
+                requested = None
+
+            if (
+                requested is None
+                or not isinstance(current, DefaultChannelBuilder)
+                or current.endpoint != requested.endpoint
+                or current._params != requested._params
+            ):
+                warnings.warn(
+                    "Using an existing Spark Connect session and ignoring the requested "
+                    "'spark.remote'. Use SparkSession.builder.create() to create a session "
+                    "for a different remote.",
+                    stacklevel=4,
+                )
+
         def getOrCreate(self) -> "SparkSession":
+            """Return the active or default session, or create one if none is available."""
+            return self._get_or_create()
+
+        def _get_or_create(self, remote_for_warning: Optional[str] = None) -> "SparkSession":
+            """Get or create a session. The optional remote affects only the reuse warning."""
             with SparkSession._lock:
                 session = SparkSession.getActiveSession()
                 if session is None:
                     session = SparkSession._get_default_session()
-                    if session is None:
-                        session = self.create()
+                if session is None:
+                    session = self.create()
+                else:
+                    self._warn_if_remote_changed(session, remote_for_warning)
                 self._apply_options(session)
                 return session
 
