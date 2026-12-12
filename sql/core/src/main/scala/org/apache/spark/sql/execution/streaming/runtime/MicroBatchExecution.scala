@@ -529,8 +529,10 @@ class MicroBatchExecution(
   }
 
   /**
-   * Align new stream-stream joins with the selected state store before checkpoint configuration
-   * is pinned. On restart the checkpoint's configuration must take precedence.
+   * Align new stream-stream joins with the selected state store, and keep one stream-stream left
+   * semi join per streaming union input where one join over the union would evict an input by a
+   * column that the join condition does not bound, before checkpoint configuration is pinned. On
+   * restart the checkpoint's configuration must take precedence.
    */
   private def applyJoinStateConfigGuardrails(streamConf: SQLConf): Unit = {
     def hasStreamStreamJoin: Boolean = analyzedPlan.exists {
@@ -540,6 +542,24 @@ class MicroBatchExecution(
 
     def isRocksDBProvider(providerClassName: String): Boolean =
       classOf[RocksDBStateStoreProvider].isAssignableFrom(Utils.classForName(providerClassName))
+
+    // One stream-stream left semi join over a streaming union evicts every union input by the
+    // first input's watermarked column, which can lose matches of an input whose own watermark is
+    // on the column that the condition bounds. A new query keeps one join per union input, as
+    // earlier versions planned it, when that evicts no input worse, see
+    // StreamingLeftSemiJoinUnionPushdown. The offset log then pins the plan. This applies only with
+    // the defaults under which that pushdown is stable, and when the query does not set the conf.
+    if (initialLatestOffsetSeq.isEmpty &&
+        !streamConf.contains(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key) &&
+        !streamConf.getConf(SQLConf.PUSH_DOWN_JOIN_THROUGH_UNION_ENABLED) &&
+        !streamConf.getConf(SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN) &&
+        StreamingLeftSemiJoinUnionPushdown.keepsOneJoinPerInput(analyzedPlan)) {
+      logInfo(log"Setting " +
+        log"${MDC(CONFIG, SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key)} to " +
+        log"${MDC(NEW_VALUE, true)} because one stream-stream left semi join over a streaming " +
+        log"union would evict an input by a column that the join condition does not bound.")
+      streamConf.setConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION, true)
+    }
 
     val configuredVersion = streamConf.getConf(SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION)
     if (initialLatestOffsetSeq.isEmpty && configuredVersion >= 3 && hasStreamStreamJoin) {
