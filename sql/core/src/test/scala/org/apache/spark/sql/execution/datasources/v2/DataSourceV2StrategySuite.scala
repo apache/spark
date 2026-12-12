@@ -2716,6 +2716,24 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-61579: a column or nested field known not to be NULL translates as the reference") {
+    val s = $"s".struct(StructType.fromDDL("z STRING NOT NULL, b BOOLEAN NOT NULL"))
+    def translate(e: Expression): Option[V2Expression] =
+      new V2ExpressionBuilder(e, isPredicate = true).build()
+    Seq[Expression](GetStructField(s, 0, Some("z")), $"c".string).foreach { ref =>
+      val expected = translate(EqualTo(ref, Literal("x")))
+      assert(expected.isDefined)
+      assert(translate(EqualTo(KnownNotNull(ref), Literal("x"))) === expected)
+    }
+    val b = GetStructField(s, 1, Some("b"))
+    assert(translate(b).isDefined)
+    assert(translate(KnownNotNull(b)) === translate(b))
+    // Only a reference reads through the tag.
+    val upper = Upper(GetStructField(s, 0))
+    assert(translate(EqualTo(upper, Literal("X"))).isDefined)
+    assert(translate(EqualTo(KnownNotNull(upper), Literal("X"))).isEmpty)
+  }
+
   test("SPARK-60479: read-side CHAR padding StaticInvoke translates") {
     val md = new MetadataBuilder()
       .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "char(1)")

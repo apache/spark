@@ -9272,6 +9272,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL =
+    buildConf("spark.sql.legacy.charVarcharIgnoreNestedNotNull")
+      .internal()
+      .doc("When true, reading a struct, array or map column that holds a CHAR/VARCHAR field " +
+        "reports its nested fields as nullable, and writing such a column does not check the " +
+        "NOT NULL of its nested fields, which is the behavior of Spark 4.4 and earlier.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val CHAR_AS_VARCHAR = buildConf("spark.sql.charAsVarchar")
     .doc("When true, Spark replaces CHAR type with VARCHAR type in CREATE/REPLACE/ALTER TABLE " +
       "commands, so that newly created/updated tables will not have CHAR type columns/fields. " +

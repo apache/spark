@@ -32,6 +32,22 @@ object SimplifyExtractValueOps extends Rule[LogicalPlan] {
       // Remove redundant field extraction.
       case GetStructField(createNamedStruct: CreateNamedStruct, ordinal, _) =>
         createNamedStruct.valExprs(ordinal)
+      // A field of a column or nested field that is known not to be NULL is the field itself,
+      // with the tag moved outward where it still says something, so that nested schema
+      // pruning and data source pushdown see the plain field access. The same holds for a field
+      // of every element of such an array of structs. A struct rebuilt for CHAR/VARCHAR
+      // processing tags its NOT NULL fields this way. The data type and the nullability stay the
+      // same. When a whole struct is rebuilt from such reads, as Dataset.to does for a nullable
+      // struct column, each plain read tests the column's null flag again on every row, which is
+      // kept for the nested schema pruning the plain reads allow.
+      case g @ GetStructField(KnownNotNull(child), ordinal, name)
+          if isColumnOrNestedField(child) =>
+        val extract = GetStructField(child, ordinal, name)
+        if (!g.nullable && extract.nullable) KnownNotNull(extract) else extract
+      case g @ GetArrayStructFields(KnownNotNull(child), _, _, _, _)
+          if isColumnOrNestedField(child) =>
+        val extract = g.copy(child = child)
+        if (!g.nullable && extract.nullable) KnownNotNull(extract) else extract
       case GetStructField(u: UpdateFields, ordinal, _)
           if !u.structExpr.isInstanceOf[UpdateFields] =>
         val structExpr = u.structExpr
@@ -69,5 +85,11 @@ object SimplifyExtractValueOps extends Rule[LogicalPlan] {
         }
       case GetMapValue(CreateMap(elems, _), key) => CaseKeyWhen(key, elems)
     }
+  }
+
+  private def isColumnOrNestedField(e: Expression): Boolean = e match {
+    case _: Attribute => true
+    case GetStructField(child, _, _) => isColumnOrNestedField(child)
+    case _ => false
   }
 }

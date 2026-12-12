@@ -161,7 +161,7 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
   }
 
   private def restoreActualType(attr: Attribute): Attribute = {
-    attr.withDataType(CharVarcharUtils.getRawType(attr.metadata).getOrElse(attr.dataType))
+    attr.withDataType(CharVarcharUtils.getRawTypeWithNullability(attr).getOrElse(attr.dataType))
   }
 
   private def applyAssignments(
@@ -299,8 +299,10 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
         }
         val namedStruct = toNamedStruct(structType, updatedFieldExprs)
 
-        // Prevent unnecessary null struct expansion
-        fixNullExpansion(colExpr, value, structType, namedStruct, colPath)
+        // Prevent unnecessary null struct expansion. A NULL struct must not reach a NOT NULL
+        // target, which also keeps the assignment aligned with the target type.
+        TableOutputResolver.checkNullability(
+          fixNullExpansion(colExpr, value, structType, namedStruct, colPath), col, conf, colPath)
 
       case otherType =>
         addError(
@@ -397,7 +399,7 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
     }
 
     attrs.zip(assignments).forall { case (attr, assignment) =>
-      val attrType = CharVarcharUtils.getRawType(attr.metadata).getOrElse(attr.dataType)
+      val attrType = CharVarcharUtils.getRawTypeWithNullability(attr).getOrElse(attr.dataType)
       val isMatchingAssignment = assignment.key match {
         case key: Attribute if conf.resolver(key.name, attr.name) => true
         case _ => false
