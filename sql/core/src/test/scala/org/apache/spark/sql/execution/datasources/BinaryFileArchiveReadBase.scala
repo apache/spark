@@ -34,9 +34,9 @@ import org.apache.spark.sql.test.SharedSparkSession
  * is `<archive>!/<entryName>`, and `length` is the entry's size (`modificationTime` stays the
  * parent archive's, since entry timestamps are optional).
  *
- * Unlike CSV/JSON this does not extend [[ArchiveReadSuiteBase]]: binaryFile's four-column row shape
- * (path/modificationTime/length/content) differs from the text formats' shape, so the shared tests
- * there do not apply.
+ * Unlike the CSV, JSON, XML, Avro, Parquet and ORC bases, this does not extend
+ * [[ArchiveReadSuiteBase]]: binaryFile has a fixed four-column row shape
+ * (path/modificationTime/length/content), so the structured, two-column tests there do not apply.
  */
 trait BinaryFileArchiveReadBase extends QueryTest with SharedSparkSession {
 
