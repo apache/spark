@@ -96,6 +96,32 @@ case class FakeLeafPlan(child: LogicalPlan)
   override def output: Seq[Attribute] = child.output
 }
 
+// A leaf whose inner plan may be shared by other leaves, like a relation reading a cached plan.
+case class SharedInnerPlanLeaf(name: String, inner: LogicalPlan)
+  extends org.apache.spark.sql.catalyst.plans.logical.LeafNode {
+  override def output: Seq[Attribute] = Nil
+  override def innerChildren: Seq[LogicalPlan] = Seq(inner)
+  override protected def printInnerChildrenOnce: Boolean = true
+  override protected def stringArgs: Iterator[Any] = Iterator(name)
+}
+
+// A leaf that generates no line in a tree string, like a subquery in formatted mode.
+case class NoLinePlanLeaf(name: String)
+  extends org.apache.spark.sql.catalyst.plans.logical.LeafNode {
+  override def output: Seq[Attribute] = Nil
+  override protected def stringArgs: Iterator[Any] = Iterator(name)
+  override def generateTreeString(
+      depth: Int,
+      lastChildren: java.util.ArrayList[Boolean],
+      append: String => Unit,
+      verbose: Boolean,
+      prefix: String = "",
+      addSuffix: Boolean = false,
+      maxFields: Int,
+      printNodeId: Boolean,
+      indent: Int = 0): Unit = {}
+}
+
 case class FakeCurryingProduct(x: Expression)(val y: Int)
 
 class TreeNodeSuite extends SparkFunSuite with SQLHelper {
@@ -751,6 +777,49 @@ class TreeNodeSuite extends SparkFunSuite with SQLHelper {
       assert(planString.endsWith(" more characters"))
       assert(planString.length <= SQLConf.get.maxPlanStringLength)
     }
+  }
+
+  test("SPARK-59204: treeString shows an inner child shared by several nodes in full once") {
+    val sharedLeaf = JsonTestTreeNode("shared")
+    val shared = Distinct(sharedLeaf)
+    val first = SharedInnerPlanLeaf("a", shared)
+    val second = SharedInnerPlanLeaf("b", shared)
+    val plan = Union(first, second)
+    assert(plan.treeString ==
+      """Union false, false
+        |:- SharedInnerPlanLeaf a
+        |:     +- Distinct
+        |:        +- JsonTestTreeNode shared
+        |+- SharedInnerPlanLeaf b
+        |      +- Distinct (already shown 3 lines above)
+        |""".stripMargin)
+    // The count is relative, so it stays correct when the tree string follows other text.
+    val embedded = ("header\n" + plan.treeString).split("\n")
+    assert(embedded(6 - 3) == ":     +- Distinct")
+    // With operator ids, the id in the repeated line identifies the shared inner child.
+    assert(plan.treeString(verbose = false, printOperatorId = true)
+      .endsWith(" (already shown above)\n"))
+    // Each tree string shows the shared inner child in full again.
+    assert(plan.treeString == plan.treeString)
+
+    // The numbering follows the lines of the tree string.
+    assert(plan.numberedTreeString.split("\n").length === 6)
+    Seq(plan, first, shared, sharedLeaf, second, shared).zipWithIndex.foreach {
+      case (node, number) => assert(plan(number) eq node, s"node number $number")
+    }
+    assert(plan(6) === null)
+  }
+
+  test("SPARK-59204: a shared inner child that generates no line is repeated by its string") {
+    val shared = NoLinePlanLeaf("shared")
+    val plan = Union(SharedInnerPlanLeaf("a", shared), SharedInnerPlanLeaf("b", shared))
+    // The line of `b` must not be taken as the line the shared inner child started with.
+    assert(plan.treeString ==
+      """Union false, false
+        |:- SharedInnerPlanLeaf a
+        |+- SharedInnerPlanLeaf b
+        |      +- NoLinePlanLeaf shared (already shown above)
+        |""".stripMargin)
   }
 
   test("treeString limit at zero") {
