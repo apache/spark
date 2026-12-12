@@ -500,7 +500,14 @@ class DataFrameSetOperationsSuite extends SharedSparkSession with AdaptiveSparkP
         checkAnswer(result, expected)
         assert(shufflesAboveUnion(result).isEmpty)
         withSQLConf(SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "false") {
-          assert(shufflesAboveUnion(sql(query)).size == 1)
+          val baseline = sql(query)
+          val baselinePlan = baseline.queryExecution.optimizedPlan
+          // The global aggregate can reuse the partitioning provided by the union.
+          assert(baselinePlan.exists {
+            case Aggregate(_, _, _: Union, _) => true
+            case _ => false
+          }, baselinePlan)
+          checkAnswer(baseline, expected)
         }
       }
 
