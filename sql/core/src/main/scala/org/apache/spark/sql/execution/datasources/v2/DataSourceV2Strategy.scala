@@ -27,7 +27,7 @@ import org.apache.spark.internal.LogKeys.EXPR
 import org.apache.spark.sql.catalyst.analysis.{NamedRelation, ResolvedIdentifier, ResolvedNamespace, ResolvedPartitionSpec, ResolvedPersistentView, ResolvedTable, ResolvedTempView}
 import org.apache.spark.sql.catalyst.catalog.CatalogUtils
 import org.apache.spark.sql.catalyst.expressions
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, ExpressionSet, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquery, UnwrapCastInBinaryComparison}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
@@ -41,7 +41,7 @@ import org.apache.spark.sql.connector.catalog.TableChange
 import org.apache.spark.sql.connector.catalog.index.SupportsIndex
 import org.apache.spark.sql.connector.expressions.{FieldReference, LiteralValue}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, And => V2And, Not => V2Not, Or => V2Or, Predicate}
-import org.apache.spark.sql.connector.read.LocalScan
+import org.apache.spark.sql.connector.read.{LocalScan, SupportsReportStatistics}
 import org.apache.spark.sql.connector.read.streaming.{ContinuousStream, MicroBatchStream, SupportsRealTimeMode}
 import org.apache.spark.sql.connector.write.{V1Write, Write}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -156,8 +156,37 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       AttributeSet(dataColumns), _.isInstanceOf[BloomFilterMightContain])
   }
 
+  /**
+   * `filters` without the filters that were fully pushed down to the scan of `relation`, for a
+   * scan whose statistics do not reflect them. `V2ScanRelationPushDown` adds such a filter back
+   * above the scan so that statistics account for it. The scan returns only rows for which the
+   * filter is true, so evaluating it again cannot drop a row. The logical plan keeps these
+   * filters, and only the physical plan leaves them out.
+   *
+   * This is best effort. A filter is left out only if it is semantically equal to a fully pushed
+   * filter. One that an optimizer rule rewrote after the pushdown, for example by factoring it
+   * with another predicate, is evaluated. A filter that a rule adds after the pushdown is
+   * evaluated unless it is equal to a fully pushed filter, even when a fully pushed filter
+   * implies it.
+   */
+  private def removeFullyPushedFilters(
+      relation: DataSourceV2ScanRelation,
+      filters: Seq[Expression]): Seq[Expression] = {
+    val fullyPushedFilters = relation.scan match {
+      case s: SupportsReportStatistics if !s.reflectsFullyPushedDownFilters() =>
+        relation.outputBoundPushedFilters
+      case _ => Nil
+    }
+    if (fullyPushedFilters.isEmpty) {
+      filters
+    } else {
+      val redundant = ExpressionSet(fullyPushedFilters)
+      filters.filterNot(f => f.deterministic && redundant.contains(f))
+    }
+  }
+
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-    case PhysicalOperation(project, filters, ExtractV2ScanInfo(
+    case PhysicalOperation(project, filters, relation @ ExtractV2ScanInfo(
       v2Relation, V1ScanWrapper(scan, pushed, pushedDownOperators, prunedRowFirstClassTypes),
       output)) =>
       val v1Relation = scan.toV1TableScan[BaseRelation with TableScan](session.sqlContext)
@@ -189,16 +218,18 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         None,
         tableIdentifier,
         normalization)
-      DataSourceV2Strategy.withProjectAndFilter(
-        project, filters, dsScan, needsUnsafeConversion = false) :: Nil
+      DataSourceV2Strategy.withProjectAndFilter(project,
+        removeFullyPushedFilters(relation, filters), dsScan,
+        needsUnsafeConversion = false) :: Nil
 
     case PhysicalOperation(project, filters,
-        ExtractV2ScanInfo(v2Relation, scan: LocalScan, output)) =>
+        relation @ ExtractV2ScanInfo(v2Relation, scan: LocalScan, output)) =>
       val normalization = DataSourceV2Strategy.readModeNormalization(v2Relation, output, project)
       val localScanExec = LocalTableScanExec(output, scan.rows().toImmutableArraySeq, None,
         normalization = normalization)
-      DataSourceV2Strategy.withProjectAndFilter(
-        project, filters, localScanExec, needsUnsafeConversion = false) :: Nil
+      DataSourceV2Strategy.withProjectAndFilter(project,
+        removeFullyPushedFilters(relation, filters), localScanExec,
+        needsUnsafeConversion = false) :: Nil
 
     case PhysicalOperation(project, filters, relation: DataSourceV2ScanRelation) =>
       // projection and filters were already pushed down in the optimizer.
@@ -217,10 +248,13 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
 
       val placeholders = filters.collect { case p: PerPartitionRuntimeFilterSubquery => p }
       val scanFilters = filters.filterNot(_.isInstanceOf[PerPartitionRuntimeFilterSubquery])
-      val (dynamicFilters, postScanFilters) = scanFilters.partition {
+      val (dynamicFilters, staticFilters) = scanFilters.partition {
         case _: DynamicPruning => true
         case _ => false
       }
+      // The scan already guarantees its fully pushed filters, which Spark may add back above
+      // it for statistics.
+      val postScanFilters = removeFullyPushedFilters(relation, staticFilters)
 
       // Extract scalar subquery filters on runtime-filterable columns for runtime pushdown. These
       // filters stay in postScanFilters for correctness (FilterExec above scan), but are also
