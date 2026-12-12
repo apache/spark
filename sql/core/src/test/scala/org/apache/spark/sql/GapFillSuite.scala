@@ -974,21 +974,26 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("over an input that resolved in time, clause errors come in clause order") {
+  test("over an input that resolved in time, each pass of the checks reports clause errors in " +
+      "clause order") {
     withReadings {
       checkAnalysisError(
         "SELECT * FROM readings GAP FILL (ORDER BY ts BIN WIDTH 1 + true FILL (nope NULL))",
         "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
         Map("sqlExpr" -> "\"(1 + true)\"", "left" -> "\"INT\"", "right" -> "\"BOOLEAN\""),
         "1 + true")
-      val mapKey = "SELECT * FROM readings GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
-        "FILL (v CONSTANT map('a', 1)[a]))"
-      val key = mapKey.indexOf("[a]") + 1
-      checkError(
-        exception = intercept[AnalysisException](sql(mapKey)),
-        condition = "UNRESOLVED_MAP_KEY.WITH_SUGGESTION",
-        parameters = Map("objectName" -> "`a`", "proposal" -> "`p`, `v`, `ts`"),
-        context = ExpectedContext("a", key, key))
+      // UNRESOLVED_MAP_KEY comes from the first pass, so it comes before the type error of the
+      // second pass in the earlier BIN WIDTH clause.
+      Seq("INTERVAL 15 MINUTES", "1 + true").foreach { binWidth =>
+        val mapKey = s"SELECT * FROM readings GAP FILL (ORDER BY ts BIN WIDTH $binWidth " +
+          "FILL (v CONSTANT map('a', 1)[a]))"
+        val key = mapKey.indexOf("[a]") + 1
+        checkError(
+          exception = intercept[AnalysisException](sql(mapKey)),
+          condition = "UNRESOLVED_MAP_KEY.WITH_SUGGESTION",
+          parameters = Map("objectName" -> "`a`", "proposal" -> "`p`, `v`, `ts`"),
+          context = ExpectedContext("a", key, key))
+      }
     }
   }
 }
