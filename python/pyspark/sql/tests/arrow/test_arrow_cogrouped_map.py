@@ -34,6 +34,21 @@ if have_pyarrow:
     pyarrow_requirement_message,
 )
 class CogroupedMapInArrowTestsFuncMixin:
+    expected_grouped_rows = (
+        ("min", 0, 0),
+        ("max", 2, 3),
+        ("len", 2, 2),
+        ("sum", 2, 3),
+        ("min", 4, 6),
+        ("max", 6, 6),
+        ("len", 2, 1),
+        ("sum", 10, 6),
+        ("min", 8, 9),
+        ("max", 8, 9),
+        ("len", 1, 1),
+        ("sum", 8, 9),
+    )
+
     @property
     def left(self):
         return self.spark.range(0, 10, 2, 3).withColumn("v", sf.col("id") * 10)
@@ -79,47 +94,36 @@ class CogroupedMapInArrowTestsFuncMixin:
 
         return func
 
-    @staticmethod
-    def apply_in_pandas_with_key_func(key_column):
-        def func(key, left, right):
-            return CogroupedMapInArrowTestsFuncMixin.apply_in_arrow_with_key_func(key_column)(
-                tuple(pa.scalar(k) for k in key),
-                pa.Table.from_pandas(left),
-                pa.Table.from_pandas(right),
-            ).to_pandas()
-
-        return func
-
-    def do_test_apply_in_arrow(self, cogrouped_df, key_column="id"):
+    def do_test_apply_in_arrow(self, cogrouped_df, expected, key_column="id"):
         schema = "metric string, left long, right long"
-
-        # compare with result of applyInPandas
-        expected = cogrouped_df.applyInPandas(
-            CogroupedMapInArrowTestsFuncMixin.apply_in_pandas_with_key_func(key_column), schema
-        )
+        expected = sorted(Row(metric=m, left=l, right=r) for m, l, r in expected)
 
         # apply in arrow without key
         actual = cogrouped_df.applyInArrow(
             CogroupedMapInArrowTestsFuncMixin.apply_in_arrow_func, schema
         ).collect()
-        self.assertEqual(actual, expected.collect())
+        self.assertEqual(sorted(actual), expected)
 
         # apply in arrow with key
         actual2 = cogrouped_df.applyInArrow(
             CogroupedMapInArrowTestsFuncMixin.apply_in_arrow_with_key_func(key_column), schema
         ).collect()
-        self.assertEqual(actual2, expected.collect())
+        self.assertEqual(sorted(actual2), expected)
 
 
 class CogroupedMapInArrowTestsMixin(CogroupedMapInArrowTestsFuncMixin):
     def test_apply_in_arrow(self):
-        self.do_test_apply_in_arrow(self.cogrouped)
+        self.do_test_apply_in_arrow(self.cogrouped, self.expected_grouped_rows)
 
     def test_apply_in_arrow_empty_groupby(self):
         grouped_left_df = self.left.groupBy()
         grouped_right_df = self.right.groupBy()
         cogrouped_df = grouped_left_df.cogroup(grouped_right_df)
-        self.do_test_apply_in_arrow(cogrouped_df, key_column=None)
+        self.do_test_apply_in_arrow(
+            cogrouped_df,
+            [("min", 0, 0), ("max", 8, 9), ("len", 5, 4), ("sum", 20, 18)],
+            key_column=None,
+        )
 
     def test_apply_in_arrow_not_returning_arrow_table(self):
         def func(key, left, right):
