@@ -20,12 +20,12 @@ package org.apache.spark.sql.execution
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.SQLFunctionExpression
 import org.apache.spark.sql.catalyst.catalog.SQLFunction
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Exists, Explode, Literal, SubExprUtils}
-import org.apache.spark.sql.catalyst.plans.logical.Filter
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -354,12 +354,24 @@ class SQLFunctionSuite extends SharedSparkSession {
         checkAnswer(sql(query), expected)
       }
       // The subquery compares with an expression over an aggregate of the outer query that the
-      // SELECT list carries as ck, so it is pointed at ck.
-      val df = sql(s"SELECT k, count(*) + k AS ck, plus_one(k) AS pk FROM $data GROUP BY k " +
-        "HAVING EXISTS (SELECT 1 FROM VALUES (4) AS s(x) WHERE s.x < count(*) + data.k)")
-      checkAnswer(df, Row(3, 5, 4) :: Nil)
+      // SELECT list carries as mk, so it is pointed at mk.
+      val df = sql(s"SELECT k, max(v) + k AS mk, plus_one(k) AS pk FROM $data GROUP BY k " +
+        "HAVING EXISTS (SELECT 1 FROM VALUES (25) AS s(x) WHERE s.x < max(data.v) + data.k)")
+      checkAnswer(df, Row(2, 32, 3) :: Row(3, 53, 4) :: Nil)
       val subquery = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
-      assert(subquery.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("ck"))
+      assert(subquery.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("mk"))
+      // count(*) without outer columns is an aggregate of the subquery, which its WHERE clause
+      // cannot hold, even though the SELECT list carries the same expression as ck. An outer
+      // aggregate next to it is still resolved, so count(1) is the only invalid expression.
+      Seq("s.x < count(*) + data.k", "s.x < count(*) + data.k AND s.x < max(data.v)").foreach {
+        cond =>
+          val e = intercept[AnalysisException] {
+            sql(s"SELECT k, count(*) + k AS ck, plus_one(k) AS pk FROM $data GROUP BY k " +
+              s"HAVING EXISTS (SELECT 1 FROM VALUES (4) AS s(x) WHERE $cond)")
+          }
+          assert(e.getCondition === "INVALID_WHERE_CONDITION")
+          assert(e.getMessageParameters.get("expressionList") === "count(1)")
+      }
     }
   }
 
@@ -370,25 +382,39 @@ class SQLFunctionSuite extends SharedSparkSession {
     // equals that expression but stays as written, because the Project directly under the HAVING
     // Filter also outputs k, so column pruning can drop k10 when an enclosing query does not
     // select it. When the SELECT list renames k, that Project does not output k, so the reference
-    // is pointed at k10, which the subquery then records as an outer attribute.
+    // to k is pointed at the renamed column d, which the subquery then records as an outer
+    // attribute.
     withUserDefinedFunction("plus_one" -> true) {
       sql("CREATE TEMPORARY FUNCTION plus_one(x INT) RETURNS INT RETURN x + 1")
       Seq(
         // (the key in the SELECT list, its name, the outer attribute of the subquery)
         ("k", "k", "k"),
-        ("k AS d", "d", "k10")
+        ("k AS d", "d", "d")
       ).foreach { case (key, name, outerAttr) =>
-        def query(item: String): String =
-          s"SELECT $name FROM (SELECT $key, k * 10 AS k10, plus_one(k) AS pk, $item AS r " +
+        def query(select: String, item: String): String =
+          s"SELECT $select FROM (SELECT $key, k * 10 AS k10, plus_one(k) AS pk, $item AS r " +
             "FROM VALUES (1, 10), (1, 20), (2, 30), (3, 40) AS data(k, v) " +
             "GROUP BY k, k * 10 HAVING EXISTS " +
             "(SELECT 1 FROM VALUES (10), (20) AS s(x) WHERE s.x = data.k * 10))"
-        checkAnswer(sql(query("count(*) * rand()")), Row(1) :: Row(2) :: Nil)
-        val df = sql(query("count(*) > 1"))
+        def checkOuterAttrs(df: DataFrame): Unit = {
+          val exists = df.queryExecution.analyzed.collectFirst {
+            case Filter(e: Exists, _) => e
+          }.get
+          assert(exists.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq(outerAttr))
+          assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
+        }
+        // The enclosing query reads the nondeterministic item, which keeps the HAVING Filter
+        // above the Projects, so the decorrelated join is above the Aggregate.
+        val nondeterministic = sql(query(s"$name, r >= 0", "count(*) * rand()"))
+        checkAnswer(nondeterministic, Row(1, true) :: Row(2, true) :: Nil)
+        checkOuterAttrs(nondeterministic)
+        val join = nondeterministic.queryExecution.optimizedPlan.collectFirst {
+          case j: Join => j
+        }.get
+        assert(join.left.exists(_.isInstanceOf[Aggregate]))
+        val df = sql(query(name, "count(*) > 1"))
         checkAnswer(df, Row(1) :: Row(2) :: Nil)
-        val exists = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
-        assert(exists.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq(outerAttr))
-        assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
+        checkOuterAttrs(df)
       }
     }
   }
