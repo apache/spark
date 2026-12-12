@@ -129,7 +129,8 @@ trait V2WriteCommand
       "`outputResolved` can only be called when `table` and `query` are both resolved.")
     // If the table doesn't require schema match, we don't need to resolve the output columns.
     table.skipSchemaResolution ||
-      (!hasPendingCharVarcharWriteCheck && areCompatible(query.output, table.output))
+      (!hasPendingCharVarcharWriteCheck && areCompatible(query.output, table.output) &&
+        !hasWidenedUnionVarchar(query.output))
   }
 
   // True when `query.output` and `table.output` already match in names, types, and nullability,
@@ -148,6 +149,13 @@ trait V2WriteCommand
         r.output.exists(attr => CharVarcharUtils.getRawTypeString(attr.metadata).isDefined)
     case _ => false
   }
+
+  // A union whose declared VARCHAR type was widened trusts each SELECT's declared type to bound
+  // its values, which a table or view created from a union with a STRING SELECT does not. So such
+  // a write always gets the output projection and its length check, as when the types differ.
+  // That also keeps the write resolved when the optimizer rebuilds the union.
+  private def hasWidenedUnionVarchar(attrs: Seq[Attribute]): Boolean =
+    attrs.exists(_.metadata.contains(CharVarcharUtils.UNION_FIRST_SELECT_TYPE_METADATA_KEY))
 
   protected def areCompatible(inAttrs: Seq[Attribute], outAttrs: Seq[Attribute]): Boolean = {
     inAttrs.size == outAttrs.size && inAttrs.zip(outAttrs).forall {

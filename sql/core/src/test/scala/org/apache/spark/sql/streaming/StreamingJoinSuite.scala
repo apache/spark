@@ -1540,30 +1540,37 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
   }
 
   test("SPARK-62022: NULL window watermark column is kept while a range can still match it") {
-    val leftInput = MemoryStream[(Int, Int, Int)]
-    val rightInput = MemoryStream[(Int, Int)]
-    val lt = timestamp_seconds($"t")
-    val left = leftInput.toDF().toDF("lk", "t", "u")
-      .select($"lk", when($"t" >= 0,
-        struct(lt.as("start"), (lt + expr("INTERVAL 10 SECONDS")).as("end"))).as("lw"),
-        timestamp_seconds($"u").as("lt2"))
-      .withWatermark("lw", "10 seconds")
-    val right = rightInput.toDF().toDF("rk", "s")
-      .select($"rk", timestamp_seconds($"s").as("rt"))
-      .withWatermark("rt", "10 seconds")
-    // The range on lt2 gives the left input a cutoff, which eviction applies to lw.
-    val joined = left.join(right,
-      expr("lk = rk AND lt2 BETWEEN rt + INTERVAL 5 SECONDS AND rt + INTERVAL 15 SECONDS"))
-      .select($"lk", $"lw".isNull, $"rt".cast("long"))
+    // The default rules evict the left input by lt2, which the range bounds. The legacy mode and
+    // a restored checkpoint apply lt2's cutoff to the window lw instead, which reads its NULL.
+    Seq(
+      Nil,
+      Seq(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false"),
+      Seq(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> "true")).foreach { confs =>
+      val leftInput = MemoryStream[(Int, Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val lt = timestamp_seconds($"t")
+      val left = leftInput.toDF().toDF("lk", "t", "u")
+        .select($"lk", when($"t" >= 0,
+          struct(lt.as("start"), (lt + expr("INTERVAL 10 SECONDS")).as("end"))).as("lw"),
+          timestamp_seconds($"u").as("lt2"))
+        .withWatermark("lw", "10 seconds")
+      val right = rightInput.toDF().toDF("rk", "s")
+        .select($"rk", timestamp_seconds($"s").as("rt"))
+        .withWatermark("rt", "10 seconds")
+      val joined = left.join(right,
+        expr("lk = rk AND lt2 BETWEEN rt + INTERVAL 5 SECONDS AND rt + INTERVAL 15 SECONDS"))
+        .select($"lk", $"lw".isNull, $"rt".cast("long"))
 
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
-      testStream(joined)(
-        AddData(leftInput, (1, -1, 100)),
-        CheckNewAnswer(),
-        AddData(rightInput, (1, 88)),
-        CheckNewAnswer(Row(1, true, 88L)))
+      withSQLConf(confs :+ (SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false"): _*) {
+        testStream(joined)(
+          AddData(leftInput, (1, -1, 100)),
+          CheckNewAnswer(),
+          AddData(rightInput, (1, 88)),
+          CheckNewAnswer(Row(1, true, 88L)))
+      }
     }
   }
+
 }
 
 /** Adds tests that are specific to state format V1-V3 (not compatible with V4). */

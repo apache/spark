@@ -33,7 +33,8 @@ import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquer
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
-import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, toPrettySQL, GeneratedColumn, IdentityColumn, MetadataColumnHelper, ResolveDefaultColumns, ResolveTableConstraints, V2ExpressionBuilder, WriteDistributionAndOrdering}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, toPrettySQL, CharVarcharReadNormalization, CharVarcharUtils, GeneratedColumn, IdentityColumn, MetadataColumnHelper, ResolveDefaultColumns, ResolveTableConstraints, V2ExpressionBuilder, WriteDistributionAndOrdering}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Dependency, DependencyList, Identifier, StagingTableCatalog, SupportsDeleteV2, SupportsNamespaces, SupportsPartitionManagement, SupportsWrite, TableCapability, TableCatalog, TableSummary, TruncatableTable, V1Table, V1View, ViewCatalog}
 import org.apache.spark.sql.connector.catalog.TableChange
@@ -157,15 +158,23 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case PhysicalOperation(project, filters, ExtractV2ScanInfo(
-      v2Relation, V1ScanWrapper(scan, pushed, pushedDownOperators), output)) =>
+      v2Relation, V1ScanWrapper(scan, pushed, pushedDownOperators, prunedRowFirstClassTypes),
+      output)) =>
       val v1Relation = scan.toV1TableScan[BaseRelation with TableScan](session.sqlContext)
-      if (v1Relation.schema != scan.readSchema()) {
+      val readSchema = scan.readSchema()
+      if (v1Relation.schema != readSchema) {
         throw QueryExecutionErrors.fallbackV1RelationReportsInconsistentSchemaError(
-          scan.readSchema(), v1Relation.schema)
+          readSchema, v1Relation.schema)
       }
       val rdd = v1Relation.buildScan()
-      val unsafeRowRDD = DataSourceStrategy.toCatalystRDD(v1Relation, output, rdd)
-
+      val normalization = DataSourceV2Strategy.readModeNormalization(v2Relation, output, project)
+      // Pruning used the reader's schema in the representation in force at pruning, before
+      // restoring the analyzed CHAR types for consumers. Only external Row conversion needs that
+      // original schema. The encoder itself is built under the ordinary physical-planning conf.
+      val encoderOutput = prunedRowFirstClassTypes.filter(_ => v1Relation.needConversion)
+        .map(firstClass => toAttributes(CharVarcharUtils.charVarcharSchema(readSchema, firstClass)))
+        .getOrElse(output)
+      val catalystRDD = DataSourceStrategy.toCatalystRDD(v1Relation, encoderOutput, rdd)
       val catalogName = v2Relation.catalog.map(_.name())
       val tableIdentifier = v2Relation.identifier.flatMap(_.asTableIdentifierOpt(catalogName))
 
@@ -175,16 +184,19 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         Set.empty,
         pushed.toSet,
         pushedDownOperators,
-        unsafeRowRDD,
+        catalystRDD,
         v1Relation,
         None,
-        tableIdentifier)
+        tableIdentifier,
+        normalization)
       DataSourceV2Strategy.withProjectAndFilter(
         project, filters, dsScan, needsUnsafeConversion = false) :: Nil
 
     case PhysicalOperation(project, filters,
-        ExtractV2ScanInfo(_, scan: LocalScan, output)) =>
-      val localScanExec = LocalTableScanExec(output, scan.rows().toImmutableArraySeq, None)
+        ExtractV2ScanInfo(v2Relation, scan: LocalScan, output)) =>
+      val normalization = DataSourceV2Strategy.readModeNormalization(v2Relation, output, project)
+      val localScanExec = LocalTableScanExec(output, scan.rows().toImmutableArraySeq, None,
+        normalization = normalization)
       DataSourceV2Strategy.withProjectAndFilter(
         project, filters, localScanExec, needsUnsafeConversion = false) :: Nil
 
@@ -194,6 +206,15 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       // not support columnar, a projection is added to convert the rows to UnsafeRow.
       // A per-partition bloom filter is not planned as a filter above the scan. The scan applies
       // it, see below.
+      // PrepareV2ScanRead leaves the read mode only on unfiltered direct reads. The connector's
+      // partitioning and ordering still describe raw values, not the normalized output.
+      val normalization = DataSourceV2Strategy.readModeNormalization(
+        relation.relation, relation.output, project)
+      val normalizedAttrs = AttributeSet(
+        CharVarcharReadNormalization.normalizedAttributes(normalization, relation.output))
+      def onNormalized(expr: Expression): Boolean =
+        expr.references.intersect(normalizedAttrs).nonEmpty
+
       val placeholders = filters.collect { case p: PerPartitionRuntimeFilterSubquery => p }
       val scanFilters = filters.filterNot(_.isInstanceOf[PerPartitionRuntimeFilterSubquery])
       val (dynamicFilters, postScanFilters) = scanFilters.partition {
@@ -262,6 +283,7 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       // config again and drop the keyed layout the join was planned with (SPARK-60260).
       val keyGroupedPartitioning = relation.keyGroupedPartitioning
         .filter(_ => session.sessionState.conf.v2BucketingEnabled)
+        .filterNot(_.exists(onNormalized))
 
       // Whether the scan gets the checked column does not depend on whether it is columnar. Asking
       // that can plan the scan's partitions, which the node built afterwards would plan again. A
@@ -280,13 +302,18 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
             p.sizing), planLater(aggregate))
         }
       }.nextOption()
+      // The order of the raw values is not that of the normalized ones: padding appends spaces, so
+      // 'a' sorts before 'a\t' raw but after it padded. The scan reports its order up to the first
+      // column it normalizes.
+      val ordering = relation.ordering.map(_.takeWhile(!onNormalized(_)))
       val scanExec = BatchScanExec(relation.output ++ checked, relation.scan, runtimeFilters,
-        relation.ordering, relation.relation.table, keyGroupedPartitioning,
-        storageFilters, checked.isDefined, perPartition.map(_._1), perPartition.map(_._2))
+        ordering, relation.relation.table, keyGroupedPartitioning,
+        storageFilters, checked.isDefined, perPartition.map(_._1), perPartition.map(_._2),
+        normalization)
       // With the checked column the scan's output differs from `project`, so a Project drops it.
       DataSourceV2Strategy.withProjectAndFilter(project,
         StorageFilterPlanning.skipCheckedRows(filtersAbove, storageFilters, checked),
-        scanExec, !scanExec.supportsColumnar) :: Nil
+        scanExec, normalization.isEmpty && !scanExec.supportsColumnar) :: Nil
 
     // StreamingV2ScanPushDown takes what each streaming scan reads with the same match.
     case ScanOfStream(p, f, r: StreamingDataSourceV2ScanRelation)
@@ -1161,6 +1188,18 @@ private[sql] object DataSourceV2Strategy extends Logging {
   protected[sql] def translateScalarSubqueryFilterV2(
       expr: Expression): Option[Predicate] = {
     translateFilterV2(ExecScalarSubquery.replaceWithLiterals(expr))
+  }
+
+  // Only an unfiltered, full-row read in its original order keeps its mode.
+  private def readModeNormalization(
+      relation: DataSourceV2Relation,
+      output: Seq[Attribute],
+      project: Seq[NamedExpression]): Option[CharVarcharReadNormalization] = {
+    relation.charVarcharReadMode.flatMap { mode =>
+      val readColumns = AttributeSet(project.flatMap(_.references))
+      CharVarcharReadNormalization.fromScanOutput(
+        mode, output, relation.output, readColumns.contains)
+    }
   }
 
   /**

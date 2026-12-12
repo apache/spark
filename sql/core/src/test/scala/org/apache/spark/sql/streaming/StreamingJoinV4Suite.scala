@@ -114,6 +114,35 @@ class StreamingInnerJoinV4Suite
     }
   }
 
+  Seq("inner", "left_semi").foreach { joinType =>
+    testWithVirtualColumnFamilyJoins(
+        s"V4 reusable probes keep the $joinType join matches across batches and a restart") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val left = leftInput.toDF().toDF("leftKey", "time")
+        .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+        .withWatermark("leftTime", "1 hour")
+      val right = rightInput.toDF().toDF("rightKey", "time")
+        .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+        .withWatermark("rightTime", "1 hour")
+      val joined = left.join(right,
+        expr("leftKey = rightKey AND leftTime >= rightTime - INTERVAL 5 SECONDS " +
+          "AND leftTime <= rightTime + INTERVAL 5 SECONDS"), joinType).select($"leftKey")
+      val matches = if (joinType == "inner") Seq(Row(3), Row(3), Row(3), Row(3))
+        else Seq(Row(3), Row(3))
+      withSQLConf(SQLConf.STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS.key -> "true") {
+        testStream(joined)(
+          AddData(leftInput, (3, 10), (1, 10), (3, 11)), CheckNewAnswer(),
+          AddData(rightInput, (3, 10), (3, 11)), CheckNewAnswer(matches: _*),
+          StopStream, StartStream(),
+          AddData(rightInput, (1, 10)), CheckNewAnswer(Row(1)),
+          AddData(leftInput, (3, 12)),
+          CheckNewAnswer((if (joinType == "inner") Seq(Row(3), Row(3)) else Seq(Row(3))): _*)
+        )
+      }
+    }
+  }
+
   test("SPARK-55628: V4 state format is active in execution plan") {
     val input1 = MemoryStream[Int]
     val input2 = MemoryStream[Int]

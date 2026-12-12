@@ -18,14 +18,17 @@
 package org.apache.spark.network.protocol;
 
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.InputStream;
 import java.util.Random;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.stream.ChunkedStream;
+import io.netty.handler.stream.ChunkedWriteHandler;
 
 import org.junit.jupiter.api.Test;
 
@@ -140,6 +143,19 @@ public class EncryptedMessageWithHeaderSuite {
     assertEquals(1, header.refCnt());
     headerResult.release();
     assertEquals(0, header.refCnt());
+  }
+
+  @Test
+  public void testChunkedStreamShorterThanBodyLength() {
+    // SPARK-62813: A ChunkedStream body shorter than its declared length fails the write.
+    EmbeddedChannel channel = new EmbeddedChannel(new ChunkedWriteHandler());
+    ChunkedStream body = new ChunkedStream(new ByteArrayInputStream(new byte[4]));
+    ByteBuf source = Unpooled.buffer(1);
+    ChannelFuture future = channel.writeAndFlush(new EncryptedMessageWithHeader(
+      new NettyManagedBuffer(source), Unpooled.copyLong(42), body, 10));
+    assertInstanceOf(EOFException.class, future.cause());
+    assertEquals(0, source.refCnt());
+    channel.finishAndReleaseAll();
   }
 
   @Test
