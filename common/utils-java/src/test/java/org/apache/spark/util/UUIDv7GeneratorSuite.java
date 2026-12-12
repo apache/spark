@@ -70,4 +70,19 @@ class UUIDv7GeneratorSuite {
 
     assertTrue(uuidTs >= before && uuidTs <= after);
   }
+
+  @Test
+  void testGenerateWithExplicitComponents() {
+    long ts = 0x019535d93df7L;
+    int randA = 0xF9FB; // upper 4 bits should be masked out to 0x9FB
+    long randB = 0xF466FA907FA17F9EL; // upper 2 bits should be replaced with variant 0b10
+
+    UUID uuid = UUIDv7Generator.generate(ts, randA, randB);
+    assertEquals(7, uuid.version());
+    assertEquals(2, uuid.variant());
+    assertEquals(ts, extractTimestamp(uuid));
+    assertEquals(0x9FB, uuid.getMostSignificantBits() & 0xFFFL);
+    assertEquals(0xB466FA907FA17F9EL, uuid.getLeastSignificantBits());
+    assertEquals("019535d9-3df7-79fb-b466-fa907fa17f9e", uuid.toString());
+  }
 }

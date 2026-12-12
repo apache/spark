@@ -550,3 +550,69 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "fragment" : "farm_fingerprint(array(1, 2))"
   } ]
 }
+
+
+-- !query
+SELECT typeof(uuidv7()), length(uuidv7()), uuidv7() <> uuidv7()
+-- !query schema
+struct<typeof(uuidv7()):string,length(uuidv7()):int,(NOT (uuidv7() = uuidv7())):boolean>
+-- !query output
+string	36	true
+
+
+-- !query
+SELECT uuidv7() RLIKE '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+-- !query schema
+struct<RLIKE(uuidv7(), ^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$):boolean>
+-- !query output
+true
+
+
+-- !query
+SELECT uuidv7(1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+  "sqlState" : "42605",
+  "messageParameters" : {
+    "actualNum" : "1",
+    "docroot" : "https://spark.apache.org/docs/latest",
+    "expectedNum" : "0",
+    "functionName" : "`uuidv7`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 16,
+    "fragment" : "uuidv7(1)"
+  } ]
+}
+
+
+-- !query
+SELECT uuidv7('shift')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+  "sqlState" : "42605",
+  "messageParameters" : {
+    "actualNum" : "1",
+    "docroot" : "https://spark.apache.org/docs/latest",
+    "expectedNum" : "0",
+    "functionName" : "`uuidv7`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 22,
+    "fragment" : "uuidv7('shift')"
+  } ]
+}

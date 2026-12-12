@@ -4057,6 +4057,41 @@ class FunctionsTestsMixin:
         df = self.spark.range(1).select(F.session_user())
         self.assertEqual(df.schema.names[0], "session_user()")
 
+    def test_uuidv7(self):
+        import uuid as stdlib_uuid
+
+        from pyspark import StorageLevel
+
+        df = self.spark.range(0, 10, 1, 1).select(F.uuidv7())
+        self.assertEqual(df.schema.names[0], "uuidv7()")
+        rows = [row[0] for row in df.collect()]
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(set(rows)), 10)
+        for val in rows:
+            parsed = stdlib_uuid.UUID(val)
+            self.assertEqual(val, str(parsed))
+            self.assertEqual(parsed.version, 7)
+            self.assertEqual(parsed.variant, stdlib_uuid.RFC_4122)
+        self.assertEqual(rows, sorted(rows))
+
+        # Persisted DataFrame using uuidv7() must hit cache across actions.
+        cached = self.spark.range(0, 10, 1, 1).select(F.uuidv7()).persist()
+        try:
+            first = [row[0] for row in cached.collect()]
+            second = [row[0] for row in cached.collect()]
+            self.assertEqual(first, second)
+            self.assertNotEqual(cached.storageLevel, StorageLevel.NONE)
+        finally:
+            cached.unpersist()
+        self.assertEqual(cached.storageLevel, StorageLevel.NONE)
+
+        # Reusing one uuidv7() Column object in a query shares the same seed.
+        u = F.uuidv7()
+        row = self.spark.range(0, 1, 1, 1).select(u.alias("u1"), u.alias("u2")).first()
+        u1 = stdlib_uuid.UUID(row[0]).int
+        u2 = stdlib_uuid.UUID(row[1]).int
+        self.assertEqual(u1 & ((1 << 76) - 1), u2 & ((1 << 76) - 1))
+
     def test_bucket(self):
         with self.assertRaises(PySparkTypeError) as pe:
             F.bucket("5", "id")
