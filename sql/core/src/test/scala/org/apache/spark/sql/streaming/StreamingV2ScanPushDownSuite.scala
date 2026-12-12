@@ -1604,13 +1604,12 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
       }
       val castBelow = LessThan(Cast(e, LongType), id)
       assert(accepts(castBelow)(optimized(EqualTo(id, Literal(5L)), castBelow)))
-      // In part, as the optimizer keeps the columns of an expression that may fail: with e = 1,
-      // (id + e > 3 AND e > 0) OR id > 9 becomes id + e > 3 OR id > 9.
+      // In part: with e = 1, (id + e > 3 AND e > 0) OR id > 9 becomes id + 1 > 3 OR id > 9.
       val part = Or(And(GreaterThan(Add(id, Cast(e, LongType)), Literal(3L)),
         GreaterThan(e, Literal(0))), GreaterThan(id, Literal(9L)))
       assert(accepts(part)(optimized(EqualTo(e, Literal(1)), part)))
-      // Or into true, without the division by 0 that it keeps.
-      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      // Or into true: with ANSI mode off, the division by 0 is NULL.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
         val division = Or(GreaterThan(Divide(Literal(10.0), Cast(id, DoubleType)), Literal(1.0)),
           LessThan(id, Literal(1L)))
         assert(accepts(division)(optimized(EqualTo(id, Literal(0L)), division)))

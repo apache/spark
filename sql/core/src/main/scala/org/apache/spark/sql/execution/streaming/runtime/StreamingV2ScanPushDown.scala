@@ -903,17 +903,16 @@ private[sql] object StreamingV2ScanPushDown
    * for instance, and otherwise if `optimize`, the optimizer of the micro-batch, rewrites the
    * filter with the equalities of these values into conditions that hold, or evaluate to true
    * with the values. The optimizer of a micro-batch puts these values in place of the columns in
-   * its filters (see `ConstantPropagation`), wherever no expression that may fail keeps them, e.g.
-   * with an equality that it infers through a join, and rewrites the filters with the other rules
-   * of the same batch, so that `id > 1` becomes true with `id = 5`, and `(a + b > 3 AND b > 0) OR
-   * a > 9` becomes `a + b > 3 OR a > 9` with `b = 1`. Only the columns that have the value of any
-   * literal that they are equal to get values (see `hasExactEquality`), as their filters are the
-   * only ones pushed down (see `isPushable`). A value has the type of its column, with the names
-   * of its fields, which an expression such as `typeof` reads, as an equality compares structs by
-   * their fields in order, whatever their names. The facts and the filters are compared with
-   * `exact`. This may miss that the facts imply a filter, which fails the micro-batch, but never
-   * finds that they imply a filter that they do not imply, as long as the rules of the optimizer
-   * keep what the filters mean.
+   * its filters (see `ConstantPropagation`), e.g. with an equality that it infers through a join,
+   * and rewrites the filters with the other rules of the same batch, so that `id > 1` becomes true
+   * with `id = 5`, and `(a + b > 3 AND b > 0) OR a > 9` becomes `a + 1 > 3 OR a > 9` with `b = 1`.
+   * Only the columns that have the value of any literal that they are equal to get values (see
+   * `hasExactEquality`), as their filters are the only ones pushed down (see `isPushable`). A value
+   * has the type of its column, with the names of its fields, which an expression such as `typeof`
+   * reads, as an equality compares structs by their fields in order, whatever their names. The
+   * facts and the filters are compared with `exact`. This may miss that the facts imply a filter,
+   * which fails the micro-batch, but never finds that they imply a filter that they do not imply,
+   * as long as the rules of the optimizer keep what the filters mean.
    */
   private def impliedBy(
       facts: Seq[Expression],
