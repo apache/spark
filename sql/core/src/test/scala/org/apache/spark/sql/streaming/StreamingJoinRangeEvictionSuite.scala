@@ -74,8 +74,9 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   }
 
   // State format 3 shares the eviction code of format 2. The outer joins also check the inner
-  // matches. Only `between` bounds both inputs, so only it evicts both inputs of a full outer
-  // join.
+  // matches. `between` and `interval` bound both inputs and `upper` bounds only the left one. The
+  // full outer case uses `between`, which bounds both inputs and evicts the left one by expiry, not
+  // by its event time.
   for {
     version <- Seq(2, 4)
     (joinType, shape) <- Seq("left_outer", "right_outer").flatMap { joinType =>
@@ -406,8 +407,10 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // In state format 4, the extra conjunct gives the right side a value predicate on rightTime, so
-  // that the range scan of the right joiner solves the bound that shifts by a column.
+  // In state format 4, the extra conjunct gives the right input a value predicate on rightTime, so
+  // that the right joiner asks for the offsets of a range scan. That solve skips both bounds, the
+  // first because its non-foldable interval may add months and the second because it casts an
+  // event time, so the joiner reads every stored left row of the key.
   for {
     bound <- Seq("leftTime > rightTime + rightDelay",
       "CAST(leftTime AS BIGINT) + leftOffset > CAST(rightTime AS BIGINT)")
@@ -468,7 +471,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   private def copyCheckpointFixture(name: String, checkpoint: File): Unit = {
     Utils.copyDirectory(
       new File(getClass.getResource(s"/structured-streaming/$name/").toURI), checkpoint)
-    // State format versions 1 to 3 write no version 2 operator metadata.
+    // Only state format versions 3 and 4 write version 2 operator metadata, which names the state
+    // schema files.
     val metadataDir = new File(checkpoint, "state/0/_metadata/v2")
     Option(metadataDir.listFiles()).getOrElse(Array.empty[File])
       .filter(f => f.isFile && !f.getName.startsWith(".")).foreach { file =>
@@ -902,7 +906,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   // The left input is bounded only through leftEnd, a number of seconds that eviction cannot
   // evaluate as a time, either directly or through arithmetic inside a cast. The left row
   // (1, leftTime 100 s, leftEnd 2000 s) still matches the right row at 460 s.
-  private def joinBoundedThroughNumber(bound: String, joinType: String)
+  private def joinBoundedThroughNumber(bound: String, joinType: String, otherBound: String = "")
       : (MemoryStream[(Int, Long, Long)], MemoryStream[(Int, Long)], DataFrame) = {
     val leftInput = MemoryStream[(Int, Long, Long)]
     val rightInput = MemoryStream[(Int, Long)]
@@ -919,7 +923,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
       "CAST(rightTime AS BIGINT) <= leftEnd"
     }
     val result = left.join(right,
-        expr(s"leftKey = rightKey AND rightTime >= leftTime AND $range"), joinType)
+        expr(s"leftKey = rightKey AND rightTime >= leftTime AND $range$otherBound"), joinType)
       .select($"leftKey", $"rightTime".cast("long").as("matchTime"), $"leftTime".cast("long"))
     (leftInput, rightInput, result)
   }
@@ -1002,6 +1006,76 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
+  private val anyEarlierEvictionWarning = "The checkpoint keeps the earlier eviction of the"
+
+  // The legacy mode evicts by the event time with the cutoff over the whole input, as earlier
+  // versions did, so it logs neither warning.
+  for (version <- Seq(2, 4)) {
+    test(s"the legacy mode logs no eviction warning, V$version") {
+      withJoinConf(version, SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
+        val (leftInput, rightInput, result) =
+          joinWithExpiry("rightTime BETWEEN leftTime AND expiry", "left_outer")
+        val logAppender = new LogAppender("legacy mode")
+        withLogAppender(logAppender, level = Some(Level.WARN)) {
+          testStream(result)(
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, 100L, 700L)), AddData(rightInput, (9, 100L)))),
+            CheckNewAnswer(),
+            AddData(rightInput, (1, 160L)),
+            CheckNewAnswer(Row(1, 160L, 100L)))
+        }
+        assert(warnings(logAppender, anyEarlierEvictionWarning).isEmpty)
+        assert(warnings(logAppender, neverEvictedWarning).isEmpty)
+      }
+    }
+  }
+
+  // The condition bounds the event time of both inputs, so the cutoff over the whole input that a
+  // restored checkpoint evicts by is at or below the event time's own one, and the restart logs no
+  // warning for either input.
+  for (version <- Seq(2, 4)) {
+    test(s"restart of a join that bounds the event times with the earlier eviction logs no " +
+        s"warning, V$version") {
+      withJoinConf(version) {
+        withTempDir { checkpoint =>
+          val (leftInput, rightInput, result) = joinWithExpiry(
+            "rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES", "left_outer")
+          // As a checkpoint of an earlier version restores it.
+          withSQLConf(legacyEvictionKey -> "true") {
+            testStream(result)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (1, 100L, 700L)), AddData(rightInput, (9, 100L)))),
+              CheckNewAnswer(),
+              StopStream)
+          }
+          val logAppender = new LogAppender("restart of a time-interval join")
+          withLogAppender(logAppender, level = Some(Level.WARN)) {
+            testStream(result)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              AddData(rightInput, (1, 160L)),
+              CheckNewAnswer(Row(1, 160L, 100L)))
+          }
+          assert(warnings(logAppender, anyEarlierEvictionWarning).isEmpty)
+        }
+      }
+    }
+  }
+
+  // The eviction checks run with the other checks of unsupported operations, so turning those off
+  // runs the outer join of an input bounded only through a cast column, which is never evicted.
+  test("an outer join of an input bounded only through a cast column runs with unsupported " +
+      "operation checks off") {
+    withJoinConf(2, SQLConf.UNSUPPORTED_OPERATION_CHECK_ENABLED.key -> "false") {
+      val (leftInput, rightInput, result) = joinWithDate("left_outer")
+      testStream(result)(
+        AddData(leftInput, (1, 100L, 1)),
+        CheckNewAnswer(),
+        AddData(rightInput, (1, 100L)),
+        CheckNewAnswer(Row(1, 100L, 100L)))
+    }
+  }
+
   // A checkpoint that restores the earlier eviction, with state format version 2 and no stateful
   // operator after the join: either join keeps the earlier eviction by leftTime, which loses the
   // match at 460 s, and the outer join emits (1, null) at 340 s. The restart logs a warning.
@@ -1031,6 +1105,51 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
           assert(earlierEviction.nonEmpty &&
             earlierEviction.forall(_.contains(unevaluableBoundRemedy)))
           assert(warnings(logAppender, neverEvictedWarning).isEmpty)
+        }
+      }
+    }
+  }
+
+  // A checkpoint of an earlier version restores the rules that give no cutoff through unix time
+  // functions. A new checkpoint sees through them, so it evicts leftTime at its own cutoff, from
+  // the unix time bound: the restart warns, and names no other bound. Without that bound, a new
+  // checkpoint would not evict the left input, so the warning also names the remedy.
+  for {
+    (shape, otherBound, namesRemedy) <- Seq(
+      ("no other bound", "", true),
+      ("unix_seconds", " AND unix_seconds(leftTime) >= unix_seconds(rightTime) - 600", false),
+      ("unix_millis", " AND unix_millis(leftTime) >= unix_millis(rightTime) - 600000", false))
+    joinType <- Seq("inner", "left_outer")
+  } {
+    test(s"restart with the earlier rules names the remedy only when a new checkpoint needs it, " +
+        s"$shape, $joinType") {
+      withJoinConf(2) {
+        withTempDir { checkpoint =>
+          val (leftInput, rightInput, result) =
+            joinBoundedThroughNumber("number", joinType, otherBound)
+          // As a checkpoint of an earlier version restores them.
+          withSQLConf(legacyEvictionKey -> "true",
+              SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true",
+              SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key ->
+                "true") {
+            testStream(result)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (1, 100L, 2000L)), AddData(rightInput, (9, 100L)))),
+              CheckNewAnswer(),
+              StopStream)
+          }
+          val logAppender = new LogAppender("earlier rules")
+          withLogAppender(logAppender, level = Some(Level.WARN)) {
+            testStream(result)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              AddData(rightInput, (9, 400L)),
+              ProcessAllAvailable(),
+              StopStream)
+          }
+          val earlierEviction = warnings(logAppender, earlierEvictionWarning)
+          assert(earlierEviction.nonEmpty)
+          assert(earlierEviction.forall(_.contains(unevaluableBoundRemedy) == namesRemedy))
         }
       }
     }
