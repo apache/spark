@@ -930,8 +930,8 @@ object DataSource extends Logging {
   }
 
   /**
-   * Called before writing into a FileFormat based data source to validate whether
-   * the supplied schema is not empty.
+   * Called before writing into a FileFormat based data source to validate that the supplied
+   * schema contains no UUID columns, which cannot be written yet, and is not empty.
    * @param schema
    * @param conf
    */

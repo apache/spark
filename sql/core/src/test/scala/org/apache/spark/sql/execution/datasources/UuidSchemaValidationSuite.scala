@@ -17,14 +17,16 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import org.apache.spark.SparkFunSuite
-import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.plans.SQLHelper
+import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType,
+  CatalogUtils}
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 
-class UuidSchemaValidationSuite extends SparkFunSuite with SQLHelper {
+class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
 
   test("SPARK-62609: file writes reject UUID schemas until value support is implemented") {
     val types = Seq(
@@ -62,6 +64,76 @@ class UuidSchemaValidationSuite extends SparkFunSuite with SQLHelper {
           "columnName" -> "`id`",
           "columnType" -> "\"ARRAY<UUID>\"",
           "format" -> "JSON"))
+    }
+  }
+
+  test("SPARK-62609: UUID columns cannot be used as partition columns") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        Seq(
+          "CREATE TABLE t (id BIGINT, p UUID) USING parquet PARTITIONED BY (p)",
+          "CREATE TABLE t USING parquet PARTITIONED BY (p) AS " +
+            "SELECT 1L AS id, CAST(NULL AS UUID) AS p").foreach { statement =>
+          checkError(
+            exception = intercept[AnalysisException](sql(statement)),
+            condition = "INVALID_PARTITION_COLUMN_DATA_TYPE",
+            parameters = Map("type" -> "\"UUID\""))
+          assert(!spark.catalog.tableExists("t"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: file writes check UUID partition columns before deleting existing data") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        withTable("t") {
+          spark.range(3).write.parquet(dir.getCanonicalPath)
+          // DDL rejects a UUID partition column, so register the table directly to reach the
+          // write path.
+          spark.sessionState.catalog.createTable(
+            CatalogTable(
+              identifier = TableIdentifier("t"),
+              tableType = CatalogTableType.EXTERNAL,
+              storage = CatalogStorageFormat.empty.copy(
+                locationUri = Some(CatalogUtils.stringToURI(dir.getCanonicalPath))),
+              schema = new StructType().add("id", LongType).add("p", UuidType),
+              provider = Some("parquet"),
+              partitionColumnNames = Seq("p"),
+              tracksPartitionsInCatalog = true),
+            ignoreIfExists = false)
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("INSERT OVERWRITE TABLE t SELECT 3L, CAST(NULL AS UUID)")
+            },
+            condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+            parameters = Map(
+              "columnName" -> "`p`",
+              "columnType" -> "\"UUID\"",
+              "format" -> "Parquet"))
+          checkAnswer(spark.read.parquet(dir.getCanonicalPath), spark.range(3).toDF())
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: V1 ALTER TABLE ADD COLUMNS rejects UUID before changing the table") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (id BIGINT) USING parquet")
+        sql("INSERT INTO t VALUES (1)")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("ALTER TABLE t ADD COLUMNS (ids ARRAY<UUID>)")
+          },
+          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+          parameters = Map(
+            "columnName" -> "`ids`",
+            "columnType" -> "\"ARRAY<UUID>\"",
+            "format" -> "parquet"))
+        assert(spark.table("t").schema === new StructType().add("id", LongType))
+        checkAnswer(spark.table("t"), Row(1L))
+      }
     }
   }
 }
