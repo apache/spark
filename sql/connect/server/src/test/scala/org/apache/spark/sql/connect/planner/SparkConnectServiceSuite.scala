@@ -42,9 +42,10 @@ import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.CreateDataFrameViewCommand
 import org.apache.spark.internal.Logging
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
-import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.connect.SparkConnectTestUtils
 import org.apache.spark.sql.connect.client.SparkConnectClient
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
@@ -1127,6 +1128,99 @@ class SparkConnectServiceSuite
     }
   }
 
+  test("persist rejects unexecuted SQL CALL relations without invoking the procedure") {
+    withCountingProcedure(spark) {
+      val handler = new SparkConnectAnalyzeHandler(null)
+      val holder = sparkSessionHolder
+      val reference = proto.Relation.newBuilder().setSubqueryAlias(
+        proto.SubqueryAlias.newBuilder().setAlias("source").setInput(sqlRelation("SELECT 1")))
+      val parameterized = proto.Relation.newBuilder().setSql(
+        proto.SQL.newBuilder().setQuery("EXECUTE IMMEDIATE :stmt")
+          .putArgs("stmt",
+            proto.Expression.Literal.newBuilder().setString(countingCallSql).build())).build()
+      val roots = Seq(
+        sqlRelation(countingCallSql),
+        sqlRelation(s"EXECUTE IMMEDIATE '$countingCallSql'"),
+        parameterized)
+      Seq("true", "false").foreach { cacheEnabled =>
+        withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> cacheEnabled) {
+          roots.foreach { root =>
+            val withRefs = proto.Relation.newBuilder().setWithRelations(
+              proto.WithRelations.newBuilder().setRoot(root).addReferences(reference)).build()
+            Seq(root, withRefs).foreach { relation =>
+              val request = proto.AnalyzePlanRequest.newBuilder().setPersist(
+                proto.AnalyzePlanRequest.Persist.newBuilder().setRelation(relation)).build()
+              val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+              checkError(
+                exception = intercept[AnalysisException] { handler.process(request, holder) },
+                condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+                sqlState = "0A000",
+                parameters = Map.empty)
+              assert(CountingProcedure.invocations.get() == 0)
+              assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("persist still accepts SQL queries and EXECUTE IMMEDIATE queries") {
+    val handler = new SparkConnectAnalyzeHandler(null)
+    val holder = sparkSessionHolder
+    withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "false") {
+      Seq("SELECT 42 AS n", "EXECUTE IMMEDIATE 'SELECT 42 AS n'").foreach { query =>
+        val relation = sqlRelation(query)
+        val persist = proto.AnalyzePlanRequest.newBuilder().setPersist(
+          proto.AnalyzePlanRequest.Persist.newBuilder().setRelation(relation)).build()
+        val unpersist = proto.AnalyzePlanRequest.newBuilder().setUnpersist(
+          proto.AnalyzePlanRequest.Unpersist.newBuilder().setRelation(relation).setBlocking(true))
+          .build()
+        val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+        try {
+          handler.process(persist, holder)
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+          val plan = new SparkConnectPlanner(holder).transformRelation(relation)
+          assert(Dataset.ofRows(spark, plan).collect().toSeq == Seq(Row(42)))
+        } finally {
+          handler.process(unpersist, holder)
+        }
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+      }
+    }
+  }
+
+  test("persist still accepts SQL with references, including dynamic SQL") {
+    val handler = new SparkConnectAnalyzeHandler(null)
+    val holder = sparkSessionHolder
+    val reference = proto.Relation.newBuilder().setSubqueryAlias(
+      proto.SubqueryAlias.newBuilder().setAlias("source")
+        .setInput(sqlRelation("SELECT 42 AS n")))
+    withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "true") {
+      Seq("SELECT n FROM source", "EXECUTE IMMEDIATE 'SELECT n FROM source'")
+        .foreach { query =>
+          val relation = proto.Relation.newBuilder().setWithRelations(
+            proto.WithRelations.newBuilder().setRoot(sqlRelation(query)).addReferences(reference))
+            .build()
+          val persist = proto.AnalyzePlanRequest.newBuilder().setPersist(
+            proto.AnalyzePlanRequest.Persist.newBuilder().setRelation(relation)).build()
+          val unpersist = proto.AnalyzePlanRequest.newBuilder().setUnpersist(
+            proto.AnalyzePlanRequest.Unpersist.newBuilder().setRelation(relation)
+              .setBlocking(true)).build()
+          val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+          try {
+            handler.process(persist, holder)
+            assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+            val plan = new SparkConnectPlanner(holder).transformRelation(relation, cachePlan = true)
+            assert(Dataset.ofRows(spark, plan).collect().toSeq == Seq(Row(42)))
+          } finally {
+            handler.process(unpersist, holder)
+          }
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+        }
+    }
+  }
+
   test("spark.sql CALL runs the procedure once and returns an executed local relation") {
     withCountingProcedure(spark) {
       val sessionHolder = sparkSessionHolder
@@ -1149,8 +1243,29 @@ class SparkConnectServiceSuite
       assert(sqlResult.getIsCommand)
       assert(sqlResult.getRelation.hasLocalRelation)
       // The CALL has already run, so analyzing the returned relation must not run it again.
-      assert(fieldsOf(analyzeSchema(sqlResult.getRelation)) == fieldsOf(countingSchema))
+      val relation = sqlResult.getRelation
+      assert(fieldsOf(analyzeSchema(relation)) == fieldsOf(countingSchema))
       assert(CountingProcedure.invocations.get() == 1)
+
+      val handler = new SparkConnectAnalyzeHandler(null)
+      val persist = proto.AnalyzePlanRequest.newBuilder().setPersist(
+        proto.AnalyzePlanRequest.Persist.newBuilder().setRelation(relation)).build()
+      val unpersist = proto.AnalyzePlanRequest.newBuilder().setUnpersist(
+        proto.AnalyzePlanRequest.Unpersist.newBuilder().setRelation(relation).setBlocking(true))
+        .build()
+      val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+      try {
+        handler.process(persist, sessionHolder)
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+        val plan = new SparkConnectPlanner(sessionHolder).transformRelation(relation)
+        val result = Dataset.ofRows(spark, plan)
+        assert(result.collect().toSeq == Seq(Row(1, 7)))
+        assert(result.collect().toSeq == Seq(Row(1, 7)))
+        assert(CountingProcedure.invocations.get() == 1)
+      } finally {
+        handler.process(unpersist, sessionHolder)
+      }
+      assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
     }
   }
 

@@ -25,7 +25,7 @@ import org.apache.spark.connect.proto
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.BYTE_SIZE
 import org.apache.spark.sql.{AnalysisException, Row}
-import org.apache.spark.sql.catalyst.analysis.CallAnalysis
+import org.apache.spark.sql.catalyst.analysis.{CallAnalysis, UnresolvedExecuteImmediate}
 import org.apache.spark.sql.catalyst.encoders.RowEncoder
 import org.apache.spark.sql.catalyst.plans.logical.{
   Call,
@@ -230,7 +230,37 @@ private[connect] class SparkConnectAnalyzeHandler(
             .setResult(semanticHash))
 
       case proto.AnalyzePlanRequest.AnalyzeCase.PERSIST =>
-        val rel = transformRelation(request.getPersist.getRelation)
+        val relation = request.getPersist.getRelation
+        val sqlRoot = if (relation.hasSql) {
+          Some(relation)
+        } else if (relation.hasWithRelations && relation.getWithRelations.getRoot.hasSql) {
+          Some(relation.getWithRelations.getRoot)
+        } else {
+          None
+        }
+        val isCall = sqlRoot.exists { root =>
+          val plan = planner.transformRelationWithoutSqlExecution(root)
+          plan match {
+            case _: Call => true
+            case _: UnresolvedExecuteImmediate =>
+              // Analyze dynamic SQL without invoking a CALL or caching the plan. A query may
+              // need references that are installed only by the normal WITH_RELATIONS path.
+              try {
+                CallAnalysis.withoutExecution {
+                  session.sessionState.executePlan(plan, CommandExecutionMode.SKIP)
+                    .analyzed.isInstanceOf[Call]
+                }
+              } catch {
+                case _: AnalysisException => false
+              }
+            case _ => false
+          }
+        }
+        if (isCall) {
+          // A CALL has no output schema until it runs, so its unexecuted plan cannot be cached.
+          throw new AnalysisException("UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL", Map.empty)
+        }
+        val rel = transformRelation(relation)
         val target = getDataFrameWithoutExecuting(rel)
         if (request.getPersist.hasStorageLevel) {
           target.persist(
