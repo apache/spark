@@ -1256,6 +1256,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         catalogTable.identifier.unquotedString
       case r: NamedRelation =>
         r.name
+      case Project(_, child) =>
+        extractTableNameForError(child)
       case _ =>
         "unknown"
     }

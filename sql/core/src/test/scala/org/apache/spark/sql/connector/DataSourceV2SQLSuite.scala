@@ -3175,6 +3175,28 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62892: UPDATE and MERGE INTO TABLE: v1 table with a CHAR column") {
+    withTable("tbl") {
+      sql("CREATE TABLE tbl (id bigint, c char(3)) USING parquet")
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql("UPDATE tbl SET id = 1")
+        },
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`tbl`",
+          "operation" -> "UPDATE TABLE"))
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql("MERGE INTO tbl USING source ON tbl.id = source.id WHEN MATCHED THEN DELETE")
+        },
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`tbl`",
+          "operation" -> "MERGE INTO TABLE"))
+    }
+  }
+
   test("rename table by ALTER VIEW") {
     withTable("testcat.ns1.new") {
       sql("CREATE TABLE testcat.ns1.ns2.old USING foo AS SELECT id, data FROM source")
