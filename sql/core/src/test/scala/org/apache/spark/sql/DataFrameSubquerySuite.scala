@@ -18,6 +18,8 @@
 package org.apache.spark.sql
 
 import org.apache.spark.SparkRuntimeException
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Exists, SubExprUtils}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -208,6 +210,49 @@ class DataFrameSubquerySuite extends SharedSparkSession {
         sql("select * from l where exists (select * from r where l.a = r.c) and l.a <= 2")
       )
     }
+  }
+
+  test("EXISTS predicate subquery over a select of an aggregation") {
+    // The outer reference `dept.outer() * 10` equals the expression that the aggregation computes
+    // as k, which the select passes through, but stays as written, because the select also passes
+    // through dept, so column pruning can drop k for the final select, which does not select it.
+    val data = Seq((1, 10), (1, 20), (2, 30), (3, 40)).toDF("dept", "v")
+    val s = Seq(10, 20).toDF("x")
+    def query(r: Column, columns: Column*): DataFrame =
+      data.groupBy($"dept").agg(($"dept" * 10).as("k"), count("*").as("cnt"))
+        .select($"dept", $"k", r.as("r"))
+        .where(s.where($"x" === $"dept".outer() * 10).exists())
+        .select(columns: _*)
+    def checkOuterAttrs(df: DataFrame): Unit = {
+      val exists = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+      assert(exists.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("dept"))
+      assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
+    }
+    // The final select reads the nondeterministic column, which keeps the filter above the
+    // select, so the decorrelated join is above the aggregation.
+    val nondeterministic = query($"cnt" * rand(), $"dept", $"r" >= 0)
+    checkAnswer(nondeterministic, Row(1, true) :: Row(2, true) :: Nil)
+    checkOuterAttrs(nondeterministic)
+    val join = nondeterministic.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+    assert(join.left.exists(_.isInstanceOf[Aggregate]))
+    val df = query($"cnt" > 1, $"dept")
+    checkAnswer(df, Row(1) :: Row(2) :: Nil)
+    checkOuterAttrs(df)
+  }
+
+  test("EXISTS predicate subquery over a select of an aggregation that carries an outer " +
+    "aggregate") {
+    // count(*) without outer columns is an aggregate of the subquery, which its condition cannot
+    // hold, even though the select carries the same expression from the aggregation as ck.
+    val data = Seq((1, 10), (1, 20), (2, 30), (3, 40)).toDF("dept", "v")
+    val s = Seq(3).toDF("x")
+    val e = intercept[AnalysisException] {
+      data.groupBy($"dept").agg((count("*") + $"dept").as("ck"))
+        .select($"dept", $"ck")
+        .where(s.where($"x" < count("*") + $"dept".outer()).exists())
+    }
+    assert(e.getCondition === "INVALID_WHERE_CONDITION")
+    assert(e.getMessageParameters.get("expressionList") === "count(1)")
   }
 
   test("SPARK-15677: Queries against local relations with scalar subquery in Select list") {

@@ -21,9 +21,9 @@ import org.scalactic.source.Position
 import org.scalatest.Tag
 
 import org.apache.spark.SparkRuntimeException
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, ExpressionSet}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Exists, ExpressionSet, SubExprUtils}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, Project}
 import org.apache.spark.sql.catalyst.trees.TreePattern.OUTER_REFERENCE
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.internal.SQLConf
@@ -732,6 +732,180 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       sql(s"SELECT avg(bonus) AS a, a FROM $testTable GROUP BY dept HAVING a > 1200"),
       Row(1250, 1250) :: Nil
     )
+  }
+
+  test("Outer aggregates in a HAVING subquery with lateral column aliases") {
+    // The lateral alias resolution rewrites the Aggregate under a resolved HAVING Filter into
+    // Projects over the Aggregate. An aggregate of the outer query in a correlated subquery of the
+    // HAVING condition must still be resolved, so that every query returns the result of the same
+    // query with its lateral aliases written out.
+    val t = "VALUES (1100), (1250) AS t(th)"
+    Seq(
+      // (SELECT list, the SELECT list with its lateral aliases written out, HAVING, result)
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
+        Row(1, 2, true) :: Row(6, 1, false) :: Nil),
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"NOT EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
+        Row(2, 2, true) :: Nil),
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"(SELECT count(*) FROM $t WHERE t.th >= min($testTable.bonus)) = 1",
+        Row(2, 2, true) :: Row(6, 1, false) :: Nil),
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"max(bonus) + 50 IN (SELECT th FROM $t WHERE t.th > min($testTable.bonus))",
+        Row(1, 2, true) :: Row(6, 1, false) :: Nil),
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"EXISTS (SELECT 1 FROM $t " +
+          s"WHERE t.th BETWEEN min($testTable.bonus) AND max($testTable.bonus))",
+        Row(1, 2, true) :: Row(2, 2, true) :: Nil),
+      // The aggregate of the subquery is also aliased and referenced in the SELECT list.
+      ("dept, max(bonus) AS mb, mb + 100 AS mb100",
+        "dept, max(bonus) AS mb, max(bonus) + 100 AS mb100",
+        s"EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
+        Row(1, 1200, 1300) :: Row(6, 1200, 1300) :: Nil),
+      // Chained lateral aliases.
+      ("dept, count(*) AS cnt, cnt + 1 AS c1, c1 > 2 AS big",
+        "dept, count(*) AS cnt, count(*) + 1 AS c1, count(*) + 1 > 2 AS big",
+        s"EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
+        Row(1, 2, 3, true) :: Row(6, 1, 2, false) :: Nil),
+      // A lateral alias that renames a lateral alias computed by the Project below it.
+      ("dept, count(*) AS cnt, cnt + 1 AS c1, c1 AS c2",
+        "dept, count(*) AS cnt, count(*) + 1 AS c1, count(*) + 1 AS c2",
+        s"EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
+        Row(1, 2, 3, 3) :: Row(6, 1, 2, 2) :: Nil),
+      // The subquery also references a grouping column, which the SELECT list renames.
+      ("dept AS d, count(*) AS cnt, cnt > 1 AS multi",
+        "dept AS d, count(*) AS cnt, count(*) > 1 AS multi",
+        s"EXISTS (SELECT 1 FROM $t " +
+          s"WHERE t.th > max($testTable.bonus) AND $testTable.dept < 6)",
+        Row(1, 2, true) :: Nil),
+      // The outer aggregate reads only a grouping column, which the SELECT list outputs.
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"EXISTS (SELECT 1 FROM VALUES (1), (6) AS s(x) WHERE s.x > max($testTable.dept))",
+        Row(1, 2, true) :: Row(2, 2, true) :: Nil)
+    ).foreach { case (selectList, inlineSelectList, having, expected) =>
+      def query(list: String): String =
+        s"SELECT $list FROM $testTable GROUP BY dept HAVING $having"
+      checkAnswer(sql(query(inlineSelectList)), expected)
+      // The single-pass analyzer does not resolve the queries with lateral column aliases yet.
+      withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        checkAnswer(sql(query(selectList)), expected)
+      }
+    }
+  }
+
+  test("Outer aggregates in a HAVING subquery with lateral column aliases - unaffected queries") {
+    // A HAVING subquery that references a grouping column, not an aggregate, of the outer query.
+    checkAnswer(
+      sql(s"SELECT dept, count(*) AS cnt, cnt > 1 AS multi FROM $testTable GROUP BY dept " +
+        s"HAVING EXISTS (SELECT 1 FROM VALUES (1), (6) AS s(d) WHERE s.d = $testTable.dept)"),
+      Row(1, 2, true) :: Row(6, 1, false) :: Nil)
+    // An uncorrelated HAVING subquery compared with a lateral alias that renames a lateral alias
+    // computed by the Project below it.
+    checkAnswer(
+      sql(s"SELECT dept, count(*) AS cnt, cnt + 1 AS c1, c1 AS c2 FROM $testTable GROUP BY dept " +
+        "HAVING c2 > (SELECT 2)"),
+      Row(1, 2, 3, 3) :: Row(2, 2, 3, 3) :: Nil)
+    // A WHERE subquery over the result of an aggregation with lateral column aliases.
+    checkAnswer(
+      sql(s"SELECT * FROM (SELECT dept, count(*) AS cnt, cnt > 1 AS multi FROM $testTable " +
+        "GROUP BY dept) agg WHERE EXISTS (SELECT 1 FROM VALUES (2) AS s(c) WHERE s.c = agg.cnt)"),
+      Row(1, 2, true) :: Row(2, 2, true) :: Nil)
+    // An outer aggregate in a WHERE subquery of a query without aggregation is still invalid.
+    val e = intercept[AnalysisException] {
+      sql(s"SELECT dept, bonus AS b, b + 1 FROM $testTable " +
+        s"WHERE EXISTS (SELECT 1 FROM VALUES (1100) AS t(th) WHERE t.th > max($testTable.bonus))")
+    }
+    assert(e.getCondition == "INVALID_WHERE_CONDITION")
+  }
+
+  test("Outer reference to a grouping expression in a HAVING subquery with lateral column " +
+    "aliases") {
+    // The outer reference `employee.dept * 10` equals the grouping expression that d10 carries
+    // above the Aggregate. d10 is an ordinary alias, which the lateral column alias rewrite places
+    // in a Project above the Aggregate because r references the lateral alias cnt. The reference
+    // stays as written, because the Project directly under the HAVING Filter also outputs dept,
+    // so column pruning can drop d10 when an enclosing query does not select it.
+    val exists =
+      s"EXISTS (SELECT 1 FROM VALUES (10), (20) AS s(x) WHERE s.x = $testTable.dept * 10)"
+    def outerAttrNames(df: DataFrame): Seq[String] = {
+      val subquery = df.queryExecution.analyzed.collect {
+        case f: Filter => f.condition.collect { case e: Exists => e }
+      }.flatten.head
+      assert(subquery.outerAttrs === SubExprUtils.getOuterReferences(subquery.plan))
+      subquery.outerAttrs.map(_.asInstanceOf[Attribute].name)
+    }
+    // The decorrelated join of the subquery in the optimized plan of `df`.
+    def join(df: DataFrame): Join =
+      df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+    // The columns of its left input that the condition of the decorrelated join reads.
+    def joinInputs(df: DataFrame): Seq[String] = {
+      val j = join(df)
+      j.condition.get.references.filter(j.left.outputSet.contains).map(_.name).toSeq
+    }
+    def query(select: String, item: String): String =
+      s"SELECT $select FROM (SELECT dept, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
+        s"FROM $testTable GROUP BY dept, dept * 10 HAVING $exists)"
+    // The enclosing query reads the nondeterministic item, which keeps the HAVING Filter above
+    // the Project that defines it, so the decorrelated join is above the Aggregate.
+    val nondeterministic = sql(query("dept, r >= 0", "cnt * rand()"))
+    checkAnswer(nondeterministic, Row(1, true) :: Row(2, true) :: Nil)
+    assert(outerAttrNames(nondeterministic) === Seq("dept"))
+    assert(join(nondeterministic).left.exists(_.isInstanceOf[Aggregate]))
+    val df = sql(query("dept", "cnt > 1"))
+    checkAnswer(df, Row(1) :: Row(2) :: Nil)
+    assert(outerAttrNames(df) === Seq("dept"))
+    // The condition over cnt keeps the HAVING Filter above the Aggregate, so the decorrelated
+    // join computes `dept * 10` from dept instead of reading d10.
+    val dfOverCnt = sql(s"SELECT dept, cnt FROM (SELECT dept, dept * 10 AS d10, " +
+      s"count(*) AS cnt, cnt > 1 AS multi FROM $testTable GROUP BY dept, dept * 10 " +
+      s"HAVING cnt > 100 OR $exists)")
+    checkAnswer(dfOverCnt, Row(1, 2) :: Row(2, 2) :: Nil)
+    assert(outerAttrNames(dfOverCnt) === Seq("dept"))
+    assert(joinInputs(dfOverCnt) === Seq("dept"))
+    // The reference also stays as written in a subquery that holds an aggregate, here in a nested
+    // scalar subquery, which the rule does not skip.
+    val nested = sql(s"SELECT dept, dept * 10 AS d10, count(*) AS cnt, cnt > 1 AS multi " +
+      s"FROM $testTable GROUP BY dept, dept * 10 HAVING EXISTS (SELECT 1 FROM " +
+      s"VALUES (10, 1), (20, 2) AS s(x, y) WHERE s.x = $testTable.dept * 10 AND " +
+      "s.y < (SELECT max(u.z) FROM VALUES (5) AS u(z)))")
+    checkAnswer(nested, Row(1, 10, 2, true) :: Row(2, 20, 2, true) :: Nil)
+    assert(outerAttrNames(nested) === Seq("dept"))
+    // A grouping expression over a column that the Projects do not carry, as with GROUP BY
+    // dept * 10 alone, is pointed at the output that carries it, d10. The single-pass analyzer
+    // does not resolve this form.
+    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      val overUncarried = sql(s"SELECT cnt FROM (SELECT dept * 10 AS d10, count(*) AS cnt, " +
+        s"cnt > 1 AS multi FROM $testTable GROUP BY dept * 10 HAVING cnt > 100 OR $exists)")
+      checkAnswer(overUncarried, Row(2) :: Row(2) :: Nil)
+      assert(outerAttrNames(overUncarried) === Seq("d10"))
+    }
+    // When the SELECT list renames dept, the Project directly under the HAVING Filter does not
+    // output dept, so the reference to dept is pointed at the renamed column d, which the subquery
+    // then records as an outer attribute, and the decorrelated join still computes `dept * 10`
+    // instead of reading d10. The single-pass analyzer does not resolve the renamed form yet.
+    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      def renamed(select: String, item: String, having: String): String =
+        s"SELECT $select FROM (SELECT dept AS d, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
+          s"FROM $testTable GROUP BY dept, dept * 10 HAVING $having)"
+      val renamedNondeterministic = sql(renamed("d, r >= 0", "cnt * rand()", exists))
+      checkAnswer(renamedNondeterministic, Row(1, true) :: Row(2, true) :: Nil)
+      assert(outerAttrNames(renamedNondeterministic) === Seq("d"))
+      assert(join(renamedNondeterministic).left.exists(_.isInstanceOf[Aggregate]))
+      val renamedDf = sql(renamed("d", "cnt > 1", exists))
+      checkAnswer(renamedDf, Row(1) :: Row(2) :: Nil)
+      assert(outerAttrNames(renamedDf) === Seq("d"))
+      val renamedOverCnt = sql(renamed("d", "cnt > 1", s"cnt > 100 OR $exists"))
+      checkAnswer(renamedOverCnt, Row(1) :: Row(2) :: Nil)
+      assert(outerAttrNames(renamedOverCnt) === Seq("d"))
+      assert(joinInputs(renamedOverCnt) === Seq("dept"))
+    }
   }
 
   test("Lateral alias chaining") {
