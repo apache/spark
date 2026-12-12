@@ -1052,7 +1052,8 @@ object SQLConf {
         "Each such task would read the creation side again. Partially clustered distribution " +
         "keeps the per-partition bloom filter. To check the tasks, Spark plans the query once " +
         "more. Adaptive query execution does that again on each re-planning. Each bloom filter " +
-        "is sized for an even share of the creation side over its partition keys. A " +
+        "is sized for an even share of the creation side over its partition keys, unless it " +
+        "folds (spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled). A " +
         "per-partition bloom filter is also dropped when that share is over " +
         "spark.sql.optimizer.runtime.bloomFilter.perPartition.creationSideThreshold. " +
         "The read of a DELETE, UPDATE or MERGE that rewrites whole groups of rows, such as " +
@@ -1108,7 +1109,9 @@ object SQLConf {
       .doc("The max allowed number of expected items for the runtime bloom filter. It does not " +
         "cap a bloom filter with spark.sql.optimizer.runtime.bloomFilter.fpp or " +
         "spark.sql.optimizer.runtime.bloomFilter.perPartition.fpp when the number of bits for " +
-        "that probability is within spark.sql.optimizer.runtime.bloomFilter.maxNumBits.")
+        "that probability is within spark.sql.optimizer.runtime.bloomFilter.maxNumBits. It does " +
+        "not cap a per-partition bloom filter that folds either " +
+        "(spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled).")
       .version("3.3.0")
       .longConf
       .checkValue(_ > 0, "The max number of expected items must be positive.")
@@ -1182,7 +1185,8 @@ object SQLConf {
     buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.expectedNumItems")
       .doc("The expected number of items of a creation side with no row count, for each " +
         s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key} it spans. Its " +
-        "per-partition bloom filters share them evenly.")
+        "per-partition bloom filters share them evenly, unless they fold " +
+        "(spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled).")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS)
@@ -1192,7 +1196,10 @@ object SQLConf {
       .doc("The expected false positive probability of each per-partition bloom filter. When " +
         s"not set, it takes the value of ${RUNTIME_BLOOM_FILTER_FPP.key}. With either set, each " +
         "per-partition bloom filter gets the number of bits its share of the expected items " +
-        s"needs for that probability, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}.")
+        s"needs for that probability, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}. With " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled and version 3 bloom " +
+        "filters, each instead starts with the bits of all the expected items, then folds to " +
+        "this probability once it holds the items of its partition key.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_FPP)
@@ -1206,6 +1213,27 @@ object SQLConf {
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_NUM_BITS)
+
+  val RUNTIME_BLOOM_FILTER_PER_PARTITION_FOLD_ENABLED =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled")
+      .doc("When true, a per-partition bloom filter with an expected false positive probability " +
+        s"(${RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key}) starts with the bits that all the " +
+        "expected items of the creation side need for it. They are rounded up to a power of 2 " +
+        s"of 64-bit words, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key} rounded down to one, " +
+        "and 2^33 bits at most. It gets about the number of hash functions that probability " +
+        "needs. When an even share of the expected items overfills those bits, it gets the hash " +
+        "functions of that share instead. Its expected number of items, which sets those hash " +
+        s"functions, is not capped by ${RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key}. Once it holds " +
+        "all the items of its partition key, the aggregate folds it into the smallest filter " +
+        "that keeps that probability. So a partition key with more items than its share of the " +
+        "creation side still gets that probability, as long as its items fit in those bits. " +
+        "While the aggregate builds the bloom filters, it holds that many bits for each " +
+        "partition key. It does nothing with version 2 bloom filters " +
+        s"(${LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key}).")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   val RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED =
     buildConf("spark.sql.optimizer.runtime.rowLevelOperationGroupFilter.enabled")
@@ -3184,9 +3212,15 @@ object SQLConf {
         "the case where the operation's keys are a subset of the partition keys of the source " +
         "tables. At planning time, Spark will group the partitions by only those keys that are " +
         "in the operation's keys. That is currently enabled only if " +
-        s"${REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key} is false. This config also gates " +
-        "grouping a partitioning whose keys collapsed, that is, where a projection or a " +
-        "reduction mapped keys that were distinct in the source onto the same key, so that " +
+        s"${REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key} is false. The two sides of a join " +
+        "can also be paired on the partition keys they share, with one side's keys reordered or " +
+        "positions the other side does not have dropped, even where the operation's keys " +
+        "include every partition column; the operation then runs on the partitions of the kept " +
+        "layout, which can be fewer than a shuffle would give. A position that is the only " +
+        "coverage of an operation key is dropped only if " +
+        s"${V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key} is false. This config " +
+        "also gates grouping a partitioning whose keys collapsed, that is, where a projection " +
+        "or a reduction mapped keys that were distinct in the source onto the same key, so that " +
         "grouping them would produce a partition larger than any the source declared. That " +
         s"applies regardless of ${REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key}. It does not " +
         "apply to duplicate keys the source itself reported, which are grouped without this config."
@@ -3290,8 +3324,8 @@ object SQLConf {
       .doc("When true, decide whether to do bucketed scan on input tables based on query plan " +
         "automatically. Do not use bucketed scan if 1. query does not have operators to utilize " +
         "bucketing (e.g. join, group-by, etc), or 2. there's an exchange operator between these " +
-        s"operators and table scan. Note when '${BUCKETING_ENABLED.key}' is set to " +
-        "false, this configuration does not take any effect.")
+        s"operators and table scan. Note this takes effect only where a scan is bucketed, which " +
+        s"requires '${BUCKETING_ENABLED.key}' to be true when the query is planned.")
       .version("3.1.0")
       .booleanConf
       .createWithDefault(true)
@@ -4857,7 +4891,9 @@ object SQLConf {
         "be modified after running. Version 3 uses a single state store with virtual column " +
         "families instead of four stores and is only supported with RocksDB. Version 4 optimizes " +
         "watermark-based eviction, also using a single state store with virtual " +
-        "column families and only supported with RocksDB. NOTE: version 1 is DEPRECATED and " +
+        "column families and only supported with RocksDB. With version 4, an input that the join " +
+        "evicts by a TIMESTAMP column other than its event time scans its index from the " +
+        "beginning in every micro-batch. NOTE: version 1 is DEPRECATED and " +
         "should not be explicitly set by users.")
       .version("3.0.0")
       .intConf
@@ -4933,6 +4969,44 @@ object SQLConf {
       .version("3.1.0")
       .booleanConf
       .createWithDefault(true)
+
+  val STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN =
+    buildConf("spark.sql.streaming.join.legacy.allowLateRowDropAfterJoin")
+      .internal()
+      .doc("When true, a streaming query in which an operator that drops late rows follows a " +
+        "stream-stream join, and the operator's event time can come from an input of the join " +
+        "that has a watermark but no state cutoff on that event time, only logs a warning " +
+        "instead of failing. Such an input is never evicted: the join keys have no watermark, " +
+        "and either no range condition bounds it by the other input's watermark or its event " +
+        "time is only inside a struct, array or map column. Such a query can drop joined rows " +
+        "as late. Whatever this conf's value, an input evicted by a watermarked join key is " +
+        "not checked: when that key is the input's event-time column plus one constant that " +
+        "moves it forward, the join's output watermark accounts for the shift, and other keys " +
+        "are not checked yet. For a checkpoint that keeps the join reporting the watermark " +
+        "itself for such a key, the check logs a warning that says to start the query from a " +
+        "new checkpoint location. The checkpoint " +
+        "records the session value, false by default, and pins it across restarts. A checkpoint " +
+        "written before this conf existed restores true, so that a query restarted from it " +
+        "keeps running.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME =
+    buildConf("spark.sql.streaming.join.legacy.evictByEventTime")
+      .internal()
+      .doc("When true, a stream-stream join evicts the state of an input with its own watermark " +
+        "by its event time, with the cutoff of another TIMESTAMP column that the join condition " +
+        "bounds, as Spark 4.4 and earlier do. This can emit outer join rows too early and lose " +
+        "matches. A new checkpoint records false. A checkpoint written before this conf existed " +
+        "restores true, so that a query restarted from it keeps the eviction of its earlier " +
+        "version in every micro-batch, including one that it runs again after a failure, until " +
+        "the query starts from a new checkpoint.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   val STATEFUL_OPERATOR_ALLOW_MULTIPLE =
     buildConf("spark.sql.streaming.statefulOperator.allowMultiple")
@@ -8331,6 +8405,24 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_CTE_SUBSTITUTE_DML_TARGET =
+    buildConf("spark.sql.legacy.cteSubstituteDmlTarget")
+      .internal()
+      .doc("When true, the unqualified target of a DELETE, UPDATE or MERGE statement resolves " +
+        "to a CTE of the same name in scope, as in Spark 4.3. A CTE whose body is a bare table " +
+        "reference, such as `WITH t AS (TABLE other)`, then makes the statement modify the " +
+        "table that the CTE reads instead of the table that the statement names, and Spark " +
+        "loads that table as a read, without the write privileges of the statement. With any " +
+        "other CTE body, UPDATE and MERGE fail. So does DELETE, unless the CTE body reduces to " +
+        "a plain scan of a table that supports deletes by filter or truncation, such as " +
+        "`SELECT * FROM other`: DELETE then deletes from or truncates that table using only its " +
+        "own condition. When false, the target of these statements is never resolved against a " +
+        "CTE, as the target of INSERT already is.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_TIME_PARSER_POLICY = buildConf(SqlApiConfHelper.LEGACY_TIME_PARSER_POLICY_KEY)
     .internal()
     .doc("When LEGACY, java.text.SimpleDateFormat is used for formatting and parsing " +
@@ -9228,38 +9320,10 @@ object SQLConf {
   val CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED =
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
-      .doc("When true, a scan normalizes the CHAR and VARCHAR values it returns, instead of " +
-        "a projection above the scan. This applies to V1 file source scans and scans of legacy " +
-        "sources (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). A Hive scan can " +
-        "also normalize a direct read of table columns, including partition columns, when no " +
-        "column is selected twice. An optional filter runs before normalization. It may use " +
-        "literals and scalar columns that the read mode does not normalize, with comparisons, " +
-        "IS NULL, IS NOT NULL, AND, OR or NOT that cannot raise an error. This requires an " +
-        "empty spark.sql.optimizer.excludedRules, no optimizer, planner, columnar or adaptive " +
-        "query execution extensions, and no spark.experimental extra optimizations or " +
-        "strategies. Other Hive queries keep the projection during optimization and execution " +
-        "to preserve when checks run. Other relations keep the projection. Before Spark " +
-        "filters a row returned by a normalizing legacy " +
-        "source scan, the scan copies all its output columns (all table columns for TableScan) " +
-        "and normalizes the CHAR/VARCHAR columns the query reads. Even on a row the filter " +
-        "rejects, a standard length check can raise EXCEED_LIMIT_LENGTH or padding map keys " +
-        "can raise DUPLICATED_MAP_KEY. The built-in Parquet and ORC scans can return batches " +
-        "when only top-level values need normalization. " +
-        "Batch values are normalized on access. Under standard semantics, " +
-        "an overlength value in a row rejected by a filter on another column may go unread. " +
-        "Whether it raises a length error depends on the physical plan, including whole-stage " +
-        "code generation. A batch scan can offer storage filters on columns it does not " +
-        "normalize. The scan returns rows when it normalizes nested values, or, under standard " +
-        "semantics, when it must evaluate filters before the length checks or whole-stage code " +
-        "generation is not planned for the filter above it, for example when whole-stage code " +
-        "generation is off or the filter holds an expression without code generation. In a row " +
-        "that the filter above a batch scan rejects, the scan normalizes only the values the " +
-        "filter reads: a compiled filter reads batch values on demand, and a filter that " +
-        "whole-stage code generation is not planned for reads each batch row before the row is " +
-        "copied. If a stage falls back at run time because its code fails to compile or exceeds " +
-        "spark.sql.codegen.hugeMethodLimit, the scan still returns batches. The filter reads " +
-        "each batch row before it is copied. The file-source metadata-only optimization does " +
-        "not answer from a normalized partition column.")
+      .doc("When true, eligible V1, Hive and Data Source V2 batch scans pad CHAR values or " +
+        "check CHAR/VARCHAR lengths as they read. Other reads keep the projection above the " +
+        "scan. For V1 sources, whether an invalid value on a filtered-out row raises an error " +
+        "depends on when the reader accesses it.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

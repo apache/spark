@@ -96,6 +96,7 @@ jobs:
           pandas=`./dev/is-changed.py -m $pyspark_pandas_modules`
           pyspark_periodic=`./dev/is-changed.py -m pyspark-periodic`
           pyspark_connect_old_client="$pyspark"
+          lint_workflows=`./dev/is-changed.py -m lint-workflows`
           if [[ "${{ github.repository }}" != 'apache/spark' ]]; then
             yarn=`./dev/is-changed.py -m yarn`
             kubernetes=`./dev/is-changed.py -m kubernetes`
@@ -170,6 +171,7 @@ jobs:
               \"tpcds-1g\": \"$tpcds\",
               \"docker-integration-tests\": \"$docker\",
               \"lint\" : \"true\",
+              \"lint-workflows\" : \"$lint_workflows\",
               \"java17\" : \"$java17\",
               \"java25\" : \"$java25\",
               \"docs\" : \"$docs\",
@@ -1078,6 +1080,12 @@ jobs:
         SKIP_SCALA_BUILD: true
         SKIP_MIMA: true
       run: ./dev/run-tests --modules lint-r
+    - name: Workflow linter
+      if: fromJson(needs.precondition.outputs.required).lint-workflows != 'false'
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules lint-workflows
 
   java17:
     needs: [precondition]

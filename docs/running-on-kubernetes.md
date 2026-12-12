@@ -724,6 +724,80 @@ spark.executorEnv.SPARK_EXECUTOR_ATTRIBUTE_YOUR_VAR='$(EXISTING_EXECUTOR_ENV_VAR
 {% raw %}spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}&your_var={{YOUR_VAR}}'{% endraw %}
 ```
 
+Kubernetes replaces `$(EXISTING_EXECUTOR_ENV_VAR)` only with a variable defined earlier in the executor container,
+and keeps the reference as it is otherwise. So, the reference works with the following variables.
+
+* The `env` and `envFrom` variables of the executor container in the [pod template](#pod-template)
+* `SPARK_USER`, `SPARK_DRIVER_URL`, `SPARK_EXECUTOR_CORES`, `SPARK_EXECUTOR_MEMORY`, `SPARK_APPLICATION_ID`,
+  `SPARK_CONF_DIR`, `SPARK_EXECUTOR_ID`, `SPARK_RESOURCE_PROFILE_ID`, `SPARK_EXECUTOR_ATTRIBUTE_APP_ID`,
+  and `SPARK_EXECUTOR_ATTRIBUTE_EXECUTOR_ID`
+* The other `spark.executorEnv.[EnvironmentVariableName]` variables without `$(` in their values,
+  because Spark adds them before the ones with `$(`
+
+It does not work with `SPARK_EXECUTOR_POD_IP` and `SPARK_EXECUTOR_POD_NAME` because Spark adds them later.
+Instead, define a variable with `valueFrom.fieldRef` in the pod template, for example, `fieldPath: metadata.name`
+for the pod name.
+
+{% raw %}
+The driver log link works the same way with `spark.ui.custom.driver.log.url`. For example,
+
+```
+spark.ui.custom.driver.log.url='https://log-server/log?appId={{APP_ID}}&execId=driver'
+```
+
+Each driver environment variable `SPARK_DRIVER_ATTRIBUTE_<NAME>` provides the attribute for the pattern `{{<NAME>}}`, with `<NAME>` in upper case, for example
+
+```
+spark.kubernetes.driverEnv.SPARK_DRIVER_ATTRIBUTE_YOUR_VAR='$(EXISTING_DRIVER_ENV_VAR)'
+spark.ui.custom.driver.log.url='https://log-server/log?appId={{APP_ID}}&execId=driver&your_var={{YOUR_VAR}}'
+```
+
+Notes on the driver log URL:
+
+- `SPARK_DRIVER_ATTRIBUTE_<NAME>` takes precedence over the built-in attribute of the same name. The `{{FILE_NAME}}`
+  pattern is the exception: it is set via `SPARK_DRIVER_ATTRIBUTE_LOG_FILES` (see the table below).
+- Kubernetes expands a `$(VAR)` reference only if `VAR` is defined earlier in the container's env list, for example
+  via a pod template or another `spark.kubernetes.driverEnv.[EnvironmentVariableName]` variable without `$(` in its
+  value. Otherwise, Kubernetes leaves the reference as is, which gives a broken link.
+- In client mode, `spark.kubernetes.driverEnv.*` has no effect; set `SPARK_DRIVER_ATTRIBUTE_<NAME>` in the
+  environment of the driver process instead.
+- In client mode, the driver may run outside any pod. Then `{{KUBERNETES_NAMESPACE}}` is the namespace of the
+  executors, and a URL template without `{{KUBERNETES_POD_NAME}}` also gives a link to such drivers. Include
+  `{{KUBERNETES_POD_NAME}}` to link only drivers that set `spark.kubernetes.driver.pod.name`: Spark sets it in cluster
+  mode, and a client-mode driver in a pod should set it (see
+  [Client Mode Executor Pod Garbage Collection](#client-mode-executor-pod-garbage-collection)).
+- Driver-pod-only mode (`spark.kubernetes.driver.master` set to a local master) does not support this configuration.
+- In the History Server, `spark.history.custom.driver.log.url`, and then `spark.history.custom.executor.log.url`, also
+  apply to the driver row (see [Monitoring](monitoring.html)). They replace the recorded driver log URL if the recorded
+  driver attributes fill all patterns of their URL template.
+- Neither the URL template nor `SPARK_DRIVER_ATTRIBUTE_*` values may contain secrets: when this configuration is
+  set, the log URLs and the driver attributes are written to the event log and can be read through the REST API.
+{% endraw %}
+
+#### Available patterns for custom driver log URL
+
+<table>
+    <thead><tr><th>Pattern</th><th>Meaning</th></tr></thead>
+    <tr>
+      <td>&#123;&#123;APP_ID&#125;&#125;</td>
+      <td>The Spark application ID.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;KUBERNETES_NAMESPACE&#125;&#125;</td>
+      <td>The value of <code>spark.kubernetes.namespace</code>, which is <code>default</code> if not set.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;KUBERNETES_POD_NAME&#125;&#125;</td>
+      <td>The value of <code>spark.kubernetes.driver.pod.name</code>, which Spark sets in cluster mode. In client mode, only available if <code>spark.kubernetes.driver.pod.name</code> is set.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;FILE_NAME&#125;&#125;</td>
+      <td>The name of the driver log, which is <code>log</code> by default. Set <code>SPARK_DRIVER_ATTRIBUTE_LOG_FILES</code> to a comma-separated list of names without spaces, for example <code>stdout,stderr</code>, to get one link per name.</td>
+    </tr>
+</table>
+
+If the URL template uses a pattern that has no attribute, no custom driver log URL is shown.
+
 ### Accessing Driver UI
 
 The UI associated with any application can be accessed locally using
@@ -1424,6 +1498,10 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     Add the environment variable specified by <code>EnvironmentVariableName</code> to
     the Driver process. The user can specify multiple of these to set multiple environment variables.
+    A <code>$(VAR)</code> reference in the value works with the <code>env</code> and <code>envFrom</code>
+    variables of the driver container in the pod template, <code>SPARK_USER</code>, <code>SPARK_APPLICATION_ID</code>,
+    and the other <code>spark.kubernetes.driverEnv.[EnvironmentVariableName]</code> variables without
+    <code>$(</code> in their values.
   </td>
   <td>2.3.0</td>
 </tr>
