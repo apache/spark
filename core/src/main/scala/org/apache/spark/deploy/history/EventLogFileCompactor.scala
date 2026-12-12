@@ -23,6 +23,7 @@ import java.nio.charset.CharacterCodingException
 import java.util.ServiceLoader
 
 import scala.jdk.CollectionConverters._
+import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
@@ -32,7 +33,7 @@ import org.apache.spark.deploy.history.EventFilter.FilterStatistics
 import org.apache.spark.internal.{Logging, MDC}
 import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.config.History
-import org.apache.spark.scheduler.ReplayListenerBus
+import org.apache.spark.scheduler.{ReplayListenerBus, SparkListenerEvent, SparkListenerInterface}
 import org.apache.spark.util.Utils
 
 /**
@@ -72,6 +73,11 @@ class EventLogFileCompactor(
    * - score is lower than the threshold of compaction (meaning compaction won't help much)
    * - replay does not fully read the files to compact (e.g. some lines exceed the event log
    *   line-length limit), so the filters cannot know whether the events are still needed
+   * - an event filter builder fails to process an event, so its filter cannot know whether the
+   *   events are still needed
+   *
+   * This method throws InterruptedException if the replay bus removes an event filter builder
+   * because the thread is interrupted.
    *
    * If this method returns the compaction result as SUCCESS, caller needs to re-read the list
    * of event log files, as new compact file is available as well as old event log files are
@@ -122,16 +128,19 @@ class EventLogFileCompactor(
    * Loads all available EventFilterBuilders in classloader via ServiceLoader, and initializes
    * them via replaying events in given files.
    *
-   * Returns None if replay does not fully read the given files: a line over the line-length
-   * limit is skipped, or replay stops in the middle of a file on an error. The builders have not
+   * Returns None if the builders do not see every event in the given files: a line over the
+   * line-length limit is skipped, replay stops in the middle of a file on an error, or a builder
+   * fails to process an event, which the bus only logs before going on. The builders have not
    * seen the missed events (e.g. the start of a live job), so filters created from them could
    * reject events that are still needed, and those events would be lost once the original files
    * are removed.
+   *
+   * Throws InterruptedException if the bus removes a builder because the thread is interrupted.
    */
   private def initializeBuilders(
       fs: FileSystem,
       files: Seq[Path]): Option[Seq[EventFilterBuilder]] = {
-    val bus = new ReplayListenerBus(ReplayListenerBus.maxLineLength(sparkConf))
+    val bus = new CompactionReplayListenerBus(ReplayListenerBus.maxLineLength(sparkConf))
 
     val builders = ServiceLoader.load(classOf[EventFilterBuilder],
       Utils.getContextOrSparkClassLoader).asScala.toSeq
@@ -149,7 +158,9 @@ class EventLogFileCompactor(
             throw e
         }
       }
-      if (bus.numSkippedLines > 0) {
+      if (bus.listenerInterrupted) {
+        throw new InterruptedException(s"Interrupted while replaying ${log.getName}")
+      } else if (bus.numSkippedLines > 0) {
         logWarning(log"Skipping compaction of event log files in " +
           log"${MDC(LogKeys.PATH, log.getParent)}: ${MDC(LogKeys.FILE_NAME, log.getName)} has " +
           log"lines longer than ${MDC(LogKeys.CONFIG, History.EVENT_LOG_MAX_LINE_LENGTH.key)} " +
@@ -162,6 +173,11 @@ class EventLogFileCompactor(
           log"${MDC(LogKeys.PATH, log.getParent)}: failed to replay " +
           log"${MDC(LogKeys.FILE_NAME, log.getName)} entirely. Compaction of this application " +
           log"stays skipped.")
+        false
+      } else if (bus.listenerFailed) {
+        logWarning(log"Skipping compaction of event log files in " +
+          log"${MDC(LogKeys.PATH, log.getParent)}: an event filter builder failed while " +
+          log"replaying ${MDC(LogKeys.FILE_NAME, log.getName)}.")
         false
       } else {
         true
@@ -270,4 +286,37 @@ private class CompactedEventLogFileWriter(
   extends SingleEventLogFileWriter(appId, appAttemptId, logBaseDir, sparkConf, hadoopConf) {
 
   override val logPath: String = originalFilePath.toUri.toString + EventLogFileWriter.COMPACTED
+}
+
+/**
+ * A [[ReplayListenerBus]] which records whether a listener failed to process an event, or was
+ * removed from the bus on an interrupt. The bus only logs these errors and goes on, so replay
+ * still succeeds although the listener has missed events.
+ */
+private class CompactionReplayListenerBus(maxLineLength: Int)
+  extends ReplayListenerBus(maxLineLength) {
+
+  private var failed = false
+  private var interrupted = false
+
+  def listenerFailed: Boolean = failed
+
+  def listenerInterrupted: Boolean = interrupted
+
+  override protected def doPostEvent(
+      listener: SparkListenerInterface,
+      event: SparkListenerEvent): Unit = {
+    try {
+      super.doPostEvent(listener, event)
+    } catch {
+      case NonFatal(e) =>
+        failed = true
+        throw e
+    }
+  }
+
+  override def removeListenerOnError(listener: SparkListenerInterface): Unit = {
+    interrupted = true
+    super.removeListenerOnError(listener)
+  }
 }
