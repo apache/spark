@@ -22,6 +22,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.{AnalysisException, Row, SQLContext}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.connector.catalog.{
   CatalogV2Util,
   Identifier,
@@ -1111,6 +1112,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       spark.sql(s"CREATE NAMESPACE IF NOT EXISTS $recordingCatalogName.$recordingNamespace")
       body
     } finally {
+      // Also resets the current catalog and namespace to the session catalog's default.
       spark.sessionState.catalogManager.reset()
       spark.sessionState.conf.unsetConf(s"spark.sql.catalog.$recordingCatalogName")
     }
@@ -1118,26 +1120,33 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
 
   /**
    * Materializes a single streaming table under the recording catalog/namespace with the given
-   * schema and properties.
+   * schema and properties. With `declareFormat = false` the table declares no format at all, where
+   * [[TestGraphRegistrationContext]] would otherwise default it to parquet.
    */
   private def materializeStreamingTable(
       name: String,
       schema: StructType,
-      properties: Map[String, String]): Unit = {
+      properties: Map[String, String],
+      format: Option[String] = None,
+      declareFormat: Boolean = true): Unit = {
     // All nulls dummy row, compatible with any schema type
     val row = Row.fromSeq(Seq.fill(schema.length)(null))
     val df = spark.createDataFrame(spark.sparkContext.parallelize(Seq(row)), schema)
+    val graph = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        name,
+        query = Option(dfFlowFunc(df)),
+        specifiedSchema = Option(schema),
+        properties = properties,
+        format = format,
+        catalog = Option(recordingCatalogName),
+        database = Option(recordingNamespace)
+      )
+    }.toDataflowGraph
+    val graphToMaterialize =
+      if (declareFormat) graph else graph.copy(tables = graph.tables.map(_.copy(format = None)))
     materializeGraph(
-      new TestGraphRegistrationContext(spark) {
-        registerTable(
-          name,
-          query = Option(dfFlowFunc(df)),
-          specifiedSchema = Option(schema),
-          properties = properties,
-          catalog = Option(recordingCatalogName),
-          database = Option(recordingNamespace)
-        )
-      }.resolveToDataflowGraph(),
+      graphToMaterialize.resolve(spark.sessionState.conf.caseSensitiveAnalysis),
       storageRoot = storageRoot
     )
   }
@@ -1188,6 +1197,140 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       assert(table.properties().get("p.a") == "2")
       assert(table.properties().get("p.new") == "n")
     }
+  }
+
+  test("SPARK-62028: re-materializing with the same format never re-sets the reserved provider " +
+    "property") {
+    withRecordingCatalog {
+      val schema = new StructType().add("id", IntegerType)
+      materializeStreamingTable("t", schema, Map.empty, format = Option("parquet"))
+      assert(recordingCatalog.recordedAlters.isEmpty)
+      assert(
+        loadTableFromRecordingCatalog("t").properties().get(TableCatalog.PROP_PROVIDER) == "parquet"
+      )
+
+      // Same declared format: nothing to alter.
+      materializeStreamingTable("t", schema, Map.empty, format = Option("parquet"))
+      assert(recordingCatalog.recordedAlters.isEmpty)
+
+      // Data source names are case-insensitive, so this is the same format too. The reserved
+      // `provider` property of an existing table cannot be altered, so no alter may be issued.
+      materializeStreamingTable("t", schema, Map.empty, format = Option("PARQUET"))
+      assert(recordingCatalog.recordedAlters.isEmpty)
+
+      // Other property changes are still applied, without touching the provider.
+      materializeStreamingTable("t", schema, Map("p.a" -> "1"), format = Option("PARQUET"))
+      assert(recordingCatalog.recordedAlters.size == 1)
+      val set = recordingCatalog.recordedAlters.flatten.collect {
+        case s: TableChange.SetProperty => s.property() -> s.value()
+      }.toMap
+      assert(set == Map("p.a" -> "1"))
+      assert(
+        loadTableFromRecordingCatalog("t").properties().get(TableCatalog.PROP_PROVIDER) == "parquet"
+      )
+    }
+  }
+
+  Seq(
+    ("format", Option("json"), Map.empty[String, String]),
+    ("provider table property and no format", None, Map(TableCatalog.PROP_PROVIDER -> "json"))
+  ).foreach { case (declaredThrough, format, formatProperties) =>
+    test(s"SPARK-62028: re-materializing with a conflicting $declaredThrough fails before the " +
+      "table is altered") {
+      withRecordingCatalog {
+        val schema = new StructType().add("id", IntegerType)
+        materializeStreamingTable("t", schema, Map.empty, format = Option("parquet"))
+
+        val ex = intercept[TableMaterializationException] {
+          materializeStreamingTable(
+            "t",
+            schema.add("value", StringType),
+            formatProperties + ("p.a" -> "1"),
+            format = format,
+            declareFormat = format.isDefined
+          )
+        }
+        checkError(
+          exception = ex.cause.asInstanceOf[AnalysisException],
+          condition = "CANNOT_UPDATE_TABLE_FORMAT",
+          parameters = Map(
+            "tableName" ->
+              TableIdentifier("t", Some(recordingNamespace), Some(recordingCatalogName))
+                .quotedString,
+            "existingFormat" -> "parquet",
+            "requestedFormat" -> "json"
+          )
+        )
+        // The conflict is detected up front: neither the schema nor the properties were altered.
+        assert(recordingCatalog.recordedAlters.isEmpty)
+        val table = loadTableFromRecordingCatalog("t")
+        assert(table.properties().get(TableCatalog.PROP_PROVIDER) == "parquet")
+        assert(table.columns().length == 1)
+        assert(!table.properties().containsKey("p.a"))
+      }
+    }
+  }
+
+  test("SPARK-62028: re-materializing a materialized view with a conflicting format fails " +
+    "before truncation") {
+    withRecordingCatalog {
+      def materializeMaterializedView(format: Option[String]): Unit = {
+        materializeGraph(
+          new TestGraphRegistrationContext(spark) {
+            registerMaterializedView(
+              "mv",
+              query = dfFlowFunc(Seq(1, 2, 3).toDF("id")),
+              format = format,
+              catalog = Option(recordingCatalogName),
+              database = Option(recordingNamespace)
+            )
+          }.resolveToDataflowGraph(),
+          storageRoot = storageRoot
+        )
+      }
+      materializeMaterializedView(format = Option("parquet"))
+      // Reach the view through a one-part name: the Hive test session cannot resolve a three-part
+      // name in `spark.table`. `withRecordingCatalog` restores the current catalog afterwards.
+      spark.catalog.setCurrentCatalog(recordingCatalogName)
+      spark.catalog.setCurrentDatabase(recordingNamespace)
+      val tableName = "mv"
+      spark.sql(s"INSERT INTO $tableName VALUES (1), (2), (3)")
+      assert(spark.table(tableName).count() == 3)
+
+      val ex = intercept[TableMaterializationException] {
+        materializeMaterializedView(format = Option("json"))
+      }
+      assert(ex.cause.asInstanceOf[SparkThrowable].getCondition == "CANNOT_UPDATE_TABLE_FORMAT")
+      // A materialized view is normally truncated before being recomputed; a format conflict is
+      // detected before that, so the existing data is untouched and nothing was altered.
+      assert(spark.table(tableName).count() == 3)
+      assert(recordingCatalog.recordedAlters.isEmpty)
+    }
+  }
+
+  test("SPARK-62028: re-materializing a session catalog table with the same format in a " +
+    "different case") {
+    val identifier = TableIdentifier("t_fmt", Some(TestGraphRegistrationContext.DEFAULT_DATABASE))
+    def materialize(format: String): Unit = {
+      materializeGraph(
+        new TestGraphRegistrationContext(spark) {
+          registerTable(
+            "t_fmt",
+            query = Option(dfFlowFunc(spark.readStream.format("rate").load())),
+            format = Option(format)
+          )
+        }.resolveToDataflowGraph(),
+        storageRoot = storageRoot
+      )
+    }
+    materialize("parquet")
+    materialize("PARQUET")
+    val catalogTable = spark.sessionState.catalog.getTableMetadata(identifier)
+    assert(catalogTable.provider.contains("parquet"))
+    // The second run did not re-set the reserved `provider` property. The session catalog stores a
+    // `setProperty` for it as an ordinary table property without changing the actual format, so a
+    // re-set would have been recorded here as the differently-cased value.
+    assert(catalogTable.properties.get(TableCatalog.PROP_PROVIDER).forall(_ == "parquet"))
   }
 
   test("re-materializing with an added column issues an alterTable") {

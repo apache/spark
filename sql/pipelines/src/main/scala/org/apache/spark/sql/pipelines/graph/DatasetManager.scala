@@ -114,10 +114,10 @@ object DatasetManager extends Logging {
               try {
                 val isFullRefresh = tablesToMaterialize(table.identifier).isFullRefresh
                 // Load the existing auxiliary table (if any) once here and thread the snapshot into
-                // both materializeTable (which uses it for AutoCDC config-drift validation) and
-                // materializeAuxiliaryTable (which uses it to decide evolve-vs-create). Nothing
-                // between them mutates the auxiliary table, so a single load is safe and avoids a
-                // redundant catalog round trip.
+                // both materializeTable (which uses it for format and AutoCDC config-drift
+                // validation) and materializeAuxiliaryTable (which uses it to decide
+                // evolve-vs-create). Nothing between them mutates the auxiliary table, so a single
+                // load is safe and avoids a redundant catalog round trip.
                 val auxiliaryTableSpecOpt = auxiliaryTableSpecs.get(table.identifier)
                 val existingAuxiliaryTable = auxiliaryTableSpecOpt.flatMap { spec =>
                   val (auxCatalog, auxId) =
@@ -298,8 +298,9 @@ object DatasetManager extends Logging {
    * @param isFullRefresh Whether this table should be full refreshed or not.
    * @param auxiliaryTableSpecOpt The spec for the auxiliary table (if this table has one)
    * @param existingAuxiliaryTable The already-loaded auxiliary table for this target (if it has one
-   *                               and it exists), used for AutoCDC config-drift validation. Loaded
-   *                               once by the caller and shared with [[materializeAuxiliaryTable]].
+   *                               and it exists), used for format and AutoCDC config-drift
+   *                               validation. Loaded once by the caller and shared with
+   *                               [[materializeAuxiliaryTable]].
    * @param context The context for the pipeline update.
    * @return The materialized graph [[Table]] (with additional metadata set) paired with the loaded
    *         DSv2 handle of the just created/evolved table.
@@ -349,6 +350,24 @@ object DatasetManager extends Logging {
             "requestedPartitionColumns" -> allTransforms.mkString(", ")
           )
         )
+      }
+    }
+
+    // Error if the declared format doesn't match the existing table's, or the existing auxiliary
+    // table's when it is evolved below. Checked before the table is truncated or altered.
+    existingTableOpt.foreach { existingTable =>
+      validateDeclaredFormat(
+        table.identifier, mergedProperties.get(TableCatalog.PROP_PROVIDER), existingTable)
+    }
+    if (!isFullRefresh) {
+      for {
+        auxiliaryTableSpec <- auxiliaryTableSpecOpt
+        existingAuxTable <- existingAuxiliaryTable
+      } {
+        validateDeclaredFormat(
+          auxiliaryTableSpec.identifier,
+          auxiliaryTableSpec.properties.get(TableCatalog.PROP_PROVIDER),
+          existingAuxTable)
       }
     }
 
@@ -526,7 +545,7 @@ object DatasetManager extends Logging {
           // track-history columns) intentionally runs in [[materializeTable]] BEFORE the target's
           // schema is evolved, not here -- see `validateNoAutoCdcAuxConfigDrift`. Validating here
           // would be too late: the target has already been ALTERed by the time an aux-owned check
-          // could reject the run.
+          // could reject the run. The format check runs there too, for the same reason.
           evolveTable(
             catalog = catalog,
             tableIdentifier = auxiliaryTableIdentifier,
@@ -626,6 +645,33 @@ object DatasetManager extends Logging {
       identifier: Identifier): Option[V2Table] = {
     try Some(catalog.loadTable(identifier))
     catch { case _: NoSuchTableException => None }
+  }
+
+  /**
+   * Checks that `declaredFormat`, the `provider` this run declares for the table (if any), matches
+   * the `provider` property of `existingTable`, ignoring case as data source names do. Nothing is
+   * checked when either side is absent.
+   *
+   * @throws AnalysisException with condition `CANNOT_UPDATE_TABLE_FORMAT` if the two differ.
+   */
+  private def validateDeclaredFormat(
+      tableIdentifier: TableIdentifier,
+      declaredFormat: Option[String],
+      existingTable: V2Table): Unit = {
+    declaredFormat.foreach { requestedFormat =>
+      Option(existingTable.properties().get(TableCatalog.PROP_PROVIDER)).foreach { existingFormat =>
+        if (!requestedFormat.equalsIgnoreCase(existingFormat)) {
+          throw new AnalysisException(
+            errorClass = "CANNOT_UPDATE_TABLE_FORMAT",
+            messageParameters = Map(
+              "tableName" -> tableIdentifier.quotedString,
+              "existingFormat" -> existingFormat,
+              "requestedFormat" -> requestedFormat
+            )
+          )
+        }
+      }
+    }
   }
 
   /**
@@ -730,8 +776,16 @@ object DatasetManager extends Logging {
     // a user-declared property the user dropped from a catalog/engine-managed property (e.g. the
     // non-reserved `clusteringColumns`, or arbitrary catalog-internal keys) that must never be
     // removed, and there is no record of which keys the pipeline previously set.
+    //
+    // The reserved `provider` property (the table format) is never re-set on an existing table: a
+    // table's format cannot be changed in place. Spark SQL rejects it in
+    // `ALTER TABLE ... SET TBLPROPERTIES`, and DSv2 catalogs either reject such a change outright
+    // or store it as an ordinary property without changing the format. Callers reject a declared
+    // `provider` that conflicts with the existing table first (see `validateDeclaredFormat`), so
+    // here the values can only differ by case, or the existing table reports no `provider`.
     val propertiesToSet = properties.collect {
-      case (k, v) if !Option(existingProperties.get(k)).contains(v) =>
+      case (k, v)
+          if k != TableCatalog.PROP_PROVIDER && !Option(existingProperties.get(k)).contains(v) =>
         TableChange.setProperty(k, v)
     }
 
