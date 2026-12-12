@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.plans.logical
 
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.analysis.MultiInstanceRelation
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
@@ -35,7 +36,9 @@ case class CommandResult(
     output: Seq[Attribute],
     @transient commandLogicalPlan: LogicalPlan,
     @transient commandPhysicalPlan: SparkPlan,
-    @transient rows: Seq[InternalRow]) extends LeafNode {
+    @transient rows: Seq[InternalRow]) extends LeafNode with MultiInstanceRelation {
+  override def newInstance(): CommandResult = copy(output = output.map(_.newInstance()))
+
   override def innerChildren: Seq[QueryPlan[_]] = Seq(commandLogicalPlan)
 
   override def computeStats(): Statistics =

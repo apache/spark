@@ -17,6 +17,7 @@
 package org.apache.spark.sql.connect.planner
 
 import java.io.SequenceInputStream
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
@@ -41,7 +42,9 @@ import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.CreateDataFrameViewCommand
 import org.apache.spark.internal.Logging
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
+import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connect.SparkConnectTestUtils
 import org.apache.spark.sql.connect.client.SparkConnectClient
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
@@ -51,7 +54,9 @@ import org.apache.spark.sql.connect.dsl.expressions._
 import org.apache.spark.sql.connect.dsl.plans._
 import org.apache.spark.sql.connect.plugin.SparkConnectPluginRegistry
 import org.apache.spark.sql.connect.service.{ExecuteHolder, ExecuteKey, ExecuteStatus, SessionStatus, SparkConnectAnalyzeHandler, SparkConnectService, SparkListenerConnectOperationStarted}
-import org.apache.spark.sql.connector.catalog.InMemoryPartitionTableCatalog
+import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog, InMemoryPartitionTableCatalog}
+import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter, UnboundProcedure}
+import org.apache.spark.sql.connector.read.{LocalScan, Scan}
 import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -927,6 +932,188 @@ class SparkConnectServiceSuite
       assert(
         spark.catalog.tableExists("ei_analyze"),
         "EXECUTE IMMEDIATE command payload must not run during a Connect analyze request")
+    }
+  }
+
+  // A procedure that counts its invocations, so the tests can check how often a CALL runs.
+  private val countingCatalog = "count_cat"
+
+  private def countingCallSql: String = s"CALL $countingCatalog.ns.count_calls(7)"
+
+  private def countingSchema: StructType =
+    new StructType().add("calls", IntegerType).add("arg", IntegerType)
+
+  private object CountingProcedure extends UnboundProcedure {
+    val invocations = new AtomicInteger(0)
+    override def name: String = "count_calls"
+    override def description: String = "counts its invocations"
+    override def bind(inputType: StructType): BoundProcedure = new CountingBoundProcedure
+  }
+
+  private class CountingBoundProcedure extends BoundProcedure {
+    override def name: String = "count_calls"
+    override def description: String = "counts its invocations"
+    override def isDeterministic: Boolean = false
+    override def parameters: Array[ProcedureParameter] = Array(
+      ProcedureParameter.in("arg", DataTypes.IntegerType).build())
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val calls = CountingProcedure.invocations.incrementAndGet()
+      val result = CountingResult(countingSchema, Array(InternalRow(calls, input.getInt(0))))
+      Collections.singleton[Scan](result).iterator()
+    }
+  }
+
+  private case class CountingResult(readSchema: StructType, rows: Array[InternalRow])
+    extends LocalScan
+
+  /** Registers [[CountingProcedure]] in `session` for the duration of `body`. */
+  private def withCountingProcedure(session: SparkSession)(body: => Unit): Unit = {
+    session.withActive {
+      val catalogConf = s"spark.sql.catalog.$countingCatalog"
+      CountingProcedure.invocations.set(0)
+      session.conf.set(catalogConf, classOf[InMemoryCatalog].getName)
+      session.sessionState.catalogManager
+        .catalog(countingCatalog)
+        .asInstanceOf[InMemoryCatalog]
+        .createProcedure(Identifier.of(Array("ns"), "count_calls"), CountingProcedure)
+      try {
+        body
+      } finally {
+        session.sessionState.catalogManager.reset()
+        session.conf.unset(catalogConf)
+      }
+    }
+  }
+
+  private def sqlRelation(query: String): proto.Relation =
+    proto.Relation
+      .newBuilder()
+      .setCommon(proto.RelationCommon.newBuilder().setPlanId(1))
+      .setSql(proto.SQL.newBuilder().setQuery(query).build())
+      .build()
+
+  private def analyzeSchema(relation: proto.Relation): StructType = {
+    val request = proto.AnalyzePlanRequest
+      .newBuilder()
+      .setSchema(
+        proto.AnalyzePlanRequest.Schema
+          .newBuilder()
+          .setPlan(proto.Plan.newBuilder().setRoot(relation).build())
+          .build())
+      .build()
+    val response = new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+    DataTypeProtoConverter
+      .toCatalystType(response.getSchema.getSchema)
+      .asInstanceOf[StructType]
+  }
+
+  private def fieldsOf(schema: StructType): Seq[(String, DataType)] =
+    schema.map(field => field.name -> field.dataType)
+
+  test("SCHEMA analyze of a direct CALL runs the procedure once and returns its schema") {
+    withCountingProcedure(spark) {
+      Seq(countingCallSql, s"EXECUTE IMMEDIATE '$countingCallSql'").foreach { query =>
+        CountingProcedure.invocations.set(0)
+        val schema = analyzeSchema(sqlRelation(query))
+        assert(CountingProcedure.invocations.get() == 1)
+        assert(schema == countingSchema)
+      }
+    }
+  }
+
+  test("EXPLAIN analyze of a direct CALL does not run the procedure") {
+    withCountingProcedure(spark) {
+      Seq(countingCallSql, s"EXECUTE IMMEDIATE '$countingCallSql'").foreach { query =>
+        val request = proto.AnalyzePlanRequest
+          .newBuilder()
+          .setExplain(
+            proto.AnalyzePlanRequest.Explain
+              .newBuilder()
+              .setPlan(proto.Plan.newBuilder().setRoot(sqlRelation(query)).build())
+              .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED)
+              .build())
+          .build()
+        val response = new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+        assert(CountingProcedure.invocations.get() == 0)
+        assert(response.getExplain.getExplainString.contains("Call"))
+      }
+    }
+  }
+
+  test("EXPLAIN does not execute CALL in SQL with references") {
+    withCountingProcedure(spark) {
+      def withReference(root: String, input: String): proto.Relation = {
+        val reference = proto.Relation.newBuilder().setSubqueryAlias(
+          proto.SubqueryAlias.newBuilder().setAlias("source").setInput(sqlRelation(input)))
+        proto.Relation.newBuilder().setWithRelations(
+          proto.WithRelations.newBuilder().setRoot(sqlRelation(root)).addReferences(reference))
+          .build()
+      }
+      Seq(
+        withReference(countingCallSql, "SELECT 1"),
+        withReference("SELECT * FROM source", countingCallSql)).foreach { relation =>
+        val request = proto.AnalyzePlanRequest.newBuilder().setExplain(
+          proto.AnalyzePlanRequest.Explain.newBuilder()
+            .setPlan(proto.Plan.newBuilder().setRoot(relation))
+            .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED))
+          .build()
+        new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+        assert(CountingProcedure.invocations.get() == 0)
+      }
+    }
+  }
+
+  test("spark.sql CALL runs the procedure once and returns an executed local relation") {
+    withCountingProcedure(spark) {
+      val sessionHolder = sparkSessionHolder
+      val command = proto.Command
+        .newBuilder()
+        .setSqlCommand(proto.SqlCommand.newBuilder().setSql(countingCallSql).build())
+        .build()
+      val executeHolder = SparkConnectTestUtils.createDummyExecuteHolder(sessionHolder, command)
+      val responses = mutable.Buffer.empty[proto.ExecutePlanResponse]
+      new SparkConnectPlanner(executeHolder).process(
+        command,
+        new StreamObserver[proto.ExecutePlanResponse] {
+          override def onNext(v: proto.ExecutePlanResponse): Unit = responses += v
+          override def onError(t: Throwable): Unit = throw t
+          override def onCompleted(): Unit = {}
+        })
+      assert(CountingProcedure.invocations.get() == 1)
+
+      val sqlResult = responses.find(_.hasSqlCommandResult).get.getSqlCommandResult
+      assert(sqlResult.getIsCommand)
+      assert(sqlResult.getRelation.hasLocalRelation)
+      // The CALL has already run, so analyzing the returned relation must not run it again.
+      assert(fieldsOf(analyzeSchema(sqlResult.getRelation)) == fieldsOf(countingSchema))
+      assert(CountingProcedure.invocations.get() == 1)
+    }
+  }
+
+  test("ExecutePlanRequest of a direct CALL runs the procedure once") {
+    val sessionId = UUID.randomUUID().toString()
+    val session = SparkConnectService.getOrCreateIsolatedSession("c1", sessionId, None).session
+    withCountingProcedure(session) {
+      val request = proto.ExecutePlanRequest
+        .newBuilder()
+        .setPlan(proto.Plan.newBuilder().setRoot(sqlRelation(countingCallSql)).build())
+        .setSessionId(sessionId)
+        .setUserContext(proto.UserContext.newBuilder().setUserId("c1").build())
+        .build()
+      val responses = mutable.Buffer.empty[proto.ExecutePlanResponse]
+      val errors = mutable.Buffer.empty[Throwable]
+      new SparkConnectService(false).executePlan(
+        request,
+        new StreamObserver[proto.ExecutePlanResponse] {
+          override def onNext(v: proto.ExecutePlanResponse): Unit = responses += v
+          override def onError(t: Throwable): Unit = errors += t
+          override def onCompleted(): Unit = {}
+        })
+      assert(errors.isEmpty, s"ExecutePlan failed: ${errors.headOption}")
+      assert(CountingProcedure.invocations.get() == 1)
+      val schema = DataTypeProtoConverter.toCatalystType(
+        responses.find(_.hasSchema).get.getSchema)
+      assert(schema == countingSchema)
     }
   }
 

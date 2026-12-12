@@ -32,7 +32,7 @@ import org.apache.spark.sql.{AnalysisException, Column}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{OptionalReferences, PlanWithUnresolvedIdentifier, UnresolvedAttribute, UnresolvedExecuteImmediate, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.catalyst.plans.logical.{Command, CreateNamespace, CreateTable, CreateTableAsSelect, CreateView, DescribeRelation, DescribeTablePartition, DropView, ExecutableDuringAnalysis, InsertIntoDir, InsertIntoStatement, LogicalPlan, RenameTable, ShowColumns, ShowCreateTable, ShowFunctions, ShowTableProperties, ShowTables, ShowViews, Union, UnresolvedInsert, UnresolvedWith}
+import org.apache.spark.sql.catalyst.plans.logical.{Call, Command, CreateNamespace, CreateTable, CreateTableAsSelect, CreateView, DescribeRelation, DescribeTablePartition, DropView, InsertIntoDir, InsertIntoStatement, LogicalPlan, RenameTable, ShowColumns, ShowCreateTable, ShowFunctions, ShowTableProperties, ShowTables, ShowViews, Union, UnresolvedInsert, UnresolvedWith}
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
 import org.apache.spark.sql.connect.service.SessionHolder
@@ -184,9 +184,9 @@ private[connect] object PipelinesHandler extends Logging {
       // in "allowlistedCommands".
       queryPlan.isInstanceOf[Command] ||
       // EXECUTE IMMEDIATE runs a SQL string that is parsed only during analysis, and CALL runs a
-      // procedure during analysis.
+      // procedure when the query executes. A Call is not a Command, so it is listed explicitly.
       queryPlan.isInstanceOf[UnresolvedExecuteImmediate] ||
-      queryPlan.isInstanceOf[ExecutableDuringAnalysis] ||
+      queryPlan.isInstanceOf[Call] ||
       // Following commands are not subclasses of [[Command]] but have side effects.
       queryPlan.isInstanceOf[CreateTableAsSelect] ||
       queryPlan.isInstanceOf[CreateTable] ||

@@ -266,7 +266,7 @@ class SparkConnectPlanner(
 
   /**
    * Whether [[transformSqlWithRefs]] builds an unresolved plan instead of executing the SQL. Set
-   * only by [[transformPipelineFlowRelation]].
+   * by analysis-only relation transformations.
    */
   private var deferSqlWithRefs = false
 
@@ -278,11 +278,17 @@ class SparkConnectPlanner(
    * and records them as inputs of the flow, as it does for a CTE in the SQL text.
    */
   private def transformPipelineFlowRelation(rel: proto.Relation): LogicalPlan = {
+    transformRelationWithoutSqlExecution(rel)
+  }
+
+  private[connect] def transformRelationWithoutSqlExecution(rel: proto.Relation): LogicalPlan = {
+    val previous = deferSqlWithRefs
     deferSqlWithRefs = true
     try {
-      transformRelation(rel)
+      // Do not cache the deferred form for execution requests.
+      transformRelation(rel, cachePlan = false)
     } finally {
-      deferSqlWithRefs = false
+      deferSqlWithRefs = previous
     }
   }
 

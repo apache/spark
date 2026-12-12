@@ -48,7 +48,7 @@ private[hive] class SparkSQLDriver(val sparkSession: SparkSession = SparkSQLEnv.
   }
 
   private def getResultSetSchema(query: QueryExecution): Schema = {
-    val output = query.resultOutput
+    val output = query.commandExecuted.output
     logDebug(s"Result Schema: $output")
     if (output.isEmpty) {
       new Schema(Arrays.asList(new FieldSchema("Response code", "string", "")), null)

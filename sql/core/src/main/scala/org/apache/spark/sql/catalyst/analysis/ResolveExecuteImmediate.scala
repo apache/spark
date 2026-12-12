@@ -154,6 +154,11 @@ object ResolveExecuteImmediate {
       }
     }
 
+    if (CallAnalysis.executionSuppressed && analyzed.isInstanceOf[Call]) {
+      // CALL can be introduced only after EXPLAIN or parse_sql starts analysis.
+      return analyzed.transform { case c: Call => c.copy(execute = false) }
+    }
+
     if (hasIntoClause) {
       // With an INTO clause, eager commands are rejected; the caller wraps the source in
       // SetVariable.

@@ -251,7 +251,7 @@ object ParseSqlResult {
     // The batch is analyzed on its own: a SQL script that calls parse_sql does
     // not lend it its locals, and CALL is not run.
     SqlScriptingContextManager.create(null).runWith {
-      InvokeProcedures.withoutInvocation {
+      CallAnalysis.withoutExecution {
         inCallConf(callConf) {
           JArray(parsed.zip(spans).map {
             case (ParseFailed(errorObj), _) => errorObj

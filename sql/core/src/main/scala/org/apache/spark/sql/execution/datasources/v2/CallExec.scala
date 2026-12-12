@@ -26,30 +26,56 @@ import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.connector.catalog.procedures.BoundProcedure
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
-import org.apache.spark.util.LazyTry
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.LazyTry
 
-/**
- * Physical plan node for the CALL statement.
- *
- * The bound procedure is invoked when this node is executed (at the command-execution phase),
- * not during analysis. A procedure's result schema is only known once it has been invoked --
- * [[BoundProcedure.call]] returns the result sets as [[Scan]]s whose schema is read afterwards --
- * so the procedure is invoked exactly once and both [[output]] and the result rows are derived
- * from the resulting scans.
- */
-case class CallExec(
-    procedure: BoundProcedure,
-    args: Seq[Expression]) extends LeafV2CommandExec {
+/** A result cell owned by the QueryExecution that plans a CALL. */
+private[sql] class CallExecutionResult extends Serializable {
+  private var cached: Option[LazyTry[Seq[LocalRelation]]] = None
 
-  // Invoke the procedure lazily and at most once, memoized for both `output` and `run`. `LazyTry`
-  // caches a failed invocation too, so a procedure that throws is not retried (a plain `lazy val`
-  // re-runs its initializer after an exception).
-  private val lazyRelations = LazyTry {
-    procedure.call(toInternalRow(args)).asScala.map(toRelation).toSeq
+  def get(compute: => Seq[LocalRelation]): Seq[LocalRelation] = {
+    val result = synchronized {
+      cached.getOrElse {
+        val value = LazyTry(compute)
+        cached = Some(value)
+        value
+      }
+    }
+    result.get
+  }
+}
+
+private[sql] object CallExec {
+  private val currentResult = new ThreadLocal[CallExecutionResult]
+
+  def withResult[T](result: CallExecutionResult)(f: => T): T = {
+    val previous = currentResult.get()
+    currentResult.set(result)
+    try f finally {
+      if (previous == null) currentResult.remove() else currentResult.set(previous)
+    }
   }
 
-  private def relations: Seq[LocalRelation] = lazyRelations.get
+  def resultForPlanning(): CallExecutionResult = {
+    Option(currentResult.get()).getOrElse(new CallExecutionResult)
+  }
+}
+
+/**
+ * Physical plan node for the CALL statement. The owning QueryExecution shares the result cell
+ * across physical plan copies, then replaces the CALL with a CommandResult.
+ */
+private[sql] case class CallExec(
+    procedure: BoundProcedure,
+    args: Seq[Expression],
+    executionResult: CallExecutionResult) extends LeafV2CommandExec {
+
+  override protected def stringArgs: Iterator[Any] = Iterator(procedure, args)
+
+  private def relations: Seq[LocalRelation] = executionResult.get {
+    procedure.call(toInternalRow(args)).asScala.map(toRelation).toSeq
+  }
 
   override def output: Seq[Attribute] = relations match {
     case Nil => Nil
@@ -75,7 +101,12 @@ case class CallExec(
   }
 
   private def toInternalRow(args: Seq[Expression]): InternalRow = {
-    require(args.forall(_.foldable), "args must be foldable")
+    args.zip(procedure.parameters).foreach { case (arg, param) =>
+      if (!arg.foldable) {
+        throw QueryCompilationErrors.nonFoldableArgumentError(
+          procedure.name, param.name, param.dataType)
+      }
+    }
     new GenericInternalRow(args.map(_.eval()).toArray)
   }
 }

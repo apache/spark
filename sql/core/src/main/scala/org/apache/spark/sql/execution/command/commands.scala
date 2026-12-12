@@ -23,7 +23,7 @@ import scala.util.control.NonFatal
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
-import org.apache.spark.sql.catalyst.analysis.InvokeProcedures
+import org.apache.spark.sql.catalyst.analysis.CallAnalysis
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{Call, Command, LogicalPlan, SupervisingCommand}
@@ -169,7 +169,7 @@ case class ExplainCommand(
   // Run through the optimizer to generate the physical plan.
   override def run(sparkSession: SparkSession): Seq[Row] = try {
     // stageForAnalysis cannot reach a CALL that EXECUTE IMMEDIATE parses during analysis.
-    val outputString = InvokeProcedures.withoutInvocation {
+    val outputString = CallAnalysis.withoutExecution {
       val stagedLogicalPlan = stageForAnalysis(logicalPlan)
       val qe = sparkSession.sessionState.executePlan(stagedLogicalPlan, CommandExecutionMode.SKIP)
       qe.explainString(mode)

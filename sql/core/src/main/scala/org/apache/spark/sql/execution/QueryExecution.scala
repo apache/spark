@@ -22,6 +22,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import javax.annotation.concurrent.GuardedBy
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.Path
@@ -32,7 +33,6 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, ExtendedExplainGenerator, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, QueryPlanningTracker}
 import org.apache.spark.sql.catalyst.analysis.{Analyzer, LazyExpression, NameParameterizedQuery, UnsupportedOperationChecker}
-import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.codegen.ByteCodeStats
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Call, Command, CommandResult, CompoundBody, CreateTableAsSelect, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, ReplaceTableAsSelect, ReturnAnswer, Union, UnresolvedInsert, UnresolvedWith, WithCTE}
@@ -47,7 +47,7 @@ import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.execution.SQLExecution.EXECUTION_ROOT_ID_KEY
 import org.apache.spark.sql.execution.adaptive.{AdaptiveExecutionContext, AdaptiveSparkPlanExec, InsertAdaptiveSparkPlan, QueryStageExec}
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
-import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
+import org.apache.spark.sql.execution.datasources.v2.{CallExec, CallExecutionResult, PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
 import org.apache.spark.sql.execution.dynamicpruning.PlanDynamicPruningFilters
 import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
@@ -56,7 +56,6 @@ import org.apache.spark.sql.execution.streaming.runtime.{IncrementalExecution, I
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.scripting.SqlScriptingExecution
 import org.apache.spark.sql.streaming.OutputMode
-import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.{LazyTry, Utils, UUIDv7Generator}
 import org.apache.spark.util.ArrayImplicits._
 
@@ -242,7 +241,12 @@ class QueryExecution(
     lazyAnalyzed.get
   }
 
+  @volatile private var commandExecutionStarted = false
+
+  private[sql] def hasStartedCommandExecution: Boolean = commandExecutionStarted
+
   private val lazyCommandExecuted = LazyTry {
+    commandExecutionStarted = true
     mode match {
       case CommandExecutionMode.NON_ROOT => analyzed.mapChildren(eagerlyExecuteCommands)
       case CommandExecutionMode.ALL => eagerlyExecuteCommands(analyzed)
@@ -253,20 +257,6 @@ class QueryExecution(
   def commandExecuted: LogicalPlan = withAbortTransactionOnFailure {
     lazyCommandExecuted.get
   }
-
-  /*
-   * The plan carrying this query's result. A `Call` runs at `commandExecuted`, so its output lives
-   * there, not on `analyzed` (a `Call` has empty output). Read the result's columns/schema through
-   * these accessors rather than `analyzed`.
-   */
-  private[sql] def resultLogicalPlan: LogicalPlan = analyzed match {
-    case _: Call => commandExecuted
-    case _ => analyzed
-  }
-
-  def resultOutput: Seq[Attribute] = resultLogicalPlan.output
-
-  def resultSchema: StructType = resultLogicalPlan.schema
 
   private def commandExecutionName(command: Command): String = command match {
     case _: CreateTableAsSelect => "create"
@@ -349,10 +339,16 @@ class QueryExecution(
       // Clone the plan to avoid sharing the plan instance between different stages like
       // analyzing, optimizing and planning.
       val planToRewrite = normalized.clone()
-      val cacheManager = sparkSession.sharedState.cacheManager
-      transactionOpt match {
-        case Some(txn) => cacheManager.useCachedData(planToRewrite, txn)
-        case None => cacheManager.useCachedData(planToRewrite)
+      // CALL arguments were validated after optimization without cached-data substitution.
+      // Substituting a cached subquery here can make a previously foldable argument non-foldable.
+      if (planToRewrite.isInstanceOf[Call]) {
+        planToRewrite
+      } else {
+        val cacheManager = sparkSession.sharedState.cacheManager
+        transactionOpt match {
+          case Some(txn) => cacheManager.useCachedData(planToRewrite, txn)
+          case None => cacheManager.useCachedData(planToRewrite)
+        }
       }
     }
   }
@@ -394,6 +390,8 @@ class QueryExecution(
 
   def assertOptimized(): Unit = optimizedPlan
 
+  private lazy val callExecutionResult = new CallExecutionResult
+
   private val lazySparkPlan = LazyTry {
     // We need to materialize the optimizedPlan here because sparkPlan is also tracked under
     // the planning phase
@@ -401,7 +399,13 @@ class QueryExecution(
     val plan = executePhase(QueryPlanningTracker.PLANNING) {
       // Clone the logical plan here, in case the planner rules change the states of the logical
       // plan.
-      QueryExecution.createSparkPlan(planner, optimizedPlan.clone())
+      if (optimizedPlan.isInstanceOf[Call]) {
+        CallExec.withResult(callExecutionResult) {
+          QueryExecution.createSparkPlan(planner, optimizedPlan.clone())
+        }
+      } else {
+        QueryExecution.createSparkPlan(planner, optimizedPlan.clone())
+      }
     }
     attachTransaction(plan)
   }
@@ -587,7 +591,15 @@ class QueryExecution(
       UUID.randomUUID, UUID.randomUUID, 0, None, OffsetSeqMetadata(0, 0),
       WatermarkPropagator.noop(), false, mode = this.mode)
   } else {
-    this
+    Try(analyzed).toOption match {
+      case Some(call: Call) if call.execute =>
+        new QueryExecution(
+          sparkSession,
+          call.copy(execute = false),
+          mode = CommandExecutionMode.SKIP,
+          analyzerOpt = Some(analyzer))
+      case _ => this
+    }
   }
 
   private def explainString(mode: ExplainMode, maxFields: Int, append: String => Unit): Unit = {
