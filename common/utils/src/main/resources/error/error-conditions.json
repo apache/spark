@@ -9068,6 +9068,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "STREAM_STREAM_JOIN_STATE_ORDER_CHANGED" : {
+    "message" : [
+      "The checkpoint orders the state format version 4 state of the <side> input of the stream-stream join by <checkpointOrder>, but this query orders it by <queryOrder>, because the watermark or the join keys changed. The query would read and evict the stored rows by the wrong timestamps. Revert the watermark change or start the query from a new checkpoint."
+    ],
+    "sqlState" : "55019"
+  },
   "STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED" : {
     "message" : [
       "Cannot restart the stream-stream join because the state store <storeName> would read the stored timestamp column <storedColumn> as <newColumn>.",

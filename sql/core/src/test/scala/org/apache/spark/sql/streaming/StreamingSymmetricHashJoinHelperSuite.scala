@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateValueWatermarkPredicate}
+import org.apache.spark.sql.execution.streaming.state.StreamingJoinOperatorProperties
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
 
@@ -267,6 +268,25 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
         case _ => false
       })
     }
+  }
+
+  test("SPARK-62842: the recorded state orders of state format version 4 read back") {
+    import StreamingSymmetricHashJoinHelper.JoinStateOrder._
+    val orders = Seq(ByKey(1)("lw"), ByEventTime(2)("lt1"), Unordered)
+    orders.foreach { order =>
+      assert(StreamingSymmetricHashJoinHelper.JoinStateOrder.fromJson(order.json) === order)
+    }
+    val properties = StreamingJoinOperatorProperties(
+      useVirtualColumnFamilies = true, Some(ByKey(1)("lw")), Some(ByEventTime(2)("rt")))
+    assert(StreamingJoinOperatorProperties.fromJson(properties.json) === properties)
+    // A record written before the orders were recorded has none.
+    assert(StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true}""") ===
+      StreamingJoinOperatorProperties(useVirtualColumnFamilies = true))
+    // An order that a later version records is not mistaken for a known one.
+    val later = StreamingJoinOperatorProperties.fromJson(
+      """{"useVirtualColumnFamilies":true,"leftStateOrder":{"by":"column","ordinal":2}}""")
+    assert(later.leftStateOrder.get.isInstanceOf[Unrecognized])
+    assert(!orders.contains(later.leftStateOrder.get))
   }
 
   private val watermarked =

@@ -212,6 +212,47 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   - State format version 4 still orders the state of each input by its watermarked join key or
     its event time. It evicts an input by another column by a scan of that input's whole state
     in each micro-batch, instead of through the index of its state.
+- Since Spark 4.5, a stream-stream join with state format version 4
+  (`spark.sql.streaming.join.stateFormatVersion` set to 4) fails to restart with
+  `STREAM_STREAM_JOIN_STATE_ORDER_CHANGED` when its watermark changed in a way that orders the
+  state of an input differently. State format version 4 stores each row under the value of the
+  first watermarked join key, else of the input's event time, else a random bucket, so after
+  such a change the restarted query looked up and evicted the stored rows by the wrong values:
+  it could miss matches, and an outer join could never emit a stored row with NULLs. The restart
+  fails when the watermark:
+  - moved to another column of an input;
+  - was added to an input, including one whose watermark an earlier restart removed;
+  - moved into or out of the join keys;
+  - was removed from a join key while the other input's watermark is on another join key, which
+    then orders both inputs.
+
+  To run the query, revert the watermark change or start the changed query from a new
+  checkpoint. These restarts still run:
+  - a change of the watermark delay;
+  - a renamed watermarked column;
+  - removing the watermark from an input. The query then reads every stored row of a key of
+    either input, as with state format version 2.
+
+  The operator metadata of the checkpoint records each run's order, and a restart is compared
+  with the run before it. So a checkpoint that was moved is checked as before the move, and a
+  first micro-batch that never committed can run again with a changed watermark, since its state
+  is empty. A restart with `spark.sql.streaming.stateStore.stateSchemaCheck` set to `false` is
+  not checked, and records its own order, which the next restart is compared with: any row
+  stored under the earlier order is then read by the new order.
+
+  A checkpoint written by an earlier version records no order. For it, the check reads which
+  columns carried a watermark from the checkpoint's state schema, which keeps the flags of the
+  query's first run. As a result, for such a checkpoint:
+  - If its watermark already changed in an earlier run, every restart fails, also after the rows
+    stored under the earlier order are gone, as the check cannot tell whether any remain. To
+    restart it anyway, set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false` for one
+    restart, which turns off every state schema check of the query for that restart and records
+    the order for the next.
+  - The check does not decide, and the restart goes on as before, when the state schema cannot
+    be read where the checkpoint records it, as after a move, or when a join key refers to its
+    watermarked column as it was before `withWatermark`.
+  - It assumes that the join keys are written as in the checkpoint's query, so it does not see a
+    join key whose expression changed while its type stayed the same.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

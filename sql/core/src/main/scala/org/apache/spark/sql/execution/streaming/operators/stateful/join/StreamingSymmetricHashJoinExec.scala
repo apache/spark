@@ -19,7 +19,10 @@ package org.apache.spark.sql.execution.streaming.operators.stateful.join
 
 import java.util.concurrent.TimeUnit.NANOSECONDS
 
+import scala.util.Try
+
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.internal.LogKeys.{JOIN_SIDE, JOIN_TYPE}
@@ -28,7 +31,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.analysis.WidenStatefulOpNullability
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, NamedExpression, Or, Predicate, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
@@ -37,9 +40,10 @@ import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
 import org.apache.spark.sql.execution.streaming.operators.stateful.{SchemaValidationUtils, StatefulOperatorCustomMetric, StatefulOperatorCustomSumMetric, StatefulOperatorStateInfo, StatefulOperatorsUtils, StatefulOpStateStoreCheckpointInfo, StateStoreWriter, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper._
-import org.apache.spark.sql.execution.streaming.operators.stateful.join.SymmetricHashJoinStateManager.KeyToValuePair
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.SymmetricHashJoinStateManager.{KeyToValuePair, KeyWithTsToValuesType}
 import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.internal.{SessionState, SQLConf}
 import org.apache.spark.sql.streaming.OutputMode
@@ -337,7 +341,13 @@ case class StreamingSymmetricHashJoinExec(
         case (storeName, schemaPath) =>
           StateStoreMetadataV2(storeName, 0, info.numPartitions, schemaPath)
       }.toArray
-      val properties = StreamingJoinOperatorProperties(useVirtualColumnFamilies)
+      val properties = if (stateFormatVersion == 4) {
+        val orders = stateOrders
+        StreamingJoinOperatorProperties(
+          useVirtualColumnFamilies, orders.map(_._1), orders.map(_._2))
+      } else {
+        StreamingJoinOperatorProperties(useVirtualColumnFamilies)
+      }
       OperatorStateMetadataV2(operatorInfo, stateStoreInfo, properties.json)
     } else {
       val stateStoreInfo =
@@ -490,6 +500,162 @@ case class StreamingSymmetricHashJoinExec(
           valueSchemaValidator = valueSchemaValidator)
       }.toList
     }
+  }
+
+  /**
+   * Fails the restart of a state format version 4 join whose earlier run ordered the state of an
+   * input otherwise than this query does, for example because the watermark moved to another
+   * column, was added, or moved into or out of the join keys. The stored rows keep the
+   * timestamps that the earlier order gave them, so this query would look them up and evict them
+   * by the wrong values, see [[JoinStateOrder]].
+   *
+   * The operator metadata records each run's order, and this compares the query with the
+   * previous run's record, which moves with the checkpoint. It runs when a run starts at a batch
+   * other than 0: at batch 0 nothing has committed, so the state is empty, and the record that an
+   * attempt of it left is replaced (see IncrementalExecution.writeStateMetadata). It runs with
+   * the state schema check, spark.sql.streaming.stateStore.stateSchemaCheck; a run with that
+   * check off records its own order, which the next run is then compared with.
+   *
+   * A checkpoint written before the record existed has none. For it, the order comes from the
+   * stored value schema of each input, which keeps which columns carried a watermark in the
+   * query's first run, by the rule of state format version 4. This only decides when it can: not
+   * when the schema file cannot be read at the location that the metadata records, nor when the
+   * rule does not give this query's own order, as when a join key is a reference to the column
+   * taken before its watermark was defined. It also assumes that the join keys are written as in
+   * the checkpoint's query.
+   *
+   * A change to random buckets is allowed: when the query orders an input by random buckets,
+   * that input has no watermark and the join keys carry none, so neither input is evicted or
+   * probed by a range, and the query reads every stored row of a key of either input. The next
+   * run is compared with that order, so a later restart that restores the watermark fails.
+   */
+  private def checkStateOrderUnchanged(previous: OperatorStateMetadata): Unit = {
+    if (!new StateStoreConf(session.sessionState.conf).stateSchemaCheckEnabled) return
+    for ((queryLeft, queryRight) <- stateOrders) {
+      if (queryLeft != JoinStateOrder.Unordered && queryRight != JoinStateOrder.Unordered) {
+        val recorded = previous match {
+          case v2: OperatorStateMetadataV2 =>
+            Try(StreamingJoinOperatorProperties.fromJson(v2.operatorPropertiesJson)).toOption
+              .flatMap(p => p.leftStateOrder.zip(p.rightStateOrder))
+          case _ => None
+        }
+        val stored = recorded.orElse {
+          if (stateOrdersFromColumns == (queryLeft, queryRight)) {
+            storedStateOrders(previous)
+          } else {
+            None
+          }
+        }
+        stored.foreach { case (storedLeft, storedRight) =>
+          Seq((LeftSide, storedLeft, queryLeft), (RightSide, storedRight, queryRight)).foreach {
+            case (side, stored, query) if stored != query =>
+              throw new SparkUnsupportedOperationException(
+                errorClass = "STREAM_STREAM_JOIN_STATE_ORDER_CHANGED",
+                messageParameters = Map(
+                  "side" -> side.toString,
+                  "checkpointOrder" -> stored.sql,
+                  "queryOrder" -> query.sql))
+            case _ =>
+          }
+        }
+      }
+    }
+  }
+
+  override def validateNewMetadata(
+      oldMetadata: OperatorStateMetadata,
+      newMetadata: OperatorStateMetadata): Unit = {
+    if (stateFormatVersion == 4) {
+      checkStateOrderUnchanged(oldMetadata)
+    }
+  }
+
+  private def watermarkedColumns(input: Seq[Attribute]): Seq[(String, Boolean)] =
+    input.map(a => a.name -> a.metadata.contains(EventTimeWatermark.delayKey))
+
+  private def keyColumns(keys: Seq[Expression], input: Seq[Attribute]): Seq[Option[Int]] =
+    keys.map {
+      case a: Attribute => Some(input.indexWhere(_.exprId == a.exprId)).filter(_ >= 0)
+      case _ => None
+    }
+
+  private def keyNames(keys: Seq[Expression]): Seq[String] = keys.map {
+    case e: NamedExpression => e.name
+    case e => e.sql
+  }
+
+  /**
+   * The order of each input in this plan, as state format version 4 picks it, or None for a
+   * plan that state format version 4 fails, with more than one event time in an input.
+   */
+  private lazy val stateOrders: Option[(JoinStateOrder, JoinStateOrder)] = {
+    val keyOrdinal =
+      StreamingSymmetricHashJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
+    // As in SymmetricHashJoinStateManagerV4.
+    def order(input: Seq[Attribute], keys: Seq[Expression]): Option[JoinStateOrder] =
+      keyOrdinal match {
+        case Some(ordinal) => Some(JoinStateOrder.ByKey(ordinal)(keyNames(keys)(ordinal)))
+        case None =>
+          Try(WatermarkSupport.findEventTimeColumnIndex(
+            input, allowMultipleEventTimeColumns = false)).toOption.map {
+            case Some(ordinal) => JoinStateOrder.ByEventTime(ordinal)(input(ordinal).name)
+            case None => JoinStateOrder.Unordered
+          }
+      }
+    for {
+      leftOrder <- order(left.output, leftKeys)
+      rightOrder <- order(right.output, rightKeys)
+    } yield (leftOrder, rightOrder)
+  }
+
+  /** The orders that the rule over the watermarks of this plan's input columns gives. */
+  private def stateOrdersFromColumns: (JoinStateOrder, JoinStateOrder) =
+    JoinStateOrder.fromWatermarkedColumns(
+      watermarkedColumns(left.output), watermarkedColumns(right.output),
+      keyColumns(leftKeys, left.output), keyColumns(rightKeys, right.output),
+      keyNames(leftKeys), keyNames(rightKeys))
+
+  /**
+   * The order of each input in a checkpoint without a recorded order, from the state schema
+   * file that its operator metadata lists last, if that file can be read where the metadata
+   * records it and holds the value schema of both inputs. Each schema file that a later run
+   * writes copies the flags of the one before.
+   */
+  private def storedStateOrders(
+      previous: OperatorStateMetadata): Option[(JoinStateOrder, JoinStateOrder)] = {
+    val path = previous match {
+      case v2: OperatorStateMetadataV2 =>
+        v2.stateStoreInfo.headOption.flatMap(_.stateSchemaFilePaths.lastOption)
+      case _ => None
+    }
+    val schemas = path.flatMap { p =>
+      Try {
+        val file = new Path(p)
+        val fm = CheckpointFileManager.create(
+          file.getParent, session.sessionState.newHadoopConf())
+        val in = fm.open(file)
+        try StateSchemaCompatibilityChecker.readSchemaFile(in) finally in.close()
+      }.toOption
+    }
+    // The value schema of an input is its columns and the matched flag.
+    def columns(
+        schemas: List[StateStoreColFamilySchema],
+        side: JoinSide,
+        input: Seq[Attribute]): Option[Seq[(String, Boolean)]] = schemas
+      .find(_.colFamilyName ==
+        SymmetricHashJoinStateManager.getStateStoreName(side, KeyWithTsToValuesType))
+      .map(_.valueSchema.fields.toSeq)
+      .filter(fields => fields.length == input.length + 1 && fields.last.name == "matched")
+      .map(_.dropRight(1).map { field =>
+        field.name -> field.metadata.contains(EventTimeWatermark.delayKey)
+      })
+    for {
+      stored <- schemas
+      leftColumns <- columns(stored, LeftSide, left.output)
+      rightColumns <- columns(stored, RightSide, right.output)
+    } yield JoinStateOrder.fromWatermarkedColumns(leftColumns, rightColumns,
+      keyColumns(leftKeys, left.output), keyColumns(rightKeys, right.output),
+      keyNames(leftKeys), keyNames(rightKeys))
   }
 
   private def validateJoinValueSchema(
