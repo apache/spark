@@ -3705,6 +3705,84 @@ class PlanParserSuite extends AnalysisTest {
     }
   }
 
+  test("SPARK-61976: a join keyword after PIVOT or UNPIVOT starts the join, not a table alias") {
+    val clauses = Seq(
+      "t PIVOT (sum(x) FOR y IN (1, 2))",
+      "t UNPIVOT (v FOR c IN (x, y))")
+    Seq("false", "true").foreach { enforceReserved =>
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> enforceReserved) {
+        clauses.foreach { clause =>
+          Seq(
+            "LEFT JOIN u ON t.k = u.k" -> LeftOuter,
+            "RIGHT JOIN u ON t.k = u.k" -> RightOuter,
+            "FULL JOIN u ON t.k = u.k" -> FullOuter,
+            "INNER JOIN u ON t.k = u.k" -> Inner,
+            "LEFT SEMI JOIN u ON t.k = u.k" -> LeftSemi,
+            "LEFT ANTI JOIN u ON t.k = u.k" -> LeftAnti,
+            "CROSS JOIN u" -> Cross,
+            "NATURAL JOIN u" -> NaturalJoin(Inner),
+            "NATURAL LEFT JOIN u" -> NaturalJoin(LeftOuter)).foreach { case (join, joinType) =>
+            val clue = s"$clause $join, enforceReservedKeywords=$enforceReserved"
+            val plan = parsePlan(s"SELECT * FROM $clause $join")
+            assert(plan.collect { case j: Join => j.joinType } == Seq(joinType), clue)
+            assert(plan.collect { case a: SubqueryAlias => a }.isEmpty, clue)
+          }
+
+          // A table alias before the join keyword still names the PIVOT or UNPIVOT output.
+          val aliasedJoins = parsePlan(s"SELECT * FROM $clause p LEFT JOIN u ON p.k = u.k")
+            .collect { case j: Join => j }
+          assert(aliasedJoins.map(_.joinType) == Seq(LeftOuter), clause)
+          aliasedJoins.head.left match {
+            case SubqueryAlias(alias, _) => assert(alias.name == "p", clause)
+            case other => fail(s"expected an aliased $clause, got:\n$other")
+          }
+
+          // Quoted and IDENTIFIER(...) aliases still work, including for join keywords.
+          Seq(
+            "AS p2" -> "p2",
+            "AS `left`" -> "left",
+            "AS IDENTIFIER('p3')" -> "p3",
+            "AS IDENTIFIER('`left`')" -> "left")
+            .foreach { case (aliasSql, name) =>
+              val aliases = parsePlan(s"SELECT * FROM $clause $aliasSql")
+                .collect { case a: SubqueryAlias => a.alias }
+              assert(aliases == Seq(name), s"$clause $aliasSql")
+            }
+        }
+      }
+    }
+  }
+
+  test("SPARK-61976: the legacy config reads a join keyword after PIVOT or UNPIVOT as an alias") {
+    Seq(
+      "t PIVOT (sum(x) FOR y IN (1, 2))",
+      "t UNPIVOT (v FOR c IN (x, y))").foreach { clause =>
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "false") {
+        // By default, an unquoted join keyword is not a valid alias of the clause.
+        checkError(
+          exception = parseException(s"SELECT * FROM $clause AS left"),
+          condition = "PARSE_SYNTAX_ERROR",
+          parameters = Map("error" -> "'AS'", "hint" -> ""))
+
+        withSQLConf(SQLConf.LEGACY_ALLOW_KEYWORD_ALIAS_AFTER_PIVOT.key -> "true") {
+          // The previous behavior: LEFT is the alias, and the rest is an inner join.
+          val plan = parsePlan(s"SELECT * FROM $clause LEFT JOIN u ON t.k = u.k")
+          assert(plan.collect { case j: Join => j.joinType } == Seq(Inner), clause)
+          assert(plan.collect { case a: SubqueryAlias => a.alias } == Seq("LEFT"), clause)
+          Seq("AS left" -> "left", "p" -> "p").foreach { case (aliasSql, name) =>
+            val aliases = parsePlan(s"SELECT * FROM $clause $aliasSql")
+              .collect { case a: SubqueryAlias => a.alias }
+            assert(aliases == Seq(name), s"$clause $aliasSql")
+          }
+        }
+      }
+    }
+  }
+
   test("GAP FILL: clause parses into the expected UnresolvedGapFill") {
     // Minimal clause without PARTITION BY, optional clauses or a table alias.
     val minimal = singleGapFill(parsePlan(

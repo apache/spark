@@ -61,6 +61,7 @@ private[sql] trait SqlApiConf {
   def parserDfaCacheFlushRatio: Double
   def legacyParameterSubstitutionConstantsOnly: Boolean
   def legacyIdentifierClauseOnly: Boolean
+  def legacyAllowKeywordAliasAfterPivot: Boolean
   def timestampNanosTypesEnabled: Boolean
   def isFileTypeEnabled: Boolean
   def optionalReferencesEnabled: Boolean
@@ -126,6 +127,7 @@ private[sql] object DefaultSqlApiConf extends SqlApiConf {
   override def parserDfaCacheFlushRatio: Double = -1.0
   override def legacyParameterSubstitutionConstantsOnly: Boolean = false
   override def legacyIdentifierClauseOnly: Boolean = false
+  override def legacyAllowKeywordAliasAfterPivot: Boolean = false
   override def timestampNanosTypesEnabled: Boolean = SparkEnvUtils.isTesting
   override def isFileTypeEnabled: Boolean = false
   override def optionalReferencesEnabled: Boolean = false

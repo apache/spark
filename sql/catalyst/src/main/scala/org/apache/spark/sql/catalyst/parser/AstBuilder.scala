@@ -2364,8 +2364,8 @@ class AstBuilder extends DataTypeAstBuilder
     val pivotValues = ctx.pivotValues.asScala.map(visitPivotValue)
     val pivot = Pivot(None, pivotColumn, pivotValues.toSeq, aggregates, query)
 
-    if (ctx.errorCapturingIdentifier() != null) {
-      val alias = getIdentifierText(ctx.errorCapturingIdentifier())
+    if (ctx.pivotTableAlias != null) {
+      val alias = getPivotTableAlias(ctx.pivotTableAlias)
       SubqueryAlias(alias, pivot)
     } else {
       pivot
@@ -2450,12 +2450,21 @@ class AstBuilder extends DataTypeAstBuilder
     }
 
     // alias unpivot result
-    if (ctx.errorCapturingIdentifier() != null) {
-      val alias = getIdentifierText(ctx.errorCapturingIdentifier())
+    if (ctx.pivotTableAlias != null) {
+      val alias = getPivotTableAlias(ctx.pivotTableAlias)
       SubqueryAlias(alias, filtered)
     } else {
       filtered
     }
+  }
+
+  /**
+   * Returns the table alias of a PIVOT or UNPIVOT clause. The errorCapturingIdentifier
+   * alternative only parses when spark.sql.legacy.allowKeywordAliasAfterPivot is enabled.
+   */
+  private def getPivotTableAlias(ctx: PivotTableAliasContext): String = {
+    getIdentifierText(
+      Option[ParserRuleContext](ctx.strictIdentifier).getOrElse(ctx.errorCapturingIdentifier))
   }
 
   /**

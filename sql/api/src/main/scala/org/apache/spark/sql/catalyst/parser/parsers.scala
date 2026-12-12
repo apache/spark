@@ -525,6 +525,7 @@ object AbstractParser extends Logging {
     parser.double_quoted_identifiers = conf.doubleQuotedIdentifiers
     parser.parameter_substitution_enabled = !conf.legacyParameterSubstitutionConstantsOnly
     parser.legacy_identifier_clause_only = conf.legacyIdentifierClauseOnly
+    parser.legacy_keyword_alias_after_pivot = conf.legacyAllowKeywordAliasAfterPivot
     parser.single_character_pipe_operator_enabled = conf.singleCharacterPipeOperatorEnabled
     parser.file_type_enabled = conf.isFileTypeEnabled
     tokenStream.getTokenSource match {

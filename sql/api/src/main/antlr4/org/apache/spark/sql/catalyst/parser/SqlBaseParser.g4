@@ -55,6 +55,13 @@ options { tokenVocab = SqlBaseLexer; }
   public boolean legacy_identifier_clause_only = false;
 
   /**
+   * When true, an unquoted keyword that is not a valid table alias elsewhere, such as LEFT, is
+   * still read as the table alias after PIVOT and UNPIVOT, as before SPARK-61976.
+   * Controlled by spark.sql.legacy.allowKeywordAliasAfterPivot configuration.
+   */
+  public boolean legacy_keyword_alias_after_pivot = false;
+
+  /**
    * When true, the single character pipe token '|' can be used as an alternative to '|>' for
    * SQL pipe operators. When false, only '|>' is recognized as a pipe operator.
    */
@@ -1268,10 +1275,8 @@ groupingSet
     | expression
     ;
 
-// TODO(SPARK-61976): The trailing alias still consumes a following join keyword, such as LEFT,
-// as an alias in the default keyword mode.
 pivotClause
-    : PIVOT LEFT_PAREN aggregates=namedExpressionSeq FOR pivotColumn IN LEFT_PAREN pivotValues+=pivotValue (COMMA pivotValues+=pivotValue)* RIGHT_PAREN RIGHT_PAREN (AS? errorCapturingIdentifier)?
+    : PIVOT LEFT_PAREN aggregates=namedExpressionSeq FOR pivotColumn IN LEFT_PAREN pivotValues+=pivotValue (COMMA pivotValues+=pivotValue)* RIGHT_PAREN RIGHT_PAREN pivotTableAlias?
     ;
 
 pivotColumn
@@ -1283,12 +1288,17 @@ pivotValue
     : expression (AS? errorCapturingIdentifier)?
     ;
 
-// TODO(SPARK-61976): The trailing alias still consumes a following join keyword, such as LEFT,
-// as an alias in the default keyword mode.
+// The table alias of a PIVOT or UNPIVOT clause. An unquoted join keyword such as LEFT starts the
+// join that follows, unless legacy_keyword_alias_after_pivot reads it as the alias.
+pivotTableAlias
+    : AS? strictIdentifier
+    | {legacy_keyword_alias_after_pivot}? AS? errorCapturingIdentifier
+    ;
+
 unpivotClause
     : UNPIVOT nullOperator=unpivotNullClause? LEFT_PAREN
         operator=unpivotOperator
-      RIGHT_PAREN (AS? errorCapturingIdentifier)?
+      RIGHT_PAREN pivotTableAlias?
     ;
 
 unpivotNullClause
