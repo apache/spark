@@ -1,7 +1,6 @@
 ---
 layout: global
-displayTitle: GraphX Programming Guide
-title: GraphX
+title: GraphX Programming Guide
 description: GraphX graph processing library guide for Spark SPARK_VERSION_SHORT
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more

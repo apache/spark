@@ -24,6 +24,7 @@ import java.util.Locale
 import scala.jdk.CollectionConverters._
 
 import com.fasterxml.jackson.core.StreamReadConstraints
+import com.fasterxml.jackson.databind.ObjectMapper
 
 import org.apache.spark.{SparkException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -898,6 +899,43 @@ class JsonFunctionsSuite extends SharedSparkSession {
     checkAnswer(
       df2.select(to_json($"a")),
       Row("""{"a":1}""") :: Nil)
+  }
+
+  test("to_json - map with BINARY keys") {
+    val cafe = Array[Byte](0xCA.toByte, 0xFE.toByte)
+    // Equal keys in different rows get the same name.
+    val df = Seq(cafe, cafe.clone()).toDF("b").select(map($"b", lit(3)).as("m"))
+    checkAnswer(df.select(to_json($"m")), Row("""{"yv4=":3}""") :: Row("""{"yv4=":3}""") :: Nil)
+    assert(df.toJSON.collect().toSeq === Seq("""{"m":{"yv4=":3}}""", """{"m":{"yv4=":3}}"""))
+    // A key is encoded in base64, like a value.
+    checkAnswer(sql("SELECT to_json(map(X'CAFE', X'CAFE'))"), Row("""{"yv4=":"yv4="}"""))
+    checkAnswer(
+      sql("SELECT to_json(map(X'FF', 3, X'00', 1, X'7F', 2), map('sortKeys', 'true'))"),
+      Row("""{"/w==":3,"AA==":1,"fw==":2}"""))
+  }
+
+  test("JSON writers support legacy BINARY map key names") {
+    val mapper = new ObjectMapper()
+    for (legacy <- Seq(false, true)) {
+      withSQLConf(SQLConf.LEGACY_JSON_BINARY_MAP_KEY_TO_STRING.key -> legacy.toString) {
+        val bytes = Array[Byte](0xCA.toByte, 0xFE.toByte)
+        val df = Seq(bytes).toDF("b").select(map($"b", $"b").as("m"))
+        val maps = Seq(
+          mapper.readTree(df.select(to_json($"m")).as[String].head()),
+          mapper.readTree(df.toJSON.head()).get("m"),
+          mapper.readTree(df.selectExpr("JSON_ARRAY(m)").as[String].head()).get(0),
+          mapper.readTree(df.selectExpr("JSON_OBJECT('m' VALUE m)").as[String].head()).get("m"))
+        maps.foreach { m =>
+          val key = m.fieldNames().next()
+          if (legacy) {
+            assert(key.matches("\\[B@[0-9a-f]+"))
+          } else {
+            assert(key === "yv4=")
+          }
+          assert(m.get(key).asText() === "yv4=")
+        }
+      }
+    }
   }
 
   test("to_json with option (timestampFormat)") {

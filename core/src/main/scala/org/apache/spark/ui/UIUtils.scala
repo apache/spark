@@ -597,7 +597,7 @@ private[spark] object UIUtils extends Logging {
                   <div class="cached-rdd">{n.id}</div>
                 } ++
                 g.rootCluster.getBarrierClusters.map { c =>
-                  <div class="barrier-rdd">{c.id}</div>
+                  <div class="barrier-rdd">{RDDOperationGraph.sanitizeClusterId(c.id)}</div>
                 } ++
                 g.rootCluster.getIndeterminateNodes.map { n =>
                   <div class="indeterminate-rdd">{n.id}</div>
