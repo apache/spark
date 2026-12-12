@@ -33,7 +33,7 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.v2.V2CommandExec
-import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
+import org.apache.spark.sql.execution.exchange.{PipelinedShuffleResultExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLExecutionEnd, SparkListenerSQLExecutionStart}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf.SQL_EVENT_TRUNCATE_LENGTH
@@ -134,15 +134,28 @@ object SQLExecution extends Logging {
   private[execution] def cleanupShuffleDependencies(
       queryExecution: QueryExecution,
       executionId: Long): Unit = {
+    cleanupShuffleDependencies(queryExecution, executionId, None)
+  }
+
+  private def cleanupShuffleDependencies(
+      queryExecution: QueryExecution,
+      executionId: Long,
+      distributedActionPlan: Option[SparkPlan]): Unit = {
     val sc = queryExecution.sparkSession.sparkContext
     try {
-      val shuffleIds = queryExecution.executedPlan match {
-        case command: V2CommandExec =>
-          command.children.flatMap(extractShuffleIds)
-        case dataWritingCommand: DataWritingCommandExec =>
-          extractShuffleIds(dataWritingCommand.child)
-        case plan =>
-          extractShuffleIds(plan)
+      val shuffleIds = distributedActionPlan match {
+        // The result node already cleaned its pipelined dependencies in collectWithPlan.
+        case Some(selected) => selected.collect {
+          case s: ShuffleExchangeExec if !s.pipelined => s.initializedShuffleId
+        }.flatten
+        case None => queryExecution.executedPlan match {
+          case command: V2CommandExec =>
+            command.children.flatMap(extractShuffleIds)
+          case dataWritingCommand: DataWritingCommandExec =>
+            extractShuffleIds(dataWritingCommand.child)
+          case plan =>
+            extractShuffleIds(plan)
+        }
       }
       shuffleIds.foreach { shuffleId =>
         queryExecution.shuffleCleanupMode match {
@@ -347,7 +360,8 @@ object SQLExecution extends Logging {
         sparkSession.artifactManager.withResources {
           withSessionTagsApplied(sparkSession) {
             var ex: Option[Throwable] = None
-            var isExecutedPlanAvailable = false
+            var plan = Option.empty[SparkPlan]
+            var listenerPlan = Option.empty[(PipelinedShuffleResultExec, SparkPlan)]
             val startTime = System.nanoTime()
             val startEvent = SparkListenerSQLExecutionStart(
               executionId = executionId,
@@ -368,22 +382,34 @@ object SQLExecution extends Logging {
                   sc.listenerBus.post(startEvent)
                   throw e
                 case Right(f) =>
-                  val planDesc = planDescription(
-                    queryExecution, sparkSession.sessionState.conf.uiExplainMode)
-                  val planInfo = try {
-                    SparkPlanInfo.fromSparkPlan(queryExecution.executedPlan)
+                  plan = try {
+                    Some(queryExecution.executedPlan)
                   } catch {
                     case NonFatal(e) =>
-                      logDebug("Failed to generate SparkPlanInfo", e)
-                      // If the queryExecution already failed before this, we are not able to
-                      // generate the the plan info, so we use and empty graphviz node to make the
-                      // UI happy
-                      SparkPlanInfo.EMPTY
+                      logDebug("Failed to obtain executed plan for SQL start event", e)
+                      None
                   }
-                  sc.listenerBus.post(
-                    startEvent.copy(physicalPlanDescription = planDesc, sparkPlanInfo = planInfo))
-                  isExecutedPlanAvailable = true
-                  f()
+                  def runAction(): T = {
+                    val planDesc = planDescription(
+                      queryExecution, sparkSession.sessionState.conf.uiExplainMode)
+                    val planInfo = plan match {
+                      case None => SparkPlanInfo.EMPTY
+                      case Some(p) =>
+                        try SparkPlanInfo.fromSparkPlan(p) catch {
+                          case NonFatal(e) =>
+                            logDebug("Failed to generate SparkPlanInfo", e)
+                            SparkPlanInfo.EMPTY
+                        }
+                    }
+                    sc.listenerBus.post(startEvent.copy(
+                      physicalPlanDescription = planDesc, sparkPlanInfo = planInfo))
+                    f()
+                  }
+                  plan match {
+                    case Some(p: PipelinedShuffleResultExec) =>
+                      p.withAction(selected => listenerPlan = Some((p, selected)))(runAction())
+                    case _ => runAction()
+                  }
               }
             } catch {
               case e: Throwable =>
@@ -413,8 +439,8 @@ object SQLExecution extends Logging {
                       e.getClass.getName
                   }
                 }
-                if (queryExecution.shuffleCleanupMode != DoNotCleanup && isExecutedPlanAvailable) {
-                  cleanupShuffleDependencies(queryExecution, executionId)
+                if (queryExecution.shuffleCleanupMode != DoNotCleanup && plan.isDefined) {
+                  cleanupShuffleDependencies(queryExecution, executionId, listenerPlan.map(_._2))
                 }
                 val event = SparkListenerSQLExecutionEnd(
                   executionId,
@@ -429,6 +455,7 @@ object SQLExecution extends Logging {
                 // `QueryExecutionListener` can track more cases.
                 event.executionName = name
                 event.duration = endTime - startTime
+                event.pipelinedPlan = listenerPlan
                 event.qe = queryExecution
                 event.executionFailure = ex
                 // Snapshot the `@volatile` `dagScheduler` once and share it across both reads

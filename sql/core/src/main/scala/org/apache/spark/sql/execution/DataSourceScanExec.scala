@@ -441,7 +441,7 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
     SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, driverMetrics.values.toSeq)
   }
 
-  private def isDynamicPruningFilter(e: Expression): Boolean =
+  protected def isDynamicPruningFilter(e: Expression): Boolean =
     e.exists(_.isInstanceOf[PlanExpression[_]])
 
 
@@ -1130,16 +1130,28 @@ case class FileSourceScanExec(
       new FileSourceOptions(CaseInsensitiveMap(relation.options)))
   }
 
+  @transient private lazy val staticReadPartitions: Seq[FilePartition] =
+    computeReadPartitions(selectedPartitions)
+
   /**
-   * Create an RDD for non-bucketed reads.
-   * The bucketed variant of this function is [[createBucketedReadRDD]].
-   *
-   * @param readFile a function to read each (part of a) file.
-   * @param selectedPartitions Hive-style partition that are part of the read.
+   * Partition count of the scan's output RDD when no dynamic pruning filter is present, computed
+   * without materializing `inputRDD` (which builds reader closures and posts driver metrics before
+   * an execution ID is active).
    */
-  private def createReadRDD(
-      readFile: PartitionedFile => Iterator[InternalRow],
-      selectedPartitions: ScanFileListing): RDD[InternalRow] = {
+  private[sql] def staticNumPartitions: Option[Int] = {
+    if (partitionFilters.exists(isDynamicPruningFilter) ||
+        dataFilters.exists(isDynamicPruningFilter)) {
+      None
+    } else if (useSingleTaskExecution) {
+      Some(1)
+    } else if (bucketedScan) {
+      Some(optionalNumCoalescedBuckets.getOrElse(relation.bucketSpec.get.numBuckets))
+    } else {
+      Some(staticReadPartitions.size)
+    }
+  }
+
+  private def computeReadPartitions(selectedPartitions: ScanFileListing): Seq[FilePartition] = {
     val openCostInBytes = getSqlConf(relation.sparkSession).filesOpenCostInBytes
     val maxSplitBytes =
       FilePartition.maxSplitBytes(relation.sparkSession, selectedPartitions)
@@ -1178,8 +1190,25 @@ case class FileSourceScanExec(
       }
     }.toArray.sortBy(_.length)(implicitly[Ordering[Long]].reverse)
 
-    val partitions = FilePartition
+    FilePartition
       .getFilePartitions(relation.sparkSession, splitFiles.toImmutableArraySeq, maxSplitBytes)
+  }
+
+  /**
+   * Create an RDD for non-bucketed reads.
+   * The bucketed variant of this function is [[createBucketedReadRDD]].
+   *
+   * @param readFile a function to read each (part of a) file.
+   * @param selectedPartitions Hive-style partition that are part of the read.
+   */
+  private def createReadRDD(
+      readFile: PartitionedFile => Iterator[InternalRow],
+      selectedPartitions: ScanFileListing): RDD[InternalRow] = {
+    val partitions = if (selectedPartitions eq this.selectedPartitions) {
+      staticReadPartitions
+    } else {
+      computeReadPartitions(selectedPartitions)
+    }
 
     new FileScanRDD(relation.sparkSession, readFile, partitions,
       new StructType(requiredSchema.fields ++ relation.partitionSchema.fields),

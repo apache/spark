@@ -3204,6 +3204,18 @@ class TaskSetManagerSuite
   test("pipelined task set counts an executor-loss failure that would normally be uncounted") {
     sc = new SparkContext("local", "test")
     sched = new FakeTaskScheduler(sc, ("exec1", "host1"))
+    var reportedException: Option[Throwable] = None
+    val dagScheduler = new FakeDAGScheduler(sc, sched) {
+      override def taskSetFailed(
+          taskSet: TaskSet,
+          reason: String,
+          exception: Option[Throwable]): Unit = {
+        reportedException = exception
+        super.taskSetFailed(taskSet, reason, exception)
+      }
+    }
+    sched.dagScheduler.stop()
+    sched.setDAGScheduler(dagScheduler)
     val taskSet = pipelinedTaskSet()
     val clock = new ManualClock
     clock.advance(1)
@@ -3213,11 +3225,12 @@ class TaskSetManagerSuite
     assert(offerResult.isDefined)
     // ExecutorLostFailure with exitCausedByApp=false is normally NOT counted toward task failures,
     // so a non-pipelined task set would not abort. For a pipelined task set it counts, so the
-    // single failure aborts the group.
+    // single failure aborts the group with PipelinedGroupLostException.
     manager.handleFailedTask(offerResult.get.taskId, TaskState.FINISHED,
       ExecutorLostFailure("exec1", exitCausedByApp = false, reason = None))
     assert(sched.taskSetsFailed.contains(taskSet.id),
       "a pipelined task set must count executor loss and abort")
+    assert(reportedException.exists(_.isInstanceOf[PipelinedGroupLostException]))
   }
 
   // A kill or a denied commit is not counted for a regular task set, so its task is retried. A

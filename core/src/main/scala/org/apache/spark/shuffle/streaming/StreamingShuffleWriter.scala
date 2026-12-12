@@ -432,6 +432,7 @@ class StreamingShuffleWriter[K, V](
   private def throwErrorIfExists(): Unit = {
     context.getTaskFailure.foreach { throw _ }
     errorNotifier.throwErrorIfExists()
+    context.killTaskIfInterrupted()
   }
 
   private def newBuffer(): TimestampedBuffer = {

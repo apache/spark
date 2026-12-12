@@ -410,4 +410,83 @@ class StreamingShuffleWriterSuite
       }
     }
   }
+
+  test("writer exits backpressure wait when task is interrupted") {
+    val conf = newConf().set(STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE, 1024)
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val writer = newWriter(sc, context)
+        // Bind a client whose writes stay in flight (never firing the completion listener that
+        // releases semaphore permits), so the writer blocks on backpressure in newBuffer().
+        val client = mock[TransportClient]
+        val channel = mock[Channel]
+        val channelConfig = mock[ChannelConfig]
+        val pendingFuture = mock[ChannelFuture]
+        val inFlight = new java.util.concurrent.CopyOnWriteArrayList[ByteBuf]()
+        val buffersSent = new java.util.concurrent.CountDownLatch(2)
+        when(client.getChannel).thenReturn(channel)
+        when(channel.config).thenReturn(channelConfig)
+        when(pendingFuture.addListener(any[GenericFutureListener[ChannelFuture]]))
+          .thenReturn(pendingFuture)
+        when(client.send(any[ByteBuf])).thenAnswer { invocation =>
+          inFlight.add(invocation.getArgument[ByteBuf](0))
+          buffersSent.countDown()
+          pendingFuture
+        }
+        writer.transportServerHandler.futureClients(0).complete(client)
+
+        val interruptor = new Thread(() => {
+          buffersSent.await(10, java.util.concurrent.TimeUnit.SECONDS)
+          Thread.sleep(50)
+          context.markInterrupted("job group cancelled")
+        })
+        interruptor.setDaemon(true)
+        interruptor.start()
+        try {
+          val error = intercept[TaskKilledException] {
+            writer.write((1 to 5000).iterator.map(i => (i, i)))
+          }
+          assert(error.reason == "job group cancelled")
+        } finally {
+          inFlight.forEach(_.release())
+        }
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("writer exits termination-ack wait when task is interrupted") {
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val writer = newWriter(sc, context)
+        val termSent = new java.util.concurrent.CountDownLatch(1)
+        bindMockClient(writer, 0) { buf =>
+          val decoded = StreamingShuffleMessage.decode(buf.copy())
+          try {
+            if (decoded.isInstanceOf[TerminationControlMessage]) {
+              termSent.countDown()
+            }
+          } finally {
+            decoded.release()
+          }
+        }
+        val interruptor = new Thread(() => {
+          termSent.await(10, java.util.concurrent.TimeUnit.SECONDS)
+          Thread.sleep(50)
+          context.markInterrupted("job group cancelled")
+        })
+        interruptor.setDaemon(true)
+        interruptor.start()
+        val error = intercept[TaskKilledException] {
+          writer.write(Iterator.single((1, 2)))
+        }
+        assert(error.reason == "job group cancelled")
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
 }
