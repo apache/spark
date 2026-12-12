@@ -130,7 +130,7 @@ object TypeUtils extends QueryErrorsBase {
    * as sets or maps.
    */
   def typeWithProperEquals(dataType: DataType): Boolean = dataType match {
-    case BinaryType => false
+    case BinaryType | UuidType => false
     case s: StringType => s.supportsBinaryEquality
     case _: AtomicType => true
     case _ => false

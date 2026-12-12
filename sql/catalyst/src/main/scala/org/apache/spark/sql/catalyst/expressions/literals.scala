@@ -66,6 +66,7 @@ object Literal {
   val FalseLiteral: Literal = Literal(false, BooleanType)
 
   def apply(v: Any): Literal = v match {
+    case u: java.util.UUID => Literal(TypeOps(UuidType).get.toCatalyst(u), UuidType)
     case i: Int => Literal(i, IntegerType)
     case l: Long => Literal(l, LongType)
     case d: Double => Literal(d, DoubleType)
@@ -125,6 +126,7 @@ object Literal {
     case JavaChar.TYPE => StringType
 
     // java classes
+    case _ if clz == classOf[java.util.UUID] => UuidType
     case _ if clz == classOf[LocalDate] => DateType
     case _ if clz == classOf[Date] => DateType
     case _ if clz == classOf[LocalTime] => TimeType()
@@ -254,6 +256,7 @@ object Literal {
     def doValidate(v: Any, dataType: DataType): Boolean = dataType match {
       case _ if v == null => true
       case ObjectType(cls) => cls.isInstance(v)
+      case UuidType => v.isInstanceOf[Array[Byte]] && v.asInstanceOf[Array[Byte]].length == 16
       case udt: UserDefinedType[_] => doValidate(v, udt.sqlType)
       case dt => PhysicalDataType(dataType) match {
         case PhysicalArrayType(et, _) =>
@@ -537,6 +540,7 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
 
   override def toString: String = value match {
     case null => "null"
+    case _ if dataType == UuidType => TypeOps(UuidType).get.format(value)
     case binary: Array[Byte] => "0x" + HexFormat.of().withUpperCase().formatHex(binary)
     case d: ArrayBasedMapData => s"map(${d.toString})"
     case other =>
@@ -746,6 +750,7 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
     case (v: VariantVal, variantType: VariantType) => s"PARSE_JSON('${v.toJson(timeZoneId)}')"
     // FILE has no literal syntax; render the form of its SQL value, as for display.
     case (_, ft: FileType) => TypeOps(ft).get.toSQLValue(value)
+    case (_, UuidType) => TypeOps(UuidType).get.toSQLValue(value)
     case _ => value.toString
   }
 }

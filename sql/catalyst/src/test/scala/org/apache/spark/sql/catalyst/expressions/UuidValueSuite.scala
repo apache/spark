@@ -1,0 +1,266 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.catalyst.expressions
+
+import java.util.UUID
+
+import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow, JavaTypeInference, ScalaReflection}
+import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCoercion}
+import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
+import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectSet, CollectUnion}
+import org.apache.spark.sql.catalyst.plans.SQLHelper
+import org.apache.spark.sql.catalyst.types.ops.TypeOps
+import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData, TypeUtils, UuidUtils}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types._
+
+class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHelper {
+  private val values = Seq(
+    "00000000-0000-0000-0000-000000000000",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    "00112233-4455-6677-8899-aabbccddeeff",
+    "7fffffff-ffff-ffff-ffff-ffffffffffff",
+    "80000000-0000-0000-0000-000000000000",
+    "00000000-0000-0000-7fff-ffffffffffff",
+    "00000000-0000-0000-8000-000000000000",
+    "00112233-4455-f677-0899-aabbccddeeff").map(UUID.fromString)
+
+  test("UUID JVM encoder inference and round trip") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      assert(ScalaReflection.encoderFor[UUID].dataType == UuidType)
+      assert(JavaTypeInference.encoderFor(classOf[UUID]).dataType == UuidType)
+      val encoder = ExpressionEncoder[UUID]().resolveAndBind()
+      val serialize = encoder.createSerializer()
+      val deserialize = encoder.createDeserializer()
+      val value = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+      val row = serialize(value).copy()
+      assert(row.getBinary(0).toSeq ==
+        Seq[Byte](0, 17, 34, 51, 68, 85, 102, 119, -120, -103, -86, -69, -52, -35, -18, -1))
+      assert(deserialize(row) == value)
+      values.foreach(v => assert(deserialize(serialize(v)) == v))
+      assert(deserialize(serialize(null)) == null)
+    }
+  }
+
+  test("all UUID bits survive converters, literals, and generated evaluation") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val toCatalyst = CatalystTypeConverters.createToCatalystConverter(UuidType)
+      val toScala = CatalystTypeConverters.createToScalaConverter(UuidType)
+      values.foreach { value =>
+        val literal = Literal(value)
+        assert(literal.dataType == UuidType)
+        assert(toScala(toCatalyst(value)) == value)
+        assert(toScala(Literal.create(value, UuidType).value) == value)
+        val bytes = UuidUtils.toBytes(value)
+        val external = UuidUtils.fromBytes(bytes)
+        bytes(0) = (bytes(0) ^ 1).toByte
+        assert(external == value)
+        assert(UuidUtils.toBytes(value).toSeq == literal.value.asInstanceOf[Array[Byte]].toSeq)
+        assert(literal.toString == value.toString)
+        assert(literal.sql == s"UUID '$value'")
+        checkEvaluation(literal, UuidUtils.toBytes(value))
+        checkEvaluation(Cast(literal, StringType), value.toString)
+      }
+      assert(toCatalyst(null) == null)
+      assert(toCatalyst(None) == null)
+      assert(toScala(null) == null)
+      checkEvaluation(Literal.default(UuidType), new Array[Byte](16))
+      intercept[IllegalArgumentException] { Literal(new Array[Byte](15), UuidType) }
+      intercept[IllegalArgumentException] { UuidUtils.fromBytes(new Array[Byte](17)) }
+    }
+  }
+
+  test("UUID row projections copy byte arrays") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val input = UuidUtils.toBytes(values(2))
+      val expected = input.clone()
+      val reference = BoundReference(0, UuidType, nullable = true)
+      val row = InternalRow(input)
+      val unsafe = UnsafeProjection.create(Seq(reference))(row).copy()
+      val safe = SafeProjection.create(Seq(reference))(row)
+      val interpreted = new InterpretedSafeProjection(Seq(reference))(row)
+      val unsafeInterpreted =
+        InterpretedUnsafeProjection.createProjection(Seq(reference))(row).copy()
+      input(0) = 99
+      Seq(unsafe, safe, interpreted, unsafeInterpreted).foreach { projected =>
+        assert(projected.getBinary(0).toSeq == expected.toSeq)
+      }
+      val safeFromUnsafe = SafeProjection.create(Seq(reference))(unsafe)
+      unsafe.pointTo(new Array[Byte](unsafe.getSizeInBytes), unsafe.getSizeInBytes)
+      assert(safeFromUnsafe.getBinary(0).toSeq == expected.toSeq)
+      checkEvaluation(reference, null, InternalRow(null))
+    }
+  }
+
+  test("UUID equality, unsigned ordering, membership and map keys use byte contents") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val value = Literal(values(2))
+      val copy = Literal(values(2))
+      assert(!TypeUtils.typeWithProperEquals(UuidType))
+      checkEvaluation(EqualTo(value, copy), true)
+      checkEvaluation(EqualNullSafe(value, copy), true)
+      checkEvaluation(In(value, Seq(copy)), true)
+      checkEvaluation(InSet(value, Set(copy.value)), true)
+      checkEvaluation(InSet(Literal(values(0)), Set(copy.value, null)), null)
+      checkEvaluation(InSet(Literal.create(null, UuidType), Set(copy.value)), null)
+      Seq((values(0), values(1)), (values(3), values(4)), (values(5), values(6)))
+        .foreach { case (low, high) =>
+          checkEvaluation(LessThan(Literal(low), Literal(high)), true)
+          assert(TypeUtils.getInterpretedOrdering(UuidType)
+            .compare(UuidUtils.toBytes(low), UuidUtils.toBytes(high)) < 0)
+        }
+      val map = CreateMap(Seq(value, Literal(7)))
+      checkEvaluation(GetMapValue(map, copy), 7)
+      val array = CreateArray(Seq(value, copy))
+      checkEvaluation(ArrayContains(array, copy), true)
+      checkEvaluation(Size(ArrayDistinct(array)), 1)
+    }
+  }
+
+  test("UUID SQL hashes use canonical bytes with normal seed chaining and null semantics") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val vectors = Seq(
+        (values(0), -300363099, -3510225485978208079L),
+        (values(1), -1210324667, -8690740447264083704L),
+        (values(2), -2044079851, 3276160142417250311L))
+      vectors.foreach { case (value, murmur, xxhash) =>
+        checkEvaluation(Murmur3Hash(Seq(Literal(value)), 42), murmur)
+        checkEvaluation(XxHash64(Seq(Literal(value)), 42L), xxhash)
+      }
+      values.foreach { value =>
+        val uuid = Literal(value)
+        val binary = Literal(UuidUtils.toBytes(value))
+        val uuidArgs = Seq(Literal(17), uuid, Literal.create(null, UuidType), uuid)
+        val binaryArgs = Seq(Literal(17), binary, Literal.create(null, BinaryType), binary)
+        checkEvaluation(Murmur3Hash(Seq(uuid), 42), Murmur3Hash(Seq(binary), 42).eval())
+        checkEvaluation(XxHash64(Seq(uuid), 42L), XxHash64(Seq(binary), 42L).eval())
+        checkEvaluation(Murmur3Hash(uuidArgs, 42), Murmur3Hash(binaryArgs, 42).eval())
+        checkEvaluation(XxHash64(uuidArgs, 42L), XxHash64(binaryArgs, 42L).eval())
+      }
+      checkEvaluation(Murmur3Hash(Seq(Literal.create(null, UuidType)), 42), 42)
+      checkEvaluation(XxHash64(Seq(Literal.create(null, UuidType)), 42L), 42L)
+    }
+  }
+
+  test("UUID duplicate map keys use content equality") {
+    withSQLConf(
+      SQLConf.UUID_TYPE_ENABLED.key -> "true",
+      SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      val first = Literal(values(2))
+      val same = Literal(new UUID(values(2).getMostSignificantBits,
+        values(2).getLeastSignificantBits))
+      val map = CreateMap(Seq(first, Literal(1), same, Literal(2)))
+      checkEvaluation(Size(map), 1)
+      checkEvaluation(GetMapValue(map, first), 2)
+    }
+  }
+
+  test("UUID collect_set deduplicates contents through buffer serialization") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val aggregate = CollectSet(BoundReference(0, UuidType, nullable = true))
+      val buffer = aggregate.createAggregationBuffer()
+      aggregate.update(buffer, InternalRow(UuidUtils.toBytes(values(2))))
+      aggregate.update(buffer, InternalRow(UuidUtils.toBytes(values(2))))
+      aggregate.update(buffer, InternalRow(null))
+      val restored = aggregate.deserialize(aggregate.serialize(buffer))
+      val result = aggregate.eval(restored).asInstanceOf[ArrayData]
+      assert(result.numElements() == 1)
+      assert(UuidUtils.fromBytes(result.getBinary(0)) == values(2))
+    }
+  }
+
+  test("UUID collect_union deduplicates contents through buffer serialization") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val aggregate = CollectUnion(
+        BoundReference(0, ArrayType(UuidType), nullable = true))
+      val buffer = aggregate.createAggregationBuffer()
+      val array = new GenericArrayData(Array[Any](
+        UuidUtils.toBytes(values(2)), UuidUtils.toBytes(values(2)), null))
+      aggregate.update(buffer, InternalRow(array))
+      val restored = aggregate.deserialize(aggregate.serialize(buffer))
+      val result = aggregate.eval(restored).asInstanceOf[ArrayData]
+      assert(result.numElements() == 1)
+      assert(UuidUtils.fromBytes(result.getBinary(0)) == values(2))
+    }
+  }
+
+  test("disabled UUID preview preserves existing Java bean inference") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      val inferred = JavaTypeInference.encoderFor(classOf[UUID]).dataType
+      assert(inferred.isInstanceOf[StructType])
+      val fields = inferred.asInstanceOf[StructType].fields
+      assert(fields.map(_.name).toSet == Set("leastSignificantBits", "mostSignificantBits"))
+      assert(fields.forall(_.dataType == LongType))
+    }
+  }
+
+  test("UUID does not acquire implicit coercions, assignments or unrelated casts") {
+    for (ansi <- Seq("true", "false")) {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> ansi) {
+        val otherTypes = Seq(StringType, BinaryType, IntegerType, BooleanType, VariantType)
+        otherTypes.foreach { other =>
+          assert(TypeCoercion.findWiderTypeForTwo(UuidType, other).isEmpty)
+          assert(AnsiTypeCoercion.findWiderTypeForTwo(UuidType, other).isEmpty)
+          assert(TypeCoercion.implicitCast(Literal(values.head), other).isEmpty)
+          assert(AnsiTypeCoercion.implicitCast(Literal(values.head), other).isEmpty)
+          assert(TypeCoercion.implicitCast(Literal.default(other), UuidType).isEmpty)
+          assert(AnsiTypeCoercion.implicitCast(Literal.default(other), UuidType).isEmpty)
+          assert(!Cast.canANSIStoreAssign(UuidType, other))
+          assert(!Cast.canANSIStoreAssign(other, UuidType))
+          assert(!Cast.canUpCast(UuidType, other))
+          assert(!Cast.canCast(other, UuidType))
+          assert(!Cast.canAnsiCast(other, UuidType))
+          if (other != StringType) {
+            assert(!Cast.canCast(UuidType, other))
+            assert(!Cast.canAnsiCast(UuidType, other))
+          }
+        }
+        assert(TypeCoercion.findWiderTypeForTwo(UuidType, NullType).contains(UuidType))
+        assert(Cast.canCast(NullType, UuidType))
+        assert(Cast.canANSIStoreAssign(NullType, UuidType))
+        checkEvaluation(Cast(Literal.create(null, NullType), UuidType), null)
+        Seq(
+          (UuidType, StringType),
+          (ArrayType(UuidType), ArrayType(StringType)),
+          (MapType(StringType, UuidType), MapType(StringType, StringType)),
+          (new StructType().add("id", UuidType), new StructType().add("id", StringType)))
+          .foreach { case (source, target) =>
+            val assignment = Cast(Literal.create(null, source), target)
+            assignment.setTagValue(Cast.BY_TABLE_INSERTION, ())
+            assert(assignment.checkInputDataTypes().isFailure)
+          }
+      }
+    }
+  }
+
+  test("UUID JVM boundaries respect the default-off gate") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      Seq[() => Any](
+        () => ExpressionEncoder[UUID](),
+        () => Literal(values.head),
+        () => TypeOps(UuidType).get.toCatalyst(values.head)).foreach { action =>
+        checkError(
+          exception = intercept[AnalysisException](action()),
+          condition = "UNSUPPORTED_UUID_TYPE",
+          parameters = Map.empty)
+      }
+    }
+  }
+}
