@@ -25,9 +25,9 @@ import scala.collection.mutable.ArrayBuffer
 import org.apache.spark.storage.StorageUtils
 
 /**
- * An OutputStream that writes to fixed-size chunks of byte arrays.
+ * An OutputStream that writes to chunks of byte arrays.
  *
- * @param chunkSize size of each chunk, in bytes.
+ * @param chunkSize default size of each chunk, in bytes.
  */
 private[spark] class ChunkedByteBufferOutputStream(
     chunkSize: Int,
@@ -41,13 +41,17 @@ private[spark] class ChunkedByteBufferOutputStream(
   /** Index of the last chunk. Starting with -1 when the chunks array is empty. */
   private[this] var lastChunkIndex = -1
 
+  /** Allows a shorter chunk at the end of a logical block. */
+  protected def nextChunkSize(index: Int): Int = chunkSize
+
+  private[this] var currentChunkSize = 0
+
   /**
    * Next position to write in the last chunk.
    *
-   * If this equals chunkSize, it means for next write we need to allocate a new chunk.
-   * This can also never be 0.
+   * If this equals currentChunkSize, the next write allocates a new chunk.
    */
-  private[this] var position = chunkSize
+  private[this] var position = 0
   private[this] var _size = 0L
   private[this] var closed: Boolean = false
 
@@ -73,7 +77,7 @@ private[spark] class ChunkedByteBufferOutputStream(
     var written = 0
     while (written < len) {
       allocateNewChunkIfNeeded()
-      val thisBatch = math.min(chunkSize - position, len - written)
+      val thisBatch = math.min(currentChunkSize - position, len - written)
       chunks(lastChunkIndex).put(bytes, written + off, thisBatch)
       written += thisBatch
       position += thisBatch
@@ -83,8 +87,10 @@ private[spark] class ChunkedByteBufferOutputStream(
 
   @inline
   private def allocateNewChunkIfNeeded(): Unit = {
-    if (position == chunkSize) {
-      chunks += allocator(chunkSize)
+    if (position == currentChunkSize) {
+      val capacity = nextChunkSize(lastChunkIndex + 1)
+      chunks += allocator(capacity)
+      currentChunkSize = capacity
       lastChunkIndex += 1
       position = 0
     }
@@ -107,7 +113,7 @@ private[spark] class ChunkedByteBufferOutputStream(
         ret(i) = chunks(i)
         ret(i).flip()
       }
-      if (position == chunkSize) {
+      if (position == currentChunkSize) {
         ret(lastChunkIndex) = chunks(lastChunkIndex)
         ret(lastChunkIndex).flip()
       } else {
