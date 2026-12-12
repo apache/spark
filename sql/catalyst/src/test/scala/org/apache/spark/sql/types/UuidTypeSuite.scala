@@ -1,0 +1,127 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.types
+
+import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.expressions.Uuid
+import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
+import org.apache.spark.sql.catalyst.plans.SQLHelper
+import org.apache.spark.sql.catalyst.util.TypeUtils
+import org.apache.spark.sql.internal.{DefaultSqlApiConf, SQLConf}
+
+class UuidTypeSuite extends SparkFunSuite with SQLHelper {
+
+  test("SPARK-62609: UUID schema identity and nested DDL and JSON round trips") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val uuid = CatalystSqlParser.parseDataType("UUID")
+      assert(uuid eq UuidType)
+      assert(DataTypes.UuidType eq UuidType)
+      assert(uuid.asNullable eq UuidType)
+      assert(uuid.isInstanceOf[AtomicType])
+      assert(uuid.defaultSize == 16)
+      assert(uuid.typeName == "uuid")
+      assert(uuid.simpleString == "uuid")
+      assert(uuid.catalogString == "uuid")
+      assert(uuid.sql == "UUID")
+      assert(uuid.json == "\"uuid\"")
+      assert(CatalystSqlParser.parseDataType("uUiD") == uuid)
+      assert(DataType.fromJson(uuid.json) == uuid)
+
+      val schema = new StructType()
+        .add("id", uuid)
+        .add("ids", ArrayType(uuid, containsNull = false))
+        .add("lookup", MapType(uuid, new StructType().add("id", uuid)))
+      assert(DataType.fromJson(schema.json) == schema)
+      // DDL does not preserve collection element nullability.
+      assert(StructType.fromDDL(schema.toDDL) == schema.asNullable)
+      assert(CatalystSqlParser.parseDataType(schema.catalogString) == schema.asNullable)
+    }
+  }
+
+  test("SPARK-62609: UUID does not accept type parameters or typed literals") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      Seq("UUID()", "UUID(16)", "UUID(1, 2)", "UUID(99999999999999999999)",
+        "UUID COLLATE UTF8_BINARY").foreach { ddl =>
+        intercept[ParseException] {
+          CatalystSqlParser.parseDataType(ddl)
+        }
+      }
+      intercept[ParseException] {
+        CatalystSqlParser.parseExpression("UUID '00112233-4455-6677-8899-aabbccddeeff'")
+      }
+    }
+  }
+
+  test("SPARK-62609: disabled UUID metadata remains decodable but fails type validation") {
+    val uuidJson = "\"uuid\""
+    val nestedJson =
+      """{"type":"struct","fields":[{"name":"ids","type":{"type":"map","keyType":"uuid",
+        |"valueType":{"type":"array","elementType":"uuid","containsNull":true},
+        |"valueContainsNull":true},"nullable":true,"metadata":{}}]}""".stripMargin
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      Seq(uuidJson, nestedJson).foreach { json =>
+        val dataType = DataType.fromJson(json)
+        assert(DataType.fromJson(dataType.json) == dataType)
+        checkError(
+          exception = intercept[AnalysisException] {
+            TypeUtils.failUnsupportedDataType(dataType, SQLConf.get)
+          },
+          condition = "UNSUPPORTED_UUID_TYPE",
+          parameters = Map.empty)
+      }
+      TypeUtils.failUnsupportedDataType(
+        new StructType().add("id", StringType).add("raw", BinaryType), SQLConf.get)
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      Seq(uuidJson, nestedJson).foreach { json =>
+        TypeUtils.failUnsupportedDataType(DataType.fromJson(json), SQLConf.get)
+      }
+    }
+  }
+
+  test("SPARK-62609: UUID preview defaults to disabled") {
+    val conf = new SQLConf
+    assert(!conf.isUuidTypeEnabled)
+    assert(SQLConf.UUID_TYPE_ENABLED.defaultValue.contains(false))
+    assert(!DefaultSqlApiConf.isUuidTypeEnabled)
+  }
+
+  test("SPARK-62609: UUID DDL is gated recursively and uuid remains a non-reserved name") {
+    for (enabled <- Seq("true", "false"); ansi <- Seq("true", "false")) {
+      withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> enabled,
+        SQLConf.ANSI_ENABLED.key -> ansi,
+        SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "true") {
+        assert(CatalystSqlParser.parseTableSchema("uuid STRING") ==
+          new StructType().add("uuid", StringType))
+        assert(CatalystSqlParser.parseExpression("uuid()").sql == "uuid()")
+        assert(Uuid(Some(0L)).dataType == StringType)
+        Seq("UUID", "ARRAY<UUID>", "MAP<UUID, STRING>", "STRUCT<id: UUID>").foreach { ddl =>
+          if (enabled.toBoolean) {
+            assert(CatalystSqlParser.parseDataType(ddl).existsRecursively(_ == UuidType))
+          } else {
+            intercept[ParseException] {
+              CatalystSqlParser.parseDataType(ddl)
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -936,6 +936,7 @@ object DataSource extends Logging {
    * @param conf
    */
   def validateSchema(formatName: String, schema: StructType, conf: SQLConf): Unit = {
+    DataSourceUtils.checkNoUuidWrite(formatName, schema)
     val shouldAllowEmptySchema = conf.getConf(SQLConf.ALLOW_EMPTY_SCHEMAS_FOR_WRITES)
     def hasEmptySchema(schema: StructType): Boolean = {
       schema.isEmpty || schema.exists {
