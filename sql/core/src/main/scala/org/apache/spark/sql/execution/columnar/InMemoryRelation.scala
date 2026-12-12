@@ -482,6 +482,10 @@ case class InMemoryRelation(
 
   override def innerChildren: Seq[SparkPlan] = Seq(cachedPlan)
 
+  // Every relation reading this cache shares `cachedPlan`.
+  override protected def printInnerChildrenOnce: Boolean =
+    conf.getConf(SQLConf.DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED)
+
   override def doCanonicalize(): logical.LogicalPlan =
     withOutput(output.map(QueryPlan.normalizeExpressions(_, output)))
 
