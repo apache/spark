@@ -22,8 +22,8 @@ import scala.jdk.CollectionConverters.IteratorHasAsScala
 import org.apache.spark.SparkException
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, GenericInternalRow, Grouping, GroupingID, SubqueryExpression, WindowExpression, WindowFunction}
-import org.apache.spark.sql.catalyst.plans.logical.{Call, CommandResult, LocalRelation, LogicalPlan, OneRowRelation, PlanHelper, Project}
+import org.apache.spark.sql.catalyst.expressions.{Expression, GenericInternalRow, Grouping, GroupingID, SubqueryExpression, WindowExpression, WindowFunction}
+import org.apache.spark.sql.catalyst.plans.logical.{Call, CommandResult, LocalRelation, LogicalPlan, PlanHelper}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.connector.catalog.procedures.BoundProcedure
@@ -39,16 +39,13 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
   }
 
   private def invokeProcedures(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
-    // A CALL with an IN or correlated EXISTS subquery, a scalar subquery, or an aggregate, window
-    // function, grouping function or generator, in an argument is left for the analyzer to reject.
-    // The optimizer would rewrite the subquery into a join under the `Call`, fold a one-row scalar
-    // subquery into a literal, or fold away the other expressions.
+    // A CALL with a subquery, or an aggregate, window function, grouping function or generator, in
+    // an argument is left for the analyzer to reject. The optimizer would rewrite the subquery into
+    // a join under the `Call` or fold it into a literal, or fold away the other expressions.
     case c: Call if c.resolved && c.bound && c.execute && c.checkArgTypes().isSuccess &&
-        !c.args.exists(SubqueryExpression.hasInOrCorrelatedExistsSubquery) &&
-        !c.args.exists(SubqueryExpression.hasScalarSubquery) &&
+        !c.args.exists(SubqueryExpression.hasSubquery) &&
         PlanHelper.specialExpressionsInUnsupportedOperator(c).isEmpty &&
         !c.args.exists(hasGroupingOrWindowFunctionWithoutOver) =>
-      checkSubqueries(c)
       val procedure = c.procedure match {
         case ResolvedBoundProcedure(_, _, p) => p
       }
@@ -73,21 +70,6 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
   private def hasGroupingOrWindowFunctionWithoutOver(arg: Expression): Boolean = arg.exists {
     case _: Grouping | _: GroupingID => true
     case e => !e.isInstanceOf[WindowExpression] && e.children.exists(_.isInstanceOf[WindowFunction])
-  }
-
-  /**
-   * Checks the subqueries in the arguments as `CheckAnalysis` checks them in a SELECT. It never
-   * checks them in a CALL, as this rule replaces the `Call` with its result. Unchecked, an invalid
-   * subquery can make the optimizer fail, or lose its invalid part and let the procedure run.
-   * A SELECT, unlike a `Call`, allows an uncorrelated EXISTS subquery, which works in a CALL as
-   * the optimizer rewrites it into a scalar subquery.
-   */
-  private def checkSubqueries(call: Call): Unit = {
-    val subqueries = call.args.flatMap(_.collect { case s: SubqueryExpression => s })
-    if (subqueries.nonEmpty) {
-      session.sessionState.analyzer.checkAnalysis(
-        Project(subqueries.map(Alias(_, "subquery")()), OneRowRelation()))
-    }
   }
 
   private def invoke(procedure: BoundProcedure, args: Seq[Expression], call: Call): LogicalPlan = {
@@ -132,7 +114,7 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
 
   private def checkFoldable(procedure: BoundProcedure, args: Seq[Expression]): Unit = {
     // An argument that does not fold even after optimization, such as a nondeterministic
-    // expression or a scalar subquery the optimizer cannot inline, cannot be evaluated here.
+    // expression, cannot be evaluated here.
     args.zip(procedure.parameters).foreach { case (arg, param) =>
       if (!arg.foldable) {
         throw QueryCompilationErrors.nonFoldableArgumentError(

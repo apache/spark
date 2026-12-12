@@ -5378,9 +5378,9 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     )
   }
 
-  def scalarSubqueryInCallError(procedureName: String, origin: Origin): Throwable = {
+  def subqueryInCallError(procedureName: String, origin: Origin): Throwable = {
     new AnalysisException(
-      errorClass = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_CALL",
+      errorClass = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SUBQUERY_IN_CALL",
       messageParameters = Map("procedureName" -> toSQLId(procedureName)),
       origin = origin)
   }

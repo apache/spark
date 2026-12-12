@@ -1102,16 +1102,17 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               case _ =>
                 throw SparkException.internalError("Invalid input for procedure")
             }
-            // Reject a scalar subquery in an argument: pass the value directly instead. Whether
-            // such an argument could be invoked would otherwise depend on the optimizer folding a
-            // one-row subquery into a literal. `InvokeProcedures` leaves such a `Call` for this
-            // check, so it fails before the procedure runs and also when it would not run, as
-            // for `EXPLAIN CALL`.
+            // Reject a subquery in an argument: pass the value directly instead. Whether such an
+            // argument could be invoked would otherwise depend on the optimizer rewriting it, e.g.
+            // folding a one-row scalar subquery into a literal. `InvokeProcedures` leaves such a
+            // `Call` for this check, so it fails before the procedure runs and also when it would
+            // not run, as for `EXPLAIN CALL`. The checks of the subquery itself run before it.
             c.procedure match {
               case ResolvedBoundProcedure(_, _, procedure) =>
-                c.args.flatMap(_.collect { case s: ScalarSubquery => s }).foreach { subquery =>
-                  throw QueryCompilationErrors.scalarSubqueryInCallError(
-                    procedure.name, subquery.origin)
+                c.args.flatMap(_.collect { case s: SubqueryExpression => s }).headOption.foreach {
+                  subquery =>
+                    throw QueryCompilationErrors.subqueryInCallError(
+                      procedure.name, subquery.origin)
                 }
               case _ => // Unreachable: the unbound case above has failed the analysis already.
             }

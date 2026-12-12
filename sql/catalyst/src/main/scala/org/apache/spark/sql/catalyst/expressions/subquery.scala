@@ -139,16 +139,6 @@ object SubqueryExpression {
       case _ => false
     }
   }
-
-  /**
-   * Returns true when an expression contains a scalar subquery
-   */
-  def hasScalarSubquery(e: Expression): Boolean = {
-    e.exists {
-      case _: ScalarSubquery => true
-      case _ => false
-    }
-  }
 }
 
 object SubExprUtils extends PredicateHelper {
