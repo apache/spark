@@ -3049,21 +3049,6 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
-  val V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED =
-    buildConf("spark.sql.sources.v2.removeRedundantPostScanFilters.enabled")
-      .internal()
-      .doc("When true, Spark does not evaluate after a Data Source V2 scan the filters that " +
-        "were fully pushed down to the scan and that it adds back above the scan when the " +
-        "statistics of the scan do not reflect them. Spark adds them back so that statistics " +
-        "estimation accounts for them, and the logical plan keeps them. The removal is best " +
-        "effort: only a filter that still matches one of them is removed, so one that an " +
-        "optimizer rule rewrote after the pushdown is still evaluated. When false, Spark " +
-        "evaluates all of them after the scan.")
-      .version("4.5.0")
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .booleanConf
-      .createWithDefault(true)
-
   // This is used to set the default data source
   val DEFAULT_DATA_SOURCE_NAME = buildConf("spark.sql.sources.default")
     .doc("The default data source to use in input/output.")
@@ -11506,9 +11491,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(SQLConf.V2_BUCKETING_PRESERVE_ORDERING_ON_COALESCE_ENABLED)
 
   def v2StorageFilterPushdownEnabled: Boolean = getConf(V2_STORAGE_FILTER_PUSHDOWN_ENABLED)
-
-  def v2RemoveRedundantPostScanFiltersEnabled: Boolean =
-    getConf(V2_REMOVE_REDUNDANT_POST_SCAN_FILTERS_ENABLED)
 
   def dataFrameSelfJoinAutoResolveAmbiguity: Boolean =
     getConf(DATAFRAME_SELF_JOIN_AUTO_RESOLVE_AMBIGUITY)

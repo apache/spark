@@ -171,17 +171,17 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
   private def removeFullyPushedFilters(
       relation: DataSourceV2ScanRelation,
       filters: Seq[Expression]): Seq[Expression] = {
-    if (filters.isEmpty || !session.sessionState.conf.v2RemoveRedundantPostScanFiltersEnabled) {
-      return filters
-    }
     val fullyPushedFilters = relation.scan match {
       case s: SupportsReportStatistics if !s.reflectsFullyPushedDownFilters() =>
         relation.outputBoundPushedFilters
       case _ => Nil
     }
-    if (fullyPushedFilters.isEmpty) return filters
-    val redundant = ExpressionSet(fullyPushedFilters)
-    filters.filterNot(f => f.deterministic && redundant.contains(f))
+    if (fullyPushedFilters.isEmpty) {
+      filters
+    } else {
+      val redundant = ExpressionSet(fullyPushedFilters)
+      filters.filterNot(f => f.deterministic && redundant.contains(f))
+    }
   }
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
