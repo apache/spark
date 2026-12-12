@@ -60,22 +60,13 @@ object WindowResolution {
    * is unspecified.
    */
   def resolveFrame(windowExpression: WindowExpression): WindowExpression = windowExpression match {
-    // An INTERPOLATE function takes no frame, also not one equal to the frame it gets.
-    // resolveOrder gives it that frame together with its ORDER BY expression, so a frame on a call
-    // without that expression was written in the query. A call without an ORDER BY gets
-    // WINDOW_FUNCTION_FRAME_NOT_ORDERED from resolveOrder, whichever of the two runs first.
+    // LEAD, LAG and the INTERPOLATE functions allow only their own frame, which they get below
+    // when the query writes none.
     case WindowExpression(
-        f: InterpolateFunction,
-        WindowSpecDefinition(_, orderSpec, _: SpecifiedWindowFrame))
-        if f.order.isEmpty && orderSpec.nonEmpty =>
-      throw QueryCompilationErrors.cannotSpecifyWindowFrameError(
-        f.prettyName, windowExpression.origin)
-    case w @ WindowExpression(_: InterpolateFunction, _) => w
-
-    case WindowExpression(
-        wf: FrameLessOffsetWindowFunction,
-        WindowSpecDefinition(_, _, f: SpecifiedWindowFrame)
-        ) if wf.frame != f =>
+        wf: WindowFunction,
+        WindowSpecDefinition(_, _, f: SpecifiedWindowFrame))
+        if (wf.isInstanceOf[FrameLessOffsetWindowFunction] ||
+          wf.isInstanceOf[InterpolateFunction]) && wf.frame != f =>
       throw QueryCompilationErrors.cannotSpecifyWindowFrameError(
         wf.prettyName, windowExpression.origin)
 
@@ -102,8 +93,8 @@ object WindowResolution {
    * Ensures that [[WindowExpression.windowSpec.orderSpec]] is not missing.
    *
    * In case of [[RankLike]] window functions, it attaches the resolved order to the
-   * function to finalize it. An [[InterpolateFunction]] gets its checked ORDER BY expression and
-   * the frame of the whole partition, see [[InterpolateResolution]].
+   * function to finalize it. An [[InterpolateFunction]] gets its checked ORDER BY expression, see
+   * [[InterpolateResolution]].
    */
   def resolveOrder(windowExpression: WindowExpression): WindowExpression = windowExpression match {
     case WindowExpression(wf: WindowFunction, spec) if spec.orderSpec.isEmpty =>
@@ -113,11 +104,8 @@ object WindowResolution {
       val order = spec.orderSpec.map(_.child)
       WindowExpression(rank.withOrder(order), spec)
 
-    // An INTERPOLATE call gets its ORDER BY expression and the frame of the whole partition in one
-    // step, once its ORDER BY is checked. resolveFrame relies on this to find a written frame.
-    case w @ WindowExpression(
-        f: InterpolateFunction,
-        spec @ WindowSpecDefinition(_, _, UnspecifiedFrame))
+    // An INTERPOLATE call gets its ORDER BY expression once, after its ORDER BY is checked.
+    case w @ WindowExpression(f: InterpolateFunction, spec)
         if f.order.isEmpty && f.resolved &&
           (spec.partitionSpec ++ spec.orderSpec).forall(_.resolved) =>
       InterpolateResolution.resolve(w)

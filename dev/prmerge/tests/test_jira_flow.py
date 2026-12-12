@@ -94,6 +94,10 @@ class RevertJiraIssueTests(unittest.TestCase):
         issue.update.assert_called_once_with(update={"fixVersions": _REMOVE_BOTH})
         self.assertEqual(client.mock_calls, [call.project_versions("SPARK")])
 
+    def test_names_the_revert_branches_as_the_other_messages_do(self):
+        _, _, output = self._revert(["", "y"], _catalog())
+        self.assertIn("Revert merged into: master and branch-4.x\n", output)
+
     def test_committer_can_narrow_decline_or_skip(self):
         catalog = _catalog()
         issue, _, _ = self._revert(["5.0.0", "y"], catalog)
@@ -222,7 +226,7 @@ class UpdateJiraForPrTests(unittest.TestCase):
         self.resolver = Mock()
         self.confirm = Mock()
 
-    def _update(self, title, branches, disabled=False):
+    def _update(self, title, branches, disabled=False, pr_title=None):
         self.reverter.reset_mock()
         self.resolver.reset_mock()
         self.confirm.reset_mock()
@@ -238,8 +242,13 @@ class UpdateJiraForPrTests(unittest.TestCase):
             patch.dict(script.update_jira_for_pr.__globals__, globals_),
             redirect_stdout(output),
         ):
-            script.update_jira_for_pr("123", title, branches)
+            script.update_jira_for_pr("123", title, branches, pr_title)
         return output.getvalue()
+
+    @staticmethod
+    def _todo(output):
+        """What the disabled message asks the committer to do, after its first sentence."""
+        return output.strip().removesuffix("\033[0m").split(". ", 1)[1]
 
     def _assert_idle(self):
         self.reverter.assert_not_called()
@@ -265,6 +274,13 @@ class UpdateJiraForPrTests(unittest.TestCase):
         self.reverter.assert_called_once_with(["master"], "")
         self._update('Revert "SPARK-49004"', ["master"])
         self.reverter.assert_called_once_with(["master"], "SPARK-49004")
+
+    def test_enabled_backport_ignores_the_current_pr_title(self):
+        # The committer has already chosen the title, so the current PR title passed on a
+        # backport does not change the update.
+        self._update('Revert "[SPARK-1234][SQL] Fix"', ["master"], pr_title="[SPARK-2][SQL] Fix")
+        self.reverter.assert_called_once_with(["master"], "SPARK-1234")
+        self.resolver.assert_not_called()
 
     def test_skip_tags_bypass_revert_and_resolve(self):
         titles = (
@@ -333,19 +349,94 @@ class UpdateJiraForPrTests(unittest.TestCase):
         self._update('Reapply "Fix"', ["master"])
         self.resolver.assert_called_once_with(["master"], _COMMENT, title_components=[])
 
-    def test_disabled_jira_skips_every_shape_without_the_title_reason(self):
-        titles = (
-            "[SPARK-1234][SQL] Fix",
-            'Revert "[SPARK-1234][SQL] Fix"',
-            'Revert "[MINOR][SQL] Fix"',
-            "[SPARK-1234][SQL][FOLLOWUP] Fix",
+    def test_disabled_jira_skips_every_shape_and_says_what_to_reconcile(self):
+        # After the first sentence, the message names the branches and asks to reconcile
+        # manually what the update would have done, except for a title with skip tags, which
+        # leaves nothing to reconcile, as the line before the push says (see
+        # jira_update_summary). A Reapply or a revert of a revert resolves rather than
+        # reverts, so it names "the change", not "the revert".
+        resolve = (
+            "The change landed on master. Reconcile manually what the JIRA update would have "
+            "done: resolve SPARK-1234, or offer to add fix versions to it. A ticket resolved "
+            "other than as Fixed would be left as is."
         )
-        for title in titles:
+        cases = (
+            ("[SPARK-1234][SQL] Fix", resolve),
+            ('Reapply "[SPARK-1234][SQL] Fix"', resolve),
+            ('Revert "Revert "[SPARK-1234][SQL] Fix""', resolve),
+            (
+                'Revert "[SPARK-1234][SQL] Fix"',
+                "The revert landed on master. Reconcile manually what the JIRA update would "
+                "have done: offer to remove the unreleased fix versions of the revert's "
+                "branches from SPARK-1234, and to reopen it if resolved. A ticket resolved "
+                "other than as Fixed would be left as is.",
+            ),
+            (
+                'Revert "[MINOR][SQL] Fix"',
+                'JIRA would be skipped anyway, as the title Revert "[MINOR][SQL] Fix" has [MINOR].',
+            ),
+            (
+                "[SPARK-1234][SQL][FOLLOWUP] Fix",
+                "JIRA would be skipped anyway, as the title [SPARK-1234][SQL][FOLLOWUP] Fix "
+                "has [FOLLOWUP].",
+            ),
+        )
+        for title, todo in cases:
             with self.subTest(title=title):
                 output = self._update(title, ["master"], disabled=True)
                 self._assert_idle()
                 self.assertIn("JIRA is disabled; skipping JIRA update for PR #123", output)
                 self.assertNotIn("because title has", output)
+                self.assertEqual(self._todo(output), todo)
+
+    def test_disabled_backport_refers_to_both_titles_when_they_differ(self):
+        # On a backport whose current PR title would update JIRA differently,
+        # jira_title_for_backport() has just shown both titles, and the message refers to
+        # them, whatever either title says. Otherwise it is about the title alone.
+        both = (
+            "Landed on: master and branch-4.x. Reconcile JIRA manually for the title "
+            "that applies, shown above."
+        )
+        cases = (
+            ("[SPARK-1][SQL][FOLLOWUP] Fix", "[SPARK-1][SQL] Fix", both),
+            ('Revert "[SPARK-1][SQL] Fix"', "[SPARK-1][SQL] Fix", both),
+            ('Revert "[SPARK-1][SQL] Fix"', 'Revert "[SPARK-2][SQL] Fix"', both),
+            ("[SPARK-1][SQL] Fix", 'Revert "[SPARK-1][SQL] Fix"', both),
+            ("[SPARK-1][SQL] Fix", "[SPARK-2][SQL] Fix", both),
+            (
+                "Fix",
+                None,
+                "The change landed on master and branch-4.x. Reconcile manually what the JIRA "
+                "update would have done: resolve the change's ticket, if any, or offer to add "
+                "fix versions to it. A ticket resolved other than as Fixed would be left as is.",
+            ),
+            (
+                'Revert "Fix"',
+                None,
+                "The revert landed on master and branch-4.x. Reconcile manually what the JIRA "
+                "update would have done: offer to remove the unreleased fix versions of the "
+                "revert's branches from the reverted change's ticket, if any, and to reopen it "
+                "if resolved. A ticket resolved other than as Fixed would be left as is.",
+            ),
+            (
+                "[MINOR][TRIVIAL][SQL] Fix",
+                None,
+                "JIRA would be skipped anyway, as the title [MINOR][TRIVIAL][SQL] Fix has "
+                "[MINOR], [TRIVIAL].",
+            ),
+            (
+                "[SPARK-1][SQL] Fix",
+                " [SPARK-1][CORE] Fixed ",
+                "The change landed on master and branch-4.x. Reconcile manually what the JIRA "
+                "update would have done: resolve SPARK-1, or offer to add fix versions to it. A "
+                "ticket resolved other than as Fixed would be left as is.",
+            ),
+        )
+        for title, pr_title, todo in cases:
+            with self.subTest(title=title, pr_title=pr_title):
+                output = self._update(title, _BRANCHES, disabled=True, pr_title=pr_title)
+                self._assert_idle()
+                self.assertEqual(self._todo(output), todo)
 
 
 def _issue(issue_type):
@@ -452,6 +543,26 @@ class CheckLinkedJiraIssuesTests(unittest.TestCase):
                 self.assertIsNone(self._check(title))
                 self.assertEqual(self.verify.call_args.kwargs["is_followup"], followup)
 
+    def test_revert_and_reapply_titles_are_passed_on_as_wrapped(self):
+        # A Revert/Reapply title, in either direction and however nested, is passed on as
+        # wrapped, so a ticket still resolved as Fixed is not warned about (see
+        # format_jira_verification), while a title that only mentions a revert is not, and
+        # neither is a follow-up inside the wrappers, which is warned about as a follow-up is.
+        titles = (
+            ('Revert "[SPARK-60328][SQL] Fix"', True),
+            ('Revert "Revert "[SPARK-60328][SQL] Fix""', True),
+            ('Reapply "[SPARK-60328][SQL] Fix"', True),
+            ('Revert "Reapply "[SPARK-60328][SQL] Fix""', True),
+            (' Revert "[SPARK-60328][SQL] Fix" ', True),
+            ("[SPARK-60328][SQL] Fix", False),
+            ('[SPARK-60328][SQL] Revert "Fix"', False),
+            ('Revert "[SPARK-60328][SQL][FOLLOWUP] Fix"', False),
+        )
+        for title, wrapped in titles:
+            with self.subTest(title=title):
+                self.assertIsNone(self._check(title))
+                self.assertEqual(self.verify.call_args.kwargs["is_wrapped"], wrapped)
+
 
 class ReconcileAffectsVersionsTests(unittest.TestCase):
     def test_blank_input_appends_the_suggestion(self):
@@ -527,7 +638,10 @@ class JiraProbeTests(unittest.TestCase):
         self.assertEqual(state, (True, None))
         text = output.getvalue()
         self.assertIn("JIRA is unreachable or unhealthy (server answered HTTP 503)", text)
-        self.assertIn("disabling all JIRA steps for this merge", text)
+        self.assertIn("disabling all JIRA steps for this run", text)
+        self.assertIn(
+            "What to reconcile manually, if anything, is shown before anything is pushed", text
+        )
 
 
 class JiraIdsToVerifyTests(unittest.TestCase):
@@ -552,3 +666,6 @@ class JiraIdsToVerifyTests(unittest.TestCase):
         ids, output = self._ids("[SQL] Fix", True)
         self.assertEqual(ids, [])
         self.assertIn("the linked ticket(s)", output)
+
+        _, output = self._ids("[SPARK-1][SPARK-2][SPARK-3][SQL] Fix", True)
+        self.assertIn("Confirm SPARK-1, SPARK-2 and SPARK-3 manually", output)

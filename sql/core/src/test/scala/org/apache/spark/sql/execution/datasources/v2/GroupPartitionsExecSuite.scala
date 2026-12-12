@@ -599,8 +599,8 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
 
     // Reordering projection: positions Seq(1, 0) re-label every group into the swapped key
     // space while each group keeps its index and the count, so only the rewrite clause can
-    // catch it. No producer of joinKeyPositions emits anything but ascending positions today;
-    // this pins the predicate directly.
+    // catch it. `KeyedShuffleSpec.pairedProjections` emits such positions to reorder one side of a
+    // storage-partitioned join; this pins the predicate directly.
     val reordered = GroupPartitionsExec(child, joinKeyPositions = Some(Seq(1, 0)))
     assert(reordered.groupedPartitions.size === 2)
     assert(reordered.groupedPartitions.zipWithIndex.forall {

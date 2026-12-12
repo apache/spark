@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 
 import java.util.ArrayDeque
 
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, UnresolvedRelation, ViewResolution}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -88,12 +88,15 @@ class ViewResolver(
    *     view.
    *   - Resolve the view plan using parent [[Resolver]] in an opaque [[NameScope]], so that outer
    *     references from the view body cannot leak into the enclosing query.
+   *   - For a view WITH SCHEMA TYPE EVOLUTION, take the CHAR/VARCHAR types from its query columns
+   *     with [[ViewResolution.withQueryCharVarcharTypes]]. If this rewrites the child, replace
+   *     the enclosing query's [[NameScope]] output with the rewritten columns.
    *   - Sets the views child as analyzed in order to avoid recursing into it using rewrite rules.
    *   - Return the resolved [[View]] with the resolved child and the original
    *     [[UnresolvedRelation.options]].
    */
   override def resolve(unresolvedView: View): View = {
-    val (resolvedChild, usedViewResolutionContext) = withViewResolutionContext(unresolvedView) {
+    val (resolvedViewQuery, usedViewResolutionContext) = withViewResolutionContext(unresolvedView) {
       SQLConf.withExistingConf(
         View.effectiveSQLConf(
           configs = unresolvedView.desc.viewSQLConfigs,
@@ -120,6 +123,11 @@ class ViewResolver(
       }
     }
 
+    val resolvedChild =
+      ViewResolution.withQueryCharVarcharTypes(unresolvedView.desc, resolvedViewQuery)
+    if (resolvedChild ne resolvedViewQuery) {
+      scopes.overwriteCurrent(output = Some(resolvedChild.output))
+    }
     resolvedChild.setAnalyzed()
 
     val options = if (sourceUnresolvedRelationStack.isEmpty()) {

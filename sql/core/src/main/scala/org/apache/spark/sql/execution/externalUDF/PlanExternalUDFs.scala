@@ -57,6 +57,7 @@ private[sql] object PlanExternalUDFs
       preparedPlan.transformUpWithPruning(_.containsPattern(EXTERNAL_UDF)) {
         // These nodes already own their external UDF expressions.
         case udfPlan: ExternalUDF => udfPlan
+        case d: DeleteFromTable => d
         case other => extract(other)
       }
   }
