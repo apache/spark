@@ -109,6 +109,124 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
     checkComparison(GreaterThan(d2, d2), DecimalType(5, 2))
   }
 
+  test("SPARK-62676: comparison whose common decimal type rounds an operand compares exactly") {
+    val a = $"a".decimal(38, 6)
+    val c = $"c".decimal(38, 3)
+    val d = $"d".decimal(20, 3)
+    val q = $"q".long
+    val e = $"e".decimal(38, 20)
+    val m = AttributeReference("m", MapType(DecimalType(38, 6), IntegerType))()
+    val relation = LocalRelation(a, c, d, q, e, m)
+    def analyze(expression: Expression): Expression = {
+      val plan = withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+        analyzer.execute(Project(Alias(expression, "x")() :: Nil, relation))
+      }
+      plan.asInstanceOf[Project].projectList.head.asInstanceOf[Alias].child
+    }
+    def withTimeZones(expression: Expression): Expression = expression.transform {
+      case cast: Cast => cast.withTimeZone(conf.sessionLocalTimeZone)
+    }
+    def checkExact(comparison: Expression, expected: Expression): Unit = analyze(comparison) match {
+      case ExactDecimalComparison(original, exact) =>
+        assert(original.getClass == comparison.getClass)
+        assert(exact == withTimeZones(expected))
+      case other => fail(s"$comparison was not rewritten to compare exactly: $other")
+    }
+    // The common type of `a` and `c` is DECIMAL(38, 3), which rounds `a`.
+    def floor(e: Expression, scale: Int): Expression = ExactDecimalBound(e, Literal(scale), false)
+    def ceil(e: Expression, scale: Int): Expression = ExactDecimalBound(e, Literal(scale), true)
+    val floorA = Cast(floor(a, 3), DecimalType(38, 3))
+    val ceilA = Cast(ceil(a, 3), DecimalType(38, 3))
+    checkExact(LessThan(a, c), LessThan(floorA, c))
+    checkExact(GreaterThanOrEqual(a, c), GreaterThanOrEqual(floorA, c))
+    checkExact(GreaterThan(a, c), GreaterThan(ceilA, c))
+    checkExact(LessThanOrEqual(a, c), LessThanOrEqual(ceilA, c))
+    checkExact(LessThan(c, a), LessThan(c, ceilA))
+    checkExact(GreaterThanOrEqual(c, a), GreaterThanOrEqual(c, ceilA))
+    checkExact(GreaterThan(c, a), GreaterThan(c, floorA))
+    checkExact(LessThanOrEqual(c, a), LessThanOrEqual(c, floorA))
+    checkExact(EqualTo(a, c), And(EqualTo(floorA, c), EqualTo(ceilA, c)))
+    checkExact(EqualNullSafe(c, a), And(EqualNullSafe(c, floorA), EqualNullSafe(c, ceilA)))
+    // IN keeps an IN when it rounds only the value or only literal items.
+    val items = Seq(c, Cast(d, DecimalType(38, 3)))
+    analyze(In(a, Seq(c, d))) match {
+      // The floor of the value is bound once, as it is read twice.
+      case ExactDecimalComparison(_: In, With(child, Seq(definition))) =>
+        assert(definition.child == withTimeZones(floorA))
+        val inlined = child.transform {
+          case ref: CommonExpressionRef if ref.id == definition.id => definition.child
+        }
+        assert(inlined == withTimeZones(If(EqualNullSafe(floorA, ceilA), In(floorA, items),
+          Or(LessThan(items(0), items(0)), LessThan(items(1), items(1))))))
+      case other => fail(s"IN was not rewritten to compare exactly: $other")
+    }
+    def decimal(value: String): Literal = Literal(BigDecimal(value))
+    // The literals that cannot equal the value are dropped, each leaving a no-match term.
+    checkExact(In(c, Seq(decimal("1.0005"), decimal("1.5"), decimal("2.0000"))),
+      Or(In(c, Seq(Cast(decimal("1.5"), DecimalType(38, 3)),
+        Cast(decimal("2.0000"), DecimalType(38, 3)))),
+        LessThan(decimal("1.0005"), decimal("1.0005"))))
+    checkExact(In(c, Seq(decimal("1.0005"))),
+      Or(LessThan(c, c), LessThan(decimal("1.0005"), decimal("1.0005"))))
+    // A typed NULL literal item is kept, as a NULL of the common type.
+    val typedNull = Literal(null, DecimalType(38, 18))
+    checkExact(In(c, Seq(typedNull)), In(c, Seq(Cast(typedNull, DecimalType(38, 3)))))
+    // Otherwise it becomes an OR of exact equalities.
+    checkExact(In(c, Seq(a)), And(EqualTo(c, floorA), EqualTo(c, ceilA)))
+    val literal = decimal("1.0000005")
+    checkExact(In(a, Seq(c, literal)),
+      Or(And(EqualTo(floorA, c), EqualTo(ceilA, c)),
+        And(EqualTo(a, Cast(floor(literal, 6), DecimalType(38, 6))),
+          EqualTo(a, Cast(ceil(literal, 6), DecimalType(38, 6))))))
+    // BIGINT is DECIMAL(20, 0), and its common type with DECIMAL(38, 20) is DECIMAL(38, 18).
+    val decimalQ = Cast(Cast(q, DecimalType(20, 0)), DecimalType(38, 18))
+    checkExact(LessThan(q, e),
+      LessThan(decimalQ, Cast(ceil(e, 18), DecimalType(38, 18))))
+    // `map_contains_key` casts the key to the map's key type where that is exact, and otherwise
+    // finds no match.
+    val noMatch = LessThan(Size(m, legacySizeOfNull = false), Literal(0))
+    checkExact(MapContainsKey(m, c),
+      If(Or(IsNull(c), LessThan(Abs(c), Literal(Decimal(BigDecimal(10).pow(32), 38, 3),
+        DecimalType(38, 3)))), ArrayContains(MapKeys(m), Cast(c, DecimalType(38, 6))), noMatch))
+    val longMap = AttributeReference("lm", MapType(LongType, IntegerType), nullable = false)()
+    def analyzeWithLongMap(expression: Expression): Expression = {
+      val plan = withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+        analyzer.execute(Project(Alias(expression, "x")() :: Nil, LocalRelation(e, longMap)))
+      }
+      plan.asInstanceOf[Project].projectList.head.asInstanceOf[Alias].child
+    }
+    assert(analyzeWithLongMap(MapContainsKey(longMap, e)) ==
+      ExactDecimalComparison(MapContainsKey(longMap, e), withTimeZones(
+        If(Or(IsNull(e), EqualTo(RoundFloor(e, Literal(0)), RoundCeil(e, Literal(0)))),
+          ArrayContains(MapKeys(longMap), Cast(e, LongType)),
+          LessThan(Size(longMap, legacySizeOfNull = false), Literal(0))))))
+
+    // The bounds are as nullable as their operand.
+    assert(!floor(Literal(Decimal(BigDecimal("1.0005"), 38, 6)), 3).nullable)
+    assert(!ceil(a.withNullability(false), 3).nullable)
+    assert(ceil(a.withNullability(true), 3).nullable)
+    assert(ceil(a.withNullability(false), -1).nullable)
+
+    // A common type that fits in the max precision does not round.
+    assert(analyze(EqualTo(a, d)) == withTimeZones(EqualTo(a, Cast(d, DecimalType(38, 6)))))
+    assert(analyze(In(c, Seq(d))) == withTimeZones(In(c, Seq(Cast(d, DecimalType(38, 3))))))
+    // A nondeterministic operand keeps the cast to the common type.
+    val random = Cast(Rand(Literal(1L)), DecimalType(38, 6))
+    Seq(EqualTo(random, c), LessThan(random, c), In(random, Seq(c))).foreach { comparison =>
+      assert(!analyze(comparison).exists(_.isInstanceOf[ExactDecimalComparison]), comparison)
+      assert(analyze(comparison).exists {
+        case Cast(child, DecimalType.Fixed(38, 3), _, _) => child == withTimeZones(random)
+        case _ => false
+      }, comparison)
+    }
+    // The legacy common type keeps fraction digits, so it does not round.
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "true") {
+      val plan = analyzer.execute(Project(Alias(EqualTo(a, c), "x")() :: Nil, relation))
+      assert(plan.asInstanceOf[Project].projectList.head.asInstanceOf[Alias].child ==
+        withTimeZones(EqualTo(a, Cast(c, DecimalType(38, 6)))))
+    }
+  }
+
   test("decimal precision for union") {
     checkUnion(d1, i, DecimalType(11, 1))
     checkUnion(i, d2, DecimalType(12, 2))

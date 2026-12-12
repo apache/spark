@@ -1376,6 +1376,41 @@ case class EqualNull(left: Expression, right: Expression, replacement: Expressio
     this.copy(replacement = newChild)
 }
 
+/**
+ * A comparison, IN, IN subquery or map_contains_key of decimals that type coercion rewrote to
+ * compare exactly, because their common type would round an operand (see
+ * `DecimalPrecisionTypeCoercion`). It keeps the `original` expression for its SQL form, so that
+ * the rewrite does not change the name of an unaliased column, and shows the rewrite in plans.
+ */
+case class ExactDecimalComparison(original: Expression, replacement: Expression)
+    extends RuntimeReplaceable with InheritAnalysisRules {
+
+  override def parameters: Seq[Expression] = original.children
+
+  // A comparison of constants stays a constant, as analysis checks such as LIMIT require one.
+  override def foldable: Boolean = replacement.foldable
+
+  override def makeSQLString(childrenSQL: Seq[String]): String = original match {
+    // As `InSubquery.sql`, which cannot take the query's SQL in place of the query.
+    case _: InSubquery => s"(${childrenSQL.head} IN (${childrenSQL.last}))"
+    case _ =>
+      val prettyChildren = original.children.zip(childrenSQL).map {
+        case (child, sql) => PrettyAttribute(sql, child.dataType)
+      }
+      original.withNewChildren(prettyChildren).sql
+  }
+
+  // Shows the references of a `With` as their definitions, as their ids vary between runs.
+  override def toString: String = replacement.transform {
+    case With(child, defs) => child.transform {
+      case ref: CommonExpressionRef => defs.find(_.id == ref.id).map(_.child).getOrElse(ref)
+    }
+  }.toString
+
+  override protected def withNewChildInternal(newChild: Expression): ExactDecimalComparison =
+    copy(replacement = newChild)
+}
+
 @ExpressionDescription(
   usage = "expr1 _FUNC_ expr2 - Returns true if `expr1` is less than `expr2`.",
   arguments = """
