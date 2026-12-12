@@ -857,7 +857,7 @@ object Cast extends QueryErrorsBase {
         if (isFloat) Float.PositiveInfinity else Double.PositiveInfinity
       case "-inf" | "-infinity" =>
         if (isFloat) Float.NegativeInfinity else Double.NegativeInfinity
-      case "nan" =>
+      case "nan" | "+nan" | "-nan" =>
         if (isFloat) Float.NaN else Double.NaN
       case _ => null
     }
