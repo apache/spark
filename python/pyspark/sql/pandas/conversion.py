@@ -34,10 +34,15 @@ from warnings import warn
 from pyspark.errors import PySparkTypeError, PySparkValueError
 from pyspark.errors.exceptions.captured import unwrap_spark_exception
 from pyspark.sql.pandas.serializers import ArrowCollectSerializer
-from pyspark.sql.pandas.types import _dedup_names
+from pyspark.sql.pandas.types import (
+    _dedup_names,
+    _file_ref_column_positions,
+    _without_file_refs,
+)
 from pyspark.sql.types import (
     ArrayType,
     DataType,
+    FileType,
     MapType,
     StringType,
     StructType,
@@ -945,11 +950,31 @@ class SparkConversionMixin:
 
         # Create the Spark schema from list of names passed in with Arrow types
         if isinstance(schema, (list, tuple)):
-            arrow_schema = pa.Schema.from_pandas(pdf, preserve_index=False)
+            # FileRef-typed pandas columns surface as `dtype=object` and PyArrow has no
+            # inference rule for FileRef: `pa.Schema.from_pandas(pdf)` would fail with
+            # "did not recognize Python value type". Infer the schema from a shallow copy in
+            # which those columns are all-None, and substitute FileType() (UNKNOWN mode) at their
+            # positions below. The batches are built from the caller's frame. Pass an explicit
+            # StructType schema for another mode; for an all-None column, no value is available
+            # to infer from: PyArrow falls back to NullType and the FileType identity is lost.
+            # Detection drives off the first non-missing value in each column, by position: the
+            # names in `schema` need not be labels of `pdf`. A dict-first / FileRef-later column
+            # is not detected; pass an explicit StructType schema in that case.
+            file_ref_columns = set(_file_ref_column_positions(pdf))
+            arrow_schema = pa.Schema.from_pandas(
+                _without_file_refs(pdf, sorted(file_ref_columns)) if file_ref_columns else pdf,
+                preserve_index=False,
+            )
             struct = StructType()
             if infer_pandas_dict_as_map:
                 spark_type: Union[MapType, DataType]
-                for name, field in zip(schema, arrow_schema):
+                for i, (name, field) in enumerate(zip(schema, arrow_schema)):
+                    # A FileRef column is a struct in the Arrow schema, which would be read as
+                    # a map below. Substitute FileType() so the converters stay on the FileType
+                    # path.
+                    if i in file_ref_columns:
+                        struct.add(name, FileType(), nullable=True)
+                        continue
                     field_type = field.type
                     if isinstance(field_type, pa.StructType):
                         if len(field_type) == 0:
@@ -965,7 +990,12 @@ class SparkConversionMixin:
                         spark_type = from_arrow_type(field_type, prefer_timestamp_ntz)
                     struct.add(name, spark_type, nullable=field.nullable)
             else:
-                for name, field in zip(schema, arrow_schema):
+                for i, (name, field) in enumerate(zip(schema, arrow_schema)):
+                    # Substitute FileType() so the converters dispatch to the FILE arm instead
+                    # of treating the column as a plain struct.
+                    if i in file_ref_columns:
+                        struct.add(name, FileType(), nullable=True)
+                        continue
                     struct.add(
                         name,
                         from_arrow_type(field.type, prefer_timestamp_ntz),
