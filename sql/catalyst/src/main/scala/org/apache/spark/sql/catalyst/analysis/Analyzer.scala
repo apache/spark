@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.optimizer.OptimizeUpdateFields
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
-import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, Origin}
+import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, Origin, TreeNodeTag}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -3527,6 +3527,30 @@ class Analyzer(
     }
 
     /**
+     * Set on the [[Project]] of a SELECT list once this rule has extracted a generator from it. The
+     * value is the extracted generator if it reads a lateral column alias with a window function,
+     * which [[pushDownLateralAliases]] then evaluates below it. Such a SELECT list must not hold
+     * another generator: the window function would see either the input rows or the rows of the
+     * other generator, depending on which generator this rule extracts first.
+     */
+    private val EXTRACTED_GENERATOR_TAG = TreeNodeTag[Option[Generator]]("extractedGenerator")
+
+    private def withExtractedGeneratorTag(
+        p: Project,
+        newProject: Project,
+        windowAliasGenerator: Option[Generator]): Project = {
+      newProject.copyTagsFrom(p)
+      newProject.setTagValue(EXTRACTED_GENERATOR_TAG, windowAliasGenerator)
+      newProject
+    }
+
+    private def windowAliasInGeneratorError(generator: Generator): Throwable = {
+      val lcaRefNames =
+        generator.collect { case lcaRef: LateralColumnAliasReference => lcaRef.name }.distinct
+      QueryCompilationErrors.lateralColumnAliasInGeneratorUnsupportedError(lcaRefNames, generator)
+    }
+
+    /**
      * Pushes down the lateral column aliases that the generator of `generate` reads, such as `a`
      * in `SELECT array(1, 2) AS a, explode(a) AS x`. [[ResolveLateralColumnAliasReference]] only
      * resolves a [[LateralColumnAliasReference]] in a [[Project]] or an [[Aggregate]], never in a
@@ -3543,11 +3567,14 @@ class Analyzer(
      * the same value. A pushed-down alias that references another pushed-down alias is resolved by
      * [[ResolveLateralColumnAliasReference]] in the new [[Project]].
      *
+     * @param p the [[Project]] of the SELECT list.
      * @param projectList the SELECT list, with the generator replaced by its output attributes.
-     * @return the rewritten plan, or None if the generator references a lateral column alias that
-     *         is not an alias of `projectList`.
+     * @return the rewritten plan, or None to keep `p` unchanged: if the generator references a
+     *         lateral column alias that is not an alias of `projectList`, or while a SELECT item
+     *         holds an unresolved reference to the name of an alias to push down.
      */
     private def pushDownLateralAliases(
+        p: Project,
         projectList: Seq[NamedExpression],
         generate: Generate): Option[LogicalPlan] = {
       val aliases = projectList.collect { case a: Alias => a.exprId -> a }.toMap
@@ -3561,27 +3588,70 @@ class Analyzer(
           !pushedDownIds.add(a.exprId) || collectReferencedAliases(aliases(a.exprId).child)
         case _ => false
       }
+      val pushedDownAliases = if (collectReferencedAliases(generate.generator)) {
+        projectList.collect { case a: Alias if pushedDownIds.contains(a.exprId) => a }
+      } else {
+        Nil
+      }
+      // Once pushed down, the aliases are columns of the child of the outer Project, so the
+      // analyzer would bind to them unresolved references that it never binds to an alias: a
+      // reference in a SELECT item before the alias, also in a lambda function, and a correlated
+      // reference from a subquery. Wait until no SELECT item holds such a reference.
+      def referencesAnyOf(e: Expression, names: Seq[String]): Boolean = e.exists {
+        case u: UnresolvedAttribute => names.exists(conf.resolver(_, u.nameParts.head))
+        case u: UnresolvedNamedLambdaVariable => names.exists(conf.resolver(_, u.nameParts.head))
+        case s: SubqueryExpression =>
+          s.plan.exists(_.expressions.exists(referencesAnyOf(_, pushedDownAliases.map(_.name))))
+        case _ => false
+      }
+      // The names of the aliases to push down that follow each SELECT item. A later item reads
+      // such an alias through a lateral column alias reference, or a lambda function in it reads
+      // the alias once the lambda function is resolved.
+      val laterAliasNames = projectList.scanRight(List.empty[String]) {
+        case (a: Alias, names) if pushedDownIds.contains(a.exprId) => a.name :: names
+        case (_, names) => names
+      }.tail
 
-      if (!collectReferencedAliases(generate.generator)) {
+      if (pushedDownAliases.isEmpty || projectList.zip(laterAliasNames).exists {
+          case (e, names) => referencesAnyOf(e, names)
+        }) {
         None
       } else {
+        val readsWindowFunction = pushedDownAliases.exists(_.containsPattern(WINDOW_EXPRESSION))
+        if (readsWindowFunction && (p.getTagValue(EXTRACTED_GENERATOR_TAG).isDefined ||
+            projectList.exists(hasGenerator))) {
+          // The SELECT list holds another generator, see EXTRACTED_GENERATOR_TAG.
+          throw windowAliasInGeneratorError(generate.generator)
+        }
         def readPushedDownAliases(e: Expression): Expression =
           e.transformWithPruning(_.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE)) {
             case LateralColumnAliasReference(ne, _, a: AttributeReference)
                 if pushedDownIds.contains(a.exprId) => ne
           }
-        val pushedDownAliases = projectList.collect {
-          case a: Alias if pushedDownIds.contains(a.exprId) => a
-        }
+        val newGenerator =
+          trimAliases(readPushedDownAliases(generate.generator)).asInstanceOf[Generator]
+        // The generator output was derived while the generator read lateral column alias
+        // references, which have no metadata such as column comments, so derive it again.
+        val newGeneratorOutput = GeneratorResolution
+          .makeGeneratorOutput(newGenerator, generate.generatorOutput.map(_.name))
+          .zip(generate.generatorOutput)
+          .map { case (attr, oldAttr) => attr.withExprId(oldAttr.exprId) }
+        val newGenerate = generate.copy(
+          generator = newGenerator,
+          generatorOutput = newGeneratorOutput,
+          child = Project(generate.child.output ++ pushedDownAliases, generate.child))
+        val newOutput = AttributeMap(generate.nullableOutput.zip(newGenerate.nullableOutput))
         val newProjectList = projectList.map {
-          case a: Alias if pushedDownIds.contains(a.exprId) => a.toAttribute
+          // Like the generator output, derive the attribute without lateral column alias
+          // references.
+          case a: Alias if pushedDownIds.contains(a.exprId) =>
+            readPushedDownAliases(a).asInstanceOf[Alias].toAttribute
+          case a: Attribute if newOutput.contains(a) => newOutput(a)
           case e => readPushedDownAliases(e).asInstanceOf[NamedExpression]
         }
-        val newGenerate = generate.copy(
-          generator = trimAliases(readPushedDownAliases(generate.generator))
-            .asInstanceOf[Generator],
-          child = Project(generate.child.output ++ pushedDownAliases, generate.child))
-        Some(Project(newProjectList, newGenerate))
+        val windowAliasGenerator = if (readsWindowFunction) Some(generate.generator) else None
+        Some(withExtractedGeneratorTag(
+          p, Project(newProjectList, newGenerate), windowAliasGenerator))
       }
     }
 
@@ -3678,10 +3748,19 @@ class Analyzer(
           }
 
         resolvedGenerator match {
-          // The generator reads lateral column aliases, which must be evaluated below it.
-          case Some(g) if g.generator.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE) =>
-            pushDownLateralAliases(newProjectList, g).getOrElse(Project(newProjectList, g))
-          case Some(g) => Project(newProjectList, g)
+          case Some(g) =>
+            // A generator that reads a lateral column alias with a window function was extracted
+            // from this SELECT list before, see EXTRACTED_GENERATOR_TAG.
+            p.getTagValue(EXTRACTED_GENERATOR_TAG).flatten.foreach { windowAliasGenerator =>
+              throw windowAliasInGeneratorError(windowAliasGenerator)
+            }
+            if (g.generator.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE)) {
+              // The generator reads lateral column aliases, which must be evaluated below it.
+              pushDownLateralAliases(p, newProjectList, g).getOrElse(p)
+            } else {
+              withExtractedGeneratorTag(
+                p, Project(newProjectList, g), windowAliasGenerator = None)
+            }
           case None => p
         }
 

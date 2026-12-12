@@ -1421,11 +1421,28 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
         "WITH cte AS (SELECT event_id, split(tags, ',') AS tag_list, explode(tag_list) AS tag " +
           "FROM events) SELECT event_id, tag FROM cte",
         Row(1, "A") :: Row(1, "B") :: Row(2, "C") :: Nil)
-      // A chained alias is evaluated below the generator together with the alias it reads, and
-      // an alias also referenced after the generator reads the same pushed-down value.
+      // An alias also referenced after the generator reads the same pushed-down value.
       checkAnswerWhenOnAndExceptionWhenOff(
         "SELECT event_id AS a, a * 10 AS b, explode(array(a, b)) AS v, b + 1 AS c FROM events",
         Row(1, 10, 1, 11) :: Row(1, 10, 10, 11) :: Row(2, 20, 2, 21) :: Row(2, 20, 20, 21) :: Nil)
+      // An alias that the generator reads only through another alias is pushed down too.
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT event_id AS a, a * 10 AS b, explode(array(b)) AS v FROM events",
+        Row(1, 10, 10) :: Row(2, 20, 20) :: Nil)
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT lower(tags) AS t, split(t, ',') AS l, explode(l) AS tag FROM events",
+        Row("a,b", Seq("a", "b"), "a") :: Row("a,b", Seq("a", "b"), "b") ::
+          Row("c", Seq("c"), "c") :: Nil)
+      // An alias that the generator does not read stays in the SELECT list, also when another
+      // item or a later generator reads it.
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT 1 AS a, 2 AS b, explode(array(a)) AS x, b + 1 AS c FROM events",
+        Row(1, 2, 1, 3) :: Row(1, 2, 1, 3) :: Nil)
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT split(tags, ',') AS l, upper(tags) AS u, explode(l) AS x, " +
+          "explode(array(u)) AS y FROM events",
+        Row(Seq("A", "B"), "A,B", "A", "A,B") :: Row(Seq("A", "B"), "A,B", "B", "A,B") ::
+          Row(Seq("C"), "C", "C", "C") :: Nil)
       // Two generators, both or only the second one reading a lateral alias.
       checkAnswerWhenOnAndExceptionWhenOff(
         "SELECT split(tags, ',') AS l, explode(l) AS x, explode(array(size(l))) AS y FROM events",
@@ -1439,6 +1456,82 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
         "SELECT count(*), count_if(r = v) FROM " +
           "(SELECT rand() AS r, explode(array(r, r)) AS v FROM range(10))",
         Row(20, 20) :: Nil)
+    }
+  }
+
+  test("Lateral column alias read by a generator: no reference before the alias") {
+    // References that a lateral column alias never satisfies, to an alias defined later in the
+    // SELECT list or from a subquery, fail as they do in the SELECT list without the generator.
+    Seq(
+      "SELECT a AS z, 1 AS a, explode(array(a)) AS col",
+      "SELECT explode(array(a)) AS y, 1 AS a, explode(array(a)) AS x",
+      "SELECT transform(array(1L, 2), x -> x + a) AS t, 1 AS a, explode(array(a)) AS col",
+      "SELECT (SELECT count(*) FROM range(3) WHERE id = a) AS m, 1 AS a, explode(array(a)) AS col",
+      "SELECT 1 AS a, (SELECT count(*) FROM range(3) WHERE id = a) AS m, explode(array(a)) AS col"
+    ).foreach { query =>
+      val e = intercept[AnalysisException](sql(query))
+      assert(e.getCondition.startsWith("UNRESOLVED_COLUMN."), e.getMessage)
+      assert(e.messageParameters.get("objectName").contains("`a`"), e.getMessage)
+    }
+    // A lambda function reads the alias after it, and its own variables.
+    checkAnswer(
+      sql("SELECT 1 AS a, explode(array(array(a))) AS arr, transform(arr, x -> x + a) AS t"),
+      Row(1, Seq(1), Seq(2)))
+    checkAnswer(
+      sql("SELECT transform(array(10), a -> a + 1) AS t, 1 AS a, explode(array(a)) AS col"),
+      Row(Seq(11), 1, 1))
+  }
+
+  test("Lateral column alias read by a generator: window function and another generator") {
+    // The window function is evaluated below the generator that reads it, so whether it saw the
+    // rows of another generator in the SELECT list would depend on which one is extracted first.
+    val from = "FROM VALUES (1), (2) AS t(id)"
+    Seq(
+      s"SELECT count(*) OVER () AS c, explode(array(c)) AS x, explode(array(1L, 2L)) AS z $from",
+      s"SELECT count(*) OVER () AS c, explode(array(c)) AS x, explode(array(1L, 2)) AS z $from",
+      s"SELECT count(*) OVER () AS c, explode(array(1L, 2L)) AS z, explode(array(c)) AS x $from",
+      s"SELECT count(*) OVER () AS c, explode(array(c)) AS x, explode(array(x)) AS z $from"
+    ).foreach { query =>
+      checkError(
+        exception = intercept[AnalysisException](sql(query)),
+        condition = "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR",
+        sqlState = "0A000",
+        parameters = Map(
+          "lca" -> "`c`",
+          "generatorExpr" -> "\"explode(array(lateralAliasReference(c)))\""))
+    }
+    // With one generator in the SELECT list, the window function sees the input rows.
+    checkAnswer(
+      sql(s"SELECT count(*) OVER () AS c, explode(array(c)) AS x $from"),
+      Row(2, 2) :: Row(2, 2) :: Nil)
+    checkAnswer(
+      sql(s"SELECT count(*) OVER () AS c, explode(array(c)) AS x $from " +
+        "LATERAL VIEW explode(array(1, 2)) lv AS w"),
+      Seq.fill(4)(Row(4, 4)))
+  }
+
+  test("Lateral column alias read by a generator: column metadata") {
+    // The output schema is the one of the query with the alias written out.
+    withTempView("tbl") {
+      sql("CREATE TEMPORARY VIEW tbl (c COMMENT 'the c column') AS " +
+        "SELECT * FROM VALUES ('x') AS t(c)")
+      Seq(
+        "SELECT c AS s, inline(array(named_struct('k', s))) FROM tbl" ->
+          "SELECT c AS s, inline(array(named_struct('k', c))) FROM tbl",
+        "SELECT c AS s, explode(array(named_struct('k', s))) AS x FROM tbl" ->
+          "SELECT c AS s, explode(array(named_struct('k', c))) AS x FROM tbl",
+        "SELECT c AS s, s AS t, explode(array(t)) AS x FROM tbl" ->
+          "SELECT c AS s, c AS t, explode(array(c)) AS x FROM tbl"
+      ).foreach { case (query, writtenOut) =>
+        assert(sql(query).schema == sql(writtenOut).schema)
+      }
+      assert(sql("SELECT c AS s, inline(array(named_struct('k', s))) FROM tbl")
+        .schema("k").getComment().contains("the c column"))
+    }
+    withTable("chars") {
+      sql("CREATE TABLE chars (c CHAR(5)) USING parquet")
+      assert(sql("SELECT c AS s, s AS t, explode(array(t)) AS x FROM chars").schema ==
+        sql("SELECT c AS s, c AS t, explode(array(c)) AS x FROM chars").schema)
     }
   }
 

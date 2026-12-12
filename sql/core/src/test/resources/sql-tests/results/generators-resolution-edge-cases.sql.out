@@ -479,6 +479,44 @@ struct<a:int,b:int,col:int>
 
 
 -- !query
+SELECT 1 AS a, a + 1 AS b, explode(array(b)) AS col
+-- !query schema
+struct<a:int,b:int,col:int>
+-- !query output
+1	2	2
+
+
+-- !query
+SELECT 1 AS a, 2 AS b, explode(array(a)) AS x, b + 1 AS c
+-- !query schema
+struct<a:int,b:int,x:int,c:int>
+-- !query output
+1	2	1	3
+
+
+-- !query
+SELECT a AS z, 1 AS a, explode(array(a)) AS col
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`a`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 8,
+    "fragment" : "a"
+  } ]
+}
+
+
+-- !query
 SELECT array(1, 2) AS arr, explode(arr) AS col, size(arr) AS n
 -- !query schema
 struct<arr:array<int>,col:int,n:int>
@@ -536,6 +574,40 @@ struct<id:int,cnt:bigint,col:bigint>
 -- !query output
 1	2	2
 2	2	2
+
+
+-- !query
+SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col, explode(array(1, 2)) AS x
+FROM VALUES (1), (2) AS t(id)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "generatorExpr" : "\"explode(array(lateralAliasReference(cnt)))\"",
+    "lca" : "`cnt`"
+  }
+}
+
+
+-- !query
+SELECT id, count(*) OVER () AS cnt, explode(array(1, 2)) AS x, explode(array(cnt)) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "generatorExpr" : "\"explode(array(lateralAliasReference(cnt)))\"",
+    "lca" : "`cnt`"
+  }
+}
 
 
 -- !query

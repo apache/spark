@@ -481,6 +481,46 @@ Project [a#x, b#x, col#x]
 
 
 -- !query
+SELECT 1 AS a, a + 1 AS b, explode(array(b)) AS col
+-- !query analysis
+Project [a#x, b#x, col#x]
++- Generate explode(array(b#x)), false, [col#x]
+   +- Project [a#x, (a#x + 1) AS b#x]
+      +- Project [1 AS a#x]
+         +- OneRowRelation
+
+
+-- !query
+SELECT 1 AS a, 2 AS b, explode(array(a)) AS x, b + 1 AS c
+-- !query analysis
+Project [a#x, b#x, x#x, (b#x + 1) AS c#x]
++- Project [a#x, x#x, 2 AS b#x]
+   +- Generate explode(array(a#x)), false, [x#x]
+      +- Project [1 AS a#x]
+         +- OneRowRelation
+
+
+-- !query
+SELECT a AS z, 1 AS a, explode(array(a)) AS col
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`a`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 8,
+    "fragment" : "a"
+  } ]
+}
+
+
+-- !query
 SELECT array(1, 2) AS arr, explode(arr) AS col, size(arr) AS n
 -- !query analysis
 Project [arr#x, col#x, size(arr#x, false) AS n#x]
@@ -545,6 +585,36 @@ Project [id#x, cnt#xL, col#xL]
             +- Project [id#x]
                +- SubqueryAlias t
                   +- LocalRelation [id#x]
+
+
+-- !query
+SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col, explode(array(1, 2)) AS x
+FROM VALUES (1), (2) AS t(id)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "generatorExpr" : "\"explode(array(lateralAliasReference(cnt)))\"",
+    "lca" : "`cnt`"
+  }
+}
+
+
+-- !query
+SELECT id, count(*) OVER () AS cnt, explode(array(1, 2)) AS x, explode(array(cnt)) AS col
+FROM VALUES (1), (2) AS t(id)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "generatorExpr" : "\"explode(array(lateralAliasReference(cnt)))\"",
+    "lca" : "`cnt`"
+  }
+}
 
 
 -- !query

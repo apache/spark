@@ -131,7 +131,7 @@ FROM VALUES ('a,b'), ('c') AS t(s);
 SELECT id, CASE WHEN id = 1 THEN array(10, 20) END AS arr, explode_outer(arr) AS col
 FROM VALUES (1), (2) AS t(id);
 
--- inline with LCA on a struct field in argument should work
+-- inline with a struct field of an LCA in argument should work
 SELECT from_json('{"items":[{"k":1},{"k":2}]}', 'items ARRAY<STRUCT<k: INT>>') AS j,
        inline(j.items);
 
@@ -143,6 +143,15 @@ SELECT 'x' AS a, stack(2, a, upper(a)) AS s;
 
 -- generator with chained LCA in argument should work
 SELECT 1 AS a, a + 1 AS b, explode(array(a, b)) AS col;
+
+-- generator with an LCA in argument that reads another LCA should work
+SELECT 1 AS a, a + 1 AS b, explode(array(b)) AS col;
+
+-- generator with LCA in argument and another LCA in the SELECT list should work
+SELECT 1 AS a, 2 AS b, explode(array(a)) AS x, b + 1 AS c;
+
+-- reference to an LCA that a generator reads, before the LCA, should fail
+SELECT a AS z, 1 AS a, explode(array(a)) AS col;
 
 -- generator with LCA in argument and the same LCA after the generator should work
 SELECT array(1, 2) AS arr, explode(arr) AS col, size(arr) AS n;
@@ -163,6 +172,14 @@ VALUES (1), (2) tab(id)
 
 -- generator with LCA on a window function in argument should evaluate the window first
 SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col
+FROM VALUES (1), (2) AS t(id);
+
+-- generator with LCA on a window function in argument and another generator should fail
+SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col, explode(array(1, 2)) AS x
+FROM VALUES (1), (2) AS t(id);
+
+-- generator with LCA on a window function in argument after another generator should fail
+SELECT id, count(*) OVER () AS cnt, explode(array(1, 2)) AS x, explode(array(cnt)) AS col
 FROM VALUES (1), (2) AS t(id);
 
 -- generator with LCA on an aggregate function in argument should work
