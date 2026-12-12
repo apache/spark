@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreeNode
 import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StoredExpressionText, StringUtils, TypeUtils}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper, StoredExpressionText, StringUtils, TypeUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog}
 import org.apache.spark.sql.connector.catalog.constraints.Check
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
@@ -219,6 +219,16 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
   } else {
     false
   }
+
+  /**
+   * The PARTITION BY, ORDER BY and FILL columns of a GAP FILL clause that are not resolved. Names
+   * in the values, such as BIN WIDTH or a CONSTANT, are left out, because they can also name a
+   * function such as `current_date` or a session variable, which are not input columns.
+   */
+  private def unresolvedClauseColumns(g: UnresolvedGapFill): Seq[UnresolvedAttribute] =
+    (g.partitionColumns ++ (g.timeColumn +: g.fillColumns.map(_.column))).collect {
+      case a: UnresolvedAttribute => a
+    }
 
   private def failUnresolvedAttribute(
       operator: LogicalPlan,
@@ -492,9 +502,21 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           s"V2Reference should be resolved during analysis: ${r.name}")
 
       // ResolveGapFill runs only in the Resolution batch. With the gate on, an input that
-      // resolves in a later batch leaves the node here.
-      case _: UnresolvedGapFill =>
-        throw QueryCompilationErrors.gapFillNotSupportedError()
+      // resolves in a later batch leaves the node here with unresolved PARTITION BY, ORDER BY or
+      // FILL columns that the input has, and GAP FILL is not supported. Such a column that the
+      // input does not have is then reported as unresolved. Over an input that resolved in time,
+      // every clause error goes on to the checks below, which report the first one in the field
+      // order of UnresolvedGapFill: PARTITION BY, ORDER BY, BIN WIDTH, ALIGN TO, the range
+      // bounds, FILL, then MAX GAP, whatever order the query writes ALIGN TO, RANGE, FILL and
+      // MAX GAP in.
+      case g: UnresolvedGapFill if g.childrenResolved && unresolvedClauseColumns(g).exists(
+          a => g.child.resolve(a.nameParts, g.conf.resolver).isDefined) =>
+        unresolvedClauseColumns(g).find { a =>
+          g.child.resolve(a.nameParts, g.conf.resolver).isEmpty
+        } match {
+          case Some(column) => failUnresolvedAttribute(g, column, "UNRESOLVED_COLUMN")
+          case None => throw QueryCompilationErrors.gapFillNotSupportedError()
+        }
 
       case u: UnresolvedInlineTable
           if !SQLConf.get.getConf(SQLConf.INLINE_TABLE_NON_FOLDABLE_EXPRESSIONS_ENABLED) &&
@@ -837,6 +859,41 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               messageParameters = Map(
                 "expression" -> toSQLExpr(rankingExpression),
                 "type" -> toSQLType(rankingExpression.dataType)))
+
+          case g @ Generate(gapFill: GapFillRows, _, _, _, _, window: Window) =>
+            val child = window.child
+            // A subquery of the input can refer to the input itself. Only a reference that leaves
+            // the input, here or from such a subquery, refers to an outer query.
+            if (child.exists(_.expressions.exists(_.exists {
+              case _: OuterReference | _: OuterScopeReference => true
+              case _ => false
+            }))) {
+              g.failAnalysis(
+                errorClass = "GAP_FILL_CORRELATED_INPUT",
+                messageParameters = Map.empty)
+            }
+            if (child.isStreaming) {
+              g.failAnalysis(
+                errorClass = "GAP_FILL_STREAMING_NOT_SUPPORTED",
+                messageParameters = Map.empty)
+            }
+            // GAP FILL reads every input column, so a metadata column that it does not read was
+            // added under the Generate after GAP FILL was resolved. Such a column also moves the
+            // columns that pass through, so this check must stay before the next one.
+            val read = gapFill.references ++ AttributeSet(window.partitionSpec)
+            child.output.find(c => c.isMetadataCol && !read.contains(c)).foreach { column =>
+              g.failAnalysis(
+                errorClass = "GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED",
+                messageParameters = Map("columnName" -> toSQLId(Seq(column.name))))
+            }
+            // An added row copies its passed columns from an input row of its partition, so only
+            // partition columns can pass through.
+            val partitionColumns = AttributeSet(window.partitionSpec)
+            g.requiredChildOutput.find(!partitionColumns.contains(_)).foreach { column =>
+              throw SparkException.internalError(
+                s"GAP FILL passes the input column $column through, but it is not a PARTITION BY " +
+                  "column.")
+            }
 
           case z: Zip =>
             // ResolveZip succeeded for all valid inputs, so a surviving Zip means the two

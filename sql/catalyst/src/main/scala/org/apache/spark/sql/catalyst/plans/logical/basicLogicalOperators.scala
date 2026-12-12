@@ -313,6 +313,11 @@ case class DataFrameDropColumns(dropList: Seq[Expression], child: LogicalPlan) e
  *                             only in the exploded data and not in the original array. before this
  *                             optimization the array got duplicated for each of its elements,
  *                             causing O(n^^2) memory consumption. (see [SPARK-21657])
+ *                             The analyzer sets it for the Generate of GAP FILL, whose generator
+ *                             is `GapFillRows`, so that only the PARTITION BY columns pass
+ *                             through: each row that GAP FILL adds is joined with the passed
+ *                             columns of the input row it is made from. A rule that recomputes it
+ *                             must still pass only the PARTITION BY columns through.
  * @param outer when true, each input row will be output at least once, even if the output of the
  *              given `generator` is empty.
  * @param qualifier Qualifier for the attributes of generator(UDTF)

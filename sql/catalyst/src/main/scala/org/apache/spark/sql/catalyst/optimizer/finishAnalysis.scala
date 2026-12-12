@@ -23,7 +23,7 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.{CurrentUserContext, InternalRow}
-import org.apache.spark.sql.catalyst.analysis.{CastSupport, ResolvedInlineTable}
+import org.apache.spark.sql.catalyst.analysis.{withPosition, CastSupport, GapFillResolution, ResolvedInlineTable}
 import org.apache.spark.sql.catalyst.analysis.ResolveInlineTables.prepareForEval
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
@@ -110,6 +110,44 @@ object EvalInlineTables extends Rule[LogicalPlan] with CastSupport {
             cause = ex)
       }
     }
+}
+
+/**
+ * Evaluates the GAP FILL clause values that ComputeCurrentTime or SpecialDatetimeValues change,
+ * such as current_date() or CAST('today' AS DATE). The analyzer evaluates the other values. This
+ * rule runs after both, so such a value is evaluated when the query is optimized, not when it is
+ * analyzed, also when an analyzed plan is used again, as by a temporary view of a DataFrame. A
+ * value that ComputeCurrentTime changes takes the query's current time, while SpecialDatetimeValues
+ * reads the clock for each cast of a special datetime string, such as 'now' or 'today', so such a
+ * value can differ from current_timestamp() or from another such cast in the query. The window
+ * function GapFillNeighbors under the generator then gets the generator's evaluated values.
+ *
+ * It does not enter subquery plans, because SpecialDatetimeValues does not either. FinishAnalysis
+ * runs both rules on each subquery plan later, in this order.
+ *
+ * The optimizer can run this rule again over a plan that it optimized already, for example when it
+ * optimizes the subqueries of a row-level DELETE, UPDATE or MERGE a second time. Then every clause
+ * value is a literal, an earlier run copied the values into GapFillNeighbors, and later rules may
+ * have put another node in place of the Window under the generator. So the rule leaves such a
+ * Generate unchanged.
+ */
+object EvalGapFillCurrentTimeValues extends Rule[LogicalPlan] {
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    plan.transformDownWithPruning(_.containsPattern(GAP_FILL_ROWS)) {
+      case g @ Generate(gapFill: GapFillRows, _, _, _, _, _) => withPosition(g) {
+        // The generator's values are evaluated and checked first, so its errors come first.
+        val generator = GapFillResolution.evalCurrentTimeValues(gapFill)
+        if (generator == gapFill && !g.child.isInstanceOf[Window]) {
+          // An earlier run evaluated the values and copied them into GapFillNeighbors.
+          g
+        } else {
+          g.copy(
+            generator = generator,
+            child = GapFillResolution.withClauseValuesOf(generator, g.child))
+        }
+      }
+    }
+  }
 }
 
 /**
