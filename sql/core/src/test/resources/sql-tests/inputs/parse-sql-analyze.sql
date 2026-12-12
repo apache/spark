@@ -46,3 +46,21 @@ SELECT current_schema();
 USE default;
 DROP TABLE parse_sql_ctx_a.t;
 DROP DATABASE parse_sql_ctx_a;
+
+-- SQL script: locals by scope and label, FOR columns, and supplied relations
+--QUERY-DELIMITER-START
+SELECT parse_sql(
+'BEGIN
+   DECLARE n INT DEFAULT 0;
+   outer_blk: BEGIN
+     DECLARE n STRING DEFAULT ''x'';
+     INSERT INTO parse_sql_script_t VALUES (1, n);
+   END outer_blk;
+   FOR r AS SELECT id, name FROM parse_sql_script_t AS s DO
+     SET n = n + r.id;
+   END FOR;
+   SELECT n AS total, missing_v AS m;
+ END',
+ 'ANALYZE',
+ relations => array(named_struct('name', 'parse_sql_script_t', 'schema', 'id INT, name STRING')));
+--QUERY-DELIMITER-END

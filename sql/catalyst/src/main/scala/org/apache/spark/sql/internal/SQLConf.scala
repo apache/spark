@@ -9308,38 +9308,10 @@ object SQLConf {
   val CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED =
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
-      .doc("When true, a scan normalizes the CHAR and VARCHAR values it returns, instead of " +
-        "a projection above the scan. This applies to V1 file source scans and scans of legacy " +
-        "sources (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). A Hive scan can " +
-        "also normalize a direct read of table columns, including partition columns, when no " +
-        "column is selected twice. An optional filter runs before normalization. It may use " +
-        "literals and scalar columns that the read mode does not normalize, with comparisons, " +
-        "IS NULL, IS NOT NULL, AND, OR or NOT that cannot raise an error. This requires an " +
-        "empty spark.sql.optimizer.excludedRules, no optimizer, planner, columnar or adaptive " +
-        "query execution extensions, and no spark.experimental extra optimizations or " +
-        "strategies. Other Hive queries keep the projection during optimization and execution " +
-        "to preserve when checks run. Other relations keep the projection. Before Spark " +
-        "filters a row returned by a normalizing legacy " +
-        "source scan, the scan copies all its output columns (all table columns for TableScan) " +
-        "and normalizes the CHAR/VARCHAR columns the query reads. Even on a row the filter " +
-        "rejects, a standard length check can raise EXCEED_LIMIT_LENGTH or padding map keys " +
-        "can raise DUPLICATED_MAP_KEY. The built-in Parquet and ORC scans can return batches " +
-        "when only top-level values need normalization. " +
-        "Batch values are normalized on access. Under standard semantics, " +
-        "an overlength value in a row rejected by a filter on another column may go unread. " +
-        "Whether it raises a length error depends on the physical plan, including whole-stage " +
-        "code generation. A batch scan can offer storage filters on columns it does not " +
-        "normalize. The scan returns rows when it normalizes nested values, or, under standard " +
-        "semantics, when it must evaluate filters before the length checks or whole-stage code " +
-        "generation is not planned for the filter above it, for example when whole-stage code " +
-        "generation is off or the filter holds an expression without code generation. In a row " +
-        "that the filter above a batch scan rejects, the scan normalizes only the values the " +
-        "filter reads: a compiled filter reads batch values on demand, and a filter that " +
-        "whole-stage code generation is not planned for reads each batch row before the row is " +
-        "copied. If a stage falls back at run time because its code fails to compile or exceeds " +
-        "spark.sql.codegen.hugeMethodLimit, the scan still returns batches. The filter reads " +
-        "each batch row before it is copied. The file-source metadata-only optimization does " +
-        "not answer from a normalized partition column.")
+      .doc("When true, eligible V1, Hive and Data Source V2 batch scans pad CHAR values or " +
+        "check CHAR/VARCHAR lengths as they read. Other reads keep the projection above the " +
+        "scan. For V1 sources, whether an invalid value on a filtered-out row raises an error " +
+        "depends on when the reader accesses it.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
