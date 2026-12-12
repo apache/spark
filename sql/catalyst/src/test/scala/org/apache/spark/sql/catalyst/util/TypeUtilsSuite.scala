@@ -17,9 +17,10 @@
 
 package org.apache.spark.sql.catalyst.util
 
-import org.apache.spark.{SparkException, SparkFunSuite}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.internal.{DefaultSqlApiConf, SQLConf}
 import org.apache.spark.sql.types._
 import org.apache.spark.util.Utils
@@ -74,6 +75,36 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
     assert(SQLConf.get.isFileTypeEnabled === Utils.isTesting)
     assert(SQLConf.FILE_TYPE_ENABLED.defaultValue === Some(Utils.isTesting))
     assert(!DefaultSqlApiConf.isFileTypeEnabled)
+  }
+
+  test("failUnsupportedDataType reports the origin for each disabled type") {
+    val origin = Origin(sqlText = Some("SELECT col"), startIndex = Some(7), stopIndex = Some(9))
+    val cases = Seq(
+      TimeType() -> "UNSUPPORTED_TIME_TYPE",
+      TimestampNTZNanosType(9) -> "FEATURE_NOT_ENABLED",
+      TimestampLTZNanosType(9) -> "FEATURE_NOT_ENABLED",
+      FileType.external -> "UNSUPPORTED_FILE_TYPE",
+      GeometryType(4326) -> "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
+      GeographyType(4326) -> "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED")
+    withSQLConf(
+        SQLConf.TIME_TYPE_ENABLED.key -> "false",
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false",
+        SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.GEOSPATIAL_ENABLED.key -> "false") {
+      cases.foreach { case (dataType, condition) =>
+        val nested = ArrayType(dataType)
+        val explicit = intercept[SparkThrowable] {
+          TypeUtils.failUnsupportedDataType(nested, SQLConf.get, origin)
+        }
+        val ambient = CurrentOrigin.withOrigin(origin) {
+          intercept[SparkThrowable] { TypeUtils.failUnsupportedDataType(nested, SQLConf.get) }
+        }
+        Seq(explicit, ambient).foreach { error =>
+          assert(error.getCondition === condition)
+          assert(error.getQueryContext.toSeq === Seq(origin.context))
+        }
+      }
+    }
   }
 
   test("failUnsupportedDataType rejects timestamp nanos types when preview is disabled") {

@@ -22,8 +22,9 @@ import org.apache.spark.api.python.{PythonBroadcast, PythonEvalType, SimplePytho
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
+import org.apache.spark.sql.catalyst.analysis.CreateTableValidation
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
-import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, DeduplicateWithinWatermark, LogicalPlan, MapInPandas}
+import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, CreateTable, Deduplicate, DeduplicateWithinWatermark, LogicalPlan, MapInPandas, ReplaceColumns}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryCatalog, TableInfo}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
@@ -60,6 +61,46 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
   /** Analyzes `plan` without running it. */
   private def analyze(plan: LogicalPlan): Unit =
     spark.sessionState.executePlan(plan).assertAnalyzed()
+
+  test("a typed cast to disabled FILE identifies the DataFrame call site") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.DATA_FRAME_QUERY_CONTEXT_ENABLED.key -> "true") {
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.range(1).select(lit(null).cast(FileType.external)).queryExecution.analyzed
+        },
+        condition = "UNSUPPORTED_FILE_TYPE",
+        sqlState = "0A000",
+        context = ExpectedContext("cast", getCurrentClassCallSitePattern))
+    }
+  }
+
+  test("typed CREATE and ALTER plans report the SQL origin of a disabled FILE column") {
+    val column = "files ARRAY<FILE EXTERNAL>"
+    val createSql = s"CREATE TABLE t ($column) USING parquet"
+    val addSql = s"ALTER TABLE t ADD COLUMNS ($column)"
+    val replaceSql = s"ALTER TABLE t REPLACE COLUMNS ($column)"
+    val parser = spark.sessionState.sqlParser
+    val (create, add, replace) = withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      (parser.parsePlan(createSql).asInstanceOf[CreateTable],
+        parser.parsePlan(addSql).asInstanceOf[AddColumns],
+        parser.parsePlan(replaceSql).asInstanceOf[ReplaceColumns])
+    }
+    def checkDisabled(fragment: String)(validate: => Any): Unit = {
+      checkError(
+        exception = intercept[AnalysisException](validate),
+        condition = "UNSUPPORTED_FILE_TYPE",
+        sqlState = "0A000",
+        context = ExpectedContext(fragment))
+    }
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+      checkDisabled(createSql) {
+        CreateTableValidation.validateV2CreateTablePlan(create, spark.sessionState.conf)
+      }
+      checkDisabled(column) { AddColumns(add.table, add.columnsToAdd) }
+      checkDisabled(replaceSql) { ReplaceColumns(replace.table, replace.columnsToAdd) }
+    }
+  }
 
   test("a table column definition requires FILE EXTERNAL") {
     Seq("testcat.t", "t").foreach { table =>

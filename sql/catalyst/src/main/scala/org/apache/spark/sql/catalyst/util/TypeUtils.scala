@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
 import org.apache.spark.sql.catalyst.expressions.{Expression, RowOrdering}
 import org.apache.spark.sql.catalyst.expressions.st.STExpressionUtils.isGeoSpatialType
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.types.{PhysicalDataType, PhysicalNumericType}
 import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
@@ -158,20 +159,27 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
-  def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit = {
+  def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit =
+    failUnsupportedDataType(dataType, conf, CurrentOrigin.get)
+
+  private[sql] def failUnsupportedDataType(
+      dataType: DataType,
+      conf: SQLConf,
+      origin: Origin): Unit = {
     if (!conf.isTimeTypeEnabled && dataType.existsRecursively(_.isInstanceOf[TimeType])) {
-      throw QueryCompilationErrors.unsupportedTimeTypeError()
+      throw QueryCompilationErrors.unsupportedTimeTypeError(origin)
     }
     if (!conf.timestampNanosTypesEnabled && containsTimestampNanosType(dataType)) {
-      throw DataTypeErrors.timestampNanosTypesNotEnabledError()
+      throw DataTypeErrors.timestampNanosTypesNotEnabledError(origin)
     }
     if (!conf.isFileTypeEnabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
-      throw QueryCompilationErrors.unsupportedFileTypeError()
+      throw QueryCompilationErrors.unsupportedFileTypeError(origin)
     }
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
       throw new org.apache.spark.sql.AnalysisException(
         errorClass = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
-        messageParameters = scala.collection.immutable.Map.empty)
+        messageParameters = scala.collection.immutable.Map.empty,
+        origin = origin)
     }
   }
 
