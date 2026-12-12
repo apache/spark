@@ -597,6 +597,33 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       Seq("is not supported without a watermark in the join keys, or a watermark on " +
         "the nullable side and an appropriate range condition"))
 
+    // A range condition bounds state only if it can be rearranged to `attribute > watermark + c`.
+    // The check at query start runs before the confs of a checkpoint are restored, so it takes
+    // every conjunct, as earlier versions do. An outer join fails at its first batch when the
+    // restored confs leave such an input, with its own watermark and unmatched rows that the join
+    // emits, without eviction; a left semi join keeps that input's state.
+    // A full outer join is rejected whatever its range condition, as its left input has no
+    // watermark (SPARK-61987).
+    def assertSupportedUnlessFullOuter(name: String, plan: LogicalPlan): Unit =
+      if (joinType == FullOuter) {
+        assertNotSupportedInStreamingPlan(name, plan, OutputMode.Append(),
+          Seq("without a watermark on the left input"),
+          condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE." +
+            "OTHER_INPUT_WITHOUT_WATERMARK")
+      } else {
+        assertSupportedInStreamingPlan(name, plan, OutputMode.Append())
+      }
+    assertSupportedUnlessFullOuter(
+      s"$joinType join with stream-stream relations and an extra constant-only bound",
+      leftRelation.join(rightRelation, joinType = joinType,
+        condition = Some(attribute > timeWithWatermark + 10 && attribute > 10)))
+    Seq(
+      "constant-only bound" -> (attribute > 10),
+      "negative watermark term" -> (attribute + timeWithWatermark > 10)
+    ).foreach { case (name, condition) =>
+      assertSupportedUnlessFullOuter(s"$joinType join with stream-stream relations and $name",
+        leftRelation.join(rightRelation, joinType = joinType, condition = Some(condition)))
+    }
     // SPARK-62622: a range condition that repeats a column gives no state cutoff
     Seq(
       (attribute + attribute > timeWithWatermark + 10, "\"((a + a) > (b + 10))\"", "`a`"),
@@ -1687,6 +1714,27 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         val e = intercept[AnalysisException](check())
         assertNoCutoff(e, "left")
       } else {
+        check()
+      }
+    }
+  }
+
+  // Neither conjunct evicts the left input, so its old rows can come out of the join below its
+  // output watermark, and the deduplication drops them as late.
+  Seq(
+    "a negative watermark term" -> (leftTime.cast(LongType) + rightTime.cast(LongType) > 100),
+    "a constant-only bound" -> (leftTime.cast(LongType) > 10)
+  ).foreach { case (name, bound) =>
+    test(s"join output watermark: inner join bounded only by $name before deduplication") {
+      val join = joinOf(Seq(leftKey, leftTime), Seq(rightKey, rightTime),
+        leftKey === rightKey && bound)
+      val check = () => UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
+        DeduplicateWithinWatermark(Seq(leftKey), join.select(leftKey, leftTime)))
+      val e = intercept[AnalysisException](check())
+      assert(e.getMessage.contains(
+        "the state of the left input of a stream-stream join has no cutoff"))
+      // A checkpoint that keeps the rule of earlier versions takes every conjunct.
+      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true") {
         check()
       }
     }

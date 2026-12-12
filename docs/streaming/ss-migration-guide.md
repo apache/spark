@@ -213,6 +213,52 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     its event time. It evicts an input by another column by a scan of that input's whole state
     in each micro-batch, instead of through the index of its state.
 
+- Since Spark 4.5, a stream-stream join removes a row from its state only by a time range that,
+  written as `leftTime > ...`, adds the other input's watermarked time, such as
+  `leftTime > rightTime - INTERVAL 5 SECONDS` or
+  `CAST(leftTime AS LONG) - CAST(rightTime AS LONG) > 2`, so that the range moves forward with that
+  watermark. Two other kinds of conditions no longer remove rows:
+  - A condition without the other input's time, such as `CAST(leftTime AS LONG) > 10`. Earlier
+    versions kept every row above that fixed time, whatever the other conditions allowed, so a
+    left outer join with `leftTime > rightTime - INTERVAL 5 SECONDS AND
+    CAST(leftTime AS LONG) > 10` never output its unmatched left rows. It now outputs them.
+  - A condition that, written as `leftTime > ...`, subtracts the other input's time, such as
+    `CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100`, which reads
+    `leftTime > 100 - rightTime`. Earlier versions removed rows that later rows of the other
+    input still matched, so the join lost those matches. It now keeps them.
+
+  A new outer join without a watermark in the join keys whose only time ranges are of these two
+  kinds now fails in its first micro-batch, because it would never output its unmatched rows. A
+  new query in which an operator that drops late rows follows a join whose only time ranges on an
+  input are of these two kinds fails too, as described above for an input whose state is never
+  evicted. To run such a query, add a time range such as
+  `leftTime > rightTime - INTERVAL 5 SECONDS`, or a watermark in the join keys. An inner or left
+  semi join with only such conditions keeps every row in its state. Queries restarted from
+  checkpoints written by earlier Spark versions keep their previous behavior.
+- Since Spark 4.5, a stream-stream join evicts the state of an input without a watermark of its
+  own, when the join keys have no watermark, by a TIMESTAMP column of that input that the join
+  condition bounds by the other input's watermark. For example, in
+  `leftTime BETWEEN rightTime - INTERVAL 5 SECONDS AND rightTime + INTERVAL 5 SECONDS` with a
+  watermark only on `rightTime`, the left input is evicted by `leftTime`, and a left outer join
+  emits a left row without a match once the right watermark passes it. Earlier versions never
+  evicted such an input, so its state grew without limit and an outer join never emitted its
+  unmatched rows.
+  - Inexact bounds: where the condition bounds the column only through a cast to a number that
+    can round, or through whole days added in a time zone with daylight saving, the cutoff is
+    lowered by the most that the bound can be off, so the join keeps every row that a later row
+    of the other input can still match. A day-time interval, such as `INTERVAL 24 HOURS`, is exact
+    in every time zone.
+  - Inputs that are not evicted: an outer join that emits the unmatched rows of an input without
+    a watermark of its own, which state eviction never removes although the other input has a
+    watermark, logs a warning at its first micro-batch, as it never emits those rows. Bound a
+    TIMESTAMP column of that input by the other input's watermark with a range condition whose
+    bound rises with the watermark, or add a watermark to that input.
+  - Restarted queries: a query restarted from a checkpoint of an earlier version keeps never
+    evicting such an input, in every micro-batch, and logs the same warning for an outer join;
+    start it from a new checkpoint to use the new eviction.
+  - State format version 4 keeps such an input's state out of its index and evicts it by a scan
+    of that input's whole state in each micro-batch.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a watermark defined on a window column, such as

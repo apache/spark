@@ -259,10 +259,11 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
         parameters = Map("side" -> side, "joinType" -> joinType))
     }
 
-  // The other input of a full outer join whose condition bounds only one input is not evicted,
-  // so its unmatched rows are never emitted, as in earlier versions. The watermark direction
-  // check rejects such a new join, so the test runs it as a query restarted from a checkpoint of
-  // an earlier version, which only warns.
+  // With both watermarks, the other input of a full outer join whose condition bounds only one
+  // input is not evicted, so its unmatched rows are never emitted, as in earlier versions. With
+  // the left watermark only, the condition bounds the right input, which is evicted. The
+  // watermark direction check rejects such a new join, so the test runs it as a query restarted
+  // from a checkpoint of an earlier version, which only warns.
   for (version <- Seq(2, 4)) {
     Seq(true, false).foreach { rightWatermark =>
       test(s"full outer join whose condition bounds only one input, V$version, " +
@@ -301,11 +302,13 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
             Seq(
               StreamProgressLockedActions(Seq(
                 AddData(leftInput, (5, 3000L)), AddData(rightInput, (5, 3000L)))),
-              CheckNewAnswer(Row(5, 3000L, 5, 3000L)),
-              // Neither input is evicted, so the left row at 100 still matches.
+              // The right input, which has no watermark, is evicted by rightTime at the left
+              // watermark minus 10 minutes, so its row at 100 is emitted (SPARK-61990).
+              CheckNewAnswer(Row(5, 3000L, 5, 3000L), Row(null, null, 2, 100L)),
+              // The left input is not evicted, so the left row at 100 still matches, and the right
+              // row at 2000 is emitted at the next cutoff.
               AddData(rightInput, (1, 100L)),
-              CheckNewAnswer(Row(1, 100L, 1, 100L)),
-              assertNumStateRows(total = 7, updated = 7))
+              CheckNewAnswer(Row(1, 100L, 1, 100L), Row(null, null, 4, 2000L)))
           }
           testStream(result)(Seq[StreamAction](
             StreamProgressLockedActions(Seq(

@@ -19,13 +19,14 @@ package org.apache.spark.sql.streaming
 
 import java.time.Duration
 
-import org.apache.spark.sql.catalyst.analysis.JoinEvictionRules
+import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateValueWatermarkPredicate}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
 
@@ -44,12 +45,39 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
   val right = new LocalTableScanExec(Seq(rightAttributeC, rightAttributeD), Seq(), None)
 
   private val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-    inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false)
+    inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false,
+    anySignCutoffs = false, evictWithoutOwnWatermark = true)
   // The rules that a checkpoint of an earlier version restores.
   private val restoredRules =
     defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true)
   private def rules(legacyMode: Boolean): JoinEvictionRules =
     if (legacyMode) JoinEvictionRules.legacy else defaultRules
+
+  // The state watermark of an input is the cutoff by which the join evicts it, so it bounds the
+  // rows that the input can still emit, for the output watermark.
+  test("state watermark of an input that no rising cutoff bounds") {
+    val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
+    val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermark)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = watermark)()
+    def leftStateWatermark(condition: Expression, rules: JoinEvictionRules): Option[Long] =
+      StreamingSymmetricHashJoinHelper.getStateWatermark(Seq(leftTime), Seq(rightTime), Nil, Nil,
+        Some(condition), Some(200000L), rules, accountsForKeyShift = true)._1
+    // The casts count as exact here, so the values show only which conjuncts give a cutoff.
+    val newRules = defaultRules.copy(inexactTermsAsExact = true)
+    val earlierRules = newRules.copy(anySignCutoffs = true)
+    // Neither conjunct evicts the left input, so it has no state watermark. Earlier versions
+    // evicted it up to 10 s, or up to 100 s minus the watermark.
+    val constantOnly = leftTime.cast(LongType) > 10
+    val negativeSign = leftTime.cast(LongType) + rightTime.cast(LongType) > 100
+    assert(leftStateWatermark(constantOnly, newRules) === None)
+    assert(leftStateWatermark(constantOnly, earlierRules) === Some(10000L))
+    assert(leftStateWatermark(negativeSign, newRules) === None)
+    assert(leftStateWatermark(negativeSign, earlierRules) === Some(-100000L))
+    // A rising cutoff is not capped by a constant-only conjunct.
+    val rising = leftTime > TimestampAddInterval(rightTime, Literal(Duration.ofSeconds(-5)))
+    assert(leftStateWatermark(rising && constantOnly, newRules) === Some(195000L))
+    assert(leftStateWatermark(rising && constantOnly, earlierRules) === Some(10000L))
+  }
 
   test("value predicate tests the column that the condition bounds, except in the legacy mode") {
     val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
@@ -151,6 +179,34 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     // too, as earlier versions did.
     assert(stateWatermark(restoredRules) === Some(199999L))
     assert(stateWatermark(JoinEvictionRules.legacy) === Some(199999L))
+  }
+
+  // A constant-only or negative-sign conjunct gives the event time a cutoff only under the legacy
+  // rules, so the default rules evict by the column that a rising bound bounds, and never by a
+  // column that only such a conjunct bounds.
+  test("state eviction next to conjuncts whose cutoff does not rise") {
+    import JoinStateEviction._
+    val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
+    val lk = AttributeReference("lk", IntegerType)()
+    val lt = AttributeReference("lt", TimestampType, metadata = watermark)()
+    val le = AttributeReference("le", TimestampType)()
+    val rk = AttributeReference("rk", IntegerType)()
+    val rt = AttributeReference("rt", TimestampType, metadata = watermark)()
+    def eviction(condition: Expression, rules: JoinEvictionRules): JoinStateEviction =
+      StreamingJoinHelper.stateEviction(
+        Seq(lk, lt, le), Seq(rk, rt), None, Some(lk === rk && condition), rules)
+    // (shape, condition, eviction under the default rules)
+    Seq[(String, Expression, JoinStateEviction)](
+      ("a bound through another column next to a negative-sign conjunct",
+        rt <= le && lt.cast(LongType) + rt.cast(LongType) > 100, ByValue(le, true)),
+      ("a bound through another column next to a constant-only conjunct",
+        rt <= le && lt.cast(LongType) > 10, ByValue(le, true)),
+      ("only a negative-sign conjunct on another column",
+        le.cast(LongType) + rt.cast(LongType) > 100, NotEvicted)
+    ).foreach { case (shape, condition, expected) =>
+      assert(eviction(condition, JoinEvictionRules.legacy) === ByValue(lt, false), shape)
+      assert(eviction(condition, JoinEvictionRules.fromConf(new SQLConf)) === expected, shape)
+    }
   }
 
   test("empty") {

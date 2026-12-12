@@ -53,7 +53,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         assert(StreamingJoinHelper.getStateValueWatermark(
           AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
           Some(condition), Some(10000L), inexactTermsAsExact = true,
-          seesThroughUnixTimeFunctions = false) === expected)
+          seesThroughUnixTimeFunctions = false, cutoffConjuncts = CutoffConjuncts.RisingOnly) ===
+          expected)
       }
     }
   }
@@ -79,7 +80,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         assert(StreamingJoinHelper.getStateValueWatermark(
           AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
           Some(condition), Some(watermark), inexactTermsAsExact = true,
-          seesThroughUnixTimeFunctions = false) === expected)
+          seesThroughUnixTimeFunctions = false,
+          cutoffConjuncts = CutoffConjuncts.AnySign) === expected)
       }
     }
   }
@@ -124,7 +126,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(StreamingJoinHelper.getStateValueWatermark(
       AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
       Some(between), Some(1000000L), inexactTermsAsExact = false,
-      seesThroughUnixTimeFunctions = true) === None)
+      seesThroughUnixTimeFunctions = true,
+      cutoffConjuncts = CutoffConjuncts.AnySign) === None)
     assert(find(left + left - left > right) === None)
     assert(find(left + left + right > 100) === None)
     assert(find(left + left > rightKey + 10) === None)
@@ -146,7 +149,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         assert(find(repeated).isDefined === StreamingJoinHelper.getStateValueWatermark(
           AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
           Some(once), Some(1000000L), inexactTermsAsExact = false,
-          seesThroughUnixTimeFunctions = true).isDefined)
+          seesThroughUnixTimeFunctions = true,
+          cutoffConjuncts = CutoffConjuncts.AnySign).isDefined)
       }
     }
     // Each comparison operator, and each half of BETWEEN.
@@ -359,7 +363,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
           assert(StreamingJoinHelper.getStateValueWatermark(
             AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
             Some(condition), Some(10000L), inexactTermsAsExact = false,
-            seesThroughUnixTimeFunctions = true) === None)
+            seesThroughUnixTimeFunctions = true,
+            cutoffConjuncts = CutoffConjuncts.RisingOnly) === None)
         }
       }
     }
@@ -376,7 +381,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     def column(condition: Expression): Option[Attribute] =
       StreamingJoinHelper.getStateValueWatermarkColumn(Seq(expiry, leftTime, leftNtz),
         AttributeSet(Seq(rightTime)), Some(condition), Some(10000L), inexactTermsAsExact = false,
-        seesThroughUnixTimeFunctions = true).map(_._1)
+        seesThroughUnixTimeFunctions = true, cutoffConjuncts = CutoffConjuncts.RisingOnly)
+        .map(_._1)
     // expiry comes first in input order, but state format 4 probes by the event time.
     assert(column(expiry > rightTime && leftTime > rightTime) === Some(leftTime))
     assert(column(expiry > rightTime) === Some(expiry))
@@ -388,8 +394,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       .foreach { case (inputAttributes, expected) =>
         assert(StreamingJoinHelper.getStateValueWatermarkColumn(inputAttributes,
           AttributeSet(Seq(rightTime)), Some(rightTime <= expiry && rightTime <= deadline),
-          Some(10000L), inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true)
-          .map(_._1) === Some(expected))
+          Some(10000L), inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+          cutoffConjuncts = CutoffConjuncts.RisingOnly).map(_._1) === Some(expected))
       }
 
     // A column that the condition bounds only from above is skipped.
@@ -397,7 +403,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val validTo = AttributeReference("validTo", TimestampType)()
     assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, validFrom, validTo),
       AttributeSet(Seq(rightTime)), Some(rightTime >= validFrom && rightTime <= validTo),
-      Some(10000L), inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true) ===
+      Some(10000L), inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+      cutoffConjuncts = CutoffConjuncts.RisingOnly) ===
       Some((validTo, 9999L)))
   }
 
@@ -410,7 +417,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
     val left = Seq(leftTime, expiry, leftDate)
     val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false)
+      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false,
+      anySignCutoffs = false, evictWithoutOwnWatermark = true)
     // The rules that a checkpoint of an earlier version restores.
     val withoutFix = defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true)
     def eviction(
@@ -451,7 +459,13 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       ByValue(expiry, conditionBoundsColumn = true))
     assert(eviction(repeated && Cast(leftDate, TimestampType, Some("UTC")) >= rightTime,
       defaultRules) === NotEvicted)
-    assert(eviction(byExpiry, defaultRules, input = Seq(expiry, leftDate)) === NotEvicted)
+    // An input without its own watermark is evicted by the TIMESTAMP column that the condition
+    // bounds, unless the checkpoint keeps the earlier behavior, which never evicts it.
+    assert(eviction(byExpiry, defaultRules, input = Seq(expiry, leftDate)) ===
+      ByValue(expiry, conditionBoundsColumn = true))
+    Seq(defaultRules.copy(evictWithoutOwnWatermark = false), JoinEvictionRules.legacy).foreach {
+      rules => assert(eviction(byExpiry, rules, input = Seq(expiry, leftDate)) === NotEvicted)
+    }
     assert(eviction(byExpiry, defaultRules, keyOrdinal = Some(1)) === ByKey(1))
 
     def cutoff(eviction: ByValue): Option[Long] = StreamingJoinHelper.stateValueCutoff(
@@ -466,9 +480,11 @@ class StreamingJoinHelperSuite extends AnalysisTest {
 
   test("eviction rules from the confs") {
     val fixed = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false)
+      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false,
+      anySignCutoffs = false, evictWithoutOwnWatermark = true)
     val earlier = fixed.copy(evictByBoundedColumn = false, wholeInputFallback = true)
-    val legacyMode = earlier.copy(legacyMode = true)
+    // The legacy mode never evicts an input without its own watermark.
+    val legacyMode = earlier.copy(legacyMode = true, evictWithoutOwnWatermark = false)
     // A restored checkpoint keeps the earlier eviction, with the whole-input fallback.
     Seq(
       (true, false) -> fixed,
@@ -491,6 +507,19 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       assert(JoinEvictionRules.fromConf(SQLConf.get) ===
         fixed.copy(seesThroughUnixTimeFunctions = false))
     }
+    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_KEEP_INPUT_WITHOUT_WATERMARK.key -> "true") {
+      assert(JoinEvictionRules.fromConf(SQLConf.get) ===
+        fixed.copy(evictWithoutOwnWatermark = false))
+    }
+    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true") {
+      val earlierCutoffs = JoinEvictionRules.fromConf(SQLConf.get)
+      assert(earlierCutoffs === fixed.copy(anySignCutoffs = true))
+      assert(earlierCutoffs.cutoffConjuncts === CutoffConjuncts.AnySign)
+    }
+    assert(fixed.cutoffConjuncts === CutoffConjuncts.RisingOnly)
+    // The legacy mode keeps every earlier rule of eviction.
+    assert(legacyMode.cutoffConjuncts === CutoffConjuncts.AnySign)
+    assert(JoinEvictionRules.legacy.cutoffConjuncts === CutoffConjuncts.AnySign)
   }
 
   test("extract watermark from time condition") {
@@ -514,7 +543,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     def watermarkFrom(
         conditionStr: String,
         rightWatermark: Option[Long] = Some(10000),
-        inexactTermsAsExact: Boolean = true): Option[Long] = {
+        inexactTermsAsExact: Boolean = true,
+        cutoffConjuncts: CutoffConjuncts = CutoffConjuncts.RisingOnly): Option[Long] = {
       val conditionExpr = Some(conditionStr).map { str =>
         val plan =
           Filter(
@@ -525,7 +555,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       }
       StreamingJoinHelper.getStateValueWatermark(
         AttributeSet(attributesToFindConstraintFor), AttributeSet(attributesWithWatermark),
-        conditionExpr, rightWatermark, inexactTermsAsExact, seesThroughUnixTimeFunctions = false)
+        conditionExpr, rightWatermark, inexactTermsAsExact, seesThroughUnixTimeFunctions = false,
+        cutoffConjuncts = cutoffConjuncts)
     }
 
     // Test comparison directionality. E.g. if leftTime < rightTime and rightTime > watermark,
@@ -613,8 +644,21 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(watermarkFrom("cast(rightTime AS DOUBLE) < rightOther") === None)  // non-time attributes
     assert(watermarkFrom("leftTime > rightTime + interval 1 month") === None) // month not allowed
 
-    // Test static comparisons
-    assert(watermarkFrom("cast(leftTime AS LONG) > 10") === Some(10000))
+    // Test conjuncts whose cutoff does not rise with the watermark of 10 s, for each rule.
+    import CutoffConjuncts._
+    Seq[(String, (Option[Long], Option[Long]))](
+      "cast(leftTime AS LONG) > 10" -> (None, Some(10000)),
+      "CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100" -> (None, Some(90000)),
+      "100 < CAST(rightTime AS LONG) + CAST(leftTime AS LONG)" -> (None, Some(90000)),
+      // The lowest cutoff of the conjuncts that the rule takes.
+      "leftTime > rightTime + interval 5 seconds AND cast(leftTime AS LONG) > 10" ->
+        (Some(15000), Some(10000)),
+      "leftTime > rightTime + interval 95 seconds AND " +
+        "CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100" -> (Some(105000), Some(90000))
+    ).foreach { case (condition, (rising, anySign)) =>
+      assert(watermarkFrom(condition) === rising, condition)
+      assert(watermarkFrom(condition, cutoffConjuncts = AnySign) === anySign, condition)
+    }
 
     // Test non-positive results
     assert(watermarkFrom("CAST(leftTime AS LONG) > CAST(rightTime AS LONG) - 10") === Some(0))
@@ -715,7 +759,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         inexactTermsAsExact: Boolean = false): Option[Long] =
       StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
         AttributeSet(Seq(rightTime)), Some(condition), Some(10000L), inexactTermsAsExact,
-        seesThroughUnixTimeFunctions)
+        seesThroughUnixTimeFunctions, CutoffConjuncts.RisingOnly)
     def plusOneSecond(t: Expression): Expression =
       TimestampAddInterval(t, Literal(1000000L, DayTimeIntervalType()), Some("UTC"))
     def unixTimestamp(t: Expression): Expression =
@@ -776,10 +820,13 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
     val leftTime = AttributeReference("leftTime", TimestampType)()
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
-    def cutoff(condition: Expression, seesThroughUnixTimeFunctions: Boolean): Option[Long] =
+    def cutoff(
+        condition: Expression,
+        seesThroughUnixTimeFunctions: Boolean,
+        cutoffConjuncts: CutoffConjuncts = CutoffConjuncts.RisingOnly): Option[Long] =
       StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
         AttributeSet(Seq(rightTime)), Some(condition), Some(1700000000000L),
-        inexactTermsAsExact = false, seesThroughUnixTimeFunctions)
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions, cutoffConjuncts)
     // A later rightTime far above the watermark lowers the bound on leftTime without limit.
     Seq(
       UnixSeconds(leftTime) + UnixSeconds(rightTime) > 3400000000L,
@@ -788,13 +835,18 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       UnixTimestamp(leftTime, Literal("yyyy-MM-dd HH:mm:ss"), Some("UTC")) +
         UnixTimestamp(rightTime, Literal("yyyy-MM-dd HH:mm:ss"), Some("UTC")) > 3400000000L
     ).foreach { condition =>
-      assert(cutoff(condition, seesThroughUnixTimeFunctions = true) === None, condition.sql)
-      assert(cutoff(condition, seesThroughUnixTimeFunctions = false) === None, condition.sql)
+      Seq(true, false).foreach { seesThrough =>
+        Seq(CutoffConjuncts.RisingOnly, CutoffConjuncts.AnySign).foreach { conjuncts =>
+          assert(cutoff(condition, seesThrough, conjuncts) === None, condition.sql)
+        }
+      }
     }
-    // TODO(SPARK-61985): the same form through casts, which the earlier rules solve, still gets
-    // a cutoff.
+    // The same form through casts gets no cutoff either, unless every sign gives one, as in
+    // earlier versions, which solve casts.
     val castSum = leftTime.cast(LongType) + rightTime.cast(LongType) > 3400000000L
-    assert(cutoff(castSum, seesThroughUnixTimeFunctions = true) === Some(1699999998000L))
+    assert(cutoff(castSum, seesThroughUnixTimeFunctions = true) === None)
+    assert(cutoff(castSum, seesThroughUnixTimeFunctions = true, CutoffConjuncts.AnySign) ===
+      Some(1699999998000L))
   }
 
   test("SPARK-61381: the FLOAT cutoff never falls as the watermark rises") {
@@ -807,7 +859,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val cutoffs = (2147483448L to 2147483698L by 10L).map { seconds =>
       StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
         AttributeSet(Seq(rightTime)), Some(condition), Some(seconds * 1000), false,
-        seesThroughUnixTimeFunctions = false).get
+        seesThroughUnixTimeFunctions = false, cutoffConjuncts = CutoffConjuncts.RisingOnly).get
     }
     cutoffs.sliding(2).foreach { case Seq(earlier, later) =>
       assert(earlier <= later, cutoffs)
@@ -823,7 +875,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     def cutoff(condition: Expression, inexactTermsAsExact: Boolean = false): Option[Long] =
       StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
         AttributeSet(Seq(rightTime)), Some(condition), Some(10000L), inexactTermsAsExact,
-        seesThroughUnixTimeFunctions = false)
+        seesThroughUnixTimeFunctions = false, cutoffConjuncts = CutoffConjuncts.RisingOnly)
     val day = 86400000L
     val hour = 3600000L
     val oneDay = Literal(MICROS_PER_DAY, DayTimeIntervalType())

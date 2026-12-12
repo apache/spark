@@ -4863,6 +4863,26 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS =
+    buildConf("spark.sql.streaming.join.legacy.useAnySignCutoffs")
+      .internal()
+      .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, every range " +
+        "conjunct of a stream-stream join condition gives a state cutoff, as in Spark 4.4 and " +
+        "earlier, also one without the other input's watermarked column, such as " +
+        "CAST(leftTime AS LONG) > 10, which caps the cutoff of the other conjuncts, and one " +
+        "that, written as leftTime > ..., subtracts that column, such as " +
+        "CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100, which evicts rows that later " +
+        "rows of the other input still match. When false, outside the legacy mode with a single " +
+        "global watermark, an input has a cutoff only when a conjunct that, written as " +
+        "leftTime > ..., adds that column gives it one, and an outer join without a watermark " +
+        "in the join keys fails when an input whose unmatched rows it emits, a full outer " +
+        "join's included, has an event time but no such cutoff. The checkpoint pins the value " +
+        "across restarts. Checkpoints written without this setting restore true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK =
     buildConf("spark.sql.streaming.join.legacy.ignoreKeyShiftInStateWatermark")
       .internal()
@@ -5003,6 +5023,22 @@ object SQLConf {
         "restores true, so that a query restarted from it keeps the eviction of its earlier " +
         "version in every micro-batch, including one that it runs again after a failure, until " +
         "the query starts from a new checkpoint.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_KEEP_INPUT_WITHOUT_WATERMARK =
+    buildConf("spark.sql.streaming.join.legacy.keepInputWithoutWatermark")
+      .internal()
+      .doc("When true, a stream-stream join never evicts the state of an input without a " +
+        "watermark of its own and without a watermark in the join keys, as Spark 4.4 and " +
+        "earlier do: its state grows without limit, and an outer join never emits its unmatched " +
+        "rows. When false, the join evicts such an input by a TIMESTAMP column of it that the " +
+        "join condition bounds by the other input's watermark. A new checkpoint records false. " +
+        "A checkpoint written before this conf existed restores true, so that a query " +
+        "restarted from it keeps the eviction of its earlier version in every micro-batch, " +
+        "until the query starts from a new checkpoint.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

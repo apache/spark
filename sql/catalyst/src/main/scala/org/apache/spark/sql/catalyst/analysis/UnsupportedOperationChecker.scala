@@ -1038,13 +1038,16 @@ object UnsupportedOperationChecker extends Logging {
     // implies a state value watermark on the first side.
     // Only whether a cutoff exists matters here. It is the same whether or not inexact terms
     // count as exact, but not for the unix time functions, so this check reads their rules as the
-    // run will apply them: StreamingQueryManager restores them from the checkpoint first.
+    // run will apply them: StreamingQueryManager restores them from the checkpoint first. It
+    // takes every conjunct, as earlier versions do, whatever sign the other input's watermark has
+    // in it; StreamingSymmetricHashJoinExec.checkStateEviction checks, at the first batch, the
+    // conjuncts that the checkpoint restores.
     val seesThroughUnixTimeFunctions = !SQLConf.get.getConf(
       SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS)
     def hasCutoff(stateSide: LogicalPlan, otherSide: LogicalPlan): Boolean =
       StreamingJoinHelper.getStateValueWatermark(stateSide.outputSet, otherSide.outputSet,
         join.condition, Some(1000000), inexactTermsAsExact = false,
-        seesThroughUnixTimeFunctions).isDefined
+        seesThroughUnixTimeFunctions, CutoffConjuncts.AnySign).isDefined
     val hasValidWatermarkRange = join.joinType match {
       case LeftOuter | LeftSemi => hasCutoff(join.left, join.right)
       case RightOuter => hasCutoff(join.right, join.left)
@@ -1188,12 +1191,15 @@ object UnsupportedOperationChecker extends Logging {
             Map("equality" -> toSQLExpr(EqualTo(leftKeys(ordinal), rightKeys(ordinal))))))
         case Some(_) => None
         // As in checkForStreamStreamJoinWatermark, only whether a cutoff exists matters, and the
-        // conf is the one that the run restores from the checkpoint.
+        // conf is the one that the run restores from the checkpoint. As there, every conjunct
+        // counts: an outer join whose input only a conjunct that does not rise bounds fails at
+        // its first micro-batch, see StreamingSymmetricHashJoinExec.checkStateEviction.
         case None if StreamingJoinHelper.getStateValueWatermark(
             state.outputSet, other.outputSet, join.condition, Some(1000000),
             inexactTermsAsExact = false,
             seesThroughUnixTimeFunctions = !SQLConf.get.getConf(
-              SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS))
+              SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS),
+            cutoffConjuncts = CutoffConjuncts.AnySign)
             .isDefined =>
           None
         case None if !other.output.exists(_.metadata.contains(EventTimeWatermark.delayKey)) =>
