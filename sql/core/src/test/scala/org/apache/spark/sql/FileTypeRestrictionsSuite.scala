@@ -29,10 +29,10 @@ import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemo
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.execution.python.{UserDefinedPythonFunction, UserDefinedPythonTableFunction}
 import org.apache.spark.sql.expressions.{MutableAggregationBuffer, UserDefinedAggregateFunction}
-import org.apache.spark.sql.functions.{col, udf}
+import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, DataType, FileType, IntegerType, LongType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, FileType, IntegerType, LongType, MapType, StringType, StructField, StructType}
 
 /**
  * Tests the rules on where the FILE type can be used: table columns must be FILE EXTERNAL,
@@ -43,13 +43,14 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
   override protected def sparkConf: SparkConf =
     super.sparkConf.set("spark.sql.catalog.testcat", classOf[InMemoryCatalog].getName)
 
-  // A FILE without a qualifier, at the top level and nested.
+  // A FILE without a qualifier, at the top level and nested, with the path that an error reports
+  // for a column `c` of this type and the type at that path.
   private val unqualifiedFileTypes = Seq(
-    "FILE",
-    "ARRAY<FILE>",
-    "MAP<STRING, FILE>",
-    "STRUCT<f1: FILE>",
-    "STRUCT<f1: INT, f2: STRUCT<f3: ARRAY<FILE>>>")
+    ("FILE", "`c`", "\"FILE\""),
+    ("ARRAY<FILE>", "`c`", "\"ARRAY<FILE>\""),
+    ("MAP<STRING, FILE>", "`c`", "\"MAP<STRING, FILE>\""),
+    ("STRUCT<f1: FILE>", "`c`.`f1`", "\"FILE\""),
+    ("STRUCT<f1: INT, f2: STRUCT<f3: ARRAY<FILE>>>", "`c`.`f2`.`f3`", "\"ARRAY<FILE>\""))
 
   private val externalFile = "SELECT CAST(NULL AS FILE EXTERNAL) AS f"
 
@@ -63,13 +64,14 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
   test("a table column definition requires FILE EXTERNAL") {
     Seq("testcat.t", "t").foreach { table =>
       val provider = if (table.startsWith("testcat")) "" else "USING parquet"
-      unqualifiedFileTypes.foreach { dataType =>
+      unqualifiedFileTypes.foreach { case (dataType, colName, reportedType) =>
         withTable(table) {
           checkError(
             exception = intercept[AnalysisException] {
               sql(s"CREATE TABLE $table (id INT, c $dataType) $provider")
             },
-            condition = "FILE_TYPE_MISSING_QUALIFIER")
+            condition = "FILE_TYPE_MISSING_QUALIFIER",
+            parameters = Map("colName" -> colName, "dataType" -> reportedType))
         }
       }
     }
@@ -85,26 +87,39 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
         exception = intercept[AnalysisException] {
           sql("REPLACE TABLE testcat.t (id INT, c FILE)")
         },
-        condition = "FILE_TYPE_MISSING_QUALIFIER")
+        condition = "FILE_TYPE_MISSING_QUALIFIER",
+        parameters = Map("colName" -> "`c`", "dataType" -> "\"FILE\""))
     }
   }
 
   test("ALTER TABLE ADD COLUMNS and REPLACE COLUMNS require FILE EXTERNAL") {
     withTable("testcat.t") {
       sql("CREATE TABLE testcat.t (id INT)")
-      unqualifiedFileTypes.foreach { dataType =>
+      unqualifiedFileTypes.foreach { case (dataType, colName, reportedType) =>
         checkError(
           exception = intercept[AnalysisException] {
             sql(s"ALTER TABLE testcat.t ADD COLUMN c $dataType")
           },
-          condition = "FILE_TYPE_MISSING_QUALIFIER")
+          condition = "FILE_TYPE_MISSING_QUALIFIER",
+          parameters = Map("colName" -> colName, "dataType" -> reportedType))
         checkError(
           exception = intercept[AnalysisException] {
             sql(s"ALTER TABLE testcat.t REPLACE COLUMNS (id INT, c $dataType)")
           },
-          condition = "FILE_TYPE_MISSING_QUALIFIER")
+          condition = "FILE_TYPE_MISSING_QUALIFIER",
+          parameters = Map("colName" -> colName, "dataType" -> reportedType))
       }
       sql("ALTER TABLE testcat.t ADD COLUMN c FILE EXTERNAL")
+    }
+    // A FILE added to a struct is reported at its full path.
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT, s STRUCT<x: INT>)")
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("ALTER TABLE testcat.t ADD COLUMN s.y FILE")
+        },
+        condition = "FILE_TYPE_MISSING_QUALIFIER",
+        parameters = Map("colName" -> "`s`.`y`", "dataType" -> "\"FILE\""))
     }
   }
 
@@ -118,6 +133,23 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
           },
           condition = "FILE_TYPE_UNKNOWN_WRITE",
           parameters = Map("colNames" -> "[`f`]"))
+        // A FILE in a struct field is reported at the field.
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"CREATE TABLE $table $provider AS " +
+              "SELECT 1 AS id, named_struct('a', 1, 'f', CAST(NULL AS FILE)) AS s")
+          },
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          parameters = Map("colNames" -> "[`s`.`f`]"))
+        // Every FILE without a qualifier is reported, in the order of the columns and fields.
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"CREATE TABLE $table $provider AS SELECT 1 AS id, " +
+              "named_struct('a', CAST(NULL AS FILE), 'b', CAST(NULL AS FILE)) AS s, " +
+              "CAST(NULL AS FILE) AS f")
+          },
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          parameters = Map("colNames" -> "[`s`.`a`, `s`.`b`, `f`]"))
         // IF NOT EXISTS does not skip the check when the table exists.
         sql(s"CREATE TABLE $table (id INT) $provider")
         checkError(
@@ -137,7 +169,10 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
       val schema = spark.table("testcat.t").schema
       Seq(
         "SELECT 1 AS id, named_struct('a', 1) AS s, CAST(NULL AS FILE) AS f" -> "[`f`]",
-        "SELECT 1 AS id, named_struct('a', 1, 'f', CAST(NULL AS FILE)) AS s" -> "[`s`.`f`]"
+        "SELECT 1 AS id, named_struct('a', 1, 'f', CAST(NULL AS FILE)) AS s" -> "[`s`.`f`]",
+        // A new struct column reports the path of its FILE field.
+        "SELECT 1 AS id, named_struct('a', 1) AS s, named_struct('f', CAST(NULL AS FILE)) AS s2" ->
+          "[`s2`.`f`]"
       ).foreach { case (query, colNames) =>
         checkError(
           exception = intercept[AnalysisException] {
@@ -208,6 +243,16 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
         }
       }
     }
+    // A FILE in a struct is reported by its path.
+    withTempView("v") {
+      sql("CREATE TEMPORARY VIEW v AS SELECT 1 AS id, named_struct('f', CAST(NULL AS FILE)) AS s")
+      withTable("t") {
+        checkError(
+          exception = intercept[AnalysisException](sql("CREATE TABLE t LIKE v")),
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          parameters = Map("colNames" -> "[`s`.`f`]"))
+      }
+    }
     // A FILE EXTERNAL can be copied.
     withTempView("v") {
       withTable("testcat.t") {
@@ -228,6 +273,9 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
       s"CREATE TABLE testcat.t $columns LOCALLY ORDERED BY bucket(4, f)" -> file,
       "CREATE TABLE testcat.t (id INT, s STRUCT<f: FILE EXTERNAL>) ORDERED BY s" ->
         ("`s`", "\"STRUCT<f: FILE EXTERNAL>\""),
+      // A field of a struct is reported by its full path.
+      "CREATE TABLE testcat.t (id INT, s STRUCT<f: FILE EXTERNAL>) ORDERED BY s.f" ->
+        ("`s`.`f`", "\"FILE EXTERNAL\""),
       s"REPLACE TABLE testcat.t $columns ORDERED BY f" -> file,
       s"CREATE TABLE testcat.t ORDERED BY f $query" -> file,
       s"REPLACE TABLE testcat.t ORDERED BY f $query" -> file
@@ -241,11 +289,13 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
     analyze("CREATE TABLE testcat.t (id INT, f FILE EXTERNAL) ORDERED BY id")
   }
 
-  test("a FILE column cannot be a partition or clustering column") {
+  test("a FILE column cannot be a partition, bucket or clustering column") {
     Seq(
       ("PARTITIONED BY (f)", "PARTITION_COLUMN"),
-      ("PARTITIONED BY (bucket(4, f))", "PARTITION_COLUMN"),
-      ("CLUSTERED BY (f) INTO 4 BUCKETS", "PARTITION_COLUMN"),
+      ("PARTITIONED BY (bucket(4, f))", "BUCKET_COLUMN"),
+      ("CLUSTERED BY (f) INTO 4 BUCKETS", "BUCKET_COLUMN"),
+      ("CLUSTERED BY (f) SORTED BY (id) INTO 4 BUCKETS", "BUCKET_COLUMN"),
+      ("CLUSTERED BY (id) SORTED BY (f) INTO 4 BUCKETS", "BUCKET_SORT_COLUMN"),
       ("CLUSTER BY (f)", "CLUSTERING_COLUMN")).foreach { case (clause, usage) =>
       Seq("testcat.t", "t").foreach { table =>
         val provider = if (table.startsWith("testcat")) "" else "USING parquet"
@@ -314,14 +364,33 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
             "CLUSTER BY (arr.f)")
         },
         condition = "FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.CLUSTERING_COLUMN",
-        parameters = Map("colName" -> "`f`", "dataType" -> "\"FILE EXTERNAL\""))
+        parameters = Map("colName" -> "`arr`.`f`", "dataType" -> "\"FILE EXTERNAL\""))
     }
     withTable("testcat.t") {
       sql("CREATE TABLE testcat.t (id INT, arr ARRAY<STRUCT<f: FILE EXTERNAL>>)")
       checkError(
         exception = intercept[AnalysisException](sql("ALTER TABLE testcat.t CLUSTER BY (arr.f)")),
         condition = "FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.CLUSTERING_COLUMN",
-        parameters = Map("colName" -> "`f`", "dataType" -> "\"FILE EXTERNAL\""))
+        parameters = Map("colName" -> "`arr`.`f`", "dataType" -> "\"FILE EXTERNAL\""))
+    }
+  }
+
+  test("CLUSTER BY a field of a struct") {
+    withTable("t") {
+      checkError(
+        exception = intercept[AnalysisException] {
+          analyze("CREATE TABLE t (id INT, s STRUCT<f: FILE EXTERNAL>) USING parquet " +
+            "CLUSTER BY (s.f)")
+        },
+        condition = "FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.CLUSTERING_COLUMN",
+        parameters = Map("colName" -> "`s`.`f`", "dataType" -> "\"FILE EXTERNAL\""))
+    }
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT, s STRUCT<f: FILE EXTERNAL>)")
+      checkError(
+        exception = intercept[AnalysisException](sql("ALTER TABLE testcat.t CLUSTER BY (s.f)")),
+        condition = "FILE_TYPE_UNSUPPORTED_COLUMN_USAGE.CLUSTERING_COLUMN",
+        parameters = Map("colName" -> "`s`.`f`", "dataType" -> "\"FILE EXTERNAL\""))
     }
   }
 
@@ -333,7 +402,8 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
           exception = intercept[AnalysisException] {
             sql(s"ALTER TABLE testcat.t ALTER COLUMN $column TYPE FILE")
           },
-          condition = "FILE_TYPE_MISSING_QUALIFIER")
+          condition = "FILE_TYPE_MISSING_QUALIFIER",
+          parameters = Map("colName" -> s"`$column`", "dataType" -> "\"FILE\""))
       }
       checkError(
         exception = intercept[AnalysisException] {
@@ -365,6 +435,16 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
               "newType" -> sqlType),
             context = ExpectedContext(fragment = query, start = 0, stop = query.length - 1))
       }
+    }
+    // A field of a struct is reported at its full path.
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT, s STRUCT<x: INT>)")
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("ALTER TABLE testcat.t ALTER COLUMN s.x TYPE FILE")
+        },
+        condition = "FILE_TYPE_MISSING_QUALIFIER",
+        parameters = Map("colName" -> "`s`.`x`", "dataType" -> "\"FILE\""))
     }
   }
 
@@ -488,6 +568,165 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
       context = ExpectedContext(fragment = "hash(array(f))", start = 7, stop = 20))
   }
 
+  // Both analyzers must reject these, so each check runs with the single-pass analyzer on and off.
+  private def withBothAnalyzers(body: => Unit): Unit =
+    Seq("false", "true").foreach { singlePass =>
+      withClue(s"single-pass analyzer $singlePass: ") {
+        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          body
+        }
+      }
+    }
+
+  private def checkDeduplicationRejected(
+      aggregate: String,
+      function: String,
+      dataType: DataType,
+      source: String = externalFile,
+      sqlExpr: String = null): Unit = {
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql(s"SELECT $aggregate FROM ($source)")
+      },
+      condition = "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE",
+      sqlState = "42K09",
+      parameters = Map(
+        "sqlExpr" -> org.apache.spark.sql.errors.DataTypeErrors.quoteByDefault(
+          Option(sqlExpr).getOrElse(aggregate)),
+        "functionName" -> org.apache.spark.sql.errors.DataTypeErrors.toSQLId(function),
+        "dataType" -> org.apache.spark.sql.errors.DataTypeErrors.toSQLType(dataType)),
+      context = ExpectedContext(fragment = aggregate, start = 7, stop = 6 + aggregate.length))
+  }
+
+  test("collect_set, collect_union, mode and approx_count_distinct reject a FILE") {
+    val arrayOfFile = ArrayType(FileType.external)
+    withBothAnalyzers {
+      checkDeduplicationRejected("collect_set(f)", "collect_set", FileType.external)
+      checkDeduplicationRejected("collect_set(array(f))", "collect_set", arrayOfFile)
+      checkDeduplicationRejected("collect_union(array(f))", "collect_union", arrayOfFile)
+      checkDeduplicationRejected("mode(f)", "mode", FileType.external)
+      checkDeduplicationRejected(
+        "approx_count_distinct(f)", "approx_count_distinct", FileType.external)
+      // A FILE nested in a struct is rejected as well.
+      val structOfFile = StructType(Seq(
+        StructField("a", IntegerType, nullable = false), StructField("f", FileType.external)))
+      val structSource = s"SELECT named_struct('a', 1, 'f', f) AS s FROM ($externalFile)"
+      checkDeduplicationRejected("collect_set(s)", "collect_set", structOfFile, structSource)
+      checkDeduplicationRejected("mode(s)", "mode", structOfFile, structSource)
+      checkDeduplicationRejected(
+        "approx_count_distinct(s)", "approx_count_distinct", structOfFile, structSource)
+    }
+  }
+
+  test("the DataFrame API rejects a FILE in approx_count_distinct and countDistinct") {
+    withBothAnalyzers {
+      Seq(functions.approx_count_distinct(col("f")), functions.count_distinct(col("f")))
+        .foreach { agg =>
+          val e = intercept[AnalysisException] {
+            spark.sql(externalFile).select(agg).queryExecution.assertAnalyzed()
+          }
+          assert(e.getCondition === "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE", e)
+        }
+    }
+  }
+
+  test("DataFrame stat.freqItems rejects a FILE at any depth") {
+    val structOfFile = StructType(Seq(
+      StructField("a", IntegerType, nullable = false), StructField("f", FileType.external)))
+    withBothAnalyzers {
+      Seq(
+        ("f", externalFile, FileType.external),
+        ("s", s"SELECT named_struct('a', 1, 'f', f) AS s FROM ($externalFile)", structOfFile)
+      ).foreach { case (column, source, dataType) =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.sql(source).stat.freqItems(Seq(column)).queryExecution.assertAnalyzed()
+          },
+          condition = "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE",
+          sqlState = Some("42K09"),
+          parameters = Map(
+            "sqlExpr" -> s""""collect_frequent_items($column)"""",
+            "functionName" -> "`collect_frequent_items`",
+            "dataType" -> org.apache.spark.sql.errors.DataTypeErrors.toSQLType(dataType)),
+          queryContext = Array(ExpectedContext(
+            fragment = "freqItems", callSitePattern = getCurrentClassCallSitePattern)))
+      }
+      // A column that holds no FILE is accepted.
+      spark.sql(s"SELECT f.uri AS uri FROM ($externalFile)").stat.freqItems(Seq("uri"))
+        .queryExecution.assertAnalyzed()
+    }
+  }
+
+  test("pandas_mode rejects a FILE") {
+    withBothAnalyzers {
+      checkError(
+        exception = intercept[AnalysisException] {
+          analyze(
+            spark.sql(externalFile).select(Column.internalFn("pandas_mode", col("f"), lit(true)))
+              .queryExecution.logical)
+        },
+        condition = "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE",
+        sqlState = Some("42K09"),
+        parameters = Map(
+          "sqlExpr" -> "\"pandas_mode(f)\"",
+          "functionName" -> "`pandas_mode`",
+          "dataType" -> org.apache.spark.sql.errors.DataTypeErrors.toSQLType(FileType.external)),
+        queryContext = Array(ExpectedContext(
+          fragment = "internalFn", callSitePattern = getCurrentClassCallSitePattern)))
+    }
+  }
+
+  test("DISTINCT aggregates reject a FILE") {
+    val source = s"SELECT 1 AS id, f FROM ($externalFile)"
+    withBothAnalyzers {
+      checkDeduplicationRejected("count(DISTINCT f)", "count", FileType.external, source)
+      checkDeduplicationRejected("count(DISTINCT id, f)", "count", FileType.external, source)
+      checkDeduplicationRejected(
+        "collect_list(DISTINCT array(f))", "collect_list", ArrayType(FileType.external), source)
+      checkDeduplicationRejected(
+        "count(DISTINCT f) FILTER (WHERE id > 0)", "count", FileType.external, source,
+        sqlExpr = "count(DISTINCT f) FILTER (WHERE (id > 0))")
+      checkDeduplicationRejected(
+        "count(DISTINCT struct(id, f))", "count",
+        StructType(Seq(
+          StructField("id", IntegerType, nullable = false), StructField("f", FileType.external))),
+        source)
+    }
+  }
+
+  test("DISTINCT in a window over a FILE is rejected") {
+    withBothAnalyzers {
+      val query = s"SELECT count(DISTINCT f) OVER () FROM ($externalFile)"
+      val e = intercept[AnalysisException](sql(query))
+      assert(e.getCondition === "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE", e)
+    }
+  }
+
+  test("aggregates that do not deduplicate or hash their input accept a FILE") {
+    val source = s"SELECT 1 AS id, f FROM ($externalFile)"
+    withBothAnalyzers {
+      Seq(
+        "count(f)",
+        "collect_list(f)",
+        "collect_list(array(f))",
+        "first(f)",
+        "last(f)",
+        "any_value(f)",
+        "max_by(f, id)",
+        "min_by(f, id)",
+        "count(f) FILTER (WHERE id > 0)",
+        "count(DISTINCT f.uri)",
+        "count(DISTINCT id)",
+        "collect_set(f.uri)",
+        "approx_count_distinct(f.uri)",
+        "mode(f.uri)").foreach { aggregate =>
+        withClue(aggregate) {
+          analyze(s"SELECT $aggregate FROM ($source)")
+        }
+      }
+    }
+  }
+
   test("a FILE cannot be sorted or be a window partition") {
     val orderBy = s"SELECT f FROM ($externalFile) ORDER BY f"
     checkError(
@@ -543,7 +782,7 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
           sql(s"CREATE TEMPORARY FUNCTION fn$signature")
         },
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
-        parameters = Map("routineType" -> "function", "routineName" -> "`fn`"))
+        parameters = Map("routineName" -> "`fn`"))
     }
     Seq(
       "RETURNS MAP<FILE, INT> RETURN NULL",
@@ -554,7 +793,7 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
           sql(s"CREATE TEMPORARY FUNCTION fn(x INT) $body")
         },
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
-        parameters = Map("routineType" -> "function", "routineName" -> "`fn`"))
+        parameters = Map("routineName" -> "`fn`"))
     }
     withUserDefinedFunction("fn" -> true) {
       sql("CREATE TEMPORARY FUNCTION fn(x FILE) RETURNS FILE RETURN x")
@@ -571,26 +810,26 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
           spark.udf.register("file_udf", fileUdf, FileType.external)
         },
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
-        parameters = Map("routineType" -> "function", "routineName" -> "`file_udf`"))
+        parameters = Map("routineName" -> "`file_udf`"))
       checkError(
         exception = intercept[AnalysisException] {
           spark.udf.register("file_udf", fileUdf, MapType(FileType(), IntegerType))
         },
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
-        parameters = Map("routineType" -> "function", "routineName" -> "`file_udf`"))
+        parameters = Map("routineName" -> "`file_udf`"))
       // A UDF that is not registered is checked when it is used in a query.
       checkError(
         exception = intercept[AnalysisException] {
           spark.range(1).select(udf(fileUdf, FileType.external).withName("inline_udf")(col("id")))
         },
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
-        parameters = Map("routineType" -> "function", "routineName" -> "`inline_udf`"))
+        parameters = Map("routineName" -> "`inline_udf`"))
       checkError(
         exception = intercept[AnalysisException] {
           spark.udf.register("file_udaf", new FileTypeUDAF(FileType.external))
         },
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
-        parameters = Map("routineType" -> "function", "routineName" -> "`file_udaf`"))
+        parameters = Map("routineName" -> "`file_udaf`"))
       // A FILE map key is found in an array element and in a map value.
       Seq(
         ArrayType(MapType(FileType(), IntegerType)),
@@ -600,7 +839,7 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
             spark.udf.register("file_udf", fileUdf, dataType)
           },
           condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
-          parameters = Map("routineType" -> "function", "routineName" -> "`file_udf`"))
+          parameters = Map("routineName" -> "`file_udf`"))
       }
       spark.udf.register("file_udf", fileUdf, FileType())
       spark.udf.register("file_udaf", new FileTypeUDAF(FileType()))
@@ -620,7 +859,7 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
           sql("SELECT class_udaf(id) FROM range(1)")
         },
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
-        parameters = Map("routineType" -> "function", "routineName" -> "`class_udaf`"))
+        parameters = Map("routineName" -> "`class_udaf`"))
     }
   }
 
@@ -634,7 +873,7 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
           analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
         },
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
-        parameters = Map("routineType" -> "function", "routineName" -> "`file_fn`"))
+        parameters = Map("routineName" -> "`file_fn`"))
       catalog.createFunction(ident, new FileTypeFunction(FileType()))
       analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
     } finally {
@@ -667,14 +906,14 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
       checkError(
         exception = intercept[AnalysisException](register()),
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
-        parameters = Map("routineType" -> "function", "routineName" -> s"`$name`"))
+        parameters = Map("routineName" -> s"`$name`"))
     }
     checkError(
       exception = intercept[AnalysisException] {
         spark.udf.registerPython("py_udf", pythonUdf(MapType(FileType(), IntegerType)))
       },
       condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
-      parameters = Map("routineType" -> "function", "routineName" -> "`py_udf`"))
+      parameters = Map("routineName" -> "`py_udf`"))
 
     // A Python UDF that is not registered is checked when it is used in a query.
     checkError(
@@ -682,7 +921,7 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
         spark.range(1).select(pythonUdf(FileType.external)(col("id")))
       },
       condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
-      parameters = Map("routineType" -> "function", "routineName" -> "`py_udf`"))
+      parameters = Map("routineName" -> "`py_udf`"))
 
     // A plain FILE is accepted, and a UDTF with an analyze method has no static return type.
     withUserDefinedFunction("py_udf" -> true, "py_udtf" -> true) {

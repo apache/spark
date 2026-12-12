@@ -51,11 +51,18 @@ private case class MySQLDialect() extends JdbcDialect with SQLConfHelper with No
   override def isSupportedFunction(funcName: String): Boolean =
     supportedFunctions.contains(funcName)
 
+  // MySQL rounds when casting to an integral type. It has no single argument TRUNCATE, so the
+  // number of decimal places to keep is passed explicitly.
+  override def truncateFractionalValue(expr: String, from: NumericType): Option[String] =
+    Some(s"TRUNCATE($expr, 0)")
+
   override def isObjectNotFoundException(e: SQLException): Boolean = {
     e.getErrorCode == 1146
   }
 
   class MySQLSQLBuilder extends JDBCSQLBuilder {
+
+    override protected def likeEscapeChar: Char = '!'
 
     override def visitExtract(extract: Extract): String = {
       val field = extract.field
@@ -100,14 +107,6 @@ private case class MySQLDialect() extends JdbcDialect with SQLConfHelper with No
       }
     }
 
-    // MySQL treats backslash as an escape character inside string literals, so every backslash in
-    // a LIKE pattern (and the ESCAPE character) must be doubled to survive string-literal parsing
-    // before the LIKE engine applies its own escaping. The base STARTS_WITH/ENDS_WITH/CONTAINS
-    // pattern building is otherwise shared, so only this hook is overridden.
-    override def escapeStringLiteralForLikePattern(str: String): String = {
-      str.replace("\\", "\\\\")
-    }
-
     override def visitAggregateFunction(
         funcName: String, isDistinct: Boolean, inputs: Array[String]): String =
       if (isDistinct && distinctUnsupportedAggregateFunctions.contains(funcName)) {
@@ -121,14 +120,42 @@ private case class MySQLDialect() extends JdbcDialect with SQLConfHelper with No
       }
 
     override def visitCast(expr: String, exprDataType: DataType, dataType: DataType): String = {
-      dataType match {
-        case DoubleType =>
+      lazy val fractionalToIntegral = !JdbcUtils.legacyIntegralCastPushdown &&
+        isFractionalToIntegral(exprDataType, dataType)
+      (exprDataType, dataType) match {
+        case (_, DoubleType) =>
           // The common JDBC mapping is DOUBLE PRECISION, which is not a portable CAST target for
           // MySQL-compatible databases. In particular, MariaDB rejects it with a syntax error.
           throw new UnsupportedOperationException("Cannot cast to double type")
+        // MySQL's only signed integral CAST target is 64-bit SIGNED, and MariaDB clamps values out
+        // of range, so only casts from DECIMALs whose every value fits the target are pushed.
+        case (d: DecimalType, t: IntegralType)
+            if fractionalToIntegral && d.precision - d.scale <= maxIntegerDigits(t) =>
+          val value = if (d.scale == 0) expr else truncateFractionalValue(expr, d).get
+          s"CAST($value AS SIGNED)"
+        case (_, _: IntegralType) if fractionalToIntegral =>
+          cannotPushCast(exprDataType, dataType, "MySQL can only cast to 64-bit SIGNED, which " +
+            "doesn't fail like Spark on source values out of the target's range")
         case _ => super.visitCast(expr, exprDataType, dataType)
       }
     }
+
+    // The most integer digits a DECIMAL can have so that all its values fit `t`.
+    private def maxIntegerDigits(t: IntegralType): Int = t match {
+      case ByteType => 2
+      case ShortType => 4
+      case IntegerType => Decimal.MAX_INT_DIGITS
+      case _ => Decimal.MAX_LONG_DIGITS
+    }
+  }
+
+  override def compileValue(value: Any): Any = value match {
+    // '\\' is one backslash in the default sql_mode but two under NO_BACKSLASH_ESCAPES,
+    // so LEFT('\\', 1) yields exactly one backslash in either mode.
+    case stringValue: String if stringValue.contains('\\') =>
+      val escaped = escapeSql(stringValue.replace("\\", "\\\\"))
+      raw"""REPLACE('$escaped', '\\', LEFT('\\', 1))"""
+    case other => super.compileValue(other)
   }
 
   override def compileExpression(expr: Expression): Option[String] = {

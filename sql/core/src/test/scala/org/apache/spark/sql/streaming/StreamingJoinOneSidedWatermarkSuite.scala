@@ -17,7 +17,13 @@
 
 package org.apache.spark.sql.streaming
 
-import org.apache.spark.sql.Row
+import java.io.File
+
+import org.apache.hadoop.fs.Path
+import org.apache.logging.log4j.Level
+
+import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
@@ -37,7 +43,9 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
 
   for {
     version <- Seq(2, 3, 4)
-    joinType <- Seq("left_outer", "right_outer", "full_outer")
+    // A full outer join with a watermark on one input only is rejected at query start
+    // (SPARK-61987), as the input without a watermark can always still match the other one.
+    joinType <- Seq("left_outer", "right_outer")
   } {
     test(s"range eviction needs only the opposite watermark, V$version $joinType") {
       withSQLConf(
@@ -50,8 +58,7 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
           .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
         val rightData = rightInput.toDF().toDF("rightKey", "time")
           .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
-        // Only one input has a watermark: the one whose rows are not preserved, and the right
-        // input of a full outer join, whose unmatched rows are then never emitted.
+        // Only one input has a watermark: the one whose rows are not preserved.
         val watermarkOnLeft = joinType == "right_outer"
         val left = if (watermarkOnLeft) leftData.withWatermark("leftTime", "10 seconds") else {
           leftData
@@ -147,14 +154,14 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
     }
   }
 
-  // A cast to a whole number of seconds rounds 14.2 s and 19.6 s down, so the cutoff solved through
-  // it is too high. Earlier versions never evicted the left input, which has no watermark.
+  // A cast to a whole number of seconds rounds 14.2 s and 19.6 s down, so the solver lowers the
+  // cutoff through it by a second, and the left row at 14.2 s still meets the right row at 19.6 s.
   for {
     version <- Seq(2, 4)
     joinType <- Seq("inner", "left_outer")
     leftCast <- Seq("LONG", "DOUBLE")
   } {
-    test(s"an input without its own watermark is not evicted through an inexact cast, " +
+    test(s"an input without its own watermark keeps its matches through an inexact cast, " +
         s"V$version $joinType $leftCast") {
       withJoinConf(version) {
         val leftInput = MemoryStream[(Int, Double)]
@@ -183,14 +190,15 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
     }
   }
 
-  // In America/Los_Angeles, the day before 2026-11-01 12:00 PST lasts 25 hours, but the solver
-  // reads it as 24, so the cutoff is too high. Earlier versions never evicted the left input.
-  // A legacy calendar interval of one day gives the same result as a day-time interval.
+  // A legacy calendar interval of one day is added in the session time zone, where the day
+  // before 2026-11-01 12:00 PST lasts 25 hours, so the solver lowers the cutoff through it by the
+  // zone's range of UTC offsets. A day-time interval of one day is 24 hours in every zone. Either
+  // way the left row still meets the right row.
   for {
     version <- Seq(2, 4)
     legacyInterval <- Seq(false, true)
   } {
-    test(s"an input without its own watermark is not evicted through a day across a " +
+    test(s"an input without its own watermark keeps its matches through a day across a " +
         s"daylight-saving change, V$version legacy interval $legacyInterval") {
       withJoinConf(version) {
         withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles",
@@ -279,6 +287,119 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
           AddData(rightInput, (9, 40)),
           CheckNewAnswer(Row(1, null, null, null), Row(2, null, 5, null)))
       }
+    }
+  }
+
+  // In UTC, a day-time interval of 24 hours is exact, so the left row, which no right row within
+  // the next 24 hours matches, is evicted and emitted once the watermark passes it.
+  for (version <- Seq(2, 4)) {
+    test(s"an input without its own watermark is evicted through INTERVAL 24 HOURS in UTC, " +
+        s"V$version") {
+      withJoinConf(version) {
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          val (leftInput, rightInput, joined) = oneSidedJoin(
+            "lt BETWEEN rt - INTERVAL 24 HOURS AND rt", "left_outer")
+          val day = 86400
+          testStream(joined)(
+            AddData(leftInput, (1, 5)), CheckNewAnswer(),
+            AddData(rightInput, (9, day + 100)), CheckNewAnswer(),
+            AddData(rightInput, (9, day + 200)), CheckNewAnswer(Row(1, null, 5, null)))
+        }
+      }
+    }
+  }
+
+  // A left outer join whose left input has no watermark and that only a conjunct whose bound
+  // does not rise with the right watermark bounds: eviction never removes a left row, so the
+  // join never emits its unmatched rows, and it says so at its first micro-batch.
+  test("warn when an input without its own watermark is never evicted") {
+    withJoinConf(2) {
+      val (leftInput, _, joined) = oneSidedJoin(
+        "CAST(lt AS LONG) + CAST(rt AS LONG) > 100", "left_outer")
+      val logAppender = new LogAppender("input without its own watermark")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        testStream(joined)(AddData(leftInput, (1, 5)), CheckNewAnswer())
+      }
+      assert(warnings(logAppender).exists(w => w.contains(
+        "The left input of a stream-stream LEFT OUTER join has no watermark, and state " +
+          "eviction never removes its rows") && w.contains("rises with the watermark")))
+    }
+  }
+
+  // A checkpoint written before keepInputWithoutWatermark existed restores it as true, records it,
+  // and keeps never evicting the left input, with a warning that names the remedy.
+  for (version <- Seq(2, 4)) {
+    test(s"restart from a checkpoint without keepInputWithoutWatermark keeps the input, " +
+        s"V$version") {
+      withJoinConf(version) {
+        val (leftInput, rightInput, joined) = oneSidedJoin(
+          "lt BETWEEN rt - INTERVAL 5 SECONDS AND rt + INTERVAL 5 SECONDS", "left_outer")
+        withTempDir { checkpoint =>
+          withSQLConf(keepKey -> "true") {
+            testStream(joined)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              AddData(leftInput, (1, 5)), CheckNewAnswer(),
+              StopStream)
+          }
+          removeConf(checkpoint, keepKey)
+          val logAppender = new LogAppender("restored input without its own watermark")
+          withLogAppender(logAppender, level = Some(Level.WARN)) {
+            testStream(joined)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              AddData(rightInput, (9, 30)), CheckNewAnswer(),
+              AddData(rightInput, (9, 40)), CheckNewAnswer())
+          }
+          assert(latestConf(checkpoint, keepKey) === Some("true"))
+          assert(warnings(logAppender).exists(_.contains(
+            "Start the query from a new checkpoint to evict it.")))
+        }
+      }
+    }
+  }
+
+  private val keepKey = SQLConf.STREAMING_JOIN_LEGACY_KEEP_INPUT_WITHOUT_WATERMARK.key
+
+  // A join of `leftKey = rightKey AND <bound>` of a left input without a watermark and a right
+  // input with a watermark of 10 seconds, on rows (key, seconds).
+  private def oneSidedJoin(bound: String, joinType: String)
+      : (MemoryStream[(Int, Int)], MemoryStream[(Int, Int)], DataFrame) = {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val left = leftInput.toDF().toDF("leftKey", "time")
+      .select($"leftKey", timestamp_seconds($"time").as("lt"))
+    val right = rightInput.toDF().toDF("rightKey", "time")
+      .select($"rightKey", timestamp_seconds($"time").as("rt"))
+      .withWatermark("rt", "10 seconds")
+    val joined = left.join(right, expr(s"leftKey = rightKey AND $bound"), joinType)
+      .select($"leftKey", $"rightKey", $"lt".cast("int"), $"rt".cast("int"))
+    (leftInput, rightInput, joined)
+  }
+
+  private def warnings(logAppender: LogAppender): Seq[String] =
+    logAppender.loggingEvents.filter(_.getLevel == Level.WARN)
+      .map(_.getMessage.getFormattedMessage).toSeq
+
+  // Removes `key` from the latest offset log entry, as a version without it wrote that entry.
+  private def removeConf(checkpoint: File, key: String): Unit = {
+    val offsetsPath = new File(checkpoint, "offsets").getCanonicalPath
+    val log = new OffsetSeqLog(spark, offsetsPath)
+    val (batchId, offsets) = log.getLatest().get
+    val updated = offsets match {
+      case o: OffsetSeq =>
+        o.copy(metadataOpt = o.metadataOpt.map(m => m.copy(conf = m.conf - key)))
+      case o: OffsetMap =>
+        o.copy(metadata = o.metadata.copy(conf = o.metadata.conf - key))
+    }
+    val path = new Path(offsetsPath, batchId.toString)
+    assert(path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, false))
+    assert(log.add(batchId, updated))
+  }
+
+  private def latestConf(checkpoint: File, key: String): Option[String] = {
+    val log = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+    log.getLatest().get._2 match {
+      case o: OffsetSeq => o.metadataOpt.flatMap(_.conf.get(key))
+      case o: OffsetMap => o.metadata.conf.get(key)
     }
   }
 }

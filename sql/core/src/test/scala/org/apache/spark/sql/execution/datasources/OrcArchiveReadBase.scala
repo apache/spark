@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -47,6 +48,27 @@ trait OrcArchiveReadBase extends ArchiveReadSuiteBase {
 
   override protected def vectorizedReaderConfKey: Option[String] =
     Some(SQLConf.ORC_VECTORIZED_READER_ENABLED.key)
+
+  test("SPARK-62725: ORC: the DSv2 path refuses to infer a schema for an archive " +
+      "(UNABLE_TO_INFER_SCHEMA)") {
+    // Forcing orc off the V1 source list routes the archive read through the DSv2 OrcTable, which
+    // cannot read archives and must fail with UNABLE_TO_INFER_SCHEMA, not parse raw bytes. Both
+    // the default and the mergeSchema inference read archive entries, so check both.
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
+      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+        Seq("false", "true").foreach { mergeSchema =>
+          val e = intercept[AnalysisException] {
+            spark.read.options(readOptions).option("mergeSchema", mergeSchema)
+              .format(format).load(archive.getCanonicalPath)
+          }
+          assert(e.getCondition == "UNABLE_TO_INFER_SCHEMA",
+            s"expected UNABLE_TO_INFER_SCHEMA on the DSv2 path (mergeSchema=$mergeSchema), " +
+              s"got ${e.getCondition}: ${e.getMessage}")
+        }
+      }
+    }
+  }
 }
 
 class OrcTarArchiveReadSuite
