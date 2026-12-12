@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReferenc
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
+import com.codahale.metrics.Timer
 import org.apache.logging.log4j.core.LogEvent
 import org.apache.logging.log4j.core.appender.AbstractAppender
 import org.apache.logging.log4j.core.config.Property
@@ -741,43 +742,62 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
       withLogAppender(appender) {
         bus.postToAll(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
       }
-      assert(!Thread.currentThread().isInterrupted)
+      // Also clears the flag, so that a failure here does not affect the next test.
+      assert(!Thread.interrupted())
       assert(appender.failures.get() === 1)
       assert(counter.count === 1)
       assert(bus.listeners.asScala.toSeq === Seq(counter))
     }
   }
 
+  test("SPARK-62664: postToAll keeps posting to other listeners if logging a slow event fails") {
+    // The slow-event log reads its configs from `SparkEnv`.
+    sc = new SparkContext("local", "SparkListenerSuite",
+      new SparkConf(false)
+        .set(LISTENER_BUS_LOG_SLOW_EVENT_ENABLED, true)
+        .set(LISTENER_BUS_LOG_SLOW_EVENT_TIME_THRESHOLD, 0L))
+    // Only the events of listeners that have a timer are checked for slowness.
+    val bus = new SparkListenerBus {
+      override protected def getTimer(listener: SparkListenerInterface): Option[Timer] =
+        Some(new Timer)
+    }
+    val counter = new BasicJobCounter
+    bus.addListener(new BadListener)
+    bus.addListener(counter)
+
+    // Fails to log both the failure of the listener and its slow event.
+    val appender = new FailingAppender("BadListener")
+    withLogAppender(appender) {
+      bus.postToAll(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    }
+    assert(appender.failures.get() === 2)
+    assert(counter.count === 1)
+  }
+
   test("SPARK-62664: a failure to log a listener failure does not stop the SparkContext") {
-    val sc = Mockito.mock(classOf[SparkContext])
+    // Not the shared `mockSparkContext`, so that `never()` sees only the calls from this bus.
+    val mockSc = Mockito.mock(classOf[SparkContext])
     val bus = new LiveListenerBus(new SparkConf(false))
     val counter = new BasicJobCounter
     bus.addToSharedQueue(new BadListener)
     bus.addToSharedQueue(counter)
-    bus.start(sc, mockMetricsSystem)
+    bus.start(mockSc, mockMetricsSystem)
     try {
       val appender = new FailingAppender("threw an exception")
       withLogAppender(appender) {
         (1 to 5).foreach { _ => bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded)) }
-        bus.waitUntilEmpty()
+        // If the failure escapes, the dispatch thread exits and the wait times out. Check in a
+        // `finally`, so that the test then fails on the stop of the SparkContext.
+        try {
+          bus.waitUntilEmpty()
+        } finally {
+          Mockito.verify(mockSc, Mockito.never()).stopInNewThread()
+        }
       }
       assert(appender.failures.get() === 5)
       assert(counter.count === 5)
-      Mockito.verify(sc, Mockito.never()).stopInNewThread()
     } finally {
       bus.stop()
-    }
-  }
-
-  /** An appender that does not ignore exceptions and fails to log messages containing `trigger`. */
-  private class FailingAppender(trigger: String)
-    extends AbstractAppender("failingAppender", null, null, false, Property.EMPTY_ARRAY) {
-    val failures = new AtomicInteger()
-    override def append(event: LogEvent): Unit = {
-      if (event.getMessage.getFormattedMessage.contains(trigger)) {
-        failures.incrementAndGet()
-        throw new IllegalStateException("log failure")
-      }
     }
   }
 
@@ -898,6 +918,18 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
         }
       } else {
         count += 1
+      }
+    }
+  }
+
+  /** An appender that does not ignore exceptions and fails to log messages containing `trigger`. */
+  private class FailingAppender(trigger: String)
+    extends AbstractAppender("failingAppender", null, null, false, Property.EMPTY_ARRAY) {
+    val failures = new AtomicInteger()
+    override def append(event: LogEvent): Unit = {
+      if (event.getMessage.getFormattedMessage.contains(trigger)) {
+        failures.incrementAndGet()
+        throw new IllegalStateException("log failure")
       }
     }
   }

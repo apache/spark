@@ -123,22 +123,24 @@ private[spark] trait ListenerBus[L <: AnyRef, E] extends Logging {
         }
       } catch {
         case ie: InterruptedException =>
-          logListenerFailure(ie) {
+          logBestEffort {
             logError(log"Interrupted while posting to " +
               log"${MDC(LISTENER, listenerName)}. Removing that listener.", ie)
           }
           removeListenerOnError(listener)
         case NonFatal(e) if !isIgnorableException(e) =>
-          logListenerFailure(e) {
+          logBestEffort {
             logError(log"Listener ${MDC(LISTENER, listenerName)} threw an exception", e)
           }
       } finally {
         if (maybeTimerContext != null) {
           val elapsed = maybeTimerContext.stop()
           if (logSlowEventEnabled && elapsed > logSlowEventThreshold) {
-            logInfo(log"Process of event ${MDC(EVENT, redactEvent(event))} by" +
-              log"listener ${MDC(LISTENER, listenerName)} took " +
-              log"${MDC(TOTAL_TIME, elapsed / 1000000d)}ms.")
+            logBestEffort {
+              logInfo(log"Process of event ${MDC(EVENT, redactEvent(event))} by" +
+                log"listener ${MDC(LISTENER, listenerName)} took " +
+                log"${MDC(TOTAL_TIME, elapsed / 1000000d)}ms.")
+            }
           }
         }
       }
@@ -146,16 +148,18 @@ private[spark] trait ListenerBus[L <: AnyRef, E] extends Logging {
   }
 
   /**
-   * Logs the failure of a listener on a best-effort basis. A failure to log, e.g. from an appender
-   * that does not ignore exceptions, must not escape `postToAll`: the remaining listeners would not
-   * get the event, an interrupted listener would not be removed, and an `AsyncEventQueue` would
-   * stop the SparkContext. It is added to the failure of the listener instead.
+   * Runs a logging call of `postToAll` on a best-effort basis. A failure to log, e.g. from an
+   * appender that does not ignore exceptions, must not escape `postToAll`: the remaining listeners
+   * would not get the event, an interrupted listener would not be removed, and an
+   * `AsyncEventQueue` would stop the SparkContext. The failure is dropped, as there is nowhere to
+   * report it: `postToAll` does not rethrow the failure of a listener, and log4j reports the
+   * failure of an appender to its status logger.
    */
-  private def logListenerFailure(failure: Throwable)(logIt: => Unit): Unit = {
+  private def logBestEffort(logIt: => Unit): Unit = {
     try {
       logIt
     } catch {
-      case NonFatal(t) => failure.addSuppressed(t)
+      case NonFatal(_) =>
     }
   }
 
