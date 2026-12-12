@@ -14120,6 +14120,67 @@ class KeyGroupedPartitioningRuntimeFilterSuite
   after {
     catalog.clearTables()
   }
+
+  gridTest("SPARK-62532: standalone DPP on bounded keys in a V1 runtime-filter scan")(
+      Seq((VarcharType(2, "UTF8_BINARY_RTRIM"), false), (CharType(3), false),
+        (CharType(3), true))) { case (keyType, readPadding) =>
+    val binary = keyType.isUTF8BinaryCollation
+    val key = Column.create("k", keyType)
+    createTable("fact", Array(key, Column.create("id", IntegerType)), Array(identity("k")))
+    createTable("dim", Array(key, Column.create("fallback", keyType),
+      Column.create("flag", IntegerType)), Array.empty)
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+      sql("INSERT INTO testcat.ns.fact VALUES ('it', 1), ('hr', 2)")
+      if (binary) {
+        sql("INSERT INTO testcat.ns.fact VALUES ('it ', 3)")
+      }
+      val storedKey = if (binary) "it" else "it "
+      sql(s"INSERT INTO testcat.ns.dim VALUES (NULL, '$storedKey', 1), ('hr', NULL, 0)")
+    }
+
+    Seq(false, true).foreach { dpp =>
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> readPadding.toString,
+          SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE.key -> "true",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> dpp.toString,
+          SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "false",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_FALLBACK_FILTER_RATIO.key -> "10",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2") {
+        // COALESCE avoids replacing two bare collated attributes with binary CollationKeys.
+        val df = sql(
+          """SELECT f.id FROM testcat.ns.fact f JOIN testcat.ns.dim d
+            |ON f.k = coalesce(d.k, d.fallback) WHERE d.flag = 1""".stripMargin)
+        val expected = if (readPadding) Seq(Row(1), Row(3)) else Seq(Row(1))
+        QueryTest.checkAnswer(df, expected, checkToRDD = false)
+        val plan = df.queryExecution.executedPlan
+        val Seq(fact) = collectScans(plan).filter(_.table.name().endsWith("fact"))
+        val filters = fact.runtimeFilters.collect {
+          case DynamicPruningExpression(in: InSubqueryExec) => in
+        }
+        assert(filters.size == (if (dpp) 1 else 0), plan)
+        filters.foreach { in =>
+          assert(in.plan.isInstanceOf[SubqueryExec], plan)
+          // With read padding, both stored CHAR keys match the normalized build value; the
+          // padded probe expression is not a bare column that can be pushed as a V1 IN.
+          assert(in.child.isInstanceOf[AttributeReference] == !readPadding, plan)
+          if (!readPadding) assert(in.child.dataType == keyType, plan)
+          val buildValue = if (binary && !readPadding) "it" else "it "
+          assert(in.values().exists(_.map(_.toString).toSeq == Seq(buildValue)), plan)
+        }
+        val pruned = if (dpp && binary && !readPadding) 2 else 0
+        assert(fact.filteredPartitions.count(_.isEmpty) == pruned, plan)
+      }
+    }
+  }
 }
 
 /**

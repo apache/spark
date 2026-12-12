@@ -23,6 +23,7 @@ import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.expressions.CheckInvariant
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.trees.TreePattern.WITH_EXPRESSION
+import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.connector.catalog.{Aborted, Committed, InMemoryRowLevelOperationTable, InMemoryTable, InMemoryTruncatableOnlyTable, InMemoryTruncatableOnlyTableCatalog, TableWritePrivilege}
 import org.apache.spark.sql.connector.write.DeleteSummary
 import org.apache.spark.sql.execution.datasources.v2.{DeleteFromTableExec, ReplaceDataExec, TruncateTableExec, WriteDeltaExec}
@@ -412,24 +413,25 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
     checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Nil)
   }
 
-  test("SPARK-61462: delete with a condition on a CHAR column stored with and without padding") {
+  gridTest("SPARK-61462, SPARK-62532: delete from a CHAR partition with and without padding")(
+      Seq(false, true)) { inScan =>
     createTable("pk INT NOT NULL, id INT, dep CHAR(8)")
-    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
-      append("pk INT NOT NULL, id INT, dep STRING",
-        """{ "pk": 1, "id": 1, "dep": "hr" }
-          |{ "pk": 2, "id": 2, "dep": "software" }
-          |""".stripMargin)
+    withCharReadPadding(inScan) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        append("pk INT NOT NULL, id INT, dep STRING",
+          """{ "pk": 1, "id": 1, "dep": "hr" }
+            |{ "pk": 2, "id": 2, "dep": "software" }
+            |""".stripMargin)
+      }
+      append("pk INT NOT NULL, id INT, dep STRING", """{ "pk": 3, "id": 3, "dep": "hr" }""")
+
+      // A filter comparing the padded literal with the stored partition value would miss pk 1.
+      val result = executeAndCheckTargetReadMode(
+        s"DELETE FROM $tableNameAsString WHERE dep = 'hr'",
+        Option.when(inScan)(CharVarcharReadMode.Padding))
+      validateDelete(result, numDeletedRows = 2, numCopiedRows = 0)
+      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(2, 2, "software") :: Nil)
     }
-    append("pk INT NOT NULL, id INT, dep STRING", """{ "pk": 3, "id": 3, "dep": "hr" }""")
-
-    // the data source cannot delete these rows with filters that compare the padded literal with
-    // the stored values, so this delete must be executed as a row-level operation
-    validateDelete(
-      sql(s"DELETE FROM $tableNameAsString WHERE dep = 'hr'"),
-      numDeletedRows = 2,
-      numCopiedRows = 0)
-
-    checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(2, 2, "software") :: Nil)
   }
 
   test("SPARK-61462: delete with a CHAR condition in an OR with a partition condition") {

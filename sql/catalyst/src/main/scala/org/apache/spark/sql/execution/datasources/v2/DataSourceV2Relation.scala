@@ -143,7 +143,7 @@ case class DataSourceV2Relation(
     this(table, output, catalog, identifier, options, timeTravelSpec, None)(
       CharVarcharReadPolicy.fromConf(SQLConf.get))
 
-  private[v2] lazy val readNormalization =
+  private[datasources] lazy val readNormalization =
     CharVarcharReadNormalization.ofRelation(charVarcharReadMode, output)
 
   /**

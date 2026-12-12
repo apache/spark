@@ -157,15 +157,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     relation.copy(charVarcharReadMode = Some(mode)) -> Nil
   }
 
-  // These relations can normalize in their scan; PrepareV2ScanRead decides whether they do.
-  // A row-level operation needs the projection for its conditions and assignments.
-  private def isScanOwnedBatchRead(relation: DataSourceV2Relation): Boolean = {
-    relation.table match {
-      case _: RowLevelOperationTable => false
-      case table => table.capabilities().contains(TableCapability.BATCH_READ)
-    }
-  }
-
+  // Row-level operation scans follow the same policy as ordinary batch reads. A column that
+  // ResolveRowLevelCommandAssignments cleaned to preserve its stored value has no raw type here.
   private def padV2Read(r: DataSourceV2Relation): (LogicalPlan, Seq[(Attribute, Attribute)]) = {
     r.readPolicy.mode match {
       case None => r -> Nil
@@ -183,7 +176,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
           // Rebuilding a nullable struct can widen its fields' nullability or drop their
           // metadata. Keep the projection if a bare relation would expose a different schema;
           // its source attributes must still describe the captured table for refresh.
-          case p: Project if r.readPolicy.inScan && isScanOwnedBatchRead(r) &&
+          case p: Project if r.readPolicy.inScan &&
+              r.table.capabilities().contains(TableCapability.BATCH_READ) &&
               p.schema == r.schema =>
             val scanned = r.copy(charVarcharReadMode = Some(mode))
             scanned.copyTagsFrom(r)
@@ -326,7 +320,17 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   // projects directly on top of the read relation.
   private def targetColumnPaddings(query: LogicalPlan): AttributeMap[Expression] = {
     AttributeMap(query.collect {
-      case Project(projectList, ExtractV2Table(_: RowLevelOperationTable)) =>
+      case r @ ExtractV2Table(_: RowLevelOperationTable) if r.readNormalization.isDefined =>
+        // The query references normalized values. The connector and the runtime group filter
+        // instead evaluate the command condition against stored values.
+        val norm = r.readNormalization.get
+        norm.columns.map { column =>
+          val attr = r.output(column.ordinal)
+          attr -> CharVarcharUtils.addPaddingForScan(CharVarcharUtils.cleanAttrMetadata(attr),
+            column.rawType, norm.mode, r.readPolicy.firstClassTypes)
+        }
+      case Project(projectList, r @ ExtractV2Table(_: RowLevelOperationTable))
+          if r.charVarcharReadMode.isEmpty =>
         projectList.collect {
           case alias: Alias if hasRawType(alias) =>
             val padded = alias.child.transform {
