@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis.resolver
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.analysis.TypeCoercionValidation
+import org.apache.spark.sql.catalyst.analysis.{AnalysisErrorAt, TypeCoercionValidation}
 import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   OuterReference,
@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AggregateFunction,
+  FileTypeDeduplicatingAggregates,
   ListAgg
 }
 import org.apache.spark.sql.catalyst.util.toPrettySQL
@@ -206,6 +207,8 @@ class AggregateExpressionResolver(
       case AggregateExpression(_: PythonUDAF, _, _, _, _)
           if expressionResolutionContextStack.peek().resolvingPivotAggregates =>
         throw QueryCompilationErrors.pandasUDFAggregateNotSupportedInPivotError()
+      case FileTypeDeduplicatingAggregates.RejectedDistinct(mismatch) =>
+        aggregateExpression.dataTypeMismatch(aggregateExpression, mismatch)
       case _ =>
         val expressionResolutionContext = expressionResolutionContextStack.peek()
         val isWindowAggregateFunction =

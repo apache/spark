@@ -62,6 +62,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   private int numBytes;
   private volatile int numChars = -1;
 
+  // Cache the hash code, like java.lang.String. 0 means not computed yet, so a string whose hash
+  // is 0 computes it on every call. Non-volatile: the benign race only ever recomputes the same
+  // value.
+  private int hash;
+
   /**
    * The validity of the UTF8Strings can be cached to avoid repeated validation checks, because
    * that operation requires full string scan. Valid strings have no illegal UTF-8 byte sequences.
@@ -2328,7 +2333,12 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
 
   @Override
   public int hashCode() {
-    return Murmur3_x86_32.hashUnsafeBytes(base, offset, numBytes, 42);
+    int h = hash;
+    if (h == 0) {
+      h = Murmur3_x86_32.hashUnsafeBytes(base, offset, numBytes, 42);
+      hash = h;
+    }
+    return h;
   }
 
   /**
@@ -2397,6 +2407,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     numBytes = in.readInt();
     base = new byte[numBytes];
     in.readFully((byte[]) base);
+    hash = 0;
   }
 
   @Override
@@ -2412,6 +2423,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     this.numBytes = in.readInt();
     this.base = new byte[numBytes];
     in.read((byte[]) base);
+    this.hash = 0;
   }
 
   /**

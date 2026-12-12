@@ -25,8 +25,8 @@ import scala.reflect.ClassTag
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FSDataInputStream, FSDataOutputStream, Path, PathFilter}
-import org.json4s.{DefaultFormats, Formats, JBool, JObject, NoTypeHints}
-import org.json4s.jackson.JsonMethods.{compact, parse, render}
+import org.json4s.{Formats, JBool, JObject, NoTypeHints}
+import org.json4s.jackson.JsonMethods.{compact, render}
 import org.json4s.jackson.Serialization
 
 import org.apache.spark.internal.{Logging, LogKeys}
@@ -35,7 +35,6 @@ import org.apache.spark.sql.execution.datasources.v2.state.StateDataSourceErrors
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, CommitLog, MetadataVersionUtil}
 import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager.CancellableFSDataOutputStream
 import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreWriter
-import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.JoinStateOrder
 import org.apache.spark.sql.execution.streaming.runtime.StreamingCheckpointConstants.DIR_NAME_OFFSETS
 import org.apache.spark.sql.execution.streaming.runtime.StreamingQueryCheckpointMetadata
 import org.apache.spark.sql.execution.streaming.state.OperatorStateMetadataUtils.{OperatorStateMetadataReader, OperatorStateMetadataWriter}
@@ -507,30 +506,13 @@ class OperatorStateMetadataV2FileManager(
 
 /**
  * Case class used to store additional properties for join operation.
- *
- * @param leftStateOrder what state format version 4 orders the state of the left input by, which
- *                       a restart must keep. Only state format version 4 records it.
- * @param rightStateOrder the same for the right input
+ * This is only used for unit tests, which verify that the properties in
+ * the corresponding OperatorStateMetadataV2 result are non-empty.
  */
-case class StreamingJoinOperatorProperties(
-    useVirtualColumnFamilies: Boolean,
-    leftStateOrder: Option[JoinStateOrder] = None,
-    rightStateOrder: Option[JoinStateOrder] = None) {
+case class StreamingJoinOperatorProperties(useVirtualColumnFamilies: Boolean) {
   def json: String = {
-    val json = JObject(("useVirtualColumnFamilies" -> JBool(useVirtualColumnFamilies)) ::
-      leftStateOrder.map("leftStateOrder" -> _.json).toList :::
-      rightStateOrder.map("rightStateOrder" -> _.json).toList)
+    val json =
+      JObject("useVirtualColumnFamilies" -> JBool(useVirtualColumnFamilies))
     compact(render(json))
-  }
-}
-
-object StreamingJoinOperatorProperties {
-  def fromJson(json: String): StreamingJoinOperatorProperties = {
-    implicit val formats: Formats = DefaultFormats
-    val parsed = parse(json)
-    StreamingJoinOperatorProperties(
-      (parsed \ "useVirtualColumnFamilies").extract[Boolean],
-      (parsed \ "leftStateOrder").toOption.map(JoinStateOrder.fromJson),
-      (parsed \ "rightStateOrder").toOption.map(JoinStateOrder.fromJson))
   }
 }

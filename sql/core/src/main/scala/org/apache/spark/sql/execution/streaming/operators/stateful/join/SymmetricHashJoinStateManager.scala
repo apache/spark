@@ -177,11 +177,28 @@ trait SupportsEvictByCondition { self: SymmetricHashJoinStateManager =>
 }
 
 /**
+ * This trait is for state manager implementations that order the state by a timestamp but can
+ * also evict it by a predicate on a value column that does not give that timestamp, by scanning
+ * the whole state.
+ */
+trait SupportsEvictByValueScan { self: SymmetricHashJoinStateManager =>
+  import SymmetricHashJoinStateManager._
+
+  /** Evict the values that `removalCondition` holds for. Returns the number of values evicted. */
+  def evictByValueScan(removalCondition: UnsafeRow => Boolean): Long
+
+  /**
+   * Evict the values that `removalCondition` holds for, and return them.
+   *
+   * It is caller's responsibility to consume the whole iterator.
+   */
+  def evictAndReturnByValueScan(removalCondition: UnsafeRow => Boolean): Iterator[KeyToValuePair]
+}
+
+/**
  * This trait is for state manager implementations that support eviction by timestamp. This is for
- * the state manager implementations which maintain the state with a timestamp and can efficiently
- * scan the keys with a timestamp smaller than the given one for eviction. The timestamp is the
- * watermarked join key when the keys carry the watermark, else the column that the value
- * predicate of the side tests, else the event time.
+ * the state manager implementations which maintain the state with event time and can efficiently
+ * scan the keys with event time smaller than the given timestamp for eviction.
  */
 trait SupportsEvictByTimestamp { self: SymmetricHashJoinStateManager =>
   import SymmetricHashJoinStateManager._
@@ -215,11 +232,7 @@ trait SupportsEvictByTimestamp { self: SymmetricHashJoinStateManager =>
 /**
  * The version 4 of stream-stream join state manager implementation, which is designed to optimize
  * the eviction with watermark. Previous versions require full scan to find the keys to evict,
- * while this version only scans the keys with a timestamp smaller than the cutoff. The timestamp
- * is the watermarked join key, such as the window of a join on windows, when the keys carry the
- * watermark. Otherwise it is the column that the value predicate of the side tests, the event time
- * or another TIMESTAMP column that the join condition bounds, and for a side without one, its
- * event time, or a random bucket when it has none.
+ * while this version only scans the keys with event time smaller than the watermark.
  *
  * In this implementation, we no longer build a logical array of values; instead, we store the
  * (key, timestamp) -> values in the primary store, and maintain a secondary index of
@@ -248,9 +261,9 @@ class SymmetricHashJoinStateManagerV4(
     snapshotOptions: Option[SnapshotOptions] = None,
     joinStoreGenerator: JoinStateManagerStoreGenerator,
     joinKeyOrdinalForWatermark: Option[Int] = None,
-    readOnly: Boolean = false,
-    stateValueWatermarkColumnOrdinal: Option[Int] = None)
-  extends SymmetricHashJoinStateManager with SupportsEvictByTimestamp with Logging {
+    readOnly: Boolean = false)
+  extends SymmetricHashJoinStateManager with SupportsEvictByTimestamp
+  with SupportsEvictByValueScan with Logging {
 
   // TODO: [SPARK-55729] Once the new state manager is integrated to stream-stream join operator,
   //  we should support state data source to understand the state for state format version v4.
@@ -260,17 +273,12 @@ class SymmetricHashJoinStateManagerV4(
   protected val keySchema = StructType(
     joinKeys.zipWithIndex.map { case (k, i) => StructField(s"field$i", k.dataType, k.nullable) })
   protected val keyAttributes = toAttributes(keySchema)
-  // The value column that orders the state: the column that the value predicate of this side
-  // tests, or the event time.
-  private val timestampColIdxOpt = {
-    val eventTimeColIdxOpt = WatermarkSupport.findEventTimeColumnIndex(
-      inputValueAttributes,
-      // NOTE: This does not accept multiple event time columns. This is not the same with the
-      // operator which we offer the backward compatibility, but it involves too many layers to
-      // pass the information. The information is in SQLConf.
-      allowMultipleEventTimeColumns = false)
-    stateValueWatermarkColumnOrdinal.orElse(eventTimeColIdxOpt)
-  }
+  private val eventTimeColIdxOpt = WatermarkSupport.findEventTimeColumnIndex(
+    inputValueAttributes,
+    // NOTE: This does not accept multiple event time columns. This is not the same with the
+    // operator which we offer the backward compatibility, but it involves too many layers to
+    // pass the information. The information is in SQLConf.
+    allowMultipleEventTimeColumns = false)
 
   // When there is no event time column in the value and no watermark ordinal in the key,
   // the secondary index (TsWithKey) will never be used for eviction. Skip writing to it
@@ -280,7 +288,7 @@ class SymmetricHashJoinStateManagerV4(
   //   is unused if eviction is not possible (e.g., only one side defines a watermark in a time
   //   interval join). That would require propagating the predicate information here.
   private val hasEventTime: Boolean =
-    timestampColIdxOpt.isDefined || joinKeyOrdinalForWatermark.isDefined
+    eventTimeColIdxOpt.isDefined || joinKeyOrdinalForWatermark.isDefined
 
   private val random = new scala.util.Random(System.currentTimeMillis())
   private val bucketCountForNoEventTime = 1024
@@ -290,9 +298,8 @@ class SymmetricHashJoinStateManagerV4(
       case window: StructType => Some(WatermarkSupport.windowEndField(window))
       case _ => None
     }
-  // The column that orders the state, which is a window struct only when it is the event time.
   private val eventTimeColWindowEnd: Option[WatermarkSupport.WindowEventTimeRead] =
-    timestampColIdxOpt.flatMap(idx => windowEnd(inputValueAttributes(idx).dataType))
+    eventTimeColIdxOpt.flatMap(idx => windowEnd(inputValueAttributes(idx).dataType))
   private val joinKeyWindowEnd: Option[WatermarkSupport.WindowEventTimeRead] =
     joinKeyOrdinalForWatermark.flatMap(idx => windowEnd(keyAttributes(idx).dataType))
 
@@ -309,7 +316,7 @@ class SymmetricHashJoinStateManagerV4(
   }
 
   private val extractEventTimeFn: UnsafeRow => Long = { row =>
-    timestampColIdxOpt match {
+    eventTimeColIdxOpt match {
       case Some(idx) =>
         if (eventTimeColWindowEnd.isDefined) {
           // A NULL window is never evicted, as in state formats V2 and V3, where its end is NULL.
@@ -678,6 +685,44 @@ class SymmetricHashJoinStateManagerV4(
     }
   }
 
+  /**
+   * Evicts the values that `removalCondition` holds for, by a scan of the whole primary store. It
+   * first reads the store to find the (key, timestamp) entries with such a value, then rewrites
+   * each of them: the evicted values go, the other values stay with their matched flags, and the
+   * index keeps one entry for each value left, as it counts the values of an entry. Returns the
+   * evicted values.
+   */
+  private def evictEntriesByValueScan(
+      removalCondition: UnsafeRow => Boolean): Iterator[(UnsafeRow, ValueAndMatchPair)] = {
+    val entries = scala.collection.mutable.LinkedHashSet[(UnsafeRow, Long)]()
+    keyWithTsToValues.iterator().foreach { kv =>
+      if (removalCondition(kv.value)) entries += ((kv.key.copy(), kv.timestamp))
+    }
+    entries.iterator.flatMap { case (key, timestamp) =>
+      val values = keyWithTsToValues.get(key, timestamp)
+        .map(v => ValueAndMatchPair(v.value.copy(), v.matched)).toSeq
+      val (evicted, kept) = values.partition(v => removalCondition(v.value))
+      keyWithTsToValues.remove(key, timestamp)
+      if (hasEventTime) tsWithKey.remove(key, timestamp)
+      if (kept.nonEmpty) {
+        keyWithTsToValues.put(key, timestamp, kept.map(v => (v.value, v.matched)))
+        if (hasEventTime) kept.foreach(_ => tsWithKey.add(timestamp, key))
+      }
+      evicted.iterator.map(key -> _)
+    }
+  }
+
+  override def evictByValueScan(removalCondition: UnsafeRow => Boolean): Long =
+    evictEntriesByValueScan(removalCondition).size.toLong
+
+  override def evictAndReturnByValueScan(
+      removalCondition: UnsafeRow => Boolean): Iterator[KeyToValuePair] = {
+    val reusableKeyToValuePair = KeyToValuePair()
+    evictEntriesByValueScan(removalCondition).map { case (key, value) =>
+      reusableKeyToValuePair.withNew(key, value)
+    }
+  }
+
   override def commit(): Unit = {
     stateStore.commit()
     logDebug("Committed, metrics = " + stateStore.metrics)
@@ -712,9 +757,9 @@ class SymmetricHashJoinStateManagerV4(
    * The primary store to store the key-value pairs.
    *
    * The state format of the primary store is following:
-   * [key][timestamp] -> [(value, matched), (value, matched), ...]
+   * [key][timestamp (event time)] -> [(value, matched), (value, matched), ...]
    *
-   * The values are bucketed by that timestamp to facilitate efficient eviction by watermark; the
+   * The values are bucketed by event time to facilitate efficient eviction by watermark; the
    * secondary index will provide the way to scan the key + timestamp pairs for the eviction, and
    * it will be easy to perform retrieval/removal of the values based on key + timestamp pairs.
    * There is no case where we evict only part of the values for the same key + timestamp.
@@ -808,9 +853,11 @@ class SymmetricHashJoinStateManagerV4(
           val startKey = createKeyRow(key, minTs).copy()
           // rangeScanWithMultiValues endKey is exclusive, so use maxTs + 1
           val endKey = Some(createKeyRow(key, maxTs + 1))
-          readStateStore.rangeScanWithMultiValues(Some(startKey), endKey, colFamilyName)
+          readStateStore.rangeScanWithMultiValues(
+            Some(startKey), endKey, colFamilyName, storeConf.reuseJoinProbeIterators)
         } else {
-          readStateStore.prefixScanWithMultiValues(key, colFamilyName)
+          readStateStore.prefixScanWithMultiValues(
+            key, colFamilyName, storeConf.reuseJoinProbeIterators)
         }
 
         private var currentTs = -1L
@@ -2222,14 +2269,13 @@ object SymmetricHashJoinStateManager {
       snapshotOptions: Option[SnapshotOptions] = None,
       joinStoreGenerator: JoinStateManagerStoreGenerator,
       joinKeyOrdinalForWatermark: Option[Int] = None,
-      readOnly: Boolean = false,
-      stateValueWatermarkColumnOrdinal: Option[Int] = None): SymmetricHashJoinStateManager = {
+      readOnly: Boolean = false): SymmetricHashJoinStateManager = {
     if (stateFormatVersion == 4) {
       new SymmetricHashJoinStateManagerV4(
         joinSide, inputValueAttributes, joinKeys, stateInfo, storeConf, hadoopConf,
         partitionId, keyToNumValuesStateStoreCkptId, keyWithIndexToValueStateStoreCkptId,
         stateFormatVersion, skippedNullValueCount, useStateStoreCoordinator, snapshotOptions,
-        joinStoreGenerator, joinKeyOrdinalForWatermark, readOnly, stateValueWatermarkColumnOrdinal
+        joinStoreGenerator, joinKeyOrdinalForWatermark, readOnly
       )
     } else if (stateFormatVersion == 3) {
       new SymmetricHashJoinStateManagerV2(

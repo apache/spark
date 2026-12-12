@@ -99,6 +99,19 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
   }
 
+  test("SPARK-62839: old checkpoints ignore the key shift in the join state watermark") {
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK
+    val (_, offsets) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsets.metadataOpt.get
+    assert(!metadata.conf.contains(entry.key))
+    val restored = new SQLConf
+    restored.setConf(entry, false)
+    OffsetSeqMetadata.setSessionConf(metadata, restored)
+    assert(restored.getConf(entry))
+    assert(!spark.sessionState.conf.getConf(entry))
+    assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
+  }
+
   test("SPARK-62662: old checkpoints derive no join cutoff through unix time functions") {
     val entry = SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS
     val (_, offsets) = readFromResource("offset-log-version-2.1.0")
@@ -147,6 +160,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     val entry = SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN
     assert(!metadata.conf.contains(entry.key))
     assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("old checkpoints only warn on the stream-stream join watermark direction") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("new checkpoints check the stream-stream join watermark direction") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key).contains("false"))
   }
 
   test("SPARK-62057: new checkpoints keep empty streaming union children") {

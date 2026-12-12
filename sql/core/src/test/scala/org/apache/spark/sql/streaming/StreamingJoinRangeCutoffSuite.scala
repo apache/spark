@@ -345,6 +345,9 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
       ("left_outer", "LEFT OUTER", "left", leftCondition),
       ("right_outer", "RIGHT OUTER", "right", rightCondition),
       ("full_outer", "FULL OUTER", "left", leftCondition))
+    // A constant-only bound on the left input leaves the right input of a full outer join
+    // unbounded, which the watermark direction check rejects at query start (SPARK-61987).
+    if !(name == "constant-only" && joinType == "full_outer")
   } {
     test(s"a new $joinType join whose only range condition is $name fails") {
       withJoinStateVersion(2) {
@@ -355,6 +358,25 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
           AddData(leftInput, (1, 5L)),
           expectNotEvicted("NON_RISING_BOUND", side, joinTypeSql))
       }
+    }
+  }
+
+  test("a new full_outer join whose only range condition is constant-only fails at start") {
+    withJoinStateVersion(2) {
+      val (leftInput, _, left, right) = inputs()
+      val joined = left.join(right, expr("leftKey = rightKey AND CAST(lt AS LONG) > 10"),
+          "full_outer")
+        .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+      testStream(joined)(
+        AddData(leftInput, (1, 5L)),
+        StartStream(),
+        ExpectFailure[AnalysisException]({ e =>
+          checkError(
+            e.asInstanceOf[AnalysisException],
+            condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.NO_EVICTION",
+            parameters = Map(
+              "joinType" -> "FULL OUTER", "stateSide" -> "right", "otherSide" -> "left"))
+        }, typeIsSuperClass = true))
     }
   }
 }
