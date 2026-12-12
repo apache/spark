@@ -4579,16 +4579,15 @@ class WholeStageCodegenSuite extends SharedSparkSession
         }
       }
     }
-    // `(a + c) + b` in the IF branch of the first conjunct is `(a + b) + c`, common to the next
-    // two conjuncts, under the canonicalization of `+`, but holds no `a + b`, common to the last
-    // three. `a + b` is evaluated before the first conjunct, which the function of `(a + b) + c`
-    // reads, not before the second, or `(a + b) + c` would read the previous row's `a + b`, -5,
-    // and drop the last row. The filter runs through the generated predicate both when the
-    // optimizer filters the local data, with `ConvertToLocalRelation`, which the shared session
-    // excludes, and in `FilterExec` without whole-stage codegen.
-    val localData = "SELECT a FROM VALUES (3, 3, 1, 1, 0), (-5, 0, 1, 1, 0), (3, 3, 1, 1, 1) " +
-      "AS t(a, b, c, d, x) WHERE IF(x > 0, a + c + b, d) > 0 AND a + b + c > 1 AND " +
-      "a + b + c < 10 AND a + b > 5"
+    // `(a + c) + b` in the first conjunct is `(a + b) + c`, common to the next two conjuncts,
+    // under the canonicalization of `+`, but holds no `a + b`, common to the last three. `a + b`
+    // is evaluated before the first conjunct, which the function of `(a + b) + c` reads, not
+    // before the second, or `(a + b) + c` would read the previous row's `a + b`, -5, and drop the
+    // last row. The filter runs through the generated predicate both when the optimizer filters
+    // the local data, with `ConvertToLocalRelation`, which the shared session excludes, and in
+    // `FilterExec` without whole-stage codegen.
+    val localData = "SELECT a FROM VALUES (3, 3, 1, 1), (-5, 0, 1, 1), (3, 3, 1, 1) " +
+      "AS t(a, b, c, d) WHERE a + c + b > d AND a + b + c > 1 AND a + b + c < 10 AND a + b > 5"
     Seq(
       SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
       SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false").foreach { conf =>
@@ -4612,6 +4611,36 @@ class WholeStageCodegenSuite extends SharedSparkSession
             .where("x > (SELECT max(k) - 20 FROM u) AND y + 1 > 0 AND y + 1 < 100")
             .selectExpr("count(*)"),
           Row(10))
+      }
+    }
+  }
+
+  test("SPARK-60774: a filter does not evaluate a common subexpression before a conjunct " +
+      "that holds it only where it may not be evaluated") {
+    withTable("t") {
+      sql("CREATE TABLE t USING parquet AS SELECT * FROM VALUES " +
+        "(NULL, 2147483647), (1, 5), (0, 0) AS v(a, y)")
+      // `y + 1` is common to the last two conjuncts, and the first one holds it only in the THEN
+      // branch of its CASE WHEN, which the first row does not take. So `y + 1` is evaluated
+      // before the second conjunct, not before the first, and does not overflow on the first
+      // row, which the FALSE first conjunct drops, as `And.eval` does. The second row takes the
+      // branch, which evaluates `y + 1` itself, as its state is not evaluated yet there. With
+      // whole-stage codegen off, the condition is evaluated by a generated predicate with
+      // subexpression elimination. In the second query the CASE WHEN is itself common, to the
+      // first and the last conjuncts, and its state would evaluate `y + 1` first, so `y + 1` is
+      // not eliminated.
+      withNullConjunctConfs(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+          SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> "true") { _ =>
+        checkAnswer(
+          sql("SELECT a FROM t WHERE (CASE WHEN a > 0 THEN y + 1 ELSE 0 END) > 0 AND " +
+            "y + 1 > 0 AND y + 1 > -1"),
+          Row(1))
+        checkAnswer(
+          sql("SELECT a FROM t WHERE (CASE WHEN a > 0 THEN y + 1 ELSE 0 END) > 0 AND " +
+            "y + 1 > 0 AND y + 1 > -1 AND (CASE WHEN a > 0 THEN y + 1 ELSE 0 END) < 100"),
+          Row(1))
       }
     }
   }
