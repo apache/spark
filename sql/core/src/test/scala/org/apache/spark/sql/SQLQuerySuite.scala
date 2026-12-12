@@ -33,7 +33,7 @@ import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticExcept
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CodegenObjectFactoryMode, GenericRow, Hex}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CodegenObjectFactoryMode, GenericRow, Hex, Rand}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
@@ -5758,6 +5758,153 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           val rows = sql(query).collect().map(_.getLong(0))
           assert(rows.length == 3 && rows.forall(_ < 5), rows.mkString(", "))
         }
+      }
+    }
+  }
+
+  test("SPARK-62678: row value ordering comparisons keep fields lazy and read each once") {
+    // A field stays under the AND or OR operand that guards it.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("row_value_t") {
+        sql("CREATE TABLE row_value_t USING parquet AS SELECT * FROM VALUES (0), (1) AS t(x)")
+        Seq("10 / x", "10 / x + rand()").foreach { field =>
+          checkAnswer(
+            sql(s"SELECT x = 0 OR ($field, 1) < (100, 2) FROM row_value_t"),
+            Seq(Row(true), Row(true)))
+          checkAnswer(
+            sql(s"SELECT x FROM row_value_t WHERE x <> 0 AND ($field, 1) >= (10, 1)"),
+            Seq(Row(1)))
+        }
+      }
+    }
+
+    // A nondeterministic leading field is read once, also in a lambda, so the comparison holds
+    // for every element: (v, 0) < (true, 1) is true for any boolean v.
+    assert(sql("SELECT (rand(), id) < (0.5D, 3L) FROM range(1)").queryExecution.optimizedPlan
+      .flatMap(_.expressions.flatMap(_.collect { case r: Rand => r })).length == 1)
+    checkAnswer(
+      sql("SELECT size(filter(sequence(1, 1000), x -> (rand() + x * 0 > 0.5, 0) < (true, 1)))"),
+      Row(1000))
+    checkAnswer(
+      sql("SELECT count(*) FROM range(1000) WHERE (0, rand() > 0.5) <= (0, true)"),
+      Row(1000))
+    // It is still compared field by field: the equal first fields leave a NULL field to decide.
+    checkAnswer(
+      sql("SELECT (rand() * 0, 1) < (0, CAST(NULL AS INT)), (rand() * 0, 1) < (1, NULL)"),
+      Row(null, true))
+    // Coercion may fold a comparison of its fields, here INT < DECIMAL(21, 0) into true.
+    checkAnswer(
+      sql("SELECT (rand(), 1) < (1D, 100000000000000000000), " +
+        "(rand() * 0, 1) >= (0D, 100000000000000000000)"),
+      Row(true, false))
+
+    // Aggregates, window functions and scalar subqueries as leading fields.
+    checkAnswer(
+      sql("SELECT (max(id), 1) < (2, 1), (rank() OVER (ORDER BY max(id)), 0) >= (1, 0) " +
+        "FROM range(3) GROUP BY id % 2"),
+      Seq(Row(false, true), Row(true, true)))
+    checkAnswer(
+      sql("SELECT id FROM range(5) WHERE ((SELECT 1), id) <= (1, 2)"),
+      Seq(Row(0), Row(1), Row(2)))
+  }
+
+  test("SPARK-62678: row value comparisons of mixed types resolve in both analyzers") {
+    Seq("false", "true").foreach { singlePass =>
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        // The single-pass analyzer cannot analyze the plan that `checkToRDD` deserializes.
+        QueryTest.checkAnswer(
+          sql("SELECT (1, 2) < (1L, 3L), (1, 2) >= (1L, 3L), " +
+            "(1, CAST(NULL AS INT)) <= (1L, 3L), (1, 2.5D) > (1L, 2), " +
+            "(CAST(1 AS SMALLINT), 2) = (1L, 2L)"),
+          Row(true, false, null, true, true) :: Nil,
+          checkToRDD = false)
+        QueryTest.checkAnswer(
+          sql("SELECT (rand() * 0, 1) < (0L, 2L), (rand() * 0, 1) > (0L, CAST(NULL AS BIGINT))"),
+          Row(true, null) :: Nil,
+          checkToRDD = false)
+        // Coercion folds an INT against a decimal beyond the BIGINT range; a NULL field still
+        // leaves the comparison unknown, in a leading and in the final position.
+        QueryTest.checkAnswer(
+          sql("SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0), " +
+            "(0, CAST(NULL AS INT)) >= (0, -100000000000000000000), " +
+            "(1, CAST(NULL AS INT)) < (100000000000000000000, 0)"),
+          Row(null, null, true) :: Nil,
+          checkToRDD = false)
+        // `=` would compare these as timestamps and `<` compares them as strings; a leading pair
+        // is equal only when it is under the ordering, so '2024-01-02' is less.
+        // An integral field and a fractional decimal literal are never equal, as the orderings
+        // find, and a nondeterministic leading field keeps the literal visible to coercion.
+        QueryTest.checkAnswer(
+          sql("SELECT (id, 0) = (1E-30BD, 0), (id, 0) < (1E-30BD, 0), " +
+            "(CAST(NULL AS BIGINT), 0) = (1E-30BD, 0), (rand(0) * 0, id) < (0D, 1E-30BD) " +
+            "FROM range(1)"),
+          Row(false, true, null, true) :: Nil,
+          checkToRDD = false)
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "false",
+            SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {
+          QueryTest.checkAnswer(
+            sql("SELECT ('2024-01-02', 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 1) >= (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "(IF(rand() < 2, '2024-01-02', ''), 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)"),
+            Row(true, false, true) :: Nil,
+            checkToRDD = false)
+          // = and <> coerce the pair as the orderings do, so they agree with them.
+          QueryTest.checkAnswer(
+            sql("SELECT ('2024-01-02', 0) = (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 0) <> (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 0) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)"),
+            Row(false, true, true) :: Nil,
+            checkToRDD = false)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62678: an ASOF JOIN match condition keeps struct semantics for row values") {
+    withSQLConf(SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true") {
+      // (NULL, NULL) IS NULL is false as a struct, so the left row keeps k = 0 and has no
+      // match; the ON clause still tests every field, so (NULL, NULL) IS NULL there is true.
+      val query = "SELECT l.id, r.id FROM " +
+        "VALUES (1, CAST(NULL AS INT), CAST(NULL AS INT), 0) AS l(id, a, b, k) " +
+        "LEFT ASOF JOIN VALUES (10, 1) AS r(id, k) " +
+        "MATCH_CONDITION (IF((l.a, l.b) IS NULL, l.k + 2, l.k) >= r.k) "
+      checkAnswer(sql(query), Row(1, null))
+      checkAnswer(sql(query + "ON (l.a, l.b) IS NULL"), Row(1, null))
+      checkAnswer(
+        sql("SELECT l.id, r.id FROM " +
+          "VALUES (1, CAST(NULL AS INT), CAST(NULL AS INT), 2) AS l(id, a, b, k) " +
+          "LEFT ASOF JOIN VALUES (10, 1) AS r(id, k) " +
+          "MATCH_CONDITION (l.k >= r.k) ON (l.a, l.b) IS NULL"),
+        Row(1, 10))
+    }
+  }
+
+  test("SPARK-62678: STRUCT values and the Column API keep struct comparisons") {
+    import org.apache.spark.sql.functions.{lit, struct}
+    val df = Seq[(Int, Integer, Integer)]((1, 1, null), (2, 1, 2), (3, null, 1), (4, 2, 0))
+      .toDF("id", "w", "b")
+    val s = struct($"w", $"b")
+    val nullField = lit(null).cast("int")
+    val columns = df.select($"id",
+      s === struct(lit(1), lit(2)), s =!= struct(lit(1), lit(2)),
+      s < struct(lit(1), lit(3)), s >= struct(lit(1), lit(3)),
+      s === struct(lit(1), nullField), s.isNull, s.isNotNull)
+    val structColumn = df.select($"id", s.as("s"))
+    val expected = Seq(
+      Row(1, false, true, true, false, true, false, true),
+      Row(2, true, false, true, false, false, false, true),
+      Row(3, false, true, true, false, false, false, true),
+      Row(4, false, true, false, true, false, false, true))
+    Seq("false", "true").foreach { legacy =>
+      withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> legacy) {
+        checkAnswer(columns, expected)
+        checkAnswer(
+          structColumn.selectExpr("id",
+            "s = named_struct('w', 1, 'b', 2)", "s <> named_struct('w', 1, 'b', 2)",
+            "s < named_struct('w', 1, 'b', 3)", "s >= named_struct('w', 1, 'b', 3)",
+            "s = named_struct('w', 1, 'b', CAST(NULL AS INT))", "s IS NULL", "s IS NOT NULL"),
+          expected)
       }
     }
   }

@@ -600,6 +600,85 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("(a as b, b as c)", CreateStruct(Seq($"a" as "b", $"b" as "c")))
   }
 
+  test("row value comparisons compare field by field") {
+    def internal(name: String, fields: Expression*): Expression =
+      UnresolvedFunction(Seq(name), fields, isDistinct = false, isInternal = true)
+    def ordering(name: String, fields: Expression*): Expression = internal(name, fields: _*)
+    // Each pair of `=` and `<>` is compared once its fields are resolved.
+    def eq(l: Expression, r: Expression): Expression = internal("row_value_field_eq", l, r)
+    assertEqual("(a, b) = (x, y)", eq($"a", $"x") && eq($"b", $"y"))
+    assertEqual("(a, b) == (x, y)", eq($"a", $"x") && eq($"b", $"y"))
+    assertEqual("(a, b) <> (x, y)", !(eq($"a", $"x") && eq($"b", $"y")))
+    assertEqual("(a, b) != (x, y)", !(eq($"a", $"x") && eq($"b", $"y")))
+    assertEqual("(a, b, c) = (x, y, z)", eq($"a", $"x") && eq($"b", $"y") && eq($"c", $"z"))
+    assertEqual("(a, b) < (x, y)", ordering("row_value_lt", $"a", $"b", $"x", $"y"))
+    assertEqual("(a, b) <= (x, y)", ordering("row_value_le", $"a", $"b", $"x", $"y"))
+    assertEqual("(a, b) > (x, y)", ordering("row_value_gt", $"a", $"b", $"x", $"y"))
+    assertEqual("(a, b) >= (x, y)", ordering("row_value_ge", $"a", $"b", $"x", $"y"))
+    assertEqual("(a, b, c) < (x, y, z)",
+      ordering("row_value_lt", $"a", $"b", $"c", $"x", $"y", $"z"))
+    // Aliases and redundant parentheses do not hide a row value constructor.
+    assertEqual("(a AS p, b AS q) = (x, y)", eq($"a", $"x") && eq($"b", $"y"))
+    assertEqual("((a, b)) = (((x, y)))", eq($"a", $"x") && eq($"b", $"y"))
+    // The inner fields of a nested row value are compared as structs.
+    assertEqual("((a, b), c) = ((x, y), z)",
+      eq(CreateStruct(Seq($"a", $"b")), CreateStruct(Seq($"x", $"y"))) && eq($"c", $"z"))
+
+    // Null-safe equality, different degrees, star fields and STRUCT-typed values compare structs.
+    assertEqual("(a, b) <=> (x, y)",
+      CreateStruct(Seq($"a", $"b")) <=> CreateStruct(Seq($"x", $"y")))
+    assertEqual("(a, b) = (x, y, z)",
+      CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y", $"z")))
+    // A star field is expanded before the degrees are compared.
+    val starRow = CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))), $"c"))
+    def compareRows(symbol: String, left: Expression, right: Expression): Expression =
+      UnresolvedFunction(Seq("row_values_compare"), Seq(Literal(symbol), left, right),
+        isDistinct = false, isInternal = true)
+    assertEqual("(t.*, c) = (x, y)", compareRows("=", starRow, CreateStruct(Seq($"x", $"y"))))
+    assertEqual("(x, y) <> (t.*, c)", compareRows("<>", CreateStruct(Seq($"x", $"y")), starRow))
+    assertEqual("(t.*, c) < (x, y, z)",
+      compareRows("<", starRow, CreateStruct(Seq($"x", $"y", $"z"))))
+    assertEqual("(t.*, c) <=> (x, y)", starRow <=> CreateStruct(Seq($"x", $"y")))
+    assertEqual("s = (x, y)", $"s" === CreateStruct(Seq($"x", $"y")))
+    assertEqual("struct(a, b) < struct(x, y)",
+      CreateStruct(Seq($"a", $"b")) < CreateStruct(Seq($"x", $"y")))
+    assertEqual("(a, b) between (x, y) and (p, q)", UnresolvedFunction("between",
+      Seq(CreateStruct(Seq($"a", $"b")), CreateStruct(Seq($"x", $"y")),
+        CreateStruct(Seq($"p", $"q"))), isDistinct = false))
+    assertEqual("(a, b) in ((x, y))",
+      CreateStruct(Seq($"a", $"b")).in(CreateStruct(Seq($"x", $"y"))))
+
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
+      assertEqual("(a, b) = (x, y)",
+        CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y")))
+      assertEqual("(a, b) < (x, y)",
+        CreateStruct(Seq($"a", $"b")) < CreateStruct(Seq($"x", $"y")))
+      assertEqual("(t.*, c) = (x, y)", starRow === CreateStruct(Seq($"x", $"y")))
+    }
+  }
+
+  test("row value IS [NOT] NULL checks every field") {
+    assertEqual("(a, b) is null", $"a".isNull && $"b".isNull)
+    assertEqual("(a, b) is not null", $"a".isNotNull && $"b".isNotNull)
+    assertEqual("(a, b, c) is null", $"a".isNull && $"b".isNull && $"c".isNull)
+    assertEqual("((a, b)) is not null", $"a".isNotNull && $"b".isNotNull)
+    assertEqual("not ((a, b) is null)", !($"a".isNull && $"b".isNull))
+    assertEqual("((a, b), c) is null", CreateStruct(Seq($"a", $"b")).isNull && $"c".isNull)
+    assertEqual("s is null", $"s".isNull)
+    val starRow = CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))), $"c"))
+    assertEqual("(t.*, c) is not null", UnresolvedFunction(Seq("row_value_is_not_null"),
+      Seq(starRow), isDistinct = false, isInternal = true))
+    assertEqual("(t.*, c) is null", UnresolvedFunction(Seq("row_value_is_null"),
+      Seq(starRow), isDistinct = false, isInternal = true))
+    assertEqual("struct(a, b) is null", CreateStruct(Seq($"a", $"b")).isNull)
+
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
+      assertEqual("(t.*, c) is null", starRow.isNull)
+      assertEqual("(a, b) is null", CreateStruct(Seq($"a", $"b")).isNull)
+      assertEqual("(a, b) is not null", CreateStruct(Seq($"a", $"b")).isNotNull)
+    }
+  }
+
   test("scalar sub-query") {
     assertEqual(
       "(select max(val) from tbl) > current",

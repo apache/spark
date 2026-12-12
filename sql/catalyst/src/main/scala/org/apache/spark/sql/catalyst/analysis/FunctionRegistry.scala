@@ -1271,6 +1271,47 @@ object FunctionRegistry {
     registerInternalExpression[VectorDotProduct]("ml_vector_dot_product")
     registerInternalExpression[VectorPosExplode]("ml_vector_posexplode")
     registerInternalExpression[VectorToArray]("vector_to_array")
+    registerRowValueComparisons()
+  }
+
+  /**
+   * The parser compares row value constructors with these, e.g. `(a, b) < (x, y)` is
+   * `row_value_lt(a, b, x, y)`, `(a, b) = (x, y)` is
+   * `row_value_field_eq(a, x) AND row_value_field_eq(b, y)`, and `(t.*, c) = (x, y, z)` is
+   * `row_values_compare('=', (t.*, c), (x, y, z))` once the star is expanded.
+   */
+  private def registerRowValueComparisons(): Unit = {
+    def register(name: String, builder: Seq[Expression] => Expression): Unit = {
+      internal.registerFunction(
+        FunctionIdentifier(name),
+        new ExpressionInfo(classOf[RowValueComparison].getCanonicalName, name),
+        builder)
+    }
+    RowValueComparison.orderingFunctionNames.foreach { case (symbol, name) =>
+      register(name, fields => RowValueComparison.fromFunctionArguments(symbol, fields))
+    }
+    import RowValueComparison._
+    register(compareRowsFunctionName, {
+      case Seq(Literal(symbol, _: StringType), left, right)
+          if symbol != null && symbols.contains(symbol.toString) =>
+        compareRows(symbol.toString, left, right)
+      case arguments =>
+        throw QueryCompilationErrors.wrongNumArgsError(
+          compareRowsFunctionName, Seq(3), arguments.length)
+    })
+    register(fieldEqualityFunctionName, {
+      case Seq(left, right) => fieldEquality(left, right)
+      case arguments => throw QueryCompilationErrors.wrongNumArgsError(
+        fieldEqualityFunctionName, Seq(2), arguments.length)
+    })
+    Seq(isNullFunctionName -> true, isNotNullFunctionName -> false).foreach {
+      case (name, isNull) =>
+        register(name, {
+          case Seq(row) => nullTest(isNull, row)
+          case arguments => throw QueryCompilationErrors.wrongNumArgsError(
+            name, Seq(1), arguments.length)
+        })
+    }
   }
 
   registerInternalExpressions()
