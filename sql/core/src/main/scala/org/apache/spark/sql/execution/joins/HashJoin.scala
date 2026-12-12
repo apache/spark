@@ -141,15 +141,26 @@ trait HashJoin extends JoinCodegenSupport {
   protected def streamSideKeyGenerator(): UnsafeProjection =
     UnsafeProjection.create(streamedBoundKeys)
 
-  @transient protected[this] lazy val boundCondition = if (condition.isDefined) {
-    if ((joinType == FullOuter || joinType == LeftOuter) && buildSide == BuildLeft) {
-      // Put join left side before right side.
-      Predicate.create(condition.get, buildPlan.output ++ streamedPlan.output).eval _
+  protected[this] def newBoundCondition(partitionIndex: Int): InternalRow => Boolean = {
+    if (condition.isDefined) {
+      if ((joinType == FullOuter || joinType == LeftOuter) && buildSide == BuildLeft) {
+        // Put join left side before right side.
+        initializePredicate(condition.get, buildPlan.output ++ streamedPlan.output, partitionIndex)
+      } else {
+        initializePredicate(condition.get, streamedPlan.output ++ buildPlan.output, partitionIndex)
+      }
     } else {
-      Predicate.create(condition.get, streamedPlan.output ++ buildPlan.output).eval _
+      (r: InternalRow) => true
     }
-  } else {
-    (r: InternalRow) => true
+  }
+
+  private def initializePredicate(
+      cond: Expression,
+      input: Seq[Attribute],
+      partitionIndex: Int): InternalRow => Boolean = {
+    val predicate = Predicate.create(cond, input)
+    predicate.initialize(partitionIndex)
+    predicate.eval _
   }
 
   /**
@@ -163,13 +174,14 @@ trait HashJoin extends JoinCodegenSupport {
       condition, joinType, streamedPlan, conf.splitStreamedSideJoinCondition)
   }
 
-  @transient protected[this] lazy val boundStreamedOnlyCondition = streamedOnlyCondition.map {
-    Predicate.create(_, streamedPlan.output).eval _
-  }.getOrElse((_: InternalRow) => true)
+  protected[this] def newBoundStreamedOnlyCondition(partitionIndex: Int): InternalRow => Boolean =
+    streamedOnlyCondition.map(initializePredicate(_, streamedPlan.output, partitionIndex))
+      .getOrElse((_: InternalRow) => true)
 
-  @transient protected[this] lazy val boundRestCondition = restCondition.map {
-    Predicate.create(_, streamedPlan.output ++ buildPlan.output).eval _
-  }.getOrElse((_: InternalRow) => true)
+  protected[this] def newBoundRestCondition(partitionIndex: Int): InternalRow => Boolean =
+    restCondition.map(
+      initializePredicate(_, streamedPlan.output ++ buildPlan.output, partitionIndex))
+      .getOrElse((_: InternalRow) => true)
 
   protected def createResultProjection(): (InternalRow) => InternalRow = joinType match {
     case LeftExistence(_) =>
@@ -183,9 +195,11 @@ trait HashJoin extends JoinCodegenSupport {
 
   private def innerJoin(
       streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation): Iterator[InternalRow] = {
+      hashedRelation: HashedRelation,
+      partitionIndex: Int): Iterator[InternalRow] = {
     val joinRow = new JoinedRow
     val joinKeys = streamSideKeyGenerator()
+    val boundCondition = newBoundCondition(partitionIndex)
 
     if (hashedRelation == EmptyHashedRelation) {
       Iterator.empty
@@ -215,10 +229,13 @@ trait HashJoin extends JoinCodegenSupport {
   private def outerJoin(
       streamedIter: Iterator[InternalRow],
       hashedRelation: HashedRelation,
+      partitionIndex: Int,
       singleJoin: Boolean = false): Iterator[InternalRow] = {
     val joinedRow = new JoinedRow()
     val keyGenerator = streamSideKeyGenerator()
     val nullRow = new GenericInternalRow(buildPlan.output.length)
+    val boundStreamedOnlyCondition = newBoundStreamedOnlyCondition(partitionIndex)
+    val boundRestCondition = newBoundRestCondition(partitionIndex)
 
     if (hashedRelation.keyIsUnique) {
       streamedIter.map { currentRow =>
@@ -274,9 +291,11 @@ trait HashJoin extends JoinCodegenSupport {
 
   private def semiJoin(
       streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation): Iterator[InternalRow] = {
+      hashedRelation: HashedRelation,
+      partitionIndex: Int): Iterator[InternalRow] = {
     val joinKeys = streamSideKeyGenerator()
     val joinedRow = new JoinedRow
+    val boundCondition = newBoundCondition(partitionIndex)
 
     if (hashedRelation == EmptyHashedRelation) {
       Iterator.empty
@@ -300,10 +319,13 @@ trait HashJoin extends JoinCodegenSupport {
 
   private def existenceJoin(
       streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation): Iterator[InternalRow] = {
+      hashedRelation: HashedRelation,
+      partitionIndex: Int): Iterator[InternalRow] = {
     val joinKeys = streamSideKeyGenerator()
     val result = new GenericInternalRow(Array[Any](null))
     val joinedRow = new JoinedRow
+    val boundStreamedOnlyCondition = newBoundStreamedOnlyCondition(partitionIndex)
+    val boundRestCondition = newBoundRestCondition(partitionIndex)
 
     if (hashedRelation.keyIsUnique) {
       streamIter.map { current =>
@@ -333,7 +355,8 @@ trait HashJoin extends JoinCodegenSupport {
 
   private def antiJoin(
       streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation): Iterator[InternalRow] = {
+      hashedRelation: HashedRelation,
+      partitionIndex: Int): Iterator[InternalRow] = {
     // If the right side is empty, AntiJoin simply returns the left side.
     if (hashedRelation == EmptyHashedRelation) {
       return streamIter
@@ -341,6 +364,8 @@ trait HashJoin extends JoinCodegenSupport {
 
     val joinKeys = streamSideKeyGenerator()
     val joinedRow = new JoinedRow
+    val boundStreamedOnlyCondition = newBoundStreamedOnlyCondition(partitionIndex)
+    val boundRestCondition = newBoundRestCondition(partitionIndex)
 
     if (hashedRelation.keyIsUnique) {
       streamIter.filter { current =>
@@ -368,21 +393,22 @@ trait HashJoin extends JoinCodegenSupport {
   protected def join(
       streamedIter: Iterator[InternalRow],
       hashed: HashedRelation,
-      numOutputRows: SQLMetric): Iterator[InternalRow] = {
+      numOutputRows: SQLMetric,
+      partitionIndex: Int): Iterator[InternalRow] = {
 
     val joinedIter = joinType match {
       case _: InnerLike =>
-        innerJoin(streamedIter, hashed)
+        innerJoin(streamedIter, hashed, partitionIndex)
       case LeftOuter | RightOuter =>
-        outerJoin(streamedIter, hashed)
+        outerJoin(streamedIter, hashed, partitionIndex)
       case LeftSingle =>
-        outerJoin(streamedIter, hashed, singleJoin = true)
+        outerJoin(streamedIter, hashed, partitionIndex, singleJoin = true)
       case LeftSemi =>
-        semiJoin(streamedIter, hashed)
+        semiJoin(streamedIter, hashed, partitionIndex)
       case LeftAnti =>
-        antiJoin(streamedIter, hashed)
+        antiJoin(streamedIter, hashed, partitionIndex)
       case _: ExistenceJoin =>
-        existenceJoin(streamedIter, hashed)
+        existenceJoin(streamedIter, hashed, partitionIndex)
       case x =>
         throw new IllegalArgumentException(
           s"HashJoin should not take $x as the JoinType")
