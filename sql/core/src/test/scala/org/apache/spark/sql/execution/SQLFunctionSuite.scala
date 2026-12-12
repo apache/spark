@@ -1274,4 +1274,34 @@ class SQLFunctionSuite extends SharedSparkSession {
       }
     }
   }
+
+  test("SPARK-60323: a colon path in a SQL function body follows the caller's Variant path mode") {
+    // The body is parsed without the caller's session settings, so the Variant path mode that a
+    // colon path records at parse time must come from the caller, as it does for `variant_get`.
+    withUserDefinedFunction("colon_fn" -> false, "legacy_colon_fn" -> false) {
+      val flag = SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key
+      sql("""CREATE FUNCTION colon_fn(v VARIANT) RETURNS INT RETURN v:['a\nb']::int""")
+      withSQLConf(flag -> "true") {
+        sql("""CREATE FUNCTION legacy_colon_fn(v VARIANT) RETURNS INT RETURN v:['a\nb']::int""")
+      }
+      val input = """parse_json(r'{"a\nb":1,"a\\nb":2}')"""
+      // Without an explicit setting of the caller, each function keeps the mode it was created
+      // with.
+      checkAnswer(sql(s"SELECT colon_fn($input)"), Row(1))
+      checkAnswer(sql(s"SELECT legacy_colon_fn($input)"), Row(2))
+      withSQLConf(flag -> "true") {
+        checkAnswer(sql(s"SELECT colon_fn($input)"), Row(2))
+        checkAnswer(sql(s"SELECT legacy_colon_fn($input)"), Row(2))
+      }
+      withSQLConf(flag -> "false") {
+        checkAnswer(sql(s"SELECT colon_fn($input)"), Row(1))
+        checkAnswer(sql(s"SELECT legacy_colon_fn($input)"), Row(1))
+      }
+      withSQLConf(flag -> "true",
+          SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION.key -> "false") {
+        checkAnswer(sql(s"SELECT colon_fn($input)"), Row(1))
+        checkAnswer(sql(s"SELECT legacy_colon_fn($input)"), Row(2))
+      }
+    }
+  }
 }
