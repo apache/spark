@@ -29,7 +29,8 @@ import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.config.{EXECUTOR_ID, STREAMING_SHUFFLE_CHECKSUM_ENABLED, STREAMING_SHUFFLE_READER_MAX_MEMORY}
 import org.apache.spark.memory.{MemoryConsumer, MemoryMode}
 import org.apache.spark.network.TransportContext
-import org.apache.spark.network.client.{TransportClient, TransportClientFactory}
+import org.apache.spark.network.client.{TransportClient, TransportClientBootstrap, TransportClientFactory}
+import org.apache.spark.network.crypto.AuthClientBootstrap
 import org.apache.spark.network.netty.SparkTransportConf
 import org.apache.spark.network.shuffle.streaming.{DataMessage, ShuffleChecksum, StreamingShuffleMessage, TerminationControlMessage}
 import org.apache.spark.shuffle.{ShuffleHandle, ShuffleReader}
@@ -100,11 +101,21 @@ class StreamingShuffleReader[K, C](
     if (SparkContext.isDriver(id)) "driver" else "executor"
   }
 
+  private val securityManager = SparkEnv.get.securityManager
+
   private val clientConf = SparkTransportConf.fromSparkConf(
     conf,
     s"streaming-shuffle-reader-${streamingShuffleHandle.shuffleId}-${context.partitionId()}",
     1, // a client should only need to use 1 thread
-    role)
+    role,
+    Some(securityManager.getRpcSSLOptions()))
+
+  private val clientBootstraps: Seq[TransportClientBootstrap] =
+    if (securityManager.isAuthenticationEnabled()) {
+      Seq(new AuthClientBootstrap(clientConf, securityManager.getSaslUser(), securityManager))
+    } else {
+      Nil
+    }
 
   private[spark] val taskDiscoveryExecutor =
     ThreadUtils.newDaemonSingleThreadExecutor(
@@ -421,9 +432,11 @@ class StreamingShuffleReader[K, C](
       new TransportContext(clientConf, handler)
     clientContexts.add(clientContext)
 
-    val factory = clientContext.createClientFactory()
+    val factory = clientContext.createClientFactory(clientBootstraps.asJava)
     clientFactories.add(factory)
-    factory.createClient(remoteHost, remotePort)
+    val client = factory.createClient(remoteHost, remotePort)
+    handler.register(client)
+    client
   }
 
   private def checkTaskFailure(): Unit = {

@@ -314,11 +314,12 @@ class StreamingShuffleReaderSuite
         Promise[T]().future
       }
     }
-    // The reader takes only its conf and tracker from SparkEnv, so a mock with those two stands
-    // in for an executor's SparkEnv. The shuffle dependency is a mock because the reader does not
-    // use it until it reads.
+    // The reader takes only its conf, security manager and tracker from SparkEnv, so a mock with
+    // those three stands in for an executor's SparkEnv. The shuffle dependency is a mock because
+    // the reader does not use it until it reads.
     val env = mock[SparkEnv]
     when(env.conf).thenReturn(conf)
+    when(env.securityManager).thenReturn(new SecurityManager(conf))
     when(env.streamingShuffleOutputTracker).thenReturn(Some(tracker))
     val handle = new StreamingShuffleHandle(0, mock[ShuffleDependency[Int, Int, Int]])
     val context = createTaskContext(conf, 0)
