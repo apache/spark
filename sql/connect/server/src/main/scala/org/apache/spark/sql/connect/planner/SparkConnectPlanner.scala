@@ -45,7 +45,7 @@ import org.apache.spark.resource.{ExecutorResourceRequest, ResourceProfile, Task
 import org.apache.spark.sql.{AnalysisException, Column, Encoders, ForeachWriter, Row}
 import org.apache.spark.sql.catalyst.{expressions, AliasIdentifier, FunctionIdentifier, InternalRow, QueryPlanningTracker}
 import org.apache.spark.sql.catalyst.analysis.{ChangelogContextUtils, FunctionRegistry, GlobalTempView, LocalTempView, MultiAlias, NamedStreamingRelation, RelationChanges, UnresolvedAlias, UnresolvedAttribute, UnresolvedDataFrameStar, UnresolvedDeduplicate, UnresolvedDeserializer, UnresolvedExtractValue, UnresolvedFunction, UnresolvedOrdinal, UnresolvedPlanId, UnresolvedRegex, UnresolvedRelation, UnresolvedStar, UnresolvedStarWithColumns, UnresolvedStarWithColumnsRenames, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTranspose}
-import org.apache.spark.sql.catalyst.analysis.UnresolvedExecuteImmediate
+import org.apache.spark.sql.catalyst.analysis.{CallAnalysis, UnresolvedExecuteImmediate}
 import org.apache.spark.sql.catalyst.encoders.{encoderFor, AgnosticEncoder, ExpressionEncoder, RowEncoder}
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{ProductEncoder, RowEncoder => AgnosticRowEncoder, StringEncoder, UnboundRowEncoder}
 import org.apache.spark.sql.catalyst.expressions._
@@ -69,7 +69,7 @@ import org.apache.spark.sql.connect.plugin.SparkConnectPluginRegistry
 import org.apache.spark.sql.connect.service.{ExecuteHolder, SessionHolder, SparkConnectService}
 import org.apache.spark.sql.connect.utils.{MetricGenerator, PipelineAnalysisContextUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.execution.{CommandExecutionMode, QueryExecution}
 import org.apache.spark.sql.execution.aggregate.{ScalaAggregator, TypedAggregateExpression}
 import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.execution.command.{CreateViewCommand, ExternalCommandExecutor}
@@ -249,8 +249,9 @@ class SparkConnectPlanner(
       }
       plan
     }
-    // A cached plan may have executed SQL or may not have staged its CALLs.
-    val plan = if (deferSqlWithRefs || (stageSqlCalls && containsSqlCall(rel))) {
+    // A cached plan containing a CALL may have already executed or may not have been staged.
+    val plan = if ((deferSqlWithRefs && containsDeferredSql(rel)) ||
+        (stageSqlCalls && containsSqlCall(rel))) {
       transform(rel)
     } else {
       sessionHolder.usePlanCache(rel, cachePlan)(transform)
@@ -277,6 +278,8 @@ class SparkConnectPlanner(
    */
   private var deferSqlWithRefs = false
   private var stageSqlCalls = false
+  private val sqlCallCache = new java.util.IdentityHashMap[Message, java.lang.Boolean]()
+  private val deferredSqlCache = new java.util.IdentityHashMap[Message, java.lang.Boolean]()
 
   /**
    * For pipeline flows, bind SQL references as CTEs so flow analysis can discover their inputs.
@@ -288,6 +291,7 @@ class SparkConnectPlanner(
       transformRelation(rel, cachePlan = false)
     } finally {
       deferSqlWithRefs = previous
+      if (!previous) deferredSqlCache.clear()
     }
   }
 
@@ -299,6 +303,7 @@ class SparkConnectPlanner(
       transformRelation(rel, cachePlan = true)
     } finally {
       stageSqlCalls = previous
+      if (!previous) sqlCallCache.clear()
     }
   }
 
@@ -453,16 +458,56 @@ class SparkConnectPlanner(
     }
   }
 
-  private def containsSqlCall(value: Any): Boolean = value match {
-    case sql: proto.SQL => isSqlCall(sql)
-    case message: Message => message.getAllFields.values().asScala.exists(containsSqlCall)
-    case values: java.util.Collection[_] => values.asScala.exists(containsSqlCall)
-    case values: java.util.Map[_, _] => values.values().asScala.exists(containsSqlCall)
+  private def containsMessage(
+      value: Any,
+      cache: java.util.IdentityHashMap[Message, java.lang.Boolean])(
+      matches: Message => Boolean): Boolean = value match {
+    case message: Message =>
+      val cached = cache.get(message)
+      if (cached != null) {
+        cached.booleanValue()
+      } else {
+        val result = matches(message) || message.getAllFields.values().asScala.exists { child =>
+          containsMessage(child, cache)(matches)
+        }
+        cache.put(message, result)
+        result
+      }
+    case values: java.util.Collection[_] =>
+      values.asScala.exists(containsMessage(_, cache)(matches))
+    case values: java.util.Map[_, _] =>
+      values.values().asScala.exists(containsMessage(_, cache)(matches))
+    case _ => false
+  }
+
+  private def isPotentialSqlCall(sql: proto.SQL): Boolean = parser.parsePlan(sql.getQuery) match {
+    case _: logical.Call | _: UnresolvedExecuteImmediate => true
+    case _ => false
+  }
+
+  private def containsSqlCall(value: Any): Boolean = containsMessage(value, sqlCallCache) {
+    case sql: proto.SQL => isPotentialSqlCall(sql)
+    case _ => false
+  }
+
+  private def containsDeferredSql(value: Any): Boolean = containsMessage(value, deferredSqlCache) {
+    case sql: proto.SQL => isPotentialSqlCall(sql)
     case _ => false
   }
 
   private def isSqlCall(sql: proto.SQL): Boolean = parser.parsePlan(sql.getQuery) match {
-    case _: logical.Call | _: UnresolvedExecuteImmediate => true
+    case _: logical.Call => true
+    case _: UnresolvedExecuteImmediate =>
+      // Dynamic SQL cannot see CTEs attached to its outer plan. If analysis needs those
+      // references, use the normal path, which installs them as temporary views.
+      try {
+        CallAnalysis.withoutExecution {
+          session.sessionState.executePlan(transformSql(sql), CommandExecutionMode.SKIP)
+            .analyzed.isInstanceOf[logical.Call]
+        }
+      } catch {
+        case _: AnalysisException => false
+      }
     case _ => false
   }
 

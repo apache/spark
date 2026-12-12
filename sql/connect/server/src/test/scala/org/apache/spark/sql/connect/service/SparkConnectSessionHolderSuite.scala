@@ -746,6 +746,22 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       "pipeline execution was not removed")
   }
 
+  test("Deferred SQL transformation still caches data source reads") {
+    withSQLConf(
+        Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "true",
+        Connect.CONNECT_ALWAYS_CACHE_DATA_SOURCE_READS_ENABLED.key -> "true") {
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      val planner = new SparkConnectPlanner(sessionHolder)
+      val dataSourceRead = proto.Relation.newBuilder()
+        .setRead(proto.Read.newBuilder().setDataSource(
+          proto.Read.DataSource.newBuilder().setSchema("col int")))
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(Random.nextLong()))
+        .build()
+      planner.transformRelationWithoutSqlExecution(dataSourceRead)
+      assertPlanCache(sessionHolder, Some(Set(dataSourceRead)))
+    }
+  }
+
   gridTest("Actively cache data source reads")(Seq(true, false)) { enabled =>
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     val planner = new SparkConnectPlanner(sessionHolder)

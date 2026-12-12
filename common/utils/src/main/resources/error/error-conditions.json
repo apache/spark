@@ -10322,7 +10322,7 @@
       },
       "PERSIST_UNEXECUTED_CALL" : {
         "message" : [
-          "Cannot persist an unexecuted CALL. Run it with spark.sql and persist its result."
+          "Cannot persist an unexecuted CALL. Execute the CALL first, then persist the returned DataFrame."
         ]
       },
       "PIPE_OPERATOR_AGGREGATE_UNSUPPORTED_CASE" : {

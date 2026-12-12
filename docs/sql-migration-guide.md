@@ -23,12 +23,14 @@ license: |
 
 ## Upgrading from Spark SQL 4.5 to 5.0
 
-- Since Spark 5.0, `EXPLAIN CALL` and `EXPLAIN EXECUTE IMMEDIATE` of a `CALL` no longer invoke the
-  procedure. Invalid `CALL` arguments are rejected before the procedure runs. In classic mode,
-  `spark.sql("CALL ...")` still runs the procedure immediately. `EXECUTE IMMEDIATE ... INTO` with a
-  `CALL` payload still runs it during analysis to resolve the assignment. In Spark Connect,
-  persisting an unexecuted SQL relation of a `CALL` now fails with
-  `UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL`; run the `CALL` first and persist its result.
+- Since Spark 5.0, a `CALL` runs in the execution phase as its own SQL execution, rather than
+  during analysis. `queryExecution.analyzed` is a `Call`, and invalid arguments are rejected before
+  the procedure runs. In classic mode, `spark.sql("CALL ...")` still runs the procedure immediately.
+  `EXECUTE IMMEDIATE ... INTO` with a `CALL` payload is the exception: it runs the `CALL` during
+  analysis to resolve the assignment. In Spark Connect, persisting an unexecuted SQL relation of a
+  `CALL` fails with `UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL`; execute the `CALL` first, then
+  persist the returned DataFrame. This error also rejects `EXECUTE IMMEDIATE` if its text depends on
+  a session variable or cannot be determined as a non-null foldable string.
 
 - Since Spark 5.0, the Spark Thrift Server refuses to start when `hive.server2.enable.doAs` is `true` and `hive.server2.authentication` verifies user identities (any recognized type other than `NONE`/`NOSASL`). It impersonates the connecting user for Hive metastore calls and driver-side file system access, but executor-side data access still runs as the server's own service identity, so storage-level permissions are checked against the service principal rather than the connecting user (SPARK-5159). Spark 4.4 and 4.5 log a warning for the same configuration. To restore the previous behavior, set `spark.sql.hive.thriftServer.allowIneffectiveDoAs` to `true`. Setting `hive.server2.enable.doAs` to `false` also starts the server, but note that it stops impersonating metastore calls as well, so it is not a no-op.
 - Since Spark 5.0, Spark requires Java 21 or later. Users who ran Spark 4.x on Java 17 can see two differences that come from Java. The datetime pattern letter `F` is the aligned week of month instead of the aligned day of week in month (JDK-8282081). For example, `date_format(date '2019-12-31', 'F')` returns `5` instead of `3`. Converting a `FLOAT` or `DOUBLE` value to a string gives the shortest decimal that represents the value (JDK-4511638). For example, `CAST(CAST(4567890123456789 AS FLOAT) AS STRING)` returns `4.56789E15` instead of `4.5678899E15`. A cast from `FLOAT` or `DOUBLE` to `DECIMAL` goes through this string, so its result can change as well. For example, `CAST(1.0751133388005187E17D AS DECIMAL(38, 0))` returns `107511333880051870` instead of `107511333880051872`.
