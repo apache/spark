@@ -816,6 +816,13 @@ class MicroBatchExecution(
           execCtx.isCurrentBatchConstructed = constructNextBatch(execCtx, noDataBatchesEnabled)
         }
 
+        // Tell listeners that this trigger is going to execute a batch. This is posted only for
+        // triggers that execute a batch, so it pairs with the progress event that
+        // `finishTrigger` posts for the same batch id.
+        if (execCtx.isCurrentBatchConstructed) {
+          execCtx.reportTriggerStart(execCtx.batchId)
+        }
+
         // Record the trigger offset range for progress reporting *before* processing the batch
         execCtx.recordTriggerOffsets(
           from = execCtx.startOffsets,

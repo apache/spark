@@ -26,6 +26,7 @@ from pyspark.sql.streaming.listener import (
     QueryProgressEvent,
     QueryStartedEvent,
     QueryTerminatedEvent,
+    QueryTriggerStartEvent,
     SinkProgress,
     SourceProgress,
     StateOperatorProgress,
@@ -46,6 +47,19 @@ class StreamingListenerTestsMixin:
         except ValueError:
             self.fail("'%s' is not in ISO 8601 format.")
         self.assertTrue(isinstance(event.jobTags, set))
+
+    def check_trigger_start_event(self, event):
+        """Check QueryTriggerStartEvent"""
+        self.assertTrue(isinstance(event, QueryTriggerStartEvent))
+        self.assertTrue(isinstance(event.id, uuid.UUID))
+        self.assertTrue(isinstance(event.runId, uuid.UUID))
+        self.assertTrue(event.name is None or event.name.startswith("test"))
+        self.assertTrue(isinstance(event.batchId, int))
+        self.assertTrue(event.batchId >= 0)
+        try:
+            datetime.strptime(event.timestamp, "%Y-%m-%dT%H:%M:%S.%fZ")
+        except ValueError:
+            self.fail("'%s' is not in ISO 8601 format.")
 
     def check_progress_event(self, event, is_stateful):
         """Check QueryProgressEvent"""
@@ -217,6 +231,9 @@ class StreamingListenerTestsMixin:
             def onQueryTerminated(self, event):
                 pass
 
+            def onQueryTriggerStart(self, event):
+                pass
+
         try:
             error_listener = MyErrorListener()
             self.spark.streams.addListener(error_listener)
@@ -293,6 +310,13 @@ class StreamingListenerTests(StreamingListenerTestsMixin, ReusedSQLTestCase):
         )
         self.assertEqual(
             get_number_of_public_methods(
+                "org.apache.spark.sql.streaming.StreamingQueryListener$QueryTriggerStartEvent"
+            ),
+            16,
+            msg,
+        )
+        self.assertEqual(
+            get_number_of_public_methods(
                 "org.apache.spark.sql.streaming.StreamingQueryListener$QueryProgressEvent"
             ),
             12,
@@ -331,6 +355,7 @@ class StreamingListenerTests(StreamingListenerTestsMixin, ReusedSQLTestCase):
         start_event = None
         progress_event = None
         terminated_event = None
+        trigger_start_events = []
 
         # V1: Initial interface of StreamingQueryListener containing methods `onQueryStarted`,
         # `onQueryProgress`, `onQueryTerminated`. It is prior to Spark 3.5.
@@ -364,6 +389,11 @@ class StreamingListenerTests(StreamingListenerTestsMixin, ReusedSQLTestCase):
                 nonlocal terminated_event
                 terminated_event = event
 
+        # V3: The interface after the method `onQueryTriggerStart` is added. It is Spark 4.5+.
+        class TestListenerV3(TestListenerV2):
+            def onQueryTriggerStart(self, event):
+                trigger_start_events.append(event)
+
         def verify(test_listener):
             nonlocal start_event
             nonlocal progress_event
@@ -372,6 +402,7 @@ class StreamingListenerTests(StreamingListenerTestsMixin, ReusedSQLTestCase):
             start_event = None
             progress_event = None
             terminated_event = None
+            trigger_start_events.clear()
 
             try:
                 self.spark.streams.addListener(test_listener)
@@ -403,6 +434,15 @@ class StreamingListenerTests(StreamingListenerTestsMixin, ReusedSQLTestCase):
                 self.assertIn("listener-job-tag", start_event.jobTags)
                 self.check_progress_event(progress_event, True)
                 self.check_terminated_event(terminated_event)
+                if isinstance(test_listener, TestListenerV3):
+                    # Every executed batch posts the event before its progress event, so the
+                    # batch of the last progress event must have been announced.
+                    for event in trigger_start_events:
+                        self.check_trigger_start_event(event)
+                    self.assertIn(
+                        progress_event.progress.batchId,
+                        [event.batchId for event in trigger_start_events],
+                    )
 
                 # Check query terminated with exception
                 from pyspark.sql.functions import col, udf
@@ -430,6 +470,9 @@ class StreamingListenerTests(StreamingListenerTestsMixin, ReusedSQLTestCase):
 
         verify(TestListenerV1())
         verify(TestListenerV2())
+        # QueryTriggerStartEvent is opt-in, and the value is read when the query starts.
+        with self.sql_conf({"spark.sql.streaming.triggerStartEvent.enabled": "true"}):
+            verify(TestListenerV3())
 
     def test_remove_listener(self):
         # SPARK-38804: Test StreamingQueryManager.removeListener
@@ -459,6 +502,11 @@ class StreamingListenerTests(StreamingListenerTestsMixin, ReusedSQLTestCase):
             def onQueryTerminated(self, event):
                 pass
 
+        # V3: The interface after the method `onQueryTriggerStart` is added. It is Spark 4.5+.
+        class TestListenerV3(TestListenerV2):
+            def onQueryTriggerStart(self, event):
+                pass
+
         def verify(test_listener):
             num_listeners = len(self.spark.streams._jsqm.listListeners())
             self.spark.streams.addListener(test_listener)
@@ -468,6 +516,7 @@ class StreamingListenerTests(StreamingListenerTestsMixin, ReusedSQLTestCase):
 
         verify(TestListenerV1())
         verify(TestListenerV2())
+        verify(TestListenerV3())
 
     def test_query_started_event_fromJson(self):
         start_event_old = """
@@ -502,6 +551,28 @@ class StreamingListenerTests(StreamingListenerTestsMixin, ReusedSQLTestCase):
         self.assertIsNone(start_event_new.name)
         self.assertEqual(start_event_new.timestamp, "2023-06-09T18:13:29.741Z")
         self.assertEqual(start_event_new.jobTags, set(["jobTag1", "jobTag2"]))
+
+    def test_query_trigger_start_event_fromJson(self):
+        trigger_start_json = """
+            {
+                "id" : "78923ec2-8f4d-4266-876e-1f50cf3c283b",
+                "runId" : "55a95d45-e932-4e08-9caa-0a8ecd9391e8",
+                "name" : null,
+                "batchId" : 7,
+                "timestamp" : "2023-06-09T18:13:29.741Z"
+            }
+        """
+        trigger_start_event = QueryTriggerStartEvent.fromJson(json.loads(trigger_start_json))
+        self.check_trigger_start_event(trigger_start_event)
+        self.assertEqual(
+            trigger_start_event.id, uuid.UUID("78923ec2-8f4d-4266-876e-1f50cf3c283b")
+        )
+        self.assertEqual(
+            trigger_start_event.runId, uuid.UUID("55a95d45-e932-4e08-9caa-0a8ecd9391e8")
+        )
+        self.assertIsNone(trigger_start_event.name)
+        self.assertEqual(trigger_start_event.batchId, 7)
+        self.assertEqual(trigger_start_event.timestamp, "2023-06-09T18:13:29.741Z")
 
     def test_query_terminated_event_fromJson(self):
         terminated_json = """

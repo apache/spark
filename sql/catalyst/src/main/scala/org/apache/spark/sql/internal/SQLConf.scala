@@ -5830,6 +5830,19 @@ object SQLConf {
       .timeConf(TimeUnit.MILLISECONDS)
       .createWithDefault(10000L)
 
+  val STREAMING_TRIGGER_START_EVENT_ENABLED =
+    buildConf("spark.sql.streaming.triggerStartEvent.enabled")
+      .doc("When true, a streaming query posts a QueryTriggerStartEvent to its " +
+        "StreamingQueryListeners every time a trigger is about to execute a micro-batch, before " +
+        "the QueryProgressEvent of that batch. It is false by default because Spark Connect " +
+        "clients older than Spark 4.5 do not know the event; the Python client of those " +
+        "versions removes its listeners when it receives one. The value is read when the " +
+        "query starts.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val STREAMING_NO_DATA_MICRO_BATCHES_ENABLED =
     buildConf("spark.sql.streaming.noDataMicroBatches.enabled")
       .doc(
@@ -11031,6 +11044,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def streamingNoDataProgressEventInterval: Long =
     getConf(STREAMING_NO_DATA_PROGRESS_EVENT_INTERVAL)
+
+  def streamingTriggerStartEventEnabled: Boolean =
+    getConf(STREAMING_TRIGGER_START_EVENT_ENABLED)
 
   def streamingNoDataMicroBatchesEnabled: Boolean =
     getConf(STREAMING_NO_DATA_MICRO_BATCHES_ENABLED)

@@ -51,6 +51,10 @@ class StreamingQueryListener(ABC):
     ...        # Do something with event.
     ...        pass
     ...
+    ...    def onQueryTriggerStart(self, event: QueryTriggerStartEvent) -> None:
+    ...        # Do something with event.
+    ...        pass
+    ...
     ...    def onQueryProgress(self, event: QueryProgressEvent) -> None:
     ...        # Do something with event.
     ...        pass
@@ -98,6 +102,30 @@ class StreamingQueryListener(ABC):
         that is, `onQueryStart` will be called on all listeners before `DataStreamWriter.start()`
         returns the corresponding :class:`~pyspark.sql.streaming.StreamingQuery`.
         Please don't block this method as it will block your query.
+        """
+        pass
+
+    # NOTE: Do not mark this as abstract method, since we released this abstract class without
+    # this method in prior version and marking this as abstract method would break existing
+    # implementations.
+    def onQueryTriggerStart(self, event: "QueryTriggerStartEvent") -> None:
+        """
+        Called when a trigger has found work to do and is about to execute a micro-batch.
+        The event is only posted for queries started with
+        `spark.sql.streaming.triggerStartEvent.enabled` set to true.
+
+        .. versionadded:: 4.5.0
+
+        Notes
+        -----
+        Exactly one `QueryTriggerStartEvent` is posted for every micro-batch that gets
+        executed, and it is posted before the `QueryProgressEvent` of the same batch. The two
+        events can be correlated with `batchId`. Triggers that do not execute a batch (e.g.
+        there is no new data) do not post this event; see `onQueryIdle` for those.
+
+        This method is asynchronous, so the batch may already be running, or even have
+        completed, by the time the event is handled. It reports that a batch has started; it
+        cannot be used to hold a batch back.
         """
         pass
 
@@ -165,6 +193,9 @@ class JStreamingQueryListener:
 
     def onQueryTerminated(self, jevent: "JavaObject") -> None:
         self.pylistener.onQueryTerminated(QueryTerminatedEvent.fromJObject(jevent))
+
+    def onQueryTriggerStart(self, jevent: "JavaObject") -> None:
+        self.pylistener.onQueryTriggerStart(QueryTriggerStartEvent.fromJObject(jevent))
 
     class Java:
         implements = ["org.apache.spark.sql.streaming.PythonStreamingQueryListener"]
@@ -421,6 +452,93 @@ class QueryTerminatedEvent:
         .. versionadded:: 3.5.0
         """
         return self._errorClassOnException
+
+
+class QueryTriggerStartEvent:
+    """
+    Event representing that a trigger of a query is about to execute a micro-batch.
+
+    .. versionadded:: 4.5.0
+
+    Notes
+    -----
+    This API is evolving.
+    """
+
+    def __init__(
+        self,
+        id: uuid.UUID,
+        runId: uuid.UUID,
+        name: Optional[str],
+        batchId: int,
+        timestamp: str,
+    ) -> None:
+        self._id: uuid.UUID = id
+        self._runId: uuid.UUID = runId
+        self._name: Optional[str] = name
+        self._batchId: int = batchId
+        self._timestamp: str = timestamp
+
+    @classmethod
+    def fromJObject(cls, jevent: "JavaObject") -> "QueryTriggerStartEvent":
+        return cls(
+            id=uuid.UUID(jevent.id().toString()),
+            runId=uuid.UUID(jevent.runId().toString()),
+            name=jevent.name(),
+            batchId=jevent.batchId(),
+            timestamp=jevent.timestamp(),
+        )
+
+    @classmethod
+    def fromJson(cls, j: Dict[str, Any]) -> "QueryTriggerStartEvent":
+        return cls(
+            id=uuid.UUID(j["id"]),
+            runId=uuid.UUID(j["runId"]),
+            name=j["name"],
+            batchId=j["batchId"],
+            timestamp=j["timestamp"],
+        )
+
+    @property
+    def id(self) -> uuid.UUID:
+        """
+        A unique query id that persists across restarts. See
+        py:meth:`~pyspark.sql.streaming.StreamingQuery.id`.
+        """
+        return self._id
+
+    @property
+    def runId(self) -> uuid.UUID:
+        """
+        A query id that is unique for every start/restart. See
+        py:meth:`~pyspark.sql.streaming.StreamingQuery.runId`.
+        """
+        return self._runId
+
+    @property
+    def name(self) -> Optional[str]:
+        """
+        User-specified name of the query, `None` if not specified.
+        """
+        return self._name
+
+    @property
+    def batchId(self) -> int:
+        """
+        The id of the micro-batch that is about to be executed. It matches
+        :attr:`StreamingQueryProgress.batchId` in the `QueryProgressEvent` posted when the
+        batch completes.
+        """
+        return self._batchId
+
+    @property
+    def timestamp(self) -> str:
+        """
+        The timestamp when the trigger started. It matches
+        :attr:`StreamingQueryProgress.timestamp` in the `QueryProgressEvent` posted when the
+        batch completes.
+        """
+        return self._timestamp
 
 
 class StreamingQueryProgress(dict):

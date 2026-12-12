@@ -84,14 +84,26 @@ class TestListenerLocalV2(StreamingQueryListener):
         self.terminated.append(event)
 
 
+# V3: The interface after the method `onQueryTriggerStart` is added. It is Spark 4.5+.
+class TestListenerLocalV3(TestListenerLocalV2):
+    def __init__(self):
+        super().__init__()
+        self.trigger_start = []
+
+    def onQueryTriggerStart(self, event):
+        self.trigger_start.append(event)
+
+
 class StreamingListenerParityTests(StreamingListenerTestsMixin, ReusedConnectTestCase):
     def test_listener_management(self):
         listener1 = TestListenerLocalV1()
         listener2 = TestListenerLocalV2()
+        listener3 = TestListenerLocalV3()
 
         try:
             self.spark.streams.addListener(listener1)
             self.spark.streams.addListener(listener2)
+            self.spark.streams.addListener(listener3)
             q = (
                 self.spark.readStream.format("rate")
                 .load()
@@ -104,14 +116,17 @@ class StreamingListenerParityTests(StreamingListenerTestsMixin, ReusedConnectTes
             # is always called before DataStreamWriter.start() returns
             self.assertEqual(len(listener1.start), 1)
             self.assertEqual(len(listener2.start), 1)
+            self.assertEqual(len(listener3.start), 1)
             self.check_start_event(listener1.start[0])
             self.check_start_event(listener2.start[0])
+            self.check_start_event(listener3.start[0])
 
             while q.lastProgress is None:
                 q.awaitTermination(0.5)
             # removeListener is a blocking call, resources are cleaned up by the time it returns
             self.spark.streams.removeListener(listener1)
             self.spark.streams.removeListener(listener2)
+            self.spark.streams.removeListener(listener3)
 
             # Add back the listener and stop the query, now should see a terminated event
             self.spark.streams.addListener(listener1)
@@ -125,6 +140,8 @@ class StreamingListenerParityTests(StreamingListenerTestsMixin, ReusedConnectTes
 
             for event in listener1.progress:
                 self.check_progress_event(event, is_stateful=False)
+            for event in listener3.trigger_start:
+                self.check_trigger_start_event(event)
             self.check_terminated_event(listener1.terminated[0])
 
         finally:

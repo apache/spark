@@ -174,4 +174,13 @@ private[sql] class SparkConnectListenerBusListener(
         s"Sending QueryIdleEvent to client, id: ${event.id} runId: ${event.runId}.")
     send(event.json, StreamingQueryEventType.QUERY_IDLE_EVENT)
   }
+
+  override def onQueryTriggerStart(
+      event: StreamingQueryListener.QueryTriggerStartEvent): Unit = {
+    logDebug(
+      s"[SessionId: ${sessionHolder.sessionId}][UserId: ${sessionHolder.userId}] " +
+        s"Sending QueryTriggerStartEvent to client, id: ${event.id} runId: ${event.runId} " +
+        s"batchId: ${event.batchId}.")
+    send(event.json, StreamingQueryEventType.QUERY_TRIGGER_START_EVENT)
+  }
 }

@@ -60,6 +60,7 @@ class StreamingQueryListenerSuite extends StreamTest with BeforeAndAfter {
   testQuietly("single listener, check trigger events are generated correctly") {
     testSingleListenerBasic(new EventCollectorV1)
     testSingleListenerBasic(new EventCollectorV2)
+    testSingleListenerBasic(new EventCollectorV3)
   }
 
   private def testSingleListenerBasic(listener: EventCollector): Unit = {
@@ -643,6 +644,128 @@ class StreamingQueryListenerSuite extends StreamTest with BeforeAndAfter {
     }
   }
 
+  test("SPARK-51731: QueryTriggerStartEvent is posted once for every executed batch") {
+    val clock = new StreamManualClock
+    val inputData = new MemoryStream[Int](0, spark)
+    val listener = new EventCollectorV3
+
+    withSQLConf(SQLConf.STREAMING_TRIGGER_START_EVENT_ENABLED.key -> "true") {
+      withListenerAdded(listener) {
+        testStream(inputData.toDS().map(_ + 1))(
+          StartStream(Trigger.ProcessingTime(100), triggerClock = clock),
+          // A trigger that finds no data does not execute a batch, so it posts nothing.
+          AdvanceManualClock(100),
+          AssertOnQuery { _ =>
+            spark.sparkContext.listenerBus.waitUntilEmpty()
+            assert(listener.triggerStartEvents.isEmpty)
+            assert(listener.allProgressEvents.isEmpty)
+            true
+          },
+          AddData(inputData, 1),
+          AdvanceManualClock(100),
+          CheckAnswer(2),
+          AddData(inputData, 2),
+          AdvanceManualClock(100),
+          CheckAnswer(2, 3),
+          // Another trigger without data must not post one more event.
+          AdvanceManualClock(100),
+          AssertOnQuery { query =>
+            spark.sparkContext.listenerBus.waitUntilEmpty()
+            val triggerStarts = listener.triggerStartEvents
+            val progresses = listener.allProgressEvents
+            assert(triggerStarts.map(_.batchId) === Seq(0L, 1L))
+            // Every event pairs up with the progress of the same batch.
+            assert(triggerStarts.map(_.batchId) === progresses.map(_.batchId))
+            assert(triggerStarts.map(_.timestamp) === progresses.map(_.timestamp))
+            triggerStarts.foreach { event =>
+              assert(event.id === query.id)
+              assert(event.runId === query.runId)
+              assert(event.name === query.name)
+            }
+            true
+          },
+          StopStream
+        )
+        // `EventCollectorV3` asserts that each event arrives before the progress of its batch.
+        listener.checkAsyncErrors()
+      }
+    }
+  }
+
+  test("SPARK-51731: QueryTriggerStartEvent is not posted unless it is enabled") {
+    assert(!spark.sessionState.conf.streamingTriggerStartEventEnabled)
+    val inputData = new MemoryStream[Int](0, spark)
+    val listener = new EventCollectorV3
+
+    withListenerAdded(listener) {
+      testStream(inputData.toDS().map(_ + 1))(
+        AddData(inputData, 1),
+        CheckAnswer(2),
+        AssertOnQuery { _ =>
+          spark.sparkContext.listenerBus.waitUntilEmpty()
+          assert(listener.allProgressEvents.nonEmpty)
+          assert(listener.triggerStartEvents.isEmpty)
+          true
+        },
+        StopStream
+      )
+      listener.checkAsyncErrors()
+    }
+  }
+
+  testQuietly("SPARK-51731: QueryTriggerStartEvent is posted for a batch that fails") {
+    val clock = new StreamManualClock
+    val inputData = new MemoryStream[Int](0, spark)
+    val listener = new EventCollectorV3
+
+    withSQLConf(SQLConf.STREAMING_TRIGGER_START_EVENT_ENABLED.key -> "true") {
+      withListenerAdded(listener) {
+        testStream(inputData.toDS().map(10 / _))(
+          StartStream(Trigger.ProcessingTime(100), triggerClock = clock),
+          AddData(inputData, 0),
+          AdvanceManualClock(100),
+          ExpectFailure[SparkException](),
+          AssertOnQuery { query =>
+            eventually(Timeout(streamingTimeout)) {
+              assert(listener.terminationEvent !== null)
+            }
+            // The failed batch has a start but no progress; termination closes it.
+            assert(listener.triggerStartEvents.map(_.batchId) === Seq(0L))
+            assert(listener.allProgressEvents.isEmpty)
+            assert(listener.terminationEvent.runId === query.runId)
+            assert(listener.terminationEvent.exception.nonEmpty)
+            true
+          }
+        )
+        listener.checkAsyncErrors()
+      }
+    }
+  }
+
+  test("SPARK-51731: QueryTriggerStartEvent serialization") {
+    def testSerialization(event: QueryTriggerStartEvent): Unit = {
+      // The event log goes through JsonProtocol, Spark Connect goes through json/fromJson.
+      val fromEventLog = JsonProtocol
+        .sparkEventFromJson(JsonProtocol.sparkEventToJsonString(event))
+        .asInstanceOf[QueryTriggerStartEvent]
+      val fromConnect = QueryTriggerStartEvent.fromJson(event.json)
+      Seq(fromEventLog, fromConnect).foreach { newEvent =>
+        assert(newEvent.id === event.id)
+        assert(newEvent.runId === event.runId)
+        assert(newEvent.name === event.name)
+        assert(newEvent.batchId === event.batchId)
+        assert(newEvent.timestamp === event.timestamp)
+      }
+    }
+
+    testSerialization(
+      new QueryTriggerStartEvent(
+        UUID.randomUUID, UUID.randomUUID, "name", 7L, "2016-12-05T20:54:20.827Z"))
+    testSerialization(
+      new QueryTriggerStartEvent(
+        UUID.randomUUID, UUID.randomUUID, null, 0L, "2016-12-05T20:54:20.827Z"))
+  }
+
   /** Collects events from the StreamingQueryListener for testing */
   abstract class EventCollector extends StreamingQueryListener {
     // to catch errors in the async listener events
@@ -653,6 +776,7 @@ class StreamingQueryListenerSuite extends StreamTest with BeforeAndAfter {
     @volatile var idleEvent: QueryIdleEvent = null
 
     private val _progressEvents = new mutable.Queue[StreamingQueryProgress]
+    private val _triggerStartEvents = new mutable.Queue[QueryTriggerStartEvent]
 
     def progressEvents: Seq[StreamingQueryProgress] = _progressEvents.synchronized {
       _progressEvents.filter(_.numInputRows > 0).toSeq
@@ -662,11 +786,16 @@ class StreamingQueryListenerSuite extends StreamTest with BeforeAndAfter {
       _progressEvents.clone().toSeq
     }
 
+    def triggerStartEvents: Seq[QueryTriggerStartEvent] = _triggerStartEvents.synchronized {
+      _triggerStartEvents.clone().toSeq
+    }
+
     def reset(): Unit = {
       startEvent = null
       idleEvent = null
       terminationEvent = null
       _progressEvents.clear()
+      _triggerStartEvents.clear()
       asyncTestWaiter = new Waiter
     }
 
@@ -703,6 +832,18 @@ class StreamingQueryListenerSuite extends StreamTest with BeforeAndAfter {
       }
       asyncTestWaiter.dismiss()
     }
+
+    protected def handleOnQueryTriggerStart(triggerStart: QueryTriggerStartEvent): Unit = {
+      asyncTestWaiter {
+        assert(startEvent != null, "onQueryTriggerStart called before onQueryStarted")
+        assert(
+          !allProgressEvents.exists(_.batchId >= triggerStart.batchId),
+          s"onQueryTriggerStart of batch ${triggerStart.batchId} called after onQueryProgress")
+        _triggerStartEvents.synchronized {
+          _triggerStartEvents += triggerStart
+        }
+      }
+    }
   }
 
   /**
@@ -730,5 +871,13 @@ class StreamingQueryListenerSuite extends StreamTest with BeforeAndAfter {
 
     override def onQueryTerminated(event: QueryTerminatedEvent): Unit =
       handleOnQueryTerminated(event)
+  }
+
+  /**
+   * V3: The interface after the method `onQueryTriggerStart` is added. It is Spark 4.5+.
+   */
+  class EventCollectorV3 extends EventCollectorV2 {
+    override def onQueryTriggerStart(event: QueryTriggerStartEvent): Unit =
+      handleOnQueryTriggerStart(event)
   }
 }
