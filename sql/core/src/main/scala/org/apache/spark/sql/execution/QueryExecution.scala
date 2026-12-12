@@ -35,7 +35,8 @@ import org.apache.spark.sql.catalyst.{InternalRow, QueryPlanningTracker}
 import org.apache.spark.sql.catalyst.analysis.{Analyzer, LazyExpression, NameParameterizedQuery, UnsupportedOperationChecker}
 import org.apache.spark.sql.catalyst.expressions.codegen.ByteCodeStats
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Call, Command, CommandResult, CompoundBody, CreateTableAsSelect, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, ReplaceTableAsSelect, ReturnAnswer, Union, UnresolvedInsert, UnresolvedWith, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Command, CommandResult, CompoundBody, CreateTableAsSelect, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, ReplaceTableAsSelect, ReturnAnswer, Union, UnresolvedInsert, UnresolvedWith, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{Call, CallResult}
 import org.apache.spark.sql.catalyst.rules.{PlanChangeLogger, Rule, RuleExecutor}
 import org.apache.spark.sql.catalyst.transactions.TransactionUtils
 import org.apache.spark.sql.catalyst.trees.TreePattern.CTE_REUSE
@@ -47,7 +48,14 @@ import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.execution.SQLExecution.EXECUTION_ROOT_ID_KEY
 import org.apache.spark.sql.execution.adaptive.{AdaptiveExecutionContext, AdaptiveSparkPlanExec, InsertAdaptiveSparkPlan, QueryStageExec}
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
-import org.apache.spark.sql.execution.datasources.v2.{CallExec, CallExecutionResult, PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
+import org.apache.spark.sql.execution.datasources.v2.{
+  CallExec,
+  CallExecutionResult,
+  PackV2ScanPartitions,
+  SizePerPartitionStorageFilters,
+  TransactionalExec,
+  V2TableRefreshUtil
+}
 import org.apache.spark.sql.execution.dynamicpruning.PlanDynamicPruningFilters
 import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
@@ -241,12 +249,7 @@ class QueryExecution(
     lazyAnalyzed.get
   }
 
-  @volatile private var commandExecutionStarted = false
-
-  private[sql] def hasStartedCommandExecution: Boolean = commandExecutionStarted
-
   private val lazyCommandExecuted = LazyTry {
-    commandExecutionStarted = true
     mode match {
       case CommandExecutionMode.NON_ROOT => analyzed.mapChildren(eagerlyExecuteCommands)
       case CommandExecutionMode.ALL => eagerlyExecuteCommands(analyzed)
@@ -256,6 +259,12 @@ class QueryExecution(
 
   def commandExecuted: LogicalPlan = withAbortTransactionOnFailure {
     lazyCommandExecuted.get
+  }
+
+  // CALL has no output until execution. Other plans retain their analyzed representation.
+  private[sql] def resultLogicalPlan: LogicalPlan = analyzed match {
+    case _: Call => commandExecuted
+    case plan => plan
   }
 
   private def commandExecutionName(command: Command): String = command match {
@@ -285,11 +294,14 @@ class QueryExecution(
         case _: Call => qe.executedPlan.output
         case _ => qe.analyzed.output
       }
-      CommandResult(
-        commandOutput,
-        qe.commandExecuted,
-        qe.executedPlan,
-        result.toImmutableArraySeq)
+      p match {
+        case _: Call =>
+          new CallResult(commandOutput, qe.commandExecuted, qe.executedPlan,
+            result.toImmutableArraySeq)
+        case _ =>
+          CommandResult(commandOutput, qe.commandExecuted, qe.executedPlan,
+            result.toImmutableArraySeq)
+      }
     }
     p transformDown {
       // isEagerlyExecutedCommand decides the shapes; this only maps each to a name and mode.
@@ -591,15 +603,17 @@ class QueryExecution(
       UUID.randomUUID, UUID.randomUUID, 0, None, OffsetSeqMetadata(0, 0),
       WatermarkPropagator.noop(), false, mode = this.mode)
   } else {
-    Try(analyzed).toOption match {
-      case Some(call: Call) if call.execute =>
-        new QueryExecution(
-          sparkSession,
-          call.copy(execute = false),
-          mode = CommandExecutionMode.SKIP,
-          analyzerOpt = Some(analyzer))
-      case _ => this
-    }
+    callForExplain
+  }
+
+  private def callForExplain: QueryExecution = Try(analyzed).toOption match {
+    case Some(call: Call) if call.execute =>
+      new QueryExecution(
+        sparkSession,
+        call.copy(execute = false),
+        mode = CommandExecutionMode.SKIP,
+        analyzerOpt = Some(analyzer))
+    case _ => this
   }
 
   private def explainString(mode: ExplainMode, maxFields: Int, append: String => Unit): Unit = {
@@ -649,7 +663,7 @@ class QueryExecution(
 
   override def toString: String = withRedaction {
     val concat = new PlanStringConcat()
-    toString(SQLConf.get.maxToStringFields, concat.append)
+    callForExplain.toString(SQLConf.get.maxToStringFields, concat.append)
     withRedaction {
       concat.toString
     }
@@ -769,7 +783,7 @@ class QueryExecution(
      */
     def codegen(): Unit = {
       // scalastyle:off println
-      println(org.apache.spark.sql.execution.debug.codegenString(executedPlan))
+      println(org.apache.spark.sql.execution.debug.codegenString(callForExplain.executedPlan))
       // scalastyle:on println
     }
 
@@ -779,7 +793,7 @@ class QueryExecution(
      * @return Sequence of WholeStageCodegen subtrees and corresponding codegen
      */
     def codegenToSeq(): Seq[(String, String, ByteCodeStats)] = {
-      org.apache.spark.sql.execution.debug.codegenStringSeq(executedPlan)
+      org.apache.spark.sql.execution.debug.codegenStringSeq(callForExplain.executedPlan)
     }
 
     /**
@@ -802,7 +816,8 @@ class QueryExecution(
         explainString(mode, maxFields, writer.write)
         if (mode != CodegenMode) {
           writer.write("\n== Whole Stage Codegen ==\n")
-          org.apache.spark.sql.execution.debug.writeCodegen(writer.write, executedPlan)
+          org.apache.spark.sql.execution.debug.writeCodegen(
+            writer.write, callForExplain.executedPlan)
         }
         log.info(s"Debug information was written at: $filePath")
       } finally {

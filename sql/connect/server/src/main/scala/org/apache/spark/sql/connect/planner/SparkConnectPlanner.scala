@@ -26,7 +26,7 @@ import scala.util.Try
 import scala.util.control.NonFatal
 
 import com.google.common.collect.Lists
-import com.google.protobuf.{Any => ProtoAny, ByteString}
+import com.google.protobuf.{Any => ProtoAny, ByteString, Message}
 import io.grpc.{Context, Status, StatusRuntimeException}
 import io.grpc.stub.StreamObserver
 
@@ -45,6 +45,7 @@ import org.apache.spark.resource.{ExecutorResourceRequest, ResourceProfile, Task
 import org.apache.spark.sql.{AnalysisException, Column, Encoders, ForeachWriter, Row}
 import org.apache.spark.sql.catalyst.{expressions, AliasIdentifier, FunctionIdentifier, InternalRow, QueryPlanningTracker}
 import org.apache.spark.sql.catalyst.analysis.{ChangelogContextUtils, FunctionRegistry, GlobalTempView, LocalTempView, MultiAlias, NamedStreamingRelation, RelationChanges, UnresolvedAlias, UnresolvedAttribute, UnresolvedDataFrameStar, UnresolvedDeduplicate, UnresolvedDeserializer, UnresolvedExtractValue, UnresolvedFunction, UnresolvedOrdinal, UnresolvedPlanId, UnresolvedRegex, UnresolvedRelation, UnresolvedStar, UnresolvedStarWithColumns, UnresolvedStarWithColumnsRenames, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTranspose}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedExecuteImmediate
 import org.apache.spark.sql.catalyst.encoders.{encoderFor, AgnosticEncoder, ExpressionEncoder, RowEncoder}
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{ProductEncoder, RowEncoder => AgnosticRowEncoder, StringEncoder, UnboundRowEncoder}
 import org.apache.spark.sql.catalyst.expressions._
@@ -144,7 +145,7 @@ class SparkConnectPlanner(
    */
   @DeveloperApi
   def transformRelation(rel: proto.Relation, cachePlan: Boolean): LogicalPlan = {
-    val plan = sessionHolder.usePlanCache(rel, cachePlan) { rel =>
+    def transform(rel: proto.Relation): LogicalPlan = {
       val plan = rel.getRelTypeCase match {
         // DataFrame API
         case proto.Relation.RelTypeCase.SHOW_STRING => transformShowString(rel.getShowString)
@@ -248,6 +249,12 @@ class SparkConnectPlanner(
       }
       plan
     }
+    // A cached plan may have executed SQL or may not have staged its CALLs.
+    val plan = if (deferSqlWithRefs || (stageSqlCalls && containsSqlCall(rel))) {
+      transform(rel)
+    } else {
+      sessionHolder.usePlanCache(rel, cachePlan)(transform)
+    }
 
     if (executeHolderOpt.isDefined) {
       plan.foreachWithSubqueriesAndPruning(_.containsPattern(TreePattern.COLLECT_METRICS)) {
@@ -269,26 +276,29 @@ class SparkConnectPlanner(
    * by analysis-only relation transformations.
    */
   private var deferSqlWithRefs = false
+  private var stageSqlCalls = false
 
   /**
-   * Transforms the relation that a pipeline flow returns. Unlike [[transformRelation]],
-   * [[transformSqlWithRefs]] does not execute a valid SQL-with-references [[proto.WithRelations]]
-   * during this transformation: it parses the root SQL and binds each reference to its alias as a
-   * CTE relation. The flow analysis then resolves the pipeline datasets that the references read,
-   * and records them as inputs of the flow, as it does for a CTE in the SQL text.
+   * For pipeline flows, bind SQL references as CTEs so flow analysis can discover their inputs.
    */
-  private def transformPipelineFlowRelation(rel: proto.Relation): LogicalPlan = {
-    transformRelationWithoutSqlExecution(rel)
-  }
-
   private[connect] def transformRelationWithoutSqlExecution(rel: proto.Relation): LogicalPlan = {
     val previous = deferSqlWithRefs
     deferSqlWithRefs = true
     try {
-      // Do not cache the deferred form for execution requests.
       transformRelation(rel, cachePlan = false)
     } finally {
       deferSqlWithRefs = previous
+    }
+  }
+
+  /** Stage CALLs while leaving unrelated SQL-with-references on its normal execution path. */
+  private[connect] def transformRelationForExplain(rel: proto.Relation): LogicalPlan = {
+    val previous = stageSqlCalls
+    stageSqlCalls = true
+    try {
+      transformRelation(rel, cachePlan = true)
+    } finally {
+      stageSqlCalls = previous
     }
   }
 
@@ -389,13 +399,18 @@ class SparkConnectPlanner(
 
   private def transformSql(sql: proto.SQL): LogicalPlan = {
     val parameterContext = buildParameterContext(sql)
-    parameterContext match {
+    val plan = parameterContext match {
       case Some(ctx) =>
         // Use parsePlanWithParameters for proper position mapping
         parser.parsePlanWithParameters(sql.getQuery, ctx)
       case None =>
         // No parameters - use regular parsing
         parser.parsePlan(sql.getQuery)
+    }
+    if (stageSqlCalls) {
+      plan.transformDown { case c: logical.Call => c.copy(execute = false) }
+    } else {
+      plan
     }
   }
 
@@ -438,11 +453,24 @@ class SparkConnectPlanner(
     }
   }
 
+  private def containsSqlCall(value: Any): Boolean = value match {
+    case sql: proto.SQL => isSqlCall(sql)
+    case message: Message => message.getAllFields.values().asScala.exists(containsSqlCall)
+    case values: java.util.Collection[_] => values.asScala.exists(containsSqlCall)
+    case values: java.util.Map[_, _] => values.values().asScala.exists(containsSqlCall)
+    case _ => false
+  }
+
+  private def isSqlCall(sql: proto.SQL): Boolean = parser.parsePlan(sql.getQuery) match {
+    case _: logical.Call | _: UnresolvedExecuteImmediate => true
+    case _ => false
+  }
+
   private def transformSqlWithRefs(query: proto.WithRelations): LogicalPlan = {
     if (!isValidSQLWithRefs(query)) {
       throw InvalidInputErrors.invalidSQLWithReferences(query)
     }
-    if (deferSqlWithRefs) {
+    if (deferSqlWithRefs || (stageSqlCalls && isSqlCall(query.getRoot.getSql))) {
       val cteRelations = query.getReferencesList.asScala.map { ref =>
         val alias = ref.getSubqueryAlias.getAlias
         UnresolvedCTERelation(
@@ -3151,7 +3179,7 @@ class SparkConnectPlanner(
       sessionHolder,
       command,
       responseObserver,
-      transformPipelineFlowRelation,
+      transformRelationWithoutSqlExecution,
       transformExpression)
     executeHolder.eventsManager.postFinished()
     responseObserver.onNext(

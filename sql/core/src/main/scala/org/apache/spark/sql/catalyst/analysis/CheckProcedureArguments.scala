@@ -35,11 +35,10 @@ class CheckProcedureArguments(session: SparkSession) extends (LogicalPlan => Uni
       }
       optimized match {
         case Call(_: ResolvedBoundProcedure, args, _) => checkFoldable(procedure, args)
-        case optimized =>
-          optimized match {
-            case Call(_, args, _) => checkFoldable(procedure, args)
-            case _ =>
-          }
+        case Call(_, args, _) =>
+          checkFoldable(procedure, args)
+          throw SparkException.internalError("Unexpected plan for optimized CALL statement")
+        case _ =>
           throw SparkException.internalError("Unexpected plan for optimized CALL statement")
       }
     case _ =>
@@ -52,22 +51,5 @@ class CheckProcedureArguments(session: SparkSession) extends (LogicalPlan => Uni
           procedure.name, param.name, param.dataType)
       }
     }
-  }
-}
-
-object CallAnalysis {
-  private val suppressed: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
-
-  private[sql] def executionSuppressed: Boolean = suppressed.get()
-
-  /**
-   * Run `f` with CALL left unexecuted by analysis on this thread, including
-   * CALL inside EXECUTE IMMEDIATE. For callers that analyze statements without
-   * running them.
-   */
-  private[sql] def withoutExecution[T](f: => T): T = {
-    val previous = suppressed.get()
-    suppressed.set(true)
-    try f finally suppressed.set(previous)
   }
 }

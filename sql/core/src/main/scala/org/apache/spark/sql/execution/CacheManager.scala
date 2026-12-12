@@ -119,7 +119,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       storageLevel: StorageLevel): Unit = {
     cacheQueryInternal(
       query.sparkSession,
-      query.resolvedPlan,
+      query.queryExecution.resultLogicalPlan,
       query.queryExecution.normalized,
       tableName,
       storageLevel

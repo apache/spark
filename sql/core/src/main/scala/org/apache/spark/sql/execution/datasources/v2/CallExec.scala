@@ -31,7 +31,7 @@ import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.LazyTry
 
 /** A result cell owned by the QueryExecution that plans a CALL. */
-private[sql] class CallExecutionResult extends Serializable {
+private[sql] class CallExecutionResult {
   private var cached: Option[LazyTry[Seq[LocalRelation]]] = None
 
   def get(compute: => Seq[LocalRelation]): Seq[LocalRelation] = {

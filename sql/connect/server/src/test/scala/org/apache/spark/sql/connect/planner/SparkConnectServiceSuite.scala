@@ -54,8 +54,16 @@ import org.apache.spark.sql.connect.dsl.expressions._
 import org.apache.spark.sql.connect.dsl.plans._
 import org.apache.spark.sql.connect.plugin.SparkConnectPluginRegistry
 import org.apache.spark.sql.connect.service.{ExecuteHolder, ExecuteKey, ExecuteStatus, SessionStatus, SparkConnectAnalyzeHandler, SparkConnectService, SparkListenerConnectOperationStarted}
-import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog, InMemoryPartitionTableCatalog}
-import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter, UnboundProcedure}
+import org.apache.spark.sql.connector.catalog.{
+  Identifier,
+  InMemoryCatalog,
+  InMemoryPartitionTableCatalog
+}
+import org.apache.spark.sql.connector.catalog.procedures.{
+  BoundProcedure,
+  ProcedureParameter,
+  UnboundProcedure
+}
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
 import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.sql.test.SharedSparkSession
@@ -1042,16 +1050,20 @@ class SparkConnectServiceSuite
 
   test("EXPLAIN does not execute CALL in SQL with references") {
     withCountingProcedure(spark) {
-      def withReference(root: String, input: String): proto.Relation = {
+      def withReference(root: String, input: proto.Relation): proto.Relation = {
         val reference = proto.Relation.newBuilder().setSubqueryAlias(
-          proto.SubqueryAlias.newBuilder().setAlias("source").setInput(sqlRelation(input)))
+          proto.SubqueryAlias.newBuilder().setAlias("source").setInput(input))
         proto.Relation.newBuilder().setWithRelations(
           proto.WithRelations.newBuilder().setRoot(sqlRelation(root)).addReferences(reference))
           .build()
       }
+      val nestedCall = proto.Relation.newBuilder().setLimit(
+        proto.Limit.newBuilder().setLimit(1).setInput(sqlRelation(countingCallSql))).build()
       Seq(
-        withReference(countingCallSql, "SELECT 1"),
-        withReference("SELECT * FROM source", countingCallSql)).foreach { relation =>
+        withReference(countingCallSql, sqlRelation("SELECT 1")),
+        withReference(s"EXECUTE IMMEDIATE '$countingCallSql'", sqlRelation("SELECT 1")),
+        withReference("SELECT * FROM source", sqlRelation(countingCallSql)),
+        withReference("SELECT * FROM source", nestedCall)).foreach { relation =>
         val request = proto.AnalyzePlanRequest.newBuilder().setExplain(
           proto.AnalyzePlanRequest.Explain.newBuilder()
             .setPlan(proto.Plan.newBuilder().setRoot(relation))
@@ -1059,6 +1071,58 @@ class SparkConnectServiceSuite
           .build()
         new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
         assert(CountingProcedure.invocations.get() == 0)
+      }
+    }
+  }
+
+  test("EXPLAIN preserves SQL with references execution for non-CALL commands") {
+    withTable("explain_result") {
+      withTempView("source") {
+        val reference = proto.Relation.newBuilder().setSubqueryAlias(
+          proto.SubqueryAlias.newBuilder().setAlias("source")
+            .setInput(sqlRelation("SELECT 42 AS n")))
+        val relation = proto.Relation.newBuilder()
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(8217))
+          .setWithRelations(proto.WithRelations.newBuilder()
+            .setRoot(sqlRelation(
+              "CREATE TABLE explain_result USING parquet AS SELECT * FROM source"))
+            .addReferences(reference)).build()
+        val request = proto.AnalyzePlanRequest.newBuilder().setExplain(
+          proto.AnalyzePlanRequest.Explain.newBuilder()
+            .setPlan(proto.Plan.newBuilder().setRoot(relation))
+            .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED))
+          .build()
+        val holder = sparkSessionHolder
+        withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "true") {
+          new SparkConnectAnalyzeHandler(null).process(request, holder)
+          holder.usePlanCache(relation, cachePlan = false) { _ =>
+            fail("EXPLAIN should retain the non-CALL plan in the session cache")
+          }
+        }
+        assert(spark.table("explain_result").collect().map(_.getInt(0)).toSeq == Seq(42))
+      }
+    }
+  }
+
+  test("EXPLAIN uses the normal SQL path for a non-CALL root with a CALL reference") {
+    withCountingProcedure(spark) {
+      withTempView("explain_call_ref", "source") {
+        val reference = proto.Relation.newBuilder().setSubqueryAlias(
+          proto.SubqueryAlias.newBuilder()
+            .setAlias("source")
+            .setInput(sqlRelation(countingCallSql)))
+        val relation = proto.Relation.newBuilder().setWithRelations(
+          proto.WithRelations.newBuilder()
+            .setRoot(sqlRelation("CREATE OR REPLACE TEMP VIEW explain_call_ref AS SELECT 42 AS n"))
+            .addReferences(reference)).build()
+        val request = proto.AnalyzePlanRequest.newBuilder().setExplain(
+          proto.AnalyzePlanRequest.Explain.newBuilder()
+            .setPlan(proto.Plan.newBuilder().setRoot(relation))
+            .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED))
+          .build()
+        new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+        assert(CountingProcedure.invocations.get() == 0)
+        assert(spark.table("explain_call_ref").collect().map(_.getInt(0)).toSeq == Seq(42))
       }
     }
   }

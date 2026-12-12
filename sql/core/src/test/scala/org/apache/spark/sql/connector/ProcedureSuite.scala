@@ -29,7 +29,13 @@ import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestP
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{ResolvedBoundProcedure, ResolvedProcedure}
 import org.apache.spark.sql.catalyst.expressions.Literal
-import org.apache.spark.sql.catalyst.plans.logical.{Call, LocalRelation, LogicalPlan, MergeIntoTable, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Call,
+  LocalRelation,
+  LogicalPlan,
+  MergeIntoTable,
+  Project
+}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.classic.Dataset
@@ -686,17 +692,74 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     InvocationCounter.reset()
     catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
     val df = sql("CALL cat.ns.counter()")
-    assert(InvocationCounter.count == 0)
+    assert(InvocationCounter.count == 1)
     checkAnswer(df, Row(1) :: Nil)
     checkAnswer(df, Row(1) :: Nil)
     assert(InvocationCounter.count == 1)
+  }
+
+  test("parameterized CALL runs eagerly and reuses its result") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter_arg"),
+      UnboundParameterizedCountingProcedure)
+    Seq("true", "false").foreach { legacy =>
+      withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> legacy) {
+        InvocationCounter.reset()
+        val df = spark.sql("CALL cat.ns.counter_arg(:x)", Map("x" -> 7))
+        assert(InvocationCounter.count == 1)
+        assert(df.schema.fieldNames === Array("count"))
+        checkAnswer(df, Row(1) :: Nil)
+        checkAnswer(df, Row(1) :: Nil)
+        checkAnswer(df.filter("count = 1"), Row(1) :: Nil)
+        df.cache()
+        try {
+          checkAnswer(df, Row(1) :: Nil)
+          assert(InvocationCounter.count == 1)
+        } finally {
+          df.unpersist()
+        }
+      }
+    }
+  }
+
+  test("invalid CALL arguments do not invoke the procedure") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter_arg"),
+      UnboundParameterizedCountingProcedure)
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("CALL cat.ns.counter_arg(CAST(rand() * 10 AS INT))")
+      },
+      condition = "NON_FOLDABLE_ARGUMENT",
+      parameters = Map(
+        "funcName" -> toSQLId("counter_arg"),
+        "paramName" -> toSQLId("x"),
+        "paramType" -> toSQLType("INT")))
+    assert(InvocationCounter.count == 0)
+  }
+
+  test("CALL query execution descriptions do not invoke the procedure") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    Seq("CALL cat.ns.counter()", "EXECUTE IMMEDIATE 'CALL cat.ns.counter()'").foreach { text =>
+      InvocationCounter.reset()
+      val plan = spark.sessionState.sqlParser.parsePlan(text)
+      val qe = spark.sessionState.executePlan(plan)
+      qe.assertAnalyzed()
+      qe.toString
+      qe.debug.codegenToSeq()
+      assert(InvocationCounter.count == 0)
+      qe.commandExecuted
+      assert(InvocationCounter.count == 1)
+      qe.toString
+      qe.debug.codegenToSeq()
+      assert(InvocationCounter.count == 1)
+    }
   }
 
   test("CALL result is reused by schema, derived plans and semantic comparison") {
     InvocationCounter.reset()
     catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
     val df = sql("CALL cat.ns.counter()")
-    assert(InvocationCounter.count == 0)
+    assert(InvocationCounter.count == 1)
     assert(df.schema.fieldNames === Array("count"))
     val filtered = df.filter("count = 1")
     checkAnswer(filtered, Row(1) :: Nil)
@@ -714,7 +777,7 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     assert(output.contains("TABLE_OR_VIEW_NOT_FOUND"))
   }
 
-  test("DataFrame explain does not invoke CALL") {
+  test("DataFrame explain does not re-invoke CALL") {
     InvocationCounter.reset()
     catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
     val df = sql("CALL cat.ns.counter()")
@@ -722,7 +785,7 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     assert(df.storageLevel == StorageLevel.NONE)
     df.unpersist()
     df.explain("extended")
-    assert(InvocationCounter.count == 0)
+    assert(InvocationCounter.count == 1)
     checkAnswer(df, Row(1) :: Nil)
     assert(InvocationCounter.count == 1)
   }
@@ -796,7 +859,7 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     InvocationCounter.reset()
     catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
     val df = sql("CALL cat.ns.counter()")
-    assert(InvocationCounter.count == 0)
+    assert(InvocationCounter.count == 1)
     df.cache()
     try {
       checkAnswer(df, Row(1) :: Nil)
@@ -844,7 +907,7 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     InvocationCounter.reset()
     catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
     val df = sql("CALL cat.ns.counter()")
-    assert(InvocationCounter.count == 0)
+    assert(InvocationCounter.count == 1)
     assert(df.schema.fieldNames === Array("count"))
     assert(InvocationCounter.count == 1)
     withTable("cat.ns.call_results") {
@@ -863,7 +926,7 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     InvocationCounter.reset()
     catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
     val df = sql("CALL cat.ns.counter()")
-    assert(InvocationCounter.count == 0)
+    assert(InvocationCounter.count == 1)
     assert(df.schema.fieldNames === Array("count"))
     assert(InvocationCounter.count == 1)
     // Caching must reuse the already-executed result (a CommandResult holding the rows), not the
@@ -897,9 +960,9 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     InvocationCounter.reset()
     catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
     val df = sql("EXECUTE IMMEDIATE 'CALL cat.ns.counter()'")
-    assert(InvocationCounter.count == 0)
-    checkAnswer(df, Row(1) :: Nil)
     assert(InvocationCounter.count == 1)
+    checkAnswer(df.filter("count = 1"), Row(1) :: Nil)
+    checkAnswer(df, Row(1) :: Nil)
     assert(InvocationCounter.count == 1)
   }
 
@@ -1370,6 +1433,24 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     override def name: String = "counter"
     override def description: String = "counts invocations"
     override def bind(inputType: StructType): BoundProcedure = CountingProcedure
+  }
+
+  object UnboundParameterizedCountingProcedure extends UnboundProcedure {
+    override def name: String = "counter_arg"
+    override def description: String = "counts invocations with an argument"
+    override def bind(inputType: StructType): BoundProcedure = ParameterizedCountingProcedure
+  }
+
+  object ParameterizedCountingProcedure extends BoundProcedure {
+    override def name: String = "counter_arg"
+    override def description: String = "counts invocations with an argument"
+    override def isDeterministic: Boolean = false
+    override def parameters: Array[ProcedureParameter] =
+      Array(ProcedureParameter.in("x", DataTypes.IntegerType).build())
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      require(input.getInt(0) == 7)
+      CountingProcedure.call(input)
+    }
   }
 
   object CountingProcedure extends BoundProcedure {

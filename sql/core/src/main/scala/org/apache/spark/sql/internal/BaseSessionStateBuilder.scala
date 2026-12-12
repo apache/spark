@@ -19,7 +19,22 @@ package org.apache.spark.sql.internal
 import org.apache.spark.annotation.Unstable
 import org.apache.spark.sql.{DataSourceRegistration, ExperimentalMethods, SparkSessionExtensions, UDTFRegistration}
 import org.apache.spark.sql.artifact.ArtifactManager
-import org.apache.spark.sql.catalyst.analysis.{Analyzer, CheckExternalLookupJoin, CheckProcedureArguments, EvalSubqueriesForTimeTravel, FunctionRegistry, ReplaceCharWithVarchar, ResolveDataSource, ResolveEventTimeWatermark, ResolveExecuteImmediate, ResolveMetricView, ResolveSessionCatalog, ResolveSetCatalogCommand, ResolveTranspose, TableFunctionRegistry}
+import org.apache.spark.sql.catalyst.analysis.{
+  Analyzer,
+  CheckExternalLookupJoin,
+  CheckProcedureArguments,
+  EvalSubqueriesForTimeTravel,
+  FunctionRegistry,
+  ReplaceCharWithVarchar,
+  ResolveDataSource,
+  ResolveEventTimeWatermark,
+  ResolveExecuteImmediate,
+  ResolveMetricView,
+  ResolveSessionCatalog,
+  ResolveSetCatalogCommand,
+  ResolveTranspose,
+  TableFunctionRegistry
+}
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverExtension
 import org.apache.spark.sql.catalyst.catalog.{FunctionExpressionBuilder, SessionCatalog}
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExtractSemiStructuredFields, ParseSql}

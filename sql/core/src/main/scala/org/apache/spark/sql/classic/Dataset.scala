@@ -110,7 +110,7 @@ private[sql] object Dataset {
     sparkSession.withActive {
       val qe = sparkSession.sessionState.executePlan(logicalPlan)
       if (!qe.isLazyAnalysis) qe.assertAnalyzed()
-      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.commandExecuted.schema))
+      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.resultLogicalPlan.schema))
     }
 
   def ofRows(
@@ -121,7 +121,7 @@ private[sql] object Dataset {
       val qe = new QueryExecution(
         sparkSession, logicalPlan, shuffleCleanupModeOpt = Some(shuffleCleanupMode))
       if (!qe.isLazyAnalysis) qe.assertAnalyzed()
-      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.commandExecuted.schema))
+      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.resultLogicalPlan.schema))
     }
 
   /** A variant of ofRows that allows passing in a tracker so we can track query parsing time. */
@@ -134,7 +134,7 @@ private[sql] object Dataset {
     val qe = new QueryExecution(
       sparkSession, logicalPlan, tracker, shuffleCleanupModeOpt = Some(shuffleCleanupMode))
     if (!qe.isLazyAnalysis) qe.assertAnalyzed()
-    new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.commandExecuted.schema))
+    new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.resultLogicalPlan.schema))
   }
 }
 
@@ -267,8 +267,8 @@ class Dataset[T] private[sql](
     this(sqlContext.sparkSession, logicalPlan, encoder)
   }
 
-  @transient private[sql] lazy val logicalPlan: LogicalPlan = {
-    if (queryExecution.isLazyAnalysis && !queryExecution.logical.isInstanceOf[Call]) {
+  @transient private[sql] val logicalPlan: LogicalPlan = {
+    if (queryExecution.isLazyAnalysis) {
       queryExecution.logical
     } else {
       val plan = queryExecution.commandExecuted
@@ -281,22 +281,8 @@ class Dataset[T] private[sql](
     }
   }
 
-  // Lazy-analysis plans remain unresolved in `logicalPlan`, but output consumers need attributes.
-  private[sql] def resolvedPlan: LogicalPlan = {
-    if (queryExecution.isLazyAnalysis) {
-      queryExecution.analyzed match {
-        case _: Call => queryExecution.commandExecuted
-        case plan => plan
-      }
-    } else {
-      logicalPlan
-    }
-  }
-
-  // Other commands retain their eager behavior. CALL is materialized only when its result is used.
-  if (!queryExecution.isLazyAnalysis && !queryExecution.analyzed.isInstanceOf[Call]) {
-    logicalPlan
-  }
+  // A CALL's result attributes are available only after execution.
+  private[sql] def resolvedPlan: LogicalPlan = queryExecution.resultLogicalPlan
 
   @DeveloperApi @Unstable @transient lazy val encoder: Encoder[T] = encoderGenerator()
 
@@ -576,13 +562,7 @@ class Dataset[T] private[sql](
   }
 
   /** @inheritdoc */
-  def isStreaming: Boolean = {
-    if (!queryExecution.isLazyAnalysis && queryExecution.analyzed.isInstanceOf[Call]) {
-      queryExecution.analyzed.isStreaming
-    } else {
-      logicalPlan.isStreaming
-    }
-  }
+  def isStreaming: Boolean = logicalPlan.isStreaming
 
   /** @inheritdoc */
   protected[sql] def checkpoint(
@@ -1752,19 +1732,8 @@ class Dataset[T] private[sql](
     this
   }
 
-  private def hasUnexecutedCall: Boolean = {
-    !queryExecution.hasStartedCommandExecution && {
-      if (queryExecution.isLazyAnalysis) {
-        queryExecution.logical.isInstanceOf[Call]
-      } else {
-        queryExecution.analyzed.isInstanceOf[Call]
-      }
-    }
-  }
-
   /** @inheritdoc */
   def storageLevel: StorageLevel = {
-    if (hasUnexecutedCall) return StorageLevel.NONE
     sparkSession.sharedState.cacheManager.lookupCachedData(this).map { cachedData =>
       cachedData.cachedRepresentation.cacheBuilder.storageLevel
     }.getOrElse(StorageLevel.NONE)
@@ -1772,9 +1741,7 @@ class Dataset[T] private[sql](
 
   /** @inheritdoc */
   def unpersist(blocking: Boolean): this.type = {
-    if (!hasUnexecutedCall) {
-      sparkSession.sharedState.cacheManager.uncacheQuery(this, cascade = false, blocking)
-    }
+    sparkSession.sharedState.cacheManager.uncacheQuery(this, cascade = false, blocking)
     this
   }
 
@@ -1931,13 +1898,13 @@ class Dataset[T] private[sql](
   /** @inheritdoc */
   @DeveloperApi
   def sameSemantics(other: sql.Dataset[T]): Boolean = {
-    resolvedPlan.sameResult(other.queryExecution.commandExecuted)
+    queryExecution.resultLogicalPlan.sameResult(other.queryExecution.resultLogicalPlan)
   }
 
   /** @inheritdoc */
   @DeveloperApi
   def semanticHash(): Int = {
-    resolvedPlan.semanticHash()
+    queryExecution.resultLogicalPlan.semanticHash()
   }
 
   ////////////////////////////////////////////////////////////////////////////

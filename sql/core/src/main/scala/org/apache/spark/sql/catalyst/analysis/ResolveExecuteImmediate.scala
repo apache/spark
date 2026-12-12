@@ -22,7 +22,13 @@ import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.SqlScriptingContextManager
 import org.apache.spark.sql.catalyst.catalog.{SqlScriptingContextManager => SqlScriptingContextManagerTrait}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, VariableReference}
-import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, ExecuteImmediateCommand, LogicalPlan, SetVariable}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Call,
+  CompoundBody,
+  ExecuteImmediateCommand,
+  LogicalPlan,
+  SetVariable
+}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.trees.TreePattern.EXECUTE_IMMEDIATE

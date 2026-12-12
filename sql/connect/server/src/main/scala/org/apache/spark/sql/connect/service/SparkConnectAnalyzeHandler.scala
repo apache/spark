@@ -27,7 +27,12 @@ import org.apache.spark.internal.LogKeys.BYTE_SIZE
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.CallAnalysis
 import org.apache.spark.sql.catalyst.encoders.RowEncoder
-import org.apache.spark.sql.catalyst.plans.logical.{Call, LogicalPlan, SubqueryAlias, UnresolvedWith}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Call,
+  LogicalPlan,
+  SubqueryAlias,
+  UnresolvedWith
+}
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
 import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, StorageLevelProtoConverter}
 import org.apache.spark.sql.connect.planner.SparkConnectPlanner
@@ -126,7 +131,7 @@ private[connect] class SparkConnectAnalyzeHandler(
                 cte.copy(plan = stageCalls(cte.plan).asInstanceOf[SubqueryAlias])
               })
           }
-          val rel = planner.transformRelationWithoutSqlExecution(request.getExplain.getPlan.getRoot)
+          val rel = planner.transformRelationForExplain(request.getExplain.getPlan.getRoot)
           val queryExecution = getDataFrameWithoutExecuting(stageCalls(rel)).queryExecution
           request.getExplain.getExplainMode match {
             case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_SIMPLE =>
