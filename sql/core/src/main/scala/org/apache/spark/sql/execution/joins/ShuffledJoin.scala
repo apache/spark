@@ -18,8 +18,8 @@
 package org.apache.spark.sql.execution.joins
 
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Coalesce, Expression}
-import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSingle, RightOuter}
-import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, CoalescedNullAwareHashPartitioning, Distribution, HashPartitioning, HashPartitioningLike, KeyedPartitioning, NullAwareHashPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSemi, LeftSingle, RightOuter}
+import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, CoalescedNullAwareHashPartitioning, Distribution, HashPartitioning, HashPartitioningLike, KeyedPartitioning, KeyLayout, NullAwareHashPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -78,6 +78,15 @@ trait ShuffledJoin extends JoinCodegenSupport {
       // `KeyedPartitioning.mayContainUnknownPartitionKeys`).
       PartitioningCollection.fromPartitionings(
         clearUnknownPartitionKeys(Seq(left.outputPartitioning, right.outputPartitioning)))
+    case LeftSemi =>
+      // A semi join emits only the left rows that match on the join keys, and a marked layout is
+      // admitted only when its partition key is a function of those keys. The pairing admits an
+      // unmarked right side only with its declared keys a subset of the marked left's on the same
+      // key space (see `KeyedShuffleSpec.areKeysCompatible`), and commits the two sides on one key
+      // sequence (see `EnsureRequirements`), so an undeclared left key matches nothing here and is
+      // filtered: the left layout's marker is spurious on the output. The right side only proves
+      // the marker spurious; it is not part of the output.
+      leftSemiOutputPartitioning
     case LeftOuter | LeftSingle => left.outputPartitioning
     case RightOuter => right.outputPartitioning
     case FullOuter => fullOuterOutputPartitioning
@@ -89,8 +98,9 @@ trait ShuffledJoin extends JoinCodegenSupport {
 
   /**
    * Clears the `mayContainUnknownPartitionKeys` marker of every `KeyedPartitioning` in
-   * `partitionings` when marked and unmarked keyed inputs meet in an `InnerLike` join.
-   * See the call site for why the marker can be cleared.
+   * `partitionings` when marked and unmarked keyed inputs meet in an `InnerLike` join. The
+   * `LeftSemi` arm uses `clearUnknownPartitionKeysAbove`. See the call sites for why the marker can
+   * be cleared.
    */
   private def clearUnknownPartitionKeys(
       partitionings: Seq[Partitioning]): Seq[Partitioning] = {
@@ -117,17 +127,72 @@ trait ShuffledJoin extends JoinCodegenSupport {
       partitionings.zip(representatives).map {
         case (partitioning: Partitioning with Expression, Some(representative))
             if representative.mayContainUnknownPartitionKeys =>
-          val copied = representative.layout.copy(unknownKeysOrigin = None)
-          val cleared = unmarkedLayout
-            .filter(l => (l.partitionKeys eq copied.partitionKeys) && l == copied)
-            .getOrElse(copied)
-          partitioning.transform {
-            case k: KeyedPartitioning => k.copy(layout = cleared)
-          }.asInstanceOf[Partitioning]
+          clearedPartitioning(partitioning, representative, unmarkedLayout)
         case (p, _) => p
       }
     }
   }
+
+  /**
+   * `target` with its `mayContainUnknownPartitionKeys` marker cleared, when the other side of the
+   * join reports an unmarked keyed layout whose declared keys are contained in the target's and
+   * whose expressions still describe those keys. Used by the `LeftSemi` arm, which outputs only
+   * the target: the join's equality filters the target's undeclared rows only with that relation,
+   * whose other half, that equal join keys give equal partition keys, is the pairing gate's (see
+   * the call site). The target is returned untouched unless the other side is unmarked, keyed,
+   * declares no key the target does not, and still describes its keys. The other side's own
+   * partitioning is never rewritten.
+   */
+  private def clearUnknownPartitionKeysAbove(
+      target: Partitioning,
+      otherSide: => Partitioning): Partitioning = {
+    PartitioningCollection.representativeOf(target) match {
+      case Some(representative) if representative.mayContainUnknownPartitionKeys =>
+        val targetKeys = representative.layout.partitionKeys
+        val targetDataTypes = representative.layout.dataTypes
+        PartitioningCollection.representativeOf(otherSide)
+          .filterNot(_.mayContainUnknownPartitionKeys)
+          .filter(otherSideRep =>
+            representative.expressionsDescribeKeys && otherSideRep.expressionsDescribeKeys)
+          .map(_.layout)
+          .filter(_.dataTypes == targetDataTypes)
+          .filter(otherSideLayout =>
+            (otherSideLayout.partitionKeys eq targetKeys) ||
+              otherSideLayout.partitionKeys.forall(targetKeys.toSet.contains))
+          .map(otherSideLayout => clearedPartitioning(
+            target.asInstanceOf[Partitioning with Expression],
+            representative, Some(otherSideLayout)))
+          .getOrElse(target)
+      case _ => target
+    }
+  }
+
+  /**
+   * `partitioning` with `representative`'s marker cleared. `canonicalLayout` is reused as the
+   * cleared layout when it already agrees with the copy, so the members that agree keep their
+   * instance.
+   */
+  private def clearedPartitioning(
+      partitioning: Partitioning with Expression,
+      representative: KeyedPartitioning,
+      canonicalLayout: Option[KeyLayout]): Partitioning = {
+    val copied = representative.layout.copy(unknownKeysOrigin = None)
+    val cleared = canonicalLayout
+      .filter(l => (l.partitionKeys eq copied.partitionKeys) && l == copied)
+      .getOrElse(copied)
+    partitioning.transform {
+      case k: KeyedPartitioning => k.copy(layout = cleared)
+    }.asInstanceOf[Partitioning]
+  }
+
+  /**
+   * The output partitioning of a LEFT SEMI join: the left's, with the marker cleared when the
+   * right side witnesses that it is spurious (see the `LeftSemi` arm). `outputPartitioning` is a
+   * `def` read repeatedly during planning and re-planning, and clearing walks the partition keys,
+   * so the result is fixed once per node.
+   */
+  private lazy val leftSemiOutputPartitioning: Partitioning =
+    clearUnknownPartitionKeysAbove(left.outputPartitioning, right.outputPartitioning)
 
   /**
    * The output partitioning of a FULL OUTER join, rebuilt on the coalesced join keys per

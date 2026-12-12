@@ -11827,6 +11827,23 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  /**
+   * Asserts that the plan's single join of `joinType` reports a keyed output partitioning whose
+   * leaves all carry the given `mayContainUnknownPartitionKeys` state.
+   */
+  private def assertJoinMayContainUnknownPartitionKeys(
+      plan: SparkPlan,
+      joinType: JoinType,
+      expected: Boolean): Unit = {
+    val joins = collect(plan) { case j: ShuffledJoin if j.joinType == joinType => j }
+    assert(joins.size === 1, s"expected one ${joinType.sql} join:\n$plan")
+    val leaves = physical.PartitioningCollection.flatten(joins.head.outputPartitioning)
+      .collect { case k: KeyedPartitioning => k }
+    assert(leaves.nonEmpty && leaves.forall(_.mayContainUnknownPartitionKeys === expected),
+      s"expected ${joinType.sql} output mayContainUnknownPartitionKeys=$expected, got " +
+        s"$leaves:\n$plan")
+  }
+
   test("SPARK-59050: SPJ: one-side shuffle with out-of-set keys loses matches in a following " +
     "SPJ join") {
     // a: keyed on id, keys {1, 2}. t: v1 parquet, keys {1, 2, 3}. u: keyed on id, keys {1, 2, 3}.
@@ -12837,6 +12854,97 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62666: a left semi join's cleared marker keeps the following " +
+    "storage-partitioned join") {
+    // `t`'s id=3 matches nothing on `a` (keys {1, 2}), so the semi join's marker is spurious
+    // and cleared at construction (see `ShuffledJoin`). The following join against `u`
+    // (keys {1, 2, 3}) then pairs through the push-down instead of shuffling the semi join's
+    // output: the semi join's one-side shuffle is the only shuffle. `LeftAnti` keeps the marker
+    // for the rows that matched nothing, and the same fixture pins the extra shuffle it costs.
+    createTable("a", columns, Array(identity("id")))
+    createTable("u", columns, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.a VALUES (1, 'a1', NULL), (2, 'a2', NULL)")
+    sql("INSERT INTO testcat.ns.u VALUES (1, 'u1', NULL), (2, 'u2', NULL), (3, 'u3', NULL)")
+
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, data STRING) USING parquet")
+      sql("INSERT INTO t VALUES (1, 't1'), (2, 't2'), (3, 't3')")
+
+      def query(joinType: String): String =
+        s"""
+           |SELECT s.id, u.data
+           |FROM (SELECT t.id AS id FROM t $joinType JOIN testcat.ns.a a ON a.id = t.id) s
+           |JOIN testcat.ns.u u ON s.id = u.id
+           |""".stripMargin
+
+      withSQLConf(
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false",
+          "spark.sql.autoBroadcastJoinThreshold" -> "-1",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        val semi = sql(query("LEFT SEMI"))
+        checkAnswer(semi, Seq(Row(1, "u1"), Row(2, "u2")))
+        val semiPlan = semi.queryExecution.executedPlan
+        assertShuffleMayContainUnknownPartitionKeys(semiPlan, Seq(true))
+        assertJoinMayContainUnknownPartitionKeys(semiPlan, LeftSemi, expected = false)
+
+        val anti = sql(query("LEFT ANTI"))
+        checkAnswer(anti, Seq(Row(3, "u3")))
+        val antiPlan = anti.queryExecution.executedPlan
+        assertShuffleMayContainUnknownPartitionKeys(antiPlan, Seq(true, true))
+        assertJoinMayContainUnknownPartitionKeys(antiPlan, LeftAnti, expected = true)
+      }
+    }
+  }
+
+  test("SPARK-62666: a left semi join with a marked right side keeps the left's unmarked " +
+    "layout") {
+    // The mirror of the test above: the left is the accurate keyed side and the right carries
+    // the marker. A semi join outputs only left rows, so the right's marker must not leak onto
+    // the output: it stays the left's unmarked layout, and the join still pairs through the
+    // push-down while the right side's own one-side shuffle remains the only shuffle. The base
+    // already returns the unmarked left here, so this is a guard against returning or merging the
+    // right's marker, not a discriminator for the clearing arm.
+    createTable("a", columns, Array(identity("id")))
+    createTable("b", columns, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.a VALUES (1, 'a1', NULL), (2, 'a2', NULL)")
+    sql("INSERT INTO testcat.ns.b VALUES (1, 'b1', NULL), (2, 'b2', NULL), (3, 'b3', NULL)")
+
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, data STRING) USING parquet")
+      sql("INSERT INTO t VALUES (1, 't1'), (2, 't2'), (3, 't3'), (4, 't4')")
+
+      val query =
+        """
+          |SELECT a.id, a.data
+          |FROM testcat.ns.a a
+          |LEFT SEMI JOIN (
+          |  SELECT tt.id AS id FROM testcat.ns.b b RIGHT OUTER JOIN t tt ON b.id = tt.id
+          |) m ON a.id = m.id
+          |""".stripMargin
+
+      withSQLConf(
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false",
+          "spark.sql.autoBroadcastJoinThreshold" -> "-1",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        val df = sql(query)
+        checkAnswer(df, Seq(Row(1, "a1"), Row(2, "a2")))
+        val plan = df.queryExecution.executedPlan
+        // Only the right side's one-side shuffle; the semi join itself pairs.
+        assertShuffleMayContainUnknownPartitionKeys(plan, Seq(true))
+        val semiJoins = collect(plan) { case j: ShuffledJoin if j.joinType == LeftSemi => j }
+        assert(semiJoins.size == 1, s"expected one left semi join:\n$plan")
+        val leaves = physical.PartitioningCollection.flatten(semiJoins.head.outputPartitioning)
+          .collect { case k: KeyedPartitioning => k }
+        assert(leaves.nonEmpty && leaves.forall(!_.mayContainUnknownPartitionKeys),
+          s"the right side's marker must not leak onto the semi join's output: $leaves")
+      }
+    }
+  }
+
   test("SPARK-59050: SPJ: inner join keeps the marker beside a keyless sibling") {
     // A keyless sibling makes no keyed claim about its rows, so it cannot prove the marked
     // side's out-of-set rows away: the join equality can still match them, and they stay where
@@ -12866,6 +12974,94 @@ class KeyGroupedPartitioningSuite
       assert(leaves.forall(_.mayContainUnknownPartitionKeys),
         s"order $idx: a keyless sibling must not clear the marker: $leaves")
     }
+  }
+
+  test("SPARK-62666: a left semi join clears the spurious marker of its marked left") {
+    // A `LeftSemi` join emits only the left rows that match on the join keys, which determine the
+    // partition keys. With an unmarked right side every right row's key is declared, so an
+    // undeclared left key matches nothing and is filtered: the marker is spurious on the output.
+    // `LeftAnti` keeps it, since it emits every left row that matched nothing, undeclared ones
+    // included, and a keyless right side proves nothing either way.
+    val attrA = AttributeReference("a", IntegerType)()
+    val attrB = AttributeReference("b", IntegerType)()
+    val keys = Seq(InternalRow(1), InternalRow(2))
+    def markedExchange(e: AttributeReference): ShuffleExchangeExec =
+      ShuffleExchangeExec(
+        KeyedPartitioning(Seq(e), keys)
+          .withLayout(_.copy(unknownKeysOrigin = Some(HASH_ROUTING))),
+        new LocalTableScanExec(Seq(e), Nil, None, false))
+    def unmarkedExchange(e: AttributeReference): ShuffleExchangeExec =
+      ShuffleExchangeExec(KeyedPartitioning(Seq(e), keys),
+        new LocalTableScanExec(Seq(e), Nil, None, false))
+    val subsetKeys = Seq(InternalRow(1))
+    def unmarkedSubsetExchange(e: AttributeReference): ShuffleExchangeExec =
+      ShuffleExchangeExec(KeyedPartitioning(Seq(e), subsetKeys),
+        new LocalTableScanExec(Seq(e), Nil, None, false))
+    val unrelatedKeys = Seq(InternalRow(3), InternalRow(4))
+    def unrelatedExchange(e: AttributeReference): ShuffleExchangeExec =
+      ShuffleExchangeExec(KeyedPartitioning(Seq(e), unrelatedKeys),
+        new LocalTableScanExec(Seq(e), Nil, None, false))
+    val supersetKeys = Seq(InternalRow(1), InternalRow(2), InternalRow(3))
+    def supersetExchange(e: AttributeReference): ShuffleExchangeExec =
+      ShuffleExchangeExec(KeyedPartitioning(Seq(e), supersetKeys),
+        new LocalTableScanExec(Seq(e), Nil, None, false))
+    def keylessExchange(e: AttributeReference): ShuffleExchangeExec =
+      ShuffleExchangeExec(physical.HashPartitioning(Seq(e), keys.length),
+        new LocalTableScanExec(Seq(e), Nil, None, false))
+    def leaves(join: ShuffledJoin): Seq[KeyedPartitioning] =
+      physical.PartitioningCollection.flatten(join.outputPartitioning)
+        .collect { case k: KeyedPartitioning => k }
+
+    val semi = SortMergeJoinExec(attrA :: Nil, attrB :: Nil, LeftSemi, None,
+      markedExchange(attrA), unmarkedExchange(attrB))
+    assert(leaves(semi).nonEmpty && leaves(semi).forall(!_.mayContainUnknownPartitionKeys),
+      s"an unmarked right side clears the marked left: ${leaves(semi)}")
+    // The cleared partitioning is fixed for the node: a re-read returns the same instance instead
+    // of re-walking the keys. The two sides' key lists are equal but distinct objects, since each
+    // `KeyedPartitioning.apply` maps its keys afresh, so this takes the containment path.
+    assert(semi.outputPartitioning eq semi.outputPartitioning,
+      "the left semi output partitioning is computed once per node")
+
+    // The planner commits a paired join's two sides onto one key sequence before the node is
+    // built, so a strict subset is a unit-level shape here that is never executed: only the node's
+    // `outputPartitioning` is read, and it pins the containment the arm checks. A witness declaring
+    // a key the left does not (unrelated or superset) cannot reach a planned node either, but the
+    // arm keeps the conservative claim if one is fabricated, which the negatives below pin.
+    val subset = SortMergeJoinExec(attrA :: Nil, attrB :: Nil, LeftSemi, None,
+      markedExchange(attrA), unmarkedSubsetExchange(attrB))
+    assert(leaves(subset).nonEmpty &&
+      leaves(subset).forall(!_.mayContainUnknownPartitionKeys),
+      s"a strict-subset witness clears the marked left: ${leaves(subset)}")
+    val unrelated = SortMergeJoinExec(attrA :: Nil, attrB :: Nil, LeftSemi, None,
+      markedExchange(attrA), unrelatedExchange(attrB))
+    assert(leaves(unrelated).nonEmpty &&
+      leaves(unrelated).forall(_.mayContainUnknownPartitionKeys),
+      s"a witness declaring a key outside the left's keeps the marker: ${leaves(unrelated)}")
+    // A superset witness separates "contained in" from an intersection or superset-tolerant
+    // predicate: its declared key 3 is not the left's, and an undeclared left key 3 could match it.
+    val superset = SortMergeJoinExec(attrA :: Nil, attrB :: Nil, LeftSemi, None,
+      markedExchange(attrA), supersetExchange(attrB))
+    assert(leaves(superset).nonEmpty &&
+      leaves(superset).forall(_.mayContainUnknownPartitionKeys),
+      s"a witness declaring a superset of the left's keys keeps the marker: ${leaves(superset)}")
+
+    val bothMarked = SortMergeJoinExec(attrA :: Nil, attrB :: Nil, LeftSemi, None,
+      markedExchange(attrA), markedExchange(attrB))
+    assert(leaves(bothMarked).nonEmpty &&
+      leaves(bothMarked).forall(_.mayContainUnknownPartitionKeys),
+      s"an undeclared key can match the marked right side: ${leaves(bothMarked)}")
+
+    val keylessRight = SortMergeJoinExec(attrA :: Nil, attrB :: Nil, LeftSemi, None,
+      markedExchange(attrA), keylessExchange(attrB))
+    assert(leaves(keylessRight).nonEmpty &&
+      leaves(keylessRight).forall(_.mayContainUnknownPartitionKeys),
+      s"a keyless right side proves nothing: ${leaves(keylessRight)}")
+
+    val anti = SortMergeJoinExec(attrA :: Nil, attrB :: Nil, LeftAnti, None,
+      markedExchange(attrA), unmarkedExchange(attrB))
+    assert(leaves(anti).nonEmpty &&
+      leaves(anti).forall(_.mayContainUnknownPartitionKeys),
+      s"the unmatched rows include the undeclared ones: ${leaves(anti)}")
   }
 
   test("SPARK-59050: SPJ: inner join marker clearing reaches nested collections") {
