@@ -1112,6 +1112,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       spark.sql(s"CREATE NAMESPACE IF NOT EXISTS $recordingCatalogName.$recordingNamespace")
       body
     } finally {
+      // Also resets the current catalog and namespace to the session catalog's default.
       spark.sessionState.catalogManager.reset()
       spark.sessionState.conf.unsetConf(s"spark.sql.catalog.$recordingCatalogName")
     }
@@ -1287,8 +1288,12 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
           storageRoot = storageRoot
         )
       }
-      val tableName = s"$recordingCatalogName.$recordingNamespace.mv"
       materializeMaterializedView(format = Option("parquet"))
+      // Reach the view through a one-part name: the Hive test session cannot resolve a three-part
+      // name in `spark.table`. `withRecordingCatalog` restores the current catalog afterwards.
+      spark.catalog.setCurrentCatalog(recordingCatalogName)
+      spark.catalog.setCurrentDatabase(recordingNamespace)
+      val tableName = "mv"
       spark.sql(s"INSERT INTO $tableName VALUES (1), (2), (3)")
       assert(spark.table(tableName).count() == 3)
 
