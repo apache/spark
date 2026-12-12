@@ -21,7 +21,7 @@ import java.util
 import java.util.Locale
 
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, InferredFilter}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.connector.expressions.filter.Predicate
@@ -396,6 +396,8 @@ class InMemoryTableWithTableSampleAndInferredFilters(
       with SupportsPushDownTableSample
       with SupportsPushDownCatalystFilters {
 
+    private var originalFilters = Seq.empty[Expression]
+
     override def pushTableSample(
         lowerBound: Double,
         upperBound: Double,
@@ -411,12 +413,16 @@ class InMemoryTableWithTableSampleAndInferredFilters(
         sampleMethod: SampleMethod): Boolean =
       inner.pushTableSample(lowerBound, upperBound, withReplacement, seed, sampleMethod)
 
-    override def pushFilters(filters: Seq[Expression]): Seq[Expression] = filters
+    override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
+      originalFilters = filters
+      filters
+    }
 
     override def pushedFilters: Array[Predicate] = Array.empty
 
-    override def inferredFilters: Seq[Expression] =
+    override def inferredFilters: Seq[InferredFilter] =
       InMemoryTableWithTableSampleAndInferredFilters.parseInferred(properties, tableSchema)
+        .map(InferredFilter(_, originalFilters))
 
     override def build(): Scan = inner.build
   }
