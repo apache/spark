@@ -4271,7 +4271,8 @@ case class SplitPart (
   override lazy val replacement: Expression = (delimiter, partNum) match {
     case (Literal(sep: UTF8String, StringType), Literal(n: Int, IntegerType))
         if str.dataType == StringType && n > 0 && sep.numBytes() == 1 && sep.getByte(0) >= 0 =>
-      StaticInvoke(classOf[UTF8String], StringType, "splitPartAscii", Seq(str, delimiter, partNum))
+      StaticInvoke(classOf[UTF8String], str.dataType, "splitPartAscii",
+        Seq(str, delimiter, partNum))
     case _ =>
       ElementAt(StringSplitSQL(str, delimiter), partNum, Some(Literal.create("", str.dataType)),
         false)
