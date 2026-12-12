@@ -575,6 +575,96 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
+  // A checkpoint written before the eviction by a cast records no evictByEventTime and restores
+  // true, so it keeps evicting the input by its event time with the cutoff from the cast, with
+  // every state format: the left row of key 1 is evicted and emitted once the watermark passes
+  // its leftTime, and a later right row within its leftDate no longer matches it.
+  for (version <- Seq(2, 4)) {
+    test(s"restart from a checkpoint without the eviction by a cast keeps the earlier eviction, " +
+        s"V$version") {
+      withJoinConf(version) {
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          withTempDir { checkpoint =>
+            val (day, hour) = (86400L, 3600L)
+            val (leftInput, rightInput, result) = joinWithCastDate("left_outer")
+            withSQLConf(legacyEvictionKey -> "true") {
+              testStream(result)(
+                StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+                StreamProgressLockedActions(Seq(
+                  AddData(leftInput, (1, day, 5)), AddData(rightInput, (9, day)))),
+                CheckNewAnswer(),
+                StopStream)
+            }
+            removeConfs(checkpoint, legacyEvictionKey, ignoreCastBoundsKey)
+            testStream(result)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (8, 3 * day, 9)), AddData(rightInput, (9, 3 * day)))),
+              CheckNewAnswer(),
+              AddData(rightInput, (9, 3 * day)),
+              CheckNewAnswer(Row(1, null, day)),
+              AddData(rightInput, (1, 3 * day + 2 * hour)),
+              CheckNewAnswer())
+          }
+        }
+      }
+    }
+  }
+
+  // A checkpoint written by a version that evicts by a bounded column but not by a cast records
+  // evictByEventTime as false and no ignoreCastBounds, so it restores ignoreCastBounds as true and
+  // keeps not evicting an input that the condition bounds only through a cast, in every later
+  // run. A new checkpoint records false and evicts the row of key 1 once the watermark passes
+  // its leftDate, so its state holds one row fewer.
+  for (version <- Seq(2, 4)) {
+    test(s"restart from a checkpoint without ignoreCastBounds keeps not evicting by the cast, " +
+        s"V$version") {
+      def run(withoutConf: Boolean): (Long, Option[String]) = {
+        var outcome: (Long, Option[String]) = null
+        withTempDir { checkpoint =>
+          val day = 86400L
+          val (leftInput, rightInput, result) = joinWithCastDate("inner")
+          withSQLConf(ignoreCastBoundsKey -> withoutConf.toString) {
+            testStream(result)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (1, day, 5)), AddData(rightInput, (9, day)))),
+              CheckNewAnswer(),
+              StopStream)
+          }
+          if (withoutConf) removeConfs(checkpoint, ignoreCastBoundsKey)
+          var numRows = -1L
+          // Twice, so that the second run reads the value that the first restart recorded.
+          Seq(6 * day, 7 * day).foreach { time =>
+            testStream(result)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (8, time, 9)), AddData(rightInput, (9, time)))),
+              CheckNewAnswer(),
+              AddData(rightInput, (9, time)),
+              CheckNewAnswer(),
+              AssertOnQuery { q =>
+                numRows = q.lastProgress.stateOperators.head.numRowsTotal
+                true
+              },
+              StopStream)
+          }
+          outcome = (numRows, latestConf(checkpoint, ignoreCastBoundsKey))
+        }
+        outcome
+      }
+      withJoinConf(version) {
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          val (restoredRows, restoredConf) = run(withoutConf = true)
+          val (newRows, newConf) = run(withoutConf = false)
+          assert(restoredConf === Some("true"))
+          assert(newConf === Some("false"))
+          assert(restoredRows === newRows + 1)
+        }
+      }
+    }
+  }
+
   // The legacy mode evicts by the event time with the cutoff solved over the whole input, so a
   // restart in it of a join whose input a new checkpoint evicted by a cast keeps its answer with
   // every state format: state format 4 orders the state by the event time either way.
@@ -912,6 +1002,17 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   private val legacyEvictionKey = SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key
 
   // Removes confs from the latest offset log entry, as versions without them wrote it.
+  private val ignoreCastBoundsKey = SQLConf.STREAMING_JOIN_LEGACY_IGNORE_CAST_BOUNDS.key
+
+  // The value of `key` that the latest offset log entry records.
+  private def latestConf(checkpoint: File, key: String): Option[String] = {
+    val log = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+    log.getLatest().get._2 match {
+      case o: OffsetSeq => o.metadataOpt.flatMap(_.conf.get(key))
+      case o: OffsetMap => o.metadata.conf.get(key)
+    }
+  }
+
   private def removeConfs(checkpoint: File, keys: String*): Unit = {
     val offsetsPath = new File(checkpoint, "offsets").getCanonicalPath
     val log = new OffsetSeqLog(spark, offsetsPath)

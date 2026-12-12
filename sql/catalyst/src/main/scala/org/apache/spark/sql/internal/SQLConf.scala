@@ -4894,11 +4894,8 @@ object SQLConf {
         "watermark-based eviction, also using a single state store with virtual " +
         "column families and only supported with RocksDB. With version 4, an input that the join " +
         "evicts by a TIMESTAMP column other than its event time, or by a column cast to " +
-        "TIMESTAMP, scans its index from the beginning in every micro-batch. The state of such " +
-        "an input is ordered by the value of that column or cast, so all rows of a join key with " +
-        "the same value, such as one DATE, share one entry, which the join rewrites whole when " +
-        "it marks or removes a matched row of it. NOTE: version 1 is DEPRECATED and " +
-        "should not be explicitly set by users.")
+        "TIMESTAMP, scans its index from the beginning in every micro-batch. NOTE: version 1 is " +
+        "DEPRECATED and should not be explicitly set by users.")
       .version("3.0.0")
       .intConf
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
@@ -5006,6 +5003,23 @@ object SQLConf {
         "checkpoint written before this conf existed restores true, so that a query restarted " +
         "from it keeps the eviction of its earlier version in every micro-batch, including one " +
         "that it runs again after a failure, until the query starts from a new checkpoint.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_IGNORE_CAST_BOUNDS =
+    buildConf("spark.sql.streaming.join.legacy.ignoreCastBounds")
+      .internal()
+      .doc("When true, a stream-stream join does not evict the state of an input with its own " +
+        "watermark by a column cast to TIMESTAMP that the join condition bounds, such as " +
+        "CAST(leftDate AS TIMESTAMP). Such an input is then evicted as by versions without that " +
+        "eviction: by its event time when spark.sql.streaming.join.legacy.evictByEventTime is " +
+        "true, and otherwise not at all, so that an outer join that emits its unmatched rows " +
+        "fails at its first micro-batch and an inner or left semi join keeps its state. A new " +
+        "checkpoint records false. A checkpoint written before this conf existed restores true, " +
+        "so that a query restarted from it keeps the eviction of its earlier version in every " +
+        "micro-batch, until the query starts from a new checkpoint.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

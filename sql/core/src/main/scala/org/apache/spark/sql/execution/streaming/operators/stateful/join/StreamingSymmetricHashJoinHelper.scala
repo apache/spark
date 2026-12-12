@@ -309,10 +309,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             // watermark in this run. That micro-batch evicted the event time up to its cutoff at
             // it, so the scan starts there, capped at the late-input watermark.
             // TODO: An input evicted by a column other than its event time, or by a cast, scans
-            //  its index from the beginning in every micro-batch, through the entries that earlier
-            //  micro-batches deleted. A start just below the lower of the previous cutoff and the
-            //  smallest value of that column or cast appended since the previous eviction needs
-            //  bookkeeping of that value in each micro-batch.
+            //  its index from the beginning in every micro-batch. A start just below the lower of
+            //  the previous cutoff and the smallest value of that column or cast appended since
+            //  the previous eviction needs bookkeeping of that value in each micro-batch.
             val prevStateValueWatermark = eventTimeWatermarkForLateEvents.filter { _ =>
               cast.isEmpty && eventTime.exists(_.semanticEquals(column))
             }.flatMap { lateWatermark =>
@@ -323,7 +322,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
               if (bounds) previousCutoff.map(math.min(_, lateWatermark))
               else previousCutoff.filter(_ <= lateWatermark)
             }
-            // TODO: For a cast from DATE outside TRY mode, state formats 1 to 3 convert every
+            // TODO: For a cast from DATE outside TRY mode, every state format converts every
             //  stored row's date in each eviction. The start of a day never decreases with the
             //  date, so `date <= d`, with d the latest date whose start of day in the cast's time
             //  zone is at or below the cutoff, computed once per micro-batch, evicts the same rows.
