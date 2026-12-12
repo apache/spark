@@ -392,7 +392,7 @@ case class StreamingSymmetricHashJoinExec(
               newEviction(side) != JoinStateEviction.ByValue(column, true) =>
             // With a new checkpoint, an input that the condition bounds only through what
             // eviction can't evaluate is not evicted, so the query needs another bound too.
-            val remedy = if (newEviction(side) == JoinStateEviction.NotEvicted) {
+            val remedy = if (defaultNewEviction(side) == JoinStateEviction.NotEvicted) {
               log" Its join condition bounds that input only through a column or expression " +
                 log"that state eviction cannot evaluate exactly, so also bound the event time " +
                 log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
@@ -412,9 +412,25 @@ case class StreamingSymmetricHashJoinExec(
     }
   }
 
-  /** How a new checkpoint would evict the input. */
+  /**
+   * How a new checkpoint would evict the input, with this run's rules for which terms give a
+   * cutoff. Whether a restored eviction can miss matches depends on the cutoffs of this run.
+   */
   private def newEviction(side: JoinSide): JoinStateEviction = stateEviction(side,
     evictionRules.copy(evictByBoundedColumn = true, wholeInputFallback = false))
+
+  /**
+   * How a new checkpoint would evict the input, with the rules that a new checkpoint records by
+   * default. A checkpoint of an earlier version restores rules that give no cutoff through unix
+   * time functions, which a new checkpoint sees through, so the remedy for a restored input
+   * follows these rules.
+   */
+  private def defaultNewEviction(side: JoinSide): JoinStateEviction = {
+    val defaults = JoinEvictionRules.fromConf(new SQLConf)
+    stateEviction(side, evictionRules.copy(evictByBoundedColumn = true, wholeInputFallback = false,
+      inexactTermsAsExact = defaults.inexactTermsAsExact,
+      seesThroughUnixTimeFunctions = defaults.seesThroughUnixTimeFunctions))
+  }
 
   private def emitsUnmatchedRows(side: JoinSide): Boolean = (side, joinType) match {
     case (_, FullOuter) | (LeftSide, LeftOuter) | (RightSide, RightOuter) => true

@@ -72,10 +72,7 @@ case class JoinEvictionRules(
     wholeInputFallback: Boolean)
 
 object JoinEvictionRules {
-  /**
-   * The rules of Spark 4.4 and earlier, with which a checkpoint that records no state order of
-   * state format version 4 ordered it.
-   */
+  /** The rules of Spark 4.4 and earlier. */
   val legacy: JoinEvictionRules = JoinEvictionRules(legacyMode = true,
     evictByBoundedColumn = false, inexactTermsAsExact = true, seesThroughUnixTimeFunctions = false,
     wholeInputFallback = true)
