@@ -77,7 +77,8 @@ class SparkArrowCStreamer:
 
     def __init__(self, df: pyspark.sql.DataFrame):
         self._df = df
-        self._schema = to_arrow_schema(df.schema)
+        timezone = df.sparkSession.conf.get("spark.sql.session.timeZone")
+        self._schema = to_arrow_schema(df.schema, timezone=timezone)
 
     def __arrow_c_stream__(self, requested_schema: Optional[object] = None) -> object:
         """
