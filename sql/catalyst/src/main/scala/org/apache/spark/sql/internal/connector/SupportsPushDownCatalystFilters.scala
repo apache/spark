@@ -51,21 +51,12 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    * (never `false` or `null`) for every row returned by the scan.
    *
    * When `SupportsReportStatistics.reflectsFullyPushedDownFilters` returns `false`, Spark adds
-   * inferred predicates as logical filters for statistics adjustment by default. Spark does not
-   * evaluate such a filter after the scan as long as it still matches the inferred filter. This
-   * is best effort: one that an optimizer rule rewrote, for example by factoring it with another
-   * predicate, is evaluated. Spark cannot tell an inferred predicate from a query filter that
-   * matches it, so it does not evaluate that query filter either, even when the scan returns it
-   * from [[pushFilters]]. The scan must therefore guarantee every filter it reports as inferred,
-   * including a filter, or a conjunct of one, that it returns from [[pushFilters]], for every row
-   * it returns.
-   *
-   * Scans can opt into separate estimation with
-   * `SupportsReportStatistics.useInferredFilterEstimation`. For those scans, inferred filters
-   * remain metadata and are not evaluated by Spark. With CBO enabled, Spark estimates the
-   * original and inferred groups against the same scan statistics and takes the smaller
-   * estimate. Columns are not retained solely for statistics adjustment, and filters that
-   * reference pruned columns are dropped.
+   * inferred predicates as logical filters for statistics adjustment by default. Scans can opt
+   * into separate estimation with `SupportsReportStatistics.useInferredFilterEstimation`. For
+   * those scans, inferred filters remain metadata and are not evaluated by Spark. With CBO
+   * enabled, Spark estimates the original and inferred groups against the same scan statistics
+   * and takes the smaller estimate. Columns are not retained solely for statistics adjustment,
+   * and filters that reference pruned columns are dropped.
    *
    * Spark discards inferred filters if a join, aggregate, or variant extraction replaces the scan
    * output.
