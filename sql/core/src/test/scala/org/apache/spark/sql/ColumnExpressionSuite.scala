@@ -33,6 +33,7 @@ import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.UpdateFieldsBenchmark._
 import org.apache.spark.sql.catalyst.expressions.{GetStructField, InSet, Literal, NamedExpression,
   UpdateFields, With, WithField}
+import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{outstandingTimezonesIds, outstandingZoneIds}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
@@ -1264,6 +1265,30 @@ class ColumnExpressionSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62323: an excluded ConvertToLocalRelation keeps a recursive UDF on tasks") {
+    withUserDefinedFunction("task_only_inc" -> true) {
+      spark.udf.register("task_only_inc", (i: Int) => {
+        require(TaskContext.get() != null)
+        i + 1
+      })
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConvertToLocalRelation.ruleName,
+        SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+        SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key -> "100") {
+        val query =
+          """WITH RECURSIVE r(n, arr) MAX RECURSION LEVEL 3 AS (
+            |  SELECT * FROM VALUES (1, array(1, 2)), (1, array(2, 3)), (1, array(3, 4))
+            |  UNION ALL
+            |  SELECT n + 1, transform(arr, x -> nullif(task_only_inc(x), 0)) FROM r)
+            |SELECT * FROM r""".stripMargin
+        // Reaching the recursion limit shows that the intervening UDF evaluations ran on tasks.
+        checkError(
+          exception = intercept[SparkException] { spark.sql(query).collect() },
+          condition = "RECURSION_LEVEL_LIMIT_EXCEEDED",
+          parameters = Map("levelLimit" -> "3"))
+      }
+    }
+  }
+
   test("SPARK-62323: job counts for recursive CTE levels with a retained With") {
     def jobsAndRows(
         step: String,
@@ -1307,7 +1332,7 @@ class ColumnExpressionSuite extends SharedSparkSession {
           calls.add(1L)
           i + 1
         })
-        val (udfJobs, udfRows) = jobsAndRows("nullif(counted_task_inc(x), 0)")
+        val (udfJobs, udfRows) = jobsAndRows("IF(x > 0, nullif(counted_task_inc(x), 0), 0)")
         assert(udfRows == plainRows)
         // Four recursive levels each evaluate the UDF once for each of the three elements.
         assert(calls.value == 12L, s"$udfJobs jobs with the UDF")
@@ -1319,6 +1344,26 @@ class ColumnExpressionSuite extends SharedSparkSession {
       val limit = SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key
       val (anchorPlainJobs, anchorPlainRows) = jobsAndRows("x + 1", anchor)
       assert(anchorPlainRows.length == 15)
+      withUserDefinedFunction("plain_inc" -> true) {
+        spark.udf.register("plain_inc", (i: Int) => i + 1)
+        val udfStep = "nullif(plain_inc(x), 0)"
+        val (oneRowJobs, oneRowRows) = jobsAndRows(udfStep)
+        assert(oneRowRows == plainRows)
+        assert(oneRowJobs == plainJobs, s"$oneRowJobs jobs with the UDF, $plainJobs for x + 1")
+        val (threeRowJobs, threeRowRows) = jobsAndRows(udfStep, anchor)
+        assert(threeRowRows.toSet == anchorPlainRows.toSet)
+        assert(threeRowRows.length == anchorPlainRows.length)
+        assert(threeRowJobs == anchorPlainJobs,
+          s"$threeRowJobs jobs with the UDF, $anchorPlainJobs for x + 1")
+
+        val (predicateJobs, predicateRows) = withSQLConf(limit -> "2") {
+          jobsAndRows(s"IF($udfStep > 0, x + 1, x)", anchor)
+        }
+        assert(predicateRows.toSet == anchorPlainRows.toSet)
+        assert(predicateRows.length == anchorPlainRows.length)
+        assert(predicateJobs == anchorPlainJobs,
+          s"$predicateJobs jobs with a UDF in the predicate, $anchorPlainJobs for x + 1")
+      }
       val (aboveJobs, aboveRows) = withSQLConf(limit -> "2") {
         jobsAndRows(step, anchor)
       }
@@ -1343,12 +1388,20 @@ class ColumnExpressionSuite extends SharedSparkSession {
       assert(predicateJobs == anchorPlainJobs,
         s"$predicateJobs jobs with a With in the predicate, $anchorPlainJobs for a plain step")
 
-      // A partition-dependent definition still runs in a task, even within the row limit.
-      val (partitionJobs, partitionRows) =
-        jobsAndRows("nullif(x + spark_partition_id(), 0)", anchor)
+      val partitionStep = "nullif(x + spark_partition_id(), 0)"
+      val (partitionJobs, partitionRows) = jobsAndRows(partitionStep, anchor)
+      val (_, driverPartitionRows) = jobsAndRows("x", anchor)
+      assert(partitionRows.toSet == driverPartitionRows.toSet)
       assert(partitionRows.length == anchorPlainRows.length)
-      assert(partitionJobs > anchorPlainJobs,
+      assert(partitionJobs == anchorPlainJobs,
         s"$partitionJobs jobs for spark_partition_id, $anchorPlainJobs for a plain step")
+      // A partition-dependent definition in a conditional branch still runs in a task.
+      val (conditionalPartitionJobs, conditionalPartitionRows) =
+        jobsAndRows(s"CASE WHEN x > 0 THEN $partitionStep END", anchor)
+      assert(conditionalPartitionRows.length == anchorPlainRows.length)
+      assert(conditionalPartitionJobs > anchorPlainJobs,
+        s"$conditionalPartitionJobs jobs for conditional spark_partition_id, " +
+          s"$anchorPlainJobs for x + 1")
 
       // A `With` in a conditional branch stays in the plan even outside any higher-order
       // function, so a level holding one, here in a lambda, converts only within the row limit.
