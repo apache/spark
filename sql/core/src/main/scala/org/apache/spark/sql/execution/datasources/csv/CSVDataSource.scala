@@ -250,7 +250,8 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
           case e @ (_: AccessControlException | _: BlockMissingException) =>
             throw QueryExecutionErrors.cannotReadFilesError(
               e, SparkPath.fromPathString(inputPath).urlEncoded)
-          case e @ (_: RuntimeException | _: IOException) if options.ignoreCorruptFiles =>
+          case e @ (_: RuntimeException | _: IOException) if options.ignoreCorruptFiles &&
+              DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = true) =>
             logWarning(log"Skipped the corrupted input: ${MDC(PATH, inputPath)}", e)
             finished = true
             null
