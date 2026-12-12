@@ -335,6 +335,8 @@ class SQLFunctionSuite extends SharedSparkSession {
       sql("CREATE TEMPORARY FUNCTION plus_one(x INT) RETURNS INT RETURN x + 1")
       val data = "VALUES (1, 10), (1, 20), (2, 30), (3, 40), (3, 50) AS data(k, v)"
       val exists = "EXISTS (SELECT 1 FROM VALUES (15), (35) AS s(x) WHERE s.x > max(data.v))"
+      // The outer aggregate reads only the grouping column, which the SELECT list outputs.
+      val existsOverK = "EXISTS (SELECT 1 FROM VALUES (2), (3) AS s(x) WHERE s.x > max(data.k))"
       Seq(
         // (query, the query with its function calls written out, result)
         (s"SELECT k, plus_one(k) AS pk FROM $data GROUP BY k HAVING $exists",
@@ -343,11 +345,21 @@ class SQLFunctionSuite extends SharedSparkSession {
         (s"SELECT k, count(*) AS cnt FROM $data GROUP BY k " +
           s"HAVING plus_one(count(*)) > 2 AND $exists",
           s"SELECT k, count(*) AS cnt FROM $data GROUP BY k HAVING count(*) + 1 > 2 AND $exists",
-          Row(1, 2) :: Nil)
+          Row(1, 2) :: Nil),
+        (s"SELECT k, plus_one(k) AS pk FROM $data GROUP BY k HAVING $existsOverK",
+          s"SELECT k, k + 1 AS pk FROM $data GROUP BY k HAVING $existsOverK",
+          Row(1, 2) :: Row(2, 3) :: Nil)
       ).foreach { case (query, writtenOut, expected) =>
         checkAnswer(sql(writtenOut), expected)
         checkAnswer(sql(query), expected)
       }
+      // The subquery compares with an expression over an aggregate of the outer query that the
+      // SELECT list carries as ck, so it is pointed at ck.
+      val df = sql(s"SELECT k, count(*) + k AS ck, plus_one(k) AS pk FROM $data GROUP BY k " +
+        "HAVING EXISTS (SELECT 1 FROM VALUES (4) AS s(x) WHERE s.x < count(*) + data.k)")
+      checkAnswer(df, Row(3, 5, 4) :: Nil)
+      val subquery = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+      assert(subquery.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("ck"))
     }
   }
 
@@ -355,10 +367,10 @@ class SQLFunctionSuite extends SharedSparkSession {
     "calls a SQL function") {
     // The SQL function call puts Projects between the HAVING Filter and the Aggregate, which carry
     // the column k10 that the Aggregate computes as `k * 10`. The outer reference `data.k * 10`
-    // equals that expression but stays as written, because the Projects also output k, so column
-    // pruning can drop k10 when an enclosing query does not select it. When the SELECT list
-    // renames k, the Projects do not output k, so the reference is pointed at k10, which the
-    // subquery then records as an outer attribute.
+    // equals that expression but stays as written, because the Project directly under the HAVING
+    // Filter also outputs k, so column pruning can drop k10 when an enclosing query does not
+    // select it. When the SELECT list renames k, that Project does not output k, so the reference
+    // is pointed at k10, which the subquery then records as an outer attribute.
     withUserDefinedFunction("plus_one" -> true) {
       sql("CREATE TEMPORARY FUNCTION plus_one(x INT) RETURNS INT RETURN x + 1")
       Seq(

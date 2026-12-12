@@ -783,7 +783,12 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
         "dept AS d, count(*) AS cnt, count(*) > 1 AS multi",
         s"EXISTS (SELECT 1 FROM $t " +
           s"WHERE t.th > max($testTable.bonus) AND $testTable.dept < 6)",
-        Row(1, 2, true) :: Nil)
+        Row(1, 2, true) :: Nil),
+      // The outer aggregate reads only a grouping column, which the SELECT list outputs.
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"EXISTS (SELECT 1 FROM VALUES (1), (6) AS s(x) WHERE s.x > max($testTable.dept))",
+        Row(1, 2, true) :: Row(2, 2, true) :: Nil)
     ).foreach { case (selectList, inlineSelectList, having, expected) =>
       def query(list: String): String =
         s"SELECT $list FROM $testTable GROUP BY dept HAVING $having"
@@ -825,8 +830,8 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     // The outer reference `employee.dept * 10` equals the grouping expression that d10 carries
     // above the Aggregate. d10 is an ordinary alias, which the lateral column alias rewrite places
     // in a Project above the Aggregate because r references the lateral alias cnt. The reference
-    // stays as written, because the Projects also output dept, so column pruning can drop d10
-    // when an enclosing query does not select it.
+    // stays as written, because the Project directly under the HAVING Filter also outputs dept,
+    // so column pruning can drop d10 when an enclosing query does not select it.
     val exists =
       s"EXISTS (SELECT 1 FROM VALUES (10), (20) AS s(x) WHERE s.x = $testTable.dept * 10)"
     def outerAttrNames(df: DataFrame): Seq[String] = {
@@ -854,9 +859,9 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     val join = dfOverCnt.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
     val joinInputs = join.condition.get.references.filter(join.left.outputSet.contains)
     assert(joinInputs.map(_.name).toSeq === Seq("dept"))
-    // When the SELECT list renames dept, the Projects do not output dept, so the reference is
-    // pointed at d10, which the subquery then records as an outer attribute.
-    // The single-pass analyzer does not resolve the renamed form yet.
+    // When the SELECT list renames dept, the Project directly under the HAVING Filter does not
+    // output dept, so the reference is pointed at d10, which the subquery then records as an
+    // outer attribute. The single-pass analyzer does not resolve the renamed form yet.
     withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       def renamed(item: String): String =
         s"SELECT d FROM (SELECT dept AS d, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
