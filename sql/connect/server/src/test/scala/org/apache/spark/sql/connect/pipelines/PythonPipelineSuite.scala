@@ -31,7 +31,7 @@ import org.scalatest.Tag
 
 import org.apache.spark.SparkConf
 import org.apache.spark.api.python.PythonUtils
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.classic.ColumnConversions._
 import org.apache.spark.sql.connect.PythonTestDepsChecker
@@ -889,6 +889,55 @@ class PythonPipelineSuite
       val totalRow = df.filter("id IS NULL").collect().head
       assert(totalRow.getLong(1) == 3L && totalRow.getLong(2) == 3L)
     }
+  }
+
+  private val groupedNumericAggregateSource =
+    """@dp.materialized_view
+      |def src():
+      |  return spark.sql(
+      |    "SELECT * FROM VALUES ('a', 1, 'x'), ('a', 3, 'y'), ('b', 5, 'z') AS t(k, v, s)")
+      |""".stripMargin
+
+  test("SPARK-62599: grouped numeric aggregates work inside flow function") {
+    // (dataset, aggregate call, expected output columns, expected rows)
+    val cases = Seq(
+      ("sum_v", "sum('v')", Seq("k", "sum(v)"), Set(Row("a", 4L), Row("b", 5L))),
+      ("avg_v", "avg('v')", Seq("k", "avg(v)"), Set(Row("a", 2.0), Row("b", 5.0))),
+      ("mean_v", "mean('v')", Seq("k", "avg(v)"), Set(Row("a", 2.0), Row("b", 5.0))),
+      ("min_v", "min('v')", Seq("k", "min(v)"), Set(Row("a", 1), Row("b", 5))),
+      ("max_v", "max('v')", Seq("k", "max(v)"), Set(Row("a", 3), Row("b", 5))),
+      ("sum_all", "sum()", Seq("k", "sum(v)"), Set(Row("a", 4L), Row("b", 5L))))
+    val graph = buildGraph(groupedNumericAggregateSource + cases.map { case (name, agg, _, _) =>
+      s"""
+        |@dp.materialized_view
+        |def $name():
+        |  return spark.read.table("src").groupBy("k").$agg
+        |""".stripMargin
+    }.mkString)
+
+    val updateContext =
+      new PipelineUpdateContextImpl(graph, _ => (), storageRoot = storageRoot)
+    updateContext.pipelineExecution.runPipeline()
+    updateContext.pipelineExecution.awaitCompletion()
+
+    cases.foreach { case (name, _, columns, rows) =>
+      val df = spark.table(name)
+      assert(df.columns.toSeq == columns, name)
+      assert(df.collect().toSet == rows, name)
+    }
+  }
+
+  test("SPARK-62599: grouped numeric aggregate on a non-numeric column fails in flow function") {
+    val graph = buildGraph(groupedNumericAggregateSource +
+      """
+        |@dp.materialized_view
+        |def sum_s():
+        |  return spark.read.table("src").groupBy("k").sum("s")
+        |""".stripMargin).resolve(sessionCaseSensitive)
+
+    assert(graph.resolutionFailedFlows.map(_.identifier.table) == Seq("sum_s"))
+    val message = graph.resolutionFailedFlows.head.failure.head.getMessage
+    assert(message.contains("\"s\" is not a numeric column"))
   }
 
   test("MV/ST with partition columns works") {

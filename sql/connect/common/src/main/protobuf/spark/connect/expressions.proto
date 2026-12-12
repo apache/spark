@@ -54,6 +54,7 @@ message Expression {
     TypedAggregateExpression typed_aggregate_expression = 20;
     SubqueryExpression subquery_expression = 21;
     DirectShufflePartitionID direct_shuffle_partition_id = 22;
+    UnresolvedNumericAggregate unresolved_numeric_aggregate = 23;
 
     // This field is used to mark extensions to the protocol. When plugins generate arbitrary
     // relations they can add them here. During the planning the correct resolution is done.
@@ -384,6 +385,21 @@ message Expression {
 
     // (Optional) The id of corresponding connect plan.
     optional int64 plan_id = 2;
+  }
+
+  // Applies an aggregate function to columns of the input of an Aggregate relation, as
+  // RelationalGroupedDataset.sum, avg, min and max do, for clients that cannot read the input
+  // schema, for example inside a pipeline query function. Once the input is resolved, it expands
+  // into one aggregate expression per column. Each named column must be numeric, otherwise the
+  // analysis fails. With no named columns, every numeric column of the input is aggregated. It is
+  // only valid as a top-level aggregate expression of an Aggregate relation that is not a pivot.
+  message UnresolvedNumericAggregate {
+    // (Required) The name of the aggregate function: "avg", "max", "min" or "sum".
+    string function_name = 1;
+
+    // (Optional) The columns to aggregate, each parsed by 'parseAttributeName' in the server
+    // side.
+    repeated string col_names = 2;
   }
 
   // Extracts a value or values from an Expression

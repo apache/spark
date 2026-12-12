@@ -2094,6 +2094,9 @@ class SparkConnectPlanner(
       case proto.Expression.ExprTypeCase.CAST => transformCast(exp.getCast)
       case proto.Expression.ExprTypeCase.UNRESOLVED_REGEX =>
         transformUnresolvedRegex(exp.getUnresolvedRegex)
+      case proto.Expression.ExprTypeCase.UNRESOLVED_NUMERIC_AGGREGATE =>
+        // Valid positions are handled by transformRelationalGroupedAggregate.
+        throw InvalidInputErrors.unresolvedNumericAggregateOutsideAggregate()
       case proto.Expression.ExprTypeCase.UNRESOLVED_EXTRACT_VALUE =>
         transformUnresolvedExtractValue(exp.getUnresolvedExtractValue)
       case proto.Expression.ExprTypeCase.UPDATE_FIELDS =>
@@ -2504,6 +2507,14 @@ class SparkConnectPlanner(
     castExpr
   }
 
+  private def transformUnresolvedNumericAggregate(
+      agg: proto.Expression.UnresolvedNumericAggregate): Expression = {
+    if (!Set("avg", "max", "min", "sum").contains(agg.getFunctionName)) {
+      throw InvalidInputErrors.unresolvedNumericAggregateFunctionInvalid(agg.getFunctionName)
+    }
+    UnresolvedNumericAggregate(agg.getFunctionName, agg.getColNamesList.asScala.toSeq)
+  }
+
   private def transformUnresolvedRegex(regex: proto.Expression.UnresolvedRegex): Expression = {
     val caseSensitive = session.sessionState.conf.caseSensitiveAnalysis
     regex.getColName match {
@@ -2880,8 +2891,17 @@ class SparkConnectPlanner(
       rel.getGroupingExpressionsList.asScala.toSeq.map(transformExpression)
     val groupingExpressionsWithOrdinals =
       groupingExpressions.map(replaceOrdinalsInGroupingExpressions)
-    val aggExprs = rel.getAggregateExpressionsList.asScala.toSeq
-      .map(expr => transformExpressionWithTypedReduceExpression(expr, logicalPlan))
+    val aggExprs = rel.getAggregateExpressionsList.asScala.toSeq.map {
+      case expr if expr.hasUnresolvedNumericAggregate =>
+        // Pivot does not expand stars, so the aggregate would never resolve.
+        if (rel.getGroupType == proto.Aggregate.GroupType.GROUP_TYPE_PIVOT) {
+          throw InvalidInputErrors.unresolvedNumericAggregateInPivot()
+        }
+        withExpressionOrigin(expr) {
+          transformUnresolvedNumericAggregate(expr.getUnresolvedNumericAggregate)
+        }
+      case expr => transformExpressionWithTypedReduceExpression(expr, logicalPlan)
+    }
     val aliasedAgg = (groupingExpressions ++ aggExprs).map(toNamedExpression)
 
     rel.getGroupType match {
@@ -2907,7 +2927,6 @@ class SparkConnectPlanner(
         if (!rel.hasPivot) {
           throw InvalidInputErrors.aggregateWithPivotRequiresPivot()
         }
-
         val pivotExpr = transformExpression(rel.getPivot.getCol)
         val valueExprs = if (rel.getPivot.getValuesCount > 0) {
           rel.getPivot.getValuesList.asScala.toSeq.map(transformLiteral)
