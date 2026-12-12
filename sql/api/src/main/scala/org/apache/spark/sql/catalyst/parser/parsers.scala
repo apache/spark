@@ -57,8 +57,9 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
   protected def astBuilder: DataTypeAstBuilder
 
   protected def parse[T](command: String)(toResult: SqlBaseParser => T): T = {
-    val submitted = AbstractParser.submittedCommand(command)
-    parse(command, submitted, command != submitted, hasLocalMapper = false)(toResult)
+    val submitted = AbstractParser.preExpandedStatement
+    parse(command, submitted.getOrElse(command), submitted.nonEmpty, hasLocalMapper = false)(
+      toResult)
   }
 
   protected def parse[T](
@@ -88,7 +89,13 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
     AbstractParser.configureParser(parser, command, tokenStream, conf)
 
     try {
-      AbstractParser.executeWithTwoStageStrategy(parser, tokenStream, toResult)
+      ambient match {
+        case Some(input: PositionMapper.PreExpandedCommand) =>
+          CurrentOrigin.withOrigin(CurrentOrigin.get.copy(positionMapper = input.previous)) {
+            AbstractParser.executeWithTwoStageStrategy(parser, tokenStream, toResult)
+          }
+        case _ => AbstractParser.executeWithTwoStageStrategy(parser, tokenStream, toResult)
+      }
     } catch {
       case e: ParseException if e.command.isDefined =>
         throw e
@@ -510,16 +517,27 @@ object AbstractParser extends Logging {
     val origin = CurrentOrigin.get
     val input = new PositionMapper.PreExpandedCommand(
       submitted,
-      expanded,
+      parsingStatement = false,
       PositionMapper.parameterMapper(origin.positionMapper))
     CurrentOrigin.withOrigin(origin.copy(positionMapper = Some(input)))(f)
   }
 
-  private[sql] def submittedCommand(command: String): String =
-    CurrentOrigin.get.positionMapper match {
-      case Some(input: PositionMapper.PreExpandedCommand) if input.substitutedText == command =>
-        input.submitted
-      case _ => command
+  private[sql] def withStatementSource[T](f: => T): T = {
+    val origin = CurrentOrigin.get
+    origin.positionMapper match {
+      case Some(input: PositionMapper.PreExpandedCommand) if !input.parsingStatement =>
+        val source = new PositionMapper.PreExpandedCommand(
+          input.submitted,
+          parsingStatement = true,
+          input.previous)
+        CurrentOrigin.withOrigin(origin.copy(positionMapper = Some(source)))(f)
+      case _ => f
+    }
+  }
+
+  private[sql] def preExpandedStatement: Option[String] =
+    CurrentOrigin.get.positionMapper.collect {
+      case input: PositionMapper.PreExpandedCommand if input.parsingStatement => input.submitted
     }
 
   // Approximation based on experiments. Used to estimate the size of the DFA cache for the

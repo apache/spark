@@ -194,4 +194,20 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
       }, "UNSUPPORTED_FILE_TYPE", sqlState = Some("0A000"))
     }
   }
+
+  test("failUnsupportedDataType retains the throwing stack when a position is attached") {
+    withSQLConf(SQLConf.TIME_TYPE_ENABLED.key -> "false") {
+      val error = intercept[AnalysisException] {
+        TypeUtils.failUnsupportedDataType(TimeType(), SQLConf.get, Origin())
+      }
+      val origin = Origin(line = Some(1), startPosition = Some(7), startIndex = Some(7),
+        stopIndex = Some(10), sqlText = Some("SELECT TIME"))
+      val positioned = error.withPosition(origin)
+      checkError(positioned, "UNSUPPORTED_TIME_TYPE", sqlState = "0A000",
+        context = ExpectedContext("TIME", 7, 10))
+      assert(positioned.line == origin.line && positioned.startPosition == origin.startPosition)
+      assert(positioned.getStackTrace.toSeq == error.getStackTrace.toSeq)
+      assert(positioned.withPosition(Origin()) eq positioned)
+    }
+  }
 }

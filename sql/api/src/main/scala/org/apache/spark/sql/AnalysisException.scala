@@ -231,6 +231,10 @@ private[sql] class DisabledTypeException(condition: String, source: Origin)
     extends AnalysisException(condition, Map.empty[String, String], source.forTypeError) {
   private val hasOrigin = source != Origin()
 
-  override def withPosition(origin: Origin): AnalysisException =
-    if (hasOrigin) this else new DisabledTypeException(condition, origin)
+  override def withPosition(origin: Origin): AnalysisException = {
+    if (hasOrigin) return this
+    val positioned = new DisabledTypeException(condition, origin)
+    positioned.setStackTrace(getStackTrace)
+    positioned
+  }
 }

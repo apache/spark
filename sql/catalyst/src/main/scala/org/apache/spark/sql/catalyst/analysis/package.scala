@@ -102,7 +102,10 @@ package object analysis {
     }
   }
 
-  /** Catches any AnalysisExceptions thrown by `f` and attaches `t`'s position if any. */
+  /**
+   * Offers `t`'s position to an AnalysisException thrown by `f`. The exception can retain its
+   * own location or omit one when its source cannot be mapped.
+   */
   def withPosition[A](t: TreeNode[_])(f: => A): A = {
     try f catch {
       case a: AnalysisException =>

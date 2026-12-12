@@ -83,7 +83,7 @@ class SparkSqlParser extends AbstractSqlParser {
    */
   override def parsePlanWithParameters(
       sqlText: String,
-      parameterContext: ParameterContext): LogicalPlan = {
+      parameterContext: ParameterContext): LogicalPlan = AbstractParser.withStatementSource {
     parseWithParameters(sqlText, parameterContext) { parser =>
       val ctx = parser.compoundOrSingleStatement()
       withErrorHandling(ctx, Some(sqlText)) {
@@ -174,7 +174,7 @@ class SparkSqlParser extends AbstractSqlParser {
     // Step 3: Set up the origin with SQL text and position mapper to enable
     // parameter-aware error reporting.
     val currentOrigin = CurrentOrigin.get
-    val submitted = AbstractParser.submittedCommand(command)
+    val submitted = AbstractParser.preExpandedStatement
     val originToUse = if (hasParameters) {
       // Set up origin with the substituted SQL text and position mapper for
       // proper error reporting.
@@ -192,7 +192,8 @@ class SparkSqlParser extends AbstractSqlParser {
     // Parse with the origin containing position mapper.
     // CurrentOrigin.withOrigin automatically restores the previous origin.
     CurrentOrigin.withOrigin(originToUse) {
-      super.parse(paramSubstituted, submitted, variableSubstituted != submitted,
+      super.parse(paramSubstituted, submitted.getOrElse(command),
+        submitted.nonEmpty || variableSubstituted != command,
         hasLocalMapper = hasParameters)(toResult)
     }
   }

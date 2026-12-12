@@ -84,7 +84,7 @@ abstract class AbstractSqlParser extends AbstractParser with ParserInterface {
 
   /** Creates LogicalPlan for a given SQL string of query. */
   override def parseQuery(sqlText: String): LogicalPlan =
-    parse(sqlText) { parser =>
+    parseStatement(sqlText) { parser =>
       if (!SQLConf.get.getConf(SQLConf.LEGACY_PARSE_QUERY_WITHOUT_EOF)) {
         val ctx = parser.singleQuery()
 
@@ -101,7 +101,7 @@ abstract class AbstractSqlParser extends AbstractParser with ParserInterface {
     }
 
   /** Creates LogicalPlan for a given SQL string. */
-  override def parsePlan(sqlText: String): LogicalPlan = parse(sqlText) { parser =>
+  override def parsePlan(sqlText: String): LogicalPlan = parseStatement(sqlText) { parser =>
     val ctx = parser.compoundOrSingleStatement()
     withErrorHandling(ctx, Some(sqlText)) {
       astBuilder.visitCompoundOrSingleStatement(ctx) match {
@@ -113,6 +113,9 @@ abstract class AbstractSqlParser extends AbstractParser with ParserInterface {
       }
     }
   }
+
+  private def parseStatement[T](sqlText: String)(toResult: SqlBaseParser => T): T =
+    AbstractParser.withStatementSource(parse(sqlText)(toResult))
 
   override def parseRoutineParam(sqlText: String): StructType = parse(sqlText) { parser =>
     val ctx = parser.singleRoutineParamList()

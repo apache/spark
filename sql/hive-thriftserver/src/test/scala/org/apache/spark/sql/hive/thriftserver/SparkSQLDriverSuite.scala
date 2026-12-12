@@ -19,36 +19,53 @@ package org.apache.spark.sql.hive.thriftserver
 
 import org.apache.spark.{SparkContext, SparkException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
-import org.apache.spark.sql.{AnalysisException, MyParser, SparkSession}
+import org.apache.spark.sql.{MyParser, SparkSession}
+import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.Utils.REDACTION_REPLACEMENT_TEXT
 
 class SparkSQLDriverSuite extends SharedSparkSession {
 
-  Seq(false, true).foreach { extension =>
+  Seq("stock", "delegate", "trim").foreach { extension =>
     test(s"disabled types omit locations after CLI variable substitution (extension=$extension)") {
       val builder = SparkSession.builder().sparkContext(spark.sparkContext)
         .config(SQLConf.VARIABLE_SUBSTITUTE_ENABLED.key, true).config("testvar", "t")
+        .config("padding", "")
         .config(SQLConf.TIME_TYPE_ENABLED.key, false)
         .config(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key, false)
-      if (extension) builder.withExtensions(_.injectParser(MyParser))
+      val target = "TIMESTAMP_NTZ(9)"
+      val nanosParameters = Map("featureName" -> "Nanosecond-precision timestamp types",
+        "configKey" -> "spark.sql.timestampNanosTypes.enabled", "configValue" -> "true")
+      if (extension == "delegate") builder.withExtensions(_.injectParser(MyParser))
+      if (extension == "trim") {
+        builder.withExtensions(_.injectParser { (session, parser) =>
+          new MyParser(session, parser) {
+            override def parsePlan(sqlText: String): LogicalPlan = {
+              assert(sqlText.endsWith(" ") && !sqlText.contains("${testvar}"))
+              val independent = intercept[SparkException](parser.parseDataType(target))
+              checkError(independent, "FEATURE_NOT_ENABLED", parameters = nanosParameters,
+                context = ExpectedContext(target, 0, target.length - 1))
+              super.parsePlan(sqlText.trim)
+            }
+          }
+        })
+      }
       val session = builder.create()
       session.withActive {
-        assert(session.sessionState.sqlParser.isInstanceOf[MyParser] == extension)
+        assert(session.sessionState.sqlParser.isInstanceOf[MyParser] == (extension != "stock"))
         val driver = new SparkSQLDriver(session)
         try {
-          val column = intercept[AnalysisException] {
-            driver.run("ALTER TABLE ${testvar} REPLACE COLUMNS (ok INT, bad TIME)")
-          }
+          val statement = "ALTER TABLE ${testvar} REPLACE COLUMNS (ok INT, bad TIME) ${padding}"
+          val column = intercept[ParseException](driver.run(statement))
           checkError(column, "UNSUPPORTED_TIME_TYPE", sqlState = Some("0A000"))
           assert(column.line.isEmpty && column.startPosition.isEmpty)
+          assert(column.command.contains(statement))
           val timestamp = intercept[SparkException] {
-            driver.run("SELECT '${testvar}', CAST(NULL AS TIMESTAMP_NTZ(9))")
+            driver.run(s"SELECT '$${testvar}', CAST(NULL AS $target) $${padding}")
           }
-          checkError(timestamp, "FEATURE_NOT_ENABLED", parameters = Map(
-            "featureName" -> "Nanosecond-precision timestamp types",
-            "configKey" -> "spark.sql.timestampNanosTypes.enabled", "configValue" -> "true"))
+          checkError(timestamp, "FEATURE_NOT_ENABLED", parameters = nanosParameters)
           assert(!timestamp.getMessage.contains('^'))
         } finally {
           driver.close()

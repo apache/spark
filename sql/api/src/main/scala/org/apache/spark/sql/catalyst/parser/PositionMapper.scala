@@ -176,9 +176,9 @@ object PositionMapper {
 
   private[sql] final class PreExpandedCommand(
       val submitted: String,
-      expanded: String,
+      val parsingStatement: Boolean,
       previous: Option[PositionMapper])
-      extends TypeErrorSource(expanded, None, previous)
+      extends TypeErrorSource(submitted, None, previous)
 
   private[sql] def parameterMapper(mapper: Option[PositionMapper]): Option[PositionMapper] =
     mapper match {
