@@ -130,7 +130,7 @@ will still work correctly for both multinomial and binary cases.
 **Deprecations**
 
 * `OneHotEncoder` has been deprecated and will be removed in `3.0`. It has been replaced by the
-new [`OneHotEncoderEstimator`](ml-features.html#onehotencoderestimator)
+new [`OneHotEncoderEstimator`](ml-features.html#onehotencoder)
 (see [SPARK-13030](https://issues.apache.org/jira/browse/SPARK-13030)). **Note** that
 `OneHotEncoderEstimator` will be renamed to `OneHotEncoder` in `3.0` (but
 `OneHotEncoderEstimator` will be kept as an alias).
