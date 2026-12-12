@@ -4726,12 +4726,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     )
   }
 
-  def lateralColumnAliasInGeneratorUnsupportedError(
-      lcaNameParts: Seq[String], generatorExpr: Expression): Throwable = {
+  def lateralColumnAliasInGeneratorWithWindowUnsupportedError(
+      windowAliasNames: Seq[String], generatorExpr: Expression): Throwable = {
     new AnalysisException(
-      errorClass = "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR",
+      errorClass =
+        "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR",
       messageParameters = Map(
-        "lca" -> toSQLId(lcaNameParts),
+        "lca" -> windowAliasNames.map(name => toSQLId(Seq(name))).mkString(", "),
         "generatorExpr" -> toSQLExpr(generatorExpr)
       )
     )

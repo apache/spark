@@ -501,10 +501,11 @@ struct<>
 -- !query output
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
   "sqlState" : "42703",
   "messageParameters" : {
-    "objectName" : "`a`"
+    "objectName" : "`a`",
+    "proposal" : "`col`, `_lca_a`"
   },
   "queryContext" : [ {
     "objectType" : "",
@@ -584,10 +585,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR",
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR",
   "sqlState" : "0A000",
   "messageParameters" : {
-    "generatorExpr" : "\"explode(array(lateralAliasReference(cnt)))\"",
+    "generatorExpr" : "\"explode(array(cnt))\"",
     "lca" : "`cnt`"
   }
 }
@@ -601,10 +602,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR",
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR",
   "sqlState" : "0A000",
   "messageParameters" : {
-    "generatorExpr" : "\"explode(array(lateralAliasReference(cnt)))\"",
+    "generatorExpr" : "\"explode(array(cnt))\"",
     "lca" : "`cnt`"
   }
 }
