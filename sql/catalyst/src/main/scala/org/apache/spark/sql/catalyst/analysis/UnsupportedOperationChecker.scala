@@ -1246,7 +1246,8 @@ object UnsupportedOperationChecker extends Logging {
         // As in checkForStreamStreamJoinWatermark, only whether a cutoff exists matters, and the
         // conf is the one that the run restores from the checkpoint. As there, every conjunct
         // counts: an outer join whose input only a conjunct that does not rise bounds fails at
-        // its first micro-batch, see StreamingSymmetricHashJoinExec.checkStateEviction.
+        // its first micro-batch when that input has a watermark of its own, and logs a warning
+        // when it has none, see StreamingSymmetricHashJoinExec.checkStateEviction.
         case None if StreamingJoinHelper.getStateValueWatermark(
             state.outputSet, other.outputSet, join.condition, Some(1000000),
             inexactTermsAsExact = false,

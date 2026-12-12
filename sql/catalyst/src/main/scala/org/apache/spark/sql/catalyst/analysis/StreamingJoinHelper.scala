@@ -119,8 +119,13 @@ object JoinEvictionRules {
         !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS),
       wholeInputFallback = legacyMode || restoredEviction,
       anySignCutoffs = conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS),
+      // Without a late filter on such an input, only a cutoff that rises with the other input's
+      // watermark and that is lowered for inexact terms keeps every row that can still match, so
+      // the confs that restore the earlier cutoff rules keep such an input too.
       evictWithoutOwnWatermark = !legacyMode &&
-        !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_KEEP_INPUT_WITHOUT_WATERMARK))
+        !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_KEEP_INPUT_WITHOUT_WATERMARK) &&
+        !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS) &&
+        !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT))
   }
 }
 

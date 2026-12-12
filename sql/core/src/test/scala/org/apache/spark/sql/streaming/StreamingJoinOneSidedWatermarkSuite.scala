@@ -192,8 +192,9 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
 
   // A legacy calendar interval of one day is added in the session time zone, where the day
   // before 2026-11-01 12:00 PST lasts 25 hours, so the solver lowers the cutoff through it by the
-  // zone's range of UTC offsets. A day-time interval of one day is 24 hours in every zone. Either
-  // way the left row still meets the right row.
+  // zone's range of UTC offsets. Spark adds the whole day of a day-time interval in that zone
+  // too, so the solver lowers it the same way. Either way the left row still meets the right
+  // row.
   for {
     version <- Seq(2, 4)
     legacyInterval <- Seq(false, true)
@@ -300,10 +301,15 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
           val (leftInput, rightInput, joined) = oneSidedJoin(
             "lt BETWEEN rt - INTERVAL 24 HOURS AND rt", "left_outer")
           val day = 86400
-          testStream(joined)(
-            AddData(leftInput, (1, 5)), CheckNewAnswer(),
-            AddData(rightInput, (9, day + 100)), CheckNewAnswer(),
-            AddData(rightInput, (9, day + 200)), CheckNewAnswer(Row(1, null, 5, null)))
+          val logAppender = new LogAppender("evicted input without its own watermark")
+          withLogAppender(logAppender, level = Some(Level.WARN)) {
+            testStream(joined)(
+              AddData(leftInput, (1, 5)), CheckNewAnswer(),
+              AddData(rightInput, (9, day + 100)), CheckNewAnswer(),
+              AddData(rightInput, (9, day + 200)), CheckNewAnswer(Row(1, null, 5, null)))
+          }
+          // The input is evicted, so the first micro-batch logs no warning that it is not.
+          assert(!warnings(logAppender).exists(_.contains("state eviction never removes")))
         }
       }
     }
@@ -324,6 +330,37 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
         "The left input of a stream-stream LEFT OUTER join has no watermark, and state " +
           "eviction never removes its rows") && w.contains("rises with the watermark")))
     }
+  }
+
+  // A run whose cutoff rules are those of earlier versions, as a checkpoint written before this
+  // change restores them, never evicts such an input, and neither would a new checkpoint for this
+  // condition, whose only bound does not rise with the watermark. So the warning names a rising
+  // time range, not a new checkpoint. The legacy mode never evicts such an input either, so the
+  // warning names a watermark on that input.
+  test("the warning of a never-evicted input names the remedy that takes effect") {
+    def warning(bound: String, confs: (String, String)*): String = {
+      var logged = Seq.empty[String]
+      withJoinConf(2) {
+        withSQLConf(confs: _*) {
+          val (leftInput, _, joined) = oneSidedJoin(bound, "left_outer")
+          val logAppender = new LogAppender("never-evicted input")
+          withLogAppender(logAppender, level = Some(Level.WARN)) {
+            testStream(joined)(AddData(leftInput, (1, 5)), CheckNewAnswer())
+          }
+          logged = warnings(logAppender).filter(_.contains("state eviction never removes"))
+        }
+      }
+      assert(logged.size == 1, logged)
+      logged.head
+    }
+    val anySign = warning("CAST(lt AS LONG) + CAST(rt AS LONG) > 100",
+      keepKey -> "true", SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true")
+    assert(anySign.contains("rises with the watermark") &&
+      !anySign.contains("Start the query from a new checkpoint"))
+    val legacy = warning("lt BETWEEN rt - INTERVAL 5 SECONDS AND rt + INTERVAL 5 SECONDS",
+      SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false")
+    assert(legacy.contains("The legacy mode never evicts such an input, so add a watermark to " +
+      "that input.") && !legacy.contains("rises with the watermark"))
   }
 
   // A checkpoint written before keepInputWithoutWatermark existed restores it as true, records it,

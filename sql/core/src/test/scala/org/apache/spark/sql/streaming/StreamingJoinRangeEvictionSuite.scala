@@ -803,10 +803,11 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
 
   // With both watermarks, the other input of a full outer join whose condition bounds only one
-  // input is not evicted, so its unmatched rows are never emitted, as in earlier versions. With
-  // the left watermark only, the condition bounds the right input, which is evicted. The
-  // watermark direction check rejects such a new join, so the test runs it as a query restarted
-  // from a checkpoint of an earlier version, which only warns.
+  // input is not evicted, so its unmatched rows are never emitted, as in earlier versions. The
+  // watermark direction check rejects such a new join, so the test runs a new query that accepts
+  // the unsafe watermark direction. With the left watermark only, the condition bounds the right
+  // input, which has no watermark, and that query evicts it; a query restarted from a checkpoint
+  // of an earlier version would evict neither input.
   for (version <- Seq(2, 4)) {
     Seq(true, false).foreach { rightWatermark =>
       test(s"full outer join whose condition bounds only one input, V$version, " +

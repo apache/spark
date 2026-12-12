@@ -589,7 +589,9 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     }
     // The cutoffs follow their own conf.
     withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true") {
-      assert(JoinEvictionRules.fromConf(SQLConf.get) === fixed.copy(inexactTermsAsExact = true))
+      // An input without its own watermark is evicted only with the cutoff rules of this version.
+      assert(JoinEvictionRules.fromConf(SQLConf.get) ===
+        fixed.copy(inexactTermsAsExact = true, evictWithoutOwnWatermark = false))
     }
     withSQLConf(
         SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key -> "true") {
@@ -605,7 +607,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     }
     withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true") {
       val earlierCutoffs = JoinEvictionRules.fromConf(SQLConf.get)
-      assert(earlierCutoffs === fixed.copy(anySignCutoffs = true))
+      assert(earlierCutoffs ===
+        fixed.copy(anySignCutoffs = true, evictWithoutOwnWatermark = false))
       assert(earlierCutoffs.cutoffConjuncts === CutoffConjuncts.AnySign)
     }
     assert(fixed.cutoffConjuncts === CutoffConjuncts.RisingOnly)

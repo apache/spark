@@ -118,9 +118,12 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   The join keeps more state, emits unmatched outer rows later, and its output watermark, which
   later stateful operators use, can fall further behind, by up to the same amount. A condition
   that adds the times of both inputs through casts, as in
-  `CAST(lt AS BIGINT) + CAST(rt AS BIGINT) > c`, still gets a cutoff that a later row far above
-  the watermark can undercut, so such a join can still lose matches. The checkpoint does not
-  record the session time zone, so a query restarted in another zone uses that zone's margin.
+  `CAST(lt AS BIGINT) + CAST(rt AS BIGINT) > c`, gets no cutoff in a new query, as the entry below
+  on time ranges whose bound does not rise describes. A query restarted from a checkpoint written
+  by an earlier Spark version, and the legacy mode, still give it a cutoff that a later row far
+  above the watermark can undercut, so such a join can still lose matches there. The checkpoint
+  does not record the session time zone, so a query restarted in another zone uses that zone's
+  margin.
   Queries restarted from checkpoints written by earlier Spark versions keep their previous
   behavior.
 
@@ -351,8 +354,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     `leftTime > 100 - rightTime`. Earlier versions removed rows that later rows of the other
     input still matched, so the join lost those matches. It now keeps them.
 
-  A new outer join without a watermark in the join keys whose only time ranges are of these two
-  kinds now fails in its first micro-batch, because it would never output its unmatched rows. A
+  A new outer join without a watermark in the join keys whose only time ranges on an input it
+  emits are of these two kinds now fails in its first micro-batch, because it would never output
+  its unmatched rows, when that input has a watermark of its own. When it has none, the join logs
+  a warning instead, as the entry below on inputs without a watermark of their own describes, and
+  a full outer join with a watermark on one input only already fails when it starts. A
   new query in which an operator that drops late rows follows a join whose only time ranges on an
   input are of these two kinds fails too, as described above for an input whose state is never
   evicted. To run such a query, add a time range such as
@@ -364,14 +370,17 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   condition bounds by the other input's watermark. For example, in
   `leftTime BETWEEN rightTime - INTERVAL 5 SECONDS AND rightTime + INTERVAL 5 SECONDS` with a
   watermark only on `rightTime`, the left input is evicted by `leftTime`, and a left outer join
-  emits a left row without a match once the right watermark passes it. Earlier versions never
+  emits a left row without a match once the right watermark passes the row's time plus 5 seconds.
+  Earlier versions never
   evicted such an input, so its state grew without limit and an outer join never emitted its
   unmatched rows.
   - Inexact bounds: where the condition bounds the column only through a cast to a number that
     can round, or through whole days added in a time zone with daylight saving, the cutoff is
     lowered by the most that the bound can be off, so the join keeps every row that a later row
-    of the other input can still match. A day-time interval, such as `INTERVAL 24 HOURS`, is exact
-    in every time zone.
+    of the other input can still match. Spark adds the whole days of any interval of a day or
+    more, `INTERVAL 24 HOURS` included, in the session time zone, so the cutoff through it is
+    lowered by that zone's range of UTC offsets: an hour in America/Los_Angeles, and nothing in a
+    zone with a fixed offset such as UTC.
   - Inputs that are not evicted: an outer join that emits the unmatched rows of an input without
     a watermark of its own, which state eviction never removes although the other input has a
     watermark, logs a warning at its first micro-batch, as it never emits those rows. Bound a
@@ -380,8 +389,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   - Restarted queries: a query restarted from a checkpoint of an earlier version keeps never
     evicting such an input, in every micro-batch, and logs the same warning for an outer join;
     start it from a new checkpoint to use the new eviction.
-  - State format version 4 keeps such an input's state out of its index and evicts it by a scan
-    of that input's whole state in each micro-batch.
+  - Cost: every state format reads every row of such an input's state in each micro-batch to evict
+    it. State formats 1 to 3 test each stored row, and state format 4 keeps such an input's state
+    out of its index and scans its whole state. Inner and left semi joins, which earlier versions
+    never evicted, now pay that cost for bounded state.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
