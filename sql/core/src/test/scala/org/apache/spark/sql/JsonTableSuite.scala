@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.{SparkException, SparkNumberFormatException, SparkThrowable}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -499,6 +499,28 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
       Seq(Row(BigDecimal("123456789.123456789123456789"), "123456789.123456789123456789")))
   }
 
+  test("SPARK-62420: a number with an exponent too large for BigDecimal keeps its source text") {
+    // Reserializing a matched value converts each fraction or exponent number to BigDecimal, which
+    // cannot hold these exponents. They are valid JSON, so they keep their text as written instead
+    // of failing the query, both as row items and nested in a structure-valued column.
+    val item = """{"x":[2.50,1e9999999999,-1E-9999999999],"y":"z"}"""
+    val json = s"""{"items":[1e9999999999,-1E-9999999999,$item]}"""
+    checkAnswer(
+      sql(s"SELECT * FROM json_table('$json', '$$.items[*]' COLUMNS (v STRING PATH '$$'))"),
+      Seq(Row("1e9999999999"), Row("-1E-9999999999"), Row(item)))
+    // A numeric column follows the normal cast rules for that text.
+    val query = "SELECT * FROM json_table('[1e9999999999]', '$[*]' " +
+      "COLUMNS (d DOUBLE PATH '$', n DECIMAL(10, 0) PATH '$'))"
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      checkAnswer(sql(query), Row(Double.PositiveInfinity, null))
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val e = intercept[SparkNumberFormatException](sql(query).collect())
+      assert(e.getCondition == "CAST_INVALID_INPUT")
+      assert(e.getMessageParameters.get("expression") == "'1e9999999999'")
+    }
+  }
+
   test("array of strings as the row source keeps string content") {
     val df = sql(
       """
@@ -845,7 +867,6 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
         """{"items":[{"id":"x"}]""" -> "$.items[*]",
         """{"id":"x"} garbage""" -> "$",
         """{"id":"x"} garbage""" -> "$.absent[*]",
-        // An exponent beyond BigDecimal's range fails only when it is read.
         """{"id":1e9999999999} garbage""" -> "$",
         """[{"id":1e9999999999}] garbage""" -> "$[*]").foreach { case (json, rowPath) =>
         checkAnswer(
@@ -936,34 +957,18 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62413: LIMIT returns the rows before a value that fails only when read") {
-    // The document is well-formed, but reading the second row's exponent, which is beyond
-    // BigDecimal's range, fails.
-    Seq("", " ERROR ON ERROR").foreach { onError =>
+  test("SPARK-62420: a column reads an exponent too large for BigDecimal as its source text") {
+    // Under a row path with or without [*], and where another column's path extends the number.
+    val cases = Seq(
+      ("""[{"v":1},{"v":1e9999999999}]""", "$[*]", "v STRING PATH '$.v'",
+        Seq(Row("1"), Row("1e9999999999"))),
+      ("""{"v":1e9999999999}""", "$", "v STRING PATH '$.v'", Seq(Row("1e9999999999"))),
+      ("""{"v":1e9999999999}""", "$", "v STRING PATH '$.v', w STRING PATH '$.v.w'",
+        Seq(Row("1e9999999999", null))))
+    for ((json, rowPath, columns, rows) <- cases; onError <- Seq("", " ERROR ON ERROR")) {
       checkAnswer(
-        sql(
-          s"""
-             |SELECT * FROM json_table('[{"v":1},{"v":1e9999999999}]', '$$[*]'
-             |  COLUMNS (v STRING PATH '$$.v')$onError) t
-             |LIMIT 1
-           """.stripMargin),
-        Row("1"))
-    }
-  }
-
-  test("SPARK-62413: a row path without [*] fails on an exponent that a column reads") {
-    // The document is well-formed, so this is not an ON ERROR case: reading the exponent, which is
-    // beyond BigDecimal's range, fails the query in both modes.
-    Seq("", " ERROR ON ERROR").foreach { onError =>
-      val e = intercept[Exception] {
-        sql(
-          s"""
-             |SELECT * FROM json_table('{"v":1e9999999999}', '$$'
-             |  COLUMNS (v STRING PATH '$$.v')$onError) t
-           """.stripMargin).collect()
-      }
-      val causes = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq
-      assert(causes.exists(_.isInstanceOf[NumberFormatException]), causes)
+        sql(s"SELECT * FROM json_table('$json', '$rowPath' COLUMNS ($columns)$onError) t"),
+        rows)
     }
   }
 }
