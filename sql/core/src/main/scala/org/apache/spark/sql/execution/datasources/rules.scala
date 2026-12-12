@@ -24,6 +24,8 @@ import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
+import org.apache.spark.internal.Logging
+import org.apache.spark.internal.LogKeys.TABLE_NAME
 import org.apache.spark.sql.{AnalysisException, SaveMode}
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog._
@@ -31,7 +33,7 @@ import org.apache.spark.sql.catalyst.expressions.{Expression, InputFileBlockLeng
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.FileTypeColumnUsage
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, FileTypeColumnUsage}
 import org.apache.spark.sql.catalyst.util.TypeUtils._
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -627,7 +629,7 @@ case class QualifyLocationWithWarehouse(catalog: SessionCatalog) extends Rule[Lo
  * catalog if evolution was detected.
  * It does so by walking the resolved plan looking for View operators for persisted views.
  */
-object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
+object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) with Logging {
   def apply(plan: LogicalPlan): Unit = {
     plan.foreach {
       case View(metaData, false, viewQuery, _)
@@ -641,7 +643,15 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
           viewSchemaMode == SchemaEvolution && viewFields.length != viewQueryFields.length
         val fieldNames = viewQuery.schema.fieldNames
 
-        val redo = redoSignature || viewFields.zipWithIndex.exists { case (field, index) =>
+        // A view WITH SCHEMA EVOLUTION takes the CHAR and VARCHAR types of its query, such as the
+        // widest CHAR length of a set operation, which a view stored before had shorter.
+        val rawTypesChanged = viewSchemaMode == SchemaEvolution && !redoSignature &&
+          viewFields.zip(viewQueryFields).exists { case (field, planField) =>
+            CharVarcharUtils.getRawTypeString(field.metadata) !=
+              CharVarcharUtils.getRawTypeString(planField.metadata)
+          }
+
+        val schemaChanged = redoSignature || viewFields.zipWithIndex.exists { case (field, index) =>
           val planField = viewQueryFields(index)
           (field.dataType != planField.dataType ||
             field.nullable != planField.nullable ||
@@ -650,7 +660,7 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
               field.name != planField.name)))
         }
 
-        if (redo) {
+        if (schemaChanged || rawTypesChanged) {
           val newSchema = if (viewSchemaMode == SchemaTypeEvolution) {
             val newFields = viewQuery.schema.map {
               case StructField(name, dataType, nullable, _) =>
@@ -681,6 +691,12 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
           try {
             session.sessionState.catalog.alterTable(updatedViewMeta)
           } catch {
+            // A view whose only change is the CHAR and VARCHAR types it evolves to is still read
+            // correctly, as a view WITH SCHEMA EVOLUTION returns the types of its query.
+            case NonFatal(e) if !schemaChanged =>
+              logWarning(log"Failed to update the CHAR and VARCHAR types of the view " +
+                log"${MDC(TABLE_NAME, metaData.qualifiedName)} in the catalog. They are updated " +
+                log"again when the view is read.", e)
             case NonFatal(e) =>
               throw new SparkException(
                 errorClass = "FAILED_UPDATE_VIEW_SCHEMA",
