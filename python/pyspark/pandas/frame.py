@@ -7615,14 +7615,21 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
 
         column_labels = []
         for label in self._internal.column_labels:
+            dtype = self._psser_for(label).dtype
+            # pandas 3 datetime units like 'us' fail infer_dtype_from_object; use the generic type.
+            if dtype.type in (np.datetime64, np.timedelta64):
+                numpy_type = dtype.type
+            else:
+                numpy_type = infer_dtype_from_object(dtype.name)
+
             if len(include_list) > 0:
                 should_include = (
-                    infer_dtype_from_object(self._psser_for(label).dtype.name) in include_numpy_type
+                    numpy_type in include_numpy_type
                     or self._internal.spark_type_for(label) in include_spark_type
                 )
             else:
                 should_include = not (
-                    infer_dtype_from_object(self._psser_for(label).dtype.name) in exclude_numpy_type
+                    numpy_type in exclude_numpy_type
                     or self._internal.spark_type_for(label) in exclude_spark_type
                 )
 
