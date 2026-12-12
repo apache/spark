@@ -21,15 +21,19 @@ import java.sql.{Date, Timestamp}
 import java.time.{Duration, Instant, LocalDate, LocalDateTime, Period}
 import java.time.temporal.ChronoUnit
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 import org.apache.hadoop.io.{LongWritable, Text}
 import org.apache.hadoop.mapreduce.lib.input.{TextInputFormat => NewTextInputFormat}
 import org.scalatest.matchers.should.Matchers._
 
-import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException}
+import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException,
+  TaskContext}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.UpdateFieldsBenchmark._
 import org.apache.spark.sql.catalyst.expressions.{GetStructField, InSet, Literal, NamedExpression,
   UpdateFields, With, WithField}
+import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{outstandingTimezonesIds, outstandingZoneIds}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
@@ -1130,6 +1134,307 @@ class ColumnExpressionSuite extends SharedSparkSession {
           spark.sql(query),
           Seq(Row(0L, 0L), Row(1L, 2L), Row(2L, 6L), Row(3L, 12L)))
       }
+    }
+  }
+
+  test("SPARK-62323: a NULLIF or BETWEEN in a lambda function reads its input once per element") {
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      onEachEvalPath {
+        // A definition that reads `x` was inlined, so each reference drew its own value, and
+        // `nullif(_, true)` returned true and the empty BETWEEN window held for about a quarter and
+        // a sixth of the 200 elements.
+        checkAnswer(
+          spark.sql("SELECT " +
+            "size(filter(transform(sequence(1, 200), " +
+            "x -> nullif(rand(1) + x * 0 > 0.5, true)), v -> v)), " +
+            "size(filter(transform(sequence(1, 200), " +
+            "x -> rand(2) + x * 0 BETWEEN 0.6 AND 0.4), v -> v))"),
+          Row(0, 0))
+        // A definition that reads no lambda variable was evaluated once per row, so every element
+        // got the same value, and it was evaluated even for an empty array (the ANSI case below).
+        checkAnswer(
+          spark.sql(
+            "SELECT size(array_distinct(transform(sequence(1, 100), x -> nullif(rand(3), 2))))"),
+          Row(100))
+        // A nondeterministic definition keeps its `With` too, so every element compares against
+        // the same draw.
+        checkAnswer(
+          spark.sql("SELECT size(filter(transform(sequence(1, 200), " +
+            "x -> nullif(rand(5) > 0.5, true)), v -> v)) FROM range(1)"),
+          Row(0))
+        // GCM generates an IV on each call. NULLIF must compare and return the same bit.
+        val firstByte = "substring(hex(aes_encrypt(cast(id as string), 'abcdefghijklmnop')), 1, 2)"
+        val bit = s"getbit(cast(conv($firstByte, 16, 10) as int), 0)"
+        checkAnswer(
+          spark.sql(
+            s"""SELECT size(filter(transform(sequence(1, 200), x -> nullif($bit, 0)), v -> v = 0))
+               |FROM range(3)""".stripMargin),
+          Seq.fill(3)(Row(0)))
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          val df = Seq((Seq.empty[Int], 4, 0), (Seq(1, 2), 4, 2)).toDF("arr", "a", "b")
+          checkAnswer(
+            df.selectExpr("transform(arr, x -> nullif(a / b, 1))"),
+            Seq(Row(Seq.empty[Double]), Row(Seq(2.0, 2.0))))
+          // `zip_with` and `map_zip_with` evaluate their second argument only if the first one is
+          // not null, and `aggregate` its start value only if the array is not null.
+          checkAnswer(
+            df.selectExpr(
+              "zip_with(CAST(NULL AS ARRAY<INT>), array(nullif(a / b, 1)), (x, y) -> y)",
+              "map_zip_with(CAST(NULL AS MAP<INT, INT>), map(1, nullif(a / b, 1)), " +
+                "(k, v1, v2) -> v2)",
+              "aggregate(CAST(NULL AS ARRAY<INT>), nullif(a / b, 1), (acc, x) -> acc)"),
+            Seq(Row(null, null, null), Row(null, null, null)))
+          // An expensive definition keeps its `With` in those arguments, and it is evaluated when
+          // the argument is reached. One nested in the lambda of a generated function runs there.
+          checkAnswer(
+            Seq((Seq(1, 2), 4)).toDF("arr", "a").selectExpr(
+              "zip_with(arr, array(nullif(array_join(array(cast(a as string)), '-'), 'x')), " +
+                "(x, y) -> y)",
+              "map_zip_with(map(1, 0), map(1, nullif(array_join(array(cast(a as string)), " +
+                "'-'), 'x')), (k, v1, v2) -> v2)",
+              "aggregate(arr, nullif(array_join(array(cast(a as string)), '-'), 'x'), " +
+                "(acc, x) -> concat(acc, cast(x as string)))",
+              "transform(arr, x -> nullif(nullif(x + length(array_join(array(cast(x as string)), " +
+                "'-')), 2) + 1, 3))"),
+            Row(Seq("4", null), Map(1 -> "4"), "412", Seq(null, 4)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62323: a With in a lambda of a recursive CTE anchor") {
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      // The anchor's Project holds a `With` in its lambda, and `UnionLoopExec` converts it to a
+      // `LocalRelation` only if a definition's `Unevaluable` marker does not count. Otherwise the
+      // previous level's Project is spliced into the recursion, and at three levels the two
+      // lambdas share one variable id, which codegen rejects. This test uses an expensive
+      // definition (`array_join`), which keeps its `With`.
+      checkAnswer(
+        spark.sql(
+          """WITH RECURSIVE r(n, arr) AS (
+            |  SELECT 1, transform(array(1, 2, 3),
+            |    x -> nullif(x + length(array_join(array(cast(x as string)), '-')), 0))
+            |  UNION ALL
+            |  SELECT n + 1, transform(arr, x -> x * 2) FROM r WHERE n < 3)
+            |SELECT * FROM r ORDER BY n""".stripMargin),
+        Seq(Row(1, Seq(2, 3, 4)), Row(2, Seq(4, 6, 8)), Row(3, Seq(8, 12, 16))))
+      // An anchor whose `With` sits in a conditional branch of its lambda reaches the same splice
+      // path on master, where it fails before this change.
+      checkAnswer(
+        spark.sql(
+          """WITH RECURSIVE r(n, arr) AS (
+            |  SELECT 1, transform(array(1, 2, 3),
+            |    x -> IF(x > 0,
+            |      nullif(x + length(array_join(array(cast(x as string)), '-')), 0), 0))
+            |  UNION ALL
+            |  SELECT n + 1, transform(arr, x -> x * 2) FROM r WHERE n < 3)
+            |SELECT * FROM r ORDER BY n""".stripMargin),
+        Seq(Row(1, Seq(2, 3, 4)), Row(2, Seq(4, 6, 8)), Row(3, Seq(8, 12, 16))))
+    }
+  }
+
+  gridTest("SPARK-62323: a recursive CTE evaluates a task-dependent UDF in a task")(
+      Seq("anchor", "step")) { location =>
+    withUserDefinedFunction("task_only_inc" -> true) {
+      spark.udf.register("task_only_inc", (i: Int) => {
+        require(TaskContext.get() != null)
+        i + 1
+      })
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
+        SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+        SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key -> "100") {
+        val lambda = "x -> IF(x > 0, nullif(task_only_inc(x), 0), 0)"
+        val anchor = if (location == "anchor") {
+          s"transform(array(1, 2), $lambda)"
+        } else {
+          "array(1, 2)"
+        }
+        val step = if (location == "anchor") "arr" else s"transform(arr, $lambda)"
+        val query =
+          s"""WITH RECURSIVE r(n, arr) AS (
+             |  SELECT 1, $anchor
+             |  UNION ALL
+             |  SELECT n + 1, $step FROM r WHERE n < 3)
+             |SELECT * FROM r""".stripMargin
+        val expected = (1 to 3).map { n =>
+          val increase = if (location == "anchor") 1 else n - 1
+          Row(n, Seq(1 + increase, 2 + increase))
+        }
+        checkAnswer(spark.sql(query), expected)
+      }
+    }
+  }
+
+  test("SPARK-62323: an excluded ConvertToLocalRelation keeps a recursive UDF on tasks") {
+    withUserDefinedFunction("task_only_inc" -> true) {
+      spark.udf.register("task_only_inc", (i: Int) => {
+        require(TaskContext.get() != null)
+        i + 1
+      })
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConvertToLocalRelation.ruleName,
+        SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+        SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key -> "100") {
+        val query =
+          """WITH RECURSIVE r(n, arr) MAX RECURSION LEVEL 3 AS (
+            |  SELECT * FROM VALUES (1, array(1, 2)), (1, array(2, 3)), (1, array(3, 4))
+            |  UNION ALL
+            |  SELECT n + 1, transform(arr, x -> nullif(task_only_inc(x), 0)) FROM r)
+            |SELECT * FROM r""".stripMargin
+        // Reaching the recursion limit shows that the intervening UDF evaluations ran on tasks.
+        checkError(
+          exception = intercept[SparkException] { spark.sql(query).collect() },
+          condition = "RECURSION_LEVEL_LIMIT_EXCEEDED",
+          parameters = Map("levelLimit" -> "3"))
+      }
+    }
+  }
+
+  test("SPARK-62323: job counts for recursive CTE levels with a retained With") {
+    def jobsAndRows(
+        step: String,
+        anchor: String = "SELECT 1, array(1, 2, 3)"): (Int, Seq[Row]) = {
+      val query =
+        s"""WITH RECURSIVE r(n, arr) AS (
+           |  $anchor
+           |  UNION ALL
+           |  SELECT n + 1, transform(arr, x -> $step) FROM r WHERE n < 5)
+           |SELECT * FROM r""".stripMargin
+      val jobs = new AtomicInteger(0)
+      val listener = new SparkListener {
+        override def onJobStart(jobStart: SparkListenerJobStart): Unit = jobs.incrementAndGet()
+      }
+      sparkContext.listenerBus.waitUntilEmpty()
+      sparkContext.addSparkListener(listener)
+      try {
+        val rows = spark.sql(query).collect().toSeq.sortBy(_.getInt(0))
+        sparkContext.listenerBus.waitUntilEmpty()
+        (jobs.get(), rows)
+      } finally {
+        sparkContext.removeSparkListener(listener)
+      }
+    }
+    withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
+      SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+      SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key -> "100") {
+      // `array_join` is expensive, so the definition keeps its `With`; for a one-digit `x` the
+      // step adds 1, as the plain one does.
+      val step = "nullif(x + length(array_join(array(cast(x as string)), '-')), 0)"
+      val (jobs, rows) = jobsAndRows(step)
+      val (plainJobs, plainRows) = jobsAndRows("x + 1")
+      assert(rows == plainRows)
+      assert(rows.last == Row(5, Seq(5, 6, 7)))
+      assert(jobs == plainJobs, s"$jobs jobs with NULLIF, $plainJobs without")
+
+      withUserDefinedFunction("counted_task_inc" -> true) {
+        val calls = sparkContext.longAccumulator("recursive UDF calls")
+        spark.udf.register("counted_task_inc", (i: Int) => {
+          require(TaskContext.get() != null)
+          calls.add(1L)
+          i + 1
+        })
+        val (udfJobs, udfRows) = jobsAndRows("IF(x > 0, nullif(counted_task_inc(x), 0), 0)")
+        assert(udfRows == plainRows)
+        // Four recursive levels each evaluate the UDF once for each of the three elements.
+        assert(calls.value == 12L, s"$udfJobs jobs with the UDF")
+        assert(udfJobs <= plainJobs + 4, s"$udfJobs jobs with the UDF, $plainJobs for x + 1")
+      }
+
+      // An eligible projection over an existing local relation folds even above the row limit.
+      val anchor = "SELECT * FROM VALUES (1, array(1, 2)), (1, array(2, 3)), (1, array(3, 4))"
+      val limit = SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key
+      val (anchorPlainJobs, anchorPlainRows) = jobsAndRows("x + 1", anchor)
+      assert(anchorPlainRows.length == 15)
+      withUserDefinedFunction("plain_inc" -> true) {
+        spark.udf.register("plain_inc", (i: Int) => i + 1)
+        val udfStep = "nullif(plain_inc(x), 0)"
+        val (oneRowJobs, oneRowRows) = jobsAndRows(udfStep)
+        assert(oneRowRows == plainRows)
+        assert(oneRowJobs == plainJobs, s"$oneRowJobs jobs with the UDF, $plainJobs for x + 1")
+        val (threeRowJobs, threeRowRows) = jobsAndRows(udfStep, anchor)
+        assert(threeRowRows.toSet == anchorPlainRows.toSet)
+        assert(threeRowRows.length == anchorPlainRows.length)
+        assert(threeRowJobs == anchorPlainJobs,
+          s"$threeRowJobs jobs with the UDF, $anchorPlainJobs for x + 1")
+
+        val (predicateJobs, predicateRows) = withSQLConf(limit -> "2") {
+          jobsAndRows(s"IF($udfStep > 0, x + 1, x)", anchor)
+        }
+        assert(predicateRows.toSet == anchorPlainRows.toSet)
+        assert(predicateRows.length == anchorPlainRows.length)
+        assert(predicateJobs == anchorPlainJobs,
+          s"$predicateJobs jobs with a UDF in the predicate, $anchorPlainJobs for x + 1")
+      }
+      val (aboveJobs, aboveRows) = withSQLConf(limit -> "2") {
+        jobsAndRows(step, anchor)
+      }
+      assert(aboveRows.toSet == anchorPlainRows.toSet)
+      assert(aboveRows.length == anchorPlainRows.length)
+      assert(aboveJobs == anchorPlainJobs,
+        s"$aboveJobs jobs above the row limit, $anchorPlainJobs for a plain step")
+      val (zeroJobs, zeroRows) = withSQLConf(limit -> "0") {
+        jobsAndRows(step, anchor)
+      }
+      assert(zeroRows.toSet == anchorPlainRows.toSet)
+      assert(zeroRows.length == anchorPlainRows.length)
+      assert(zeroJobs == anchorPlainJobs,
+        s"$zeroJobs jobs with the limit 0, $anchorPlainJobs for a plain step")
+
+      // A retained With in an always-evaluated IF predicate can fold above the row limit.
+      val (predicateJobs, predicateRows) = withSQLConf(limit -> "2") {
+        jobsAndRows(s"IF($step > 0, x + 1, x)", anchor)
+      }
+      assert(predicateRows.toSet == anchorPlainRows.toSet)
+      assert(predicateRows.length == anchorPlainRows.length)
+      assert(predicateJobs == anchorPlainJobs,
+        s"$predicateJobs jobs with a With in the predicate, $anchorPlainJobs for a plain step")
+
+      val partitionStep = "nullif(x + spark_partition_id(), 0)"
+      val (partitionJobs, partitionRows) = jobsAndRows(partitionStep, anchor)
+      val (_, driverPartitionRows) = jobsAndRows("x", anchor)
+      assert(partitionRows.toSet == driverPartitionRows.toSet)
+      assert(partitionRows.length == anchorPlainRows.length)
+      assert(partitionJobs == anchorPlainJobs,
+        s"$partitionJobs jobs for spark_partition_id, $anchorPlainJobs for a plain step")
+      // A partition-dependent definition in a conditional branch still runs in a task.
+      val (conditionalPartitionJobs, conditionalPartitionRows) =
+        jobsAndRows(s"CASE WHEN x > 0 THEN $partitionStep END", anchor)
+      assert(conditionalPartitionRows.length == anchorPlainRows.length)
+      assert(conditionalPartitionJobs > anchorPlainJobs,
+        s"$conditionalPartitionJobs jobs for conditional spark_partition_id, " +
+          s"$anchorPlainJobs for x + 1")
+
+      // A `With` in a conditional branch stays in the plan even outside any higher-order
+      // function, so a level holding one, here in a lambda, converts only within the row limit.
+      val conditionalStep = s"CASE WHEN x > 0 THEN $step END"
+      val (atLimitJobs, atLimitRows) = withSQLConf(limit -> "3") {
+        jobsAndRows(conditionalStep, anchor)
+      }
+      assert(atLimitRows.toSet == anchorPlainRows.toSet)
+      assert(atLimitRows.length == anchorPlainRows.length)
+      assert(atLimitJobs == anchorPlainJobs,
+        s"$atLimitJobs jobs at the row limit, $anchorPlainJobs for a plain step")
+      Seq("2", "0").foreach { rowLimit =>
+        val (beyondJobs, beyondRows) = withSQLConf(limit -> rowLimit) {
+          jobsAndRows(conditionalStep, anchor)
+        }
+        assert(beyondRows.toSet == anchorPlainRows.toSet)
+        assert(beyondRows.length == anchorPlainRows.length)
+        assert(beyondJobs > anchorPlainJobs,
+          s"$beyondJobs jobs at limit $rowLimit, $anchorPlainJobs for a plain step")
+      }
+    }
+  }
+
+  test("SPARK-62323: a With in a conditional branch is not folded before a filter is pushed") {
+    // The test session excludes `ConvertToLocalRelation`; with it enabled, a projection holding a
+    // `With` must still not fold, or the row the filter above removes would be evaluated first.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true", SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
+      SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      checkAnswer(
+        spark.sql(
+          "SELECT v FROM (SELECT a, CASE WHEN a > 0 THEN nullif(10 / (a - 1), 0) END AS v " +
+            "FROM VALUES (1), (2) AS t(a)) WHERE a = 2"),
+        Row(10.0))
     }
   }
 
