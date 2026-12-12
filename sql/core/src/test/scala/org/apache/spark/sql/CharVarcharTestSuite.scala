@@ -1623,7 +1623,10 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
         val recursive = "WITH RECURSIVE r(s, n) AS (SELECT s, CAST(0 AS BIGINT) FROM t1 " +
           "UNION ALL SELECT t2.s, 1 FROM t2 JOIN r ON r.n < 1) SELECT s FROM r"
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             assert(declared(union) === Seq(Some("struct<x:varchar(10)>"), None), singlePass)
           }
         }
