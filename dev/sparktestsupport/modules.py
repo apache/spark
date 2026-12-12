@@ -114,6 +114,17 @@ ignored_file_patterns = (
 )
 
 
+def _matches_ignore_pattern(path: PurePath, pattern: str) -> bool:
+    """Return whether a root-anchored PurePath matches a single ignore pattern."""
+    # TODO: When Python 3.13 becomes the minimum supported version, migrate
+    # to `PurePath.full_match` and use `**` patterns instead of this custom
+    # trailing slash behavior.
+    if pattern.endswith("/"):
+        ignored_directory = PurePath(pattern)
+        return path == ignored_directory or ignored_directory in path.parents
+    return path.match(pattern)
+
+
 def is_ignored_file(filename: str) -> bool:
     """
     Return whether a repository-relative path should be ignored when selecting
@@ -134,17 +145,7 @@ def is_ignored_file(filename: str) -> bool:
     True
     """
     path = PurePath("/") / filename
-    for pattern in ignored_file_patterns:
-        # TODO: When Python 3.13 becomes the minimum supported version, migrate
-        # to `PurePath.full_match` and use `**` patterns instead of this custom
-        # trailing slash behavior.
-        if pattern.endswith("/"):
-            ignored_directory = PurePath(pattern)
-            if path == ignored_directory or ignored_directory in path.parents:
-                return True
-        elif path.match(pattern):
-            return True
-    return False
+    return any(_matches_ignore_pattern(path, pattern) for pattern in ignored_file_patterns)
 
 
 class TestStage(Enum):
@@ -1937,7 +1938,6 @@ lint_js = Module(
         # dev/lint-js to lint all JavaScript in the repo, at which point these can become one rule
         # for all `.js`.
         r"core/src/main/resources/org/apache/spark/ui/static/.*\.js$",
-        r"sql/core/src/main/resources/org/apache/spark/sql/execution/ui/static/.*\.js$",
         r"docs/js/.*\.js$",
         r"dev/lint-js$",
         r"dev/eslint\.js$",
