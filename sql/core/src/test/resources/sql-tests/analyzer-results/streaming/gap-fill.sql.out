@@ -13,6 +13,13 @@ DropTable true, false
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_gap_fill_sink
+-- !query analysis
+DropTable true, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_gap_fill_sink
+
+
+-- !query
 CREATE TABLE streaming_sql_golden_gap_fill_source (p STRING, ts TIMESTAMP_NTZ, v INT) USING parquet
 -- !query analysis
 CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_golden_gap_fill_source`, false
@@ -28,6 +35,14 @@ InsertIntoHadoopFsRelationCommand file:[not included in comparison]/{warehouse_d
 
 
 -- !query
+CREATE TABLE streaming_sql_golden_gap_fill_sink (p STRING, ts TIMESTAMP_NTZ, v INT) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_golden_gap_fill_sink`, false
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_gap_fill_flow AS
+INSERT INTO streaming_sql_golden_gap_fill_sink BY NAME
 SELECT * FROM STREAM(streaming_sql_golden_gap_fill_source)
 GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)
 -- !query analysis
@@ -38,11 +53,26 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 60,
-    "stopIndex" : 126,
+    "startIndex" : 165,
+    "stopIndex" : 231,
     "fragment" : "GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)"
   } ]
 }
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_gap_fill_flow
+-- !query analysis
+
+
+
+-- !query
+SELECT * FROM streaming_sql_golden_gap_fill_sink ORDER BY ts
+-- !query analysis
+Sort [ts#x ASC NULLS FIRST], true
++- Project [p#x, ts#x, v#x]
+   +- SubqueryAlias spark_catalog.default.streaming_sql_golden_gap_fill_sink
+      +- Relation spark_catalog.default.streaming_sql_golden_gap_fill_sink[p#x,ts#x,v#x] parquet
 
 
 -- !query
@@ -50,3 +80,10 @@ DROP TABLE streaming_sql_golden_gap_fill_source
 -- !query analysis
 DropTable false, false
 +- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_gap_fill_source
+
+
+-- !query
+DROP TABLE streaming_sql_golden_gap_fill_sink
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_gap_fill_sink

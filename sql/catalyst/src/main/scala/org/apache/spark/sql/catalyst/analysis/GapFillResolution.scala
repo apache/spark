@@ -202,8 +202,10 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
   /**
    * Evaluates the clause values that [[validateAndComputeParameters]] kept as expressions because
    * the optimizer evaluates them, with the value checks that it makes on the other values, in the
-   * same order. It runs after ComputeCurrentTime and SpecialDatetimeValues, so such a value is
-   * now a literal, and its errors show the time it was evaluated at. A value that
+   * same order. It runs after ComputeCurrentTime and SpecialDatetimeValues, so such a value no
+   * longer reads the clock, but it can still be an expression, such as
+   * localtimestamp() + INTERVAL 1 MICROSECOND, that this method evaluates into a literal. Its
+   * errors show the time it was evaluated at. A value that
    * ComputeCurrentTime changed has the query's current time, while a cast of a special datetime
    * string, such as 'now' or 'today', read the clock for itself.
    */

@@ -16,6 +16,14 @@ struct<>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_gap_fill_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 CREATE TABLE streaming_sql_golden_gap_fill_source (p STRING, ts TIMESTAMP_NTZ, v INT) USING parquet
 -- !query schema
 struct<>
@@ -33,8 +41,26 @@ struct<>
 
 
 -- !query
+CREATE TABLE streaming_sql_golden_gap_fill_sink (p STRING, ts TIMESTAMP_NTZ, v INT) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_gap_fill_flow AS
+INSERT INTO streaming_sql_golden_gap_fill_sink BY NAME
 SELECT * FROM STREAM(streaming_sql_golden_gap_fill_source)
 GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_gap_fill_flow
 -- !query schema
 struct<>
 -- !query output
@@ -45,15 +71,31 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 60,
-    "stopIndex" : 126,
+    "startIndex" : 165,
+    "stopIndex" : 231,
     "fragment" : "GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)"
   } ]
 }
 
 
 -- !query
+SELECT * FROM streaming_sql_golden_gap_fill_sink ORDER BY ts
+-- !query schema
+struct<p:string,ts:timestamp_ntz,v:int>
+-- !query output
+
+
+
+-- !query
 DROP TABLE streaming_sql_golden_gap_fill_source
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE streaming_sql_golden_gap_fill_sink
 -- !query schema
 struct<>
 -- !query output

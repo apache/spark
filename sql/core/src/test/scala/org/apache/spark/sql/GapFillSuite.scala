@@ -365,9 +365,10 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         parameters = Map("rangeStart" -> "TIMESTAMP_NTZ '.+'", "rangeEnd" -> "TIMESTAMP_NTZ '.+'"),
         matchPVals = true,
         queryContext = Array(ExpectedContext(query.substring(start), start, query.length - 1)))
-      // A cast of a special datetime string gets the date of the whole query too, both in a
-      // clause value and when a CONSTANT is cast to its column type. So does a TIME CONSTANT
-      // that is cast to the TIMESTAMP_NTZ type of its column.
+      // A cast of a special datetime string, such as 'today', reads the clock for itself, both in
+      // a clause value and when a CONSTANT is cast to its column type, so it gives the date of
+      // current_date() unless the query runs over midnight. A TIME CONSTANT that is cast to the
+      // TIMESTAMP_NTZ type of its column gets the date of the whole query, from ComputeCurrentTime.
       Seq("true", "false").foreach { ansi =>
         withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
           val query = "SELECT current_date() AS today, * FROM (SELECT CAST(ts AS DATE) AS d, " +
@@ -507,6 +508,18 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
             GapFillMethod.Constant(Literal(null, schema("c").dataType)))
           checkError(
             exception = intercept[SparkRuntimeException](sql(fill("w CONSTANT 'xyz'"))),
+            condition = "EXCEED_LIMIT_LENGTH",
+            parameters = Map("limit" -> "2"))
+          // A value that reads the clock is padded and checked too, when the optimizer
+          // evaluates it. This one always gives 'true'.
+          val clock = "CAST(current_date() IS NOT NULL AS STRING)"
+          val optimized = sql(fill(s"c CONSTANT $clock")).queryExecution.optimizedPlan
+          assert(generateOf(optimized).generator.asInstanceOf[GapFillRows].fillMethods.head ==
+            GapFillMethod.Constant(Literal.create("true ", schema("c").dataType)))
+          // Analysis passes, and the optimizer raises the error.
+          val tooLong = sql(fill("w CONSTANT CAST(current_date() AS STRING)"))
+          checkError(
+            exception = intercept[SparkRuntimeException](tooLong.queryExecution.optimizedPlan),
             condition = "EXCEED_LIMIT_LENGTH",
             parameters = Map("limit" -> "2"))
         }
