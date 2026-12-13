@@ -882,7 +882,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             }
             // GAP FILL reads every input column, so a metadata column that it does not read was
             // added under the Generate after GAP FILL was resolved. Such a column also moves the
-            // columns that pass through, so this check must stay before the next one.
+            // columns that pass through, so this check must stay before the next one. A metadata
+            // column that the input already selects can still reach the Project above the
+            // Generate through metadata output, and the next case rejects it there.
             val read = gapFill.references ++ AttributeSet(window.partitionSpec)
             child.output.find(c => c.isMetadataCol && !read.contains(c)).foreach { column =>
               g.failAnalysis(
@@ -897,6 +899,18 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
                 s"GAP FILL passes the input column $column through, but it is not a PARTITION BY " +
                   "column.")
             }
+
+          // When a select above GAP FILL drops the column that GAP FILL outputs for a metadata
+          // column that the input selects, a later reference resolves to the column of the input
+          // through metadata output, and AddMetadataColumns adds it to this Project. The Generate
+          // does not pass it through. The error is raised on the Generate, which keeps the origin
+          // of the GAP FILL clause.
+          case p @ Project(_, g @ Generate(_: GapFillRows, _, _, _, _, _))
+              if p.missingInput.exists(_.isMetadataCol) =>
+            val column = p.missingInput.find(_.isMetadataCol).get
+            g.failAnalysis(
+              errorClass = "GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED",
+              messageParameters = Map("columnName" -> toSQLId(Seq(column.name))))
 
           case z: Zip =>
             // ResolveZip succeeded for all valid inputs, so a surviving Zip means the two

@@ -687,8 +687,11 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
             checkAnalysisError(query, "GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED",
               Map("columnName" -> "`_metadata`"), gapFill)
           }
-        // Selected before GAP FILL, it is a normal column.
+        // Selected before GAP FILL, it is a normal column, also as a PARTITION BY column.
         sql(s"SELECT _metadata.file_size FROM (SELECT *, _metadata FROM $input) $gapFill")
+        sql(s"SELECT _metadata.file_size FROM (SELECT *, _metadata FROM $input) " +
+          "GAP FILL (PARTITION BY _metadata ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)")
+          .queryExecution.assertAnalyzed()
         // The file can be on either side of a join.
         val clause = "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)"
         Seq(
@@ -697,6 +700,17 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           checkAnalysisError(s"SELECT _metadata FROM $join $clause",
             "GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED", Map("columnName" -> "`_metadata`"), clause)
         }
+        // When a select above GAP FILL drops the column that GAP FILL outputs for a selected
+        // metadata column, a later reference resolves to the column of the input.
+        val dropped = "SELECT _metadata.file_size FROM (SELECT p, ts FROM " +
+          s"(SELECT *, _metadata FROM $input) $clause)"
+        checkAnalysisError(dropped, "GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED",
+          Map("columnName" -> "`_metadata`"), clause)
+        // The message text.
+        assert(intercept[AnalysisException](sql(dropped)).getMessage.startsWith(
+          "[GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED] Metadata column `_metadata` cannot be used " +
+          "after GAP FILL. Select it as a column of the input relation before GAP FILL, and " +
+          "refer to the column that GAP FILL outputs for it. SQLSTATE: 0A000;"))
       }
     }
   }

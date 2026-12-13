@@ -3472,7 +3472,7 @@
   },
   "GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED" : {
     "message" : [
-      "Metadata column <columnName> cannot be used after GAP FILL. Select it as a column of the input relation before GAP FILL."
+      "Metadata column <columnName> cannot be used after GAP FILL. Select it as a column of the input relation before GAP FILL, and refer to the column that GAP FILL outputs for it."
     ],
     "sqlState" : "0A000"
   },
