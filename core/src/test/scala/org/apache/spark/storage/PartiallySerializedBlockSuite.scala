@@ -233,11 +233,13 @@ class PartiallySerializedBlockSuite
 
     test(s"$testCaseName with discard() and numBuffered = $numItemsToBuffer") {
       val partiallySerializedBlock = partiallyUnroll(items.iterator, numItemsToBuffer)
+      val serializationStream = partiallySerializedBlock.invokePrivate(getSerializationStream())
       partiallySerializedBlock.discard()
 
       Mockito.verify(memoryStore).releaseUnrollMemoryForThisTask(
         MemoryMode.ON_HEAP, partiallySerializedBlock.unrollMemory)
-      Mockito.verify(partiallySerializedBlock.invokePrivate(getSerializationStream())).close()
+      Mockito.verify(serializationStream).close()
+      assert(partiallySerializedBlock.invokePrivate(getSerializationStream()) == null)
       Mockito.verify(partiallySerializedBlock.invokePrivate(getRedirectableOutputStream())).close()
       Mockito.verifyNoMoreInteractions(memoryStore)
       // discard() frees the chunks without building the trimmed ChunkedByteBuffer, which allocates.
@@ -247,12 +249,14 @@ class PartiallySerializedBlockSuite
 
     test(s"$testCaseName with finishWritingToStream() and numBuffered = $numItemsToBuffer") {
       val partiallySerializedBlock = partiallyUnroll(items.iterator, numItemsToBuffer)
+      val serializationStream = partiallySerializedBlock.invokePrivate(getSerializationStream())
       val bbos = Mockito.spy[ByteBufferOutputStream](new ByteBufferOutputStream())
       partiallySerializedBlock.finishWritingToStream(bbos)
 
       Mockito.verify(memoryStore).releaseUnrollMemoryForThisTask(
         MemoryMode.ON_HEAP, partiallySerializedBlock.unrollMemory)
-      Mockito.verify(partiallySerializedBlock.invokePrivate(getSerializationStream())).close()
+      Mockito.verify(serializationStream).close()
+      assert(partiallySerializedBlock.invokePrivate(getSerializationStream()) == null)
       Mockito.verify(partiallySerializedBlock.invokePrivate(getRedirectableOutputStream())).close()
       Mockito.verify(bbos).close()
       Mockito.verifyNoMoreInteractions(memoryStore)
@@ -267,8 +271,10 @@ class PartiallySerializedBlockSuite
 
     test(s"$testCaseName with valuesIterator() and numBuffered = $numItemsToBuffer") {
       val partiallySerializedBlock = partiallyUnroll(items.iterator, numItemsToBuffer)
+      val serializationStream = partiallySerializedBlock.invokePrivate(getSerializationStream())
       val valuesIterator = partiallySerializedBlock.valuesIterator
-      Mockito.verify(partiallySerializedBlock.invokePrivate(getSerializationStream())).close()
+      Mockito.verify(serializationStream).close()
+      assert(partiallySerializedBlock.invokePrivate(getSerializationStream()) == null)
       Mockito.verify(partiallySerializedBlock.invokePrivate(getRedirectableOutputStream())).close()
 
       val deserializedItems = valuesIterator.toArray.toSeq

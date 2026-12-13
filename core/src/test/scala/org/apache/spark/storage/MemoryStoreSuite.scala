@@ -421,6 +421,41 @@ class MemoryStoreSuite
       bigList, deserializedValues, "PartiallySerializedBlock.finishWritingToStream()")
   }
 
+  test("SPARK-62048: partial blocks release their streams before task completion") {
+    val compressionConf = conf.clone.set(IO_COMPRESSION_CODEC, "lz4").set(RDD_COMPRESS, true)
+    val manager = new SerializerManager(new KryoSerializer(compressionConf), compressionConf)
+    val (memoryStore, _) = makeMemoryStore(12000, manager)
+    val getStream = PrivateMethod[org.apache.spark.serializer.SerializationStream](
+      Symbol("serializationStream"))
+    val random = new Random(42)
+    val values = Seq.fill(100) {
+      val bytes = new Array[Byte](1000)
+      random.nextBytes(bytes)
+      bytes
+    }
+    val tc = TaskContext.empty()
+    TaskContext.setTaskContext(tc)
+    try {
+      val blocks = (0 until 16).map { i =>
+        val blockId = rdd(0, i)
+        val partial = memoryStore.putIteratorAsBytes(
+          blockId, values.iterator, ClassTag.Any, MemoryMode.ON_HEAP).swap.getOrElse(fail())
+        val out = new ByteBufferOutputStream()
+        partial.finishWritingToStream(out)
+        val actual = manager.dataDeserializeStream[Any](
+          blockId, new ByteBufferInputStream(out.toByteBuffer))(ClassTag.Any).toSeq
+        assertSameContents(values, actual, "partial block disk fallback")
+        partial
+      }
+      blocks.foreach { block =>
+        assert(block.invokePrivate(getStream()) == null)
+      }
+      tc.asInstanceOf[TaskContextImpl].markTaskCompleted(None)
+    } finally {
+      TaskContext.unset()
+    }
+  }
+
   test("multiple unrolls by the same thread") {
     val (memoryStore, _) = makeMemoryStore(12000)
     val smallList = List.fill(40)(new Array[Byte](100))

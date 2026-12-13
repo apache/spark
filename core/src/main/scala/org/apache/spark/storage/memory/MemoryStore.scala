@@ -958,7 +958,7 @@ private[storage] class PartiallySerializedBlock[T](
     memoryStore: MemoryStore,
     serializerManager: SerializerManager,
     blockId: BlockId,
-    private val serializationStream: SerializationStream,
+    private var serializationStream: SerializationStream,
     private val redirectableOutputStream: RedirectableOutputStream,
     val unrollMemory: Long,
     memoryMode: MemoryMode,
@@ -1006,6 +1006,17 @@ private[storage] class PartiallySerializedBlock[T](
   private[this] var discarded = false
   private[this] var consumed = false
 
+  private def closeSerializationStream(): Unit = {
+    if (serializationStream != null) {
+      try {
+        serializationStream.close()
+      } finally {
+        // The completion listener can retain this block until the task ends.
+        serializationStream = null
+      }
+    }
+  }
+
   private def verifyNotConsumedAndNotDiscarded(): Unit = {
     if (consumed) {
       throw SparkException.internalError(
@@ -1028,7 +1039,7 @@ private[storage] class PartiallySerializedBlock[T](
         // serializer itself (such as Kryo's internal buffers). close() might cause data to be
         // written, so redirect the output stream to discard that data.
         redirectableOutputStream.setOutputStream(OutputStream.nullOutputStream())
-        serializationStream.close()
+        closeSerializationStream()
       } finally {
         discarded = true
         // Free the chunks without allocating. Evaluating unrolledBuffer here would copy the last
@@ -1057,7 +1068,7 @@ private[storage] class PartiallySerializedBlock[T](
     while (rest.hasNext) {
       serializationStream.writeObject(rest.next())(classTag)
     }
-    serializationStream.close()
+    closeSerializationStream()
   }
 
   /**
@@ -1072,7 +1083,7 @@ private[storage] class PartiallySerializedBlock[T](
     consumed = true
     // Close the serialization stream so that the serializer's internal buffers are freed and any
     // "end-of-stream" markers can be written out so that `unrolled` is a valid serialized stream.
-    serializationStream.close()
+    closeSerializationStream()
     // `unrolled`'s underlying buffers will be freed once this input stream is fully read:
     val unrolledIter = serializerManager.dataDeserializeStream(
       blockId, unrolledBuffer.toInputStream(dispose = true))(classTag)
