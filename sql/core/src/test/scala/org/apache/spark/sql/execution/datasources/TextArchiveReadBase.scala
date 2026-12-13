@@ -23,7 +23,7 @@ import java.nio.file.Files
 import java.util.regex.Pattern
 
 import org.apache.spark.{SparkConf, SparkException, SparkUnsupportedOperationException}
-import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.Utils
@@ -219,6 +219,29 @@ trait TextArchiveReadBase extends QueryTest with SharedSparkSession {
           } else {
             intercept[SparkException](read(archive.getCanonicalPath).collect())
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62907: the DSv2 text source rejects an archive whether the schema is given or not") {
+    // The text source never reads a file for its schema, so its DSv2 scan would return the raw
+    // archive bytes as lines unless the read fails at analysis.
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq("a.txt" -> textBytes("line1\nline2\n")))
+      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+        Seq(spark.read, spark.read.schema("value STRING")).foreach { reader =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              reader.text(archive.getCanonicalPath)
+            },
+            condition = "UNSUPPORTED_FEATURE.ARCHIVE_WITH_DATA_SOURCE_V2",
+            sqlState = Some("0A000"),
+            parameters = Map(
+              "path" -> s".*${Pattern.quote(archive.getName)}",
+              "format" -> "Text",
+              "config" -> "\"spark.sql.sources.useV1SourceList\""),
+            matchPVals = true)
         }
       }
     }

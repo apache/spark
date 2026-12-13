@@ -24,7 +24,7 @@ import java.util.regex.Pattern
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkConf, SparkException, SparkUnsupportedOperationException}
-import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, DataFrameReader, QueryTest, Row}
 import org.apache.spark.sql.functions.{col, input_file_name, struct}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -219,6 +219,12 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
    */
   protected def vectorizedReaderConfKey: Option[String] = None
 
+  /**
+   * Whether [[format]] also has a DSv2 file source. No DSv2 file scan can read archives, so the
+   * shared DSv2 test asserts that a read forced onto it fails at analysis. XML has none.
+   */
+  protected def hasDataSourceV2: Boolean = true
+
   /** Sample data with a nested struct column, used by the complex-type test. */
   protected def complexSampleDf: DataFrame =
     Seq((1, "NYC", "10001"), (2, "SF", "94105")).toDF("id", "city", "zip")
@@ -253,6 +259,27 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
         entries.foreach { case (name, b) => Files.write(new File(dir, name).toPath, b) }
         checkAnswer(fromArchive, read(dir.getCanonicalPath, extraOptions, schema).collect().toSeq)
       }
+    }
+  }
+
+  /**
+   * Asserts that `reader` fails at analysis to load `path`, which is or holds `archive`, once the
+   * V1 source list is cleared so that the read goes through the DSv2 file source of [[format]].
+   */
+  protected def checkArchiveRejectedByDataSourceV2(
+      reader: DataFrameReader, path: File, archive: File): Unit = {
+    withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+      checkError(
+        exception = intercept[AnalysisException] {
+          reader.format(format).load(path.getCanonicalPath)
+        },
+        condition = "UNSUPPORTED_FEATURE.ARCHIVE_WITH_DATA_SOURCE_V2",
+        sqlState = Some("0A000"),
+        parameters = Map(
+          "path" -> s".*${Pattern.quote(archive.getName)}",
+          "format" -> s"(?i)$format",
+          "config" -> "\"spark.sql.sources.useV1SourceList\""),
+        matchPVals = true)
     }
   }
 
@@ -744,6 +771,29 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
         }
         assert(rows.map(_.toSeq).distinct.length == 1,
           "every row must carry the same parent-archive metadata")
+      }
+    }
+  }
+
+  // ----- shared DSv2 test (run when `hasDataSourceV2`) -----------------------
+
+  if (hasDataSourceV2) {
+    test("SPARK-62907: the DSv2 file source rejects an archive whether the schema is " +
+        "inferred or given") {
+      // A given schema skips the inference, so the read must fail at analysis either way, or the
+      // DSv2 scan reads the raw archive bytes as a data file.
+      withTempDir { dir =>
+        val archive = new File(dir, s"data.${archiveExtensions.head}")
+        writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
+        Files.write(
+          new File(dir, s"loose.$fileExtension").toPath, encodeFile(sampleDf((3, "Carol"))))
+        // The archive alone, and among the loose files of a directory.
+        Seq(archive, dir).foreach { path =>
+          checkArchiveRejectedByDataSourceV2(
+            spark.read.options(readOptions ++ inferenceOptions), path, archive)
+          checkArchiveRejectedByDataSourceV2(
+            spark.read.options(readOptions).schema(readSchema), path, archive)
+        }
       }
     }
   }
