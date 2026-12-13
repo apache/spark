@@ -1909,14 +1909,18 @@ Some of them are as follows.
   - In addition, mapGroupsWithState/flatMapGroupsWithState operation followed by other stateful operation is not supported in Append mode.
   - An operator that drops late rows, such as an aggregation or a deduplication, is not supported
     after a stream-stream join when its event time can come from an input of the join that has a
-    watermark but no state cutoff: no watermark in the join keys and no time range that bounds the
-    input by the other input's watermark. The join can emit old rows of that input, which the
-    operator would drop as late. An input that has its event time only inside a struct, array or map
-    column counts as having no cutoff. Add a watermark in the join keys or a time range on that
-    input, with the event time as a top-level column. With a watermark in the join keys, the query
-    is not rejected: when the input's side of the key is its event-time column plus one constant
-    that moves it forward, the join's output watermark accounts for the shift, and other keys,
-    including a key column that the input computes from its event time, are not checked yet (see
+    watermark but no state cutoff on that event time: no watermark in the join keys and no time
+    range that bounds the event time of the input by the other input's watermark. That includes a
+    time range that bounds the input only through another TIMESTAMP column, by which the join then
+    evicts it, and one that bounds it only through a numeric column, a cast to TIMESTAMP or
+    arithmetic inside a cast, by which the join does not evict it. The join can emit old rows of
+    that input, which the operator would drop as late. An input that has its event time only
+    inside a struct, array or map column counts as having no cutoff. Add a watermark in the join
+    keys or a time range on the event time of that input, as a top-level column. With a watermark
+    in the join keys, the query is not rejected: when the input's side of the key is its
+    event-time column plus one constant that moves it forward, the join's output watermark
+    accounts for the shift, and other keys, including a key column that the input computes from
+    its event time, are not checked yet (see
     [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). A query restarted from a
     checkpoint written before Spark 4.5 keeps the earlier output watermark for such a key, so Spark
     logs a warning for it that names the input and the key; starting the query from a new checkpoint
