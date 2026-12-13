@@ -27,6 +27,7 @@ import org.apache.hadoop.mapreduce.lib.input.{TextInputFormat => NewTextInputFor
 import org.scalatest.matchers.should.Matchers._
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException}
+import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.UpdateFieldsBenchmark._
 import org.apache.spark.sql.catalyst.expressions.{CaseWhen, GetStructField, InSet, Literal, NamedExpression,
   UpdateFields, With, WithField}
@@ -1222,6 +1223,54 @@ class ColumnExpressionSuite extends SharedSparkSession {
           case p => p.expressions.flatMap(_.collect { case c: CaseWhen => c.dataType })
         }.flatten
       assert(pushed == Seq(BooleanType), s"expected the comparison in the branches, got $pushed")
+    }
+  }
+
+  test("SPARK-62715: nested simple CASE reads the inner operand once when only some outer WHEN " +
+      "values are literals") {
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      val inner =
+        "CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END"
+      // `s1` and `s` hold 'a' and 'b' but are not foldable: a comparison with one of them keeps
+      // the inner CASE whole, while one with a literal is pushed into a copy of the inner CASE.
+      val df = spark.range(0, 1000, 1, 1).selectExpr(
+        "concat('a', substr(CAST(id AS STRING), 1, 0)) AS s1",
+        "concat('b', substr(CAST(id AS STRING), 1, 0)) AS s")
+      onEachEvalPath {
+        // The copies of the inner operand in the whole inner CASE are read with those in the
+        // copies that the literals were pushed into.
+        checkAnswer(
+          df.selectExpr(s"CASE ($inner) WHEN 'a' THEN 1 WHEN s THEN 2 WHEN 'c' THEN 3 END AS v")
+            .where("v IS NULL"),
+          Nil)
+
+        // The whole inner CASE, read once as the outer operand, reads the inner operand that the
+        // copy the literal was pushed into reads.
+        checkAnswer(
+          df.selectExpr(s"CASE ($inner) WHEN s1 THEN 1 WHEN s THEN 2 WHEN 'c' THEN 3 END AS v")
+            .where("v IS NULL"),
+          Nil)
+      }
+    }
+  }
+
+  test("SPARK-62715: nested simple CASE reads the inner operand in a Python UDF around it") {
+    assume(shouldTestPythonUDFs)
+    withUserDefinedFunction("pyudf" -> true) {
+      registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+      withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+        val inner =
+          "CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END"
+        val df = spark.range(0, 1000, 1, 1)
+          .selectExpr("concat('b', substr(CAST(id AS STRING), 1, 0)) AS s")
+        onEachEvalPath {
+          // The UDF call is the outer operand, and holds every copy of the inner operand, so the
+          // inner operand is read in the call, which `ExtractPythonUDFs` moves out of the CASE.
+          val v = df.selectExpr(
+            s"CASE pyudf($inner) WHEN 'a' THEN 1 WHEN s THEN 2 WHEN 'c' THEN 3 END AS v")
+          checkAnswer(v.where("v IS NULL"), Nil)
+        }
+      }
     }
   }
 

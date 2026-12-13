@@ -38,9 +38,12 @@ import org.apache.spark.sql.internal.SQLConf
  *
  * The rules before it may have copied a CASE whole: `PushFoldableIntoBranches` turns
  * `CASE (CASE op WHEN ...) WHEN 'a' ... WHEN 'b' ... END` into a CASE with a copy of the inner CASE
- * in each condition. So the copies of one operand found in two conditions or more are read once,
- * whatever CASE they sit in, by the outermost CASE that holds them, which is the first one a
- * top-down transform meets.
+ * in each condition, but keeps the inner CASE whole in a condition that compares it with a column.
+ * So the copies of one operand found in two conditions or more are read once, whatever CASE or copy
+ * of another operand they sit in, by the outermost CASE that holds them, which is the first one a
+ * top-down transform meets. Copies that all sit in copies of another operand read once are read
+ * with that one, and an operand whose copies hold copies of another is read in a `With` inside the
+ * other's.
  */
 object MemoizeSimpleCaseOperand extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
@@ -57,35 +60,51 @@ object MemoizeSimpleCaseOperand extends Rule[LogicalPlan] {
   private def operandId(e: Expression): Option[Long] =
     e.getTagValue(CaseWhen.SIMPLE_CASE_OPERAND)
 
-  // The copies that no other copy encloses. A copy in a lambda function is read per element, so it
-  // is left to a CASE in that lambda function.
-  private def copies(e: Expression): Seq[Expression] = e match {
-    case _ if operandId(e).isDefined => Seq(e)
-    case _: LambdaFunction => Nil
-    case _ => e.children.flatMap(copies)
-  }
+  // Each copy, with the ids of the copies around it. A copy in a lambda function is read per
+  // element, so it is left to a CASE in that lambda function.
+  private def copies(e: Expression, around: Set[Long] = Set.empty): Seq[(Expression, Set[Long])] =
+    operandId(e).filterNot(around) match {
+      case Some(id) => (e, around) +: e.children.flatMap(copies(_, around + id))
+      case None if e.isInstanceOf[LambdaFunction] => Nil
+      case None => e.children.flatMap(copies(_, around))
+    }
 
   private def memoizeOperands(caseWhen: CaseWhen): Expression = {
     val copiesPerCondition = caseWhen.branches.map { case (condition, _) => copies(condition) }
-    val toMemoize = copiesPerCondition.flatten.groupBy(operandId(_).get).toSeq.sortBy(_._1)
-      .collect {
-        case (id, sameOperand) if !sameOperand.head.deterministic &&
-            copiesPerCondition.count(_.exists(operandId(_).contains(id))) > 1 &&
-            sameOperand.map(_.dataType).distinct.length == 1 =>
-          id -> sameOperand.head
-      }
-    if (toMemoize.isEmpty) {
-      caseWhen
+    val candidates = copiesPerCondition.flatten.groupBy(c => operandId(c._1).get).filter {
+      case (id, sameOperand) => !sameOperand.head._1.deterministic &&
+        copiesPerCondition.count(_.exists(c => operandId(c._1).contains(id))) > 1 &&
+        sameOperand.map(_._1.dataType).distinct.length == 1
+    }
+    // Copies that all sit in copies of another operand read once are read once with that one.
+    def readOnce(id: Long): Boolean = !candidates.keys.exists { other =>
+      other != id && candidates(id).forall(_._2.contains(other)) && readOnce(other)
+    }
+    val toMemoize = candidates.toSeq.sortBy(_._1).filter { case (id, _) => readOnce(id) }
+    if (toMemoize.isEmpty) caseWhen else memoize(toMemoize, Map.empty, caseWhen)
+  }
+
+  // Reads the operands whose copies hold no copy of the others in a `With`, around a `With` for the
+  // others, whose definitions read the first ones through their references.
+  private def memoize(
+      operands: Seq[(Long, Seq[(Expression, Set[Long])])],
+      refOf: Map[Long, Expression],
+      caseWhen: CaseWhen): Expression = {
+    def replace(e: Expression): Expression = e match {
+      case _ if operandId(e).exists(refOf.contains) => refOf(operandId(e).get)
+      case _: LambdaFunction => e
+      case _ => e.mapChildren(replace)
+    }
+    if (operands.isEmpty) {
+      caseWhen.copy(branches = caseWhen.branches.map { case (c, v) => (replace(c), v) })
     } else {
-      val (ids, operands) = toMemoize.unzip
-      With(operands: _*) { refs =>
-        val refOf = ids.zip(refs).toMap
-        def replace(e: Expression): Expression = e match {
-          case _ if operandId(e).isDefined => refOf.getOrElse(operandId(e).get, e)
-          case _: LambdaFunction => e
-          case _ => e.mapChildren(replace)
+      val (holding, first) = operands.partition { case (id, _) =>
+        operands.exists { case (other, otherCopies) =>
+          other != id && otherCopies.exists(_._2.contains(id))
         }
-        caseWhen.copy(branches = caseWhen.branches.map { case (c, v) => (replace(c), v) })
+      }
+      With(first.map { case (_, sameOperand) => replace(sameOperand.head._1) }: _*) { refs =>
+        memoize(holding, refOf ++ first.map(_._1).zip(refs), caseWhen)
       }
     }
   }
