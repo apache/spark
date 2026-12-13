@@ -1250,6 +1250,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
   private def extractTableNameForError(table: LogicalPlan): String = {
     val unwrapped = EliminateSubqueryAliases(table)
     unwrapped match {
+      case r: InMemoryRelation =>
+        extractTableNameForError(r.cacheBuilder.logicalPlan)
       // Check specific types before NamedRelation since they extend it
       case DataSourceV2Relation(_, _, catalog, Some(ident), _, _) =>
         (catalog.map(_.name()).toSeq ++ ident.asMultipartIdentifier).mkString(".")
