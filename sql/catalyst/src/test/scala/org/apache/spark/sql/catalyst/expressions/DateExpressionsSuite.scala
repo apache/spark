@@ -28,7 +28,7 @@ import scala.language.postfixOps
 import scala.reflect.ClassTag
 import scala.util.Random
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkArithmeticException, SparkDateTimeException, SparkException, SparkFunSuite, SparkIllegalArgumentException, SparkRuntimeException, SparkUnsupportedOperationException, SparkUpgradeException}
+import org.apache.spark.{SparkArithmeticException, SparkDateTimeException, SparkException, SparkFunSuite, SparkIllegalArgumentException, SparkRuntimeException, SparkUnsupportedOperationException, SparkUpgradeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{getZoneId, TimeZoneUTC}
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.nanosVal
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.TimestampTypes
 import org.apache.spark.sql.types._
@@ -525,7 +526,18 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       DateAdd(Literal(Date.valueOf("2016-02-28")), negativeIntLit), -15910)
     checkConsistencyBetweenInterpretedAndCodegen(DateAdd, DateType, ByteType)
     checkConsistencyBetweenInterpretedAndCodegen(DateAdd, DateType, ShortType)
-    checkConsistencyBetweenInterpretedAndCodegen(DateAdd, DateType, IntegerType)
+    checkConsistencyBetweenInterpretedAndCodegenAllowingException(DateAdd, DateType, IntegerType)
+  }
+
+  test("SPARK-59859: date_add fails on overflow instead of wrapping around") {
+    checkEvaluation(
+      DateAdd(Literal(Date.valueOf("1970-01-01")), Literal(Int.MaxValue)), Int.MaxValue)
+    checkDateTimeOverflow(
+      DateAdd(Literal(Date.valueOf("2020-01-01")), Literal(Int.MaxValue)),
+      "add 2147483647 days to DATE '2020-01-01'")
+    checkDateTimeOverflow(
+      DateAdd(Literal(Date.valueOf("1900-01-01")), Literal(Int.MinValue)),
+      "add -2147483648 days to DATE '1900-01-01'")
   }
 
   test("date add interval") {
@@ -586,7 +598,43 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       DateSub(Literal(Date.valueOf("2016-02-28")), negativeIntLit), 49628)
     checkConsistencyBetweenInterpretedAndCodegen(DateSub, DateType, ByteType)
     checkConsistencyBetweenInterpretedAndCodegen(DateSub, DateType, ShortType)
-    checkConsistencyBetweenInterpretedAndCodegen(DateSub, DateType, IntegerType)
+    checkConsistencyBetweenInterpretedAndCodegenAllowingException(DateSub, DateType, IntegerType)
+  }
+
+  test("SPARK-59859: date_sub fails on overflow instead of wrapping around") {
+    checkEvaluation(
+      DateSub(Literal(Date.valueOf("1969-12-31")), Literal(Int.MinValue)), Int.MaxValue)
+    checkDateTimeOverflow(
+      DateSub(Literal(Date.valueOf("2020-01-01")), Literal(Int.MinValue)),
+      "subtract -2147483648 days from DATE '2020-01-01'")
+    checkDateTimeOverflow(
+      DateSub(Literal(Date.valueOf("1900-01-01")), Literal(Int.MaxValue)),
+      "subtract 2147483647 days from DATE '1900-01-01'")
+  }
+
+  test("SPARK-59859: DATETIME_OVERFLOW of date_add and date_sub formats the date the same way " +
+      "under every parser policy") {
+    // The legacy formatter rebases a date to the Julian calendar, which overflows for the dates
+    // within about 44,500 days of the minimum DATE. The dates come from the input row: the legacy
+    // formatter would also fail on the `toString` of a DATE literal of them.
+    val start = BoundReference(0, DateType, nullable = false)
+    val days = BoundReference(1, IntegerType, nullable = false)
+    Seq("legacy", "corrected", "exception").foreach { legacyParserPolicy =>
+      withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> legacyParserPolicy) {
+        checkDateTimeOverflow(
+          DateAdd(start, days),
+          InternalRow(Int.MinValue, -1),
+          "add -1 days to DATE '-5877641-06-23'")
+        checkDateTimeOverflow(
+          DateAdd(start, days),
+          InternalRow(Int.MaxValue, 1),
+          "add 1 days to DATE '+5881580-07-11'")
+        checkDateTimeOverflow(
+          DateSub(start, days),
+          InternalRow(Int.MinValue, 1),
+          "subtract 1 days from DATE '-5877641-06-23'")
+      }
+    }
   }
 
   test("time_add") {
@@ -4250,11 +4298,12 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         CurrentTimestampExpressionBuilder.build("current_timestamp", Seq(Literal(9), Literal(9)))
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`current_timestamp`",
         "expectedNum" -> "[0, 1]",
         "actualNum" -> "2",
-        "docroot" -> SPARK_DOC_ROOT))
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
   test("SPARK-57837: LocalTimestampExpressionBuilder") {
@@ -4282,11 +4331,12 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         LocalTimestampExpressionBuilder.build("localtimestamp", Seq(Literal(9), Literal(9)))
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`localtimestamp`",
         "expectedNum" -> "[0, 1]",
         "actualNum" -> "2",
-        "docroot" -> SPARK_DOC_ROOT))
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
   test("SPARK-61552: datetime functions with a foldable argument that fails to evaluate") {

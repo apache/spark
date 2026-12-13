@@ -879,6 +879,15 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
    * It is the caller's responsibility to call `cleanupResources()`
    * after consuming this iterator.
    *
+   * The spill files after the first one it reads are opened only when the iteration reaches
+   * them, so the iterator holds one open spill reader at a time.
+   *
+   * TODO: An iterator that its consumer stops reading before its end and drops without calling
+   * close() keeps the spill file it has open, with that file's read buffers, until the task
+   * completion listener closes it when the task ends. Closing such iterators in the consumers
+   * that drop them part way, such as the window frames and the sort-merge left semi, left anti
+   * and existence joins, is left to a follow-up.
+   *
    * TODO: support forced spilling
    */
   public UnsafeSorterIterator getIterator(int startIndex) throws IOException {
@@ -895,9 +904,20 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       long i = 0;
       for (UnsafeSorterSpillWriter spillWriter : spillWriters) {
         if (i + spillWriter.recordsSpilled() > startIndex) {
-          UnsafeSorterIterator iter = spillWriter.getReader(serializerManager);
-          moveOver(iter, startIndex - i);
-          queue.add(iter);
+          if (queue.isEmpty()) {
+            // The first spill file to read skips the records before startIndex.
+            UnsafeSorterIterator iter = spillWriter.getReader(serializerManager);
+            moveOver(iter, startIndex - i);
+            queue.add(iter);
+          } else {
+            // A later spill file is read from its first record. It opens, and starts its
+            // read-ahead, only when the iteration reaches it, so with spill read-ahead on, the
+            // iteration waits for its first buffer at that point, and full reads over many small
+            // spill files can be slower than when every file was opened up front. Opening the
+            // next file one file ahead would hide that wait, but each iterator would then hold
+            // two open spill readers, each with its read-ahead thread and buffers.
+            queue.add(new LazySpillReader(spillWriter, serializerManager));
+          }
         }
         i += spillWriter.recordsSpilled();
       }
@@ -925,6 +945,89 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
   }
 
   /**
+   * A spill file of a {@link ChainedIterator} that is not opened yet. The chain opens it when the
+   * iteration reaches it and then reads the records from the opened reader, so the chain reads
+   * records only from opened spill readers and the in-memory iterator. Each reader allocates its
+   * read buffers when it is created, so opening every spill file at once would hold the buffers of
+   * all of them at the same time.
+   */
+  private static final class LazySpillReader extends UnsafeSorterIterator implements Closeable {
+    private final UnsafeSorterSpillWriter spillWriter;
+    private final SerializerManager serializerManager;
+    private boolean closed = false;
+
+    LazySpillReader(UnsafeSorterSpillWriter spillWriter, SerializerManager serializerManager) {
+      this.spillWriter = spillWriter;
+      this.serializerManager = serializerManager;
+    }
+
+    /**
+     * Opens the spill file. A closed chain never opens a file, so this fails once the chain
+     * closed this part.
+     */
+    UnsafeSorterSpillReader open() {
+      if (closed) {
+        throw new IllegalStateException("The spill reader is closed.");
+      }
+      UnsafeSorterSpillReader reader = null;
+      try {
+        reader = spillWriter.getReader(serializerManager);
+      } catch (IOException e) {
+        // hasNext() cannot declare the IOException.
+        Platform.throwException(e);
+      }
+      return reader;
+    }
+
+    @Override
+    public long getNumRecords() {
+      return spillWriter.recordsSpilled();
+    }
+
+    // The chain reads records only from the reader that open() returns.
+
+    @Override
+    public long getCurrentPageNumber() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public boolean hasNext() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void loadNext() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public Object getBaseObject() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long getBaseOffset() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public int getRecordLength() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long getKeyPrefix() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void close() {
+      closed = true;
+    }
+  }
+
+  /**
    * Chain multiple UnsafeSorterIterator together as single one.
    */
   static class ChainedIterator extends UnsafeSorterIterator implements Closeable {
@@ -940,7 +1043,12 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
         this.numRecords += iter.getNumRecords();
       }
       this.iterators = iterators;
-      this.current = iterators.remove();
+      this.current = opened(iterators.remove());
+    }
+
+    /** Returns the part, or the opened reader when the part is a spill file not opened yet. */
+    private static UnsafeSorterIterator opened(UnsafeSorterIterator part) {
+      return part instanceof LazySpillReader lazy ? lazy.open() : part;
     }
 
     @Override
@@ -955,18 +1063,25 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
 
     @Override
     public boolean hasNext() {
-      while (!current.hasNext() && !iterators.isEmpty()) {
-        current = iterators.remove();
-      }
+      skipExhaustedIterators();
       return current.hasNext();
     }
 
     @Override
     public void loadNext() throws IOException {
-      while (!current.hasNext() && !iterators.isEmpty()) {
-        current = iterators.remove();
-      }
+      skipExhaustedIterators();
       current.loadNext();
+    }
+
+    private void skipExhaustedIterators() {
+      while (!current.hasNext() && !iterators.isEmpty()) {
+        // Close an exhausted spill reader before the next one opens its file.
+        closeIfPossible(current);
+        // The next part leaves the queue only after it opens, so when its open fails, every retry
+        // fails the same way instead of skipping it.
+        current = opened(iterators.peek());
+        iterators.remove();
+      }
     }
 
     @Override

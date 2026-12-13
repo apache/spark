@@ -109,23 +109,27 @@ class ColumnarDataSourceSuite extends QueryTest with SharedSparkSession
     assert(scan(limited).getMetaData()("PushedLimit") == "LIMIT 2")
   }
 
-  test("keep the order of the filters that Spark evaluates after a scan") {
+  gridTest("keep the order of the filters that Spark evaluates after a scan")(
+      for {
+        nativePushdown <- Seq(false, true)
+        preserveOrder <- Seq(false, true)
+      } yield (nativePushdown, preserveOrder)) { case (nativePushdown, preserveOrder) =>
     // A data source only skips data with the domains, so Spark evaluates all the filters after the
     // scan, in the order of the query, as without the pushdown: here a nondeterministic and
     // selective one first, before an expensive one that the scan gets.
-    Seq("true", "false").foreach { enabled =>
-      withSQLConf(SQLConf.NATIVE_DATA_SOURCE_FILTER_PUSHDOWN_ENABLED.key -> enabled) {
-        val df = spark.read.format(format).option("end", "10").load()
-          .where("rand(0) < 0.5 AND lower(name) LIKE '%e1%'")
-        val conjuncts = df.queryExecution.optimizedPlan.collectFirst {
-          case Filter(condition, _: DataSourceV2ScanRelation) =>
-            splitConjunctivePredicates(condition)
-        }.get
-        // The optimizer adds the filters that it infers, such as isnotnull(name), before them.
-        val random = conjuncts.indexWhere(_.exists(_.isInstanceOf[Rand]))
-        val contains = conjuncts.indexWhere(_.isInstanceOf[Contains])
-        assert(random >= 0 && contains > random, conjuncts)
-      }
+    withSQLConf(
+        SQLConf.NATIVE_DATA_SOURCE_FILTER_PUSHDOWN_ENABLED.key -> nativePushdown.toString,
+        SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
+      val df = spark.read.format(format).option("end", "10").load()
+        .where("rand(0) < 0.5 AND lower(name) LIKE '%e1%'")
+      val conjuncts = df.queryExecution.optimizedPlan.collectFirst {
+        case Filter(condition, _: DataSourceV2ScanRelation) =>
+          splitConjunctivePredicates(condition)
+      }.get
+      // The optimizer adds the filters that it infers, such as isnotnull(name), before them.
+      val random = conjuncts.indexWhere(_.exists(_.isInstanceOf[Rand]))
+      val contains = conjuncts.indexWhere(_.isInstanceOf[Contains])
+      assert(random >= 0 && contains > random, conjuncts)
     }
   }
 

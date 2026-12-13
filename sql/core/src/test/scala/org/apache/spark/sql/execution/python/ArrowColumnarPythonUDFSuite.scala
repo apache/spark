@@ -259,6 +259,60 @@ class ArrowColumnarPythonUDFSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62527: columnar Python input batches are sized after CHAR padding") {
+    assume(shouldTestPandasUDFs)
+    withSQLConf(
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "5",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "0",
+        SQLConf.ARROW_EXECUTION_MAX_BYTES_PER_BATCH.key -> "128",
+        SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_OUTPUT_BATCH.key -> "-1",
+        SQLConf.ARROW_EXECUTION_MAX_BYTES_PER_OUTPUT_BATCH.key -> "-1") {
+      val udf = batchSizePandasUDF("arrow_pad_udf")
+      spark.udf.registerPython(udf.name, udf)
+      withTempPath { path =>
+        // One-byte strings on disk. Each padded value reaches the 128-byte input batch limit.
+        spark.range(0, 9, 1, 1).selectExpr("id", "CAST(id AS STRING) AS c")
+          .write.parquet(path.getCanonicalPath)
+        withTable("padded") {
+          sql(s"CREATE TABLE padded (id BIGINT, c CHAR(128)) USING parquet LOCATION '$path'")
+          for ((input, suffix) <- Seq(("c", ""), ("concat(c, '!')", "!"))) {
+            val result = sql(s"SELECT arrow_pad_udf($input) FROM padded")
+            val exec = singleArrowEvalPythonExec(result.queryExecution.executedPlan)
+            assert(!exec.supportsColumnar && exec.requiredChildOutput.isEmpty)
+            assert(exec.udfs.head.children.forall(_.isInstanceOf[AttributeReference]) ==
+              suffix.isEmpty, exec.treeString)
+            // The UDF prefixes each padded string with the batch size it actually receives.
+            val expected = (0L until 9L).map(id => s"1:$id" + " " * 127 + suffix)
+            assert(result.collect().map(_.getString(0)).toSeq == expected)
+
+            // With a pass-through column, the queued rows still line up across both scan batches.
+            val rows = sql(s"SELECT id, arrow_pad_udf($input) FROM padded").collect()
+            assert(rows.toSeq == expected.zipWithIndex.map { case (s, i) => Row(i.toLong, s) })
+          }
+        }
+        // A projected string can widen just as much without scan normalization. Preserve its
+        // original columnar Python batch boundaries under both settings.
+        for (enabled <- Seq(false, true)) {
+          withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> enabled.toString) {
+            val raw = spark.read.parquet(path.getCanonicalPath)
+              .selectExpr("arrow_pad_udf(rpad(c, 128, ' '))")
+            assert(singleArrowEvalPythonExec(raw.queryExecution.executedPlan).supportsColumnar)
+            assert(raw.collect().map(_.getString(0)).toSeq == (0 until 9).map { i =>
+              s"${if (i < 5) 5 else 4}:$i" + " " * 127
+            })
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-60325: Input batches without rows are released and skipped") {
     assume(shouldTestPandasUDFs)
     withSQLConf(SQLConf.ARROW_PYSPARK_EXECUTION_ENABLED.key -> "true") {
@@ -574,6 +628,7 @@ class ArrowColumnarPythonUDFSuite extends SharedSparkSession {
     } withSQLConf(
         SQLConf.ARROW_PYSPARK_EXECUTION_ENABLED.key -> "true",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false",
         // The joined rows would be sliced to this, but the results of Python are not.
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "30") {
       withClue(s"codegen=$codegen, reuseVectors=$reuseVectors, input=$input: ") {
