@@ -455,13 +455,13 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
 
     // DateType's [0001-01-01, 9999-12-31] contract is not enforced anywhere (e.g. DateAdd does
     // unchecked Int arithmetic), so the unwrap must guard against out-of-range column values at
-    // runtime. Outside the range, Cast(Date, String) gains a sign prefix. For years <= 0, the
-    // formatted string always sorts before in-range literals, matching date order. For years
-    // >= 10000, however, the '+' prefix sorts before in-range digits, flipping the comparison.
-    // The range guard thus only needs to protect against years >= 10000 (f7 > maxDateLit). The
-    // range-predicate rewrite also requires fromExp to be cheap to duplicate (see
-    // CollapseProject.isCheap), which f7 -- a BoundReference -- satisfies the same as an
-    // Attribute would.
+    // runtime. Years <= -1 format with a '-' prefix and year 0000 formats unsigned
+    // ("0000-01-01") -- both sort before in-range literals, matching date order. Years >= 10000,
+    // however, format with a '+' prefix, which sorts before in-range digits, flipping the
+    // comparison. The range guard thus only needs to protect against years >= 10000
+    // (f7 > maxDateLit). The range-predicate rewrite also requires fromExp to be cheap to
+    // duplicate (see CollapseProject.isCheap), which f7 -- a BoundReference -- satisfies the same
+    // as an Attribute would.
     def boundedRewrite(rewritten: Expression, original: Predicate): Expression = {
       original match {
         case _: LessThan | _: LessThanOrEqual =>
@@ -513,8 +513,10 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     // The range-guard rewrite assumes: for ANY date outside DateType's documented
     // [0001-01-01, 9999-12-31] range, Cast(date, String) sorts before EVERY in-range, canonical
     // date string, regardless of the out-of-range date's actual magnitude. Under the default
-    // (CORRECTED/EXCEPTION) formatter that holds, because every out-of-range year gets a '+'/'-'
-    // sign prefix, and '+'/'-' (0x2B/0x2D) sort (ASCII) before any digit (0x30-0x39).
+    // (CORRECTED/EXCEPTION) formatter that holds: years <= -1 get a '-' prefix and years >= 10000
+    // get a '+' prefix, both of which (0x2B/0x2D) sort (ASCII) before any digit (0x30-0x39); year
+    // 0000 formats unsigned as "0000-01-01", whose leading "0000" still sorts before every
+    // in-range year ("0001".."9999").
     //
     // Under `spark.sql.legacy.timeParserPolicy=LEGACY`, Cast(date, String) instead uses
     // `java.text.SimpleDateFormat("yyyy-MM-dd")`, whose "yyyy" pattern does not sign-prefix or
@@ -632,11 +634,18 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     val dateToStrCast = Cast(g, StringType)
     val outOfRangeLit = "+10000-04-09"
 
+    // Unlike the range operators, `=`/`<=>` don't need a range-predicate runtime guard to be
+    // correct in memory (day-count equality always agrees with string equality), but they must
+    // still decline to rewrite: the resulting literal would otherwise be pushed down as-is, and
+    // JDBC/Parquet/ORC's conversion of it to an external value is what's actually unsound here,
+    // not in-memory evaluation.
     for (original <- Seq(
         dateToStrCast < outOfRangeLit,
         dateToStrCast <= outOfRangeLit,
         dateToStrCast > outOfRangeLit,
-        dateToStrCast >= outOfRangeLit)) {
+        dateToStrCast >= outOfRangeLit,
+        dateToStrCast === outOfRangeLit,
+        dateToStrCast <=> outOfRangeLit)) {
       // No rewrite at all: the optimized plan keeps the original Cast-based comparison.
       assertEquivalent(original, original, evaluate = false)
     }
@@ -664,7 +673,9 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
         dateToStrCast < outOfRangeLit,
         dateToStrCast <= outOfRangeLit,
         dateToStrCast > outOfRangeLit,
-        dateToStrCast >= outOfRangeLit)) {
+        dateToStrCast >= outOfRangeLit,
+        dateToStrCast === outOfRangeLit,
+        dateToStrCast <=> outOfRangeLit)) {
       assertEquivalent(original, original, evaluate = false)
     }
 
@@ -687,6 +698,30 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     val boundWouldBeRewritten = BindReferences.bindReference(wouldBeRewritten, testRelation.output)
     assert(boundWouldBeRewritten.eval(alsoOutOfRangeRow) == true)
     assert(boundOriginal.eval(alsoOutOfRangeRow) != boundWouldBeRewritten.eval(alsoOutOfRangeRow))
+  }
+
+  test("SPARK-62378: falls back for a literal at DateType's Int day-count boundary") {
+    // '-5877641-06-23' round-trips through Cast(Date, String) exactly (like the other
+    // out-of-range literals above) but parses to exactly Int.MinValue days since the epoch --
+    // the most extreme value a DateType literal can hold. Rewriting it would push Int.MinValue
+    // down as a DateType literal; DateTimeUtils.toJavaDate's calendar rebase on a value this
+    // extreme throws ArithmeticException (verified manually), so an unguarded rewrite wouldn't
+    // just produce a wrong answer here, it would crash the query during planning.
+    val g: AttributeReference = testRelation.output(6).asInstanceOf[AttributeReference]
+    val dateToStrCast = Cast(g, StringType)
+    val extremeLit = "-5877641-06-23"
+    assert(
+      Cast(Literal.create(extremeLit), DateType, ansiEnabled = false).eval() == Int.MinValue)
+
+    for (original <- Seq(
+        dateToStrCast < extremeLit,
+        dateToStrCast <= extremeLit,
+        dateToStrCast > extremeLit,
+        dateToStrCast >= extremeLit,
+        dateToStrCast === extremeLit,
+        dateToStrCast <=> extremeLit)) {
+      assertEquivalent(original, original, evaluate = false)
+    }
   }
 
   test("SPARK-62378: needs no range guard for `=`/`<=>` outside DateType's " +

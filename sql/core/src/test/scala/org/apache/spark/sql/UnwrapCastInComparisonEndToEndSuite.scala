@@ -312,7 +312,7 @@ class UnwrapCastInComparisonEndToEndSuite extends SharedSparkSession {
         // instead goes through the java.time-based formatter, which stays in the Proleptic
         // Gregorian calendar throughout.
         //
-        // Without the range-predicate guard, the rule rewrites the filter below into
+        // Without the Julian/Gregorian gap guard, the rule rewrites the filter below into
         // `d = date'1582-10-10'`. Parquet predicate pushdown then converts that literal to an
         // external filter value via the same `toJavaDate` round trip, which collapses it to
         // 1582-10-15 -- a value that matches no row -- so the pushed-down filter silently drops

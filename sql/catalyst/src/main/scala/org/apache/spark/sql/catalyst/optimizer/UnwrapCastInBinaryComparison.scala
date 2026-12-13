@@ -104,6 +104,10 @@ import org.apache.spark.unsafe.types.UTF8String
  *   ...
  * )`
  * and using the same rule with `BinaryComparison` show as before to optimize each `EqualTo`.
+ *
+ * `Cast(dateExp, StringType)` is handled separately by `unwrapStringToDate`, via round-trip
+ * canonicalization of the string literal rather than the min/max-of-`fromType` algorithm above;
+ * see that method's doc. `In`/`InSet` don't support this direction.
  */
 object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper {
 
@@ -427,10 +431,15 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
 
   /**
    * Unwraps `Cast(fromExp, StringType) op literal` when `fromExp` is of `DateType`, moving the
-   * comparison to `DateType` so it can be pushed down past the cast. Guards are explained inline;
-   * skipped entirely under `spark.sql.legacy.timeParserPolicy=LEGACY` (see the caller), whose
-   * formatter breaks the sign-prefix ordering those guards rely on. See
-   * `UnwrapCastInBinaryComparisonSuite` for the cases pinning each guard.
+   * comparison to `DateType` so it can be pushed down past the cast. Requires the literal to
+   * round-trip through `Cast(Date, String)` exactly and its day-count to fall within DateType's
+   * documented range and outside the Julian/Gregorian cutover gap, both needed because pushdown
+   * converts the resulting DateType literal to an external value via `DateTimeUtils.toJavaDate`,
+   * which is unsound outside them for every operator. Range predicates additionally require
+   * `fromExp` to be cheap and deterministic, since they embed it twice. Skipped entirely under
+   * `spark.sql.legacy.timeParserPolicy=LEGACY` (see the caller), whose formatter breaks the
+   * sign-prefix ordering the range guard relies on. See `UnwrapCastInBinaryComparisonSuite` for
+   * the cases pinning each guard.
    */
   private def unwrapStringToDate(
       exp: BinaryComparison,
@@ -448,10 +457,12 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
     } else {
       // `dateValue` is already known non-null and of DateType here, so it's always an `Int`.
       val dateDays = dateValue.asInstanceOf[Int]
-      // These days collapse to the same JDBC/Parquet/ORC pushdown filter value (see
-      // `RebaseDateTime.isInGregorianJulianGap`), so decline every operator here, since Equality
-      // below never checks the literal's range otherwise.
-      if (RebaseDateTime.isInGregorianJulianGap(dateDays)) {
+      // Outside DateType's documented [0001-01-01, 9999-12-31] range or in the Julian/Gregorian
+      // gap, `toJavaDate` can collapse distinct dates to the same pushed-down value or overflow
+      // (e.g. year -5877641); decline every operator here, since Equality below otherwise never
+      // checks the literal's range at all.
+      if (dateDays < minDateDays || dateDays > maxDateDays ||
+          RebaseDateTime.isInGregorianJulianGap(dateDays)) {
         None
       } else {
         val rewritten = exp.withNewChildren(Seq(fromExp, Literal(dateValue, DateType)))
@@ -459,8 +470,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
         // comparison), so it's only safe when re-evaluating `fromExp` is cheap -- the same bar
         // `CollapseProject.isCheap` uses to decide whether an expression may be duplicated -- and
         // deterministic, so that the two copies are guaranteed to agree.
-        val canRewriteRangePredicate = CollapseProject.isCheap(fromExp) && fromExp.deterministic &&
-          dateDays >= minDateDays && dateDays <= maxDateDays
+        val canRewriteRangePredicate = CollapseProject.isCheap(fromExp) && fromExp.deterministic
         exp match {
           case Equality(_, _) => Some(rewritten)
           case _: LessThan | _: LessThanOrEqual if canRewriteRangePredicate =>
