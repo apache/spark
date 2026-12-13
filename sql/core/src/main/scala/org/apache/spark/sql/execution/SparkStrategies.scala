@@ -1253,10 +1253,10 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       case DataSourceV2Relation(_, _, catalog, Some(ident), _, _) =>
         (catalog.map(_.name()).toSeq ++ ident.asMultipartIdentifier).mkString(".")
       case LogicalRelation(_, _, Some(catalogTable), _, _, _) =>
-        catalogTable.identifier.unquotedString
+        catalogTable.fullIdent.quoted
       case r: NamedRelation =>
         r.name
-      case Project(_, child) =>
+      case p @ Project(_, child) if p.output.map(_.name) == child.output.map(_.name) =>
         extractTableNameForError(child)
       case _ =>
         "unknown"
