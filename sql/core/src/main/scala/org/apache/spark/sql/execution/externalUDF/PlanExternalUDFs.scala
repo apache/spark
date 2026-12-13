@@ -57,6 +57,8 @@ private[sql] object PlanExternalUDFs
       preparedPlan.transformUpWithPruning(_.containsPattern(EXTERNAL_UDF)) {
         // These nodes already own their external UDF expressions.
         case udfPlan: ExternalUDF => udfPlan
+        case u: UpdateTable => u
+        case m: MergeIntoTable => m
         case d: DeleteFromTable => d
         // A row-level write never evaluates its condition. The planner plans only its query, which
         // evaluates the condition itself.
