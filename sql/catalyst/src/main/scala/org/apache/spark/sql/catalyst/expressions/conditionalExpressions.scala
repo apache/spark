@@ -574,8 +574,10 @@ object CaseWhen {
 
   private val nextSimpleCaseId = new AtomicLong()
 
-  def markSimpleCaseOperand(operand: Expression): Unit =
-    operand.setTagValue(SIMPLE_CASE_OPERAND, nextSimpleCaseId.getAndIncrement())
+  def markSimpleCaseOperand(operand: Expression): Unit = operand match {
+    case _: Literal =>
+    case _ => operand.setTagValue(SIMPLE_CASE_OPERAND, nextSimpleCaseId.getAndIncrement())
+  }
 }
 
 /**
