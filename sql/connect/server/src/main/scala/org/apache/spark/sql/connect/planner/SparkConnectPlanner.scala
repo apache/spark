@@ -250,12 +250,13 @@ class SparkConnectPlanner(
       plan
     }
     // A cached plan containing a CALL may have already executed or may not have been staged.
-    val plan = if ((deferSqlWithRefs && containsDeferredSql(rel)) ||
+    val plan =
+      if ((deferSqlWithRefs && containsDeferredSql(rel)) ||
         (stageSqlCalls && containsSqlCall(rel))) {
-      transform(rel)
-    } else {
-      sessionHolder.usePlanCache(rel, cachePlan)(transform)
-    }
+        transform(rel)
+      } else {
+        sessionHolder.usePlanCache(rel, cachePlan)(transform)
+      }
 
     if (executeHolderOpt.isDefined) {
       plan.foreachWithSubqueriesAndPruning(_.containsPattern(TreePattern.COLLECT_METRICS)) {
@@ -490,10 +491,11 @@ class SparkConnectPlanner(
     case _ => false
   }
 
-  private def containsDeferredSql(value: Any): Boolean = containsMessage(value, deferredSqlCache) {
-    case sql: proto.SQL => isPotentialSqlCall(sql)
-    case _ => false
-  }
+  private def containsDeferredSql(value: Any): Boolean =
+    containsMessage(value, deferredSqlCache) {
+      case sql: proto.SQL => isPotentialSqlCall(sql)
+      case _ => false
+    }
 
   private def isSqlCall(sql: proto.SQL): Boolean = parser.parsePlan(sql.getQuery) match {
     case _: logical.Call => true
@@ -502,8 +504,10 @@ class SparkConnectPlanner(
       // references, use the normal path, which installs them as temporary views.
       try {
         CallAnalysis.withoutExecution {
-          session.sessionState.executePlan(transformSql(sql), CommandExecutionMode.SKIP)
-            .analyzed.isInstanceOf[logical.Call]
+          session.sessionState
+            .executePlan(transformSql(sql), CommandExecutionMode.SKIP)
+            .analyzed
+            .isInstanceOf[logical.Call]
         }
       } catch {
         case _: AnalysisException => false

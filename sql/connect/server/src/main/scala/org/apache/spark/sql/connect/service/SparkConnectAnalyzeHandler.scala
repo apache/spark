@@ -30,16 +30,7 @@ import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.{CallAnalysis, UnresolvedExecuteImmediate}
 import org.apache.spark.sql.catalyst.encoders.RowEncoder
 import org.apache.spark.sql.catalyst.expressions.{Alias, Literal, VariableReference}
-import org.apache.spark.sql.catalyst.plans.logical.{
-  Call,
-  CompoundBody,
-  LogicalPlan,
-  OneRowRelation,
-  Project,
-  SingleStatement,
-  SubqueryAlias,
-  UnresolvedWith
-}
+import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, LogicalPlan, OneRowRelation, Project, SingleStatement, SubqueryAlias, UnresolvedWith}
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
 import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, StorageLevelProtoConverter}
 import org.apache.spark.sql.connect.planner.SparkConnectPlanner
@@ -127,24 +118,31 @@ private[connect] class SparkConnectAnalyzeHandler(
             try {
               Some(CallAnalysis.withoutExecution {
                 val project = Project(Seq(Alias(other, "sql_text")()), OneRowRelation())
-                session.sessionState.executePlan(project, CommandExecutionMode.SKIP)
-                  .analyzed.expressions.head.asInstanceOf[Alias].child
+                session.sessionState
+                  .executePlan(project, CommandExecutionMode.SKIP)
+                  .analyzed
+                  .expressions
+                  .head
+                  .asInstanceOf[Alias]
+                  .child
               })
             } catch {
               case _: AnalysisException => None
             }
         }
-        val text = expression.filter { e =>
-          // VariableReference can be foldable, but its value may change before execution.
-          !e.exists(_.isInstanceOf[VariableReference]) && e.foldable &&
+        val text = expression
+          .filter { e =>
+            // VariableReference can be foldable, but its value may change before execution.
+            !e.exists(_.isInstanceOf[VariableReference]) && e.foldable &&
             e.dataType.isInstanceOf[StringType]
-        }.flatMap { e =>
-          try {
-            Option(e.eval()).map(_.toString)
-          } catch {
-            case NonFatal(_) => None
           }
-        }
+          .flatMap { e =>
+            try {
+              Option(e.eval()).map(_.toString)
+            } catch {
+              case NonFatal(_) => None
+            }
+          }
         text match {
           case Some(sql) =>
             // Its references may be installed only by the normal SQL-with-references path.

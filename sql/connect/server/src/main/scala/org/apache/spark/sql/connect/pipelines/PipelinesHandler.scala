@@ -32,30 +32,7 @@ import org.apache.spark.sql.{AnalysisException, Column}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{OptionalReferences, PlanWithUnresolvedIdentifier, UnresolvedAttribute, UnresolvedExecuteImmediate, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.catalyst.plans.logical.{
-  Call,
-  Command,
-  CreateNamespace,
-  CreateTable,
-  CreateTableAsSelect,
-  CreateView,
-  DescribeRelation,
-  DescribeTablePartition,
-  DropView,
-  InsertIntoDir,
-  InsertIntoStatement,
-  LogicalPlan,
-  RenameTable,
-  ShowColumns,
-  ShowCreateTable,
-  ShowFunctions,
-  ShowTableProperties,
-  ShowTables,
-  ShowViews,
-  Union,
-  UnresolvedInsert,
-  UnresolvedWith
-}
+import org.apache.spark.sql.catalyst.plans.logical.{Call, Command, CreateNamespace, CreateTable, CreateTableAsSelect, CreateView, DescribeRelation, DescribeTablePartition, DropView, InsertIntoDir, InsertIntoStatement, LogicalPlan, RenameTable, ShowColumns, ShowCreateTable, ShowFunctions, ShowTableProperties, ShowTables, ShowViews, Union, UnresolvedInsert, UnresolvedWith}
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
 import org.apache.spark.sql.connect.service.SessionHolder
