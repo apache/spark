@@ -1897,7 +1897,10 @@ Some of them are as follows.
 
 - Limit and take the first N rows are not supported on streaming Datasets.
 
-- Distinct operations on streaming Datasets are not supported.
+- Distinct aggregations, such as `count(DISTINCT ...)`, are not supported on streaming Datasets.
+  Use `approx_count_distinct()` instead. Removing duplicate rows with `distinct()`,
+  `dropDuplicates()` or SQL `SELECT DISTINCT` is supported. For SQL `SELECT DISTINCT`, see also the
+  chains of stateful operations below.
 
 - Sorting operations are supported on streaming Datasets only after an aggregation and in Complete Output Mode.
 
@@ -1905,8 +1908,23 @@ Some of them are as follows.
   <a href="#support-matrix-for-joins-in-streaming-queries">support matrix in the Join Operations section</a>
   for more details.
 
-- Chaining multiple stateful operations on streaming Datasets is not supported with Update and Complete mode.
-  - In addition, mapGroupsWithState/flatMapGroupsWithState operation followed by other stateful operation is not supported in Append mode.
+- Some chains of stateful operations on streaming Datasets are not supported; the cases are
+  listed below. Other chains are supported, such as a time window aggregation over another time
+  window aggregation in Append output mode, or an aggregation after `flatMapGroupsWithState` in
+  Append mode without an event time timeout, as long as its function emits each row once and never
+  with an event time older than the watermark. A query with one of the first two cases below fails at
+  start, because it can return wrong results. For the fixes, see the entry for
+  [SPARK-62617](https://issues.apache.org/jira/browse/SPARK-62617) in the
+  [Structured Streaming migration guide](./ss-migration-guide.html#upgrading-from-structured-streaming-45-to-50).
+  In those two cases, a `dropDuplicates` whose columns do not include the event time column does
+  not count as the later stateful operator.
+  - A stateful operator is not supported after a streaming aggregation, SQL `SELECT DISTINCT` or
+    SQL `UNION` (without `ALL`) in Update or Complete output mode. These operators emit rows again
+    in later triggers, which the downstream operator takes as new rows.
+  - A stateful operator is not supported after `flatMapGroupsWithState`, `mapGroupsWithState` or
+    `applyInPandasWithState` with an event time timeout, in any output mode. Its function can emit
+    rows older than the watermark, or a row for a key again in a later trigger, which the downstream
+    operator can drop as late or take as new rows.
   - An operator that drops late rows, such as an aggregation or a deduplication, is not supported
     after a stream-stream join when its event time can come from an input of the join that has a
     watermark but no state cutoff on that event time: no watermark in the join keys and no time
