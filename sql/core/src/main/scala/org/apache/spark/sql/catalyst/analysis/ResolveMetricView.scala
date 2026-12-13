@@ -167,6 +167,7 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
     if (!plan.containsPattern(METRIC_VIEW_PLACEHOLDER)) {
       return plan
     }
+    val pendingReads = collectPendingReads(plan)
     plan.resolveOperatorsUp {
       // CREATE PATH: to create a metric view, we need to analyze the metric view
       // definition and get the output schema (with column metadata). Since the measures
@@ -186,7 +187,8 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
       // to read the measures, so it'll lead to an Aggregate node. This way, we only need to
       // Resolve the Aggregate node based on the metric view output and then replace
       // the AttributeReference of the metric view output to the actual expressions.
-      case node @ MetricViewReadOperation(metricView) =>
+      case node @ MetricViewReadOperation(metricView)
+          if !metricView.output.exists(a => pendingReads.contains(a.exprId)) =>
         // step 1: build typed dimension / measure columns from the placeholder's
         // pre-parsed `inputColumns`. These were populated by `MetricViewPlanner` from the
         // YAML descriptor so the resolver doesn't need to re-parse expressions here.
@@ -221,17 +223,61 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
               Project(sourceProjList ++ dimensionExprs, mv.child)
             )
         }
+        // A Project or an Expand between the Aggregate node and the metric view, e.g. the ones of
+        // GROUP BY ROLLUP, outputs the measure columns, which the metric view no longer produces.
+        // Output the source columns and the dimensions instead, as the measures read them.
+        val measureIds = measures.map(_.exprId).toSet
+        def isMeasure(e: Expression): Boolean = e match {
+          case a: Attribute => measureIds.contains(a.exprId)
+          case _ => false
+        }
+        val viewColumns = sourceProjList.map(_.toAttribute) ++ dimensionAttrs
+        def missingColumns(output: Seq[Attribute]): Seq[Attribute] = {
+          val ids = output.map(_.exprId).toSet
+          viewColumns.filterNot(a => ids.contains(a.exprId))
+        }
+        val withSourceColumns = withDimensions.transformUp {
+          case p: Project if p.projectList.exists(isMeasure) =>
+            val kept = p.projectList.filterNot(isMeasure)
+            p.copy(projectList = kept ++ missingColumns(kept.map(_.toAttribute)))
+          case e: Expand if e.output.exists(isMeasure) =>
+            val kept = e.output.indices.filterNot(i => isMeasure(e.output(i)))
+            val added = missingColumns(kept.map(e.output))
+            e.copy(
+              projections = e.projections.map(p => kept.map(p) ++ added),
+              output = kept.map(e.output) ++ added)
+        }
+        val boundMeasures = measures.map { m =>
+          m.copy(expr = session.sessionState.analyzer.resolveExpressionByPlanOutput(
+            m.expr, LocalRelation(viewColumns)))
+        }
 
         // step 3: resolve the measure references in Aggregate node
-        withDimensions match {
+        withSourceColumns match {
           case aggregate: Aggregate => transformAggregateWithMeasures(
             aggregate,
-            measures
+            boundMeasures
           )
           case other =>
             throw SparkException.internalError("ran into unexpected node: " + other)
         }
     }
+  }
+
+  /**
+   * Returns the output of each metric view whose aggregate has a HAVING or ORDER BY clause that
+   * `ResolveAggregateFunctions` has not resolved with the aggregate yet. Such a clause resolves
+   * its columns with the output of the metric view, and its aggregate functions, e.g. `measure()`,
+   * are added to the aggregate, so the aggregate keeps reading the metric view until then.
+   */
+  private def collectPendingReads(plan: LogicalPlan): Set[ExprId] = {
+    def isPending(order: Seq[SortOrder]): Boolean =
+      order.exists(o => !o.resolved || AggregateExpression.containsAggregate(o))
+    plan.collect {
+      case UnresolvedHaving(_, MetricViewReadOperation(m)) => m
+      case Sort(order, _, MetricViewReadOperation(m), _) if isPending(order) => m
+      case Sort(order, _, Filter(_, MetricViewReadOperation(m)), _) if isPending(order) => m
+    }.flatMap(_.output.map(_.exprId)).toSet
   }
 
   /**
