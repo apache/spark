@@ -276,14 +276,9 @@ class UnwrapCastInComparisonEndToEndSuite extends SharedSparkSession {
       checkAnswer(df.where("cast(d as string) <= '2023-06-15'"), Row(d1))
       checkAnswer(df.where("cast(d as string) > '2023-06-15'"), Row(d2))
 
-      // A string literal spelling a year >= 10000 (with an explicit sign) is a legal,
-      // round-trip-canonical Date literal, but its decoded value falls outside DateType's
-      // documented [0001-01-01, 9999-12-31] range. Unlike canonical in-range date strings,
-      // "yyyy-MM-dd", its formatted form gains a sign prefix that sorts (as a string) BEFORE
-      // every in-range date string, even though it is chronologically AFTER all of them. The
-      // optimizer must not rewrite these comparisons using only the column's range (both d1
-      // and d2 are in-range): doing so would silently flip the result relative to the original
-      // string comparison.
+      // "+10000-04-09" is out of DateType's range but round-trips through Cast(Date, String).
+      // Its sign prefix sorts before every in-range date string though it's chronologically
+      // after all of them, so the rewrite must decline here even though d1/d2 are in-range.
       checkAnswer(df.where("cast(d as string) <= '+10000-04-09'"), Seq.empty)
       checkAnswer(df.where("cast(d as string) < '+10000-04-09'"), Seq.empty)
       checkAnswer(df.where("cast(d as string) >= '+10000-04-09'"), Seq(Row(d1), Row(d2)))
@@ -296,27 +291,18 @@ class UnwrapCastInComparisonEndToEndSuite extends SharedSparkSession {
         SQLConf.DATETIME_JAVA8API_ENABLED.key -> "false",
         SQLConf.PARQUET_FILTER_PUSHDOWN_DATE_ENABLED.key -> "true") {
       withTable(t) {
-        // `LocalDate.of` is purely Proleptic Gregorian. Unlike `java.sql.Date.valueOf`, which
-        // goes through the JVM's hybrid Julian/Gregorian `Calendar` and could itself shift an
-        // ambiguous date before the table is even written, this is guaranteed to store exactly
-        // 1582-10-10 -- a date inside the 1582-10-05..1582-10-14 gap that doesn't exist in that
-        // hybrid calendar.
+        // LocalDate.of (unlike java.sql.Date.valueOf) is purely Proleptic Gregorian, so this
+        // stores exactly 1582-10-10, a gap date that doesn't exist in the JVM's hybrid calendar.
         val d = LocalDate.of(1582, 10, 10)
         Seq(d).toDF("d").write.saveAsTable(t)
         val df = spark.table(t)
 
-        // Assert on `cast(d as string)`, not the raw `d` column: with java8API disabled (the
-        // default), collecting `d` itself converts it to `java.sql.Date` via the very
-        // `DateTimeUtils.toJavaDate` round trip under test, which would corrupt the expected
-        // value the same way and mask the bug this test exists to catch. Casting to string
-        // instead goes through the java.time-based formatter, which stays in the Proleptic
-        // Gregorian calendar throughout.
+        // Assert on cast(d as string), not raw `d`: collecting `d` itself would go through the
+        // same toJavaDate round trip under test and mask the bug.
         //
-        // Without the Julian/Gregorian gap guard, the rule rewrites the filter below into
-        // `d = date'1582-10-10'`. Parquet predicate pushdown then converts that literal to an
-        // external filter value via the same `toJavaDate` round trip, which collapses it to
-        // 1582-10-15 -- a value that matches no row -- so the pushed-down filter silently drops
-        // the only row instead of keeping it.
+        // Without the gap guard, the rule rewrites this into `d = date'1582-10-10'`; Parquet
+        // pushdown then corrupts that literal to 1582-10-15 via toJavaDate, silently dropping
+        // the only matching row.
         checkAnswer(
           df.where("cast(d as string) = '1582-10-10'").selectExpr("cast(d as string)"),
           Row("1582-10-10"))
@@ -332,11 +318,8 @@ class UnwrapCastInComparisonEndToEndSuite extends SharedSparkSession {
 
   test("SPARK-62378: rewrite stays sound when the Cast(Date,String) is inserted implicitly " +
       "by the legacy datetimeToString type-coercion flag") {
-    // With ANSI disabled and this legacy flag enabled, TypeCoercion resolves a DateType column
-    // compared to a String literal by inserting Cast(dateCol, StringType) itself -- the exact
-    // shape this rule's rewrite matches -- even though neither side of the SQL has an explicit
-    // CAST. The rewrite's soundness only depends on that Cast node's shape, not on how it was
-    // produced, so it must still hold here.
+    // With this legacy flag, TypeCoercion inserts Cast(dateCol, StringType) itself for `d =
+    // '...'`, with no explicit CAST in the SQL -- the rewrite must still hold for that shape.
     withSQLConf(
         SQLConf.ANSI_ENABLED.key -> "false",
         SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {

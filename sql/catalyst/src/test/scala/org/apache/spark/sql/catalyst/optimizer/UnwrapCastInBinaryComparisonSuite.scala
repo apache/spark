@@ -664,7 +664,8 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     // column: "-0010-01-01" < "-0005-01-01" by date order (year -10 is earlier), but
     // "-0010-01-01" > "-0005-01-01" by string order (same '-' prefix, then digit-magnitude
     // comparison: "0010" > "0005"). So the rewrite must decline for negative-year literals too,
-    // not just over-range ones -- `canRewriteRangePredicate` also checks the literal's lower bound.
+    // not just over-range ones -- the top-level range guard, checked for every operator, also
+    // covers the literal's lower bound.
     val g: AttributeReference = testRelation.output(6).asInstanceOf[AttributeReference]
     val dateToStrCast = Cast(g, StringType)
     val outOfRangeLit = "-0005-01-01"
@@ -687,8 +688,7 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     // differing digit), so the original predicate is false for this row.
     assert(boundOriginal.eval(alsoOutOfRangeRow) == false)
 
-    // What a max-bound-only literal check in `canRewriteRangePredicate` would (wrongly) produce:
-    // `g > maxDateLit` is false
+    // What a max-bound-only range guard would (wrongly) produce: `g > maxDateLit` is false
     // (g is very negative), but `g < literalDate` is true (year -10 is chronologically before
     // year -5) -- the opposite of the correct answer above.
     val maxDateLit =
@@ -744,8 +744,8 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     // `DateTimeUtils.toJavaDate`/`fromJavaDate` round-trip a DateType value through when JDBC,
     // Parquet or ORC build a pushdown filter: every day in the gap collapses to the same
     // external representation (1582-10-15), which would silently corrupt the pushed-down filter.
-    // So the rewrite must decline here for every operator, including `=`/`<=>`, which otherwise
-    // never checks the literal's range at all.
+    // So the top-level range/gap guard, shared by every operator including `=`/`<=>`, must
+    // decline here too.
     val g: AttributeReference = testRelation.output(6).asInstanceOf[AttributeReference]
     val dateToStrCast = Cast(g, StringType)
 
