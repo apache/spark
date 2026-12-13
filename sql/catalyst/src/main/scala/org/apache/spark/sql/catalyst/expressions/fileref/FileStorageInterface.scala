@@ -23,6 +23,7 @@ import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
+import org.apache.hadoop.fs.Options.OpenFileOptions.{FS_OPTION_OPENFILE_SPLIT_END, FS_OPTION_OPENFILE_SPLIT_START}
 import org.apache.hadoop.security.AccessControlException
 import org.apache.hadoop.util.functional.FutureIO
 
@@ -83,7 +84,9 @@ object FileStorageInterface {
 
   /**
    * Creates the storage that reads through the Hadoop FileSystem configured for the path, with
-   * the given Hadoop configuration, as for any other read of Spark.
+   * the given Hadoop configuration, as for any other read of Spark. `conf` is the SQL
+   * configuration of the caller, for a storage that is chosen or configured by a SQL setting;
+   * the Hadoop storage does not use it.
    */
   def get(conf: SQLConf, hadoopConf: Configuration): FileStorageInterface =
     new HadoopFileStorage(hadoopConf)
@@ -116,14 +119,20 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
     } catch {
       case e: SparkRuntimeException => throw e
       case e: FileNotFoundException =>
-        // Only the open of a range from the start gets here, as the other reads look up the status
-        // first, see `getFileStatus`. A local file system reports a directory that is opened as a
-        // file that is not found.
-        if (isDirectory(path)) {
-          throw QueryExecutionErrors.loadFileContentFailedToReadError(
-            path, new IOException(s"$path is a directory"))
+        // Any open or read can get here: the open of a range from the start, which looks up no
+        // status, and also the open of a file that was deleted after its status was read, or of
+        // one that a store opens lazily. A local file system reports a directory, or a file that
+        // the process may not read, as not found. So the status decides: only a path that has
+        // none does not exist.
+        statusOf(path) match {
+          case Some(status) if status.isDirectory =>
+            throw QueryExecutionErrors.loadFileContentFailedToReadError(
+              path, new IOException(s"$path is a directory"))
+          case Some(_) =>
+            throw QueryExecutionErrors.loadFileContentFailedToReadError(path, e)
+          case None =>
+            throw QueryExecutionErrors.loadFileContentNotExistsError(path, e)
         }
-        throw QueryExecutionErrors.loadFileContentNotExistsError(path, e)
       case e @ (_: AccessDeniedException | _: AccessControlException) =>
         throw QueryExecutionErrors.loadFileContentReadUnauthorizedError(path, e)
       case NonFatal(e) =>
@@ -131,12 +140,13 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
     }
   }
 
-  private def isDirectory(path: String): Boolean = {
+  // The status of `path`, or None when the lookup finds no file or fails.
+  private def statusOf(path: String): Option[FileStatus] = {
     try {
       val hadoopPath = new Path(path)
-      hadoopPath.getFileSystem(hadoopConf).getFileStatus(hadoopPath).isDirectory
+      Some(hadoopPath.getFileSystem(hadoopConf).getFileStatus(hadoopPath))
     } catch {
-      case NonFatal(_) => false
+      case NonFatal(_) => None
     }
   }
 
@@ -163,7 +173,7 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
     if (fileLength > limit) {
       throw QueryExecutionErrors.loadFileContentTooLargeError(path, fileLength, limit)
     }
-    readFrom(fs, hadoopPath, path, 0L, fileLength, Some(status))
+    readFrom(fs, hadoopPath, path, 0L, fileLength, Some(status), isRange = false)
   }
 
   private def readRange(
@@ -185,11 +195,11 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
         throw QueryExecutionErrors.loadFileContentInvalidByteRangeError(
           path, start, length, fileLength)
       }
-      readFrom(fs, hadoopPath, path, start, length, Some(status))
+      readFrom(fs, hadoopPath, path, start, length, Some(status), isRange = true)
     } else {
       // The length of the file is not checked, so that a range that ends beyond it fails with
       // `SHORT_READ` when the stream ends.
-      readFrom(fs, hadoopPath, path, start, length, None)
+      readFrom(fs, hadoopPath, path, start, length, None, isRange = true)
     }
   }
 
@@ -197,17 +207,25 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
   // limit, so it fits an Int. When the status of the file is given, `length` has been checked
   // against it, so the array is allocated once. Otherwise `length` may be forged, and the array
   // grows with the bytes that are actually read.
+  //
+  // A range is declared to the file system as the split to read, as `HadoopLineRecordReader`
+  // declares its split, so that a connector can fetch only those bytes. A connector that ignores
+  // the options is unaffected.
   private def readFrom(
       fs: FileSystem,
       hadoopPath: Path,
       path: String,
       start: Long,
       length: Long,
-      status: Option[FileStatus]): Array[Byte] = {
-    val stream = status match {
-      case Some(s) => FutureIO.awaitFuture(fs.openFile(hadoopPath).withFileStatus(s).build())
-      case None => fs.open(hadoopPath)
+      status: Option[FileStatus],
+      isRange: Boolean): Array[Byte] = {
+    val builder = fs.openFile(hadoopPath)
+    status.foreach(builder.withFileStatus)
+    if (isRange) {
+      builder.optLong(FS_OPTION_OPENFILE_SPLIT_START, start)
+      builder.optLong(FS_OPTION_OPENFILE_SPLIT_END, start + length)
     }
+    val stream = FutureIO.awaitFuture(builder.build())
     Utils.tryWithResource(stream) { in =>
       if (start > 0 && length > 0) {
         try in.seek(start) catch {

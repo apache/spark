@@ -28,6 +28,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, FSDataInputStream, FSDataOutputStream, Path, PositionedReadable, Seekable}
+import org.apache.hadoop.fs.Options.OpenFileOptions.{FS_OPTION_OPENFILE_SPLIT_END, FS_OPTION_OPENFILE_SPLIT_START}
 import org.apache.hadoop.fs.impl.OpenFileParameters
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.util.Progressable
@@ -319,12 +320,15 @@ class FileContentReaderSuite extends SparkFunSuite {
         assert(text(read(row, conf = conf)).nonEmpty)
         FileContentReaderSuite.RecordingFileSystem.opened.asScala.toSeq
       }
-      // The whole file and a range after the start are opened with the status that was fetched,
-      // and return the same bytes as before.
+      // The whole file and a range after the start are opened with the status that was fetched.
+      // A range is declared as the split to read, as `HadoopLineRecordReader` declares its split;
+      // a range from the start does not know the file, so it has no status.
       assert(openedBy(fileRow(uri)).head === "openFile with status")
-      assert(openedBy(fileRow(uri, 3L, 4L)).head === "openFile with status")
-      // A range from the start does not know the file, so it opens it as it is.
-      assert(openedBy(fileRow(uri, 0L, 4L)) === Seq("open"))
+      assert(openedBy(fileRow(uri, 3L, 4L)).head === "openFile with status, split 3-7")
+      assert(openedBy(fileRow(uri, 0L, 4L)).head === "openFile, split 0-4")
+      assert(text(read(fileRow(uri, 3L, 4L), conf = conf)) === "3456")
+      assert(text(read(fileRow(uri, 0L, 4L), conf = conf)) === "0123")
+      assert(text(read(fileRow(uri), conf = conf)) === "0123456789")
     }
   }
 
@@ -431,9 +435,21 @@ class FileContentReaderSuite extends SparkFunSuite {
     // The whole file and a range after the start look up the status, which fails.
     assert(statusLookups(fileRow("shrunk:///gone")) === 1)
     assert(statusLookups(fileRow("shrunk:///gone", 2L, 4L)) === 1)
-    // A range from the start fetches no status, so that a missing file is told from a directory
-    // by one lookup after the open fails.
+    // A range from the start fetches no status, so that a missing file is told from an existing
+    // one by one lookup after the open fails.
     assert(statusLookups(fileRow("shrunk:///gone", 0L, 4L)) === 1)
+  }
+
+  test("an existing file that fails to open as not found is not reported as missing") {
+    // As the local file system reports a file that the process may not read: the status lookup
+    // finds a file, so the read fails, with the exception as its cause.
+    Seq(fileRow("fake:///missing"), fileRow("fake:///missing", 2L, 4L),
+        fileRow("fake:///missing", 0L, 4L)).foreach { row =>
+      val e = intercept[SparkRuntimeException](read(row))
+      assert(e.getCondition === "LOAD_FILE_ERROR.FAILED_TO_READ_FILE", row)
+      assert(e.getMessageParameters.get("path") === "fake:///missing")
+      assert(e.getCause.isInstanceOf[FileNotFoundException], row)
+    }
   }
 
   test("a file that cannot be read by the user") {
@@ -492,7 +508,11 @@ class FileContentReaderSuite extends SparkFunSuite {
 
 object FileContentReaderSuite {
 
-  /** A local file system that records how its files are opened. */
+  /**
+   * A local file system that records how its files are opened: `open`, or `openFile` with
+   * whether it got a status and the split that it was declared, as in `openFile with status,
+   * split 3-7`.
+   */
   class RecordingFileSystem extends DebugFilesystem {
     override def open(path: Path, bufferSize: Int): FSDataInputStream = {
       RecordingFileSystem.opened.add("open")
@@ -502,8 +522,12 @@ object FileContentReaderSuite {
     override protected def openFileWithOptions(
         path: Path,
         parameters: OpenFileParameters): CompletableFuture[FSDataInputStream] = {
-      RecordingFileSystem.opened.add(
-        if (parameters.getStatus != null) "openFile with status" else "openFile")
+      val withStatus = if (parameters.getStatus != null) " with status" else ""
+      val options = parameters.getOptions
+      val split = Option(options.get(FS_OPTION_OPENFILE_SPLIT_START)).map { start =>
+        s", split $start-${options.get(FS_OPTION_OPENFILE_SPLIT_END)}"
+      }.getOrElse("")
+      RecordingFileSystem.opened.add(s"openFile$withStatus$split")
       super.openFileWithOptions(path, parameters)
     }
   }
@@ -562,8 +586,9 @@ object FileContentReaderSuite {
   }
 
   /**
-   * A file system with three files: `/big` reports a length of 3GB and has no content, `/denied`
-   * refuses to be opened, and `/broken` fails to open with an IOException. `/dir` is a directory
+   * A file system with four files: `/big` reports a length of 3GB and has no content, `/denied`
+   * refuses to be opened, `/missing` has the status of a ten-byte file and fails to open with a
+   * FileNotFoundException, and `/broken` fails to open with an IOException. `/dir` is a directory
    * of length 0.
    */
   class FakeFileSystem extends FileSystem {

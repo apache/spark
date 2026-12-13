@@ -38,8 +38,20 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  *
  * The expression reads when it is evaluated, in the tasks. It is marked expensive, as a UDF is,
  * so that the optimizer does not copy it into a filter that it pushes below a projection, which
- * would read each file twice, or into the subquery of a runtime filter. It is not foldable, so
- * that the optimizer never folds a read into a constant.
+ * would read each file twice. InjectRuntimeFilter rejects its `LOAD_FILE_CONTENT` tree pattern,
+ * so a join gets no runtime filter, whose subquery would read the files again, from a side whose
+ * filter, or join key in the join condition, reads a file. It is not foldable, so that the
+ * optimizer never folds a read into a constant.
+ *
+ * A read is evaluated each time an operator evaluates the expression that holds it, as any
+ * deterministic expression is. A read in a sort key or a join key is evaluated several times for
+ * one row: by the shuffle that partitions the rows, by the sort and its comparisons, and by the
+ * join, so each such row reads its file more than once, and under `TRY_CAST` the evaluations can
+ * disagree when a read fails only once. A join key that a projection below the join computes
+ * with a read, and that no filter uses, still gets a runtime filter, whose subquery reads the
+ * files of that side again. To read each file once, project the read into a column and sort or
+ * join on that column after it is materialized, for example with `Dataset.localCheckpoint`, or
+ * join on another key and read the file after the join.
  *
  * No planner reads a file while it analyzes, optimizes or explains a query: every planner path that
  * evaluates a deterministic expression on the driver checks [[LoadFileContent.readsFile]] first,
@@ -62,9 +74,10 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  *   the Hadoop configuration of the session, which tasks read files with. The analyzer sets it,
  *   see the rule `BindFileTypeHadoopConf`, so it is the configuration at the time of the
  *   analysis: a Dataset that was analyzed before a setting changed keeps the old one. When it is
- *   not set, the configuration is made from the Spark configuration and the SQL configuration of
- *   the thread that evaluates the expression, which holds only the settings that propagate to
- *   tasks.
+ *   not set, as for an expression that no analyzer bound, the configuration is made from the
+ *   Spark configuration and the SQL configuration where the expression is evaluated: that of the
+ *   active session on the driver, and in a task only the settings that propagate to tasks, whose
+ *   keys begin with `spark`. Spark's own tests fail a task that would use it.
  */
 case class LoadFileContent(
     child: Expression,
@@ -86,8 +99,11 @@ case class LoadFileContent(
   override def nullIntolerant: Boolean = true
 
   // Each evaluation is a status lookup, an open and a read, and under TRY_CAST two reads can
-  // disagree, so the optimizer must not evaluate it twice, see PushPredicateThroughNonJoin and
-  // InjectRuntimeFilter.
+  // disagree. Being expensive keeps PushPredicateThroughNonJoin from copying it into a filter
+  // below a projection; InjectRuntimeFilter keeps it out of a runtime filter by its
+  // LOAD_FILE_CONTENT tree pattern, not by this flag, and OperationHelper keeps a filter on a
+  // projected read above the projection. Operators still evaluate a read in a sort or join key
+  // several times for one row, see the class doc.
   override def expensive: Boolean = true
 
   final override val nodePatterns: Seq[TreePattern] = Seq(LOAD_FILE_CONTENT)
@@ -129,8 +145,8 @@ case class LoadFileContent(
       FileContentReader.read(row, storage, maxBytes)
     } catch {
       // Only a failed read is NULL, not a failure to set the reader up, such as the fetch of the
-      // Hadoop configuration, which fails the task. An interrupted task must stop, not turn into
-      // NULLs.
+      // Hadoop configuration, which fails the task. An interrupted read stops, in a task or on the
+      // driver, instead of turning into NULLs.
       case e: SparkThrowable
           if !failOnError && LoadFileContent.isReadError(e) && !LoadFileContent.isInterrupt(e) =>
         null
@@ -176,17 +192,23 @@ object LoadFileContent {
   private def isReadError(e: SparkThrowable): Boolean =
     Option(e.getCondition).exists(_.startsWith("LOAD_FILE_ERROR"))
 
+  // A file system client may report an interrupt as an `InterruptedIOException` without an
+  // `InterruptedException` cause, so the interrupt flag of the thread counts too. It is read
+  // without clearing it. Not every `InterruptedIOException` is an interrupt, such as a
+  // `SocketTimeoutException`, so the type of the exception alone does not decide.
   private def isInterrupt(e: Throwable): Boolean = {
     val context = TaskContext.get()
     val causes = Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(10)
-    (context != null && context.isInterrupted()) || causes.exists {
-      case _: InterruptedException | _: ClosedByInterruptException => true
-      case _ => false
-    }
+    (context != null && context.isInterrupted()) || Thread.currentThread().isInterrupted ||
+      causes.exists {
+        case _: InterruptedException | _: ClosedByInterruptException => true
+        case _ => false
+      }
   }
 
-  // Used when the analyzer did not bind the Hadoop configuration of the session, for example when
-  // the driver evaluates the expression itself.
+  // Used when no analyzer bound the Hadoop configuration of the session, as for an expression that
+  // was built directly rather than by the analysis of a query. The reads of an analyzed plan on
+  // the driver, such as the projection of a top-N collect, use the bound configuration.
   private def fallbackHadoopConf(): Configuration = {
     val sparkConf = Option(SparkEnv.get).map(_.conf).getOrElse(new SparkConf(false))
     val conf = SparkHadoopUtil.get.newConfiguration(sparkConf)

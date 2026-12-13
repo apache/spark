@@ -16,14 +16,15 @@
  */
 package org.apache.spark.sql.catalyst.expressions.fileref
 
-import java.io.File
+import java.io.{File, InterruptedIOException}
+import java.net.SocketTimeoutException
 import java.nio.channels.ClosedByInterruptException
 import java.nio.charset.StandardCharsets
 import java.nio.file.{AccessDeniedException, Files}
 
 import org.apache.hadoop.fs.{FSDataInputStream, Path, RawLocalFileSystem}
 
-import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.{SparkFunSuite, SparkRuntimeException, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, CodegenObjectFactoryMode, ExpressionEvalHelper, GenericInternalRow, Literal}
 import org.apache.spark.sql.internal.SQLConf
@@ -197,6 +198,34 @@ class LoadFileContentSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("TRY_CAST does not turn a read on an interrupted thread into NULL, outside a task too") {
+    withFile(digits) { uri =>
+      withSQLConf(
+        "spark.hadoop.fs.file.impl" ->
+          classOf[LoadFileContentSuite.FlagInterruptingFileSystem].getName,
+        "spark.hadoop.fs.file.impl.disable.cache" -> "true") {
+        assert(TaskContext.get() == null)
+        try {
+          // The InterruptedIOException has no InterruptedException cause, but the flag is set.
+          val e = intercept[SparkRuntimeException](load(false).eval(input(fileRow(uri))))
+          assert(e.getCondition === "LOAD_FILE_ERROR.FAILED_TO_READ_FILE")
+          assert(e.getCause.isInstanceOf[InterruptedIOException])
+          assert(Thread.currentThread().isInterrupted, "The interrupt flag must stay set.")
+        } finally {
+          Thread.interrupted()
+        }
+      }
+      // A timeout is an InterruptedIOException too, but on a thread that is not interrupted it
+      // is a failed read, which is NULL.
+      withSQLConf(
+        "spark.hadoop.fs.file.impl" -> classOf[LoadFileContentSuite.TimingOutFileSystem].getName,
+        "spark.hadoop.fs.file.impl.disable.cache" -> "true") {
+        checkEvaluation(load(false), null, input(fileRow(uri)))
+        assert(!Thread.currentThread().isInterrupted)
+      }
+    }
+  }
+
   test("each code generation mode") {
     // The generated code reads the FILE as a row, as the code of a column does.
     withFile(digits) { uri =>
@@ -217,6 +246,23 @@ object LoadFileContentSuite {
   class InterruptedFileSystem extends RawLocalFileSystem {
     override def open(path: Path, bufferSize: Int): FSDataInputStream =
       throw new ClosedByInterruptException()
+  }
+
+  /**
+   * A local file system whose open is interrupted as a client can report it: it sets the interrupt
+   * flag of the thread and throws an InterruptedIOException without an InterruptedException cause.
+   */
+  class FlagInterruptingFileSystem extends RawLocalFileSystem {
+    override def open(path: Path, bufferSize: Int): FSDataInputStream = {
+      Thread.currentThread().interrupt()
+      throw new InterruptedIOException("interrupted")
+    }
+  }
+
+  /** A local file system whose open times out, without an interrupt. */
+  class TimingOutFileSystem extends RawLocalFileSystem {
+    override def open(path: Path, bufferSize: Int): FSDataInputStream =
+      throw new SocketTimeoutException("timed out")
   }
 
   /** A local file system that refuses to open a file. */

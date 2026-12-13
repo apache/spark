@@ -23,9 +23,9 @@ import org.apache.spark.sql.types.{BinaryType, FileType, StringType}
 
 /**
  * Gives a cast of a FILE to BINARY or STRING its meaning, which is to read the bytes of the file.
- * [[Cast]] itself does not accept a FILE as its input, as a cast that the analyzer inserts, for
- * implicit type coercion or store assignment, must never read a file. So a cast that the user
- * wrote, with `CAST`, `TRY_CAST`, `::` or `Column.cast` (it has the tag
+ * [[Cast]] itself does not accept a cast of a FILE to BINARY or STRING, as a cast that the
+ * analyzer inserts, for implicit type coercion or store assignment, must never read a file. So a
+ * cast that the user wrote, with `CAST`, `TRY_CAST`, `::` or `Column.cast` (it has the tag
  * [[Cast.USER_SPECIFIED_CAST]]), is rewritten to a cast of the bytes:
  *
  * {{{

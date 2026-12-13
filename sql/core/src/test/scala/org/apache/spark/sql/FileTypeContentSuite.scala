@@ -651,7 +651,8 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("TRY_CAST fails the task when the reader cannot be set up, not only when a read fails") {
+  test("TRY_CAST fails the task when the reader cannot be set up, and gives NULL when a read " +
+      "fails") {
     withTempDir { dir =>
       val uri = writeFile(dir, "a.txt", digits)
       // The Hadoop configuration of the expression is in a broadcast that was destroyed.
