@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DoubleType, StringType, StructType, TimestampType}
+import org.apache.spark.sql.types.{DoubleType, MetadataBuilder, StringType, StructType, TimestampType}
 
 class ColumnPruningSuite extends PlanTest {
 
@@ -543,5 +543,31 @@ class ColumnPruningSuite extends PlanTest {
       .select(binStart)
 
     comparePlans(optimized, correctAnswer, checkAnalysis = false)
+  }
+
+  // On branch-4.4 column pruning removes an unreferenced watermarked timestamp from an
+  // equality-only stream-stream join, as in 4.3. Keeping it would make a join over a streaming
+  // union judge a later input's rows late by the first input's column (SPARK-62903).
+  test("SPARK-62904: an equality-only stream-stream join prunes an unreferenced event time") {
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000L).build()
+    val left = LocalRelation(
+      $"leftKey".int,
+      AttributeReference("leftTime", TimestampType, metadata = metadata)(),
+      $"leftExtra".int).copy(isStreaming = true)
+    val right = LocalRelation(
+      $"rightKey".int,
+      AttributeReference("rightTime", TimestampType, metadata = metadata)(),
+      $"rightExtra".int).copy(isStreaming = true)
+    val condition = Some(left.output.head === right.output.head)
+
+    val inner = Join(left, right, Inner, condition, JoinHint.NONE)
+    comparePlans(
+      Optimize.execute(Project(Seq(left.output.head), inner)),
+      Project(Seq(left.output.head), inner.copy(
+        left = Project(left.output.take(1), left),
+        right = Project(right.output.take(1), right))))
+
+    val semi = Join(left, right, LeftSemi, condition, JoinHint.NONE)
+    comparePlans(Optimize.execute(semi), semi.copy(right = Project(right.output.take(1), right)))
   }
 }

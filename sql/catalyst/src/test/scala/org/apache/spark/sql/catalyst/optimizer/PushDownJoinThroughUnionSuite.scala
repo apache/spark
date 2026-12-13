@@ -393,4 +393,21 @@ class PushDownJoinThroughUnionSuite extends PlanTest {
     assert(union.children.size == 2)
     assert(union.children.forall(_.isInstanceOf[Join]))
   }
+
+  // On branch-4.4 this rule pushes a stream-stream join below a streaming Union, as in 4.3. With
+  // one join over the union, a later union input's rows would be judged late by the first input's
+  // watermarked column (SPARK-62903), so a change that keeps the join above the union must come
+  // with the fix for that.
+  Seq(Inner, LeftOuter).foreach { joinType =>
+    test(s"SPARK-62904: push a stream-stream $joinType join through a streaming Union") {
+      val left1 = LocalRelation(Seq($"a".int, $"b".int), isStreaming = true)
+      val left2 = LocalRelation(Seq($"c".int, $"d".int), isStreaming = true)
+      val streamingRight = LocalRelation(Seq($"e".int, $"f".int), isStreaming = true)
+      val query = Union(left1, left2).join(streamingRight, joinType, Some($"a" === $"e")).analyze
+      val expected = Union(
+        left1.join(streamingRight, joinType, Some($"a" === $"e")),
+        left2.join(streamingRight, joinType, Some($"c" === $"e"))).analyze
+      comparePlans(Optimize.execute(query), expected)
+    }
+  }
 }
