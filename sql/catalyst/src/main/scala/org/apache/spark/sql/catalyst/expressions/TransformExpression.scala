@@ -110,12 +110,10 @@ case class TransformExpression(
    * Whether this [[TransformExpression]]'s function is compatible with the `other`
    * [[TransformExpression]]'s function.
    *
-   * This is true if both are the same function ([[isSameFunction]]) with result types that compare
-   * alike, apart from nullability and naming as partition keys are compared: such a pair is
-   * admitted without asking the connector here, though `KeyedShuffleSpec.reducersBothWays` still
-   * asks it for reducers. Otherwise it is true if both are instances of
-   * [[ReducibleFunction]] and there exists a [[Reducer]] r(x) such that r(t1(x)) = t2(x), or
-   * r(t2(x)) = t1(x), for all input x, or reducers r1(x) and r2(x) such that
+   * This is true if the pair is read as it stands ([[readsAsItStands]]), which asks the connector
+   * nothing, here or in `KeyedShuffleSpec.reducersBothWays`. Otherwise it is true if both are
+   * instances of [[ReducibleFunction]] and there exists a [[Reducer]] r(x) such that
+   * r(t1(x)) = t2(x), or r(t2(x)) = t1(x), for all input x, or reducers r1(x) and r2(x) such that
    * r1(t1(x)) = r2(t2(x)). It asks [[pairReducers]], so a reducer from one direction does not count
    * when the other direction implements none. That includes the same function with result types
    * that differ, which cannot be read as it stands, since its two sides' keys differ in type.
@@ -124,16 +122,28 @@ case class TransformExpression(
    * @return true if compatible, false if not
    */
   def isCompatible(other: TransformExpression): Boolean =
-    (isSameFunction(other) && hasComparableResultType(other)) || {
+    readsAsItStands(other) || {
       val (thisReducer, otherReducer) = pairReducers(other)
       thisReducer.isDefined || otherReducer.isDefined
     }
 
   /**
+   * Whether this transform and `other` are read as they stand, with no reduce: the same function
+   * ([[isSameFunction]]) with result types that compare alike as partition key types. Both sides'
+   * keys are then in one key space, unless an earlier join reduced one side's keys
+   * ([[TransformExpression.hasReducedKeys]]), which `KeyedShuffleSpec`'s two callers below rule
+   * out before asking. `isCompatible`, and both arms of
+   * `KeyedShuffleSpec.isTransformExpressionCompatible` and `reducersBothWays`, ask this one
+   * method, so the check that admits such a pair and the reduce that runs for it cannot disagree.
+   */
+  private[catalyst] def readsAsItStands(other: TransformExpression): Boolean =
+    isSameFunction(other) && hasComparableResultType(other)
+
+  /**
    * Whether this transform's result type and `other`'s compare alike as partition key types, i.e.
    * after `InternalRowComparableWrapper.comparableTypes`, which drops nullability and naming.
    */
-  private[catalyst] def hasComparableResultType(other: TransformExpression): Boolean =
+  private def hasComparableResultType(other: TransformExpression): Boolean =
     InternalRowComparableWrapper.comparableTypes(Seq(dataType)) ==
       InternalRowComparableWrapper.comparableTypes(Seq(other.dataType))
 
@@ -355,7 +365,7 @@ object TransformExpression extends Logging {
    * method that cannot be invoked, since one class can declare other input types per instance,
    * e.g. one per column type, `failure:functionClass:failureClass`, so that a function class
    * that fails in another way is warned about again, `noreducer:functionClass:functionClass`,
-   * and `onedirection:functionClass:functionId:functionClass:functionId`.
+   * and `onedirection:functionClass:numBuckets:functionClass:numBuckets`.
    */
   private val loggedOnce: java.util.Set[String] = ConcurrentHashMap.newKeySet[String]()
 
@@ -478,12 +488,14 @@ object TransformExpression extends Logging {
 
   /**
    * Logs that `reducing` has a reducer onto `other` that Spark does not use, because `other`
-   * implements no reducer back, once per pair of function classes and transforms, so that one
-   * class with several bucket counts is logged per pair of counts. See `pairReducers`.
+   * implements no reducer back, once per pair of function classes and bucket counts, so that one
+   * class with several bucket counts is logged per pair of counts. The key holds no canonical name:
+   * `canonicalName()` defaults to a fresh random name per call, which would make every query's
+   * transforms a new key. See `pairReducers`.
    */
   private def logOneDirection(reducing: TransformExpression, other: TransformExpression): Unit = {
-    val key = s"onedirection:${reducing.function.getClass.getName}:${reducing.functionId}:" +
-      s"${other.function.getClass.getName}:${other.functionId}"
+    val key = s"onedirection:${reducing.function.getClass.getName}:${reducing.numBucketsOpt}:" +
+      s"${other.function.getClass.getName}:${other.numBucketsOpt}"
     logOnce(key, log.isInfoEnabled) {
       logInfo(log"A storage-partitioned join does not use the reducer of the partition transform " +
         log"${MDC(LEFT_EXPR, transformText(reducing))} onto the partition transform " +
@@ -496,13 +508,16 @@ object TransformExpression extends Logging {
   }
 
   /**
-   * `t` for a log line by its canonical name, bucket count and function class, e.g.
-   * `bucket(12) (com.example.BucketFunction)`. One value per transform, so that the two sides of a
-   * pair do not repeat a key of the line's context, as two `transformLabel`s would.
+   * `t` for a log line by its function's name, bucket count and class, e.g.
+   * `bucket(12) (com.example.BucketFunction)`. It uses `name()`, as `transformLabel` does, since a
+   * default `canonicalName()` is a random name. One value per transform, so that the two sides of
+   * a pair do not repeat a key of the line's context, as two `transformLabel`s would.
    */
-  private def transformText(t: TransformExpression): String =
-    t.functionId.canonicalName + t.numBucketsOpt.fold("")(n => s"($n)") +
-      s" (${t.function.getClass.getName})"
+  private def transformText(t: TransformExpression): String = {
+    val functionClass = t.function.getClass.getName
+    orElse(t.function.name(), functionClass) + t.numBucketsOpt.fold("")(n => s"($n)") +
+      s" ($functionClass)"
+  }
 
   /** Logs that a call of `function` failed to resolve, see `evaluableFunction`. */
   private def logCannotResolve(function: BoundFunction, e: Throwable): Unit = {

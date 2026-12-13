@@ -2776,6 +2776,35 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62858: a self-reducing function is not reduced when the join may reduce keys") {
+    // The same pair as the SPARK-59234 test below, with partial clustering off, so the join may
+    // reduce keys. `readsAsItStands` admits the pair, and `reducersBothWays` asks the connector
+    // for no reducer, so neither side merges keys by the self-reducer. t2 holds key 5, which t1
+    // does not, so the key lists differ and the push branch, which asks for the reducers, runs.
+    withFunction(SelfReduceFunction) {
+      val cols = Array(Column.create("id", LongType), Column.create("data", StringType))
+      createTable("t1", cols, Array(Expressions.apply("self_reduce", Expressions.column("id"))))
+      sql("INSERT INTO testcat.ns.t1 VALUES (0, 'a'), (0, 'e'), (1, 'b'), (2, 'c'), (3, 'd')")
+      createTable("t2", cols, Array(Expressions.apply("self_reduce", Expressions.column("id"))))
+      sql("INSERT INTO testcat.ns.t2 VALUES (0, 'w'), (1, 'x'), (2, 'y'), (3, 'z'), (5, 'v')")
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+          val df = sql("SELECT t1.id FROM testcat.ns.t1 JOIN testcat.ns.t2 ON t1.id = t2.id")
+          checkAnswer(df, Seq(Row(0L), Row(0L), Row(1L), Row(2L), Row(3L)))
+          val plan = df.queryExecution.executedPlan
+          assert(collectShuffles(plan).isEmpty, s"AQE $aqe:\n$plan")
+          val groupings = collectGroupPartitions(plan)
+          assert(groupings.size == 2 && groupings.forall(_.reducers.isEmpty), s"AQE $aqe:\n$plan")
+        }
+      }
+    }
+  }
+
   test("SPARK-59234: a self-reducing function is not reduced under partial clustering") {
     // self_reduce(id) is a transform that reduces itself. The join is a same-function pair, which
     // `areKeysCompatible` admits, and `V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS` is on so partial
@@ -7409,9 +7438,10 @@ class KeyGroupedPartitioningSuite
     // gcd 4, from the finer side only, and implements no reducer from the coarser side. Read as a
     // one-side reduce, the join would pair `bucket(12)` reduced by % 4 with `bucket(8)`'s raw keys
     // and return 24 of the 48 rows. The pair is not reducible, so the join shuffles both sides.
+    // `bucket(16)` against `bucket(12)` is the same shape, by the gcd 4, and would return 16 rows.
     withFunction(UnboundUnimplementedDirectionBucketFunction) {
       val ids = (0 until 48).map(i => s"($i, 'v$i', CAST('2022-01-01' AS timestamp))")
-      Seq(12, 8).foreach { numBuckets =>
+      Seq(16, 12, 8).foreach { numBuckets =>
         createTable(s"b$numBuckets", columns, Array(bucket(numBuckets, "id")))
         sql(s"INSERT INTO testcat.ns.b$numBuckets VALUES ${ids.mkString(", ")}")
       }
@@ -7423,12 +7453,20 @@ class KeyGroupedPartitioningSuite
             SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
             SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
           // Both orders, so that each side is the one with the reducer.
-          Seq(("b12", "b8"), ("b8", "b12")).foreach { case (left, right) =>
-            val df = sql(s"SELECT $left.id FROM testcat.ns.$left " +
-              s"JOIN testcat.ns.$right ON $left.id = $right.id")
-            checkAnswer(df, (0 until 48).map(Row(_)))
-            assert(collectAllShuffles(df.queryExecution.executedPlan).size == 2,
-              s"AQE $aqe, $left JOIN $right:\n${df.queryExecution.executedPlan}")
+          Seq(("b12", "b8"), ("b8", "b12"), ("b16", "b12"), ("b12", "b16")).foreach {
+            case (left, right) =>
+              val on = s"ON $left.id = $right.id"
+              val inner = sql(s"SELECT $left.id FROM testcat.ns.$left " +
+                s"JOIN testcat.ns.$right $on")
+              checkAnswer(inner, (0 until 48).map(Row(_)))
+              assert(collectAllShuffles(inner.queryExecution.executedPlan).size == 2,
+                s"AQE $aqe, $left JOIN $right:\n${inner.queryExecution.executedPlan}")
+              // Master pairs the reduced keys with raw keys here too: a full outer join returns
+              // rows of one side with no match, and an anti join returns rows that have one.
+              checkAnswer(sql(s"SELECT $left.id, $right.id FROM testcat.ns.$left " +
+                s"FULL OUTER JOIN testcat.ns.$right $on"), (0 until 48).map(i => Row(i, i)))
+              checkAnswer(sql(s"SELECT $left.id FROM testcat.ns.$left " +
+                s"LEFT ANTI JOIN testcat.ns.$right $on"), Seq.empty)
           }
         }
       }

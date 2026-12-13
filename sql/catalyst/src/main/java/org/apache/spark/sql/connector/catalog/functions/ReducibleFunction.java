@@ -50,7 +50,7 @@ import org.apache.spark.annotation.Evolving;
  *    <ul>
  *        <li>f_source(x) = hours(x)</li>
  *        <li>f_target(x) = days(x)</li>
- *        <li>r(x) = floor(x / 24)</li>
+ *        <li>r(x) = Math.floorDiv(x, 24)</li>
  *     </ul>
  * </ul>
  * <p>
@@ -60,14 +60,16 @@ import org.apache.spark.annotation.Evolving;
  * reducer in this direction and, unlike {@code null}, no use of the other function's reducer
  * either (see below).
  * <p>
- * Spark asks both functions of a pair for a reducer onto the other. A reducer from one of them,
- * with {@code null} from the other, is read as r(f_source(x)) = f_target(x), so only the source
- * side is reduced. A pair that needs a reducer on each side, such as two bucket counts that
- * reduce onto their greatest common divisor, returns one from each function. A reducer is not
+ * Spark asks both functions of a pair for a reducer onto the other. A reducer from one of the two
+ * functions, with {@code null} from the other, is read as r(f_source(x)) = f_target(x), so only
+ * the source side is reduced. A pair that needs a reducer on each side, such as two bucket counts
+ * that reduce onto their greatest common divisor, returns one from each function. A reducer is not
  * used when the other function implements no reducer for the pair, since Spark then cannot tell
  * whether that reducer is one-sided. So a bucket function that implements only the bucket
  * overload and a function of another kind are never reduced onto each other: such a pair is asked
- * the one-argument overload, which the bucket function does not implement.
+ * the one-argument overload, which the bucket function does not implement. Spark does not ask a
+ * pair of one function, the same canonical name and bucket count on both sides, whose result types
+ * agree: it reads such a pair's keys as they stand.
  *
  * @param <I> reducer function input type
  * @param <O> reducer function output type

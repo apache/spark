@@ -112,8 +112,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     assert(bucket.reducers(counted).isEmpty)
     assert(counted.reducers(bucket).isEmpty)
 
-    // The same function on both sides with no count on either side: `isSameFunction` admits the
-    // pair, and `reducersBothWays` still asks for a reducer.
+    // The same function on both sides with no count on either side: a lookup in one direction
+    // asks the one-argument overload, which the bucket function does not implement.
     val unbucketed = TransformExpression(new FakeBucket, Seq(a), None)
     assert(unbucketed.reducers(unbucketed).isEmpty)
   }
@@ -192,6 +192,21 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         assert(left.pairReducers(right) == ((None, None)), s"$left vs $right")
         assert(!spec(left).areKeysCompatible(spec(right), allowReduce = true), s"$left vs $right")
         assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
+        // The matching across positions (SPARK-62737) asks the same compatibility check.
+        withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+          assert(spec(left).pairedProjections(spec(right)).isEmpty, s"$left vs $right")
+        }
+      }
+      // With two positions against one, only the matching across positions could pair them:
+      // the pairing at equal indices is refused on master too.
+      withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+        val bucket4 = TransformExpression(fn, Seq(a), Some(4))
+        def specOf(expressions: Expression*): KeyedShuffleSpec = KeyedShuffleSpec(
+          KeyedPartitioning(expressions, Seq(InternalRow.fromSeq(expressions.map(_ => 0L)),
+            InternalRow.fromSeq(expressions.map(_ => 1L)))),
+          ClusteredDistribution(Seq(a)))
+        assert(specOf(bucket12, bucket4).pairedProjections(specOf(bucket8)).isEmpty)
+        assert(specOf(bucket8).pairedProjections(specOf(bucket12, bucket4)).isEmpty)
       }
 
       // The same through the one-argument overload, for functions without a bucket count.
@@ -242,17 +257,32 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     override def name(): String = "test.sameBucket"
   }
 
+  /** A `SilentBucket` that answers `null` from the bucket overload instead of implementing none. */
+  private class NullBucket extends SilentBucket {
+    override def reducer(
+        thisNumBuckets: Int,
+        other: ReducibleFunction[_, _],
+        otherNumBuckets: Int): Reducer[java.lang.Long, java.lang.Long] = null
+  }
+
   test("SPARK-62858: a same-function pair keeps its keys when one direction implements none") {
-    // `isSameFunction` admits the pair as it stands, and `reducersBothWays` still asks for
-    // reducers. A one-side reduce would pair keys reduced by % 2 with raw keys.
+    // `readsAsItStands` admits the pair, so its two sides' keys share one key space already, and
+    // `reducersBothWays` asks the connector nothing for it. A one-side reduce would pair keys
+    // reduced by % 2 with raw keys. With `null` back, `pairReducers` reads the % 2 as one-sided,
+    // so asking it at all would do that.
     val a = $"a".long
-    val halving = TransformExpression(new HalvingBucket, Seq(a), Some(4))
-    val silent = TransformExpression(new SilentBucket, Seq(a), Some(4))
+    def bucket(function: ScalarFunction[_], numBuckets: Int = 4): TransformExpression =
+      TransformExpression(function, Seq(a), Some(numBuckets))
+    val halving = bucket(new HalvingBucket)
+    val silent = bucket(new SilentBucket)
+    val answersNull = bucket(new NullBucket)
     def spec(expression: Expression): KeyedShuffleSpec = KeyedShuffleSpec(
       KeyedPartitioning(Seq(expression), Seq(InternalRow(0L), InternalRow(1L))),
       ClusteredDistribution(Seq(a)))
     assert(halving.isSameFunction(silent), "test setup: one function to Spark")
     assert(halving.reducers(silent).isDefined, "test setup: one direction has a reducer")
+    assert(halving.pairReducers(answersNull)._1.isDefined,
+      "test setup: with `null` back, the reducer reads as one-sided")
     withSQLConf(
         SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
         SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
@@ -261,6 +291,22 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         assert(left.pairReducers(right) == ((None, None)), s"$left vs $right")
         assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
       }
+      Seq((halving, answersNull), (answersNull, halving)).foreach { case (left, right) =>
+        assert(left.isCompatible(right), s"$left vs $right")
+        assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
+      }
+
+      // Since nothing asks the connector for such a pair, nothing logs a reducer it does not
+      // use. Bucket counts no other test uses, since the line is logged once per JVM.
+      val appender = new LogAppender("a same-function pair")
+      val logger = TransformExpression.getClass.getName.stripSuffix("$")
+      withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
+        val (left, right) = (bucket(new HalvingBucket, 6), bucket(new SilentBucket, 6))
+        assert(left.isCompatible(right))
+        assert(spec(left).reducersBothWays(spec(right)) == ((None, None)))
+      }
+      assert(!appender.loggingEvents.exists(
+        _.getMessage.getFormattedMessage.contains("does not use the reducer")))
     }
   }
 
@@ -323,29 +369,104 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         val int = spec(IntegerType, 0)
         assert(!long.areKeysCompatible(int, allowReduce = true), confs)
         assert(!int.areKeysCompatible(long, allowReduce = true), confs)
+
+        // With the subset permission, the matching across positions (SPARK-62737) leaves that
+        // pair out and pairs the two layouts on the column they share as it stands.
+        withSQLConf(
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+            SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+          val (b, c, d) = ($"b".long, $"c".int, $"d".int)
+          def twoPositions(
+              reported: DataType,
+              column: Attribute,
+              other: Attribute,
+              key: Long => Any): KeyedShuffleSpec = KeyedShuffleSpec(
+            KeyedPartitioning(
+              Seq(TransformExpression(new SilentBucketOf(reported), Seq(column), Some(4)), other),
+              Seq(InternalRow(key(0L), 1), InternalRow(key(1L), 2))),
+            ClusteredDistribution(Seq(column, other)))
+          val longSide = twoPositions(LongType, a, c, identity)
+          val intSide = twoPositions(IntegerType, b, d, _.toInt)
+          Seq((longSide, intSide, c, d), (intSide, longSide, d, c)).foreach {
+            case (left, right, leftColumn, rightColumn) =>
+              val projected = left.pairedProjections(right).map { case (l, r) =>
+                (l.partitioning.expressions, r.partitioning.expressions)
+              }
+              assert(projected == Some((Seq(leftColumn), Seq(rightColumn))), confs)
+          }
+        }
       }
     }
   }
 
-  test("SPARK-62858: a reducer that is not used is logged once per pair of transforms") {
-    // Pairs of bucket counts no other test uses, since each line is logged once per JVM. Two pairs
-    // of one class give two lines, so the line is keyed by the transforms, not only the classes.
+  /**
+   * A `FinerSideBucket` that keeps the default `canonicalName()`, which is a fresh random name on
+   * every call.
+   */
+  private class DefaultNameBucket extends ScalarFunction[java.lang.Long]
+      with ReducibleFunction[java.lang.Long, java.lang.Long] {
+    private val finerSide = new FinerSideBucket
+    override def inputTypes(): Array[DataType] = finerSide.inputTypes()
+    override def resultType(): DataType = LongType
+    override def name(): String = "test.defaultNameBucket"
+    override def produceResult(input: InternalRow): java.lang.Long = input.getLong(1)
+    override def reducer(
+        thisNumBuckets: Int,
+        other: ReducibleFunction[_, _],
+        otherNumBuckets: Int): Reducer[java.lang.Long, java.lang.Long] =
+      finerSide.reducer(thisNumBuckets, other, otherNumBuckets)
+  }
+
+  test("SPARK-62858: an unused reducer of a function with the default canonical name logs once") {
+    // Each query binds the function and builds its transforms again, and each transform asks for
+    // a fresh random canonical name. Three rounds of fresh transforms stand for three queries. A
+    // line keyed by canonical name would be logged, and its key kept for the JVM, in each.
+    val a = $"a".long
+    val appender = new LogAppender("an unused reducer of a function with the default name")
+    val logger = TransformExpression.getClass.getName.stripSuffix("$")
+    val names = scala.collection.mutable.ArrayBuffer.empty[String]
+    withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
+      (1 to 3).foreach { _ =>
+        val bucket18 = TransformExpression(new DefaultNameBucket, Seq(a), Some(18))
+        val bucket12 = TransformExpression(new DefaultNameBucket, Seq(a), Some(12))
+        assert(bucket18.pairReducers(bucket12) == ((None, None)))
+        names += bucket18.functionId.canonicalName
+      }
+    }
+    assert(names.distinct.size == 3, s"test setup: a fresh canonical name per round: $names")
+    val lines = appender.loggingEvents.filter(_.getLevel == Level.INFO)
+      .map(_.getMessage.getFormattedMessage)
+      .filter(_.contains("does not use the reducer"))
+    assert(lines.size == 1, lines.mkString("\n"))
+    // The line names the function by `name()`, not by its random canonical name.
+    Seq("test.defaultNameBucket(18)", "test.defaultNameBucket(12)").foreach { text =>
+      assert(lines.head.contains(text), s"$text in ${lines.head}")
+    }
+  }
+
+  test("SPARK-62858: a reducer that is not used is logged once per pair of bucket counts") {
+    // Pairs of bucket counts no other test uses, since each line is logged once per JVM. Three
+    // pairs of one class give three lines, so the line is keyed by both sides' bucket counts, not
+    // only the classes.
     val a = $"a".long
     val fn = new FinerSideBucket
     val bucket18 = TransformExpression(fn, Seq(a), Some(18))
     val bucket12 = TransformExpression(fn, Seq(a), Some(12))
     val bucket27 = TransformExpression(fn, Seq(a), Some(27))
+    val bucket9 = TransformExpression(fn, Seq(a), Some(9))
     val appender = new LogAppender("a reducer that is not used")
     val logger = TransformExpression.getClass.getName.stripSuffix("$")
     withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
       assert(bucket18.pairReducers(bucket12) == ((None, None)))
       assert(bucket12.pairReducers(bucket18) == ((None, None)))
       assert(bucket27.pairReducers(bucket18) == ((None, None)))
+      // The same reducing side onto another count is a pair of its own.
+      assert(bucket18.pairReducers(bucket9) == ((None, None)))
     }
     val lines = appender.loggingEvents.filter(_.getLevel == Level.INFO)
       .map(_.getMessage.getFormattedMessage)
       .filter(_.contains("does not use the reducer"))
-    assert(lines.size == 2, lines.mkString("\n"))
+    assert(lines.size == 3, lines.mkString("\n"))
     Seq(
       "test.finerSideBucket(18)",
       "test.finerSideBucket(12)",
@@ -355,6 +476,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       assert(lines.head.contains(text), s"$text in ${lines.head}")
     }
     assert(lines(1).contains("test.finerSideBucket(27)"), lines(1))
+    assert(lines(2).contains("test.finerSideBucket(9)"), lines(2))
   }
 
   test("SPARK-59289: createShuffleSpec keeps a member that only satisfies after a projection") {

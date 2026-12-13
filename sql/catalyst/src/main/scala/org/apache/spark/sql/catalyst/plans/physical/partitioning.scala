@@ -2578,12 +2578,12 @@ case class KeyedShuffleSpec(
    * sides may.
    *
    * Which pairs are tried is decided in three steps. A matching over only the partners that pair
-   * as they stand (the identity form, or the same function of alike result types in the
-   * reference form, see `isTransformExpressionCompatible`) is taken when it pairs as many
-   * positions as the largest matching, so sides whose positions pair as they
-   * stand position by position stay unprojected. Otherwise the index-aligned pairing is kept when
-   * [[areKeysCompatible]] accepts it, which keeps every position in its place. Otherwise the
-   * largest matching is taken. For example, `[bucket(8, a), bucket(4, a)]` against
+   * as they stand (the identity form, the same function of alike result types in the reference
+   * form, or a pair an earlier join reduced together; see `isTransformExpressionCompatible`) is
+   * taken when it pairs as many positions as the largest matching, so sides whose positions pair
+   * as they stand position by position stay unprojected. Otherwise the index-aligned pairing is
+   * kept when [[areKeysCompatible]] accepts it, which keeps every position in its place. Otherwise
+   * the largest matching is taken. For example, `[bucket(8, a), bucket(4, a)]` against
    * `[bucket(4, x)]` keeps `bucket(4, a)`.
    * {{{
    *   l.a = r.x AND l.a = r.y AND l.c = r.x, clustered on (a, a, c) and (x, y, x)
@@ -2722,10 +2722,9 @@ case class KeyedShuffleSpec(
           if (allowReduce && canReduceKeys) {
             left.isCompatible(right)
           } else {
-            // With no reduce, a pair is read as it stands, which takes one function and result
-            // types that compare alike, as `isCompatible` requires of that case. Two result types
-            // leave the two sides' keys of two types, which nothing reduces onto one.
-            left.isSameFunction(right) && left.hasComparableResultType(right)
+            // With no reduce, a pair is read as it stands or not at all. Two result types leave
+            // the two sides' keys of two types, which nothing reduces onto one.
+            left.readsAsItStands(right)
           }
         // The reduce evaluates the transform rebuilt over the identity side's column, see
         // `canEvaluate`.
@@ -2871,6 +2870,13 @@ case class KeyedShuffleSpec(
           // and that pair is already in one key space, so there is nothing left to reduce.
           case (e1, e2)
               if TransformExpression.hasReducedKeys(e1) || TransformExpression.hasReducedKeys(e2) =>
+            (None, None)
+
+          // `readsAsItStands` admits this pair as it stands, with or without a reduce allowed, and
+          // asks the connector nothing, so there is nothing to reduce. Asking anyway would run a
+          // function's reducer onto itself: one side reduced when the other answers `null`, both
+          // sides reduced and marked when both answer.
+          case (e1: TransformExpression, e2: TransformExpression) if e1.readsAsItStands(e2) =>
             (None, None)
 
           case (e1: TransformExpression, e2: TransformExpression) =>
