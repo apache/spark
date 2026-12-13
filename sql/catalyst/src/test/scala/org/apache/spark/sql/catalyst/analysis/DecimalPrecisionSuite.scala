@@ -201,7 +201,8 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
           ArrayContains(MapKeys(longMap), Cast(e, LongType)),
           LessThan(Size(longMap, legacySizeOfNull = false), Literal(0))))))
 
-    // The bounds are as nullable as their operand.
+    // The bounds are as nullable as their operand when they round to fewer, non-negative
+    // fraction digits that the result type holds, and nullable otherwise.
     assert(!floor(Literal(Decimal(BigDecimal("1.0005"), 38, 6)), 3).nullable)
     assert(!ceil(a.withNullability(false), 3).nullable)
     assert(ceil(a.withNullability(true), 3).nullable)
