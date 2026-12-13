@@ -108,7 +108,9 @@ case class LoadFileContent(
 
   final override val nodePatterns: Seq[TreePattern] = Seq(LOAD_FILE_CONTENT)
 
-  // The name of a column shows the read, such as `CAST(loadfilecontent(c) AS STRING)`.
+  // Plans show the read as `loadfilecontent(c)`. Names of columns do not: a cast of a FILE column
+  // is named after the column, as other casts are, and a cast in a larger expression is named as
+  // written (see `AliasResolution` and `toPrettySQL`).
   override def prettyName: String = "loadfilecontent"
 
   // Without the flag and the broadcast, which are noise in a plan.

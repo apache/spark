@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.execution.{ExtendedMode, FileSourceScanExec, FilterExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
@@ -359,20 +360,41 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("the read shows in the plan and in the name of the column") {
+  test("the read shows in the plan, and a cast is named like a cast of another type") {
     withTempDir { dir =>
       withFilesView((1, ref(writeFile(dir, "a.txt", digits)))) {
         val df = sql("SELECT CAST(f AS STRING), CAST(f AS BINARY), TRY_CAST(f AS STRING) " +
           "FROM files")
-        assert(df.columns.toSeq ===
-          Seq("CAST(loadfilecontent(f) AS STRING)", "CAST(loadfilecontent(f) AS BINARY)",
-            "TRY_CAST(loadfilecontent(f) AS STRING)"))
+        assert(df.columns.toSeq === Seq("f", "f", "f"))
+        assert(df.schema.forall(f => !f.metadata.contains(AUTO_GENERATED_ALIAS)))
         assert(df.queryExecution.explainString(ExtendedMode)
           .contains("cast(loadfilecontent(f#"))
         assert(df.queryExecution.analyzed.expressions
           .exists(_.exists(_.isInstanceOf[LoadFileContent])))
         val c = spark.table("files").select(col("f").cast("string"))
-        assert(c.columns.toSeq === Seq("CAST(loadfilecontent(f) AS STRING)"))
+        assert(c.columns.toSeq === Seq("f"))
+        // A later reference to the name resolves to the cast.
+        checkAnswer(c.select(col("f")), Row("0123456789"))
+        // A cast in a larger expression is named as written.
+        val upper = sql("SELECT upper(CAST(f AS STRING)), length(TRY_CAST(f AS BINARY)) FROM files")
+        assert(upper.columns.toSeq ===
+          Seq("upper(CAST(f AS STRING))", "length(TRY_CAST(f AS BINARY))"))
+        // The name is stored by CREATE TABLE AS SELECT, and a view needs no alias.
+        withTable("t_cast") {
+          sql("CREATE TABLE t_cast USING parquet AS SELECT CAST(f AS STRING) FROM files")
+          assert(spark.table("t_cast").columns.toSeq === Seq("f"))
+          checkAnswer(spark.table("t_cast"), Row("0123456789"))
+        }
+      }
+      // A permanent view cannot refer to the temporary view `files`, so it reads the Parquet files.
+      withTempPath { path =>
+        filesDf((1, ref(writeFile(dir, "b.txt", digits)))).write.parquet(path.getCanonicalPath)
+        withView("v_cast") {
+          sql(s"CREATE VIEW v_cast AS SELECT CAST(f AS STRING) " +
+            s"FROM parquet.`${path.getCanonicalPath}`")
+          assert(spark.table("v_cast").columns.toSeq === Seq("f"))
+          checkAnswer(spark.table("v_cast"), Row("0123456789"))
+        }
       }
     }
   }
@@ -914,8 +936,7 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
                   assert(rows(1).getAs[Array[Byte]](1) === utf8("234"))
                   assert(rows(1).getAs[Array[Byte]](2) === utf8("234"))
                   val named = sql("SELECT CAST(f AS STRING), CAST(f AS BINARY) FROM files")
-                  assert(named.columns.toSeq === Seq("CAST(loadfilecontent(f) AS STRING)",
-                    "CAST(loadfilecontent(f) AS BINARY)"))
+                  assert(named.columns.toSeq === Seq("f", "f"))
                 }
               }
             }

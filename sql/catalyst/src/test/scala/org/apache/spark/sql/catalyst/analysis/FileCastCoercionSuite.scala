@@ -73,13 +73,13 @@ class FileCastCoercionSuite extends AnalysisTest {
     assert(casts.head.child.isInstanceOf[LoadFileContent])
   }
 
-  test("the name of the column of the rewritten cast shows the read") {
+  test("the column of the rewritten cast is named after the FILE column") {
     val analyzed = getAnalyzer.execute(
       Project(Seq(UnresolvedAlias(userCast(external, StringType))), LocalRelation(external)))
-    assert(analyzed.output.map(_.name) === Seq("CAST(loadfilecontent(f) AS STRING)"))
+    assert(analyzed.output.map(_.name) === Seq("f"))
     val analyzedBinary = getAnalyzer.execute(
       Project(Seq(UnresolvedAlias(userCast(external, BinaryType))), LocalRelation(external)))
-    assert(analyzedBinary.output.map(_.name) === Seq("CAST(loadfilecontent(f) AS BINARY)"))
+    assert(analyzedBinary.output.map(_.name) === Seq("f"))
   }
 
   test("the type and nullability of the result") {
