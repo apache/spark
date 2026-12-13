@@ -731,4 +731,49 @@ class DataSourceWithHiveMetastoreCatalogSuite
       }
     }
   }
+
+  Seq(
+    "parquet" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+    "orc" -> HiveUtils.CONVERT_METASTORE_ORC.key
+  ).foreach { case (format, formatConvertConf) =>
+    test("SPARK-62913: Read and write partitioned Hive tables with nested NOT NULL fields " +
+      s"using $format file format") {
+      withTable("t") {
+        withSQLConf(
+          formatConvertConf -> "true",
+          HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
+          HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "true") {
+          sql("CREATE TABLE t (s STRUCT<x: INT NOT NULL>, p INT) PARTITIONED BY (p) " +
+            s"STORED AS $format")
+          sql("INSERT INTO t PARTITION (p = 1) SELECT named_struct('x', 1)")
+          checkAnswer(spark.table("t"), Row(Row(1), 1))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62913: The conversion error of Hive ORC tables should name convertMetastoreOrc") {
+    withTempPath { dir =>
+      val baseDir = s"${dir.getCanonicalFile.toURI.toString}/t"
+      spark.range(3).selectExpr("id").write.orc(s"$baseDir/dt=20191113")
+      withTable("t") {
+        // The single-pass analyzer accepts this table without the conversion (SPARK-62872), so
+        // pin the fixed-point analyzer to check its error.
+        withSQLConf(
+          HiveUtils.CONVERT_METASTORE_ORC.key -> "true",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+          sql(s"CREATE TABLE t (id BIGINT) STORED AS ORC LOCATION '$baseDir'")
+          checkError(
+            exception = intercept[AnalysisException](spark.table("t")),
+            condition = "_LEGACY_ERROR_TEMP_3096",
+            parameters = Map(
+              "resLen" -> "2",
+              "relLen" -> "1",
+              "key" -> "spark.sql.hive.convertMetastoreOrc",
+              "ident" -> "`spark_catalog`.`default`.`t`"))
+        }
+      }
+    }
+  }
 }

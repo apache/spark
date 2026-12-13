@@ -327,6 +327,11 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
         logicalRelation
       })
     }
+    val convertConfKey = if (fileType == "parquet") {
+      HiveUtils.CONVERT_METASTORE_PARQUET.key
+    } else {
+      HiveUtils.CONVERT_METASTORE_ORC.key
+    }
     // The inferred schema may have different field names as the table schema, we should respect
     // it, but also respect the exprId in table relation output.
     if (result.output.length != relation.output.length) {
@@ -335,15 +340,15 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
         messageParameters = Map(
           "resLen" ->  result.output.length.toString,
           "relLen" -> relation.output.length.toString,
-          "key" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+          "key" -> convertConfKey,
           "ident" -> relation.tableMeta.identifier.toString))
     }
     if (!result.output.zip(relation.output).forall {
-          case (a1, a2) => a1.dataType == a2.dataType }) {
+          case (a1, a2) => DataTypeUtils.equalsIgnoreNullability(a1.dataType, a2.dataType) }) {
       throw new AnalysisException(
         errorClass = "_LEGACY_ERROR_TEMP_3097",
         messageParameters = Map(
-          "key" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+          "key" -> convertConfKey,
           "ident" -> relation.tableMeta.identifier.toString))
     }
     val newOutput = result.output.zip(relation.output).map {
