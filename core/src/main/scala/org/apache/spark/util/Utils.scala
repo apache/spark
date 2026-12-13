@@ -76,7 +76,6 @@ import org.apache.spark.internal.config.Tests.IS_TESTING
 import org.apache.spark.internal.config.UI._
 import org.apache.spark.internal.config.Worker._
 import org.apache.spark.launcher.SparkLauncher
-import org.apache.spark.memory.SparkOutOfMemoryError
 import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.serializer.{DeserializationStream, SerializationStream, Serializer, SerializerInstance}
 import org.apache.spark.status.api.v1.{StackTrace, ThreadStackTrace}
@@ -1364,9 +1363,11 @@ private[spark] object Utils
           failureCallback
         } catch {
           case callbackError: Throwable if callbackError ne t =>
-            if (isFatalError(callbackError) &&
-                !callbackError.isInstanceOf[SparkOutOfMemoryError] &&
-                (!isFatalError(t) || t.isInstanceOf[SparkOutOfMemoryError])) {
+            // Match the executor's cause-chain check, including SparkOutOfMemoryError handling.
+            val fatalDepth = Option(SparkEnv.get)
+              .map(_.conf.get(KILL_ON_FATAL_ERROR_DEPTH)).getOrElse(5).max(1)
+            if (org.apache.spark.executor.Executor.isFatalError(callbackError, fatalDepth) &&
+                !org.apache.spark.executor.Executor.isFatalError(t, fatalDepth)) {
               callbackError.addSuppressed(t)
               throw callbackError
             }

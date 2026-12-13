@@ -1521,6 +1521,15 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     }
     assert(thrownFatalCleanup eq fatalCleanup)
     assert(thrownFatalCleanup.getSuppressed.toSeq === Seq(taskMemoryOriginal))
+
+    val blockFailure = new IllegalStateException("block failed")
+    val wrappedFatal = new RuntimeException("cleanup failed", new OutOfMemoryError("fatal"))
+    val thrownWrapped = intercept[RuntimeException] {
+      Utils.tryWithSafeFailureCallback(throw blockFailure)(throw wrappedFatal)
+    }
+    assert(thrownWrapped eq wrappedFatal)
+    assert(thrownWrapped.getSuppressed.toSeq === Seq(blockFailure))
+    assert(org.apache.spark.executor.Executor.isFatalError(thrownWrapped, 5))
   }
 
   test("tryWithSafeFailureCallback preserves the original error if logging fails") {
