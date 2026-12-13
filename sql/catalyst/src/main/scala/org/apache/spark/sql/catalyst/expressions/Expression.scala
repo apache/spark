@@ -1492,7 +1492,7 @@ trait CommutativeExpression extends Expression {
    */
   protected def orderCommutative(
       f: PartialFunction[CommutativeExpression, Seq[Expression]]): Seq[Expression] =
-    gatherCommutative(this, f).sortBy(_.hashCode())
+    gatherCommutative(this, f).sorted(CommutativeExpression.canonicalOrdering)
 
   /**
    * Reorders only the two direct children of a binary commutative operator, without flattening
@@ -1500,54 +1500,69 @@ trait CommutativeExpression extends Expression {
    * floating-point addition and multiplication, and decimal ones capped at the maximum precision.
    *
    * `buildBinaryOp` is defined for the operators of this class that are canonicalized this way,
-   * and builds such an operator from its reordered children. This operator and the nested
-   * operators of the same class are checked and canonicalized bottom-up without recursion, so a
-   * deep chain of them does not overflow the stack. Returns None if `buildBinaryOp` is not
-   * defined for this operator, or if `LEGACY_REASSOCIATE_INEXACT_ARITHMETIC` is enabled. An
-   * unresolved operand, or one that is not FLOAT, DOUBLE or DECIMAL, rules the chain out before
-   * the walk.
+   * and builds such an operator from its reordered children. Returns None if it is not defined
+   * for this operator. An unresolved operand, or one that is not FLOAT, DOUBLE or DECIMAL, rules
+   * the chain out before the walk.
+   *
+   * The nested operators of the same class are canonicalized first, bottom-up and without
+   * recursion, so that a deep chain of them does not overflow the stack, and each operator's
+   * canonical form is built over its children's cached ones. Canonicalizing every operator of an
+   * n-operand chain, as subexpression elimination does, then builds O(n) nodes.
    */
   protected def orderBinaryCommutative(
       buildBinaryOp: PartialFunction[Expression, (Expression, Expression) => Expression])
     : Option[Expression] = {
-    // Finds an operand of another class in O(1) for left-deep and right-deep chains.
-    var operand: Expression = this
-    while (operand.getClass == getClass) {
-      val Seq(l, r) = operand.children
-      operand = if (r.getClass != getClass) r else l
-    }
-    val operandCanQualify = operand.resolved && (operand.dataType match {
-      case FloatType | DoubleType | _: DecimalType => true
-      case _ => false
-    })
-    if (!operandCanQualify ||
-        SQLConf.get.getConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC)) {
-      None
+    val outerChain = CommutativeExpression.chainBeingCanonicalized.get
+    if (outerChain != null && outerChain.containsKey(this)) {
+      // Called by the walk below: the nested operators of this class are already canonicalized.
+      Some(buildOrderedBinaryOp(buildBinaryOp(this)))
     } else {
-      val nested = scala.collection.mutable.ArrayBuffer[Expression]()
-      val stack = scala.collection.mutable.Stack[Expression](this)
-      while (stack.nonEmpty) {
-        val current = stack.pop()
-        if (current.getClass == getClass) {
-          nested += current
-          current.children.foreach(stack.push)
-        }
+      // Finds an operand of another class in O(1) for left-deep and right-deep chains.
+      var operand: Expression = this
+      while (operand.getClass == getClass) {
+        val Seq(l, r) = operand.children
+        operand = if (r.getClass != getClass) r else l
       }
-      // Pre-order reversed: every operator comes after the operators nested in it.
-      // The nested forms built here are not shared with the nested operators' own cached
-      // `canonicalized`, so canonicalizing every operator of an n-operand chain, as subexpression
-      // elimination does, builds O(n^2) nodes; reusing those cached forms would make it O(n).
-      val canonical = new java.util.IdentityHashMap[Expression, Expression]()
-      nested.reverseIterator.foreach { e =>
-        buildBinaryOp.lift(e).foreach { build =>
-          val Seq(l, r) = e.children
-            .map(c => Option(canonical.get(c)).getOrElse(c.canonicalized))
-            .sortBy(_.hashCode())
-          canonical.put(e, build(l, r))
+      val operandCanQualify = operand.resolved && (operand.dataType match {
+        case FloatType | DoubleType | _: DecimalType => true
+        case _ => false
+      })
+      if (!operandCanQualify) {
+        None
+      } else {
+        val nested = scala.collection.mutable.ArrayBuffer[Expression]()
+        val stack = scala.collection.mutable.Stack[Expression](this)
+        while (stack.nonEmpty) {
+          val current = stack.pop()
+          if (current.getClass == getClass) {
+            nested += current
+            current.children.foreach(stack.push)
+          }
         }
+        // Pre-order reversed: every operator comes after the operators nested in it.
+        val chain = new java.util.IdentityHashMap[Expression, java.lang.Boolean]()
+        CommutativeExpression.chainBeingCanonicalized.set(chain)
+        try {
+          nested.reverseIterator.foreach { e =>
+            if (buildBinaryOp.isDefinedAt(e)) {
+              chain.put(e, java.lang.Boolean.TRUE)
+              if (e ne this) e.canonicalized
+            }
+          }
+        } finally {
+          CommutativeExpression.chainBeingCanonicalized.set(outerChain)
+        }
+        if (chain.containsKey(this)) Some(buildOrderedBinaryOp(buildBinaryOp(this))) else None
       }
-      Option(canonical.get(this))
     }
+  }
+
+  private def buildOrderedBinaryOp(build: (Expression, Expression) => Expression): Expression = {
+    val Seq(l, r) = children.map(_.canonicalized).sorted(CommutativeExpression.canonicalOrdering)
+    val result = build(l, r)
+    // Computed bottom-up here, so that checking a deep chain later does not recurse through it.
+    result.resolved
+    result
   }
 
   /**
@@ -1568,6 +1583,37 @@ trait CommutativeExpression extends Expression {
       }
     reorderResult
   }
+}
+
+object CommutativeExpression {
+  // The operators of the chain that `orderBinaryCommutative` canonicalizes bottom-up on this
+  // thread, or null.
+  private val chainBeingCanonicalized =
+    new ThreadLocal[java.util.IdentityHashMap[Expression, java.lang.Boolean]]
+
+  /**
+   * Orders canonicalized operands by `hashCode`, and unequal operands with equal hashes by their
+   * structure, so that the order does not depend on the order of the original operands.
+   */
+  private[expressions] val canonicalOrdering: Ordering[Expression] = (x, y) => {
+    val pairs = scala.collection.mutable.Stack[(Expression, Expression)]((x, y))
+    var result = 0
+    while (result == 0 && pairs.nonEmpty) {
+      val (a, b) = pairs.pop()
+      if (a ne b) {
+        result = Integer.compare(a.hashCode(), b.hashCode())
+        if (result == 0) result = a.getClass.getName.compareTo(b.getClass.getName)
+        if (result == 0) result = Integer.compare(a.children.length, b.children.length)
+        if (result == 0) result = nodeString(a).compareTo(nodeString(b))
+        if (result == 0) a.children.zip(b.children).reverseIterator.foreach(pairs.push)
+      }
+    }
+    result
+  }
+
+  // A leaf's arguments omit some of its identity, such as an attribute's expression ID.
+  private def nodeString(e: Expression): String =
+    if (e.children.isEmpty) e.toString else e.argString(Int.MaxValue)
 }
 
 /**

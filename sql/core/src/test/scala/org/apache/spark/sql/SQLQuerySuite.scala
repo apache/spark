@@ -4068,6 +4068,19 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-60178: GROUP BY matches commuted floating-point operands with equal hashes") {
+    // With these settings the canonical forms of the two inner sums have equal hashes.
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
+      val sum = (0.06D + 0.73D) + (1.17D + 5.67D)
+      checkAnswer(
+        sql("SELECT CAST(id AS DOUBLE) + ((0.06D + 0.73D) + (1.17D + 5.67D)) FROM range(2) " +
+          "GROUP BY CAST(id AS DOUBLE) + ((1.17D + 5.67D) + (0.06D + 0.73D))"),
+        Seq(Row(sum), Row(1.0 + sum)))
+    }
+  }
+
   test("SPARK-60178: the legacy setting of the reading session applies to a persisted view") {
     withTable("t") {
       withView("v") {
