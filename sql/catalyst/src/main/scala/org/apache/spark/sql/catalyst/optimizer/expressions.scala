@@ -865,7 +865,12 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       operands.zip(afterFoldedZero).zip(rewrittenAll).zip(afterCanFail)
         .foldRight((List.empty[Expression], false)) {
           case ((((child, afterFolded), rewritten), afterFailed), (laterChildren, laterCanFail)) =>
-            val childMayEnd = mayEnd && !afterFolded
+            // An operand that ends an OR or an AND makes it a constant, so the operands before it
+            // go with it, also one that may fold a zero; those of a COALESCE stay.
+            val childMayEnd = e match {
+              case _: Coalesce => mayEnd && !afterFolded
+              case _ => mayEnd
+            }
             if (!laterCanFail || (childMayEnd && !afterFailed && !foldsZero(child) &&
                 (rewritten ne child) && ends(e, rewritten))) {
               (rewritten :: laterChildren, !ExprUtils.canEvaluateUnconditionally(rewritten))
