@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.internal.config
 import org.apache.spark.internal.config.DEFAULT_PARALLELISM
 import org.apache.spark.sql.classic.RuntimeConfig
@@ -132,5 +132,21 @@ class RuntimeConfigSuite extends SparkFunSuite {
     assert(conf.get(entryWithDefault.key) === "12")
     assert(conf.get(entryWithDefault) === 12)
     assert(conf.get(entryWithDefault, 11) === 12)
+  }
+
+  test("SPARK-62733: an invalid default value of an unset fallback conf names its key") {
+    val conf = newConf()
+    // It falls back to spark.sql.adaptive.shuffle.targetPostShuffleInputSize, which checks the
+    // default value.
+    val key = SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        conf.get(key, "-1")
+      },
+      condition = "INVALID_CONF_VALUE.REQUIREMENT",
+      parameters = Map(
+        "confName" -> key,
+        "confValue" -> "-1b",
+        "confRequirement" -> "advisoryPartitionSizeInBytes must be positive"))
   }
 }

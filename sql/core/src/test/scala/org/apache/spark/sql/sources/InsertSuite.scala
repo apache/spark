@@ -3166,6 +3166,34 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62738: V1 INSERT rejects a NULL static partition value for a NOT NULL " +
+      "partition column") {
+    withTable("t") {
+      sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql("INSERT INTO t PARTITION (p = NULL) SELECT 1")
+          },
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> "\np\n"))
+      }
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+        sql("INSERT INTO t PARTITION (p = NULL) SELECT 1")
+      }
+      checkAnswer(sql("SHOW PARTITIONS t"), Row("p=__HIVE_DEFAULT_PARTITION__"))
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql("INSERT OVERWRITE t PARTITION (p = NULL) SELECT 2")
+          },
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> "\np\n"))
+      }
+      checkAnswer(sql("SELECT i FROM t"), Row(1))
+    }
+  }
+
   test("UNSUPPORTED_OVERWRITE.PATH: Can't overwrite a path that is also being read from") {
     val tableName = "t1"
     withTable(tableName) {

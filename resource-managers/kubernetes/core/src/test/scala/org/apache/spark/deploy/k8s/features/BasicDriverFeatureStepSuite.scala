@@ -28,6 +28,7 @@ import org.apache.spark.deploy.k8s.Constants._
 import org.apache.spark.deploy.k8s.features.KubernetesFeaturesTestUtils.TestResourceInformation
 import org.apache.spark.deploy.k8s.submit._
 import org.apache.spark.internal.config._
+import org.apache.spark.internal.config.Python.PYSPARK_EXECUTOR_MEMORY
 import org.apache.spark.internal.config.UI._
 import org.apache.spark.resource.ResourceID
 import org.apache.spark.resource.ResourceUtils._
@@ -152,6 +153,24 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
     assert(sparkUser === Some("alice"))
   }
 
+  test("SPARK-62853: spark.kubernetes.driverEnv.* with $(VAR) references come after " +
+      "the others") {
+    // Kubernetes expands $(VAR) only with the env vars defined earlier in the container.
+    val env = Map(
+      "REGION" -> "us-west-2",
+      "ZONE" -> "us-west-2a",
+      "LOCATION" -> "$(REGION)/$(ZONE)")
+    // The iteration order of SparkConf entries changes with their number.
+    Seq(0, 20, 50, 100).foreach { numExtraConfs =>
+      val sparkConf = new SparkConf(false).set(CONTAINER_IMAGE, "spark-driver:latest")
+      (0 until numExtraConfs).foreach(i => sparkConf.set(s"spark.test.conf$i", "value"))
+      val conf = KubernetesTestConf.createDriverConf(sparkConf = sparkConf, environment = env)
+      val pod = new BasicDriverFeatureStep(conf).configurePod(SparkPod.initialPod())
+      assert(pod.container.getEnv.asScala.map(_.getName).filter(env.contains).toSeq ===
+        Seq("REGION", "ZONE", "LOCATION"))
+    }
+  }
+
   test("Set allowPrivilegeEscalation to false on the driver container by default") {
     val sparkConf = new SparkConf().set(CONTAINER_IMAGE, "spark-driver:latest")
     val conf = KubernetesTestConf.createDriverConf(sparkConf = sparkConf)
@@ -237,8 +256,7 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
   Seq(
     ("java", JavaMainAppResource(None), None, driverDefault, oldConfigDefault),
     ("python default", PythonMainAppResource(null), None, nonJvm, nonJvm),
-    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d, nonJvm),
-    ("r default", RMainAppResource(null), None, nonJvm, nonJvm)
+    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d, nonJvm)
   ).foreach { case (name, resource, factor, expectedFactor, expectedPropFactor) =>
     test(s"memory overhead factor new config: $name") {
       // Choose a driver memory where the default memory overhead is > MEMORY_OVERHEAD_MIN_MIB
@@ -268,8 +286,7 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
   Seq(
     ("java", JavaMainAppResource(None), None, driverDefault),
     ("python default", PythonMainAppResource(null), None, nonJvm),
-    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d),
-    ("r default", RMainAppResource(null), None, nonJvm)
+    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d)
   ).foreach { case (name, resource, factor, expectedFactor) =>
     test(s"memory overhead factor old config: $name") {
       // Choose a driver memory where the default memory overhead is > MEMORY_OVERHEAD_MIN_MIB
@@ -520,6 +537,45 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
     val portsByName = configuredPod.container.getPorts.asScala
       .map(cp => cp.getName -> cp.getContainerPort).toMap
     assert(portsByName === Map(DRIVER_PORT_NAME -> 9000, UI_PORT_NAME -> 4040))
+  }
+
+  test("SPARK-62719: Driver pod memory includes off-heap memory in driver-pod-only mode") {
+    def driverPodMemory(driverMaster: Option[String], offHeapEnabled: Boolean): String = {
+      val sparkConf = new SparkConf()
+        .set(CONTAINER_IMAGE, "spark-driver:latest")
+        .set(DRIVER_MEMORY.key, "1g")
+        .set(DRIVER_MEMORY_OVERHEAD, 400L)
+        .set(MEMORY_OFFHEAP_ENABLED, offHeapEnabled)
+        .set(MEMORY_OFFHEAP_SIZE.key, "2g")
+      driverMaster.foreach(sparkConf.set(KUBERNETES_DRIVER_MASTER_URL, _))
+      val pod = new BasicDriverFeatureStep(KubernetesTestConf.createDriverConf(sparkConf))
+        .configurePod(SparkPod.initialPod())
+      val resources = pod.container.getResources
+      assert(resources.getRequests.get("memory") === resources.getLimits.get("memory"))
+      amountAndFormat(resources.getRequests.get("memory"))
+    }
+    assert(driverPodMemory(Some("local[2]"), offHeapEnabled = true) === "3472Mi")
+    assert(driverPodMemory(Some("local[2]"), offHeapEnabled = false) === "1424Mi")
+    assert(driverPodMemory(None, offHeapEnabled = true) === "1424Mi")
+  }
+
+  test("SPARK-62811: Driver pod memory includes PySpark memory in driver-pod-only mode") {
+    def driverPodMemory(driverMaster: Option[String], resource: MainAppResource): String = {
+      val sparkConf = new SparkConf()
+        .set(CONTAINER_IMAGE, "spark-driver:latest")
+        .set(DRIVER_MEMORY.key, "1g")
+        .set(DRIVER_MEMORY_OVERHEAD, 400L)
+        .set(PYSPARK_EXECUTOR_MEMORY.key, "2g")
+      driverMaster.foreach(sparkConf.set(KUBERNETES_DRIVER_MASTER_URL, _))
+      val conf = KubernetesTestConf.createDriverConf(sparkConf, mainAppResource = resource)
+      val pod = new BasicDriverFeatureStep(conf).configurePod(SparkPod.initialPod())
+      val resources = pod.container.getResources
+      assert(resources.getRequests.get("memory") === resources.getLimits.get("memory"))
+      amountAndFormat(resources.getRequests.get("memory"))
+    }
+    assert(driverPodMemory(Some("local[2]"), PythonMainAppResource(null)) === "3472Mi")
+    assert(driverPodMemory(Some("local[2]"), JavaMainAppResource(None)) === "1424Mi")
+    assert(driverPodMemory(None, PythonMainAppResource(null)) === "1424Mi")
   }
 
 

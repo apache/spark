@@ -23,9 +23,11 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import scala.collection.mutable
+import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
 import org.mockito.Mockito
+import org.scalatest.concurrent.Eventually._
 import org.scalatest.matchers.must.Matchers
 import org.scalatest.matchers.should.Matchers._
 
@@ -579,6 +581,124 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
     bus.stop()
   }
 
+  test("SPARK-62731: a full queue stopped from its own dispatch thread does not hang") {
+    val bus = new LiveListenerBus(new SparkConf(false).set(LISTENER_BUS_EVENT_QUEUE_CAPACITY, 1))
+    val listenerCalled = new Semaphore(0)
+    val dispatchThread = new AtomicReference[Thread]()
+    bus.addToSharedQueue(new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        dispatchThread.set(Thread.currentThread())
+        listenerCalled.release()
+        // Fill the queue while this thread is busy. The bus then removes this interrupted
+        // listener, the last one of the queue, so the dispatch thread stops its own queue.
+        bus.post(SparkListenerJobEnd(1, jobCompletionTime, JobSucceeded))
+        Thread.currentThread().interrupt()
+      }
+    })
+    bus.start(mockSparkContext, mockMetricsSystem)
+
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerCalled.acquire()
+    dispatchThread.get().join(10000)
+    assert(!dispatchThread.get().isAlive)
+    assert(bus.activeQueues().isEmpty)
+  }
+
+  test("SPARK-62731: stopping a full queue whose dispatch thread died does not hang") {
+    val bus = new LiveListenerBus(new SparkConf(false).set(LISTENER_BUS_EVENT_QUEUE_CAPACITY, 1))
+    val listenerCalled = new Semaphore(0)
+    val dispatchThread = new AtomicReference[Thread]()
+    bus.addToSharedQueue(new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        dispatchThread.set(Thread.currentThread())
+        listenerCalled.release()
+        // A fatal error ends the dispatch thread.
+        // scalastyle:off throwerror
+        throw new LinkageError("Fatal error in listener")
+        // scalastyle:on throwerror
+      }
+    })
+    bus.start(mockSparkContext, mockMetricsSystem)
+
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerCalled.acquire()
+    dispatchThread.get().join(10000)
+    assert(!dispatchThread.get().isAlive)
+    // Nothing takes events from the queue any more, so it becomes full.
+    bus.post(SparkListenerJobEnd(1, jobCompletionTime, JobSucceeded))
+
+    val stoppingThread = new Thread(() => bus.stop())
+    stoppingThread.setDaemon(true)
+    stoppingThread.start()
+    stoppingThread.join(10000)
+    assert(!stoppingThread.isAlive)
+    assert(bus.activeQueues().isEmpty)
+  }
+
+  test("SPARK-62731: a queue whose dispatch thread died does not keep the poison pill") {
+    val bus = new LiveListenerBus(new SparkConf(false))
+    val listenerCalled = new Semaphore(0)
+    val dispatchThread = new AtomicReference[Thread]()
+    bus.addToSharedQueue(new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        dispatchThread.set(Thread.currentThread())
+        listenerCalled.release()
+        // scalastyle:off throwerror
+        throw new LinkageError("Fatal error in listener")
+        // scalastyle:on throwerror
+      }
+    })
+    bus.start(mockSparkContext, mockMetricsSystem)
+
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerCalled.acquire()
+    dispatchThread.get().join(10000)
+    assert(!dispatchThread.get().isAlive)
+    // The poison pill fits in the queue, but no thread takes it.
+    bus.stop()
+    assert(sharedQueueSize(bus) === 0)
+  }
+
+  test("SPARK-62731: stopping a full queue does not wait beyond the exit timeout") {
+    val conf = new SparkConf(false)
+      .set(LISTENER_BUS_EVENT_QUEUE_CAPACITY, 1)
+      .set(LISTENER_BUS_EXIT_TIMEOUT, 100L)
+    val bus = new LiveListenerBus(conf)
+    val listenerStarted = new Semaphore(0)
+    val listenerWait = new Semaphore(0)
+    val dispatchThread = new AtomicReference[Thread]()
+    val jobIds = mutable.Buffer[Int]()
+    bus.addToSharedQueue(new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        dispatchThread.set(Thread.currentThread())
+        listenerStarted.release()
+        listenerWait.acquire()
+        jobIds += jobEnd.jobId
+      }
+    })
+    bus.start(mockSparkContext, mockMetricsSystem)
+
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerStarted.acquire()
+    // The queue becomes full while the listener is blocked.
+    bus.post(SparkListenerJobEnd(1, jobCompletionTime, JobSucceeded))
+
+    val stoppingThread = new Thread(() => bus.stop())
+    stoppingThread.setDaemon(true)
+    stoppingThread.start()
+    stoppingThread.join(10000)
+    try {
+      assert(!stoppingThread.isAlive)
+      assert(bus.activeQueues().isEmpty)
+    } finally {
+      listenerWait.release(2)
+    }
+    // The events posted before the stop are still delivered, and then the dispatch thread exits.
+    dispatchThread.get().join(10000)
+    assert(!dispatchThread.get().isAlive)
+    assert(jobIds === Seq(0, 1))
+  }
+
   Seq(true, false).foreach { throwInterruptedException =>
     val suffix = if (throwInterruptedException) "throw interrupt" else "set Thread interrupted"
     test(s"interrupt within listener is handled correctly: $suffix") {
@@ -615,8 +735,7 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
       assert(counter1.count === 6)
       assert(counter2.count === 6)
 
-      // Make sure stopping works -- this requires putting a poison pill in all active queues, which
-      // would fail if our interrupted queue was still active, as its queue would be full.
+      // Make sure stopping works.
       bus.stop()
     }
   }
@@ -660,6 +779,78 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
       assert(counter2.count === 5)
       assert(interruptingListener.count === 3)
     }
+  }
+
+  test("SPARK-62850: removeListener does not deadlock with removeListenerOnError") {
+    val bus = new LiveListenerBus(new SparkConf(false))
+    val listenerStarted = new Semaphore(0)
+    val listenerWait = new Semaphore(0)
+    val listener = new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        listenerStarted.release()
+        listenerWait.acquire()
+        throw new InterruptedException("got interrupted")
+      }
+    }
+    bus.addToSharedQueue(listener)
+    bus.start(mockSparkContext, mockMetricsSystem)
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerStarted.acquire()
+
+    // Remove the last listener of the queue while the dispatch thread is calling it. This stops
+    // the queue and waits for the dispatch thread.
+    val remover = new Thread(() => bus.removeListener(listener))
+    remover.setDaemon(true)
+    remover.start()
+    eventually(timeout(10.seconds)) {
+      assert(remover.getState === Thread.State.WAITING)
+    }
+    // The interrupted listener makes the dispatch thread remove it from the bus, too.
+    listenerWait.release()
+    remover.join(10000)
+    assert(!remover.isAlive)
+    assert(bus.activeQueues().isEmpty)
+    bus.stop()
+  }
+
+  test("SPARK-62850: stop waits for a queue that removeListener is stopping") {
+    val bus = new LiveListenerBus(new SparkConf(false))
+    val listenerStarted = new Semaphore(0)
+    val listenerWait = new Semaphore(0)
+    val listenerFinished = new AtomicBoolean(false)
+    val listener = new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        listenerStarted.release()
+        listenerWait.acquire()
+        listenerFinished.set(true)
+      }
+    }
+    bus.addToSharedQueue(listener)
+    bus.start(mockSparkContext, mockMetricsSystem)
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerStarted.acquire()
+
+    val remover = new Thread(() => bus.removeListener(listener))
+    remover.setDaemon(true)
+    remover.start()
+    eventually(timeout(10.seconds)) {
+      assert(remover.getState === Thread.State.WAITING)
+    }
+    val finishedWhenStopped = new AtomicBoolean(false)
+    val stopper = new Thread(() => {
+      bus.stop()
+      finishedWhenStopped.set(listenerFinished.get())
+    })
+    stopper.setDaemon(true)
+    stopper.start()
+    eventually(timeout(10.seconds)) {
+      assert(stopper.getState === Thread.State.WAITING || !stopper.isAlive)
+    }
+    listenerWait.release()
+    stopper.join(10000)
+    remover.join(10000)
+    assert(!stopper.isAlive && !remover.isAlive)
+    assert(finishedWhenStopped.get())
   }
 
   test("event queue size can be configured through spark conf") {

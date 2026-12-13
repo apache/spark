@@ -61,6 +61,88 @@ class StreamingInnerJoinV4Suite
 
   import testImplicits._
 
+  test("SPARK-62479: V4 retains an end-first window in a join key") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val endFirst = struct(
+        (timestamp_seconds($"t") + expr("INTERVAL 10 SECONDS")).as("end"),
+        timestamp_seconds($"t").as("start"))
+      val left = leftInput.toDF().toDF("lk", "t")
+        .select($"lk", endFirst.as("lw"))
+        .withWatermark("lw", "15 seconds")
+      val right = rightInput.toDF().toDF("rk", "t")
+        .select($"rk", endFirst.as("rw"))
+        .withWatermark("rw", "15 seconds")
+      val joined = left.join(right, expr("lk = rk AND lw = rw")).select($"lk", $"rk")
+
+      testStream(joined)(
+        AddData(leftInput, (1, 100001)),
+        CheckNewAnswer(),
+        AddData(rightInput, (9, 100012)),
+        CheckNewAnswer(),
+        AddData(leftInput, (8, 100012)),
+        CheckNewAnswer(),
+        AddData(rightInput, (1, 100001)),
+        CheckNewAnswer((1, 1)))
+    }
+  }
+
+  test("SPARK-62479: V4 retains a join key with a null window end") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val end = when($"t" < 0, lit(null).cast("timestamp")).otherwise(timestamp_seconds($"t"))
+      val window = struct(end.as("end"), timestamp_seconds(lit(100)).as("start"))
+      val left = leftInput.toDF().toDF("lk", "t")
+        .select($"lk", window.as("lw"))
+        .withWatermark("lw", "10 seconds")
+      val right = rightInput.toDF().toDF("rk", "t")
+        .select($"rk", window.as("rw"))
+        .withWatermark("rw", "10 seconds")
+      val joined = left.join(right, expr("lk = rk AND lw = rw")).select($"lk", $"rk")
+
+      testStream(joined)(
+        AddData(leftInput, (1, -1)),
+        CheckNewAnswer(),
+        AddData(rightInput, (9, 1000)),
+        CheckNewAnswer(),
+        AddData(leftInput, (8, 1000)),
+        CheckNewAnswer(),
+        AddData(rightInput, (1, -1)),
+        CheckNewAnswer((1, 1)))
+    }
+  }
+
+  Seq("inner", "left_semi").foreach { joinType =>
+    testWithVirtualColumnFamilyJoins(
+        s"V4 reusable probes keep the $joinType join matches across batches and a restart") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val left = leftInput.toDF().toDF("leftKey", "time")
+        .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+        .withWatermark("leftTime", "1 hour")
+      val right = rightInput.toDF().toDF("rightKey", "time")
+        .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+        .withWatermark("rightTime", "1 hour")
+      val joined = left.join(right,
+        expr("leftKey = rightKey AND leftTime >= rightTime - INTERVAL 5 SECONDS " +
+          "AND leftTime <= rightTime + INTERVAL 5 SECONDS"), joinType).select($"leftKey")
+      val matches = if (joinType == "inner") Seq(Row(3), Row(3), Row(3), Row(3))
+        else Seq(Row(3), Row(3))
+      withSQLConf(SQLConf.STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS.key -> "true") {
+        testStream(joined)(
+          AddData(leftInput, (3, 10), (1, 10), (3, 11)), CheckNewAnswer(),
+          AddData(rightInput, (3, 10), (3, 11)), CheckNewAnswer(matches: _*),
+          StopStream, StartStream(),
+          AddData(rightInput, (1, 10)), CheckNewAnswer(Row(1)),
+          AddData(leftInput, (3, 12)),
+          CheckNewAnswer((if (joinType == "inner") Seq(Row(3), Row(3)) else Seq(Row(3))): _*)
+        )
+      }
+    }
+  }
+
   test("SPARK-55628: V4 state format is active in execution plan") {
     val input1 = MemoryStream[Int]
     val input2 = MemoryStream[Int]

@@ -21,6 +21,7 @@ import java.io.File
 
 import org.apache.hadoop.fs.{FileStatus, Path}
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
@@ -75,6 +76,28 @@ trait ParquetArchiveReadBase extends ArchiveReadSuiteBase {
         "expected the surviving archive's schema")
       intercept[Exception](infer(ignoreMissing = false))
       intercept[Exception](infer(ignoreMissing = false, ignoreCorrupt = true))
+    }
+  }
+
+  test("SPARK-62725: Parquet: the DSv2 path refuses to infer a schema for an archive " +
+      "(UNABLE_TO_INFER_SCHEMA)") {
+    // Forcing parquet off the V1 source list routes the archive read through the DSv2
+    // ParquetTable, which cannot read archives and must fail with UNABLE_TO_INFER_SCHEMA, not
+    // parse raw bytes. Both the default and the mergeSchema inference read archive entries, so
+    // check both.
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
+      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+        Seq("false", "true").foreach { mergeSchema =>
+          val e = intercept[AnalysisException] {
+            spark.read.options(readOptions).option("mergeSchema", mergeSchema)
+              .format(format).load(archive.getCanonicalPath)
+          }
+          assert(e.getCondition == "UNABLE_TO_INFER_SCHEMA",
+            s"expected UNABLE_TO_INFER_SCHEMA on the DSv2 path (mergeSchema=$mergeSchema), " +
+              s"got ${e.getCondition}: ${e.getMessage}")
+        }
+      }
     }
   }
 
