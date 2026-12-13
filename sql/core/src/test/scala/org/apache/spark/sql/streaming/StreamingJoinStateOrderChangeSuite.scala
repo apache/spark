@@ -189,19 +189,26 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
   private def addAll(src: MemoryStream[Event], batches: Seq[Seq[Event]]): Seq[StreamAction] =
     batches.flatMap(batch => Seq(AddData(src, batch: _*), ProcessAllAvailable()))
 
-  private def leftEventTime(name: String, position: Int): String =
-    s"the event time `$name` at position $position of the input's columns"
-  private def joinKey(name: String, position: Int): String =
-    s"the join key `$name` at position $position of the join keys"
+  /** An order as the error names it: its kind, and the column or key and its position. */
+  private case class Order(kind: String, by: Option[(String, Int)] = None)
+  private def eventTime(name: String, position: Int): Order =
+    Order("EVENT_TIME", Some((s"`$name`", position)))
+  private def joinKey(name: String, position: Int): Order =
+    Order("JOIN_KEY", Some((s"`$name`", position)))
+  private val randomBuckets = Order("RANDOM_BUCKETS")
 
-  private def expectOrderChange(side: String, checkpointOrder: String, queryOrder: String)
+  private def expectOrderChange(side: String, checkpointOrder: Order, queryOrder: Order)
       : StreamAction =
     ExpectFailure[SparkUnsupportedOperationException] { e =>
+      def params(prefix: String, order: Order): Map[String, String] = order.by.map {
+        case (by, position) =>
+          Map(s"${prefix}OrderBy" -> by, s"${prefix}OrderPosition" -> position.toString)
+      }.getOrElse(Map.empty)
       checkError(
         e.asInstanceOf[SparkUnsupportedOperationException],
-        condition = "STREAM_STREAM_JOIN_STATE_ORDER_CHANGED",
-        parameters = Map(
-          "side" -> side, "checkpointOrder" -> checkpointOrder, "queryOrder" -> queryOrder))
+        condition = s"STREAM_STREAM_JOIN_STATE_ORDER_CHANGED.${checkpointOrder.kind}",
+        parameters = Map("side" -> side, "queryOrderKind" -> queryOrder.kind) ++
+          params("query", queryOrder) ++ params("checkpoint", checkpointOrder))
     }
 
   private val runsWithoutError: StreamAction = AssertOnQuery { q =>
@@ -261,22 +268,34 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
     }
   }
 
-  Seq(
-    (movedToAnotherColumn, "left", leftEventTime("lt1", 2), leftEventTime("lt2", 3)),
-    (added, "left", "random buckets", leftEventTime("lt1", 2)),
-    (addedOuter, "left", "random buckets", leftEventTime("lt1", 2)),
-    (movedIntoKeys, "left", leftEventTime("lt1", 2), joinKey("lw", 2)),
-    (movedOutOfKeys, "left", joinKey("lw", 2), leftEventTime("lt1", 2)),
-    (movedOnTheRight, "right", leftEventTime("rt", 2), leftEventTime("rw", 3)),
+  private val orderChanges = Seq(
+    (movedToAnotherColumn, "left", eventTime("lt1", 2), eventTime("lt2", 3)),
+    (added, "left", randomBuckets, eventTime("lt1", 2)),
+    (addedOuter, "left", randomBuckets, eventTime("lt1", 2)),
+    (movedIntoKeys, "left", eventTime("lt1", 2), joinKey("lw", 2)),
+    (movedOutOfKeys, "left", joinKey("lw", 2), eventTime("lt1", 2)),
+    (movedOnTheRight, "right", eventTime("rt", 2), eventTime("rw", 3)),
     (removedFromKeyToAnotherKey, "left", joinKey("lw", 2), joinKey("lt1", 3)),
-    (movedIntoRightKey, "left", leftEventTime("lt1", 2), joinKey("lw", 2))
-  ).foreach { case (s, side, checkpointOrder, queryOrder) =>
+    (movedIntoRightKey, "left", eventTime("lt1", 2), joinKey("lw", 2)))
+
+  orderChanges.foreach { case (s, side, checkpointOrder, queryOrder) =>
     test(s"state format 4: a restart with the watermark ${s.name} fails") {
       restart(s, 4, failsAtTheFirstBatch(s, expectOrderChange(side, checkpointOrder, queryOrder)))
     }
   }
 
-  // The query reads every stored row of a key, and the join emits no unmatched left rows.
+  // For a checkpoint written before the record, the check takes each input's order from the
+  // watermarks of the columns in its state schema, which give the same orders here.
+  orderChanges.foreach { case (s, side, checkpointOrder, queryOrder) =>
+    test(s"state format 4: a restart with the watermark ${s.name} fails for a checkpoint " +
+        "without a recorded order") {
+      restart(s, 4, failsAtTheFirstBatch(s, expectOrderChange(side, checkpointOrder, queryOrder)),
+        beforeRestart = removeRecordedOrders)
+    }
+  }
+
+  // The query reads every stored row of a key, and the join emits no unmatched rows of the
+  // input that lost its watermark, which is no longer evicted.
   Seq(removed, removedOuter, removedRightOuter).foreach { s =>
     test(s"state format 4: a restart with the watermark ${s.name} keeps the batch answer") {
       restart(s, 4, keepsTheBatchAnswer(s))
@@ -301,7 +320,7 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
         testStream(query(src.toDF(), s, Some("lt1"), Some("rt")))(
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
           AddData(src, r(2, 205)),
-          expectOrderChange("left", "random buckets", leftEventTime("lt1", 2)))
+          expectOrderChange("left", randomBuckets, eventTime("lt1", 2)))
       }
     }
   }
@@ -389,7 +408,7 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
         testStream(query(src.toDF(), s, Some("lt2"), Some("rt")))(
           StartStream(checkpointLocation = moved.getCanonicalPath),
           AddData(src, r(1, 1100)),
-          expectOrderChange("left", leftEventTime("lt1", 2), leftEventTime("lt2", 3)))
+          expectOrderChange("left", eventTime("lt1", 2), eventTime("lt2", 3)))
       }
     }
   }
@@ -419,7 +438,42 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
         testStream(query(src.toDF(), s, Some("lt1"), Some("rt")))(
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
           AddData(src, r(2, 1200)),
-          expectOrderChange("left", leftEventTime("lt2", 3), leftEventTime("lt1", 2)))
+          expectOrderChange("left", eventTime("lt2", 3), eventTime("lt1", 2)))
+      }
+    }
+  }
+
+  // The record of a run's first micro-batch is replaced at any batch, not only at batch 0. Run 2
+  // records lt2 at batch 1 with the check off and its commit is removed, so run 3 re-runs batch
+  // 1 with lt1 and the check on, against run 1's record, and replaces run 2's record. Run 4 is
+  // then compared with lt1, under which the rows are stored.
+  test("state format 4: a re-run of a later first micro-batch that never committed replaces " +
+      "its record") {
+    val s = movedToAnotherColumn
+    withSQLConf(stateFormat(4): _*) {
+      withTempDir { checkpoint =>
+        val src = MemoryStream[Event]
+        testStream(query(src.toDF(), s, Some("lt1"), Some("rt")))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath) +:
+            addAll(src, s.run1) :+ CheckAnswer() :+ StopStream: _*)
+        withSQLConf(SQLConf.STATE_SCHEMA_CHECK_ENABLED.key -> "false") {
+          testStream(query(src.toDF(), s, Some("lt2"), Some("rt")))(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            AddData(src, l(5, 500, 500)),
+            ProcessAllAvailable(),
+            StopStream)
+        }
+        val commits = new File(checkpoint, "commits")
+        Seq("1", ".1.crc").foreach(name => assert(new File(commits, name).delete(), name))
+        testStream(query(src.toDF(), s, Some("lt1"), Some("rt")))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          ProcessAllAvailable(),
+          AssertOnQuery(_.lastProgress.batchId == 1),
+          StopStream)
+        testStream(query(src.toDF(), s, Some("lt2"), Some("rt")))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(src, r(5, 500)),
+          expectOrderChange("left", eventTime("lt1", 2), eventTime("lt2", 3)))
       }
     }
   }
@@ -497,12 +551,6 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
     }
   }
 
-  test("state format 4: a checkpoint without a recorded order is checked by its state schema") {
-    restart(movedToAnotherColumn, 4, failsAtTheFirstBatch(movedToAnotherColumn,
-      expectOrderChange("left", leftEventTime("lt1", 2), leftEventTime("lt2", 3))),
-      beforeRestart = removeRecordedOrders)
-  }
-
   test("state format 4: a checkpoint without a recorded order whose state schema file is " +
       "missing is not checked") {
     restart(movedToAnotherColumn, 4, src => Seq(AddData(src, movedToAnotherColumn.run2.head: _*),
@@ -573,6 +621,6 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
   test("a state format 4 checkpoint of Spark 4.3.0 fails to restart with the watermark moved") {
     restartFromSpark430("lt2", src => Seq(
       AddData(src, r(1, 1100)),
-      expectOrderChange("left", leftEventTime("lt1", 2), leftEventTime("lt2", 3))))
+      expectOrderChange("left", eventTime("lt1", 2), eventTime("lt2", 3))))
   }
 }

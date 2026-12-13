@@ -579,6 +579,14 @@ trait StateStoreWriter
       newMetadata: OperatorStateMetadata): Unit = {}
 
   /**
+   * Whether the operator metadata of a run's first micro-batch replaces a record that an earlier
+   * attempt of that batch left. Such an attempt never committed, and records are otherwise
+   * written once. An operator that checks a restart against the metadata of the previous run
+   * overrides this, so that a run that stopped before its first commit leaves nothing behind.
+   */
+  def replacesUncommittedOperatorMetadata: Boolean = false
+
+  /**
    * Should the MicroBatchExecution run another batch based on this stateful operator and the
    * new input watermark.
    */

@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeS
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper
-import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateValueWatermarkPredicate, JoinStateWatermarkPredicate}
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateValueWatermarkPredicate, JoinStateWatermarkPredicate, LeftSide}
 import org.apache.spark.sql.execution.streaming.state.StreamingJoinOperatorProperties
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -347,6 +347,47 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     }
   }
 
+  test("SPARK-62842: the recorded state orders of state format version 4 read back") {
+    import StreamingSymmetricHashJoinHelper.JoinStateOrder._
+    val orders = Seq(ByKey(1)("lw"), ByEventTime(2)("lt1"), Unordered)
+    orders.foreach { order =>
+      assert(StreamingSymmetricHashJoinHelper.JoinStateOrder.fromJson(order.json) === order)
+    }
+    val properties = StreamingJoinOperatorProperties(
+      useVirtualColumnFamilies = true, Some(ByKey(1)("lw")), Some(ByEventTime(2)("rt")))
+    assert(StreamingJoinOperatorProperties.fromJson(properties.json) === properties)
+    // A record written before the orders were recorded has none.
+    assert(StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true}""") ===
+      StreamingJoinOperatorProperties(useVirtualColumnFamilies = true))
+    // An order that a later version records is not mistaken for a known one.
+    val later = StreamingJoinOperatorProperties.fromJson(
+      """{"useVirtualColumnFamilies":true,"leftStateOrder":{"by":"column","ordinal":2}}""")
+    assert(later.leftStateOrder.get.isInstanceOf[Unrecognized])
+    assert(!orders.contains(later.leftStateOrder.get))
+  }
+
+  test("SPARK-62842: the state order error has a sub-condition for each checkpoint order") {
+    import StreamingSymmetricHashJoinHelper.JoinStateOrder._
+    val query = ByEventTime(2)("`lt2`")
+    val later = fromJson(org.json4s.jackson.JsonMethods.parse("""{"by":"column","ordinal":2}"""))
+    Seq(
+      ByKey(1)("`lw`") -> ("JOIN_KEY",
+        Map("checkpointOrderBy" -> "`lw`", "checkpointOrderPosition" -> "2")),
+      ByEventTime(1)("`lt1`") -> ("EVENT_TIME",
+        Map("checkpointOrderBy" -> "`lt1`", "checkpointOrderPosition" -> "2")),
+      Unordered -> ("RANDOM_BUCKETS", Map.empty[String, String]),
+      later -> ("UNRECOGNIZED", Map("checkpointRecord" -> """{"by":"column","ordinal":2}"""))
+    ).foreach { case (stored, (subClass, storedParams)) =>
+      val e = changedError(LeftSide, stored, query)
+      checkError(
+        e,
+        condition = s"STREAM_STREAM_JOIN_STATE_ORDER_CHANGED.$subClass",
+        parameters = Map("side" -> "left", "queryOrderKind" -> "EVENT_TIME",
+          "queryOrderBy" -> "`lt2`", "queryOrderPosition" -> "3") ++ storedParams)
+      assert(!e.getMessage.contains("<"), e.getMessage)
+    }
+  }
+
   private val watermarked =
     new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 10000L).build()
   private val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermarked)()
@@ -469,24 +510,5 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     assert(stateWatermarks(defaultRules) === ((Some(40000L), Some(50000L))))
     assert(stateWatermarks(defaultRules.copy(evictByOppositeKey = false)) ===
       ((Some(50000L), Some(50000L))))
-  }
-
-  test("SPARK-62842: the recorded state orders of state format version 4 read back") {
-    import StreamingSymmetricHashJoinHelper.JoinStateOrder._
-    val orders = Seq(ByKey(1)("lw"), ByEventTime(2)("lt1"), Unordered)
-    orders.foreach { order =>
-      assert(StreamingSymmetricHashJoinHelper.JoinStateOrder.fromJson(order.json) === order)
-    }
-    val properties = StreamingJoinOperatorProperties(
-      useVirtualColumnFamilies = true, Some(ByKey(1)("lw")), Some(ByEventTime(2)("rt")))
-    assert(StreamingJoinOperatorProperties.fromJson(properties.json) === properties)
-    // A record written before the orders were recorded has none.
-    assert(StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true}""") ===
-      StreamingJoinOperatorProperties(useVirtualColumnFamilies = true))
-    // An order that a later version records is not mistaken for a known one.
-    val later = StreamingJoinOperatorProperties.fromJson(
-      """{"useVirtualColumnFamilies":true,"leftStateOrder":{"by":"column","ordinal":2}}""")
-    assert(later.leftStateOrder.get.isInstanceOf[Unrecognized])
-    assert(!orders.contains(later.leftStateOrder.get))
   }
 }

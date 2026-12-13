@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.errors.QueryCompilationErrors.{toSQLExpr, toSQLId}
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
@@ -571,22 +572,29 @@ case class StreamingSymmetricHashJoinExec(
    * The operator metadata records each run's order, and this compares the query with the
    * previous run's record, which moves with the checkpoint. It runs when a run starts at a batch
    * other than 0: at batch 0 nothing has committed, so the state is empty, and the record that an
-   * attempt of it left is replaced (see IncrementalExecution.writeStateMetadata). It runs with
-   * the state schema check, spark.sql.streaming.stateStore.stateSchemaCheck; a run with that
-   * check off records its own order, which the next run is then compared with.
+   * attempt of it left is replaced at any batch (see [[replacesUncommittedOperatorMetadata]]).
+   * It runs with the state schema check, spark.sql.streaming.stateStore.stateSchemaCheck. A run
+   * with that check off records its own order at its first micro-batch, and the next run is
+   * compared with it only once that batch committed: a run that stopped earlier leaves the
+   * earlier order in force.
    *
    * A checkpoint written before the record existed has none. For it, the order comes from the
    * stored value schema of each input, which keeps which columns carried a watermark in the
-   * query's first run, by the rule of state format version 4. This only decides when it can: not
-   * when the schema file cannot be read at the location that the metadata records, nor when the
-   * rule does not give this query's own order, as when a join key is a reference to the column
-   * taken before its watermark was defined. It also assumes that the join keys are written as in
-   * the checkpoint's query.
+   * query's first run, by the rule of state format version 4. Later runs do not update it, so a
+   * restart that restores the first run's watermarks passes, although rows that a later run
+   * stored may follow another order. This only decides when it can: not when the schema file
+   * cannot be read at the location that the metadata records, nor when the rule does not give
+   * this query's own order, as when a join key is a reference to the column taken before its
+   * watermark was defined. It also assumes that the join keys are written as in the
+   * checkpoint's query.
    *
-   * A change to random buckets is allowed: when the query orders an input by random buckets,
-   * that input has no watermark and the join keys carry none, so neither input is evicted or
-   * probed by a range, and the query reads every stored row of a key of either input. The next
-   * run is compared with that order, so a later restart that restores the watermark fails.
+   * Nothing is compared when the query orders an input by random buckets: that input has no
+   * watermark and the join keys carry none, so neither input is evicted or probed by a range,
+   * and the query reads every stored row of a key of either input. The next run is compared with
+   * that order, so a later restart that restores the watermark fails. A query that reads no
+   * stored row by its timestamp for another reason, as an inner join whose condition bounds no
+   * event time, is still compared, as the record is written before this check runs and cannot
+   * depend on it: such a restart fails, although it would read its stored rows correctly.
    */
   private def checkStateOrderUnchanged(previous: OperatorStateMetadata): Unit = {
     if (!new StateStoreConf(session.sessionState.conf).stateSchemaCheckEnabled) return
@@ -608,18 +616,15 @@ case class StreamingSymmetricHashJoinExec(
         stored.foreach { case (storedLeft, storedRight) =>
           Seq((LeftSide, storedLeft, queryLeft), (RightSide, storedRight, queryRight)).foreach {
             case (side, stored, query) if stored != query =>
-              throw new SparkUnsupportedOperationException(
-                errorClass = "STREAM_STREAM_JOIN_STATE_ORDER_CHANGED",
-                messageParameters = Map(
-                  "side" -> side.toString,
-                  "checkpointOrder" -> stored.sql,
-                  "queryOrder" -> query.sql))
+              throw JoinStateOrder.changedError(side, stored, query)
             case _ =>
           }
         }
       }
     }
   }
+
+  override def replacesUncommittedOperatorMetadata: Boolean = stateFormatVersion == 4
 
   override def validateNewMetadata(
       oldMetadata: OperatorStateMetadata,
@@ -639,8 +644,8 @@ case class StreamingSymmetricHashJoinExec(
     }
 
   private def keyNames(keys: Seq[Expression]): Seq[String] = keys.map {
-    case e: NamedExpression => e.name
-    case e => e.sql
+    case e: NamedExpression => toSQLId(Seq(e.name))
+    case e => toSQLExpr(e)
   }
 
   /**
@@ -657,7 +662,8 @@ case class StreamingSymmetricHashJoinExec(
         case None =>
           Try(WatermarkSupport.findEventTimeColumnIndex(
             input, allowMultipleEventTimeColumns = false)).toOption.map {
-            case Some(ordinal) => JoinStateOrder.ByEventTime(ordinal)(input(ordinal).name)
+            case Some(ordinal) =>
+              JoinStateOrder.ByEventTime(ordinal)(toSQLId(Seq(input(ordinal).name)))
             case None => JoinStateOrder.Unordered
           }
       }

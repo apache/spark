@@ -22,7 +22,7 @@ import scala.reflect.ClassTag
 import org.json4s.{DefaultFormats, Formats, JInt, JObject, JString, JValue}
 import org.json4s.jackson.JsonMethods.{compact, render}
 
-import org.apache.spark.{Partition, SparkContext, TaskContext}
+import org.apache.spark.{Partition, SparkContext, SparkUnsupportedOperationException, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ZippedPartitionsBaseRDD, ZippedPartitionsPartition}
 import org.apache.spark.sql.catalyst.analysis.{CutoffConjuncts, JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
@@ -440,12 +440,10 @@ object StreamingSymmetricHashJoinHelper extends Logging {
    * else a random bucket. It indexes the rows by that timestamp to evict them, and a probe of a
    * time-interval join scans a range of them, so a restart must keep the order. The operator
    * metadata records the order of each run. Two orders are equal when they order the state the
-   * same way: `name` only appears in error messages.
+   * same way: `name`, the SQL text of the key or column, only appears in error messages.
    */
   sealed trait JoinStateOrder {
     def json: JValue
-    /** Describes the order in an error message. */
-    def sql: String
   }
 
   object JoinStateOrder {
@@ -453,27 +451,47 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     case class ByKey(keyOrdinal: Int)(val name: String) extends JoinStateOrder {
       override def json: JValue = JObject(
         "by" -> JString("key"), "keyOrdinal" -> JInt(keyOrdinal), "name" -> JString(name))
-      override def sql: String =
-        s"the join key ${toSQLId(Seq(name))} at position ${keyOrdinal + 1} of the join keys"
     }
 
     /** By the event time, at `ordinal` of the input. */
     case class ByEventTime(ordinal: Int)(val name: String) extends JoinStateOrder {
       override def json: JValue = JObject(
         "by" -> JString("eventTime"), "ordinal" -> JInt(ordinal), "name" -> JString(name))
-      override def sql: String =
-        s"the event time ${toSQLId(Seq(name))} at position ${ordinal + 1} of the input's columns"
     }
 
     /** By a random bucket, for an input with neither an event time nor a watermarked key. */
     case object Unordered extends JoinStateOrder {
       override def json: JValue = JObject("by" -> JString("none"))
-      override def sql: String = "random buckets"
     }
 
     /** An order that this version does not know, which it never uses. */
-    case class Unrecognized(override val json: JValue) extends JoinStateOrder {
-      override def sql: String = compact(render(json))
+    case class Unrecognized(override val json: JValue) extends JoinStateOrder
+
+    /**
+     * The error for a restart whose query orders the state of the input on `side` by `query`,
+     * while the checkpoint orders it by `stored`. `query` orders by a key or an event time, as
+     * the check compares only such orders.
+     */
+    def changedError(
+        side: JoinSide,
+        stored: JoinStateOrder,
+        query: JoinStateOrder): SparkUnsupportedOperationException = {
+      def describe(order: JoinStateOrder): (String, Map[String, String]) = order match {
+        case k: ByKey => "JOIN_KEY" ->
+          Map("OrderBy" -> k.name, "OrderPosition" -> (k.keyOrdinal + 1).toString)
+        case e: ByEventTime => "EVENT_TIME" ->
+          Map("OrderBy" -> e.name, "OrderPosition" -> (e.ordinal + 1).toString)
+        case Unordered => "RANDOM_BUCKETS" -> Map.empty
+        case Unrecognized(json) => "UNRECOGNIZED" -> Map("Record" -> compact(render(json)))
+      }
+      val (queryKind, queryParams) = describe(query)
+      assert(queryParams.contains("OrderBy"), s"The query's order is $query")
+      val (storedKind, storedParams) = describe(stored)
+      new SparkUnsupportedOperationException(
+        errorClass = s"STREAM_STREAM_JOIN_STATE_ORDER_CHANGED.$storedKind",
+        messageParameters = Map("side" -> side.toString, "queryOrderKind" -> queryKind) ++
+          queryParams.map { case (k, v) => s"query$k" -> v } ++
+          storedParams.map { case (k, v) => s"checkpoint$k" -> v })
     }
 
     def fromJson(json: JValue): JoinStateOrder = {
@@ -499,7 +517,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
      * @param leftKeyColumns for each join key of the left input, the ordinal of the column that
      *                       it is, or None for a key that is not a column of the input
      * @param rightKeyColumns the same for the right input
-     * @param leftKeyNames the name of each join key of the left input, for error messages
+     * @param leftKeyNames the SQL text of each join key of the left input, for error messages
      * @param rightKeyNames the same for the right input
      */
     def fromWatermarkedColumns(
@@ -518,7 +536,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           case Some(ordinal) => ByKey(ordinal)(keyNames(ordinal))
           case None => columns.indexWhere(_._2) match {
             case -1 => Unordered
-            case ordinal => ByEventTime(ordinal)(columns(ordinal)._1)
+            case ordinal => ByEventTime(ordinal)(toSQLId(Seq(columns(ordinal)._1)))
           }
         }
       (order(leftColumns, leftKeyNames), order(rightColumns, rightKeyNames))
