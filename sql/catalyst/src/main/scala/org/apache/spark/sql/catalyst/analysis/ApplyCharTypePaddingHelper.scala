@@ -257,11 +257,11 @@ object ApplyCharTypePaddingHelper {
       // INs whose elements are each padded the same way, so that the value is padded for the
       // elements of each IN on its own. `InWithMixedPadding` describes how the list is split, and
       // the TODO in `inElementPadding` lists the elements that are not padded yet.
-      case i @ inWithMixedPadding(groups) =>
+      case i @ inWithMixedPadding(valueCharType, groups) =>
         val unpaddedIns = groups.map { case (_, group) => i.copy(list = group) }
         val newIns = groups.zip(unpaddedIns).map { case ((padding, _), in) =>
           padding match {
-            case PaddedLiteral => padInWithLiterals(in, padCharCol, constantString)
+            case PaddedLiteral => padInWithLiterals(in, padCharCol, constantString, valueCharType)
             case _: PaddedColumn => padInWithColumns(in, padCharCol)
             case NotPadded => in
           }
@@ -277,7 +277,8 @@ object ApplyCharTypePaddingHelper {
 
       // A list of string literals and subqueries that return constant strings.
       case i @ In(AttrOrOuterRef(attr), list)
-          if i.resolved && list.forall(constantString.isCandidate) =>
+          if i.resolved && attr.dataType.isInstanceOf[StringType] &&
+            list.forall(constantString.isCandidate) =>
         charTypeOf(attr)
           .filter(_ => list.forall(constantString.unapply(_).isDefined))
           .map(c => padInWithLiterals(i, padCharCol, constantString, Some(c)))
@@ -429,7 +430,8 @@ object ApplyCharTypePaddingHelper {
   /**
    * Matches `value IN (list)` whose elements are padded in different ways in their comparisons
    * with the value, and returns the lists of the INs to split it into, such that the elements of
-   * each list are padded the same way, each with how its elements are padded.
+   * each list are padded the same way, each with how its elements are padded, together with the
+   * char type of the value if it has one.
    *
    * The INs are combined with OR, which evaluates them in order, and each IN evaluates its
    * elements in order until one matches. If every element can be evaluated on any row, the
@@ -439,18 +441,21 @@ object ApplyCharTypePaddingHelper {
    * consecutive elements that are padded the same way, in the order written.
    */
   private class InWithMixedPadding(constantString: ConstantString) {
-    def unapply(in: In): Option[Seq[(InElementPadding, Seq[Expression])]] = in.value match {
+    private type Groups = Seq[(InElementPadding, Seq[Expression])]
+
+    def unapply(in: In): Option[(Option[CharType], Groups)] = in.value match {
       // A list of only constants is padded the same way, so do not parse any raw type for it.
       case AttrOrOuterRef(attr) if in.resolved && !in.list.forall(_.foldable) =>
         // Parse the raw type of the value once, not once per element.
         CharVarcharUtils.getRawType(attr.metadata).flatMap { valueRawType =>
-          val valueIsChar = valueRawType.isInstanceOf[CharType]
+          val valueCharType = Some(valueRawType).collect { case c: CharType => c }
+          val valueIsChar = valueCharType.isDefined
           val paddings = in.list.map(inElementPadding(valueIsChar, _, constantString))
           val distinctPaddings = paddings.distinct
           if (distinctPaddings.length <= 1) {
             None
           } else if (in.list.forall(ExprUtils.canEvaluateUnconditionally)) {
-            Some(distinctPaddings.map { padding =>
+            Some(valueCharType -> distinctPaddings.map { padding =>
               padding -> in.list.zip(paddings).collect { case (e, p) if p == padding => e }
             })
           } else {
@@ -460,7 +465,7 @@ object ApplyCharTypePaddingHelper {
                   (p, element :: run) :: rest
                 case ((element, padding), rest) => (padding, element :: Nil) :: rest
               }
-            Some(runs)
+            Some(valueCharType -> runs)
           }
         }
       case _ => None

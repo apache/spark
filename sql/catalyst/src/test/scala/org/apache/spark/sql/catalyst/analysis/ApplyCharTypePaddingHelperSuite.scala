@@ -138,6 +138,14 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
     // A list that also has a STRING column pads the constant subquery with the literals only.
     assert(pad(where(In(c, Seq(s, sub)))) ===
       where(Or(In(c, Seq(s)), In(c, Seq(rpad(sub, 5))))))
+    // A subquery is not evaluated unconditionally, so the list is split in the written order.
+    val deSub = ScalarSubquery(constantQuery("DE"))
+    assert(pad(where(In(c, Seq(sub, s, deSub)))) ===
+      where(Or(Or(In(c, Seq(rpad(sub, 5))), In(c, Seq(s))), In(c, Seq(rpad(deSub, 5))))))
+    // A value that is not a string is left unchanged.
+    val i = AttributeReference("i", IntegerType)()
+    val ints = Filter(In(i, Seq(Literal(1), Literal(2))), LocalRelation(i))
+    assert(pad(ints) === ints)
   }
 
   test("IN subquery that returns a constant string pads its output") {
@@ -190,8 +198,8 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
         Seq(Alias(Cast(longInner.output.head, dt), "w")()), longInner))
       assertUnchanged(where(EqualTo(c, sub)))
     }
-    // A list whose only element is a subquery that returns a column, with the column padded in
-    // the predicate.
+    // A list whose only element is a subquery that returns a column is left unchanged, even when
+    // the predicate pads the char type column.
     val onlyColumnSub = where(In(c, Seq(ScalarSubquery(column))))
     assert(pad(onlyColumnSub, padCharCol = true) === onlyColumnSub)
     // A NULL constant never matches.
