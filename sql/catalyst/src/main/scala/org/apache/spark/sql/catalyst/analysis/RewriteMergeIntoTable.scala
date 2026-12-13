@@ -18,11 +18,11 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, Exists, Expression, IsNotNull, Literal, MetadataAttribute, MonotonicallyIncreasingID, OuterReference, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, Cast, Exists, Expression, IsNotNull, Literal, MetadataAttribute, MonotonicallyIncreasingID, OuterReference, PredicateHelper, SubqueryExpression, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti, LeftOuter, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{DeleteAction, ExposesMetadataColumns, Filter, HintInfo, InsertAction, InsertOnlyMerge, Join, JoinHint, LogicalPlan, MergeAction, MergeIntoTable, MergeRows, NO_BROADCAST_AND_REPLICATION, Project, ReplaceData, UpdateAction, WriteDelta}
+import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, ExposesMetadataColumns, Filter, HintInfo, InsertAction, InsertOnlyMerge, Join, JoinHint, LogicalPlan, MergeAction, MergeIntoTable, MergeRows, NO_BROADCAST_AND_REPLICATION, Project, ReplaceData, UpdateAction, WriteDelta}
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Copy, Delete, Discard, Insert, Instruction, Keep, ROW_ID, Split, Update}
 import org.apache.spark.sql.catalyst.trees.TreePattern.MERGE_INTO_TABLE
 import org.apache.spark.sql.catalyst.util.MetadataColumnHelper
@@ -32,7 +32,7 @@ import org.apache.spark.sql.connector.write.{RowLevelOperationTable, SupportsDel
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.MERGE
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{BooleanType, IntegerType, NullType}
 
 /**
  * A rule that rewrites MERGE operations using plans that operate on individual or groups of rows.
@@ -48,7 +48,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     _.containsPattern(MERGE_INTO_TABLE)) {
     // aligned is false when schema evolution is pending (see ResolveRowLevelCommandAssignments)
     case m @ MergeIntoTable(aliasedTable, source, cond, matchedActions, notMatchedActions,
-        notMatchedBySourceActions, _) if m.resolved && m.rewritable && m.aligned &&
+        notMatchedBySourceActions, _, _) if m.resolved && m.rewritable && m.aligned &&
         matchedActions.isEmpty && notMatchedActions.size == 1 &&
         notMatchedBySourceActions.isEmpty =>
 
@@ -58,8 +58,12 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
           validateMergeIntoConditions(m)
 
           // NOT MATCHED conditions may only refer to columns in source so they can be pushed down
-          val insertAction = notMatchedActions.head.asInstanceOf[InsertAction]
+          val insertAction = removeMetadataAssignments(notMatchedActions).head
+            .asInstanceOf[InsertAction]
           val filteredSource = insertAction.condition match {
+            // Filter requires a BOOLEAN condition, and MergeRows treats a NULL one (VOID) as FALSE
+            case Some(insertCond) if insertCond.dataType == NullType =>
+              Filter(Cast(insertCond, BooleanType), source)
             case Some(insertCond) => Filter(insertCond, source)
             case None => source
           }
@@ -76,14 +80,14 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
           }
           val project = Project(projectList, joinPlan)
 
-          InsertOnlyMerge(r, project)
+          InsertOnlyMerge(r, project, m.output)
 
         case _ =>
           m
       }
 
     case m @ MergeIntoTable(aliasedTable, source, cond, matchedActions, notMatchedActions,
-        notMatchedBySourceActions, _) if m.resolved && m.rewritable && m.aligned &&
+        notMatchedBySourceActions, _, _) if m.resolved && m.rewritable && m.aligned &&
         matchedActions.isEmpty && notMatchedBySourceActions.isEmpty =>
 
       EliminateSubqueryAliases(aliasedTable) match {
@@ -96,7 +100,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
           // only unmatched source rows that match action conditions are appended to the table
           val joinPlan = Join(source, r, LeftAnti, Some(cond), JoinHint.NONE)
 
-          val notMatchedInstructions = notMatchedActions.map {
+          val notMatchedInstructions = removeMetadataAssignments(notMatchedActions).map {
             case InsertAction(cond, assignments) =>
               Keep(Insert, cond.getOrElse(TrueLiteral), assignments.map(_.value))
             case other =>
@@ -115,36 +119,59 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
             notMatchedInstructions = notMatchedInstructions,
             notMatchedBySourceInstructions = Nil,
             checkCardinality = false,
-            output = generateExpandOutput(r.output, outputs),
+            output = generateExpandOutput(dataAttrs(r), outputs),
             joinPlan)
 
-          InsertOnlyMerge(r, mergeRows)
+          InsertOnlyMerge(r, mergeRows, m.output)
 
         case _ =>
           m
       }
 
     case m @ MergeIntoTable(aliasedTable, source, cond, matchedActions, notMatchedActions,
-        notMatchedBySourceActions, _) if m.resolved && m.rewritable && m.aligned =>
+        notMatchedBySourceActions, _, _) if m.resolved && m.rewritable && m.aligned =>
       EliminateSubqueryAliases(aliasedTable) match {
         case r @ ExtractV2Table(tbl: SupportsRowLevelOperations) =>
           checkNoGeneratedColumns(r, MERGE)
           validateMergeIntoConditions(m)
+          val dataMatchedActions = removeMetadataAssignments(matchedActions)
+          val dataNotMatchedActions = removeMetadataAssignments(notMatchedActions)
+          val dataNotMatchedBySourceActions = removeMetadataAssignments(notMatchedBySourceActions)
           val table = buildOperationTable(tbl, MERGE, r.options)
           table.operation match {
             case _: SupportsDelta =>
               buildWriteDeltaPlan(
-                r, table, source, cond, matchedActions,
-                notMatchedActions, notMatchedBySourceActions)
+                r, table, source, cond, dataMatchedActions,
+                dataNotMatchedActions, dataNotMatchedBySourceActions, m.output)
             case _ =>
               buildReplaceDataPlan(
-                r, table, source, cond, matchedActions,
-                notMatchedActions, notMatchedBySourceActions)
+                r, table, source, cond, dataMatchedActions,
+                dataNotMatchedActions, dataNotMatchedBySourceActions, m.output)
           }
 
         case _ =>
           m
       }
+  }
+
+  // the aligned assignments of UPDATE and INSERT actions may include the metadata columns that
+  // AddMetadataColumns adds to the target table (see RewriteRowLevelCommand)
+  private def removeMetadataAssignments(actions: Seq[MergeAction]): Seq[MergeAction] = {
+    actions.map {
+      case update @ UpdateAction(_, assignments, _) =>
+        update.copy(assignments = removeMetadataAssignments(assignments, isSelfAssignment))
+      case insert @ InsertAction(_, assignments) =>
+        insert.copy(assignments = removeMetadataAssignments(assignments, isNullAssignment))
+      case other =>
+        other
+    }
+  }
+
+  // aligning INSERT assignments assigns null to each nullable column that has no value or default
+  // inserted rows are passed to the writer without metadata, so such an assignment changes nothing
+  private def isNullAssignment(assignment: Assignment): Boolean = assignment.value match {
+    case Literal(null, _) | Alias(Literal(null, _), _) => true
+    case _ => false
   }
 
   // build a rewrite plan for sources that support replacing groups of data (e.g. files, partitions)
@@ -155,7 +182,8 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       cond: Expression,
       matchedActions: Seq[MergeAction],
       notMatchedActions: Seq[MergeAction],
-      notMatchedBySourceActions: Seq[MergeAction]): ReplaceData = {
+      notMatchedBySourceActions: Seq[MergeAction],
+      output: Seq[Attribute]): ReplaceData = {
 
     // resolve all required metadata attrs that may be used for grouping data on write
     // for instance, JDBC data source may cluster data by shard/host before writing
@@ -164,9 +192,14 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     // construct a read relation and include all required metadata columns
     // as well as metadata columns referenced in the condition or actions
     // carried over rows contain all read metadata columns, so every instruction must produce them
+    // in the same order, where the metadata columns of the target table come first (see dataAttrs)
     val actions = matchedActions ++ notMatchedActions ++ notMatchedBySourceActions
     val referencedMetadataAttrs = resolveReferencedMetadataAttrs(relation, cond +: actions)
-    val readMetadataAttrs = dedupAttrs(metadataAttrs ++ referencedMetadataAttrs)
+    val targetMetadataAttrs = relation.output.filter { attr =>
+      MetadataAttribute.isValid(attr.metadata)
+    }
+    val readMetadataAttrs = dedupAttrs(
+      targetMetadataAttrs ++ metadataAttrs ++ referencedMetadataAttrs)
     val readRelation = buildRelationWithAttrs(relation, operationTable, readMetadataAttrs)
 
     val checkCardinality = shouldCheckCardinality(matchedActions)
@@ -194,8 +227,9 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
     // build a plan to replace read groups in the table
     val writeRelation = relation.copy(table = operationTable)
-    val projections = buildReplaceDataProjections(mergeRowsPlan, relation.output, metadataAttrs)
-    ReplaceData(writeRelation, pushableCond, mergeRowsPlan, relation, projections, groupFilterCond)
+    val projections = buildReplaceDataProjections(mergeRowsPlan, dataAttrs(relation), metadataAttrs)
+    ReplaceData(
+      writeRelation, pushableCond, mergeRowsPlan, relation, projections, output, groupFilterCond)
   }
 
   private def buildReplaceDataMergeRowsPlan(
@@ -300,12 +334,13 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       cond: Expression,
       matchedActions: Seq[MergeAction],
       notMatchedActions: Seq[MergeAction],
-      notMatchedBySourceActions: Seq[MergeAction]): WriteDelta = {
+      notMatchedBySourceActions: Seq[MergeAction],
+      output: Seq[Attribute]): WriteDelta = {
 
     val operation = operationTable.operation.asInstanceOf[SupportsDelta]
 
     // resolve all needed attrs (e.g. row ID and any required metadata attrs)
-    val rowAttrs = relation.output
+    val rowAttrs = dataAttrs(relation)
     val rowIdAttrs = resolveRowIdAttrs(relation, operation)
     val metadataAttrs = resolveRequiredMetadataAttrs(relation, operation)
 
@@ -342,7 +377,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     } else {
       None
     }
-    WriteDelta(writeRelation, cond, mergeRowsPlan, relation, projections, groupFilterCond)
+    WriteDelta(writeRelation, cond, mergeRowsPlan, relation, projections, output, groupFilterCond)
   }
 
   private def chooseWriteDeltaJoinType(
@@ -548,6 +583,11 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       case InsertAction(Some(cond), _) => checkMergeIntoCondition("INSERT", cond)
       case _ => // OK
     }
+    actions.foreach {
+      case UpdateAction(_, assignments, _) => checkMergeIntoValues("UPDATE", assignments)
+      case InsertAction(_, assignments) => checkMergeIntoValues("INSERT", assignments)
+      case _ => // OK
+    }
   }
 
   private def checkMergeIntoCondition(condName: String, cond: Expression): Unit = {
@@ -561,6 +601,20 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
     if (cond.exists(_.isInstanceOf[AggregateExpression])) {
       throw QueryCompilationErrors.aggregationNotAllowedInMergeCondition(condName, cond)
+    }
+  }
+
+  private def checkMergeIntoValues(actionName: String, assignments: Seq[Assignment]): Unit = {
+    assignments.foreach { assignment =>
+      val windowAggExprs = assignment.value.collect {
+        case WindowExpression(ae: AggregateExpression, _) => ae
+      }.toSet
+      assignment.value.find {
+        case ae: AggregateExpression => !windowAggExprs.contains(ae)
+        case _ => false
+      }.foreach { aggExpr =>
+        throw QueryCompilationErrors.aggregationNotAllowedInMergeValue(actionName, aggExpr)
+      }
     }
   }
 }

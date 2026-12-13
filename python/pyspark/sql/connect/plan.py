@@ -689,7 +689,6 @@ class WithColumns(LogicalPlan):
         metadata: Optional[Sequence[str]] = None,
     ) -> None:
         assert isinstance(columnNames, list)
-        assert len(columnNames) > 0
         assert all(isinstance(c, str) for c in columnNames)
 
         assert isinstance(columns, list)
@@ -3218,9 +3217,12 @@ class PythonDataSource:
         self._python_ver = python_ver
 
     def to_plan(self, session: "SparkConnectClient") -> proto.PythonDataSource:
+        from pyspark.sql.datasource import _lookup_support
+
         ds = proto.PythonDataSource()
         ds.command = CloudPickleSerializer().dumps(self._data_source)
         ds.python_ver = self._python_ver
+        ds.implements_lookup_reader, ds.implements_reader = _lookup_support(self._data_source)
         return ds
 
 

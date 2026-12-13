@@ -19,7 +19,7 @@ package org.apache.spark.sql.connector
 
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.internal.config
-import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, In, Not}
 import org.apache.spark.sql.catalyst.optimizer.BuildLeft
@@ -33,14 +33,85 @@ import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, Data
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
 
 abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
   with AdaptiveSparkPlanHelper {
 
   import testImplicits._
 
-  protected def deltaMerge: Boolean = false
+  protected def deltaBasedMerge: Boolean = false
+
+  private def checkMergeMetrics(
+      numUpdatedRows: Long,
+      numDeletedRows: Long,
+      numInsertedRows: Long,
+      numCopiedRows: Long,
+      numMatchedUpdatedRows: Long,
+      numMatchedDeletedRows: Long,
+      numNotMatchedBySourceUpdatedRows: Long,
+      numNotMatchedBySourceDeletedRows: Long,
+      mergeExec: Option[MergeRowsExec]): Unit = {
+    val summary = getMergeSummary()
+    val expectedCopiedRows = if (deltaBasedMerge) 0L else numCopiedRows
+    assert(summary.numTargetRowsUpdated === numUpdatedRows)
+    assert(summary.numTargetRowsDeleted === numDeletedRows)
+    assert(summary.numTargetRowsInserted === numInsertedRows)
+    assert(summary.numTargetRowsCopied === expectedCopiedRows)
+    assert(summary.numTargetRowsMatchedUpdated === numMatchedUpdatedRows)
+    assert(summary.numTargetRowsMatchedDeleted === numMatchedDeletedRows)
+    assert(summary.numTargetRowsNotMatchedBySourceUpdated ===
+      numNotMatchedBySourceUpdatedRows)
+    assert(summary.numTargetRowsNotMatchedBySourceDeleted ===
+      numNotMatchedBySourceDeletedRows)
+
+    mergeExec.foreach { exec =>
+      assertMetric(exec, "numTargetRowsUpdated", numUpdatedRows)
+      assertMetric(exec, "numTargetRowsDeleted", numDeletedRows)
+      assertMetric(exec, "numTargetRowsInserted", numInsertedRows)
+      assertMetric(exec, "numTargetRowsCopied", expectedCopiedRows)
+      assertMetric(exec, "numTargetRowsMatchedUpdated", numMatchedUpdatedRows)
+      assertMetric(exec, "numTargetRowsMatchedDeleted", numMatchedDeletedRows)
+      assertMetric(
+        exec, "numTargetRowsNotMatchedBySourceUpdated", numNotMatchedBySourceUpdatedRows)
+      assertMetric(
+        exec, "numTargetRowsNotMatchedBySourceDeleted", numNotMatchedBySourceDeletedRows)
+    }
+  }
+
+  protected def validateMerge(
+      result: DataFrame,
+      numUpdatedRows: Long,
+      numDeletedRows: Long,
+      numInsertedRows: Long,
+      numCopiedRows: Long,
+      numMatchedUpdatedRows: Long = 0,
+      numMatchedDeletedRows: Long = 0,
+      numNotMatchedBySourceUpdatedRows: Long = 0,
+      numNotMatchedBySourceDeletedRows: Long = 0,
+      mergeExec: Option[MergeRowsExec] = None): DataFrame = {
+    assert(result.schema === StructType(Seq(
+      StructField("num_affected_rows", LongType, nullable = false),
+      StructField("num_updated_rows", LongType, nullable = false),
+      StructField("num_deleted_rows", LongType, nullable = false),
+      StructField("num_inserted_rows", LongType, nullable = false))))
+    checkAnswer(result, Row(
+      numUpdatedRows + numDeletedRows + numInsertedRows,
+      numUpdatedRows,
+      numDeletedRows,
+      numInsertedRows))
+    checkMergeMetrics(
+      numUpdatedRows,
+      numDeletedRows,
+      numInsertedRows,
+      numCopiedRows,
+      numMatchedUpdatedRows,
+      numMatchedDeletedRows,
+      numNotMatchedBySourceUpdatedRows,
+      numNotMatchedBySourceDeletedRows,
+      mergeExec)
+    result
+  }
 
   test("self merge with transactional checks") {
     // create table
@@ -473,13 +544,17 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
         (3, 300, "hr"))
       sourceRows.toDF("pk", "salary", "dep").createOrReplaceTempView("source")
 
-      sql(
-        s"""MERGE INTO $tableNameAsString t
+      validateMerge(
+        sql(s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
            |WHEN NOT MATCHED THEN
            | INSERT *
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 0,
+        numDeletedRows = 0,
+        numInsertedRows = 3,
+        numCopiedRows = 0)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
@@ -488,15 +563,6 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           Row(2, 200, "finance"), // insert
           Row(3, 300, "hr"))) // insert
 
-      val mergeSummary = getMergeSummary()
-      assert(mergeSummary.numTargetRowsInserted === 3L)
-      assert(mergeSummary.numTargetRowsCopied === 0L)
-      assert(mergeSummary.numTargetRowsUpdated === 0L)
-      assert(mergeSummary.numTargetRowsDeleted === 0L)
-      assert(mergeSummary.numTargetRowsMatchedUpdated === 0L)
-      assert(mergeSummary.numTargetRowsMatchedDeleted === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceUpdated === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceDeleted === 0L)
     }
   }
 
@@ -510,13 +576,17 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
         (3, 300, "hr"))
       sourceRows.toDF("pk", "salary", "dep").createOrReplaceTempView("source")
 
-      sql(
-        s"""MERGE INTO $tableNameAsString t
+      validateMerge(
+        sql(s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
            |WHEN NOT MATCHED AND s.pk >= 2 THEN
            | INSERT *
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 0,
+        numDeletedRows = 0,
+        numInsertedRows = 2,
+        numCopiedRows = 0)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
@@ -524,15 +594,6 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           Row(2, 200, "finance"), // insert
           Row(3, 300, "hr"))) // insert
 
-      val mergeSummary = getMergeSummary()
-      assert(mergeSummary.numTargetRowsInserted === 2L)
-      assert(mergeSummary.numTargetRowsCopied === 0L)
-      assert(mergeSummary.numTargetRowsUpdated === 0L)
-      assert(mergeSummary.numTargetRowsDeleted === 0L)
-      assert(mergeSummary.numTargetRowsMatchedUpdated === 0L)
-      assert(mergeSummary.numTargetRowsMatchedDeleted === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceUpdated === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceDeleted === 0L)
     }
   }
 
@@ -546,15 +607,19 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
         (3, 300, "hr"))
       sourceRows.toDF("pk", "salary", "dep").createOrReplaceTempView("source")
 
-      sql(
-        s"""MERGE INTO $tableNameAsString t
+      validateMerge(
+        sql(s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
            |WHEN NOT MATCHED AND s.pk >= 2 THEN
            | INSERT *
            |WHEN NOT MATCHED THEN
            | INSERT *
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 0,
+        numDeletedRows = 0,
+        numInsertedRows = 3,
+        numCopiedRows = 0)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
@@ -563,15 +628,6 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           Row(2, 200, "finance"), // insert
           Row(3, 300, "hr"))) // insert
 
-      val mergeSummary = getMergeSummary()
-      assert(mergeSummary.numTargetRowsInserted === 3L)
-      assert(mergeSummary.numTargetRowsCopied === 0L)
-      assert(mergeSummary.numTargetRowsUpdated === 0L)
-      assert(mergeSummary.numTargetRowsDeleted === 0L)
-      assert(mergeSummary.numTargetRowsMatchedUpdated === 0L)
-      assert(mergeSummary.numTargetRowsMatchedDeleted === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceUpdated === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceDeleted === 0L)
     }
   }
 
@@ -585,26 +641,20 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       Seq((1, 100, "hr"), (3, 300, "finance"))
         .toDF("pk", "salary", "dep").createOrReplaceTempView("source")
 
-      sql(
-        s"""MERGE INTO $tableNameAsString t
+      validateMerge(
+        sql(s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON false
            |WHEN MATCHED THEN UPDATE SET t.salary = -1
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 0,
+        numDeletedRows = 0,
+        numInsertedRows = 0,
+        numCopiedRows = 0)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Seq(Row(1, 100, "hr"), Row(2, 200, "hardware")))
-
-      val summary = getMergeSummary()
-      assert(summary.numTargetRowsUpdated === 0L)
-      assert(summary.numTargetRowsDeleted === 0L)
-      assert(summary.numTargetRowsInserted === 0L)
-      assert(summary.numTargetRowsMatchedUpdated === 0L)
-      assert(summary.numTargetRowsMatchedDeleted === 0L)
-      assert(summary.numTargetRowsNotMatchedBySourceUpdated === 0L)
-      assert(summary.numTargetRowsNotMatchedBySourceDeleted === 0L)
-      assert(summary.numTargetRowsCopied === 0L)
     }
   }
 
@@ -618,26 +668,21 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       Seq((99, 999, "finance"))
         .toDF("pk", "salary", "dep").createOrReplaceTempView("source")
 
-      sql(
-        s"""MERGE INTO $tableNameAsString t
+      validateMerge(
+        sql(s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON true
            |WHEN MATCHED THEN UPDATE SET t.salary = -1
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 2,
+        numDeletedRows = 0,
+        numInsertedRows = 0,
+        numCopiedRows = 0,
+        numMatchedUpdatedRows = 2)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Seq(Row(1, -1, "hr"), Row(2, -1, "hardware")))
-
-      val summary = getMergeSummary()
-      assert(summary.numTargetRowsUpdated === 2L)
-      assert(summary.numTargetRowsDeleted === 0L)
-      assert(summary.numTargetRowsInserted === 0L)
-      assert(summary.numTargetRowsMatchedUpdated === 2L)
-      assert(summary.numTargetRowsMatchedDeleted === 0L)
-      assert(summary.numTargetRowsNotMatchedBySourceUpdated === 0L)
-      assert(summary.numTargetRowsNotMatchedBySourceDeleted === 0L)
-      assert(summary.numTargetRowsCopied === 0L)
     }
   }
 
@@ -651,26 +696,20 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       Seq.empty[(Int, Int, String)].toDF("pk", "salary", "dep")
         .createOrReplaceTempView("source")
 
-      sql(
-        s"""MERGE INTO $tableNameAsString t
+      validateMerge(
+        sql(s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
            |WHEN MATCHED THEN UPDATE SET t.salary = -1
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 0,
+        numDeletedRows = 0,
+        numInsertedRows = 0,
+        numCopiedRows = 0)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
         Seq(Row(1, 100, "hr"), Row(2, 200, "hardware")))
-
-      val summary = getMergeSummary()
-      assert(summary.numTargetRowsUpdated === 0L)
-      assert(summary.numTargetRowsDeleted === 0L)
-      assert(summary.numTargetRowsInserted === 0L)
-      assert(summary.numTargetRowsMatchedUpdated === 0L)
-      assert(summary.numTargetRowsMatchedDeleted === 0L)
-      assert(summary.numTargetRowsNotMatchedBySourceUpdated === 0L)
-      assert(summary.numTargetRowsNotMatchedBySourceDeleted === 0L)
-      assert(summary.numTargetRowsCopied === 0L)
     }
   }
 
@@ -799,8 +838,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       val sourceDF = Seq(3, 4, 5, 6).toDF("pk")
       sourceDF.createOrReplaceTempView("source")
 
-      sql(
-        s"""MERGE INTO $tableNameAsString t
+      validateMerge(
+        sql(s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
            |WHEN MATCHED THEN
@@ -809,7 +848,13 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
            | INSERT (pk, salary, dep) VALUES (s.pk, 0, 'new')
            |WHEN NOT MATCHED BY SOURCE THEN
            | DELETE
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 3,
+        numDeletedRows = 2,
+        numInsertedRows = 1,
+        numCopiedRows = 0,
+        numMatchedUpdatedRows = 3,
+        numNotMatchedBySourceDeletedRows = 2)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
@@ -1311,6 +1356,111 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           Row(2, 200, "software"), // unchanged
           Row(3, 300, "hr"), // unchanged
           Row(4, 450, "pending"))) // inserted (400 + 50)
+    }
+  }
+
+  test("merge target is not replaced by a same-named CTE") {
+    withTable(sourceNameAsString) {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }
+          |{ "pk": 2, "salary": 200, "dep": "software" }
+          |""".stripMargin)
+      sql(s"CREATE TABLE $sourceNameAsString (pk INT NOT NULL, salary INT, dep STRING)")
+      sql(s"INSERT INTO $sourceNameAsString VALUES (1, 10, 'hr'), (3, 30, 'hr')")
+      // Make the unqualified table name resolve to the target table.
+      sql(s"USE cat.${namespace.mkString(".")}")
+      val target = ident.name
+
+      // The CTE shadows the target table name only in the MERGE source. The statement must merge
+      // into the table it names, not into the table that the CTE reads.
+      sql(
+        s"""WITH $target AS (TABLE $sourceNameAsString)
+           |MERGE INTO $target t
+           |USING (SELECT pk, salary + 1 AS salary, dep FROM $target) s
+           |ON t.pk = s.pk
+           |WHEN MATCHED THEN UPDATE SET salary = s.salary
+           |WHEN NOT MATCHED THEN INSERT *
+           |""".stripMargin)
+      // The named table is loaded with the write privileges of the statement.
+      assertLastTransactionWriteLoadOptions()
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Seq(Row(1, 11, "hr"), Row(2, 200, "software"), Row(3, 31, "hr")))
+      checkAnswer(
+        sql(s"SELECT * FROM $sourceNameAsString"),
+        Seq(Row(1, 10, "hr"), Row(3, 30, "hr")))
+
+      // A CTE body that is not a bare table reference.
+      sql(
+        s"""WITH $target AS (SELECT * FROM $tableNameAsString WHERE dep = 'hr')
+           |MERGE INTO $target t
+           |USING (SELECT pk FROM $target) s
+           |ON t.pk = s.pk
+           |WHEN MATCHED THEN DELETE
+           |""".stripMargin)
+      assertLastTransactionWriteLoadOptions()
+      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(2, 200, "software") :: Nil)
+    }
+  }
+
+  test("merge target that matches only a CTE is not found") {
+    withTable(sourceNameAsString) {
+      sql(s"CREATE TABLE $sourceNameAsString (pk INT NOT NULL, salary INT, dep STRING)")
+      sql(s"INSERT INTO $sourceNameAsString VALUES (1, 10, 'hr'), (2, 20, 'software')")
+      // Look up the unqualified target in the namespace of the table that the CTE reads.
+      sql(s"USE cat.${namespace.mkString(".")}")
+
+      // No table or view has the name of the CTE, so the target is not found, whatever the CTE
+      // body is. The statement must not merge into the table that the CTE reads.
+      Seq(
+        s"TABLE $sourceNameAsString",
+        s"SELECT * FROM $sourceNameAsString WHERE salary > 10").foreach { cteBody =>
+        val query = s"WITH cte_only AS ($cteBody) " +
+          "MERGE INTO cte_only t USING (SELECT * FROM cte_only) s ON t.pk = s.pk " +
+          "WHEN MATCHED THEN UPDATE SET salary = -1"
+        val start = query.indexOf("MERGE INTO cte_only") + "MERGE INTO ".length
+        checkError(
+          exception = intercept[AnalysisException](sql(query)),
+          condition = "TABLE_OR_VIEW_NOT_FOUND",
+          parameters = Map("relationName" -> "`cte_only`"),
+          context = ExpectedContext(fragment = "cte_only", start = start, stop = start + 7))
+      }
+      checkAnswer(
+        sql(s"SELECT * FROM $sourceNameAsString"),
+        Seq(Row(1, 10, "hr"), Row(2, 20, "software")))
+    }
+  }
+
+  test("merge target is replaced by a same-named CTE with the legacy config") {
+    withTable(sourceNameAsString) {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }
+          |{ "pk": 2, "salary": 200, "dep": "software" }
+          |""".stripMargin)
+      sql(s"CREATE TABLE $sourceNameAsString (pk INT NOT NULL, salary INT, dep STRING)")
+      sql(s"INSERT INTO $sourceNameAsString VALUES (1, 10, 'hr'), (3, 30, 'hr')")
+      // Make the unqualified table name resolve to the target table.
+      sql(s"USE cat.${namespace.mkString(".")}")
+      val target = ident.name
+
+      // With the legacy config, the statement merges into the table that the CTE reads, not into
+      // the table it names.
+      withSQLConf(SQLConf.LEGACY_CTE_SUBSTITUTE_DML_TARGET.key -> "true") {
+        sql(
+          s"""WITH $target AS (TABLE $sourceNameAsString)
+             |MERGE INTO $target t
+             |USING (SELECT pk, salary + 1 AS salary, dep FROM $target) s
+             |ON t.pk = s.pk
+             |WHEN MATCHED THEN UPDATE SET salary = s.salary
+             |WHEN NOT MATCHED THEN INSERT *
+             |""".stripMargin)
+      }
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Seq(Row(1, 100, "hr"), Row(2, 200, "software")))
+      checkAnswer(
+        sql(s"SELECT * FROM $sourceNameAsString"),
+        Seq(Row(1, 11, "hr"), Row(3, 31, "hr")))
     }
   }
 
@@ -1859,6 +2009,141 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
+  test("SPARK-62113: merge with one NOT MATCHED clause and a NULL condition") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+      Seq((1, 101, "support"), (3, 301, "support"))
+        .toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+
+      sql(
+        s"""MERGE INTO $tableNameAsString t
+           |USING source s
+           |ON t.pk = s.pk
+           |WHEN NOT MATCHED AND NULL THEN
+           | INSERT *
+           |""".stripMargin)
+
+      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100, "hr")) // unchanged
+    }
+  }
+
+  test("SPARK-62741: merge with one NOT MATCHED clause and aggregate values") {
+    withTempView("source") {
+      createAndInitTable("pk INT, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+      Seq((1, 101, "support")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s
+               |ON t.pk = s.pk
+               |WHEN NOT MATCHED THEN
+               | INSERT (pk, salary, dep) VALUES (max(s.pk), max(s.salary), 'agg')
+               |""".stripMargin)
+        },
+        condition = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+        parameters = Map("actionName" -> "INSERT", "aggExpr" -> "\"max(pk)\""))
+    }
+  }
+
+  test("SPARK-62741: merge with one NOT MATCHED clause and window aggregate values") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+      Seq((1, 101, "support"), (3, 301, "support"), (4, 401, "support"))
+        .toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+
+      sql(
+        s"""MERGE INTO $tableNameAsString t
+           |USING source s
+           |ON t.pk = s.pk
+           |WHEN NOT MATCHED THEN
+           | INSERT (pk, salary, dep) VALUES (s.pk, sum(s.salary) OVER (), 'win')
+           |""".stripMargin)
+
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Seq(
+          Row(1, 100, "hr"), // unchanged
+          Row(3, 702, "win"), // new
+          Row(4, 702, "win"))) // new
+    }
+  }
+
+  test("SPARK-62741: merge with aggregate UPDATE values") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+      Seq((1, 101, "support")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s
+               |ON t.pk = s.pk
+               |WHEN MATCHED THEN
+               | UPDATE SET salary = max(s.salary)
+               |""".stripMargin)
+        },
+        condition = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+        parameters = Map("actionName" -> "UPDATE", "aggExpr" -> "\"max(salary)\""))
+    }
+  }
+
+  test("SPARK-62741: merge with two NOT MATCHED clauses and aggregate values") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+      Seq((1, 101, "support")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s
+               |ON t.pk = s.pk
+               |WHEN NOT MATCHED AND s.pk < 10 THEN
+               | INSERT (pk, salary, dep) VALUES (s.pk, max(s.salary), 'agg')
+               |WHEN NOT MATCHED THEN
+               | INSERT (pk, salary, dep) VALUES (s.pk, s.salary, s.dep)
+               |""".stripMargin)
+        },
+        condition = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+        parameters = Map("actionName" -> "INSERT", "aggExpr" -> "\"max(salary)\""))
+    }
+  }
+
+  test("SPARK-62741: merge with aggregate NOT MATCHED BY SOURCE UPDATE values") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+      Seq((1, 101, "support")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s
+               |ON t.pk = s.pk
+               |WHEN NOT MATCHED BY SOURCE THEN
+               | UPDATE SET salary = max(t.salary)
+               |""".stripMargin)
+        },
+        condition = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+        parameters = Map("actionName" -> "UPDATE", "aggExpr" -> "\"max(salary)\""))
+    }
+  }
+
   test("merge with multiple matching clauses") {
     withTempView("source") {
       createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
@@ -1890,6 +2175,65 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
         Seq(
           Row(1, 105, "hr"), // updated (matched)
           Row(2, 199, "software"))) // updated (not matched by source)
+    }
+  }
+
+  test("SPARK-61920: merge evaluates BETWEEN only for rows that reach its clause") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }
+          |{ "pk": 2, "salary": 200, "dep": "software" }
+          |{ "pk": 3, "salary": 300, "dep": "hr" }
+          |""".stripMargin)
+
+      Seq((1, 0), (2, 20)).toDF("pk", "x").createOrReplaceTempView("source")
+
+      // the row with x = 0 is deleted by the first clause, so it never reaches the division
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        sql(
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s
+             |ON t.pk = s.pk
+             |WHEN MATCHED AND s.x = 0 THEN
+             | DELETE
+             |WHEN MATCHED AND (100 DIV s.x) BETWEEN 1 AND 10 THEN
+             | UPDATE SET salary = s.x
+             |""".stripMargin)
+      }
+
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Seq(
+          Row(2, 20, "software"), // update
+          Row(3, 300, "hr"))) // unchanged
+    }
+  }
+
+  test("SPARK-61920: merge evaluates NULLIF only for rows that select its clause") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }
+          |{ "pk": 2, "salary": 200, "dep": "software" }
+          |""".stripMargin)
+
+      Seq((1, 0), (2, 20)).toDF("pk", "x").createOrReplaceTempView("source")
+
+      // the row with x = 0 does not select the clause, so its assignment is never evaluated
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        sql(
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s
+             |ON t.pk = s.pk
+             |WHEN MATCHED AND s.x > 0 THEN
+             | UPDATE SET salary = nullif(100 DIV s.x, 0)
+             |""".stripMargin)
+      }
+
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Seq(
+          Row(1, 100, "hr"), // unchanged
+          Row(2, 5, "software"))) // update
     }
   }
 
@@ -2173,6 +2517,67 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
+  test("SPARK-61462: delete-only merge comparing CHAR columns stored with and without padding") {
+    createTable("pk INT NOT NULL, c CHAR(3), dep STRING")
+    sql(s"CREATE TABLE $sourceNameAsString (c CHAR(3), dep STRING)")
+
+    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+      append("pk INT NOT NULL, c STRING, dep STRING",
+        """{ "pk": 1, "c": "a", "dep": "hr" }
+          |{ "pk": 3, "c": "x", "dep": "hr" }
+          |""".stripMargin)
+      sql(s"INSERT INTO $sourceNameAsString VALUES ('b', 'software')")
+    }
+    append("pk INT NOT NULL, c STRING, dep STRING",
+      """{ "pk": 2, "c": "b", "dep": "software" }
+        |{ "pk": 4, "c": "y", "dep": "finance" }
+        |""".stripMargin)
+    sql(s"INSERT INTO $sourceNameAsString VALUES ('a', 'hr')")
+
+    sql(
+      s"""MERGE INTO $tableNameAsString t
+         |USING $sourceNameAsString s
+         |ON t.c = s.c AND t.dep = s.dep
+         |WHEN MATCHED THEN
+         | DELETE
+         |""".stripMargin)
+
+    checkAnswer(
+      sql(s"SELECT * FROM $tableNameAsString"),
+      Row(3, "x  ", "hr") :: Row(4, "y  ", "finance") :: Nil)
+  }
+
+  Seq("true", "false").foreach { groupFilterEnabled =>
+    test("SPARK-61462: delete-only merge with a condition on a CHAR column stored without " +
+      s"padding (group filter enabled: $groupFilterEnabled)") {
+      withSQLConf(
+          SQLConf.RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED.key -> groupFilterEnabled) {
+        withTempView("source") {
+          createTable("pk INT NOT NULL, id INT, dep CHAR(8)")
+          withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+            append("pk INT NOT NULL, id INT, dep STRING",
+              """{ "pk": 1, "id": 1, "dep": "hr" }
+                |{ "pk": 2, "id": 2, "dep": "it" }
+                |{ "pk": 3, "id": 3, "dep": "software" }
+                |""".stripMargin)
+          }
+
+          Seq(1, 2, 3).toDF("pk").createOrReplaceTempView("source")
+
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s
+               |ON t.pk = s.pk AND t.dep IN ('hr', 'it')
+               |WHEN MATCHED THEN
+               | DELETE
+               |""".stripMargin)
+
+          checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(3, 3, "software") :: Nil)
+        }
+      }
+    }
+  }
+
   test("SPARK-60708: merge into char/varchar table with metadata columns") {
     withTempView("source") {
       createTable("pk INT NOT NULL, id INT, dep STRING, name VARCHAR(10)")
@@ -2237,6 +2642,92 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
+  test("SPARK-61479: merge with CHAR columns stored without padding") {
+    createTable("pk INT NOT NULL, c CHAR(3), id INT, v STRING, dep STRING")
+    sql(s"CREATE TABLE $sourceNameAsString (pk INT NOT NULL, c CHAR(3))")
+    sql(s"INSERT INTO $sourceNameAsString VALUES (1, 'a'), (2, 'q'), (3, 'x')")
+    // read-side padding also covers values that are not padded in the storage, so the rows to
+    // update must be found by comparing the padded values of the target
+    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+      append("pk INT NOT NULL, c STRING, id INT, v STRING, dep STRING",
+        """{ "pk": 1, "c": "a", "id": 1, "dep": "hr" }
+          |{ "pk": 2, "c": "b", "id": 2, "dep": "software" }
+          |{ "pk": 3, "c": "x", "id": 3, "dep": "hr" }
+          |{ "pk": 4, "c": "y", "id": 4, "dep": "finance" }
+          |""".stripMargin)
+    }
+
+    sql(
+      s"""MERGE INTO $tableNameAsString t
+         |USING $sourceNameAsString s
+         |ON t.pk = s.pk AND t.c IN ('a', 'b', 'c')
+         |WHEN MATCHED THEN
+         | UPDATE SET id = -1
+         |""".stripMargin)
+
+    checkAnswer(
+      sql(s"SELECT pk, id FROM $tableNameAsString"),
+      Row(1, -1) :: Row(2, -1) :: Row(3, 3) :: Row(4, 4) :: Nil)
+
+    sql(
+      s"""MERGE INTO $tableNameAsString t
+         |USING $sourceNameAsString s
+         |ON t.c = s.c
+         |WHEN MATCHED THEN
+         | UPDATE SET id = -2
+         |""".stripMargin)
+
+    checkAnswer(
+      sql(s"SELECT pk, id FROM $tableNameAsString"),
+      Row(1, -2) :: Row(2, -1) :: Row(3, -2) :: Row(4, 4) :: Nil)
+
+    sql(
+      s"""MERGE INTO $tableNameAsString t
+         |USING $sourceNameAsString s
+         |ON t.pk = s.pk
+         |WHEN MATCHED AND t.c = 'x' THEN
+         | UPDATE SET v = t.c
+         |WHEN NOT MATCHED BY SOURCE AND t.c = 'y' THEN
+         | UPDATE SET v = t.c
+         |""".stripMargin)
+
+    checkAnswer(
+      sql(s"SELECT pk, v FROM $tableNameAsString"),
+      Row(1, null) :: Row(2, null) :: Row(3, "x  ") :: Row(4, "y  ") :: Nil)
+
+    // only the conditions and the assigned values read the padded values
+    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+      checkAnswer(
+        sql(s"SELECT c FROM $tableNameAsString"),
+        Row("a") :: Row("b") :: Row("x") :: Row("y") :: Nil)
+    }
+  }
+
+  test("SPARK-61479: insert-only merge with CHAR columns stored without padding") {
+    withTempView("source") {
+      createTable("pk INT NOT NULL, c CHAR(3), dep STRING")
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        append("pk INT NOT NULL, c STRING, dep STRING",
+          """{ "pk": 1, "c": "a", "dep": "hr" }
+            |""".stripMargin)
+      }
+
+      Seq((1, "a  "), (2, "b  ")).toDF("pk", "c").createOrReplaceTempView("source")
+
+      sql(
+        s"""MERGE INTO $tableNameAsString t
+           |USING source s
+           |ON t.c = s.c
+           |WHEN NOT MATCHED THEN
+           | INSERT (pk, c, dep) VALUES (s.pk, s.c, 'new')
+           |""".stripMargin)
+
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Row(1, "a  ", "hr") :: Row(2, "b  ", "new") :: Nil)
+    }
+  }
+
   test("SPARK-60667: insert-only merge with type coercion handles metadata columns correctly") {
     withTempView("source") {
       createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
@@ -2275,6 +2766,60 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           Row(2, 0, "new"), // insert (not matched in hr)
           Row(3, 0, "new"), // insert (not matched by salary)
           Row(4, 0, "new"))) // insert
+    }
+  }
+
+  test("SPARK-61935: merge checks NOT NULL for a Scala UDF with a primitive input") {
+    withTempView("source") {
+      withUserDefinedFunction("plus1" -> true) {
+        // the UDF is not nullable, but it returns NULL for NULL input as its input is primitive
+        spark.udf.register("plus1", (x: Int) => x + 1)
+        createAndInitTable("pk INT NOT NULL, salary INT NOT NULL, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }
+            |{ "pk": 2, "salary": 200, "dep": "software" }
+            |""".stripMargin)
+
+        Seq((1, None), (2, Some(201)), (3, Some(301))).toDF("pk", "salary")
+          .createOrReplaceTempView("source")
+
+        // the only inserted row has a non-NULL input
+        sql(
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s
+             |ON t.pk = s.pk
+             |WHEN NOT MATCHED THEN
+             | INSERT (pk, salary, dep) VALUES (s.pk, plus1(s.salary), 'new')
+             |""".stripMargin)
+
+        checkAnswer(
+          sql(s"SELECT * FROM $tableNameAsString"),
+          Row(1, 100, "hr") :: Row(2, 200, "software") :: Row(3, 302, "new") :: Nil)
+
+        val e = intercept[SparkRuntimeException] {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s
+               |ON t.pk = s.pk
+               |WHEN MATCHED THEN
+               | UPDATE SET salary = plus1(s.salary)
+               |""".stripMargin)
+        }
+        assert(e.getCondition == "NOT_NULL_ASSERT_VIOLATION")
+
+        // with ANSI off, the implicit cast of a malformed string to the primitive input is NULL
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          val e2 = intercept[SparkRuntimeException] {
+            sql(
+              s"""MERGE INTO $tableNameAsString t
+                 |USING source s
+                 |ON t.pk = s.pk
+                 |WHEN MATCHED THEN
+                 | UPDATE SET salary = plus1('x')
+                 |""".stripMargin)
+          }
+          assert(e2.getCondition == "NOT_NULL_ASSERT_VIOLATION")
+        }
+      }
     }
   }
 
@@ -2320,6 +2865,50 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
              |""".stripMargin)
       }
       assert(e3.getCondition == "NOT_NULL_ASSERT_VIOLATION")
+    }
+  }
+
+  test("SPARK-61934: merge writes NULL for a Scala UDF with a primitive input on NULL") {
+    withTempView("source") {
+      withUserDefinedFunction("plus1" -> true) {
+        // the UDF is not nullable, but it returns NULL for NULL input as its input is primitive
+        spark.udf.register("plus1", (x: Int) => x + 1)
+        createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }
+            |{ "pk": 2, "salary": 200, "dep": "software" }
+            |""".stripMargin)
+
+        Seq((1, None), (2, Some(201)), (3, None)).toDF("pk", "salary")
+          .createOrReplaceTempView("source")
+
+        // delta-based tables write only the rows that the MATCHED UPDATE produces
+        sql(
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s
+             |ON t.pk = s.pk
+             |WHEN MATCHED THEN
+             | UPDATE SET salary = plus1(s.salary)
+             |""".stripMargin)
+
+        checkAnswer(
+          sql(s"SELECT * FROM $tableNameAsString"),
+          Row(1, null, "hr") :: Row(2, 202, "software") :: Nil)
+
+        // multiple NOT MATCHED clauses are rewritten into an append of merged rows
+        sql(
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s
+             |ON t.pk = s.pk
+             |WHEN NOT MATCHED AND s.salary < 0 THEN
+             | INSERT (pk, salary, dep) VALUES (s.pk, 0, 'invalid')
+             |WHEN NOT MATCHED THEN
+             | INSERT (pk, salary, dep) VALUES (s.pk, plus1(s.salary), 'new')
+             |""".stripMargin)
+
+        checkAnswer(
+          sql(s"SELECT * FROM $tableNameAsString"),
+          Row(1, null, "hr") :: Row(2, 202, "software") :: Row(3, null, "new") :: Nil)
+      }
     }
   }
 
@@ -2627,7 +3216,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       val sourceDF = Seq(1, 2, 10).toDF("pk")
       sourceDF.createOrReplaceTempView("source")
 
-      val mergeExec = findMergeExec {
+      val (mergeExec, result) = findMergeExec {
         s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
@@ -2635,15 +3224,14 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
            | UPDATE SET salary = 1000
            |""".stripMargin
       }
-
-      assertMetric(mergeExec, "numTargetRowsCopied", if (deltaMerge) 0 else 2)
-      assertMetric(mergeExec, "numTargetRowsInserted", 0)
-      assertMetric(mergeExec, "numTargetRowsUpdated", 1)
-      assertMetric(mergeExec, "numTargetRowsDeleted", 0)
-      assertMetric(mergeExec, "numTargetRowsMatchedUpdated", 1)
-      assertMetric(mergeExec, "numTargetRowsMatchedDeleted", 0)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceUpdated", 0)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceDeleted", 0)
+      validateMerge(
+        result,
+        numUpdatedRows = 1,
+        numDeletedRows = 0,
+        numInsertedRows = 0,
+        numCopiedRows = 2,
+        numMatchedUpdatedRows = 1,
+        mergeExec = Some(mergeExec))
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
@@ -2651,16 +3239,6 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           Row(1, 1000, "hr"), // updated
           Row(2, 200, "software"),
           Row(3, 300, "hr")))
-
-      val mergeSummary = getMergeSummary()
-      assert(mergeSummary.numTargetRowsCopied === (if (deltaMerge) 0L else 2L))
-      assert(mergeSummary.numTargetRowsInserted === 0L)
-      assert(mergeSummary.numTargetRowsUpdated === 1L)
-      assert(mergeSummary.numTargetRowsDeleted === 0L)
-      assert(mergeSummary.numTargetRowsMatchedUpdated === 1L)
-      assert(mergeSummary.numTargetRowsMatchedDeleted === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceUpdated === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceDeleted === 0L)
     }
   }
 
@@ -2679,7 +3257,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       ).toDF("pk", "salary", "dep")
       sourceDF.createOrReplaceTempView("source")
 
-      val mergeExec = findMergeExec {
+      val (mergeExec, result) = findMergeExec {
         s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
@@ -2689,15 +3267,13 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
            | INSERT *
            |""".stripMargin
       }
-
-      assertMetric(mergeExec, "numTargetRowsCopied", 0)
-      assertMetric(mergeExec, "numTargetRowsInserted", 1)
-      assertMetric(mergeExec, "numTargetRowsUpdated", 0)
-      assertMetric(mergeExec, "numTargetRowsDeleted", 0)
-      assertMetric(mergeExec, "numTargetRowsMatchedUpdated", 0)
-      assertMetric(mergeExec, "numTargetRowsMatchedDeleted", 0)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceUpdated", 0)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceDeleted", 0)
+      validateMerge(
+        result,
+        numUpdatedRows = 0,
+        numDeletedRows = 0,
+        numInsertedRows = 1,
+        numCopiedRows = 0,
+        mergeExec = Some(mergeExec))
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
@@ -2707,15 +3283,6 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           Row(3, 300, "hr"),
           Row(5, 400, "executive"))) // inserted
 
-      val mergeSummary = getMergeSummary()
-      assert(mergeSummary.numTargetRowsCopied === 0L)
-      assert(mergeSummary.numTargetRowsInserted === 1L)
-      assert(mergeSummary.numTargetRowsUpdated === 0L)
-      assert(mergeSummary.numTargetRowsDeleted === 0L)
-      assert(mergeSummary.numTargetRowsMatchedUpdated === 0L)
-      assert(mergeSummary.numTargetRowsMatchedDeleted === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceUpdated === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceDeleted === 0L)
     }
   }
 
@@ -2732,7 +3299,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       val sourceDF = Seq(1, 2, 10).toDF("pk")
       sourceDF.createOrReplaceTempView("source")
 
-      val mergeExec = findMergeExec {
+      val (mergeExec, result) = findMergeExec {
         s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
@@ -2742,15 +3309,15 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
            | UPDATE SET salary = -1
            |""".stripMargin
       }
-
-      assertMetric(mergeExec, "numTargetRowsCopied", if (deltaMerge) 0 else 3)
-      assertMetric(mergeExec, "numTargetRowsInserted", 0)
-      assertMetric(mergeExec, "numTargetRowsUpdated", 2)
-      assertMetric(mergeExec, "numTargetRowsDeleted", 0)
-      assertMetric(mergeExec, "numTargetRowsMatchedUpdated", 1)
-      assertMetric(mergeExec, "numTargetRowsMatchedDeleted", 0)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceUpdated", 1)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceDeleted", 0)
+      validateMerge(
+        result,
+        numUpdatedRows = 2,
+        numDeletedRows = 0,
+        numInsertedRows = 0,
+        numCopiedRows = 3,
+        numMatchedUpdatedRows = 1,
+        numNotMatchedBySourceUpdatedRows = 1,
+        mergeExec = Some(mergeExec))
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
@@ -2761,15 +3328,6 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           Row(4, 400, "marketing"),
           Row(5, -1, "executive"))) // updated
 
-      val mergeSummary = getMergeSummary()
-      assert(mergeSummary.numTargetRowsCopied === (if (deltaMerge) 0L else 3L))
-      assert(mergeSummary.numTargetRowsInserted === 0L)
-      assert(mergeSummary.numTargetRowsUpdated === 2L)
-      assert(mergeSummary.numTargetRowsDeleted === 0L)
-      assert(mergeSummary.numTargetRowsMatchedUpdated === 1L)
-      assert(mergeSummary.numTargetRowsMatchedDeleted === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceUpdated === 1L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceDeleted === 0L)
     }
   }
 
@@ -2786,7 +3344,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       val sourceDF = Seq(1, 2, 10).toDF("pk")
       sourceDF.createOrReplaceTempView("source")
 
-      val mergeExec = findMergeExec {
+      val (mergeExec, result) = findMergeExec {
         s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
@@ -2796,16 +3354,15 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
            | DELETE
            |""".stripMargin
       }
-
-
-      assertMetric(mergeExec, "numTargetRowsCopied", if (deltaMerge) 0 else 3)
-      assertMetric(mergeExec, "numTargetRowsInserted", 0)
-      assertMetric(mergeExec, "numTargetRowsUpdated", 0)
-      assertMetric(mergeExec, "numTargetRowsDeleted", 2)
-      assertMetric(mergeExec, "numTargetRowsMatchedUpdated", 0)
-      assertMetric(mergeExec, "numTargetRowsMatchedDeleted", 1)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceUpdated", 0)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceDeleted", 1)
+      validateMerge(
+        result,
+        numUpdatedRows = 0,
+        numDeletedRows = 2,
+        numInsertedRows = 0,
+        numCopiedRows = 3,
+        numMatchedDeletedRows = 1,
+        numNotMatchedBySourceDeletedRows = 1,
+        mergeExec = Some(mergeExec))
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
@@ -2816,16 +3373,6 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           Row(4, 400, "marketing"))
           // Row(5, 500, "executive") deleted
       )
-
-      val mergeSummary = getMergeSummary()
-      assert(mergeSummary.numTargetRowsCopied === (if (deltaMerge) 0L else 3L))
-      assert(mergeSummary.numTargetRowsInserted === 0L)
-      assert(mergeSummary.numTargetRowsUpdated === 0L)
-      assert(mergeSummary.numTargetRowsDeleted === 2L)
-      assert(mergeSummary.numTargetRowsMatchedUpdated === 0L)
-      assert(mergeSummary.numTargetRowsMatchedDeleted === 1L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceUpdated === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceDeleted === 1L)
     }
   }
 
@@ -2842,7 +3389,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       val sourceDF = Seq(1, 2, 6, 10).toDF("pk")
       sourceDF.createOrReplaceTempView("source")
 
-      val mergeExec = findMergeExec {
+      val (mergeExec, result) = findMergeExec {
         s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
@@ -2854,15 +3401,15 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
            | UPDATE SET salary = -1
            |""".stripMargin
       }
-
-      assertMetric(mergeExec, "numTargetRowsCopied", if (deltaMerge) 0 else 3)
-      assertMetric(mergeExec, "numTargetRowsInserted", 1)
-      assertMetric(mergeExec, "numTargetRowsUpdated", 2)
-      assertMetric(mergeExec, "numTargetRowsDeleted", 0)
-      assertMetric(mergeExec, "numTargetRowsMatchedUpdated", 1)
-      assertMetric(mergeExec, "numTargetRowsMatchedDeleted", 0)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceUpdated", 1)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceDeleted", 0)
+      validateMerge(
+        result,
+        numUpdatedRows = 2,
+        numDeletedRows = 0,
+        numInsertedRows = 1,
+        numCopiedRows = 3,
+        numMatchedUpdatedRows = 1,
+        numNotMatchedBySourceUpdatedRows = 1,
+        mergeExec = Some(mergeExec))
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
@@ -2874,15 +3421,6 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           Row(5, -1, "executive"), // updated
           Row(6, -1, "dummy"))) // inserted
 
-      val mergeSummary = getMergeSummary()
-      assert(mergeSummary.numTargetRowsCopied === (if (deltaMerge) 0L else 3L))
-      assert(mergeSummary.numTargetRowsInserted === 1L)
-      assert(mergeSummary.numTargetRowsUpdated === 2L)
-      assert(mergeSummary.numTargetRowsDeleted === 0L)
-      assert(mergeSummary.numTargetRowsMatchedUpdated === 1L)
-      assert(mergeSummary.numTargetRowsMatchedDeleted === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceUpdated === 1L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceDeleted === 0L)
     }
   }
 
@@ -2899,7 +3437,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       val sourceDF = Seq(1, 2, 6, 10).toDF("pk")
       sourceDF.createOrReplaceTempView("source")
 
-      val mergeExec = findMergeExec {
+      val (mergeExec, result) = findMergeExec {
         s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
@@ -2911,15 +3449,15 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
            | DELETE
            |""".stripMargin
       }
-
-      assertMetric(mergeExec, "numTargetRowsCopied", if (deltaMerge) 0 else 3)
-      assertMetric(mergeExec, "numTargetRowsInserted", 1)
-      assertMetric(mergeExec, "numTargetRowsUpdated", 0)
-      assertMetric(mergeExec, "numTargetRowsDeleted", 2)
-      assertMetric(mergeExec, "numTargetRowsMatchedUpdated", 0)
-      assertMetric(mergeExec, "numTargetRowsMatchedDeleted", 1)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceUpdated", 0)
-      assertMetric(mergeExec, "numTargetRowsNotMatchedBySourceDeleted", 1)
+      validateMerge(
+        result,
+        numUpdatedRows = 0,
+        numDeletedRows = 2,
+        numInsertedRows = 1,
+        numCopiedRows = 3,
+        numMatchedDeletedRows = 1,
+        numNotMatchedBySourceDeletedRows = 1,
+        mergeExec = Some(mergeExec))
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),
@@ -2931,15 +3469,6 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           // Row(5, 500, "executive") deleted
           Row(6, -1, "dummy"))) // inserted
 
-      val mergeSummary = getMergeSummary()
-      assert(mergeSummary.numTargetRowsCopied === (if (deltaMerge) 0L else 3L))
-      assert(mergeSummary.numTargetRowsInserted === 1L)
-      assert(mergeSummary.numTargetRowsUpdated === 0L)
-      assert(mergeSummary.numTargetRowsDeleted === 2L)
-      assert(mergeSummary.numTargetRowsMatchedUpdated === 0L)
-      assert(mergeSummary.numTargetRowsMatchedDeleted === 1L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceUpdated === 0L)
-      assert(mergeSummary.numTargetRowsNotMatchedBySourceDeleted === 1L)
     }
   }
 
@@ -2958,8 +3487,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           val sourceDF = Seq(1, 2, 6, 10).toDF("pk")
           sourceDF.createOrReplaceTempView("source")
 
-          sql(
-            s"""MERGE INTO $tableNameAsString t
+          validateMerge(
+            sql(s"""MERGE INTO $tableNameAsString t
                |USING source s
                |ON t.pk = s.pk
                |WHEN MATCHED AND salary < 200 THEN
@@ -2968,18 +3497,13 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
                | INSERT (pk, salary, dep) VALUES (s.pk, -1, "dummy")
                |WHEN NOT MATCHED BY SOURCE AND salary > 400 THEN
                | DELETE
-               |""".stripMargin
-          )
-
-          val mergeMetrics = getMergeSummary()
-          assert(mergeMetrics.numTargetRowsCopied === (if (deltaMerge) 0L else 3L))
-          assert(mergeMetrics.numTargetRowsInserted === 1L)
-          assert(mergeMetrics.numTargetRowsUpdated === 0L)
-          assert(mergeMetrics.numTargetRowsDeleted === 2L)
-          assert(mergeMetrics.numTargetRowsMatchedUpdated === 0L)
-          assert(mergeMetrics.numTargetRowsMatchedDeleted === 1L)
-          assert(mergeMetrics.numTargetRowsNotMatchedBySourceUpdated === 0L)
-          assert(mergeMetrics.numTargetRowsNotMatchedBySourceDeleted === 1L)
+               |""".stripMargin),
+            numUpdatedRows = 0,
+            numDeletedRows = 2,
+            numInsertedRows = 1,
+            numCopiedRows = 3,
+            numMatchedDeletedRows = 1,
+            numNotMatchedBySourceDeletedRows = 1)
 
           sql(s"DROP TABLE $tableNameAsString")
         }
@@ -3006,7 +3530,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
         val sourceDF = Seq(1, 2, 10).toDF("pk")
         sourceDF.createOrReplaceTempView("source")
 
-        val mergeExec = withSparkContextConf(
+        val (mergeExec, result) = withSparkContextConf(
             config.Tests.INJECT_SHUFFLE_FETCH_FAILURES.key -> "true") {
           findMergeExec {
             s"""MERGE INTO $tableNameAsString t
@@ -3019,16 +3543,13 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
                |""".stripMargin
           }
         }
-
-        val mergeSummary = getMergeSummary()
-        assert(mergeSummary.numTargetRowsUpdated === 2L)
-        assert(mergeSummary.numTargetRowsMatchedUpdated === 2L)
-        assert(mergeSummary.numTargetRowsInserted === 1L)
-        assert(mergeSummary.numTargetRowsCopied === (if (deltaMerge) 0L else 1L))
-        assert(mergeSummary.numTargetRowsDeleted === 0L)
-        assert(mergeSummary.numTargetRowsMatchedDeleted === 0L)
-        assert(mergeSummary.numTargetRowsNotMatchedBySourceUpdated === 0L)
-        assert(mergeSummary.numTargetRowsNotMatchedBySourceDeleted === 0L)
+        validateMerge(
+          result,
+          numUpdatedRows = 2,
+          numDeletedRows = 0,
+          numInsertedRows = 1,
+          numCopiedRows = 1,
+          numMatchedUpdatedRows = 2)
 
         // For metadata variants, MergeRowsExec lives in a non-leaf shuffle map stage that the
         // fetch-failure injection forces to re-run, so the raw per-MergeRowsExec accumulator
@@ -3092,17 +3613,19 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
-  private def findMergeExec(query: String): MergeRowsExec = {
+  private def findMergeExec(query: String): (MergeRowsExec, DataFrame) = {
+    var result: DataFrame = null
     val plan = executeAndKeepPlan {
-      sql(query)
+      result = sql(query)
     }
-    collectFirst(plan) {
+    val mergeExec = collectFirst(plan) {
       case m: MergeRowsExec => m
     } match {
       case Some(m) => m
       case None =>
         fail("MergeRowsExec not found in the plan")
     }
+    (mergeExec, result)
   }
 
   private def getMergeSummary(): MergeSummary = {

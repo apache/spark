@@ -176,6 +176,24 @@ private[spark] class TaskSetManager(
     successful(taskInfos(tid).index)
   }
 
+  /**
+   * The number of this task set's running task attempts that are on one of the given executors
+   * and whose task has not yet succeeded. With speculation off, a task has at most one running
+   * attempt, so this is the number of such tasks. A running copy of a task that another attempt
+   * has already completed is not counted: that task is no longer part of
+   * `numTasks - tasksSuccessful`.
+   */
+  private[scheduler] def unfinishedTasksRunningOn(executors: Set[String]): Int = {
+    if (executors.isEmpty) {
+      0
+    } else {
+      runningTasksSet.count { tid =>
+        val info = taskInfos(tid)
+        executors.contains(info.executorId) && !successful(info.index)
+      }
+    }
+  }
+
   // True once no more tasks should be launched for this task set manager. TaskSetManagers enter
   // the zombie state once at least one attempt of each task has completed successfully, or if the
   // task set is aborted (for example, because it was killed).  TaskSetManagers remain in the zombie
@@ -561,6 +579,15 @@ private[spark] class TaskSetManager(
     } catch {
       // If the task cannot be serialized, then there's no point to re-attempt the task,
       // as it will always fail. So just abort the whole task-set.
+      case e: OutOfMemoryError if Utils.isJavaArraySizeLimitExceeded(e) =>
+        // The task is larger than a Java array can hold. This is not heap exhaustion, so it is
+        // reported with a user-facing error that does not keep the OutOfMemoryError as cause.
+        val failure = JavaArraySizeLimitExceeded.forTask(e, task.stageId, task.partitionId)
+        logError(log"Failed to serialize task ${MDC(TASK_ID, taskId)} (stage " +
+          log"${MDC(STAGE_ID, task.stageId)}, partition ${MDC(PARTITION_ID, task.partitionId)}) " +
+          log"because it exceeded Java's maximum array size: ${MDC(ERROR, failure.jvmMessage)}")
+        abort(failure.getMessage, Some(failure))
+        throw SparkCoreErrors.failToSerializeTaskError(failure)
       case NonFatal(e) =>
         val msg = log"Failed to serialize task ${MDC(TASK_ID, taskId)}, not attempting to retry it."
         logError(msg, e)
@@ -966,8 +993,9 @@ private[spark] class TaskSetManager(
     val partitionId = tasks(index).partitionId
     // Mark its mapIndex (== partitionId, NOT MapStatus.mapId) as stale so reducers can detect
     // the stale data in merged block chunks via chunkBitmaps and fallback if needed.
-    logInfo(s"[StalePush] Late/killed attempt tid=$tid for partition=$partitionId " +
-      s"(index=$index), attemptMapId=${mapStatus.mapId}. Marked as stale push.")
+    logInfo(log"[StalePush] Late/killed attempt tid=${MDC(TASK_ID, tid)} for " +
+      log"partition=${MDC(PARTITION_ID, partitionId)} (index=${MDC(INDEX, index)}), " +
+      log"attemptMapId=${MDC(MAP_ID, mapStatus.mapId)}. Marked as stale push.")
     sched.mapOutputTracker.markStalePushedPartition(sid, partitionId)
   }
 
@@ -1223,8 +1251,11 @@ private[spark] class TaskSetManager(
     // pipelined set and aborts the whole group. Note isZombie already skips a fully-complete
     // producer's set; this guard also covers a PARTIALLY-complete producer losing an executor on
     // decommission.
+
+    // Per-shuffle reliability, resolved at registration (handle value, else the global flag).
+    val reliablyStored = taskSet.shuffleId.exists(sched.mapOutputTracker.isReliablyStored)
     val maybeShuffleMapOutputLoss = isShuffleMapTasks && !taskSet.isPipelined &&
-      !sched.sc.shuffleDriverComponents.supportsReliableStorage() &&
+      !reliablyStored &&
       (reason.isInstanceOf[ExecutorDecommission] || !env.blockManager.externalShuffleServiceEnabled)
     if (maybeShuffleMapOutputLoss && !isZombie) {
       val iter1 = taskIdsOnExec.iterator

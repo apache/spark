@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.csv
 
-import java.io.{FileNotFoundException, InputStream, IOException}
+import java.io.{Closeable, FileNotFoundException, InputStream, IOException}
 import java.nio.charset.{Charset, StandardCharsets}
 import java.util.regex.Pattern
 
@@ -26,8 +26,10 @@ import scala.util.control.NonFatal
 import com.univocity.parsers.csv.CsvParser
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.hdfs.BlockMissingException
 import org.apache.hadoop.mapreduce.Job
 import org.apache.hadoop.mapreduce.lib.input.FileInputFormat
+import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.TaskContext
 import org.apache.spark.input.{PortableDataStream, StreamInputFormat}
@@ -45,7 +47,7 @@ import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.text.TextFileFormat
 import org.apache.spark.sql.types._
-import org.apache.spark.util.Utils
+import org.apache.spark.util.{NextIterator, Utils}
 
 /**
  * Common functions for parsing CSV files
@@ -162,10 +164,10 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
    * scan reads it (see [[tokenizeForInference]]), and all of them feed a single [[CSVInferSchema]]
    * pass keyed on the first input's header. The column count is fixed by the first header and
    * `NullType` columns survive to the final `toStructFields`, so the inferred schema matches what
-   * the scan returns for the same inputs. A corrupt/missing input is skipped as a unit (a whole
-   * archive or a whole file) when `ignoreCorruptFiles`/`ignoreMissingFiles` are set. Both the
-   * header and sampling passes honor those flags, so archive inference is strictly more forgiving
-   * here than [[MultiLineCSVDataSource.infer]], whose sampling pass has no such guard.
+   * the scan returns for the same inputs. A corrupt/missing input is skipped when
+   * `ignoreCorruptFiles`/`ignoreMissingFiles` are set (see [[skipInputOnError]]). Both the header
+   * and sampling passes honor those flags, so archive inference is strictly more forgiving here
+   * than [[MultiLineCSVDataSource.infer]], whose sampling pass has no such guard.
    */
   private def inferWithArchives(
       sparkSession: SparkSession,
@@ -185,7 +187,7 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
         archivePathFilterGlob.map(FileSourceOptions.compileArchivePathFilter)
       streams.flatMap { stream =>
         val path = new Path(stream.getPath())
-        try {
+        skipInputOnError(stream.getPath(), parsedOptions) {
           if (SupportsArchiveFormat.isArchivePath(path)) {
             SupportsArchiveFormat.readArchiveEntries(
               path, stream.getConfiguration, archivePathFilter = archivePathFilter) {
@@ -197,17 +199,6 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
               CodecStreams.createInputStreamWithCloseResource(stream.getConfiguration, path),
               dropHeader, parsedOptions)
           }
-        } catch {
-          case e: FileNotFoundException if parsedOptions.ignoreMissingFiles =>
-            logWarning(log"Skipped missing input: ${MDC(PATH, stream.getPath())}", e)
-            Iterator.empty
-          case e: FileNotFoundException => throw e
-          case e @ (_: RuntimeException | _: IOException) if parsedOptions.ignoreCorruptFiles =>
-            logWarning(log"Skipped the corrupted input: ${MDC(PATH, stream.getPath())}", e)
-            Iterator.empty
-          case NonFatal(e) =>
-            throw QueryExecutionErrors.cannotReadFilesError(
-              e, SparkPath.fromPathString(stream.getPath()).urlEncoded)
         }
       }
     }
@@ -221,6 +212,59 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
         }
       case None =>
         StructType(Nil)
+    }
+  }
+
+  /**
+   * Builds one input's token iterator, catching a missing/corrupt error when the ignore flags are
+   * set. `readArchiveEntries` advances to later entries in `hasNext` and the multiLine tokenizer
+   * reads the next record ahead in `next`, so an error can surface after construction as well;
+   * like `FileScanRDD`, the returned iterator calls both under the same handler. A construction
+   * failure skips the whole input; a later failure keeps the rows already read and skips only the
+   * rest of the input.
+   */
+  private def skipInputOnError(
+      inputPath: String,
+      options: CSVOptions)(
+      build: => Iterator[Array[String]]): Iterator[Array[String]] = {
+    new NextIterator[Array[String]] {
+      private var underlying: Iterator[Array[String]] = _
+
+      override protected def getNext(): Array[String] = {
+        try {
+          if (underlying == null) {
+            underlying = build
+          }
+          if (underlying.hasNext) {
+            underlying.next()
+          } else {
+            finished = true
+            null
+          }
+        } catch {
+          case e: FileNotFoundException if options.ignoreMissingFiles =>
+            logWarning(log"Skipped missing input: ${MDC(PATH, inputPath)}", e)
+            finished = true
+            null
+          case e: FileNotFoundException => throw e
+          case e @ (_: AccessControlException | _: BlockMissingException) =>
+            throw QueryExecutionErrors.cannotReadFilesError(
+              e, SparkPath.fromPathString(inputPath).urlEncoded)
+          case e @ (_: RuntimeException | _: IOException) if options.ignoreCorruptFiles =>
+            logWarning(log"Skipped the corrupted input: ${MDC(PATH, inputPath)}", e)
+            finished = true
+            null
+          case NonFatal(e) =>
+            throw QueryExecutionErrors.cannotReadFilesError(
+              e, SparkPath.fromPathString(inputPath).urlEncoded)
+        }
+      }
+
+      // Release a skipped archive now rather than at task completion.
+      override protected def close(): Unit = underlying match {
+        case c: Closeable => c.close()
+        case _ =>
+      }
     }
   }
 }

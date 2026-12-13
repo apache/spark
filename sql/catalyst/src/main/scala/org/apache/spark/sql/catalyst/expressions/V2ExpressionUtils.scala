@@ -19,6 +19,8 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.lang.reflect.{Method, Modifier}
 
+import scala.util.Try
+
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{FUNCTION_NAME, FUNCTION_PARAM}
 import org.apache.spark.sql.AnalysisException
@@ -67,6 +69,56 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
 
   def resolveRefs[T <: NamedExpression](refs: Seq[NamedReference], plan: LogicalPlan): Seq[T] = {
     refs.map(ref => resolveRef[T](ref, plan))
+  }
+
+  /**
+   * Returns the names of the columns referenced by the given expressions that cannot be resolved
+   * against the plan, at any depth, including inside transform arguments.
+   */
+  private[sql] def unresolvableColumns(
+      exprs: Seq[V2Expression],
+      relation: LogicalPlan): Seq[String] = {
+    unresolvableReferences(exprs, relation).map {
+      case (Seq(), _) => "<empty>"
+      case (parts, None) => parts.quoted
+      case (parts, Some(condition)) => s"${parts.quoted} ($condition)"
+    }
+  }
+
+  /**
+   * Returns the name parts of the column references in the given expressions that cannot be
+   * resolved against the plan, at any depth, each with the error condition when resolving it
+   * throws.
+   */
+  private[sql] def unresolvableReferences(
+      exprs: Seq[V2Expression],
+      relation: LogicalPlan): Seq[(Seq[String], Option[String])] = {
+    // Walk the accessors the conversion reads, `Transform.arguments()` and
+    // `SortOrder.expression()`, instead of `V2Expression.references()` or `children()`: a connector
+    // can override those to disagree with the conversion, and `ApplyTransform.references()` returns
+    // only its top-level arguments, which would miss `f(g(missing))`. Other expressions, such as
+    // `GeneralScalarExpression`, which the conversion rejects, go through `children()`.
+    def collectReferences(expr: V2Expression): Seq[NamedReference] = expr match {
+      case ref: NamedReference => Seq(ref)
+      case t: Transform => t.arguments().toImmutableArraySeq.flatMap(collectReferences)
+      case s: V2SortOrder => collectReferences(s.expression())
+      case other => other.children().toImmutableArraySeq.flatMap(collectReferences)
+    }
+    exprs.flatMap(collectReferences).flatMap { ref =>
+      val parts = ref.fieldNames.toImmutableArraySeq
+      if (parts.isEmpty) {
+        // Resolving an empty name throws, so it is reported unresolved without trying.
+        Some(parts -> None)
+      } else {
+        try {
+          Option.when(resolveRefOpt(ref, relation).isEmpty)(parts -> None)
+        } catch {
+          // A nested-field extraction error or an ambiguous reference throws instead of returning
+          // None.
+          case e: AnalysisException => Some(parts -> Some(e.getCondition))
+        }
+      }
+    }.distinct
   }
 
   /**
@@ -311,7 +363,7 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
   def toCatalyst(expr: V2Expression): Option[Expression] = expr match {
     case _: AlwaysTrue => Some(Literal.TrueLiteral)
     case _: AlwaysFalse => Some(Literal.FalseLiteral)
-    case l: V2Literal[_] => Some(Literal(l.value, l.dataType))
+    case l: V2Literal[_] => Try(Literal.create(l.value, l.dataType)).toOption
     case r: NamedReference => Some(UnresolvedAttribute(r.fieldNames.toImmutableArraySeq))
     case c: V2Cast => toCatalyst(c.expression).map(Cast(_, c.dataType, ansiEnabled = true))
     case p: PartitionPredicateImpl => Some(p.expression)
@@ -344,15 +396,16 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
       case "STARTS_WITH" => convertBinaryExpr(expr, StartsWith)
       case "ENDS_WITH" => convertBinaryExpr(expr, EndsWith)
       case "CONTAINS" => convertBinaryExpr(expr, Contains)
-      case "IN" => convertExpr(expr, children => In(children.head, children.tail))
-      case "BOOLEAN_EXPRESSION" => toCatalyst(expr.children().head)
+      case "IN" if expr.children.nonEmpty =>
+        convertExpr(expr, children => In(children.head, children.tail))
+      case "BOOLEAN_EXPRESSION" => convertUnaryExpr(expr, identity)
       case _ => None
     }
   }
 
   private def convertConditionalFunc(expr: GeneralScalarExpression): Option[Expression] = {
     expr.name match {
-      case "CASE_WHEN" =>
+      case "CASE_WHEN" if expr.children.length >= 2 =>
         convertExpr(expr, children =>
           if (children.length % 2 == 0) {
             val branches = children.grouped(2).map { case Seq(c, v) => (c, v) }.toSeq
@@ -381,9 +434,9 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
       case "/" => convertBinaryExpr(expr, Divide(_, _, evalMode = EvalMode.ANSI))
       case "%" => convertBinaryExpr(expr, Remainder(_, _, evalMode = EvalMode.ANSI))
       case "ABS" => convertUnaryExpr(expr, Abs(_, failOnError = true))
-      case "COALESCE" => convertExpr(expr, Coalesce)
-      case "GREATEST" => convertExpr(expr, Greatest)
-      case "LEAST" => convertExpr(expr, Least)
+      case "COALESCE" if expr.children.nonEmpty => convertExpr(expr, Coalesce)
+      case "GREATEST" if expr.children.length >= 2 => convertExpr(expr, Greatest)
+      case "LEAST" if expr.children.length >= 2 => convertExpr(expr, Least)
       case "RAND" =>
         if (expr.children.isEmpty) {
           Some(new Rand())
@@ -406,7 +459,7 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
       case "DEGREES" => convertUnaryExpr(expr, ToDegrees)
       case "RADIANS" => convertUnaryExpr(expr, ToRadians)
       case "SIGN" => convertUnaryExpr(expr, Signum)
-      case "WIDTH_BUCKET" =>
+      case "WIDTH_BUCKET" if expr.children.length == 4 =>
         convertExpr(
           expr,
           children => WidthBucket(children(0), children(1), children(2), children(3)))
