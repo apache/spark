@@ -17,11 +17,13 @@
 
 package org.apache.spark.io
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, IOException, OutputStream}
 import java.util.Locale
 
+import scala.collection.mutable.ArrayBuffer
+
 import org.apache.spark.{SparkConf, SparkFunSuite, SparkIllegalArgumentException}
-import org.apache.spark.internal.config.{IO_COMPRESSION_CODEC, IO_COMPRESSION_ZSTD_BUFFERPOOL_ENABLED, IO_COMPRESSION_ZSTD_BUFFERSIZE}
+import org.apache.spark.internal.config.{IO_COMPRESSION_CODEC, IO_COMPRESSION_LZF_PARALLEL, IO_COMPRESSION_ZSTD_BUFFERPOOL_ENABLED, IO_COMPRESSION_ZSTD_BUFFERSIZE}
 import org.apache.spark.unsafe.array.ByteArrayMethods
 import org.apache.spark.util.Utils
 
@@ -88,6 +90,70 @@ class CompressionCodecSuite extends SparkFunSuite {
     val codec = CompressionCodec.createCodec(conf, classOf[LZFCompressionCodec].getName)
     assert(codec.getClass === classOf[LZFCompressionCodec])
     testConcatenationOfSerializedStreams(codec)
+  }
+
+  test("SPARK-62048: only the parallel lzf output stream is failure-guarded") {
+    Seq(true, false).foreach { parallel =>
+      val codec = new LZFCompressionCodec(conf.clone.set(IO_COMPRESSION_LZF_PARALLEL, parallel))
+      val out = codec.compressedOutputStream(new ByteArrayOutputStream())
+      try {
+        assert(out.isInstanceOf[FailureGuardedLZFOutputStream] === parallel)
+      } finally {
+        out.close()
+      }
+      testCodec(codec)
+      testConcatenationOfSerializedStreams(codec)
+    }
+  }
+
+  test("SPARK-62048: parallel lzf output stream is not used again after a failure") {
+    // Stands in for PLZFOutputStream, whose write fails when it is interrupted while waiting
+    // for a free buffer. Records every call made after that failure.
+    val failure = new RuntimeException(new InterruptedException("interrupted"))
+    val callsAfterFailure = ArrayBuffer[String]()
+    val inner = new OutputStream {
+      private var failed = false
+      private def call(name: String): Unit = {
+        if (failed) {
+          callsAfterFailure += name
+        } else {
+          failed = true
+          throw failure
+        }
+      }
+      override def write(b: Int): Unit = call("write")
+      override def write(b: Array[Byte], off: Int, len: Int): Unit = call("write")
+      override def flush(): Unit = call("flush")
+      override def close(): Unit = call("close")
+    }
+    val out = new FailureGuardedLZFOutputStream(inner)
+    val thrown = intercept[RuntimeException](out.write(new Array[Byte](16), 0, 16))
+    assert(thrown eq failure)
+    // MemoryStore cleanup closes the serializer, which flushes into this stream, and then
+    // closes the compression stream directly.
+    intercept[IOException](out.write(1))
+    intercept[IOException](out.write(new Array[Byte](16), 0, 16))
+    intercept[IOException](out.flush())
+    out.close()
+    out.close()
+    assert(callsAfterFailure.isEmpty)
+  }
+
+  test("SPARK-62048: parallel lzf output stream rethrows a close failure once") {
+    val failure = new IllegalStateException("close failed")
+    var closeCalls = 0
+    val inner = new OutputStream {
+      override def write(b: Int): Unit = {}
+      override def close(): Unit = {
+        closeCalls += 1
+        throw failure
+      }
+    }
+    val out = new FailureGuardedLZFOutputStream(inner)
+    out.write(1)
+    assert(intercept[IllegalStateException](out.close()) eq failure)
+    out.close()
+    assert(closeCalls === 1)
   }
 
   test("snappy compression codec") {
