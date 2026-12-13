@@ -453,6 +453,19 @@ class ConstantPropagationSuite extends PlanTest {
       // INT, which goes in.
       checkOrdered(withX, ($"d".cast(IntegerType) === 0 || tenDividedBy($"x") > 1.0) &&
         $"d" === 0.0 && $"id" === 7L, $"d" === 0.0 && $"id" === 7L)
+      // Also a comparison that gives the same with either zero only as a whole, which then folds,
+      // e.g. to TRUE, which ends the OR, or to FALSE.
+      checkOrdered(withX, (Length($"d".cast(StringType)) > 0 || tenDividedBy($"x") > 1.0) &&
+        $"d" === 0.0 && $"id" === 7L, $"d" === 0.0 && $"id" === 7L)
+      checkOrdered(withX, $"d".cast(StringType) === "abc" && $"d" === 0.0, Literal.FalseLiteral)
+      // The operands of an OR in an OR are taken as one list, so `id > 0` ends it before an
+      // operand that tells the zeros apart, however the operands are nested.
+      Seq(
+        $"id" > 0L || dIsZero || tenDividedBy($"x") > 1.0,
+        $"id" > 0L || (dIsZero || tenDividedBy($"x") > 1.0)
+      ).foreach { chain =>
+        checkOrdered(withX, chain && $"d" === 0.0 && $"id" === 7L, $"d" === 0.0 && $"id" === 7L)
+      }
       // Also over two zeros, and over a FLOAT, but not where only some signs fold alike.
       val twoZeros = LocalRelation($"d".double, $"e".double, $"f".float, $"x".long, $"id".long)
       Seq(

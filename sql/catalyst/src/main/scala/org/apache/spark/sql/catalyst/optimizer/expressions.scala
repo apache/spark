@@ -578,6 +578,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * e.g. `CAST(d AS STRING)`, which is '-0.0' on a row with `d` = -0.0, which passes `d = 0.0`.
    */
   private def tellsApart(e: Expression, attributes: AttributeSet): Boolean = e match {
+    case _ if attributes.isEmpty => false
     case _: Attribute => false
     case _ => (!keepsEqualValues(e) && e.references.exists(attributes.contains)) ||
       e.children.exists(tellsApart(_, attributes))
@@ -788,7 +789,16 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
             .getOrElse(e)
         case _ => e
       }
-      b.mapChildren(replace(_, mayEnd))
+      // A comparison that tells a zero apart only inside, e.g. `length(CAST(d AS STRING)) > 0`,
+      // may still give the same with either zero, which then goes in whole.
+      val foldsWhole = b.references.nonEmpty && b.references.forall(canFold) &&
+        tellsApart(b, keptZeros) && foldsAlike(b)
+      if (foldsWhole) {
+        fold(b.transform { case a: AttributeReference if canFold(a) => foldConstants(a) })
+          .getOrElse(b.mapChildren(replace(_, mayEnd)))
+      } else {
+        b.mapChildren(replace(_, mayEnd))
+      }
     }
     def replaceInCondition(e: Expression, mayEnd: Boolean): Expression = e match {
       case b: BinaryComparison if predicates.contains(b) => b
@@ -836,8 +846,11 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       foldsZero: Expression => Boolean,
       mayFoldZero: Expression => Boolean,
       mayEnd: Boolean): Expression = {
-    val afterFoldedZero = e.children.map(mayFoldZero).scanLeft(false)(_ || _).init
-    val rewrittenAll = e.children.zip(afterFoldedZero).map { case (child, afterFolded) =>
+    // The operands of an OR in an OR, or of an AND in an AND, are taken as one list, so that
+    // `a OR b OR c` gives the same as `a OR (b OR c)`.
+    val operands = operandsOf(e)
+    val afterFoldedZero = operands.map(mayFoldZero).scanLeft(false)(_ || _).init
+    val rewrittenAll = operands.zip(afterFoldedZero).map { case (child, afterFolded) =>
       f(child, mayEnd && !afterFolded)
     }
     // A COALESCE runs the operands before the one that ends it, unlike an OR or an AND, where
@@ -846,10 +859,10 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     val afterCanFail = e match {
       case _: Coalesce =>
         rewrittenAll.map(!ExprUtils.canEvaluateUnconditionally(_)).scanLeft(false)(_ || _).init
-      case _ => e.children.map(_ => false)
+      case _ => operands.map(_ => false)
     }
-    val (newChildren, _) =
-      e.children.zip(afterFoldedZero).zip(rewrittenAll).zip(afterCanFail)
+    val (newOperands, _) =
+      operands.zip(afterFoldedZero).zip(rewrittenAll).zip(afterCanFail)
         .foldRight((List.empty[Expression], false)) {
           case ((((child, afterFolded), rewritten), afterFailed), (laterChildren, laterCanFail)) =>
             val childMayEnd = mayEnd && !afterFolded
@@ -860,7 +873,27 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
               (child :: laterChildren, true)
             }
         }
-    e.withNewChildren(newChildren)
+    withOperands(e, newOperands.iterator)
+  }
+
+  /** The operands of `e`, with those of an OR in an OR, or of an AND in an AND, in its place. */
+  private def operandsOf(e: Expression): Seq[Expression] = e match {
+    case _: And | _: Or =>
+      e.children.flatMap(c => if (c.getClass == e.getClass) operandsOf(c) else Seq(c))
+    case _ => e.children
+  }
+
+  /** `e` with the operands that [[operandsOf]] returns replaced with `operands`, in order. */
+  private def withOperands(e: Expression, operands: Iterator[Expression]): Expression = {
+    val newChildren = e.children.map { c =>
+      if ((e.isInstanceOf[And] || e.isInstanceOf[Or]) && c.getClass == e.getClass) {
+        withOperands(c, operands)
+      } else {
+        operands.next()
+      }
+    }
+    if (newChildren.zip(e.children).forall { case (n, o) => n eq o }) e
+    else e.withNewChildren(newChildren)
   }
 
   /**
