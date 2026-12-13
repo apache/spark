@@ -645,7 +645,8 @@ case class Add(
     // SPARK-60178: Floating-point addition, and decimal addition capped at the maximum precision,
     // is commutative but not associative, so only the two direct children can be reordered.
     orderBinaryCommutative {
-      case a: Add if a.resolved && BinaryArithmetic.isNonAssociative(a) =>
+      case a: Add if a.resolved && BinaryArithmetic.isNonAssociative(a) &&
+          !a.evalContext.reassociateInexactArithmetic =>
         Add(_, _, a.evalContext)
     }.getOrElse {
       val reorderResult = buildCanonicalizedPlan(
@@ -659,7 +660,8 @@ case class Add(
         // SPARK-40903: Avoid reordering decimal Add for canonicalization if the result data type
         // is changed, which may cause data checking error within ComplexTypeMergingExpression.
         // Swapping the two children never changes it, so they are still ordered.
-        val Seq(l, r) = children.map(_.canonicalized).sortBy(_.hashCode())
+        val Seq(l, r) =
+          children.map(_.canonicalized).sorted(CommutativeExpression.canonicalOrdering)
         Add(l, r, evalContext)
       }
     }
@@ -848,7 +850,8 @@ case class Multiply(
     // precision, is commutative but not associative, so only the two direct children can be
     // reordered.
     orderBinaryCommutative {
-      case m: Multiply if m.resolved && BinaryArithmetic.isNonAssociative(m) =>
+      case m: Multiply if m.resolved && BinaryArithmetic.isNonAssociative(m) &&
+          !m.evalContext.reassociateInexactArithmetic =>
         Multiply(_, _, m.evalContext)
     }.getOrElse {
       buildCanonicalizedPlan(

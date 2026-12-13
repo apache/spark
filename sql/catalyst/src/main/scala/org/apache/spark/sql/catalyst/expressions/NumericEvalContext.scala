@@ -34,24 +34,35 @@ import org.apache.spark.sql.internal.SQLConf
  *                                  when the result type cannot represent the full precision.
  *                                  Corresponds to
  *                                  spark.sql.decimalOperations.allowPrecisionLoss.
+ * @param reassociateInexactArithmetic Whether canonicalization re-associates chains of FLOAT,
+ *                                  DOUBLE and capped DECIMAL addition or multiplication.
+ *                                  Corresponds to
+ *                                  spark.sql.legacy.canonicalization.reassociateInexactArithmetic.
  */
 case class NumericEvalContext private(
     evalMode: EvalMode.Value,
-    allowDecimalPrecisionLoss: Boolean
-)
+    allowDecimalPrecisionLoss: Boolean,
+    reassociateInexactArithmetic: Boolean
+) {
+  def withReassociateInexactArithmetic(reassociate: Boolean): NumericEvalContext =
+    new NumericEvalContext(evalMode, allowDecimalPrecisionLoss, reassociate)
+}
 
 case object NumericEvalContext {
 
   def apply(
       evalMode: EvalMode.Value,
-      allowDecimalPrecisionLoss: Boolean = SQLConf.get.decimalOperationsAllowPrecisionLoss
+      allowDecimalPrecisionLoss: Boolean = SQLConf.get.decimalOperationsAllowPrecisionLoss,
+      reassociateInexactArithmetic: Boolean =
+        SQLConf.get.getConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC)
   ): NumericEvalContext = {
-    new NumericEvalContext(evalMode, allowDecimalPrecisionLoss)
+    new NumericEvalContext(evalMode, allowDecimalPrecisionLoss, reassociateInexactArithmetic)
   }
 
   def fromSQLConf(conf: SQLConf): NumericEvalContext = {
     NumericEvalContext(
       EvalMode.fromSQLConf(conf),
-      conf.decimalOperationsAllowPrecisionLoss)
+      conf.decimalOperationsAllowPrecisionLoss,
+      conf.getConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC))
   }
 }

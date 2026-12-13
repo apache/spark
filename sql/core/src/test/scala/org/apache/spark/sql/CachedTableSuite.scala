@@ -3443,6 +3443,35 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-60178: a cache registered with the legacy setting is not read by other sessions") {
+    // The legacy setting re-associates the second sum to the first one, which is 1.0, not 0.0.
+    val query =
+      """
+        |SELECT sum((a + b) + c) AS x, sum(a + (b + c)) AS y
+        |FROM (SELECT CAST(id AS DOUBLE) + 1.0E16 AS a,
+        |             CAST(id AS DOUBLE) - 1.0E16 AS b,
+        |             CAST(id AS DOUBLE) + 1.0 AS c
+        |      FROM range(0, 1, 1, 1))
+      """.stripMargin
+    // Whether the legacy session reads the cache before the other session looks it up.
+    Seq(false, true).foreach { materializeFirst =>
+      val reader = spark.newSession()
+      checkAnswer(reader.sql(query), Row(1.0, 0.0))
+      withSQLConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> "true") {
+        val cached = sql(query).cache()
+        try {
+          if (materializeFirst) {
+            checkAnswer(cached, Row(1.0, 1.0))
+          }
+          checkAnswer(reader.sql(query), Row(1.0, 0.0))
+          assert(cacheManager.lookupCachedData(reader.sql(query)).isEmpty)
+        } finally {
+          cached.unpersist()
+        }
+      }
+    }
+  }
+
   private def cacheManager = spark.sharedState.cacheManager
 
   private def pinTable(

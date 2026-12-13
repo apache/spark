@@ -545,34 +545,117 @@ class CanonicalizeSuite extends SparkFunSuite {
     assert(ansiInner.semanticEquals(Add(d3, Add(d2, d1, EvalMode.ANSI), EvalMode.ANSI)))
   }
 
+  private def withLegacyReassociation[T](f: => T): T = {
+    SQLConf.get.setConfString(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key, "true")
+    try f finally SQLConf.get.unsetConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC)
+  }
+
   test("SPARK-60178: legacy setting re-associates floating-point and maximum-precision decimal " +
     "Add/Multiply in canonicalization") {
     Seq(DoubleType, DecimalType(DecimalType.MAX_PRECISION, 18)).foreach { dt =>
       val Seq(a, b, c) = Seq("a", "b", "c").map(AttributeReference(_, dt)())
-      SQLConf.get.setConfString(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key, "true")
-      try {
-        assert(Add(Add(a, b), c).semanticEquals(Add(a, Add(b, c))))
-        assert(Multiply(Multiply(a, b), c).semanticEquals(Multiply(a, Multiply(b, c))))
-      } finally {
-        SQLConf.get.unsetConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC)
+      def chains: Seq[Expression] = Seq(
+        Add(Add(a, b), c), Add(a, Add(b, c)),
+        Multiply(Multiply(a, b), c), Multiply(a, Multiply(b, c)))
+      // The setting applies to the expressions built while it is set, wherever they are
+      // canonicalized.
+      val Seq(legacyAdd1, legacyAdd2, legacyMul1, legacyMul2) = withLegacyReassociation(chains)
+      assert(legacyAdd1.semanticEquals(legacyAdd2))
+      assert(legacyMul1.semanticEquals(legacyMul2))
+      val Seq(add1, add2, mul1, mul2) = chains
+      withLegacyReassociation {
+        assert(!add1.semanticEquals(add2))
+        assert(!mul1.semanticEquals(mul2))
       }
     }
   }
 
+  // Runs `body` on a thread with a 1 MiB stack, smaller than the one tests run with, so that a
+  // recursion through a deep chain overflows it. Returns what `body` threw, or null.
+  private def runOnSmallStack(body: => Unit): Throwable = {
+    @volatile var thrown: Throwable = null
+    val runnable = new Runnable {
+      override def run(): Unit = {
+        try body catch { case t: Throwable => thrown = t }
+      }
+    }
+    val t = new Thread(null, runnable, "spark-60178-deep-chain", 1024 * 1024)
+    t.setDaemon(true)
+    t.start()
+    t.join(java.util.concurrent.TimeUnit.MINUTES.toMillis(5))
+    assert(!t.isAlive, "the canonicalization did not finish")
+    thrown
+  }
+
   test("SPARK-60178: canonicalize a deep floating-point Add/Multiply chain") {
     val columns = (1 to 10000).map(i => AttributeReference(s"c$i", DoubleType)())
+    val thrown = runOnSmallStack {
+      Seq[(Expression, Expression) => Expression](Add(_, _), Multiply(_, _)).foreach { op =>
+        // Resolved one operator at a time, as the analyzer does, so that only the
+        // canonicalization can recurse through the chain.
+        def resolvedOp(l: Expression, r: Expression): Expression = {
+          val e = op(l, r)
+          assert(e.resolved)
+          e
+        }
+        val leftDeep = columns.reduceLeft[Expression](resolvedOp)
+        val rightDeep = columns.reduceRight[Expression](resolvedOp)
+        // The same chains with the two operands of every operator swapped.
+        val leftDeepCommuted = columns.reduceLeft[Expression]((acc, c) => resolvedOp(c, acc))
+        val rightDeepCommuted = columns.reduceRight[Expression]((c, acc) => resolvedOp(acc, c))
+        // `semanticEquals` is not used, as `deterministic` recurses once per level.
+        assert(leftDeep.semanticHash() == leftDeepCommuted.semanticHash())
+        assert(rightDeep.semanticHash() == rightDeepCommuted.semanticHash())
+        assert(leftDeep.semanticHash() != rightDeep.semanticHash())
+
+        // An integral Add above a cast checks that its re-associated canonical form is resolved,
+        // which reads the canonical form of the chain.
+        val outer = Add(Cast(leftDeep, LongType), Literal(1L))
+        assert(outer.resolved)
+        outer.semanticHash()
+      }
+    }
+    if (thrown != null) fail("canonicalizing the deep chain failed", thrown)
+  }
+
+  test("SPARK-60178: canonical forms of a floating-point chain share their nested forms") {
+    val columns = (1 to 1000).map(i => AttributeReference(s"c$i", DoubleType)())
     Seq[(Expression, Expression) => Expression](Add(_, _), Multiply(_, _)).foreach { op =>
-      val leftDeep = columns.reduceLeft[Expression](op)
-      val rightDeep = columns.reduceRight[Expression](op)
-      // The same chains with the two operands of every operator swapped.
-      val leftDeepCommuted = columns.reduceLeft[Expression]((acc, c) => op(c, acc))
-      val rightDeepCommuted = columns.reduceRight[Expression]((c, acc) => op(acc, c))
-      // `semanticEquals` is not used, as `deterministic` recurses once per level.
-      assert(leftDeep.semanticHash() == leftDeepCommuted.semanticHash())
-      assert(rightDeep.semanticHash() == rightDeepCommuted.semanticHash())
-      assert(leftDeep.semanticHash() != rightDeep.semanticHash())
+      val chain = columns.reduceLeft[Expression](op)
+      // Subexpression elimination canonicalizes every operator of the chain.
+      val equivalence = new EquivalentExpressions
+      equivalence.addExprTree(chain)
+      val operators = java.util.Collections.newSetFromMap(
+        new java.util.IdentityHashMap[Expression, java.lang.Boolean])
+      val stack = scala.collection.mutable.Stack[Expression](
+        equivalence.getAllExprStates().map(_.expr.canonicalized): _*)
+      while (stack.nonEmpty) {
+        val e = stack.pop()
+        if (e.getClass == chain.getClass && operators.add(e)) e.children.foreach(stack.push)
+      }
+      val operatorCount = operators.size
+      assert(operatorCount == columns.size - 1)
     }
   }
+
+  test("SPARK-60178: commuted operands with equal hashes are semantically equal") {
+    val ctx = NumericEvalContext(
+      EvalMode.ANSI, allowDecimalPrecisionLoss = true, reassociateInexactArithmetic = false)
+    val x = Add(Literal(0.06D), Literal(0.73D), ctx)
+    val y = Add(Literal(1.17D), Literal(5.67D), ctx)
+    assert(x.canonicalized.hashCode() == y.canonicalized.hashCode())
+    assert(!x.semanticEquals(y))
+
+    val a = AttributeReference("a", DoubleType)()
+    assert(Add(a, Add(x, y, ctx), ctx).semanticEquals(Add(a, Add(y, x, ctx), ctx)))
+    assert(Least(Seq(x, y)).semanticEquals(Least(Seq(y, x))))
+    val ordering = CommutativeExpression.canonicalOrdering
+    val Seq(cx, cy) = Seq(x, y).map(_.canonicalized)
+    assert(Seq(cx, cy).sorted(ordering) == Seq(cy, cx).sorted(ordering))
+    // Equal operands that are distinct objects compare as equal.
+    assert(ordering.compare(cx, Add(Literal(0.73D), Literal(0.06D), ctx).canonicalized) == 0)
+  }
+
 
   test("unit test for gatherCommutative()") {
     val addExpression = Add(
