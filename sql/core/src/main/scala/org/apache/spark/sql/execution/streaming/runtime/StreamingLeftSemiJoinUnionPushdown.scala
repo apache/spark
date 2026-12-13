@@ -33,11 +33,22 @@ import org.apache.spark.sql.catalyst.plans.logical.{CTERelationRef, EventTimeWat
  * join over the union evicts every input by the first input's watermarked column, as the union's
  * columns carry only its watermark, while one join per input evicts each input by its own. A join
  * keeps every match of an input that it evicts by a column that the condition bounds, or does not
- * evict, and can lose matches when it evicts by another column. The conf applies to every left
- * semi join over a streaming union in the query, so one join per input is kept only when it
- * evicts an input of such a join correctly where the single join does not, and, for every such
- * join, evicts no input by another column that the condition does not bound, stops evicting no
- * input that the single join evicts correctly, and fails no input for having two event-time
+ * evict, and can lose matches when it evicts by another column.
+ *
+ * One join per input also changes how the join evicts its other side. A join evicts that side by
+ * its first watermarked column, at a cutoff solved over all of its columns with the join's left
+ * columns that carry a watermark: for one join over the union, the first input's, and for one
+ * join per input, each input's own. An input watermarked on the first input's column gets the
+ * cutoff of one join over the union. A join over an input watermarked on another column can lose
+ * rows of the other side that later rows of that input match, when it evicts that side at a
+ * cutoff that the condition gives only for another of that side's columns.
+ *
+ * The conf applies to every left semi join over a streaming union in the query, so one join per
+ * input is kept only when it evicts an input of such a join correctly where the single join does
+ * not, and, for every such join, evicts no input by another column that the condition does not
+ * bound, stops evicting no input that the single join evicts correctly, fails no input for having
+ * two event-time columns, and, for no input watermarked on another column than the first input,
+ * evicts the other side at a cutoff that the condition gives only for another of that side's
  * columns. Any plan that this cannot follow keeps one join over the union.
  */
 private[runtime] object StreamingLeftSemiJoinUnionPushdown {
@@ -64,6 +75,8 @@ private[runtime] object StreamingLeftSemiJoinUnionPushdown {
 
   private def compare(join: Join, cteDefinitions: Map[Long, LogicalPlan]): Comparison = {
     val otherInput = AttributeSet(join.right.output)
+    val otherWatermarked =
+      join.right.output.find(_.metadata.contains(EventTimeWatermark.delayKey))
 
     // Maps the join's left columns, and the columns of the union once it is reached, to the
     // columns of the output of the plan that a pushed-down join would read. The walk only passes
@@ -141,9 +154,10 @@ private[runtime] object StreamingLeftSemiJoinUnionPushdown {
     def watermarked(e: Expression): Boolean =
       e.references.exists(_.metadata.contains(EventTimeWatermark.delayKey))
 
-    // The column by which a join over `input` evicts it, if it evicts it: None as the eviction
-    // of `input`, and Left when the join is one that this does not compare: one whose equality
-    // keys have a watermark, which evicts by the key, or an input with two event-time columns.
+    // Right(Some(column)) for the column by which a join over `input` evicts it, Right(None) when
+    // that join does not evict it, and Left when the join is one that this does not compare: one
+    // whose equality keys have a watermark, which evicts by the key, or an input with two
+    // event-time columns.
     def eviction(input: LogicalPlan, condition: Option[Expression])
         : Either[Unit, Option[Attribute]] = {
       val inputColumns = AttributeSet(input.output)
@@ -162,9 +176,29 @@ private[runtime] object StreamingLeftSemiJoinUnionPushdown {
         })
       }
     }
+    // Whether a join over `input` would evict its other side at a cutoff that the condition gives
+    // only for another of that side's columns: the join evicts that side by its first watermarked
+    // column, at a cutoff solved over all of its columns, see
+    // StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates.
+    def evictsOtherSideByAnotherColumn(input: LogicalPlan, condition: Option[Expression])
+        : Boolean = otherWatermarked.exists { column =>
+      val inputColumns = AttributeSet(input.output)
+      StreamingJoinHelper.getStateValueWatermark(
+        otherInput, inputColumns, condition, Some(0L)).isDefined &&
+        StreamingJoinHelper.getStateValueWatermark(
+          AttributeSet(Seq(column)), inputColumns, condition, Some(0L)).isEmpty
+    }
     def boundsColumn(column: Attribute, condition: Option[Expression]): Boolean =
       StreamingJoinHelper.getStateValueWatermark(
         AttributeSet(Seq(column)), otherInput, condition, Some(0L)).isDefined
+    // Whether `input` has its watermark on the union's `column`, through the input's `columns`.
+    def onColumn(input: LogicalPlan, columns: Columns, column: Attribute): Boolean =
+      columns.get(column.exprId).exists {
+        case a: Attribute =>
+          input.output.exists(o => o.exprId == a.exprId &&
+            o.metadata.contains(EventTimeWatermark.delayKey))
+        case _ => false
+      }
     def conditionOver(columns: Columns): Option[Expression] = join.condition.map(_.transform {
       case a: Attribute if columns.contains(a.exprId) => columns(a.exprId)
     })
@@ -177,10 +211,17 @@ private[runtime] object StreamingLeftSemiJoinUnionPushdown {
         (eviction(union, unionCondition), inputs(union, withUnionColumns, seen)) match {
           case (Right(single), Some(perInput)) =>
             val singleCorrect = single.forall(boundsColumn(_, unionCondition))
+            val unionWatermarked =
+              union.output.find(_.metadata.contains(EventTimeWatermark.delayKey))
             val comparisons = perInput.map { case (input, inputColumns) =>
               val inputCondition = conditionOver(inputColumns)
               eviction(input, inputCondition) match {
                 case Left(_) => Worse
+                case Right(_) if !unionWatermarked.exists(onColumn(input, inputColumns, _)) &&
+                    evictsOtherSideByAnotherColumn(input, inputCondition) =>
+                  // The input is not watermarked on the first input's column, and its own join
+                  // would lose rows of the other side that its later rows match.
+                  Worse
                 case Right(own) =>
                   val sameColumn = (single, own) match {
                     case (Some(s), Some(o)) => inputColumns.get(s.exprId).exists {

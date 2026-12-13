@@ -74,13 +74,22 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     watermark on `t2`, and a condition that bounds `t2`, it can lose matches of the later input.
     The choice covers all stream-stream left semi joins over a streaming union in the query at
     once. A new query keeps one join over every such union when, for any of them, one join per
-    input would evict an input by another column that the condition does not bound or stop
-    evicting an input that one join over the union evicts correctly, when an input has more than
-    one watermarked column, when the join's equality keys have a watermark, or when Spark cannot
-    analyze the query plan for this choice. With
-    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, a new query always keeps one left semi
-    join over the union. A restarted query keeps the plan that its checkpoint recorded, but as for
-    checkpoints written by earlier Spark versions, enabling
+    input would do one of the following:
+
+    - evict an input by another column that the condition does not bound;
+    - stop evicting an input that one join over the union evicts correctly;
+    - for an input watermarked on another column than the first input, evict the other side of
+      the join at a cutoff that the condition gives only for another of that side's columns.
+
+    It also keeps one join over every such union when an input has more than one watermarked
+    column, when the join's equality keys have a watermark, or when Spark cannot analyze the query
+    plan for this choice. With `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, a new query
+    always keeps one left semi join over the union. A query that gets one join per union input
+    drops the late rows of each union input by that input's own watermarked column, and evicts
+    that input's state only by that column, as earlier versions did. So the Watermarks item above
+    does not apply to it: an input without a watermark of its own has no late rows dropped and
+    keeps its unmatched rows in state. A restarted query keeps the plan that its checkpoint
+    recorded, but as for checkpoints written by earlier Spark versions, enabling
     `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` on a later run can change the number of
     joins of a query that has one join per union input.
   - Queries restarted from checkpoints written by earlier Spark versions keep their previous

@@ -419,7 +419,7 @@ class StreamingJoinUnionWatermarkSuite extends StreamTest {
 
   // Each input computes expiry = t2 + 100 seconds after its watermark. A join over an input reads
   // that projection's output, so one join per input would evict b by its watermarked t2 at the
-  // cutoff solved for expiry, losing b's row (t1 = 300, t2 = 150) at the watermark 200. One join
+  // cutoff solved for expiry, losing b's row (t1 = 300, t2 = 150) at the watermark 150. One join
   // over the union evicts b by a's t1 and keeps it, so the query keeps one join.
   test("a left semi join over a union whose inputs compute the bounded column keeps one join " +
       "and its matches") {
@@ -533,6 +533,63 @@ class StreamingJoinUnionWatermarkSuite extends StreamTest {
     }
   }
 
+  // The optimizer copies the projection that computes x onto c and d, and the join is then pushed
+  // to each of them, so the join over d would evict d by t1, which the second condition does not
+  // bound. The decision does not follow that projection, so the second join counts as worse and
+  // the query keeps one join over each union.
+  test("a query keeps one join over each union when another left semi join reads a union " +
+      "below a projection that computes a column") {
+    withNoDataBatchesOff {
+      withTempDir { checkpoint =>
+        val events = MemoryStream[(Int, Int, Long, Long)]
+        val right = rightSide(events)
+        val first = side(events, 0).withWatermark("t1", "0 seconds")
+          .union(side(events, 1).withWatermark("t2", "0 seconds"))
+          .join(right, expr("k = rk AND rt < t2"), "left_semi")
+          .select($"k", ($"k" * 2).as("x"))
+        val second = side(events, 3).withWatermark("t2", "0 seconds")
+          .union(side(events, 4).withWatermark("t1", "0 seconds"))
+          .withColumn("x", $"k" * 2)
+          .join(right, expr("k = rk AND rt < t2"), "left_semi")
+          .select($"k", $"x")
+        testStream(first.union(second))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(events, (0, 8, 200L, 200L), (2, 9, 200L, 0L)),
+          CheckNewAnswer(),
+          joins(2),
+          recordsCanPush(checkpoint, value = false))
+      }
+    }
+  }
+
+  // The second union input computes x over a union of b and c, to which the join could be pushed
+  // further, so the decision does not compare it, and the query keeps one join over the union.
+  // Treated as a plain union input, it would count as watermarked on b's t2, while the join over
+  // c would evict c by t1, which the condition does not bound.
+  test("a left semi join over a union whose input computes a column over another union keeps " +
+      "one join") {
+    withNoDataBatchesOff {
+      withTempDir { checkpoint =>
+        val events = MemoryStream[(Int, Int, Long, Long)]
+        withInputViews(events) {
+          val joined = spark.sql(
+            """SELECT k, CAST(t1 AS LONG)
+              |FROM (SELECT k, t1, t2, k * 2 AS x FROM a
+              |      UNION ALL
+              |      SELECT k, t1, t2, k * 2 AS x
+              |      FROM (SELECT k, t1, t2 FROM b UNION ALL SELECT k, t1, t2 FROM c))
+              |LEFT SEMI JOIN r ON k = rk AND rt < t2""".stripMargin)
+          testStream(joined)(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            AddData(events, (0, 8, 200L, 200L), (2, 9, 200L, 0L)),
+            CheckNewAnswer(),
+            joins(1),
+            recordsCanPush(checkpoint, value = false))
+        }
+      }
+    }
+  }
+
   // Both plans evict c and d by t1, which the second condition bounds, so that join compares the
   // same and the reproducer's join still gets one join per input.
   test("a left semi join that gets one join per input keeps it beside a join that both plans " +
@@ -577,6 +634,77 @@ class StreamingJoinUnionWatermarkSuite extends StreamTest {
           recordsCanPush(checkpoint, value = false))
       }
     }
+  }
+
+  // A join evicts its right side by rt, its watermarked column, at a cutoff solved over all of its
+  // columns, with the join's left columns that carry a watermark. The union's columns carry a's
+  // watermark on t1, and b's own columns carry b's on t2, so the two plans can evict the right
+  // side at different cutoffs. The right side here also has rb, a timestamp without a watermark.
+  // Every input's watermark moves to W in the first micro-batch, the second evicts at W, and the
+  // third adds b's row (1, t1 = W + 20 minutes, t2 = W + 5 minutes), which matches the right row
+  // (1, rt, rb = W + 1 hour).
+  private val w = 10000L
+  private def rightSideEviction(condition: String, rt: Long, joinCount: Int): Unit = {
+    withNoDataBatchesOff {
+      withTempDir { checkpoint =>
+        val events = MemoryStream[(Int, Int, Long, Long)]
+        val right = side(events, 2).select($"k".as("rk"), $"t1".as("rt"), $"t2".as("rb"))
+          .withWatermark("rt", "0 seconds")
+        val joined = side(events, 0).withWatermark("t1", "0 seconds")
+          .union(side(events, 1).withWatermark("t2", "0 seconds"))
+          .join(right, expr(condition), "left_semi")
+          .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(events, (0, 8, w, w), (1, 7, w, w), (2, 9, w, 0L), (2, 1, rt, w + 3600)),
+          CheckNewAnswer(),
+          AddData(events, (0, 6, w, w), (2, 10, w, 0L)),
+          CheckNewAnswer(),
+          AddData(events, (1, 1, w + 1200, w + 300)),
+          CheckNewAnswer((1, w + 1200, w + 300)),
+          joins(joinCount),
+          recordsCanPush(checkpoint, value = joinCount > 1))
+      }
+    }
+  }
+
+  // One join over the union evicts the right side at W - 1 hour, solved for rt from t1, and b's
+  // own join at W - 10 minutes, solved for rb from t2, so b's own join would lose the right row
+  // (rt = W - 30 minutes), and the query keeps one join.
+  test("a left semi join over a union keeps one join when the later input's own join would " +
+      "evict the right side by a cutoff solved for another column") {
+    rightSideEviction(
+      "k = rk AND t1 <= rt + INTERVAL 1 HOUR AND t2 >= rt - INTERVAL 10 MINUTES " +
+        "AND t2 < rb + INTERVAL 10 MINUTES",
+      rt = w - 1800, joinCount = 1)
+  }
+
+  // Both plans evict the right side at a cutoff solved for rb: one join over the union at
+  // W - 30 minutes from t1, and b's own join at W - 10 minutes from t2, which would lose the right
+  // row (rt = W - 20 minutes), so the query keeps one join.
+  test("a left semi join over a union keeps one join when the later input's own join would " +
+      "evict the right side at a higher cutoff solved for another column") {
+    rightSideEviction(
+      "k = rk AND rt < t2 AND t1 < rb + INTERVAL 30 MINUTES AND t2 < rb + INTERVAL 10 MINUTES",
+      rt = w - 1200, joinCount = 1)
+  }
+
+  // b's own join does not evict the right side, so one join per input keeps b's matches.
+  test("a left semi join over a union gets one join per input when the later input's own join " +
+      "does not evict the right side") {
+    rightSideEviction(
+      "k = rk AND t1 <= rt + INTERVAL 1 HOUR AND t2 >= rt - INTERVAL 10 MINUTES",
+      rt = w - 1800, joinCount = 2)
+  }
+
+  // a's own join evicts the right side at the cutoff, solved for rb, that one join over the union
+  // applies, as a has its watermark on the union's watermarked column; b's own join does not
+  // evict the right side.
+  test("a left semi join over a union gets one join per input when only the first input's own " +
+      "join evicts the right side by a cutoff solved for another column") {
+    rightSideEviction(
+      "k = rk AND rt < t2 AND t1 < rb + INTERVAL 30 MINUTES",
+      rt = w - 1200, joinCount = 2)
   }
 
   // The decision stops at the first projection that computes a column, so its cost does not
