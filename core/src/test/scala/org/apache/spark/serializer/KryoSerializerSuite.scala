@@ -40,7 +40,8 @@ import org.apache.spark.serializer.KryoTest._
 import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.util.{ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
-import org.apache.spark.util.collection.{HyperLogLogPlus, OpenHashMap}
+import org.apache.spark.util.collection.OpenHashMap
+import org.apache.spark.util.collection.streamlib.stream.cardinality.HyperLogLogPlus
 
 class KryoSerializerSuite extends SparkFunSuite with SharedSparkContext {
   conf.set(SERIALIZER, "org.apache.spark.serializer.KryoSerializer")

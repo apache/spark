@@ -47,8 +47,9 @@ import org.apache.spark.resource.ResourceProfile
 import org.apache.spark.storage.{RDDBlockId, StorageLevel}
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
-import org.apache.spark.util.collection.{ExternalAppendOnlyMap, HyperLogLogPlus, OpenHashMap,
+import org.apache.spark.util.collection.{ExternalAppendOnlyMap, OpenHashMap,
   Utils => collectionUtils}
+import org.apache.spark.util.collection.streamlib.stream.cardinality.HyperLogLogPlus
 import org.apache.spark.util.random.{BernoulliCellSampler, BernoulliSampler, PoissonSampler,
   SamplingUtils, XORShiftRandom}
 

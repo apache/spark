@@ -1066,6 +1066,14 @@ Copyright 2016 AddThis
 
 This product includes software developed by AddThis.
 
+This product also includes code adapted from:
+
+Apache Solr (http://lucene.apache.org/solr/)
+Copyright 2014 The Apache Software Foundation
+
+Apache Mahout (http://mahout.apache.org/)
+Copyright 2014 The Apache Software Foundation
+
 scala-xml
 Copyright (c) 2002-2019 EPFL
 Copyright (c) 2011-2019 Lightbend, Inc.

@@ -36,7 +36,7 @@ import org.apache.spark.mllib.util.{Loader, Saveable}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.storage.StorageLevel
-import org.apache.spark.util.collection.HyperLogLogPlus
+import org.apache.spark.util.collection.streamlib.stream.cardinality.HyperLogLogPlus
 
 /**
  * Model representing the result of matrix factorization.
