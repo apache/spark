@@ -9986,18 +9986,23 @@ object SQLConf {
     .booleanConf
     .createWithDefault(false)
 
-  val LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS =
-    buildConf("spark.sql.legacy.useJavaMathForTrigonometricFunctions")
+  val MATH_USE_STRICT_MATH =
+    buildConf("spark.sql.math.useStrictMath")
       .internal()
-      .doc("When set to true, sin, cos, tan, cot, sec, csc, tanh and cbrt use java.lang.Math, " +
-        "as before Spark 4.5. Its results can differ in the last bit across platforms and JDK " +
-        "versions, because the JVM replaces these functions with hardware-specific intrinsics. " +
-        "When false, they use java.lang.StrictMath, which returns the same result on every " +
-        "platform.")
+      .doc("When true, the math functions that compute through java.lang.StrictMath (sin, cos, " +
+        "tan, cot, sec, csc, tanh, cbrt, exp, expm1, log, ln, log2, log10, log1p, asinh, " +
+        "acosh, atanh, pow and the two-argument log) return the same bits on every platform for " +
+        "a given JDK. " +
+        "When false, they use java.lang.Math, which is faster because the JVM can replace it " +
+        "with platform-specific intrinsics, but its results can differ in the last bit between " +
+        "CPU architectures and JDK versions. The choice is about reproducibility versus speed, " +
+        "not accuracy: both implementations are within about 1 ulp of the exact result. A " +
+        "function reads this config when its expression is created, so the interpreted " +
+        "function and the generated code agree.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val LEGACY_UNIFORM_INTEGRAL_TRUNCATE =
     buildConf("spark.sql.legacy.uniformIntegralTruncate")

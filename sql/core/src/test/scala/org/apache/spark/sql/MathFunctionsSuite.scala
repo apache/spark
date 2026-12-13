@@ -127,13 +127,13 @@ class MathFunctionsSuite extends SharedSparkSession {
   }
 
   test("sin") {
-    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
       testOneToOneMathFunction(sin, StrictMath.sin)
     }
   }
 
   test("csc") {
-    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
       testOneToOneMathFunction(csc,
         (x: Double) => (1 / StrictMath.sin(x)) )
     }
@@ -161,13 +161,13 @@ class MathFunctionsSuite extends SharedSparkSession {
   }
 
   test("cos") {
-    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
       testOneToOneMathFunction(cos, StrictMath.cos)
     }
   }
 
   test("sec") {
-    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
       testOneToOneMathFunction(sec,
         (x: Double) => (1 / StrictMath.cos(x)) )
     }
@@ -193,13 +193,13 @@ class MathFunctionsSuite extends SharedSparkSession {
   }
 
   test("tan") {
-    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
       testOneToOneMathFunction(tan, StrictMath.tan)
     }
   }
 
   test("cot") {
-    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
       testOneToOneMathFunction(cot,
         (x: Double) => (1 / StrictMath.tan(x)) )
     }
@@ -210,7 +210,7 @@ class MathFunctionsSuite extends SharedSparkSession {
   }
 
   test("tanh") {
-    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
       testOneToOneMathFunction(tanh, StrictMath.tanh)
     }
   }
@@ -237,13 +237,21 @@ class MathFunctionsSuite extends SharedSparkSession {
   }
 
   test("cbrt") {
-    withSQLConf(SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key -> "false") {
+    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
       testOneToOneMathFunction(cbrt, StrictMath.cbrt)
     }
   }
 
-  test("SPARK-62895: legacy config switches sin, cos, tan, cot, sec, csc, tanh and cbrt to Math") {
-    val conf = SQLConf.LEGACY_USE_JAVA_MATH_FOR_TRIGONOMETRIC_FUNCTIONS.key
+  test("SPARK-62895: spark.sql.math.useStrictMath switches every StrictMath function") {
+    val conf = SQLConf.MATH_USE_STRICT_MATH.key
+    val ln2 = (m: Double => Double) => (x: Double) => m(x) / m(2)
+    // The fdlibm formulas of asinh and acosh below and above 2, which call log1p and log.
+    def asinhF(log: Double => Double, log1p: Double => Double)(x: Double): Double =
+      if (x > 2.0) log(2.0 * x + 1.0 / (Math.sqrt(x * x + 1.0) + x))
+      else log1p(x + x * x / (1.0 + Math.sqrt(1.0 + x * x)))
+    def acoshF(log: Double => Double, log1p: Double => Double)(x: Double): Double =
+      if (x > 2.0) log(2.0 * x - 1.0 / (x + Math.sqrt(x * x - 1.0)))
+      else log1p((x - 1.0) + Math.sqrt(2.0 * (x - 1.0) + (x - 1.0) * (x - 1.0)))
     val fs: Seq[(Column => Column, Double => Double, Double => Double)] = Seq(
       (sin, Math.sin, StrictMath.sin),
       (cos, Math.cos, StrictMath.cos),
@@ -252,15 +260,43 @@ class MathFunctionsSuite extends SharedSparkSession {
       (sec, x => 1 / Math.cos(x), x => 1 / StrictMath.cos(x)),
       (csc, x => 1 / Math.sin(x), x => 1 / StrictMath.sin(x)),
       (tanh, Math.tanh, StrictMath.tanh),
-      (cbrt, Math.cbrt, StrictMath.cbrt))
-    val inputs = Seq(0.08, 0.1, 0.22, 0.48, 0.7)
+      (cbrt, Math.cbrt, StrictMath.cbrt),
+      (exp, Math.exp, StrictMath.exp),
+      (expm1, Math.expm1, StrictMath.expm1),
+      (functions.log, Math.log, StrictMath.log),
+      (log2, ln2(Math.log), ln2(StrictMath.log)),
+      (log10, Math.log10, StrictMath.log10),
+      (log1p, Math.log1p, StrictMath.log1p),
+      (atanh,
+        x => 0.5 * (Math.log1p(x) - Math.log1p(-x)),
+        x => 0.5 * (StrictMath.log1p(x) - StrictMath.log1p(-x))))
+    // Inputs for which java.lang.Math differs from java.lang.StrictMath on x86-64 with JDK 25
+    // are among them; the expected values come from the class the config selects.
+    val inputs = Seq(0.08, 0.1, 0.131, 0.171, 0.22, 0.271, 0.341, 0.48, 0.7)
+    val bigInputs = Seq(1.5, 1.9, 3.0, 20.0)
     val df = inputs.toDF("x")
-    Seq(true, false).foreach { useMath =>
-      withSQLConf(conf -> useMath.toString) {
-        fs.foreach { case (c, math, strict) =>
-          val f = if (useMath) math else strict
+    Seq(true, false).foreach { strict =>
+      withSQLConf(conf -> strict.toString) {
+        fs.foreach { case (c, math, strictMath) =>
+          val f = if (strict) strictMath else math
           checkAnswer(df.select(c($"x")), inputs.map(x => Row(f(x))))
         }
+        val big = bigInputs.toDF("x")
+        Seq[(Column => Column, Double => Double, Double => Double)](
+          (asinh, asinhF(Math.log, Math.log1p), asinhF(StrictMath.log, StrictMath.log1p)),
+          (acosh, acoshF(Math.log, Math.log1p), acoshF(StrictMath.log, StrictMath.log1p))
+        ).foreach { case (c, math, strictMath) =>
+          val f = if (strict) strictMath else math
+          checkAnswer(big.select(c($"x")), bigInputs.map(x => Row(f(x))))
+        }
+        val pairs = Seq((0.6233, 0.579), (0.637, 0.61), (0.5137, 0.331))
+        val df2 = pairs.toDF("b", "x")
+        checkAnswer(df2.select(pow($"b", $"x")),
+          pairs.map { case (b, x) => Row(if (strict) StrictMath.pow(b, x) else Math.pow(b, x)) })
+        checkAnswer(df2.select(expr("log(b, x)")),
+          pairs.map { case (b, x) =>
+            Row(if (strict) StrictMath.log(x) / StrictMath.log(b) else Math.log(x) / Math.log(b))
+          })
       }
     }
   }
