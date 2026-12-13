@@ -300,10 +300,19 @@ object OrcUtils extends Logging {
     }
   }
 
-  def inferSchema(sparkSession: SparkSession, files: Seq[FileStatus], options: Map[String, String])
-    : Option[StructType] = {
+  def inferSchema(
+      sparkSession: SparkSession,
+      files: Seq[FileStatus],
+      options: Map[String, String],
+      supportsArchiveScan: Boolean): Option[StructType] = {
     val orcOptions = new OrcOptions(options, sparkSession.sessionState.conf)
-    if (orcOptions.mergeSchema) {
+    val hasArchive = orcOptions.archiveFormatEnabled &&
+      files.exists(f => SupportsArchiveFormat.isArchivePath(f.getPath))
+    if (hasArchive && !supportsArchiveScan) {
+      // The caller's scan cannot read archives (e.g. DSv2), so refuse rather than let it
+      // mis-read raw archive bytes as ORC.
+      None
+    } else if (orcOptions.mergeSchema) {
       SchemaMergeUtils.mergeSchemasInParallel(
         sparkSession, options, files, OrcUtils.readOrcSchemasInParallel)
     } else {

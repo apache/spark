@@ -646,11 +646,29 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
           markedForSingleTaskExecution =
             l.getTagValue(MarkSingleTaskExecution.markTag).getOrElse(false),
           storageFilters = storageFilters,
-          // A bucket column that the scan normalizes no longer matches the hash of its buckets.
-          disableBucketedScan = fsRelation.bucketSpec.exists(_.bucketColumnNames.exists { name =>
-            normalizedColumns.exists(attr =>
-              fsRelation.sparkSession.sessionState.analyzer.resolver(attr.name, name))
-          }),
+          // Freeze the bucketing decision here, at planning, in the existing `disableBucketedScan`
+          // field, so a scan rebuilt after planning (for instance the copy
+          // PlanAdaptiveDynamicPruningFilters makes at AQE stage creation) keeps the planned
+          // decision instead of re-reading `spark.sql.sources.bucketing.enabled`, which can change
+          // between planning and execution (SPARK-60610). Freeze it only where the scan reads
+          // every bucket column, which is where `bucketedScan` could be true; elsewhere the flag
+          // changes nothing, so leaving it out of the canonical form lets two scans built across
+          // a bucketing-config change stay sameResult, which dynamic partition pruning relies on
+          // to reuse a broadcast across the change. DisableUnnecessaryBucketedScan may later set
+          // this field to true as well; it never clears it. A bucket column that the scan
+          // normalizes also no longer matches the hash of its buckets (SPARK-62526), so disable
+          // the bucketed scan in that case too.
+          disableBucketedScan = {
+            val frozenBucketingOff = !SQLConf.get.bucketingEnabled &&
+              fsRelation.bucketSpec.exists(
+                _.bucketColumnNames.forall(name => outputAttributes.exists(_.name == name)))
+            val normalizedBucketColumn =
+              fsRelation.bucketSpec.exists(_.bucketColumnNames.exists { name =>
+                normalizedColumns.exists(attr =>
+                  fsRelation.sparkSession.sessionState.analyzer.resolver(attr.name, name))
+              })
+            frozenBucketingOff || normalizedBucketColumn
+          },
           normalization = scanNormalization,
           preNormalizationFilters = preNormalizationFilters,
           filtersBeforeChecks = filtersBeforeChecks,

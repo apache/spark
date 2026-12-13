@@ -29,7 +29,7 @@ import org.apache.arrow.vector.complex.{MapVector, StructVector}
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType}
 
 import org.apache.spark.{SparkConf, SparkException, SparkUnsupportedOperationException, TaskContext}
-import org.apache.spark.sql.{QueryTest, Row}
+import org.apache.spark.sql.{FileRecord, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow}
 import org.apache.spark.sql.columnar.CachedBatch
@@ -118,6 +118,58 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
       Row(false, 7.toByte, 8.toShort, 9, 10L, 11.0f, 12.0),
       Row(true, 13.toByte, 14.toShort, 15, 16L, 17.0f, 18.0)
     ))
+  }
+
+  test("caching with FILE columns") {
+    val f1 = new FileRef("s3://bucket/dir/doc.pdf", 10L, 2048L, "application/pdf", "MD5:abc")
+    val f2 = new FileRef("/data/b.txt", null, null, null, null)
+    val records = Seq(FileRecord(1, f1, Seq(f2)), FileRecord(2, null, Seq(f1, null)))
+    val df = records.toDF()
+    assert(ArrowUtils.isSupportedByArrow(df.schema))
+    df.cache()
+    try {
+      checkAnswer(df, Seq(Row(1, f1, Seq(f2)), Row(2, null, Seq(f1, null))))
+      assert(df.storageLevel.useMemory)
+      assert(df.schema("file").dataType === FileType())
+    } finally {
+      df.unpersist()
+    }
+  }
+
+  test("row reads of a cached FILE column go through the fallback reader") {
+    // A FILE column selected together with only simple columns must not take the fast row path,
+    // whose ArrowColumnReader has no FILE reader. Cover the row reader (vectorized reader off)
+    // and a wide schema, which the row reader serves too.
+    val f1 = new FileRef("s3://bucket/dir/doc.pdf", 10L, 2048L, "application/pdf", "MD5:abc")
+    val f2 = new FileRef("/data/b.txt", null, null, null, null)
+    Seq(false, true).foreach { vectorized =>
+      withSQLConf(SQLConf.CACHE_VECTORIZED_READER_ENABLED.key -> vectorized.toString) {
+        val df = Seq((1, f1, Seq(f2)), (2, null, Seq(f1)), (3, f2, null))
+          .toDF("id", "f", "fs")
+        df.cache()
+        try {
+          checkAnswer(df.select("id", "f"), Seq(Row(1, f1), Row(2, null), Row(3, f2)))
+          checkAnswer(df, Seq(Row(1, f1, Seq(f2)), Row(2, null, Seq(f1)), Row(3, f2, null)))
+        } finally {
+          df.unpersist()
+          InMemoryRelation.clearSerializer()
+        }
+      }
+    }
+
+    // A wide schema: more columns than spark.sql.codegen.maxFields.
+    withSQLConf(
+      SQLConf.CACHE_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "3") {
+      val df = Seq((1, 2, 3, f1), (4, 5, 6, null)).toDF("a", "b", "c", "f")
+      df.cache()
+      try {
+        checkAnswer(df, Seq(Row(1, 2, 3, f1), Row(4, 5, 6, null)))
+      } finally {
+        df.unpersist()
+        InMemoryRelation.clearSerializer()
+      }
+    }
   }
 
   test("caching with null values") {
@@ -578,6 +630,8 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     assert(ArrowUtils.isSupportedByArrow(DecimalType(10, 2)))
     assert(ArrowUtils.isSupportedByArrow(NullType))
     assert(ArrowUtils.isSupportedByArrow(CalendarIntervalType))
+    assert(ArrowUtils.isSupportedByArrow(FileType()))
+    assert(ArrowUtils.isSupportedByArrow(FileType.external))
 
     // Complex types
     assert(ArrowUtils.isSupportedByArrow(ArrayType(IntegerType)))
@@ -2199,7 +2253,9 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     (new ExamplePointUDT(), new ExamplePoint(1.0, 2.0)),
     (VariantType, sampleVariant),
     (GeometryType(4326), Geometry.fromWKB(wkbPoint, 4326)),
-    (GeographyType(4326), Geography.fromWKB(wkbPoint, 4326)))
+    (GeographyType(4326), Geography.fromWKB(wkbPoint, 4326)),
+    (FileType.external, new FileRef("s3://bucket/dir/doc.pdf", 10L, 2048L, "application/pdf",
+      "MD5:abc")))
 
   // Maps a DataType to a stable key identifying which isSupportedByArrow branch claims it. Two
   // types share a key iff they are accepted by the same case arm. Used by the coverage test below
@@ -2233,6 +2289,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     case _: GeometryType => "geometry"
     case _: GeographyType => "geography"
     case _: VariantType => "variant"
+    case _: FileType => "file"
     case _ => s"UNSUPPORTED($dt)"
   }
 
@@ -2247,7 +2304,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     YearMonthIntervalType(), DayTimeIntervalType(),
     CalendarIntervalType, ArrayType(IntegerType), StructType(Seq(StructField("a", IntegerType))),
     MapType(StringType, IntegerType), new ExamplePointUDT(), GeometryType(4326),
-    GeographyType(4326), VariantType)
+    GeographyType(4326), VariantType, FileType.external)
 
   test("topLevelTypeSamples covers every isSupportedByArrow branch") {
     // Cross-checks the hand-written sample list against isSupportedByArrow so the two cannot drift:

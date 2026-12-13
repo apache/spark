@@ -262,6 +262,8 @@ object ResolveExecuteImmediate {
         }
       case None => null
     }
-    SqlScriptingContextManager.create(newContextManager).runWith(f)
+    SqlScriptingContextManager.create(newContextManager).runWith {
+      SuppliedLocalScopeRegistry.create(Nil).runWith(f)
+    }
   }
 }

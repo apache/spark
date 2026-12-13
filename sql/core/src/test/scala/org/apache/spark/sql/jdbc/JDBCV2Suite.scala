@@ -33,7 +33,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, R
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, IndexAlreadyExistsException, NoSuchIndexException}
 import org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, LocalLimit, Offset, Sort}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LocalLimit, Offset, Sort}
 import org.apache.spark.sql.connector.{IntegralAverage, NondeterministicIntegralAverage, StrLen}
 import org.apache.spark.sql.connector.catalog.{Catalogs, Identifier, TableCatalog}
 import org.apache.spark.sql.connector.catalog.functions.{ScalarFunction, UnboundFunction}
@@ -2252,6 +2252,44 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       "rpad(name, 5, '*') = 'jen**'")
     checkPushedInfo(df10, "[NAME IS NOT NULL, (RPAD(NAME, 5, '*')) = 'jen**']")
     checkAnswer(df10, Seq(Row(6, "jen", 12000, 1200, true)))
+  }
+
+  test("CHAR padding preserves JDBC row selection before a throwable projection") {
+    val table = "h2.test.char_raw"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, c CHAR(3))")
+      sql(s"INSERT INTO $table VALUES (0, 'a'), (1, 'a')")
+      for (inScan <- Seq("false", "true")) {
+        withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan,
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "true",
+            SQLConf.ANSI_ENABLED.key -> "true") {
+          val topN = "ORDER BY id DESC LIMIT 1"
+          val queries = Seq(
+            s"SELECT c, 1 DIV id FROM $table $topN" -> Row("a  ", 1L),
+            s"SELECT c, 1 DIV id FROM $table WHERE c = 'a' $topN" -> Row("a  ", 1L),
+            s"SELECT q FROM (SELECT id, c, 1 DIV id AS q FROM $table) t WHERE c = 'a' $topN" ->
+              Row(1L))
+          queries.foreach { case (query, expected) =>
+            val top = sql(query)
+            checkAnswer(top, expected)
+            checkFiltersRemoved(top)
+            checkSortRemoved(top)
+            checkLimitRemoved(top)
+          }
+
+          val aggregate = sql(s"SELECT max(id) FROM $table")
+          checkAggregateRemoved(aggregate)
+          checkAnswer(aggregate, Row(1))
+
+          val joined = sql(s"SELECT l.id FROM $table l JOIN $table r ON l.id = r.id")
+          assert(!joined.queryExecution.optimizedPlan.exists(_.isInstanceOf[Join]))
+          checkAnswer(joined, Seq(Row(0), Row(1)))
+        }
+      }
+    }
   }
 
   test("SPARK-60479: CHAR equality is pushed down with read-side padding") {

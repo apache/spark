@@ -22,7 +22,8 @@ import java.io.{ByteArrayInputStream, IOException}
 import org.apache.avro.file.{DataFileConstants, DataFileStream}
 import org.apache.avro.generic.{GenericDatumReader, GenericRecord}
 
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Binds [[ArchiveReadSuiteBase]]'s hooks to Avro, adding the Avro-only tests that have no
@@ -94,6 +95,23 @@ trait AvroArchiveReadBase extends ArchiveReadSuiteBase {
       while (stream.hasNext) { stream.next(); count += 1 }
       assert(count == 3, s"expected all 3 records read through 1-byte reads, got $count")
     } finally stream.close()
+  }
+
+  test("SPARK-62725: Avro: the DSv2 path refuses to infer a schema for an archive " +
+      "(UNABLE_TO_INFER_SCHEMA)") {
+    // Forcing avro off the V1 source list routes the archive read through the DSv2 AvroTable,
+    // which cannot read archives and must fail with UNABLE_TO_INFER_SCHEMA, not parse raw bytes.
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
+      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+        val e = intercept[AnalysisException] {
+          spark.read.options(readOptions).format(format).load(archive.getCanonicalPath)
+        }
+        assert(e.getCondition == "UNABLE_TO_INFER_SCHEMA",
+          s"expected UNABLE_TO_INFER_SCHEMA on the DSv2 path, got " +
+            s"${e.getCondition}: ${e.getMessage}")
+      }
+    }
   }
 }
 
