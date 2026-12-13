@@ -1889,7 +1889,7 @@ Since Spark 2.2, this can be done using the legacy `mapGroupsWithState` and `fla
 
 Since the Spark 4.0 release, users are encouraged to use the new `transformWithState` operator to build their complex stateful applications. For more details, please refer to the in-depth documentation [here](./structured-streaming-transform-with-state.html).
 
-Though Spark cannot check and force it, the state function should be implemented with respect to the semantics of the output mode. For example, in Update mode Spark doesn't expect that the state function will emit rows which are older than current watermark plus allowed late record delay, whereas in Append mode the state function can emit these rows.
+Though Spark cannot check and force it, the state function should be implemented with respect to the semantics of the output mode. In any output mode, the state function can emit rows with an event time older than the watermark, and Spark does not fail the query for it. A later stateful operator in the same query, such as an aggregation or a deduplication on that event time, drops such rows as late. With an event time timeout, Spark rejects such a chain when the query starts; see [Unsupported Operations](#unsupported-operations). Without one, Spark accepts the chain, and its results are correct only when the state function emits each row once and never with an event time older than the watermark. `transformWithState` with an event time column fails the query when its function emits a row older than the watermark.
 
 ### Unsupported Operations
 There are a few DataFrame/Dataset operations that are not supported with streaming DataFrames/Datasets.
