@@ -494,7 +494,8 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
     }
     val negZeroKey = lowerMax.select(coalesce($"s", Literal(-0.0)).as("t"))
     assert(countBugResult(negZeroKey.groupBy($"t")($"t"), Seq(first($"t"))).isEmpty)
-    // Also where the key is a constant before decorrelation, as for SELECT DISTINCT -0.0D k.
+    // Also where the key is a column that is constant below, as for SELECT DISTINCT -0.0D k,
+    // which is not a constant key.
     assert(countBugResult(Distinct(lowerMax.select(Literal(-0.0).as("t"))), Seq(first($"t")))
       .isEmpty)
     val nanKey = lowerMax.select(coalesce($"s", Literal(Double.NaN)).as("t"))

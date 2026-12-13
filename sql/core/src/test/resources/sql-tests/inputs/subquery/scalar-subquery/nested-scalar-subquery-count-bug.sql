@@ -321,9 +321,9 @@ from t1 order by a1;
 
 -- with a grouping key of -0.0, which execution outputs as 0.0, or as -0.0 where optimization
 -- turns it into a constant first, through a DISTINCT and a GROUP BY, also as the key of a grouped
--- top aggregate and as a constant: a top that reads it keeps the result of before, COUNT(*) gets
--- the fix, and so do a literal key, which execution outputs as it is, and an aggregate function
--- over a -0.0 value, which reads it as it is, also over the key
+-- top aggregate and as a column that is constant below: a top that reads it keeps the result of
+-- before, COUNT(*) gets the fix, and so do a constant key, which execution outputs as it is, and an
+-- aggregate function over a -0.0 value, which reads it as it is, also over the key
 select a1, ( select count(*) filter (where cast(m as string) = '-0.0') from (select distinct
   -coalesce(sum(cast(b2 as double)), 0D) m from t2 where t1.a1 = t2.b1) ) a
 from t1 order by a1;

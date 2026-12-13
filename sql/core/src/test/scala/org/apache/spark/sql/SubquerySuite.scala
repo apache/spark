@@ -4109,7 +4109,7 @@ class SubquerySuite extends SharedSparkSession
   test("SPARK-60501: the top aggregate of a subquery with a computed result is simplified like " +
       "others") {
     // The top aggregate is kept for the count bug, and still loses a DISTINCT that does not
-    // change its result, also without a GROUP BY, and literal and repeated grouping keys.
+    // change its result, also without a GROUP BY, and constant and repeated grouping keys.
     withTempView("a", "b") {
       sql("CREATE TEMP VIEW a AS SELECT * FROM VALUES (1), (2) AS a(k)")
       sql("CREATE TEMP VIEW b AS SELECT * FROM VALUES (1, 100L), (1, 200L) AS b(k, v)")
