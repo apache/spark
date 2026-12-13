@@ -20,6 +20,7 @@ package org.apache.spark.sql.streaming
 import java.io.File
 
 import org.apache.hadoop.fs.Path
+import org.apache.logging.log4j.Level
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
@@ -359,6 +360,37 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
         testStream(joined)(
           AddData(leftInput, (1, 5L)),
           expectNotEvicted("NON_RISING_BOUND", side, joinTypeSql))
+      }
+    }
+  }
+
+  // An input whose unmatched rows the join does not emit is not rejected, but no conjunct evicts
+  // it, so the query logs that its state grows without limit. The negative-sign conjunct bounds
+  // both inputs. A constant-only conjunct on one input of such a join is pushed into that input,
+  // so the join condition does not bound it, and no version evicts it.
+  for ((joinType, joinTypeSql) <- Seq(("inner", "INNER"), ("left_semi", "LEFT SEMI"))) {
+    test(s"a new $joinType join whose only range condition is negative-sign logs that its " +
+        "state grows without limit") {
+      withJoinStateVersion(2) {
+        val (leftInput, rightInput, left, right) = inputs()
+        val joined = left.join(right, expr(negativeSign), joinType)
+          .select($"leftKey", $"lt".cast("long"))
+        val logAppender = new LogAppender("never evicted input")
+        withLogAppender(logAppender, level = Some(Level.WARN)) {
+          testStream(joined)(
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, 50L)), AddData(rightInput, (1, 60L)))),
+            CheckNewAnswer(Row(1, 50L)))
+        }
+        val warnings = logAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+          .filter(_.contains("is never evicted, so its state grows without limit"))
+        Seq(("left", "`lt` >= `rt`"), ("right", "`rt` >= `lt`")).foreach { case (side, fix) =>
+          assert(warnings.exists(w =>
+            w.contains(s"The $side input of a stream-stream $joinTypeSql join") &&
+              w.contains(s"such as $fix - INTERVAL 10 MINUTES")), warnings)
+        }
+        assert(warnings.forall(_.contains("does not rise with the other input's watermark")),
+          warnings)
       }
     }
   }

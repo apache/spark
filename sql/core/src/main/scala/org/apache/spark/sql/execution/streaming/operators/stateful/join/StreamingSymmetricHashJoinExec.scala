@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLId
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.streaming.operators.stateful.{SchemaValidationUtils, StatefulOperatorCustomMetric, StatefulOperatorCustomSumMetric, StatefulOperatorStateInfo, StatefulOperatorsUtils, StatefulOpStateStoreCheckpointInfo, StateStoreWriter, WatermarkSupport}
@@ -393,12 +394,28 @@ case class StreamingSymmetricHashJoinExec(
           // Earlier versions took every conjunct, so the analysis accepts an input that the
           // condition bounds only through conjuncts whose cutoff does not rise with the other
           // input's watermark. With the rules of this run, no conjunct gives it a cutoff, also
-          // over the whole input, so the join never emits its unmatched rows.
-          case JoinStateEviction.NotEvicted
-              if emitsUnmatchedRows(side) && boundedOnlyWithoutRisingCutoff(side) =>
-            throw new AnalysisException(
-              errorClass = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.NON_RISING_BOUND",
-              messageParameters = Map("side" -> side.toString, "joinType" -> joinType.sql))
+          // over the whole input, so the join never emits its unmatched rows, and an input whose
+          // unmatched rows the join does not emit is never evicted.
+          case JoinStateEviction.NotEvicted if boundedOnlyWithoutRisingCutoff(side) =>
+            if (emitsUnmatchedRows(side)) {
+              throw new AnalysisException(
+                errorClass = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.NON_RISING_BOUND",
+                messageParameters = Map("side" -> side.toString, "joinType" -> joinType.sql))
+            }
+            // The conjuncts refer to a watermarked column of each input, so both exist.
+            val (input, other) = inputsOf(side)
+            def eventTime(attrs: Seq[Attribute]): String = attrs
+              .find(_.metadata.contains(EventTimeWatermark.delayKey))
+              .map(a => toSQLId(Seq(a.name))).getOrElse("the event time")
+            val example = s"${eventTime(input)} >= ${eventTime(other)} - INTERVAL 10 MINUTES"
+            logWarning(log"The ${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
+              log"${MDC(JOIN_TYPE, joinType.sql)} join is never evicted, so its state grows " +
+              log"without limit: its join condition bounds it only through conditions whose " +
+              log"cutoff does not rise with the other input's watermark, such as a sum of both " +
+              log"event times compared with a constant. Add a condition that bounds its event " +
+              log"time from below by the other input's event time, such as " +
+              log"${MDC(EXPR, example)}, where the interval is how far the event time of a " +
+              log"matching row of the other input can be ahead.")
           // Only the cutoff solved over the whole input can evict it, through another column.
           // An input that the condition does not bound at all is not evicted either, which the
           // analysis accepts for one input of a full outer join, so it gets neither case.
