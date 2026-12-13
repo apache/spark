@@ -76,6 +76,7 @@ import org.apache.spark.internal.config.Tests.IS_TESTING
 import org.apache.spark.internal.config.UI._
 import org.apache.spark.internal.config.Worker._
 import org.apache.spark.launcher.SparkLauncher
+import org.apache.spark.memory.SparkOutOfMemoryError
 import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.serializer.{DeserializationStream, SerializationStream, Serializer, SerializerInstance}
 import org.apache.spark.status.api.v1.{StackTrace, ThreadStackTrace}
@@ -1342,9 +1343,10 @@ private[spark] object Utils
 
   /**
    * Executes `block`, and if it throws, runs `failureCallback` and rethrows the original
-   * throwable. A throwable from `failureCallback` is logged and added to the original one as
-   * suppressed instead of replacing it. Use this to release resources that `block` would otherwise
-   * hand off to its caller, such as closing a stream when writing to it fails.
+   * throwable. A non-fatal callback failure is logged and suppressed on the original throwable.
+   * A fatal callback failure takes precedence over a non-fatal original throwable, which is
+   * suppressed on it, so that the executor can detect the fatal error. Use this to release
+   * resources that `block` would otherwise hand off to its caller.
    *
    * Unlike [[tryWithSafeFinallyAndFailureCallbacks]], this neither logs the original error nor
    * marks the task as failed, so it can also be used where the caller might handle the error or
@@ -1362,6 +1364,12 @@ private[spark] object Utils
           failureCallback
         } catch {
           case callbackError: Throwable if callbackError ne t =>
+            if (isFatalError(callbackError) &&
+                !callbackError.isInstanceOf[SparkOutOfMemoryError] &&
+                (!isFatalError(t) || t.isInstanceOf[SparkOutOfMemoryError])) {
+              callbackError.addSuppressed(t)
+              throw callbackError
+            }
             t.addSuppressed(callbackError)
             // Log it, since callers such as the task-kill path do not log the suppressed errors.
             try {

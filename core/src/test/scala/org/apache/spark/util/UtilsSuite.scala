@@ -1483,6 +1483,25 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     TaskContext.unset()
   }
 
+  test("SPARK-62048: tryWithSafeFailureCallback preserves fatal callback errors") {
+    val original = new InterruptedException("task interrupted")
+    val cleanup = new OutOfMemoryError("cleanup failed")
+    val thrown = intercept[OutOfMemoryError] {
+      Utils.tryWithSafeFailureCallback(throw original)(throw cleanup)
+    }
+    assert(thrown eq cleanup)
+    assert(thrown.getSuppressed.toSeq === Seq(original))
+    assert(org.apache.spark.executor.Executor.isFatalError(thrown, 1))
+
+    val fatalOriginal = new OutOfMemoryError("block failed")
+    val secondFatal = new OutOfMemoryError("cleanup failed")
+    val thrownOriginal = intercept[OutOfMemoryError] {
+      Utils.tryWithSafeFailureCallback(throw fatalOriginal)(throw secondFatal)
+    }
+    assert(thrownOriginal eq fatalOriginal)
+    assert(thrownOriginal.getSuppressed.toSeq === Seq(secondFatal))
+  }
+
   test("tryWithSafeFailureCallback preserves the original error if logging fails") {
     val original = new IllegalStateException("block failed")
     val cleanup = new IllegalStateException("cleanup failed")
