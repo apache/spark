@@ -296,10 +296,13 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
 
       expected = Option(time(18, 12, 15, zid = zid))
       checkStringToTimestamp("18:12:15", expected)
+      checkStringToTimestamp(" T18:12:15", expected)
+      checkStringToTimestamp("\t T18:12:15\r", expected)
 
       zoneId = getZoneId("+07:30")
       expected = Option(time(18, 12, 15, 123120, zid = zoneId))
       checkStringToTimestamp("T18:12:15.12312+7:30", expected)
+      checkStringToTimestamp(" T18:12:15.12312+7:30", expected)
       checkStringToTimestamp("T18:12:15.12312 UTC+07:30", expected)
       checkStringToTimestamp("T18:12:15.12312+0730", expected)
 
@@ -330,6 +333,7 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
       checkStringToTimestamp("", None)
       checkStringToTimestamp("    ", None)
       checkStringToTimestamp("+", None)
+      checkStringToTimestamp(" +T18:12:15", None)
       checkStringToTimestamp("T", None)
       checkStringToTimestamp("2015-03-18T", None)
       checkStringToTimestamp("12::", None)
