@@ -172,17 +172,25 @@ class V2ExpressionUtilsSuite extends SparkFunSuite {
     // e.g. a builder for a source with a native STARTS_WITH function, which takes a column too
     val builder = new V2ExpressionSQLBuilder() {
       override protected def isSupportedLikePattern(name: String, pattern: V2Expression): Boolean =
-        name == "STARTS_WITH" && pattern.isInstanceOf[NamedReference]
+        super.isSupportedLikePattern(name, pattern) ||
+          (name == "STARTS_WITH" && pattern.isInstanceOf[NamedReference])
       override protected def visitStartsWith(l: String, r: String): String =
         s"STARTS_WITH($l, $r)"
     }
-    def predicate(name: String): V2Predicate =
-      new V2Predicate(name, Array[V2Expression](FieldReference("email"), FieldReference("prefix")))
-    assert(builder.build(predicate("STARTS_WITH")) === "STARTS_WITH(email, prefix)")
+    def predicate(name: String, pattern: V2Expression): V2Predicate =
+      new V2Predicate(name, Array[V2Expression](FieldReference("email"), pattern))
+
+    val literal = LiteralValue(UTF8String.fromString("ab"), StringType)
+    assert(builder.build(predicate("STARTS_WITH", literal)) === "STARTS_WITH(email, 'ab')")
+    assert(builder.build(predicate("ENDS_WITH", literal)) === raw"email LIKE '%ab' ESCAPE '\'")
+    assert(builder.build(predicate("CONTAINS", literal)) === raw"email LIKE '%ab%' ESCAPE '\'")
+
+    val column = FieldReference("prefix")
+    assert(builder.build(predicate("STARTS_WITH", column)) === "STARTS_WITH(email, prefix)")
     Seq("ENDS_WITH", "CONTAINS").foreach { name =>
       checkError(
         exception = intercept[SparkIllegalArgumentException] {
-          builder.build(predicate(name))
+          builder.build(predicate(name, column))
         },
         condition = "UNEXPECTED_V2_EXPRESSION",
         parameters = Map("expr" -> s"$name(email, prefix)"))
