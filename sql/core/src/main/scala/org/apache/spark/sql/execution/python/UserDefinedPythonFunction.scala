@@ -345,6 +345,10 @@ class UserDefinedPythonTableFunctionAnalyzeRunner(
 
   override val workerModule = "pyspark.sql.worker.analyze_udtf"
 
+  // Its call only reads, so an interrupt of the calling thread, as when a query is cancelled,
+  // ends it.
+  override protected def endsOnInterrupt: Boolean = true
+
   override protected def writeToPython(dataOut: DataOutputStream, pickler: Pickler): Unit = {
     // Send Python UDTF
     PythonWorkerUtils.writeUTF(name, dataOut)

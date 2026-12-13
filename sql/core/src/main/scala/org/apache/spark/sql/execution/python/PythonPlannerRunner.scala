@@ -48,6 +48,15 @@ abstract class PythonPlannerRunner[T](func: PythonFunction) extends Logging {
 
   protected def receiveFromPython(dataIn: DataInputStream): T
 
+  /**
+   * Whether an interrupt of the calling thread ends the wait for the worker's reply, with an
+   * `InterruptedException`. The worker is then destroyed. It is off by default, so that a call
+   * with side effects, such as a commit or abort, is not cut off halfway. A runner opts in only
+   * when its call has no side effects, and its callers let the `InterruptedException` through and
+   * keep no result of a failed call.
+   */
+  protected def endsOnInterrupt: Boolean = false
+
   def runInPython(useDaemon: Boolean = SparkEnv.get.conf.get(PYTHON_USE_DAEMON)): T = {
     val env = SparkEnv.get
     val bufferSize: Int = env.conf.get(BUFFER_SIZE)
@@ -214,6 +223,11 @@ abstract class PythonPlannerRunner[T](func: PythonFunction) extends Logging {
       val buf = ByteBuffer.wrap(b, off, len)
       var n = 0
       while (n == 0) {
+        // An interrupted thread's select() returns at once, and the interrupt status stays set,
+        // so without this check the loop spins until the worker replies.
+        if (endsOnInterrupt && Thread.interrupted()) {
+          throw new InterruptedException()
+        }
         idleTimeoutHandler.select(buffer.hasRemaining)
         if (worker.selectionKey.isReadable) {
           n = idleTimeoutHandler.read(buf)
