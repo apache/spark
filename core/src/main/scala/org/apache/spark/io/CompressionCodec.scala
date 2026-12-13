@@ -175,7 +175,7 @@ class LZFCompressionCodec(conf: SparkConf) extends CompressionCodec {
 
   override def compressedOutputStream(s: OutputStream): OutputStream = {
     if (parallelCompression) {
-      new FailureGuardedLZFOutputStream(new PLZFOutputStream(s))
+      new FailureGuardedLZFOutputStream(new PLZFOutputStream(s), s)
     } else {
       new LZFOutputStream(s).setFinishBlockOnFlush(true)
     }
@@ -188,11 +188,13 @@ class LZFCompressionCodec(conf: SparkConf) extends CompressionCodec {
  * Stops using a parallel LZF stream once one of its operations has failed. If a write is
  * interrupted while waiting for a free buffer, compress-lzf 1.2.1 keeps the buffer it has already
  * submitted as its current buffer, so a later flush() or close() submits it again and can block
- * forever. After a failure, write() and flush() throw and close() is a no-op, which leaves the
- * failed stream to the garbage collector, as when it is not closed at all.
+ * forever. After a failure, write() and flush() throw, and close() closes only `sink`, the stream
+ * that `out` writes to, leaving the failed codec to the garbage collector.
  */
-private[io] class FailureGuardedLZFOutputStream(out: OutputStream) extends OutputStream {
+private[io] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputStream)
+  extends OutputStream {
   private var failed = false
+  private var sinkClosed = false
 
   private def guard(f: => Unit): Unit = {
     if (failed) {
@@ -212,7 +214,14 @@ private[io] class FailureGuardedLZFOutputStream(out: OutputStream) extends Outpu
 
   override def flush(): Unit = guard(out.flush())
 
-  override def close(): Unit = if (!failed) guard(out.close())
+  override def close(): Unit = {
+    if (!failed) {
+      guard(out.close())
+    } else if (!sinkClosed) {
+      sinkClosed = true
+      sink.close()
+    }
+  }
 }
 
 

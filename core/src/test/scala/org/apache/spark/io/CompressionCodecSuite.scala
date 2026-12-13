@@ -126,7 +126,11 @@ class CompressionCodecSuite extends SparkFunSuite {
       override def flush(): Unit = call("flush")
       override def close(): Unit = call("close")
     }
-    val out = new FailureGuardedLZFOutputStream(inner)
+    var sinkCloseCalls = 0
+    val sink = new ByteArrayOutputStream() {
+      override def close(): Unit = sinkCloseCalls += 1
+    }
+    val out = new FailureGuardedLZFOutputStream(inner, sink)
     val thrown = intercept[RuntimeException](out.write(new Array[Byte](16), 0, 16))
     assert(thrown eq failure)
     // MemoryStore cleanup closes the serializer, which flushes into this stream, and then
@@ -137,9 +141,11 @@ class CompressionCodecSuite extends SparkFunSuite {
     out.close()
     out.close()
     assert(callsAfterFailure.isEmpty)
+    // The stream the codec writes to is still closed, once.
+    assert(sinkCloseCalls === 1)
   }
 
-  test("SPARK-62048: parallel lzf output stream rethrows a close failure once") {
+  test("SPARK-62048: parallel lzf output stream does not close the codec again") {
     val failure = new IllegalStateException("close failed")
     var closeCalls = 0
     val inner = new OutputStream {
@@ -149,11 +155,17 @@ class CompressionCodecSuite extends SparkFunSuite {
         throw failure
       }
     }
-    val out = new FailureGuardedLZFOutputStream(inner)
+    var sinkCloseCalls = 0
+    val sink = new ByteArrayOutputStream() {
+      override def close(): Unit = sinkCloseCalls += 1
+    }
+    val out = new FailureGuardedLZFOutputStream(inner, sink)
     out.write(1)
     assert(intercept[IllegalStateException](out.close()) eq failure)
     out.close()
+    out.close()
     assert(closeCalls === 1)
+    assert(sinkCloseCalls === 1)
   }
 
   test("snappy compression codec") {
