@@ -31,7 +31,7 @@ import org.scalatest.time.Span
 import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.{AnalysisException, Dataset, Encoders}
+import org.apache.spark.sql.{AnalysisException, Dataset, Encoders, Row}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project}
 import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2ScanRelation
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog,
@@ -198,6 +198,57 @@ class StreamingQueryManagerSuite extends StreamTest {
       assert(!run("a"))
       rewriteOffsetLogConf(checkpointDir)(_ - SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key)
       assert(run("b"))
+    }
+  }
+
+  test("SPARK-60178: inexact arithmetic keeps the re-association of its checkpoint") {
+    // Runs a query over a new stream with the checkpoint, restarting it once per element of
+    // `reassociate`, and returns the result after each run.
+    def runs(checkpointDir: File, reassociate: Boolean*)(
+        beforeRestart: => Unit): Seq[Seq[Row]] = {
+      val input = MemoryStream[(Double, Double, Double, Double, Double, Double)]
+      reassociate.zipWithIndex.map { case (legacy, i) =>
+        if (i > 0) beforeRestart
+        // The query is analyzed with the setting of the session that starts it.
+        withSQLConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key -> legacy.toString) {
+          // Re-associating the chains lets subexpression elimination reuse the first sum and
+          // the first product, which changes the grouping keys from (1.0, Infinity) to (0.0, NaN).
+          val query = input.toDF().toDF("a", "b", "c", "x", "y", "z")
+            .selectExpr(
+              "((a + b) + c) - (a + (b + c)) AS k1", "((x * y) * z) - (x * (y * z)) AS k2")
+            .groupBy("k1", "k2")
+            .count()
+            .writeStream
+            .format("memory")
+            .queryName("spark_60178")
+            .outputMode("complete")
+            .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            .start()
+          try {
+            input.addData((1.0E16, -1.0E16, 1.0, 1.0E200, 1.0E200, 1.0E-200))
+            query.processAllAvailable()
+            spark.table("spark_60178").collect().toSeq
+          } finally {
+            query.stop()
+          }
+        }
+      }
+    }
+
+    withSQLConf(SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+      withTempDir { checkpointDir =>
+        assert(runs(checkpointDir, false, true)(()) === Seq(
+          Seq(Row(1.0, Double.PositiveInfinity, 1L)),
+          Seq(Row(1.0, Double.PositiveInfinity, 2L))))
+      }
+      withTempDir { checkpointDir =>
+        // A checkpoint written before the config existed.
+        val results = runs(checkpointDir, true, false) {
+          rewriteOffsetLogConf(checkpointDir)(
+            _ - SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key)
+        }
+        assert(results === Seq(Seq(Row(0.0, Double.NaN, 1L)), Seq(Row(0.0, Double.NaN, 2L))))
+      }
     }
   }
 

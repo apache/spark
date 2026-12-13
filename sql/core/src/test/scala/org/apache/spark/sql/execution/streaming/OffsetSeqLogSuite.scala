@@ -247,6 +247,20 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     assert(metadata.conf.get(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key).contains("1"))
   }
 
+  test("SPARK-60178: inexact arithmetic re-associates for old checkpoints") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    assert(!metadata.conf.contains(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key))
+    assert(OffsetSeqMetadata.readValue(
+      metadata, SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC) == "true")
+  }
+
+  test("SPARK-60178: new checkpoints record the re-association of inexact arithmetic") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC.key).contains("false"))
+  }
+
   test("SPARK-60885: avoidDoubleFilterEval defaults to false for checkpoints written " +
       "before Spark 4.2") {
     val key = SQLConf.AVOID_DOUBLE_FILTER_EVAL
