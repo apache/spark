@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql
 
-import java.time.LocalDateTime
+import java.time.{LocalDate, LocalDateTime}
 
 import org.apache.spark.sql.catalyst.expressions.IntegralLiteralTestUtils.{negativeInt, positiveInt}
 import org.apache.spark.sql.internal.SQLConf
@@ -265,7 +265,7 @@ class UnwrapCastInComparisonEndToEndSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62378: Support unwrap date type to string type") {
+  test("SPARK-62378: Support unwrap string type to date type") {
     withTable(t) {
       val d1 = java.sql.Date.valueOf("2023-06-15")
       val d2 = java.sql.Date.valueOf("2024-01-01")
@@ -288,6 +288,45 @@ class UnwrapCastInComparisonEndToEndSuite extends SharedSparkSession {
       checkAnswer(df.where("cast(d as string) < '+10000-04-09'"), Seq.empty)
       checkAnswer(df.where("cast(d as string) >= '+10000-04-09'"), Seq(Row(d1), Row(d2)))
       checkAnswer(df.where("cast(d as string) > '+10000-04-09'"), Seq(Row(d1), Row(d2)))
+    }
+  }
+
+  test("SPARK-62378: pushdown must not corrupt a literal in the Julian/Gregorian cutover gap") {
+    withSQLConf(
+        SQLConf.DATETIME_JAVA8API_ENABLED.key -> "false",
+        SQLConf.PARQUET_FILTER_PUSHDOWN_DATE_ENABLED.key -> "true") {
+      withTable(t) {
+        // `LocalDate.of` is purely Proleptic Gregorian. Unlike `java.sql.Date.valueOf`, which
+        // goes through the JVM's hybrid Julian/Gregorian `Calendar` and could itself shift an
+        // ambiguous date before the table is even written, this is guaranteed to store exactly
+        // 1582-10-10 -- a date inside the 1582-10-05..1582-10-14 gap that doesn't exist in that
+        // hybrid calendar.
+        val d = LocalDate.of(1582, 10, 10)
+        Seq(d).toDF("d").write.saveAsTable(t)
+        val df = spark.table(t)
+
+        // Assert on `cast(d as string)`, not the raw `d` column: with java8API disabled (the
+        // default), collecting `d` itself converts it to `java.sql.Date` via the very
+        // `DateTimeUtils.toJavaDate` round trip under test, which would corrupt the expected
+        // value the same way and mask the bug this test exists to catch. Casting to string
+        // instead goes through the java.time-based formatter, which stays in the Proleptic
+        // Gregorian calendar throughout.
+        //
+        // Without the range-predicate guard, the rule rewrites the filter below into
+        // `d = date'1582-10-10'`. Parquet predicate pushdown then converts that literal to an
+        // external filter value via the same `toJavaDate` round trip, which collapses it to
+        // 1582-10-15 -- a value that matches no row -- so the pushed-down filter silently drops
+        // the only row instead of keeping it.
+        checkAnswer(
+          df.where("cast(d as string) = '1582-10-10'").selectExpr("cast(d as string)"),
+          Row("1582-10-10"))
+        checkAnswer(
+          df.where("cast(d as string) <= '1582-10-10'").selectExpr("cast(d as string)"),
+          Row("1582-10-10"))
+        checkAnswer(
+          df.where("cast(d as string) >= '1582-10-10'").selectExpr("cast(d as string)"),
+          Row("1582-10-10"))
+      }
     }
   }
 

@@ -169,6 +169,20 @@ object RebaseDateTime {
   private final val julianEndDate = LocalDate.of(1582, 10, 4)
 
   /**
+   * Whether `localDate` falls in 1582-10-05 through 1582-10-14: the 10 days dropped when the
+   * Julian calendar switched to the Gregorian calendar, which don't exist in the hybrid
+   * Julian/Gregorian calendar used by Spark 2.4 and earlier (and by `java.sql.Date`/`Calendar`).
+   * `localRebaseGregorianToJulianDays` collapses every day in this gap to 1582-10-15, since the
+   * hybrid calendar has no day to represent them.
+   */
+  private def isInGregorianJulianGap(localDate: LocalDate): Boolean =
+    localDate.isAfter(julianEndDate) && localDate.isBefore(gregorianStartDate)
+
+  /** Same as above, for `days` since the epoch 1970-01-01 in Proleptic Gregorian calendar. */
+  private[sql] def isInGregorianJulianGap(days: Int): Boolean =
+    isInGregorianJulianGap(LocalDate.ofEpochDay(days))
+
+  /**
    * Converts the given number of days since the epoch day 1970-01-01 to a local date in Proleptic
    * Gregorian calendar, interprets the result as a local date in Julian calendar, and takes the
    * number of days since the epoch from the Julian local date.
@@ -186,10 +200,8 @@ object RebaseDateTime {
    *   The rebased number of days in Julian calendar.
    */
   private[sql] def localRebaseGregorianToJulianDays(days: Int): Int = {
-    var localDate = LocalDate.ofEpochDay(days)
-    if (localDate.isAfter(julianEndDate) && localDate.isBefore(gregorianStartDate)) {
-      localDate = gregorianStartDate
-    }
+    val epochDate = LocalDate.ofEpochDay(days)
+    val localDate = if (isInGregorianJulianGap(epochDate)) gregorianStartDate else epochDate
     val utcCal = new Calendar.Builder()
       // `gregory` is a hybrid calendar that supports both
       // the Julian and Gregorian calendar systems

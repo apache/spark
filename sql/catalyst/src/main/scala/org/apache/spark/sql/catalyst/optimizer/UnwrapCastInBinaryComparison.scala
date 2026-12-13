@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, INSET}
 import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType}
-import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.catalyst.util.{DateTimeUtils, RebaseDateTime}
 import org.apache.spark.sql.internal.LegacyBehaviorPolicy
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
@@ -446,24 +446,29 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
     if (!roundTrips) {
       None
     } else {
-      val rewritten = exp.withNewChildren(Seq(fromExp, Literal(dateValue, DateType)))
-      // Needed only by the range-predicate cases below -- the Equality case doesn't check
-      // fromExp or the range at all -- but it's always safe to compute: `dateValue` is already
-      // known non-null and of DateType here, so it's always an `Int`.
+      // `dateValue` is already known non-null and of DateType here, so it's always an `Int`.
       val dateDays = dateValue.asInstanceOf[Int]
-      // The range-predicate rewrite embeds `fromExp` twice (the range guard plus the rewritten
-      // comparison), so it's only safe when re-evaluating `fromExp` is cheap -- the same bar
-      // `CollapseProject.isCheap` uses to decide whether an expression may be duplicated -- and
-      // deterministic, so that the two copies are guaranteed to agree.
-      val canRewriteRangePredicate = CollapseProject.isCheap(fromExp) && fromExp.deterministic &&
-        dateDays >= minDateDays && dateDays <= maxDateDays
-      exp match {
-        case Equality(_, _) => Some(rewritten)
-        case _: LessThan | _: LessThanOrEqual if canRewriteRangePredicate =>
-          Some(Or(rewritten, GreaterThan(fromExp, maxDateLit)))
-        case _: GreaterThan | _: GreaterThanOrEqual if canRewriteRangePredicate =>
-          Some(And(rewritten, LessThanOrEqual(fromExp, maxDateLit)))
-        case _ => None
+      // These days collapse to the same JDBC/Parquet/ORC pushdown filter value (see
+      // `RebaseDateTime.isInGregorianJulianGap`), so decline every operator here, since Equality
+      // below never checks the literal's range otherwise.
+      if (RebaseDateTime.isInGregorianJulianGap(dateDays)) {
+        None
+      } else {
+        val rewritten = exp.withNewChildren(Seq(fromExp, Literal(dateValue, DateType)))
+        // The range-predicate rewrite embeds `fromExp` twice (the range guard plus the rewritten
+        // comparison), so it's only safe when re-evaluating `fromExp` is cheap -- the same bar
+        // `CollapseProject.isCheap` uses to decide whether an expression may be duplicated -- and
+        // deterministic, so that the two copies are guaranteed to agree.
+        val canRewriteRangePredicate = CollapseProject.isCheap(fromExp) && fromExp.deterministic &&
+          dateDays >= minDateDays && dateDays <= maxDateDays
+        exp match {
+          case Equality(_, _) => Some(rewritten)
+          case _: LessThan | _: LessThanOrEqual if canRewriteRangePredicate =>
+            Some(Or(rewritten, GreaterThan(fromExp, maxDateLit)))
+          case _: GreaterThan | _: GreaterThanOrEqual if canRewriteRangePredicate =>
+            Some(And(rewritten, LessThanOrEqual(fromExp, maxDateLit)))
+          case _ => None
+        }
       }
     }
   }

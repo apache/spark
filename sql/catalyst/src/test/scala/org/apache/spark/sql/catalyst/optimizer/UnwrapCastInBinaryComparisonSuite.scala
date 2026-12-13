@@ -448,7 +448,7 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     doTest(tsNTZLit2, timePartsAllZero = false)
   }
 
-  test("SPARK-62378: Support unwrap date type to string type") {
+  test("SPARK-62378: Support unwrap string type to date type") {
     val maxDateLit = Literal.create(LocalDate.of(9999, 12, 31), DateType)
     val dateToStrCast = Cast(f7, StringType)
     val dateLit = Literal.create(LocalDate.of(2023, 1, 1), DateType)
@@ -701,6 +701,38 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
       assert(original.eval(outOfRangeRow) == false)
       checkEvaluation(optimized, original.eval(outOfRangeRow), outOfRangeRow)
     }
+  }
+
+  test("SPARK-62378: falls back for every operator when the literal falls in the " +
+    "1582-10-05..1582-10-14 Julian/Gregorian cutover gap") {
+    // These 10 days don't exist in the hybrid Julian/Gregorian calendar that
+    // `DateTimeUtils.toJavaDate`/`fromJavaDate` round-trip a DateType value through when JDBC,
+    // Parquet or ORC build a pushdown filter: every day in the gap collapses to the same
+    // external representation (1582-10-15), which would silently corrupt the pushed-down filter.
+    // So the rewrite must decline here for every operator, including `=`/`<=>`, which otherwise
+    // never checks the literal's range at all.
+    val g: AttributeReference = testRelation.output(6).asInstanceOf[AttributeReference]
+    val dateToStrCast = Cast(g, StringType)
+
+    for (day <- 5 to 14) {
+      val gapLit = f"1582-10-$day%02d"
+      for (original <- Seq(
+          dateToStrCast < gapLit,
+          dateToStrCast <= gapLit,
+          dateToStrCast > gapLit,
+          dateToStrCast >= gapLit,
+          dateToStrCast === gapLit,
+          dateToStrCast <=> gapLit)) {
+        // No rewrite at all: the optimized plan keeps the original Cast-based comparison.
+        assertEquivalent(original, original, evaluate = false)
+      }
+    }
+
+    // Just outside the gap on either side, the rewrite still fires as usual.
+    val beforeGapLit = Literal.create(LocalDate.of(1582, 10, 4), DateType)
+    val afterGapLit = Literal.create(LocalDate.of(1582, 10, 15), DateType)
+    assertEquivalent(Cast(f7, StringType) === "1582-10-04", f7 === beforeGapLit)
+    assertEquivalent(Cast(f7, StringType) === "1582-10-15", f7 === afterGapLit)
   }
 
   test("SPARK-46502: Support unwrap timestamp_ntz to timestamp type") {
