@@ -377,15 +377,16 @@ object GeneratorNestedColumnAliasing {
 
       // A FILE is not pruned, so a field extractor cannot be pushed into a FILE that the
       // generator produces, such as an element of an `ARRAY<FILE>`, or a FILE that a lookup
-      // reads out of a field of the element, such as `d.files[0].uri`. Only a generator whose
-      // output holds a FILE can produce one, so the project list is walked only then. A FILE
-      // reached through struct fields alone is different: the collected chain ends at the FILE
+      // reads out of a field of the element, such as `d.files[0].uri`, when all references are
+      // generator outputs. The project list is walked only when the generator output holds a FILE.
+      // A FILE reached through struct fields is different: the collected chain ends at the FILE
       // (see `collectNestedGetStructFields`), so `d.f.uri` pushes `d.f` into the generator.
       val accessesGeneratorFileField =
         g.qualifiedGeneratorOutput.exists(_.dataType.existsRecursively(_.isInstanceOf[FileType])) &&
           projectList.exists(_.exists {
             case GetStructField(c, _, _) if c.dataType.isInstanceOf[FileType] =>
-              !c.isInstanceOf[GetStructField] && c.references.intersect(generatorOutputSet).nonEmpty
+              !c.isInstanceOf[GetStructField] && c.references.nonEmpty &&
+                c.references.subsetOf(generatorOutputSet)
             case _ => false
           })
       if (accessesGeneratorFileField) {

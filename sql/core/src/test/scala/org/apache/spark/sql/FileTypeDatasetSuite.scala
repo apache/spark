@@ -553,6 +553,43 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("a FILE lookup with an outside index prunes the exploded struct") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      withTable("testcat.docs") {
+        sql("CREATE TABLE testcat.docs (idx INT, docs ARRAY<STRUCT<" +
+          "files: ARRAY<FILE EXTERNAL>, payload: BINARY>>)")
+        def file(uri: String): String =
+          s"CAST(named_struct('uri', '$uri', 'offset', CAST(NULL AS BIGINT), 'size', 5L, " +
+            "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE)"
+        val files = s"array(${file("s3://bucket/a.txt")}, ${file("s3://bucket/b.txt")})"
+        sql(s"INSERT INTO testcat.docs SELECT 1, array(named_struct('files', $files, " +
+          "'payload', X'01'))")
+        sql(s"INSERT INTO testcat.docs SELECT 2, array(named_struct('files', $files, " +
+          "'payload', X'02'))")
+        val query = "SELECT element_at(d.files, idx).uri FROM testcat.docs " +
+          "LATERAL VIEW explode(docs) e AS d"
+        val expected = Seq(Row("s3://bucket/a.txt"), Row("s3://bucket/b.txt"))
+        val baseline = withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false",
+            SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        assert(baseline.size == expected.size && baseline.toSet == expected.toSet)
+        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+            SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "true") {
+          val df = sql(query)
+          checkAnswer(df, baseline)
+          val plan = df.queryExecution.optimizedPlan
+          val scanned = plan.collect { case s: DataSourceV2ScanRelation => s.schema }
+          val filesOnly = StructType(Seq(
+            StructField("idx", IntegerType),
+            StructField("docs", ArrayType(StructType(Seq(
+              StructField("files", ArrayType(FileType.external))))))))
+          assert(scanned == Seq(filesOnly), plan)
+        }
+      }
+    }
+  }
+
   test("a TRY cast to FILE that renders a DOUBLE does not infer filters that drop rows") {
     withTable("t") {
       // A table rather than a local relation, so that the filters are not folded away.

@@ -28,8 +28,8 @@ import org.apache.spark.sql.catalyst.plans.Cross
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, FileType, IntegerType, MapType,
-  StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, FileType, IntegerType,
+  MapType, StringType, StructField, StructType}
 
 class NestedColumnAliasingSuite extends SchemaPruningTest {
 
@@ -344,6 +344,52 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
               case _ =>
             })
           }
+      }
+    }
+  }
+
+  test("A FILE read with an outside reference pushes a field into the generator") {
+    val element = StructType(Seq(
+      StructField("files", ArrayType(FileType.external)),
+      StructField("f", FileType.external),
+      StructField("payload", BinaryType)))
+    val docs = AttributeReference("docs", ArrayType(element))()
+    val idx = AttributeReference("idx", IntegerType)()
+    val fallback = AttributeReference("fallback", FileType.external)()
+    val condition = AttributeReference("condition", BooleanType)()
+    val relation = LocalRelation(docs, idx, fallback, condition)
+    val cases = Seq[(String, Expression => Expression, String)](
+      ("element_at(d.files, idx).uri", d => get(ElementAt(get(d, "files"), idx), "uri"),
+        "files"),
+      ("coalesce(d.f, fallback).uri", d => get(Coalesce(Seq(get(d, "f"), fallback)), "uri"),
+        "f"),
+      ("if(condition, d.f, fallback).uri", d => get(If(condition, get(d, "f"), fallback), "uri"),
+        "f"))
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "true",
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+        SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "true") {
+      cases.foreach { case (label, read, field) =>
+        Seq((Explode(docs), Seq("d")), (PosExplode(docs), Seq("pos", "d"))).foreach {
+          case (generator, names) =>
+            val projections = if (names.contains("pos")) Seq($"pos", read($"d"))
+              else Seq(read($"d"))
+            val query = relation.generate(generator, outputNames = names)
+              .select(projections: _*).analyze
+            val optimized = Optimize.execute(query)
+            withClue(s"$label, ${generator.prettyName}: $optimized") {
+              assert(optimized.resolved)
+              val generators = optimized.collect { case g: Generate => g }
+              assert(generators.size == 1)
+              val aliases = optimized.flatMap(_.expressions.flatMap(_.collect {
+                case a @ Alias(g: GetArrayStructFields, _) if g.field.name == field => a
+              }))
+              assert(aliases.size == 1)
+              assert(generators.head.generator.children.head
+                .semanticEquals(aliases.head.toAttribute))
+              assertReferencesMatchChildren(optimized)
+            }
+        }
       }
     }
   }
