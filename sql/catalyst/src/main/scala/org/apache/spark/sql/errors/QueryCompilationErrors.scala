@@ -3282,6 +3282,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       cause = Some(cause))
   }
 
+  def metricViewWithoutAggregationError(viewName: Seq[String]): Throwable = {
+    new AnalysisException(
+      errorClass = "METRIC_VIEW_WITHOUT_AGGREGATION",
+      messageParameters = Map("viewName" -> toSQLId(viewName)))
+  }
+
   def noSuchStructFieldInGivenFieldsError(
       fieldName: String, fields: Array[StructField]): Throwable = {
     new AnalysisException(

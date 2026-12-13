@@ -6887,6 +6887,12 @@
     ],
     "sqlState" : "42601"
   },
+  "METRIC_VIEW_WITHOUT_AGGREGATION" : {
+    "message" : [
+      "The metric view <viewName> can only be read in an aggregation over it. Group by its dimensions and read its measures with the MEASURE function."
+    ],
+    "sqlState" : "42K0E"
+  },
   "MISSING_AGGREGATION" : {
     "message" : [
       "The non-aggregating expression <expression> is based on columns which are not participating in the GROUP BY clause.",
