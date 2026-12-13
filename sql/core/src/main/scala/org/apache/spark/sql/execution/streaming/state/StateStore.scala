@@ -1867,11 +1867,13 @@ object StateStore extends Logging {
     // acquire maintenanceLock then loadedProviders.synchronized, so holding
     // loadedProviders while awaiting termination would deadlock.
     stopMaintenanceTaskWithoutLock()
-    loadedProviders.synchronized {
-      loadedProviders.foreach { case (id, provider) => closeProvider(id, provider) }
+    val providersToClose = loadedProviders.synchronized {
+      val providers = loadedProviders.toSeq
       loadedProviders.clear()
       _coordRef = null
+      providers
     }
+    providersToClose.foreach { case (id, provider) => closeProvider(id, provider) }
     // Drain after stopping the pool to catch anything queued during shutdown.
     while (!unloadedProvidersToClose.isEmpty) {
       val (id, provider, _) = unloadedProvidersToClose.poll()
