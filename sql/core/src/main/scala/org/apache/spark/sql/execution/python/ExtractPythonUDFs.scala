@@ -300,6 +300,7 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
       // planner expects the table as its child, and translates the condition into filters for the
       // data source or rejects the DELETE. A Python UDF left in the condition cannot be translated.
       case d: DeleteFromTable => d
+      case w: RowLevelWrite => w
 
       case plan: LogicalPlan => extract(plan)
     }

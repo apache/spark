@@ -58,6 +58,7 @@ private[sql] object PlanExternalUDFs
         // These nodes already own their external UDF expressions.
         case udfPlan: ExternalUDF => udfPlan
         case d: DeleteFromTable => d
+        case w: RowLevelWrite => w
         case other => extract(other)
       }
   }
