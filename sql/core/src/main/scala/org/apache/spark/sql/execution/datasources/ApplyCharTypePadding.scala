@@ -178,7 +178,7 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         val (read, mapping) = ApplyCharTypePaddingHelper.readSidePadding(r, cleanedRelation,
           attr => CharVarcharUtils.getRawType(attr.metadata).map { raw =>
             CharVarcharUtils.addPaddingForScan(attr, raw, mode, r.readPolicy.firstClassTypes,
-              CharVarcharUtils.trustsNestedNotNull(conf))
+              r.readPolicy.trustNestedNotNull)
           }.getOrElse(attr))
         read match {
           // Rebuilding a nullable struct can widen its fields' nullability or drop their

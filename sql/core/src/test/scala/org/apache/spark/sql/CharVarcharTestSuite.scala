@@ -5711,6 +5711,44 @@ class DSV2CharVarcharScanTestSuite extends DSV2CharVarcharTestSuite {
     }
   }
 
+  test("SPARK-61579: a V2 read keeps the nested NOT NULL it was analyzed with") {
+    val ignoreNestedNotNull = SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key
+    def charField(schema: StructType): StructField =
+      schema("s").dataType.asInstanceOf[StructType]("c")
+    def isScanOwned(df: Dataset[Row]): Boolean = df.queryExecution.analyzed.collectFirst {
+      case r: DataSourceV2Relation => r.charVarcharReadMode.isDefined
+    }.get
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withTable("t") {
+        sql(s"CREATE TABLE t(s STRUCT<c: CHAR(3) NOT NULL>) USING $format")
+        sql("INSERT INTO t SELECT named_struct('c', 'a')")
+        val reads = withSQLConf(ignoreNestedNotNull -> "false") {
+          Seq(spark.table("t"), spark.table("t").where("length(s.c) > 0"))
+        }
+        reads.foreach { df =>
+          assert(isScanOwned(df))
+          assert(!charField(df.schema).nullable)
+        }
+        withSQLConf(ignoreNestedNotNull -> "true") {
+          reads.foreach { df =>
+            assert(!charField(df.queryExecution.optimizedPlan.schema).nullable)
+            assert(!charField(df.queryExecution.executedPlan.schema).nullable)
+            checkAnswer(df, Row(Row("a  ")))
+          }
+          // A new read follows the current setting and keeps its padding projection.
+          val legacy = spark.table("t")
+          assert(!isScanOwned(legacy))
+          assert(charField(legacy.schema).nullable)
+          checkAnswer(legacy, Row(Row("a  ")))
+        }
+        assert(!charField(spark.table("t").schema).nullable)
+      }
+    }
+  }
+
   test("V2 read-side padding preserves the tagged relation's plan ID") {
     val schema = new StructType().add("c", CharType(2))
     val table = new InMemoryTable("t", schema, Array.empty, java.util.Collections.emptyMap())

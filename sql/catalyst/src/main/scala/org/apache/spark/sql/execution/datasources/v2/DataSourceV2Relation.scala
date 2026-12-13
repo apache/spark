@@ -144,7 +144,8 @@ case class DataSourceV2Relation(
       CharVarcharReadPolicy.fromConf(SQLConf.get))
 
   private[v2] lazy val readNormalization =
-    CharVarcharReadNormalization.ofRelation(charVarcharReadMode, output)
+    CharVarcharReadNormalization.ofRelation(
+      charVarcharReadMode, output, readPolicy.trustNestedNotNull)
 
   /**
    * Restore the ordinary read projection, keeping the IDs its consumers already reference.

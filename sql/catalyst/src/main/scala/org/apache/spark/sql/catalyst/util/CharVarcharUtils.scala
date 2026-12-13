@@ -425,9 +425,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     !conf.getConf(SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL)
 
   /**
-   * The CHAR/VARCHAR type of `attr` restored from its metadata, with the nested nullability of
-   * the type of `attr` where the two have the same shape. The type string in the metadata does
-   * not record a nested NOT NULL, so a write resolved against it would not check one.
+   * The CHAR/VARCHAR type of `attr` restored from its metadata. While [[trustsNestedNotNull]]
+   * holds for the session, it takes the nested nullability of the type of `attr` where the two
+   * have the same shape; otherwise it is the metadata type, whose nested fields, elements and
+   * values are all nullable. The type string in the metadata does not record a nested NOT NULL,
+   * so a write resolved against it would not check one.
    */
   def getRawTypeWithNullability(attr: Attribute): Option[DataType] = {
     getRawType(attr.metadata).map { rawType =>

@@ -423,12 +423,18 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     val inputType = StructType.fromDDL(
       "c STRING, z STRING NOT NULL, n STRUCT<c: STRING, z: STRING NOT NULL> NOT NULL")
     val input = BoundReference(0, inputType, nullable = true)
-    val exprs = Seq(
-      CharVarcharReadMode.Padding -> CharVarcharUtils.addPaddingForScan(
-        input, rawType, CharVarcharReadMode.Padding, firstClassTypes = false),
-      CharVarcharReadMode.Check -> CharVarcharUtils.addPaddingForScan(
-        input, rawType, CharVarcharReadMode.Check, firstClassTypes = false),
-      CharVarcharReadMode.Check -> CharVarcharUtils.stringLengthCheck(input, rawType))
+    // stringLengthCheck reads these session configs when it builds its expression.
+    val exprs = withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key -> "false") {
+      Seq(
+        CharVarcharReadMode.Padding -> CharVarcharUtils.addPaddingForScan(
+          input, rawType, CharVarcharReadMode.Padding, firstClassTypes = false),
+        CharVarcharReadMode.Check -> CharVarcharUtils.addPaddingForScan(
+          input, rawType, CharVarcharReadMode.Check, firstClassTypes = false),
+        CharVarcharReadMode.Check -> CharVarcharUtils.stringLengthCheck(input, rawType))
+    }
     Seq(CodegenObjectFactoryMode.CODEGEN_ONLY, CodegenObjectFactoryMode.NO_CODEGEN).foreach {
       factoryMode =>
         withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode.toString) {

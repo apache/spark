@@ -64,13 +64,16 @@ private[sql] object CharVarcharReadMode {
 /**
  * How an analyzed V2 table read would handle CHAR/VARCHAR, even if it has no such columns yet.
  * A flag-off relation cache hit keeps the input types of the cached leaf (`tableFirstClassTypes`),
- * while its read projection uses the current setting (`firstClassTypes`).
+ * while its read projection uses the current setting (`firstClassTypes`). `trustNestedNotNull`
+ * records [[CharVarcharUtils.trustsNestedNotNull]] at analysis, which decides whether the read
+ * keeps the nested NOT NULL of a column and so whether a scan can own the read.
  */
 private[sql] case class CharVarcharReadPolicy(
     mode: Option[CharVarcharReadMode],
     inScan: Boolean,
     firstClassTypes: Boolean,
-    tableFirstClassTypes: Boolean)
+    tableFirstClassTypes: Boolean,
+    trustNestedNotNull: Boolean)
 
 private[sql] object CharVarcharReadPolicy {
   def fromConf(conf: SQLConf): CharVarcharReadPolicy = {
@@ -79,7 +82,8 @@ private[sql] object CharVarcharReadPolicy {
       CharVarcharReadMode.fromConf(conf),
       conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED),
       firstClassTypes,
-      tableFirstClassTypes = firstClassTypes)
+      tableFirstClassTypes = firstClassTypes,
+      trustNestedNotNull = CharVarcharUtils.trustsNestedNotNull(conf))
   }
 }
 
@@ -127,9 +131,11 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  * @param mode the read-side normalization that applies to the columns
  * @param columns the columns to normalize, in ascending order of ordinal
  * @param trustNestedNotNull whether the normalization keeps the nested NOT NULL that the type of
- *                           a column declares, see [[CharVarcharUtils.trustsNestedNotNull]]. It
- *                           is taken from the session when the descriptor is derived, because a
- *                           scan builds the normalization when it executes.
+ *                           a column declares, see [[CharVarcharUtils.trustsNestedNotNull]]. A
+ *                           DSv2 relation's descriptor takes it from the read policy recorded at
+ *                           analysis; a Hive or V1 relation's takes it from the session when the
+ *                           descriptor is derived. A scan builds the normalization when it
+ *                           executes, so the descriptor carries it.
  */
 private[sql] case class CharVarcharReadNormalization(
     mode: CharVarcharReadMode,
@@ -252,7 +258,9 @@ private[sql] object CharVarcharReadNormalization {
    */
   def fromOutput(
       mode: CharVarcharReadMode,
-      output: Seq[Attribute]): Option[CharVarcharReadNormalization] = {
+      output: Seq[Attribute],
+      trustNestedNotNull: Boolean = CharVarcharUtils.trustsNestedNotNull(SQLConf.get))
+      : Option[CharVarcharReadNormalization] = {
     val columns = output.zipWithIndex.flatMap { case (attr, ordinal) =>
       CharVarcharUtils.getRawType(attr.metadata)
         .map(pruneRawType(_, attr.dataType))
@@ -262,8 +270,7 @@ private[sql] object CharVarcharReadNormalization {
     if (columns.isEmpty) {
       None
     } else {
-      Some(CharVarcharReadNormalization(
-        mode, columns, CharVarcharUtils.trustsNestedNotNull(SQLConf.get)))
+      Some(CharVarcharReadNormalization(mode, columns, trustNestedNotNull))
     }
   }
 
@@ -279,7 +286,9 @@ private[sql] object CharVarcharReadNormalization {
       mode: CharVarcharReadMode,
       scanOutput: Seq[Attribute],
       relationOutput: Seq[Attribute],
-      isRead: Attribute => Boolean = _ => true): Option[CharVarcharReadNormalization] = {
+      isRead: Attribute => Boolean = _ => true,
+      trustNestedNotNull: Boolean = CharVarcharUtils.trustsNestedNotNull(SQLConf.get))
+      : Option[CharVarcharReadNormalization] = {
     val relationAttrs = relationOutput.map(attr => attr.exprId -> attr).toMap
     fromOutput(mode, scanOutput.map { attr =>
       if (isRead(attr)) {
@@ -287,7 +296,7 @@ private[sql] object CharVarcharReadNormalization {
       } else {
         attr.withMetadata(CharVarcharUtils.cleanMetadata(attr.metadata))
       }
-    })
+    }, trustNestedNotNull)
   }
 
   /**
@@ -297,8 +306,10 @@ private[sql] object CharVarcharReadNormalization {
    */
   def ofRelation(
       mode: Option[CharVarcharReadMode],
-      output: Seq[Attribute]): Option[CharVarcharReadNormalization] = {
-    mode.flatMap(fromOutput(_, output))
+      output: Seq[Attribute],
+      trustNestedNotNull: Boolean = CharVarcharUtils.trustsNestedNotNull(SQLConf.get))
+      : Option[CharVarcharReadNormalization] = {
+    mode.flatMap(fromOutput(_, output, trustNestedNotNull))
   }
 
   /**
