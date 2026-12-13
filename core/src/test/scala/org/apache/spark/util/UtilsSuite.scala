@@ -1500,6 +1500,27 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     }
     assert(thrownOriginal eq fatalOriginal)
     assert(thrownOriginal.getSuppressed.toSeq === Seq(secondFatal))
+
+    def taskMemoryError(): org.apache.spark.memory.SparkOutOfMemoryError = {
+      new org.apache.spark.memory.SparkOutOfMemoryError(
+        "_LEGACY_ERROR_USER_RAISED_EXCEPTION", java.util.Collections.singletonMap(
+          "errorMessage", "task memory exhausted"))
+    }
+    val taskFailure = new IllegalStateException("block failed")
+    val taskMemoryCleanup = taskMemoryError()
+    val thrownTaskFailure = intercept[IllegalStateException] {
+      Utils.tryWithSafeFailureCallback(throw taskFailure)(throw taskMemoryCleanup)
+    }
+    assert(thrownTaskFailure eq taskFailure)
+    assert(thrownTaskFailure.getSuppressed.toSeq === Seq(taskMemoryCleanup))
+
+    val taskMemoryOriginal = taskMemoryError()
+    val fatalCleanup = new OutOfMemoryError("cleanup failed")
+    val thrownFatalCleanup = intercept[OutOfMemoryError] {
+      Utils.tryWithSafeFailureCallback(throw taskMemoryOriginal)(throw fatalCleanup)
+    }
+    assert(thrownFatalCleanup eq fatalCleanup)
+    assert(thrownFatalCleanup.getSuppressed.toSeq === Seq(taskMemoryOriginal))
   }
 
   test("tryWithSafeFailureCallback preserves the original error if logging fails") {
