@@ -17,12 +17,18 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
+import java.lang.reflect.Field
+
+import scala.util.Try
+
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.mapreduce._
-import org.apache.parquet.hadoop.ParquetOutputFormat
+import org.apache.parquet.hadoop.{ParquetFileWriter, ParquetOutputFormat, ParquetRecordWriter}
+import org.apache.parquet.io.PositionOutputStream
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.datasources.OutputWriter
+import org.apache.spark.util.Utils
 
 // NOTE: This class is instantiated and used on executor side only, no need to be serializable.
 class ParquetOutputWriter(val path: String, context: TaskAttemptContext)
@@ -38,5 +44,36 @@ class ParquetOutputWriter(val path: String, context: TaskAttemptContext)
 
   override def write(row: InternalRow): Unit = recordWriter.write(null, row)
 
-  override def close(): Unit = recordWriter.close(context)
+  override def close(): Unit = Utils.tryWithSafeFinally(recordWriter.close(context)) {
+    ParquetOutputWriter.closeAbortedOutputStream(recordWriter)
+  }
+}
+
+private object ParquetOutputWriter {
+  private def accessible(field: Field): Field = {
+    field.setAccessible(true)
+    field
+  }
+
+  private lazy val fields: Option[(Field, Field, Field, Field)] = Try {
+    val internalWriter =
+      accessible(classOf[ParquetRecordWriter[_]].getDeclaredField("internalWriter"))
+    (internalWriter,
+      accessible(internalWriter.getType.getDeclaredField("parquetFileWriter")),
+      accessible(classOf[ParquetFileWriter].getDeclaredField("aborted")),
+      accessible(classOf[ParquetFileWriter].getDeclaredField("out")))
+  }.toOption
+
+  /**
+   * Since parquet-java 1.17.0, `ParquetFileWriter.close()` leaves its output stream open once the
+   * writer is aborted, e.g. after a write fails. Close the stream here instead.
+   */
+  def closeAbortedOutputStream(recordWriter: RecordWriter[Void, InternalRow]): Unit = {
+    fields.foreach { case (internalWriterField, fileWriterField, abortedField, outField) =>
+      val fileWriter = fileWriterField.get(internalWriterField.get(recordWriter))
+      if (abortedField.getBoolean(fileWriter)) {
+        outField.get(fileWriter).asInstanceOf[PositionOutputStream].close()
+      }
+    }
+  }
 }

@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.time.{LocalDateTime, LocalTime}
 import java.util.{Arrays, Locale}
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -32,8 +33,10 @@ import scala.reflect.runtime.universe.TypeTag
 import com.google.common.primitives.UnsignedLong
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.hadoop.fs.{FileSystem, FSDataOutputStream, LocalFileSystem, Path}
+import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.mapreduce.{JobContext, TaskAttemptContext}
+import org.apache.hadoop.util.Progressable
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.{Encoding, ParquetProperties}
 import org.apache.parquet.column.ParquetProperties.WriterVersion.PARQUET_1_0
@@ -54,7 +57,7 @@ import org.mockito.Mockito.{mock, times, verify}
 import org.scalatest.concurrent.{Signaler, ThreadSignaler}
 import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, SparkRuntimeException, TestUtils}
+import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, SparkRuntimeException, SparkUpgradeException, TestUtils}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.InternalRow
@@ -2865,6 +2868,24 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62917: Close the output stream when a Parquet write task fails") {
+    withSQLConf(
+      "fs.file.impl" -> classOf[OutputStreamTrackingFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true",
+      SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+      withTempPath { dir =>
+        val e = intercept[SparkException] {
+          Seq(java.sql.Date.valueOf("1001-01-01")).toDF("dt").write.parquet(dir.getCanonicalPath)
+        }
+        assert(e.getCause.isInstanceOf[SparkUpgradeException])
+        val streams = OutputStreamTrackingFileSystem.closedByPath.asScala
+          .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+        assert(streams.nonEmpty)
+        assert(streams.filterNot(_._2).isEmpty)
+      }
+    }
+  }
+
   private def binaryCaptureSchema: StructType = new StructType()
     .add("value", BinaryType)
     .add("elements", ArrayType(BinaryType))
@@ -2981,6 +3002,31 @@ class TaskCommitFailureParquetOutputCommitter(outputPath: Path, context: TaskAtt
   override def commitTask(context: TaskAttemptContext): Unit = {
     sys.error("Intentional exception for testing purposes")
   }
+}
+
+/** A local file system that records whether each output stream it creates is closed. */
+class OutputStreamTrackingFileSystem extends LocalFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    OutputStreamTrackingFileSystem.closedByPath.put(f, false)
+    new FSDataOutputStream(out, null) {
+      override def close(): Unit = {
+        super.close()
+        OutputStreamTrackingFileSystem.closedByPath.put(f, true)
+      }
+    }
+  }
+}
+
+object OutputStreamTrackingFileSystem {
+  val closedByPath = new ConcurrentHashMap[Path, Boolean]()
 }
 
 case class VerifyNoAdditionalScanOutputExec(override val child: SparkPlan) extends UnaryExecNode {
