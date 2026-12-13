@@ -1951,6 +1951,18 @@ object StateStore extends Logging {
       processUnloadedOnly: Boolean = false): Unit = {
     logDebug("Doing maintenance")
     if (SparkEnv.get == null) {
+      loadedProviders.synchronized {
+        val providers = loadedProviders.toSeq
+        loadedProviders.clear()
+        providers
+      }.foreach { case (id, provider) =>
+        provider.maintenanceLock.writeLock().lock()
+        try {
+          closeProvider(id, provider)
+        } finally {
+          provider.maintenanceLock.writeLock().unlock()
+        }
+      }
       throw new IllegalStateException("SparkEnv not active, cannot do maintenance on StateStores")
     }
 

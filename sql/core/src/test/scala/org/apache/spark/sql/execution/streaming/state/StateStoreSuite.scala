@@ -692,6 +692,53 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
     }
   }
 
+  test("SPARK-62915: maintenance unloads loaded providers once SparkEnv is not active") {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("test")
+    val storeProviderId = StateStoreProviderId(StateStoreId(newDir(), 0, 0), UUID.randomUUID)
+    val sqlConf = getDefaultSQLConf(SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.defaultValue.get,
+      SQLConf.MAX_BATCHES_TO_RETAIN_IN_MEMORY.defaultValue.get)
+    sqlConf.setConf(SQLConf.STREAMING_MAINTENANCE_INTERVAL, 10L)
+    val storeConf = StateStoreConf(sqlConf)
+    val hadoopConf = new Configuration()
+    val timeoutDuration = 1.minute
+
+    quietly {
+      var provider: StateStoreProvider = null
+      try {
+        withSpark(SparkContext.getOrCreate(conf)) { sc =>
+          withCoordinatorRef(sc) { coordinatorRef =>
+            val store = StateStore.get(storeProviderId, keySchema, valueSchema,
+              NoPrefixKeyStateEncoderSpec(keySchema),
+              0, None, None, useColumnFamilies = false, storeConf, hadoopConf)
+            put(store, "a", 0, 1)
+            store.commit()
+            eventually(timeout(timeoutDuration)) {
+              assert(coordinatorRef.getLocation(storeProviderId).nonEmpty)
+              assert(StateStore.isMaintenanceRunning)
+            }
+            val loadedProviders = StateStore invokePrivate
+              PrivateMethod[mutable.HashMap[StateStoreProviderId, StateStoreProvider]](
+                Symbol("loadedProviders"))()
+            provider = loadedProviders.synchronized { loadedProviders(storeProviderId) }
+            // Keep the maintenance pool threads from checking this provider against the
+            // coordinator while the coordinator and SparkContext stop.
+            provider.maintenanceLock.writeLock().lock()
+          }
+        }
+      } finally {
+        if (provider != null) provider.maintenanceLock.writeLock().unlock()
+      }
+
+      eventually(timeout(timeoutDuration)) {
+        assert(SparkEnv.get === null)
+        assert(!StateStore.isLoaded(storeProviderId))
+        assert(!StateStore.isMaintenanceRunning)
+      }
+    }
+  }
+
   // Ensure that maintenance is called before unloading
   test("SPARK-40492: maintenance before unload") {
     // Reset the maintenance call counter
