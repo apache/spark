@@ -1820,8 +1820,7 @@ trait SchemaValidationUtils extends Logging {
       session: SparkSession,
       operatorStateMetadataVersion: Int = 2,
       stateStoreEncodingFormat: String = StateStoreEncoding.UnsafeRow.toString,
-      isRealTimeMode: Boolean = false,
-      valueSchemaValidator: Option[StateSchemaCompatibilityChecker.ValueSchemaValidator] = None
+      isRealTimeMode: Boolean = false
   ): List[StateSchemaValidationResult] = {
     assert(stateSchemaVersion >= 3)
     val usingAvro = stateStoreEncodingFormat == StateStoreEncoding.Avro.toString
@@ -1859,8 +1858,7 @@ trait SchemaValidationUtils extends Logging {
         storeName = StateStoreId.DEFAULT_STORE_NAME,
         oldSchemaFilePaths = oldStateSchemaFilePaths,
         newSchemaFilePath = Some(newStateSchemaFilePath),
-        schemaEvolutionEnabled = usingAvro && schemaEvolutionEnabledForOperator,
-        valueSchemaValidator = valueSchemaValidator))
+        schemaEvolutionEnabled = usingAvro && schemaEvolutionEnabledForOperator))
   }
 }
 
