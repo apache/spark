@@ -2355,6 +2355,7 @@ object SQLConf {
         "in full at every read, which makes the plan string grow exponentially when caches " +
         "nest and each one reads the previous one more than once.")
       .version("4.0.6")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
 
