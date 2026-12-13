@@ -2443,23 +2443,32 @@ class CodegenContext extends Logging {
 
   /**
    * Whether evaluating `expr` always evaluates `subexpr`. Only the children that `expr` always
-   * evaluates are followed: the always evaluated inputs of a conditional expression, the left
-   * side of AND and OR, which short-circuit, the value of IN, which stops at the first element of
-   * its list that matches and does not evaluate the value for an empty list, and the always
-   * evaluated arguments of a higher-order function. The children of a `CodegenFallback` and of a
-   * `With` are not followed, as the generated code does not read a state there or may not reach
-   * it.
+   * evaluates are followed, as `EquivalentExpressions` does: the always evaluated inputs of a
+   * conditional expression, and the expressions that every branch of one of its `branchGroups`
+   * always evaluates (`commonChildrenToRecurse` there), the left side of AND and OR, which
+   * short-circuit, the value of IN, which stops at the first element of its list that matches
+   * and, with `spark.sql.legacy.nullInEmptyListBehavior` off, does not evaluate the value for an
+   * empty list, and the always evaluated arguments of a higher-order function. The children of a
+   * `CodegenFallback`, of a `With` and of a `TryEval`, which catches the error of its child, are
+   * not followed, as the generated code does not read a state there or may not reach it.
    */
   private def evaluatesUnconditionally(expr: Expression, subexpr: ExpressionEquals): Boolean = {
     ExpressionEquals(expr) == subexpr || (expr match {
-      case _: CodegenFallback | _: With => Nil
+      case _: CodegenFallback | _: With | _: TryEval => Nil
       case c: ConditionalExpression => c.alwaysEvaluatedInputs
       case and: And => Seq(and.left)
       case or: Or => Seq(or.left)
       case in: In => if (in.list.isEmpty) Nil else Seq(in.value)
       case h: HigherOrderFunction => h.alwaysEvaluatedArguments
       case other => other.children
-    }).exists(evaluatesUnconditionally(_, subexpr))
+    }).exists(evaluatesUnconditionally(_, subexpr)) || (expr match {
+      // An expression that every branch of a group holds is evaluated by whichever branch is
+      // taken, and `EquivalentExpressions` counts it as always evaluated.
+      case _: CodegenFallback => false
+      case c: ConditionalExpression =>
+        c.branchGroups.exists(g => g.nonEmpty && g.forall(evaluatesUnconditionally(_, subexpr)))
+      case _ => false
+    })
   }
 
   /**
@@ -2498,10 +2507,13 @@ class CodegenContext extends Logging {
         }
         (Option(firstUse(e)).filter(_ >= 0) ++ byHolders).minOption.foreach(position(e) = _)
       }
+      // A holder that always evaluates `e` is not checked here: it contains `e`, so it is
+      // taller and comes after `e` in `eliminated`, its position is set first, and `e` takes
+      // the minimum of it, so `position(e) <= position(holder)` and it never comes before `e`.
       val kept = eliminated.filter { e =>
         position.get(e).exists { p =>
           !eliminated.exists { holder =>
-            position.get(holder).exists(_ < p) && contains(holder, e) && !alwaysEvaluates(holder, e)
+            position.get(holder).exists(_ < p) && contains(holder, e)
           }
         }
       }

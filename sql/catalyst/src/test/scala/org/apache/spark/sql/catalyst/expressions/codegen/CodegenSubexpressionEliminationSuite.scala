@@ -129,18 +129,21 @@ class CodegenSubexpressionEliminationSuite extends SparkFunSuite with SQLHelper 
 
   test("SPARK-60332: GeneratePredicate evaluates a contained common subexpression before the " +
       "conjunct that first references the containing one") {
-    // `(a + b) + c` is common to the second and the third conjuncts, and the first one holds
-    // `(a + c) + b`, equal to it under the canonicalization of `+`, but without `a + b`, which is
-    // common to the last three conjuncts. The function of `(a + b) + c` reads the state of
-    // `a + b`, so `a + b` is evaluated before the first conjunct, which evaluates the containing
-    // subexpression, not before the second, which is the first to reference `a + b`: otherwise
-    // `(a + b) + c` would read the default or the previous row's `a + b`.
+    // `(a + b) + c` is common to the first conjunct, which holds it on the right side of an OR,
+    // and to the second and the third, which hold `(a + c) + b`, equal to it under the
+    // canonicalization of `+`, but without `a + b`. `EquivalentExpressions` keeps the first copy,
+    // which holds `a + b`, so `a + b` is common to it and the last two conjuncts, which are the
+    // first to hold it themselves. The function of `(a + b) + c` reads the state of `a + b`, so
+    // `a + b` is evaluated before the second conjunct, which is the first to always evaluate
+    // `(a + b) + c`, not before the fourth: otherwise `(a + b) + c` would read the default or the
+    // previous row's `a + b`.
     val Seq(a, b, c, d) = (0 to 3).map(i => BoundReference(i, IntegerType, nullable = true))
-    val cond = And(And(And(
-      GreaterThan(Add(Add(a, c), b), d),
-      GreaterThan(Add(Add(a, b), c), Literal(1))),
-      LessThan(Add(Add(a, b), c), Literal(10))),
-      GreaterThan(Add(a, b), Literal(5)))
+    val cond = And(And(And(And(
+      Or(GreaterThan(d, Literal(100)), GreaterThan(Add(Add(a, b), c), Literal(0))),
+      GreaterThan(Add(Add(a, c), b), Literal(1))),
+      LessThan(Add(Add(a, c), b), Literal(10))),
+      GreaterThan(Add(a, b), Literal(5))),
+      LessThan(Add(a, b), Literal(100)))
     val instance = GeneratePredicate.generate(cond, useSubexprElimination = true)
     instance.initialize(0)
     // Rows with different values, in both orders, so that a stale state shows. The last one
@@ -195,6 +198,50 @@ class CodegenSubexpressionEliminationSuite extends SparkFunSuite with SQLHelper 
     instance.initialize(0)
     assert(instance.eval(null) === true)
     assert(leaf.evaluations === 2)
+  }
+
+  test("SPARK-60774: GeneratePredicate evaluates a common subexpression that every branch of " +
+      "a conjunct holds before that conjunct") {
+    // `Not(leaf)` is the value of every branch of the IF or CASE WHEN of the first conjunct, and
+    // is held by the second one too. `EquivalentExpressions` counts it as always evaluated by the
+    // first conjunct, whichever branch is taken, so it is evaluated once, before that conjunct,
+    // and each branch reads its state instead of evaluating it again.
+    Seq(true, false).foreach { taken =>
+      Seq[(String, (Expression, Expression) => Expression)](
+        "IF" -> ((c, e) => If(c, e, e)),
+        "CASE WHEN" -> ((c, e) => CaseWhen(Seq(c -> e), e))).foreach { case (name, branches) =>
+        val leaf = ExprWithEvaluatedState(id = 1)
+        val c = ExprWithEvaluatedState(taken, id = 2)
+        val cond = And(branches(c, Not(leaf)), Not(leaf))
+        val instance = GeneratePredicate.generate(cond, useSubexprElimination = true)
+        instance.initialize(0)
+        withClue(s"$name, taken = $taken: ") {
+          assert(instance.eval(null) === true)
+          assert(leaf.evaluations === 1)
+        }
+      }
+    }
+  }
+
+  test("SPARK-60774: GeneratePredicate does not evaluate a common subexpression that a " +
+      "conjunct holds only inside TryEval before that conjunct") {
+    // `a + 1` raises an error on `Int.MaxValue` in ANSI mode, and is common to the last two
+    // conjuncts. The first one holds it only inside a TryEval, which catches the error and gives
+    // FALSE, so `a + 1` is not evaluated before the first conjunct, outside of the TryEval, which
+    // would raise the error on a row that the first conjunct drops.
+    val a = BoundReference(0, IntegerType, nullable = true)
+    def plusOne: Expression = Add(a, Literal(1), EvalMode.ANSI)
+    val cond = And(And(
+      Coalesce(Seq(TryEval(GreaterThan(plusOne, Literal(0))), Literal(false))),
+      GreaterThan(plusOne, Literal(0))),
+      GreaterThan(plusOne, Literal(-1)))
+    val instance = GeneratePredicate.generate(cond, useSubexprElimination = true)
+    instance.initialize(0)
+    Seq(InternalRow(Int.MaxValue), InternalRow(5), InternalRow(Int.MaxValue)).foreach { row =>
+      assert(instance.eval(row) === cond.eval(row), row)
+    }
+    assert(!instance.eval(InternalRow(Int.MaxValue)))
+    assert(instance.eval(InternalRow(5)))
   }
 
   test("SPARK-60774: GeneratePredicate does not evaluate a common subexpression that another " +
@@ -277,14 +324,15 @@ class CodegenSubexpressionEliminationSuite extends SparkFunSuite with SQLHelper 
 
   test("SPARK-60332: GeneratePredicate splits the evaluation of many common subexpressions " +
       "into functions") {
-    // The second conjunct, an OR of the 100 `Not(leaf)`, is the first to reference each of them,
-    // and the 100 conjuncts after it, the ANDs of the same `Not(leaf)` flattened, reference them
-    // again. The calls of the functions of all of them, before the second conjunct, exceed the
-    // length at which they are split into functions of their own. Each leaf is evaluated once.
+    // The second conjunct, a GREATEST of the 100 `Not(leaf)`, always evaluates every one of them,
+    // so it is the first to reference each, and the 100 conjuncts after it, the ANDs of the same
+    // `Not(leaf)` flattened, reference them again. The calls of the functions of all of them,
+    // before the second conjunct, exceed the length at which they are split into functions of
+    // their own. Each leaf is evaluated once.
     Seq((false, 0, false), (true, 1, true)).foreach { case (first, leafEvaluations, result) =>
       val leaves = (1 to 100).map(i => ExprWithEvaluatedState(id = i))
       val nots = leaves.map(leaf => Not(leaf): Expression)
-      val cond = And(And(ExprWithEvaluatedState(first), nots.reduce(Or)), nots.reduce(And))
+      val cond = And(And(ExprWithEvaluatedState(first), Greatest(nots)), nots.reduce(And))
       val instance = GeneratePredicate.generate(cond, useSubexprElimination = true)
       instance.initialize(0)
       withClue(s"first = $first: ") {

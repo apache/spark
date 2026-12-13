@@ -4579,15 +4579,17 @@ class WholeStageCodegenSuite extends SharedSparkSession
         }
       }
     }
-    // `(a + c) + b` in the first conjunct is `(a + b) + c`, common to the next two conjuncts,
-    // under the canonicalization of `+`, but holds no `a + b`, common to the last three. `a + b`
-    // is evaluated before the first conjunct, which the function of `(a + b) + c` reads, not
-    // before the second, or `(a + b) + c` would read the previous row's `a + b`, -5, and drop the
-    // last row. The filter runs through the generated predicate both when the optimizer filters
-    // the local data, with `ConvertToLocalRelation`, which the shared session excludes, and in
-    // `FilterExec` without whole-stage codegen.
+    // `(a + b) + c` on the right side of the OR in the first conjunct is common to the next two
+    // conjuncts, which hold `(a + c) + b`, equal to it under the canonicalization of `+`, but not
+    // `a + b`, which is common to the first copy, the one that `EquivalentExpressions` keeps, and
+    // the last two conjuncts. `a + b` is evaluated before the second conjunct, which the function
+    // of `(a + b) + c` reads, not before the fourth, or `(a + b) + c` would read the previous
+    // row's `a + b`. The filter runs through the generated predicate
+    // both when the optimizer filters the local data, with `ConvertToLocalRelation`, which the
+    // shared session excludes, and in `FilterExec` without whole-stage codegen.
     val localData = "SELECT a FROM VALUES (3, 3, 1, 1), (-5, 0, 1, 1), (3, 3, 1, 1) " +
-      "AS t(a, b, c, d) WHERE a + c + b > d AND a + b + c > 1 AND a + b + c < 10 AND a + b > 5"
+      "AS t(a, b, c, d) WHERE (d > 100 OR a + b + c > 0) AND a + c + b > 1 AND a + c + b < 10 " +
+      "AND a + b > 5 AND a + b < 100"
     Seq(
       SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
       SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false").foreach { conf =>
@@ -4641,6 +4643,63 @@ class WholeStageCodegenSuite extends SharedSparkSession
           sql("SELECT a FROM t WHERE (CASE WHEN a > 0 THEN y + 1 ELSE 0 END) > 0 AND " +
             "y + 1 > 0 AND y + 1 > -1 AND (CASE WHEN a > 0 THEN y + 1 ELSE 0 END) < 100"),
           Row(1))
+      }
+    }
+  }
+
+  test("SPARK-60774: a filter evaluates a common subexpression that every branch holds " +
+      "once, and does not evaluate one that TryEval or a lambda holds before a conjunct") {
+    withTable("p", "t1", "t2") {
+      sql("CREATE TABLE p USING parquet AS SELECT id, cast(id AS string) AS s FROM range(10)")
+      sql("CREATE TABLE t1 USING parquet AS SELECT * FROM VALUES " +
+        "(CAST(NULL AS INT), 2147483647, DATE'9999-12-31', 0, INTERVAL '1' DAY), " +
+        "(1, 5, DATE'2020-01-01', 5, INTERVAL '2' DAY) AS v(a, y, d, k, iv)")
+      sql("CREATE TABLE t2 USING parquet AS SELECT * FROM VALUES " +
+        "(CAST(NULL AS INT), 2147483647, array(1, 2)), " +
+        "(1, 5, array(1, 2, 3, 4, 5, 6)) AS v(a, y, arr)")
+      val calls = spark.sparkContext.longAccumulator("g")
+      withUserDefinedFunction("g" -> true) {
+        spark.udf.register("g", (s: String) => { calls.add(1); s.toInt })
+        Seq(true, false).foreach { codegen =>
+          withSQLConf(
+              SQLConf.ANSI_ENABLED.key -> "true",
+              SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+            withClue(s"wholeStage=$codegen: ") {
+              // The CASE WHEN has `g(s)` in every branch, so it always evaluates it, and the
+              // filter evaluates it once per row, before the first conjunct, for all 3 uses.
+              // The other filter has it in a branch that only half of the rows take, which
+              // does not count, and evaluates it again for the last conjunct.
+              Seq(
+                "(CASE WHEN id % 2 = 0 THEN g(s) + 1 ELSE g(s) + 2 END) > 0 AND g(s) > -1" -> 10,
+                "(CASE WHEN id > 4 THEN g(s) ELSE 0 END) + id > 0 AND g(s) > 0 AND g(s) > -1" ->
+                  14).foreach { case (condition, expectedCalls) =>
+                calls.reset()
+                sql(s"SELECT count(*) FROM p WHERE $condition").collect()
+                assert(calls.value === expectedCalls, condition)
+              }
+              // `TryEval` catches the error of its child, so `d + y` and `iv / k`, common to the
+              // last two conjuncts, are not evaluated before the first one, outside of it.
+              checkAnswer(
+                sql("SELECT a FROM t1 WHERE coalesce(try_add(d, y), DATE'1970-01-01') > " +
+                  "DATE'2000-01-01' AND date_add(d, y) < DATE'9999-01-01' AND " +
+                  "date_add(d, y) > DATE'1900-01-01'"),
+                Row(1))
+              checkAnswer(
+                sql("SELECT a FROM t1 WHERE coalesce(try_divide(iv, k), INTERVAL '-1' DAY) > " +
+                  "INTERVAL '0' DAY AND iv / k > INTERVAL '0' DAY AND " +
+                  "iv / k < INTERVAL '100' DAY"),
+                Row(1))
+              // The body of a lambda function does not count as a reference to `y + 1`: only
+              // the arguments that the function always evaluates do, so the first conjunct, which
+              // is FALSE on both rows, does not evaluate `y + 1` for the first row.
+              checkAnswer(
+                sql("SELECT a FROM t2 WHERE exists(filter(arr, x -> x > 5), x -> x > y + 1) " +
+                  "AND y + 1 > 0 AND y + 1 > -1"),
+                Seq.empty)
+            }
+          }
+        }
       }
     }
   }

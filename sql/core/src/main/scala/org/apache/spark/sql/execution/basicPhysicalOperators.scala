@@ -321,9 +321,9 @@ trait GeneratePredicateHelper extends PredicateHelper {
   }
 
   /**
-   * Generates the states of the common subexpressions analyzed in `equivalentExpressions` to
-   * eliminate, for `generatePredicateCode`, with the code of the input columns hidden so no state
-   * carries a column's code. Generating a state reads the columns it needs from `ctx.currentVars`,
+   * Generates the states of the common subexpressions `commonExprs` to eliminate, for
+   * `generatePredicateCode`, with the code of the input columns hidden so no state carries a
+   * column's code. Generating a state reads the columns it needs from `ctx.currentVars`,
    * taking their code into the state's own code (or, when the states are split into functions,
    * into `exprCodesNeedEvaluate`). If it took a column's code, `generatePredicateCode` could no
    * longer load the column itself: a conjunct before the first state that references the column
