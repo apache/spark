@@ -408,8 +408,6 @@ class ConstantPropagationSuite extends PlanTest {
           tenDividedBy($"y").cast(StringType))))) === true) ->
           (In($"s", Seq($"d".cast(StringType), Coalesce(Seq(Literal("7"),
             tenDividedBy($"y").cast(StringType))))) === true),
-        (Coalesce(Seq(ifZero, $"id".cast(DoubleType), tenDividedBy($"y"))) > 0.0) ->
-          (Coalesce(Seq(ifZero, Literal(7.0), tenDividedBy($"y"))) > 0.0),
         (Coalesce(Seq(ifZero, Coalesce(Seq($"id".cast(DoubleType), tenDividedBy($"y"))))) >
           0.0) -> (Coalesce(Seq(ifZero, Coalesce(Seq(Literal(7.0), tenDividedBy($"y"))))) > 0.0),
         (Coalesce(Seq(ifZero, Coalesce(Seq($"id", tenDividedBy($"y").cast(LongType)))
@@ -423,6 +421,11 @@ class ConstantPropagationSuite extends PlanTest {
         checkOrdered(withX, written && $"d" === 0.0 && $"id" === 7L,
           $"d" === 0.0 && $"id" === 7L && expected)
       }
+      // But not an operand that a constant would end a COALESCE with after one that is not taken
+      // as one that can not fail, as `ifZero`, which tells the zeros apart.
+      val endsAfterIfZero = Coalesce(Seq(ifZero, $"id".cast(DoubleType), tenDividedBy($"y"))) > 0.0
+      checkOrdered(withX, endsAfterIfZero && $"d" === 0.0 && $"id" === 7L,
+        $"d" === 0.0 && $"id" === 7L && endsAfterIfZero)
       val endsAfter = dIsZero || ($"id" < 3L && tenDividedBy($"y") > 1.0)
       checkOrdered(withX, endsAfter && $"d" === -0.0 && $"id" === 7L,
         $"d" === -0.0 && $"id" === 7L && dIsZero)
@@ -480,6 +483,19 @@ class ConstantPropagationSuite extends PlanTest {
       ).foreach(kept => checkOrdered(failableZero, kept, kept))
       checkOrdered(failableZero, endsInside && $"d" === 0.0 && $"id" === 7L,
         $"id" === 7L && endsInside && $"d" === 0.0)
+      // Also where the AND that ends is inside an OR, after an operand that folds the zero,
+      // whose column gets its constant outside of that AND.
+      val insideOr = dIsZero || ($"id" === 7L && ($"id" > 0L || tenDividedBy($"y") > 1.0))
+      checkOrdered(failableZero, insideOr && $"d" === 0.0, insideOr && $"d" === 0.0)
+      // Also where an operand of it fails to fold with the constants, as `10 / d` does.
+      val failsToFold = dIsZero || ($"id" < 3L && tenDividedBy($"d") > $"y")
+      checkOrdered(failableZero, failsToFold && $"d" === 0.0 && $"id" === 7L,
+        $"d" === 0.0 && $"id" === 7L && failsToFold)
+      // But a COALESCE runs the operands before the one that a constant ends, so one that can
+      // fail before it keeps the column in it, which keeps the conjunct from being pushed down.
+      val failsFirst =
+        Coalesce(Seq(tenDividedBy($"y"), $"id".cast(DoubleType), tenDividedBy($"d"))) > 0.0
+      checkOrdered(failableZero, failsFirst && $"id" === 7L, $"id" === 7L && failsFirst)
       // Also through an operator that can not fail, in a COALESCE, an IN or a comparison.
       Seq(
         (dIsZero && IsNotNull($"id" < 3L && tenDividedBy($"y") > 1.0)) || $"y" > 5.0,

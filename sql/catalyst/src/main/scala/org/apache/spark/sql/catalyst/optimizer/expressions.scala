@@ -176,7 +176,8 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         val (newCondition, _) = traverse(f.condition, replaceChildren = true, nullIsFalse = true,
           new FailableColumns(failableColumnsOf(f.child, childColumns),
             if (propagatesFoldables) foldableColumnsOf(f.child, childColumns)
-            else AttributeMap.empty))
+            else AttributeMap.empty),
+          mayEnd = true)
         if (newCondition.isDefined) {
           f.copy(condition = newCondition.get)
         } else {
@@ -201,6 +202,9 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    *                    case of `WHERE e`, null result of expression `e` means the same as if it
    *                    resulted false
    * @param columns the columns of the filter's child that can fail
+   * @param mayEnd whether an operand of the conjuncts of `condition` may be taken as one that ends
+   *               its operator (see [[replaceOperands]]), which it may not where `condition` is an
+   *               operand of an OR after one that may fold a zero of a column that can fail
    * @return A tuple including:
    *         1. Option[Expression]: optional changed condition after traversal
    *         2. AttributeMap: propagated mapping of attribute => constant
@@ -209,7 +213,8 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       condition: Expression,
       replaceChildren: Boolean,
       nullIsFalse: Boolean,
-      columns: FailableColumns): (Option[Expression], AttributeMap[(Literal, BinaryComparison)]) =
+      columns: FailableColumns,
+      mayEnd: Boolean): (Option[Expression], AttributeMap[(Literal, BinaryComparison)]) =
     condition match {
       case _ if !condition.containsAllPatterns(LITERAL, BINARY_COMPARISON) =>
         (None, AttributeMap.empty)
@@ -227,9 +232,9 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         (None, AttributeMap(Map(right -> (left, e))))
       case a: And =>
         val (newLeft, equalityPredicatesLeft) =
-          traverse(a.left, replaceChildren = false, nullIsFalse, columns)
+          traverse(a.left, replaceChildren = false, nullIsFalse, columns, mayEnd)
         val (newRight, equalityPredicatesRight) =
-          traverse(a.right, replaceChildren = false, nullIsFalse, columns)
+          traverse(a.right, replaceChildren = false, nullIsFalse, columns, mayEnd)
         val equalityPredicates = equalityPredicatesLeft ++ equalityPredicatesRight
         val newSelf = if (equalityPredicates.nonEmpty && replaceChildren) {
           val unreplaced = And(newLeft.getOrElse(a.left), newRight.getOrElse(a.right))
@@ -237,11 +242,12 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
             columns.canEvaluateUnconditionally(attr)
           }
           if (failable.isEmpty) {
-            val replaced = replaceConstants(unreplaced, equalityPredicates, columns)
+            val replaced =
+              replaceConstants(unreplaced, equalityPredicates, columns, mayEnd = mayEnd)
             Some(moveEqualitiesFirst(unreplaced, replaced, equalityPredicates, columns))
           } else {
-            Some(propagateInPlace(
-              unreplaced, AttributeMap(failable), AttributeMap(movable), nullIsFalse, columns))
+            Some(propagateInPlace(unreplaced, AttributeMap(failable), AttributeMap(movable),
+              nullIsFalse, columns, mayEnd))
           }
         } else {
           if (newLeft.isDefined || newRight.isDefined) {
@@ -253,8 +259,11 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         (newSelf, equalityPredicates)
       case o: Or =>
         // Ignore the EqualityPredicates from children since they are only propagated through And.
-        val (newLeft, _) = traverse(o.left, replaceChildren = true, nullIsFalse, columns)
-        val (newRight, _) = traverse(o.right, replaceChildren = true, nullIsFalse, columns)
+        // An operand after one that may fold a zero of a column that can fail, also with a constant
+        // that it gets elsewhere, does not end its operator either (see [[replaceOperands]]).
+        val (newLeft, _) = traverse(o.left, replaceChildren = true, nullIsFalse, columns, mayEnd)
+        val (newRight, _) = traverse(o.right, replaceChildren = true, nullIsFalse, columns,
+          mayEnd && !mayFoldZeroAnywhere(o.left, columns))
         val newSelf = if (newLeft.isDefined || newRight.isDefined) {
           Some(Or(left = newLeft.getOrElse(o.left), right = newRight.getOrElse((o.right))))
         } else {
@@ -263,7 +272,8 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         (newSelf, AttributeMap.empty)
       case n: Not =>
         // Ignore the EqualityPredicates from children since they are only propagated through And.
-        val (newChild, _) = traverse(n.child, replaceChildren = true, nullIsFalse = false, columns)
+        val (newChild, _) =
+          traverse(n.child, replaceChildren = true, nullIsFalse = false, columns, mayEnd)
         (newChild.map(Not), AttributeMap.empty)
       case _ => (None, AttributeMap.empty)
     }
@@ -327,20 +337,23 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       failable: AttributeMap[(Literal, BinaryComparison)],
       movable: AttributeMap[(Literal, BinaryComparison)],
       nullIsFalse: Boolean,
-      columns: FailableColumns): Expression = {
+      columns: FailableColumns,
+      mayEnd: Boolean): Expression = {
     val equalityPredicates = AttributeMap(failable.toSeq ++ movable.toSeq)
     // `replaceConstants` goes first, on the condition as written, so that it reaches and folds
     // what it does for a column that can not fail. `inPlace` has only the constants of
     // `failable` in, which `moveEqualitiesFirst` compares the rewritten condition with; it is
     // needed only if `movable` is not empty.
     lazy val inPlace = replaceConstantsInPlace(
-      replaceConstants(condition, AttributeMap.empty, columns, failable), failable)
+      replaceConstants(condition, AttributeMap.empty, columns, failable, mayEnd), failable)
     val rewritten =
-      replaceConstantsInPlace(replaceConstants(condition, movable, columns, failable), failable)
+      replaceConstantsInPlace(
+        replaceConstants(condition, movable, columns, failable, mayEnd), failable)
     val unfolded = unfoldedEqualities(condition, equalityPredicates, nullIsFalse)
     val allEqualities = AttributeMap(equalityPredicates.toSeq ++ unfolded)
     val all = replaceConstantsInPlace(
-      replaceConstants(condition, AttributeMap.empty, columns, allEqualities), allEqualities)
+      replaceConstants(condition, AttributeMap.empty, columns, allEqualities, mayEnd),
+      allEqualities)
     val folded = splitConjunctivePredicates(condition)
       .zip(splitConjunctivePredicates(rewritten))
       .zip(splitConjunctivePredicates(all))
@@ -363,7 +376,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         case _ => false
       }) {
       moveEqualitiesFirst(condition,
-        replaceConstants(condition, equalityPredicates, FailableColumns.none),
+        replaceConstants(condition, equalityPredicates, columns, mayEnd = mayEnd),
         equalityPredicates, FailableColumns.none)
     } else {
       // A conjunct that fails to fold as rewritten is replaced with what it folds to with all of
@@ -571,6 +584,15 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
   }
 
   /**
+   * Whether `e` may fold a zero of a column that can fail, also one that gets its constant
+   * elsewhere: whether it tells apart the zeros of such a column of a FLOAT or a DOUBLE, e.g.
+   * `CAST(d AS STRING) = '0.0'` (see [[tellsApart]]).
+   */
+  private def mayFoldZeroAnywhere(e: Expression, columns: FailableColumns): Boolean =
+    tellsApart(e, AttributeSet(
+      e.references.filter(a => columns.reads(a) && mayHoldSignedZero(a.dataType))))
+
+  /**
    * Simplifies `e` with [[ConstantFolding]] and the other rules of the operator optimization
    * batch that rewrite the condition of a filter (see [[SIMPLIFY_RULES_AFTER_FOLDING]]), in the
    * order of the batch, until it no longer changes, at most [[MAX_SIMPLIFY_ITERATIONS]] times,
@@ -706,7 +728,8 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       condition: Expression,
       equalityPredicates: AttributeMap[(Literal, BinaryComparison)],
       columns: FailableColumns,
-      foldOnly: AttributeMap[(Literal, BinaryComparison)] = AttributeMap.empty): Expression = {
+      foldOnly: AttributeMap[(Literal, BinaryComparison)] = AttributeMap.empty,
+      mayEnd: Boolean = true): Expression = {
     def constants(equalities: AttributeMap[(Literal, BinaryComparison)]) =
       AttributeMap(equalities.map { case (attr, (lit, _)) => attr -> lit })
     val constantsMap = constants(equalityPredicates)
@@ -780,7 +803,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     }
     def replaceInConjuncts(e: Expression): Expression = e match {
       case a: And => a.mapChildren(replaceInConjuncts)
-      case _ => replaceInCondition(e, mayEnd = true)
+      case _ => replaceInCondition(e, mayEnd)
     }
     replaceInConjuncts(condition)
   }
@@ -814,18 +837,29 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       mayFoldZero: Expression => Boolean,
       mayEnd: Boolean): Expression = {
     val afterFoldedZero = e.children.map(mayFoldZero).scanLeft(false)(_ || _).init
-    val (newChildren, _) = e.children.zip(afterFoldedZero)
-      .foldRight((List.empty[Expression], false)) {
-        case ((child, afterFolded), (laterChildren, laterCanFail)) =>
-          val childMayEnd = mayEnd && !afterFolded
-          val rewritten = f(child, childMayEnd)
-          if (!laterCanFail || (childMayEnd && !foldsZero(child) && (rewritten ne child) &&
-              ends(e, rewritten))) {
-            (rewritten :: laterChildren, !ExprUtils.canEvaluateUnconditionally(rewritten))
-          } else {
-            (child :: laterChildren, true)
-          }
-      }
+    val rewrittenAll = e.children.zip(afterFoldedZero).map { case (child, afterFolded) =>
+      f(child, mayEnd && !afterFolded)
+    }
+    // A COALESCE runs the operands before the one that ends it, unlike an OR or an AND, where
+    // the operands before it are removed with it, so where one of them, as rewritten, can fail,
+    // the ending one is not taken as ending it: the operands after it that can fail stay.
+    val afterCanFail = e match {
+      case _: Coalesce =>
+        rewrittenAll.map(!ExprUtils.canEvaluateUnconditionally(_)).scanLeft(false)(_ || _).init
+      case _ => e.children.map(_ => false)
+    }
+    val (newChildren, _) =
+      e.children.zip(afterFoldedZero).zip(rewrittenAll).zip(afterCanFail)
+        .foldRight((List.empty[Expression], false)) {
+          case ((((child, afterFolded), rewritten), afterFailed), (laterChildren, laterCanFail)) =>
+            val childMayEnd = mayEnd && !afterFolded
+            if (!laterCanFail || (childMayEnd && !afterFailed && !foldsZero(child) &&
+                (rewritten ne child) && ends(e, rewritten))) {
+              (rewritten :: laterChildren, !ExprUtils.canEvaluateUnconditionally(rewritten))
+            } else {
+              (child :: laterChildren, true)
+            }
+        }
     e.withNewChildren(newChildren)
   }
 
