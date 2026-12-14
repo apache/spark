@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, INSET}
 import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType}
-import org.apache.spark.sql.catalyst.util.{DateTimeUtils, RebaseDateTime}
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.internal.LegacyBehaviorPolicy
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
@@ -442,10 +442,10 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
       None
     } else {
       val dateDays = dateValue.asInstanceOf[Int]
-      // Pushdown converts DateType literals via `toJavaDate`, which overflows or collapses
-      // distinct dates outside [0001-01-01, 9999-12-31] or in the 1582 Julian/Gregorian gap.
+      // Range ordering and `toJavaDate` pushdown require [0001-01-01, 9999-12-31], and `toJavaDate`
+      // must round-trip (rejecting the 1582 Julian/Gregorian gap and JVM-zone-skipped days).
       if (dateDays < minDateDays || dateDays > maxDateDays ||
-          RebaseDateTime.isInGregorianJulianGap(dateDays)) {
+          DateTimeUtils.fromJavaDate(DateTimeUtils.toJavaDate(dateDays)) != dateDays) {
         None
       } else {
         val rewritten = exp.withNewChildren(Seq(fromExp, Literal(dateValue, DateType)))

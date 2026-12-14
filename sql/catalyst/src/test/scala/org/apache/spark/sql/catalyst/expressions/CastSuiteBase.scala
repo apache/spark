@@ -3535,17 +3535,16 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {
-    // UnwrapCastInBinaryComparison's DateType -> StringType optimizer rewrite relies on the
-    // default (EXCEPTION/CORRECTED) formatter printing years after 9999 with '+', years before
-    // 0 with '-', and years 0 through 9999 as four unsigned digits, and skips the rewrite
-    // entirely under spark.sql.legacy.timeParserPolicy=LEGACY because that invariant
-    // doesn't hold there (see UnwrapCastInBinaryComparisonSuite). Go through Cast itself (via
-    // checkEvaluation, which also covers codegen) so a future change can't silently break that
-    // invariant without a test failing.
+    // Pins the formatting invariants UnwrapCastInBinaryComparison relies on: under default
+    // policies years > 9999 print with '+', years < 0 with '-', and 0..9999 as 4 unsigned digits.
     val cases = Seq(
+      (LocalDate.of(-1, 1, 1), "-0001-01-01", "0002-01-01"),
+      (LocalDate.of(0, 1, 1), "0000-01-01", "0001-01-01"),
+      (LocalDate.of(1, 1, 1), "0001-01-01", "0001-01-01"),
+      (LocalDate.of(999, 1, 1), "0999-01-01", "0999-01-01"),
       (LocalDate.of(2021, 1, 1), "2021-01-01", "2021-01-01"),
-      (LocalDate.of(20021, 1, 1), "+20021-01-01", "20021-01-01"),
-      (LocalDate.of(-20021, 1, 1), "-20021-01-01", "20022-01-01"))
+      (LocalDate.of(9999, 12, 31), "9999-12-31", "9999-12-31"),
+      (LocalDate.of(10000, 1, 1), "+10000-01-01", "10000-01-01"))
 
     LegacyBehaviorPolicy.values.foreach { policy =>
       withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> policy.toString) {
