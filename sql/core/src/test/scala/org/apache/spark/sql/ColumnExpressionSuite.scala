@@ -1274,6 +1274,26 @@ class ColumnExpressionSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62715: nested simple CASE reads the inner operand in a Python UDF around it when " +
+      "the outer operand loses its mark") {
+    assume(shouldTestPythonUDFs)
+    withUserDefinedFunction("pyudf" -> true) {
+      registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+      withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+        val inner =
+          "CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END"
+        // `ifnull` is registered as an alias, so the outer operand loses its mark, and each copy
+        // of it holds a UDF call that `ExtractPythonUDFs` moves out of the outer CASE.
+        val operand = s"ifnull(pyudf($inner), 'z')"
+        onEachEvalPath {
+          val v = spark.range(0, 1000, 1, 1).selectExpr(
+            s"CASE $operand WHEN 'a' THEN 1 WHEN 'b' THEN 2 WHEN 'c' THEN 3 END AS v")
+          checkAnswer(v.where("v IS NULL"), Nil)
+        }
+      }
+    }
+  }
+
   test("in") {
     val df = Seq((1, "x"), (2, "y"), (3, "z")).toDF("a", "b")
     checkAnswer(df.filter($"a".isin(1, 2)),

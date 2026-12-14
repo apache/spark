@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Expression, LambdaFunction, With}
+import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Expression, ExternalUserDefinedFunction, LambdaFunction, PythonUDF, With}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.CASE_WHEN
@@ -60,12 +60,19 @@ object MemoizeSimpleCaseOperand extends Rule[LogicalPlan] {
   private def operandId(e: Expression): Option[Long] =
     e.getTagValue(CaseWhen.SIMPLE_CASE_OPERAND)
 
-  // Each copy, with the ids of the copies around it. A copy in a lambda function is read per
-  // element, so it is left to a CASE in that lambda function.
+  // A lambda function reads its copies per element, and a later batch moves a UDF call out of
+  // the CASE, so the copies in either are left to a CASE inside them.
+  private def readApart(e: Expression): Boolean = e match {
+    case _: LambdaFunction | _: PythonUDF | _: ExternalUserDefinedFunction => true
+    case _ => false
+  }
+
+  // Each copy, with the ids of the copies around it.
   private def copies(e: Expression, around: Set[Long] = Set.empty): Seq[(Expression, Set[Long])] =
     operandId(e).filterNot(around) match {
-      case Some(id) => (e, around) +: e.children.flatMap(copies(_, around + id))
-      case None if e.isInstanceOf[LambdaFunction] => Nil
+      case Some(id) =>
+        (e, around) +: (if (readApart(e)) Nil else e.children.flatMap(copies(_, around + id)))
+      case None if readApart(e) => Nil
       case None => e.children.flatMap(copies(_, around))
     }
 
@@ -92,7 +99,7 @@ object MemoizeSimpleCaseOperand extends Rule[LogicalPlan] {
       caseWhen: CaseWhen): Expression = {
     def replace(e: Expression): Expression = e match {
       case _ if operandId(e).exists(refOf.contains) => refOf(operandId(e).get)
-      case _: LambdaFunction => e
+      case _ if readApart(e) => e
       case _ => e.mapChildren(replace)
     }
     if (operands.isEmpty) {
