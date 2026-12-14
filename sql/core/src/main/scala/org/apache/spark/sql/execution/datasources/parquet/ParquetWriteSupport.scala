@@ -527,6 +527,27 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
         }
       }
 
+    // Same as `twoLevelArrayWriter`, but fails on a NULL element.
+    def twoLevelArrayWriterWithNullCheck(repeatedFieldName: String): ValueWriter =
+      (row: SpecializedGetters, ordinal: Int) => {
+        val array = row.getArray(ordinal)
+        consumeGroup {
+          // Only creates the repeated field if the array is non-empty.
+          if (array.numElements() > 0) {
+            consumeField(repeatedFieldName, 0) {
+              var i = 0
+              while (i < array.numElements()) {
+                if (array.isNullAt(i)) {
+                  throw notNullAssertViolation(elementPath)
+                }
+                elementWriter.apply(array, i)
+                i += 1
+              }
+            }
+          }
+        }
+      }
+
     (writeLegacyParquetFormat, arrayType.containsNull) match {
       case (legacyMode @ false, nullableElements @ false) if !inShredded =>
         // Standard mode, with non-nullable elements, in the same layout as below
@@ -555,6 +576,10 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
         //     }
         //   }
         threeLevelArrayWriter(repeatedGroupName = "bag", elementFieldName = "array")
+
+      case (legacyMode @ true, nullableElements @ false) if !inShredded =>
+        // Legacy mode, with non-nullable elements, in the same layout as below
+        twoLevelArrayWriterWithNullCheck(repeatedFieldName = "array")
 
       case (legacyMode @ true, nullableElements @ false) =>
         // Legacy mode, with non-nullable elements:
