@@ -24,10 +24,10 @@ import com.sun.management.UnixOperatingSystemMXBean
 import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite}
 import org.apache.spark.internal.config.UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GenericInternalRow, InterpolateBFill, InterpolateFFill, InterpolateFunction, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GenericInternalRow, InterpolateBFill, InterpolateFFill, InterpolateFunction, InterpolateLinear, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection}
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.types.{DataType, IntegerType}
+import org.apache.spark.sql.types.{DataType, DateType, IntegerType}
 
 /**
  * Tests for the window partition-size guard. Most frames track the per-row index and window
@@ -231,6 +231,33 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
       Seq(Some(1), Some(5), Some(3), Some(6)),
       Seq(Some(5), Some(5), Some(3), Some(6)),
       Seq(Some(5), None, Some(6), Some(6))))
+  }
+
+  test("a LINEAR fill between two sources that share its ORDER BY value takes one of them") {
+    val v = AttributeReference("v", IntegerType)()
+    val day = AttributeReference("day", DateType)()
+    val rows = new ExternalAppendOnlyUnsafeRowArray(
+      null, null, null, null, 1024, 1L, 100, Long.MaxValue, 100, Long.MaxValue)
+    val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType, DateType))
+    // A SQL query cannot fix the order of rows that share an ORDER BY value, so the rows come in
+    // this order here. The NULL value on day 5 sits between the sources 20 and 40 of day 5.
+    val input = Seq[(Integer, Int)]((10, 0), (20, 5), (null, 5), (40, 5), (null, 9))
+    input.foreach { case (value, days) =>
+      rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](value, days))))
+    }
+    val result = new SpecificInternalRow(Seq(IntegerType))
+    val frame = new InterpolateWindowFunctionFrame(result, 0,
+      Array[InterpolateFunction](InterpolateLinear(v, Seq(day))), Seq(v, day), newProjection)
+    frame.prepare(rows)
+    val iterator = rows.generateIterator()
+    val fills = input.indices.map { i =>
+      frame.write(i, iterator.next())
+      Option(result.get(0, IntegerType))
+    }
+    assert(fills.take(2) == Seq(Some(10), Some(20)), fills)
+    assert(Set[Option[Any]](Some(20), Some(40)).contains(fills(2)), fills)
+    // The last NULL value has no source after it.
+    assert(fills.drop(3) == Seq(Some(40), None), fills)
   }
 
   test("an INTERPOLATE frame closes its spill readers when the last row is written") {

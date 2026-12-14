@@ -101,6 +101,9 @@ class JSONOptions(
   val ignoreNullFields = parameters.get(IGNORE_NULL_FIELDS).map(_.toBoolean)
     .getOrElse(SQLConf.get.jsonGeneratorIgnoreNullFields)
 
+  val legacyBinaryMapKeyToString: Boolean =
+    SQLConf.get.getConf(SQLConf.LEGACY_JSON_BINARY_MAP_KEY_TO_STRING)
+
   // If this is true, when writing NULL values to columns of JSON tables with explicit DEFAULT
   // values, never skip writing the NULL values to storage, overriding 'ignoreNullFields' above.
   // This can be useful to enforce that inserted NULL values are present in storage to differentiate

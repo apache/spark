@@ -173,14 +173,17 @@ case class AnalysisContext(
     referredTempVariableNames: Seq[Seq[String]] = Seq.empty,
     // The temporary variables that the analyzed plan does not mention: those that an IDENTIFIER
     // clause reads, which `ResolveIdentifierClause` records only in fixed-point analysis, like
-    // `referredTempFunctionNames`, and those whose missing optional field (`v.missing?`) resolved
-    // to NULL, which `VariableResolution` records. A temporary view, temporary ALTER VIEW, or
-    // CACHE TABLE AS SELECT stores the names in its metadata so they resolve when the stored view
-    // text is analyzed again. A persisted CREATE/ALTER VIEW instead rejects them -- usually in
-    // `ResolveIdentifierClause` while resolving the body, and otherwise (e.g. an IDENTIFIER nested
-    // in a scalar subquery) by persisted-view validation: `verifyTemporaryObjectsNotExists`, which
-    // the v1 runnable commands call while executing and the v2 commands reach during analysis via
-    // `CheckViewReferences`. When `spark.sql.legacy.allowSessionVariableInPersistedView` is set,
+    // `referredTempFunctionNames`, those that a GAP FILL clause value reads, which `ResolveGapFill`
+    // records because the generator holds most clause values as literals, and those whose missing
+    // optional field (`v.missing?`) resolved to NULL, which `VariableResolution` records. A
+    // temporary view, temporary ALTER VIEW, or CACHE TABLE AS SELECT stores the names in its
+    // metadata so they resolve when the stored view text is analyzed again. A persisted
+    // CREATE/ALTER VIEW instead rejects them. `ResolveIdentifierClause` rejects most IDENTIFIER
+    // clause variables while resolving the body, and persisted-view validation rejects the others,
+    // such as a GAP FILL or `v.missing?` variable or an IDENTIFIER nested in a scalar subquery:
+    // `verifyTemporaryObjectsNotExists`, which the v1 runnable commands call while executing and
+    // the v2 commands reach during analysis via `CheckViewReferences`. When
+    // `spark.sql.legacy.allowSessionVariableInPersistedView` is set,
     // the persisted paths simply discard the set. SQL function creation consumes it the same way
     // (SPARK-59970): a persistent function rejects the names, or discards them under the legacy
     // flag, and a temporary function stores them as informational metadata in its
@@ -322,7 +325,7 @@ object AnalysisContext {
       collation = viewDesc.collation)
     context.setSinglePassResolverBridgeState(originContext.getSinglePassResolverBridgeState)
     set(context)
-    try f finally { set(originContext) }
+    try withoutSuppliedObjects(f) finally { set(originContext) }
   }
 
   def withAnalysisContext[A](function: SQLFunction)(f: => A): A = {
@@ -361,7 +364,25 @@ object AnalysisContext {
       isPersistentSQLFunctionBody = function.name.database.nonEmpty,
       nullReferenceOrigins = mutable.ArrayBuffer.empty)
     set(context)
-    try f finally { set(originContext) }
+    try withoutSuppliedObjects(f) finally { set(originContext) }
+  }
+
+  /**
+   * A stored view or SQL function body reads the objects it was defined over, so the relations
+   * and variables a caller supplies for its statement do not apply inside it.
+   */
+  private def withoutSuppliedObjects[A](f: => A): A = {
+    // With nothing supplied, the empty handles would install the state that is already in place.
+    if (SuppliedRelationRegistry.get().isEmpty && SuppliedVariableRegistry.get().isEmpty &&
+        SuppliedLocalScopeRegistry.get().isEmpty) {
+      f
+    } else {
+      SuppliedRelationRegistry.create(Nil).runWith {
+        SuppliedVariableRegistry.create(Nil).runWith {
+          SuppliedLocalScopeRegistry.create(Nil).runWith(f)
+        }
+      }
+    }
   }
 
   def withNewAnalysisContext[A](f: => A): A = {
@@ -553,6 +574,12 @@ class Analyzer(
   }
 
   def getRelationResolution: RelationResolution = relationResolution
+
+  /** The first candidate that owns a scalar or table-valued reference, without binding it. */
+  private[sql] def lookupFunctionIdentity(
+      nameParts: Seq[String],
+      tableFunction: Boolean): Option[Seq[String]] =
+    functionResolution.lookupFunctionIdentity(nameParts, tableFunction)
 
   /** Whether a temporary function owns the unqualified built-in `name` under the SQL path. */
   private[sql] def unqualifiedFunctionResolvesToTemp(name: String): Boolean =
@@ -900,6 +927,7 @@ class Analyzer(
       ResolveUnresolvedInsert ::
       new ResolveCatalogs(catalogManager) ::
       ResolveInsertInto ::
+      ResolveInsertIntoSuppliedRelation ::
       ResolveRelations ::
       ResolveChangelogTable ::
       ResolvePartitionSpec ::
@@ -1514,8 +1542,13 @@ class Analyzer(
       }
     }
 
-    def apply(plan: LogicalPlan)
-        : LogicalPlan = plan.resolveOperatorsUpWithPruning(AlwaysProcess.fn, ruleId) {
+    def apply(plan: LogicalPlan): LogicalPlan = {
+      SuppliedRelationRegistry.markCatalogTargets(plan)
+      applyRule(plan)
+    }
+
+    private def applyRule(plan: LogicalPlan): LogicalPlan =
+      plan.resolveOperatorsUpWithPruning(AlwaysProcess.fn, ruleId) {
       case i @ InsertIntoStatement(table, _, _, _, _, _, _, _, _) =>
         val relation = table match {
           case u: UnresolvedRelation if !u.isStreaming =>
@@ -1636,6 +1669,72 @@ class Analyzer(
       _.containsPattern(UNRESOLVED_INSERT), ruleId) {
       case insert @ UnresolvedInsert(target: UnresolvedInsertTarget, _, _, _, _, _, _, _, _) =>
         insert.toInsertIntoStatement(target.toUnresolvedRelation)
+    }
+  }
+
+  /**
+   * Resolve an INSERT whose target is a caller-supplied relation into
+   * [[InsertIntoSuppliedRelation]]. No other rule resolves [[InsertIntoStatement]] for such a
+   * target, so without this rule the statement would stay unresolved.
+   *
+   * The rule is in the Resolution batch, so every query dispatches it in each iteration. With
+   * nothing supplied it returns after one registry read.
+   */
+  object ResolveInsertIntoSuppliedRelation extends ResolveInsertionBase {
+    override def apply(plan: LogicalPlan): LogicalPlan = {
+      if (SuppliedRelationRegistry.get().isEmpty) {
+        plan
+      } else {
+        plan.resolveOperatorsUp {
+          case i: InsertIntoStatement
+              if i.query.resolved && SuppliedRelationRegistry.isSupplied(i.table) =>
+            EliminateSubqueryAliases(i.table) match {
+              case local: LocalRelation => resolveInsert(i, local)
+              case _ => i
+            }
+        }
+      }
+    }
+
+    private def resolveInsert(
+        i: InsertIntoStatement,
+        local: LocalRelation): LogicalPlan = {
+      val name = local.getTagValue(SuppliedRelationRegistry.IDENTITY_TAG).getOrElse(Nil).quoted
+      // The condition stays on the command. ResolveReferences resolves it against the supplied
+      // relation, and CheckAnalysis checks it once it is resolved, as for a DSv2 table.
+      val replaceWhere = i.replaceCriteriaOpt match {
+        case Some(criteria) if criteria.isReplaceOnOrUsing =>
+          throw QueryCompilationErrors.unsupportedInsertReplaceOnOrUsing(name)
+        case Some(InsertReplaceWhere(cond)) => Some(cond)
+        case _ => None
+      }
+      val byName = i.byName || i.userSpecifiedCols.nonEmpty
+      val query =
+        if (i.userSpecifiedCols.nonEmpty) createProjectForByNameQuery(name, i) else i.query
+      val staticPartitions = i.partitionSpec.collect { case (col, Some(value)) =>
+        val attr = local.resolve(Seq(col), this.resolver).getOrElse(
+          throw QueryCompilationErrors.unresolvedAttributeError(
+            "UNRESOLVED_COLUMN", col, local.output.map(_.name), i.origin))
+        attr.name -> Alias(
+          Cast(Literal(value), attr.dataType, Option(conf.sessionLocalTimeZone)), attr.name)()
+      }
+      val withPartitions = if (staticPartitions.isEmpty) {
+        query
+      } else if (byName) {
+        Project(query.output ++ staticPartitions.values, query)
+      } else {
+        val dynamic = query.output.iterator
+        val columns = local.output.flatMap { attr =>
+          staticPartitions.collectFirst {
+            case (col, value) if this.resolver(col, attr.name) => value
+          }.orElse(if (dynamic.hasNext) Some(dynamic.next()) else None)
+        }
+        Project(columns ++ dynamic, query)
+      }
+      val newQuery = TableOutputResolver.resolveOutputColumns(
+        name, local.output, withPartitions, byName, conf,
+        TableOutputResolver.DefaultValueFillMode.FILL)
+      InsertIntoSuppliedRelation(local, newQuery, replaceWhere)
     }
   }
 
@@ -1864,7 +1963,7 @@ class Analyzer(
         val resolvedBasic = p.projectList.map(resolveExpressionByPlanChildren(_, p))
         // Lateral column alias has higher priority than outer reference.
         val resolvedWithLCA = resolveLateralColumnAlias(resolvedBasic)
-        val resolvedFinal = resolvedWithLCA.map(resolveColsLastResort)
+        val resolvedFinal = resolveSelectListColsLastResort(resolvedWithLCA)
         p.copy(projectList =
           resolvedFinal.map(e => aliasIfOuterReference(e.asInstanceOf[NamedExpression])))
 
@@ -1874,9 +1973,15 @@ class Analyzer(
         o.copy(deleteExpr = resolveExpressionByPlanOutput(
           o.deleteExpr, o.table, includeLastResort = true))
 
+      // The REPLACE WHERE condition of an INSERT into a supplied relation is resolved against
+      // the relation's columns, as the delete condition above is against the table's.
+      case i: InsertIntoSuppliedRelation if i.replaceWhere.exists(!_.resolved) =>
+        i.copy(replaceWhere = i.replaceWhere.map(resolveExpressionByPlanOutput(
+          _, i.table, includeLastResort = true)))
+
       case u: UpdateTable => resolveReferencesInUpdate(u)
 
-      case m @ MergeIntoTable(targetTable, sourceTable, _, _, _, _, _)
+      case m @ MergeIntoTable(targetTable, sourceTable, _, _, _, _, _, _)
         if !m.resolved && targetTable.resolved && sourceTable.resolved =>
 
         // Do not throw exception for schema evolution case.
@@ -2059,6 +2164,11 @@ class Analyzer(
 
       case d: DataFrameDropColumns if !d.resolved =>
         resolveDataFrameDropColumns(d)
+
+      // A GAP FILL clause column must name a column, not a session variable or a function.
+      case g: UnresolvedGapFill =>
+        GapFillResolution.resolveExpressions(
+          g, resolveExpressionByPlanChildren(_, g, includeLastResort = true))
 
       case q: LogicalPlan =>
         logTrace(s"Attempting to resolve ${q.simpleString(conf.maxToStringFields)}")

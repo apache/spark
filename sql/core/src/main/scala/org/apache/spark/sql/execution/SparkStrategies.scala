@@ -1174,6 +1174,9 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         execution.UnionExec(union.children.map(planLater)) :: Nil
       case u @ logical.UnionLoop(id, anchor, recursion, _, limit, maxDepth) =>
         execution.UnionLoopExec(id, anchor, recursion, u.output, limit, maxDepth) :: Nil
+      case logical.Generate(_: GapFillRows, _, _, _, _, _) =>
+        // TODO(SPARK-62457): remove this case once GapFillRows and GapFillNeighbors can execute.
+        throw new SparkUnsupportedOperationException("UNSUPPORTED_FEATURE.GAP_FILL")
       case g @ logical.Generate(generator, _, outer, _, _, child) =>
         execution.GenerateExec(
           generator, g.requiredChildOutput, outer,
@@ -1246,7 +1249,7 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
     val unwrapped = EliminateSubqueryAliases(table)
     unwrapped match {
       // Check specific types before NamedRelation since they extend it
-      case DataSourceV2Relation(_, _, catalog, Some(ident), _, _, _) =>
+      case DataSourceV2Relation(_, _, catalog, Some(ident), _, _) =>
         (catalog.map(_.name()).toSeq ++ ident.asMultipartIdentifier).mkString(".")
       case LogicalRelation(_, _, Some(catalogTable), _, _, _) =>
         catalogTable.identifier.unquotedString

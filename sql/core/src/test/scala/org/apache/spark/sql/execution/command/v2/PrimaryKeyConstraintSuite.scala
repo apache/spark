@@ -226,14 +226,17 @@ class PrimaryKeyConstraintSuite extends QueryTest with CommandSuiteBase with DDL
     dataType <- Seq("char(5)", "varchar(5)")
     standard <- Seq(false, true)
     rely <- Seq(false, true)
+    inScan <- Seq(false, true)
   } {
-    test(s"primary key read normalization: $dataType, standard=$standard, rely=$rely") {
+    test(s"primary key read normalization: $dataType, standard=$standard, " +
+        s"rely=$rely, inScan=$inScan") {
       withSQLConf(
           SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true",
           SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
           SQLConf.CHAR_AS_VARCHAR.key -> "false",
           SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
           SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard.toString,
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
           SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
         withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
           val characteristic = if (rely) "RELY" else "NORELY"
