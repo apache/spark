@@ -1174,7 +1174,7 @@ class SessionCatalog(
       CurrentOrigin.withOrigin(origin) {
         val placeholder =
           MetricViewPlanner.planRead(metadata, viewDefinition, parser, metadata.schema)
-        SuppliedRelationRegistry.markCatalogOnly(placeholder.child)
+        SuppliedRelationRegistry.markCatalogOnly(placeholder)
         placeholder
       }
     }

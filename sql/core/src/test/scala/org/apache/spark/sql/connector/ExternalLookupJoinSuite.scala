@@ -2876,6 +2876,33 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     checkStream(left.join(lookup, left("id") === lookup("id")), Seq(Row(1, 1, "ab   ")))
   }
 
+  test("a hinted external lookup on a batch-readable table filters and returns padded CHAR") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false") {
+      // Both readers return the stored, unpadded department names.
+      val table = new RenamedExternalLookupTable(DualCapabilityExternalLookupTable, "departments") {
+        override def schema(): StructType = StructType.fromDDL("id INT, department CHAR(12)")
+      }
+      val departments = Dataset.ofRows(spark, DataSourceV2Relation.create(table, None, None))
+      assert(departments.queryExecution.analyzed.asInstanceOf[DataSourceV2Relation]
+        .charVarcharReadMode.isDefined)
+      val filtered = departments.where($"department" === "research")
+      val expected = Seq(Row(1, "research    "))
+      checkAnswer(filtered, expected)
+
+      val lookup = filtered.hint("external_lookup")
+      val stream = streamOf(Seq(1, 2).toDF("employee"))
+      checkStream(stream.join(lookup, stream("employee") === lookup("id"))
+        .select(lookup("id"), lookup("department")), expected)
+      // The store can look up the id, but comparing its raw department with a padded literal
+      // would miss the matching row.
+      assert(SimpleExternalLookupDataSource.lookupCandidateDescriptions.get() === Seq("id = ?"))
+    }
+  }
+
   test("external lookup join supports left semi and left anti joins") {
     SimpleExternalLookupDataSource.resetCounters()
     val lookup = spark.read.format(classOf[SimpleExternalLookupDataSource].getName).load()

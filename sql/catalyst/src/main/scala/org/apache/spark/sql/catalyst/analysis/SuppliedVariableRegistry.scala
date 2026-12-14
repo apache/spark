@@ -17,10 +17,13 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import java.util.Locale
+
 import org.apache.spark.sql.connector.catalog.CatalogManager.{
   SESSION_NAMESPACE,
   SYSTEM_CATALOG_NAME
 }
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.util.LexicalThreadLocal
 
@@ -49,8 +52,22 @@ private[sql] object SuppliedVariableRegistry
       nameParts: => Seq[String],
       resolver: => ((String, String) => Boolean)): Option[DataType] = {
     get().flatMap { variables =>
-      SuppliedNames.find(variables, nameParts, resolver)
+      val name = nameParts
+      variables.collectFirst {
+        case (provided, dataType) if sameIdentity(provided, name, resolver) => dataType
+      }
     }
+  }
+
+  /**
+   * Session variables have three-part canonical identities. Their keys match by exact equality
+   * after normalization, as in TempVariableManager. Supplied locals retain SQL name matching.
+   */
+  def sameIdentity(
+      left: Seq[String],
+      right: Seq[String],
+      resolver: => ((String, String) => Boolean)): Boolean = {
+    if (left.length == 3) left == right else SuppliedNames.sameName(left, right, resolver)
   }
 
   /**
@@ -73,7 +90,11 @@ private[sql] object SuppliedVariableRegistry
     }
   }
 
-  def sessionIdentity(name: String): Seq[String] = SuppliedNames.sessionIdentity(name)
+  def variableNameKey(name: String): String =
+    if (SQLConf.get.caseSensitiveAnalysis) name else name.toLowerCase(Locale.ROOT)
+
+  def sessionIdentity(name: String): Seq[String] =
+    SuppliedNames.sessionIdentity(variableNameKey(name))
 
   /** The identity a supplied name is stored and matched under. */
   def canonicalize(nameParts: Seq[String]): Seq[String] = {
