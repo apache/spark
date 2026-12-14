@@ -2950,6 +2950,31 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62936: DeleteFrom: a decimal division condition is not translated") {
+    // The condition has to reach the source, which would divide with its own scale, so the
+    // DELETE fails and deletes nothing.
+    val t = s"${catalogAndNamespace}tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, d decimal(10, 2)) USING foo")
+      sql(s"INSERT INTO $t VALUES (1L, 2.50)")
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val error = analysisException(s"DELETE FROM $t WHERE d / 3 = 0.833333")
+        assert(error.getCondition == "_LEGACY_ERROR_TEMP_1109")
+        assert(error.getMessageParameters.get("f").matches("""\(\(d#\d+ / 3\) = 0\.833333\)"""))
+        assert(spark.table(t).count() === 1)
+        // The legacy conf hands the condition to the table, which does not support it.
+        withSQLConf(
+            SQLConf.LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE.key -> "true") {
+          checkError(
+            exception = analysisException(s"DELETE FROM $t WHERE d / 3 = 0.833333"),
+            condition = "_LEGACY_ERROR_TEMP_1110",
+            parameters = Map("table" -> t, "filters" -> "[(d / 3) = 0.833333]"))
+        }
+        assert(spark.table(t).count() === 1)
+      }
+    }
+  }
+
   test("SPARK-61684: DeleteFrom: a condition on a CHAR column reaches the source as an IN") {
     val t = "testcat.ns1.ns2.tbl"
     withTable(t) {

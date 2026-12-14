@@ -3058,6 +3058,22 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE =
+    buildConf("spark.sql.legacy.dataSource.pushDownDecimalArithmeticIgnoringResultScale")
+      .internal()
+      .doc("When true (legacy behavior), the Data Source V2 push-down framework pushes decimal " +
+        "division, and decimal addition, subtraction and multiplication whose result Spark " +
+        "rounds to a smaller scale, without their result type, so a source computes them with " +
+        "its own scale. When false, Spark evaluates them. A command whose condition has to " +
+        "reach the source, a DELETE on a Data Source V2 table without row-level operations or " +
+        "an overwrite by condition (DataFrameWriterV2.overwrite, INSERT INTO ... REPLACE WHERE), " +
+        "fails to plan with the cannot-translate-expression error when its condition contains " +
+        "such arithmetic.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val PRESERVE_QUERY_FILTER_ORDER =
     buildConf("spark.sql.optimizer.preserveQueryFilterOrder.enabled")
       .doc("When true, preserves the order and grouping of filters in the query when planning " +
