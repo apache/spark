@@ -1456,6 +1456,50 @@ class StreamSuite extends StreamTest {
       spark.sparkContext.setLocalProperty("spark.jobGroup.id", prevJobId)
     }
   }
+
+  /** A Py4J error whose message, a Python traceback over 1 MB long, ends in `exceptionName`. */
+  private def longPy4jError(exceptionName: String): py4j.Py4JException = {
+    val traceback = "  File \"/python/pyspark/sql/utils.py\", line 174, in call\r\n" * 20000
+    new py4j.Py4JException(
+      "py4j.protocol.Py4JJavaError: An error occurred while calling o44.call.\n" + traceback +
+        s": $exceptionName")
+  }
+
+  test("SPARK-62932: isInterruptionException matches a long py4j interruption message " +
+      "without overflowing") {
+    val e = longPy4jError(classOf[InterruptedException].getName)
+    assert(StreamExecution.isInterruptionException(
+      ForeachBatchUserFuncException(e), spark.sparkContext))
+  }
+
+  test("SPARK-62932: isInterruptionException rejects a long py4j non-interruption message " +
+      "without overflowing") {
+    val e = longPy4jError(classOf[RuntimeException].getName)
+    assert(!StreamExecution.isInterruptionException(
+      ForeachBatchUserFuncException(e), spark.sparkContext))
+  }
+
+  test("SPARK-62932: isInterruptionException matches py4j interruption messages across " +
+      "line terminators") {
+    val prefix = "py4j.protocol.Py4JJavaError: An error occurred while calling"
+    Seq(
+      s"$prefix o1.call.\r\n: java.lang.InterruptedException" -> true,
+      s"$prefix o1.call.\r: java.io.InterruptedIOException" -> true,
+      s"$prefix o1.call.\n: java.nio.channels.ClosedByInterruptException" -> true,
+      s"before\r\n$prefix\r\n\r\n: java.lang.InterruptedException after" -> true,
+      // `.` doesn't match these line terminators, so the pattern never did either.
+      // scalastyle:off nonascii
+      s"$prefix o1.call.\u0085: java.lang.InterruptedException" -> false,
+      s"$prefix o1.call.\u2028: java.lang.InterruptedException" -> false,
+      s"$prefix o1.call.\u2029: java.lang.InterruptedException" -> false,
+      // scalastyle:on nonascii
+      s"$prefix o1.call.\n: java.lang.RuntimeException" -> false,
+      ": java.lang.InterruptedException" -> false
+    ).foreach { case (message, expected) =>
+      assert(StreamExecution.isInterruptionException(
+        new py4j.Py4JException(message), spark.sparkContext) === expected, message)
+    }
+  }
 }
 
 abstract class FakeSource extends StreamSourceProvider {
