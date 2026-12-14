@@ -717,7 +717,7 @@ trait FileSourceAggregatePushDownSuite
     }
   }
 
-  private def checkPushedInfo(df: DataFrame, expectedPlanFragment: String): Unit = {
+  protected def checkPushedInfo(df: DataFrame, expectedPlanFragment: String): Unit = {
     df.queryExecution.optimizedPlan.collect {
       case _: DataSourceV2ScanRelation =>
         checkKeywordsExistsInExplain(df, expectedPlanFragment)
@@ -807,4 +807,91 @@ class OrcV2AggregatePushDownSuite extends OrcAggregatePushDownSuite {
 
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(SQLConf.USE_V1_SOURCE_LIST, "")
+
+  import testImplicits._
+
+  // ORC footer min/max statistics do not account for NaN: the writer seeds min/max
+  // with the first value and updates them with </>, so a later NaN is ignored and a
+  // leading NaN makes min = max = NaN. Spark orders NaN above every other value, so
+  // pushed-down MIN/MAX must not trust those statistics when NaN may be present.
+  test("SPARK-62924: aggregate push down with NaN in float/double columns") {
+    Seq("false", "true").foreach { enableVectorizedReader =>
+      withSQLConf(aggPushDownEnabledKey -> "true",
+        vectorizedReaderEnabledKey -> enableVectorizedReader) {
+        // (values, expected min, expected max, expected count) for a DOUBLE column.
+        val doubleCases = Seq(
+          (Seq(1.0, Double.NaN), 1.0, Double.NaN, 2L),
+          (Seq(Double.NaN, 1.0), 1.0, Double.NaN, 2L),
+          (Seq(Double.PositiveInfinity, Double.NaN), Double.PositiveInfinity, Double.NaN, 2L),
+          (Seq(Double.NaN, Double.NegativeInfinity), Double.NegativeInfinity, Double.NaN, 2L),
+          // Both infinities without NaN also make the statistics sum NaN.
+          (Seq(Double.NegativeInfinity, Double.PositiveInfinity),
+            Double.NegativeInfinity, Double.PositiveInfinity, 2L),
+          (Seq(2.0, -1.0), -1.0, 2.0, 2L))
+        doubleCases.foreach { case (values, expectedMin, expectedMax, expectedCount) =>
+          withTempPath { dir =>
+            val path = dir.getCanonicalPath
+            values.toDF("v").coalesce(1).write.orc(path)
+            withTempView("t") {
+              spark.read.orc(path).createOrReplaceTempView("t")
+              val df = sql("SELECT min(v), max(v), count(v), count(*) FROM t")
+              checkPushedInfo(df, "PushedAggregation: [MIN(v), MAX(v), COUNT(v), COUNT(*)]")
+              checkAnswer(df, Seq(Row(expectedMin, expectedMax, expectedCount, expectedCount)))
+            }
+          }
+        }
+        // FLOAT column, NaN not first and NaN first.
+        Seq(Seq(1.0f, Float.NaN), Seq(Float.NaN, 1.0f)).foreach { values =>
+          withTempPath { dir =>
+            val path = dir.getCanonicalPath
+            values.toDF("v").coalesce(1).write.orc(path)
+            withTempView("t") {
+              spark.read.orc(path).createOrReplaceTempView("t")
+              checkAnswer(sql("SELECT min(v), max(v) FROM t"), Seq(Row(1.0f, Float.NaN)))
+            }
+          }
+        }
+        // Nulls mixed with NaN: count(v) counts NaN but not nulls.
+        withTempPath { dir =>
+          val path = dir.getCanonicalPath
+          Seq(Some(1.0), None, Some(Double.NaN)).toDF("v").coalesce(1).write.orc(path)
+          withTempView("t") {
+            spark.read.orc(path).createOrReplaceTempView("t")
+            val df = sql("SELECT min(v), max(v), count(v), count(*) FROM t")
+            checkPushedInfo(df, "PushedAggregation: [MIN(v), MAX(v), COUNT(v), COUNT(*)]")
+            checkAnswer(df, Seq(Row(1.0, Double.NaN, 2L, 3L)))
+          }
+        }
+        // Fallback scan must also answer the other aggregates in the same query,
+        // including group by partition columns.
+        withTempPath { dir =>
+          val path = dir.getCanonicalPath
+          Seq((Double.NaN, 2, 1), (4.0, 1, 1), (1.0, 3, 2)).toDF("v", "i", "p")
+            .coalesce(1).write.partitionBy("p").orc(path)
+          withTempView("t") {
+            spark.read.orc(path).createOrReplaceTempView("t")
+            val grouped = sql("SELECT p, min(v), max(v), min(i), max(i), count(p), count(*) " +
+              "FROM t GROUP BY p")
+            checkPushedInfo(grouped,
+              "PushedAggregation: [MIN(v), MAX(v), MIN(i), MAX(i), COUNT(p), COUNT(*)]")
+            checkAnswer(
+              grouped,
+              Seq(Row(1, 4.0, Double.NaN, 1, 2, 2L, 2L), Row(2, 1.0, 1.0, 3, 3, 1L, 1L)))
+          }
+        }
+        // NaN in one file, clean values in another: partial aggregates must combine.
+        withTempPath { dir =>
+          val path = dir.getCanonicalPath
+          Seq(Double.NaN, 5.0).toDF("v").coalesce(1).write.orc(path)
+          Seq(1.0, 3.0).toDF("v").coalesce(1).write.mode("append").orc(path)
+          withTempView("t") {
+            spark.read.orc(path).createOrReplaceTempView("t")
+            val df = sql("SELECT min(v), max(v), count(v) FROM t")
+            checkPushedInfo(df, "PushedAggregation: [MIN(v), MAX(v), COUNT(v)]")
+            checkAnswer(df, Seq(Row(1.0, Double.NaN, 4L)))
+          }
+        }
+      }
+    }
+  }
 }

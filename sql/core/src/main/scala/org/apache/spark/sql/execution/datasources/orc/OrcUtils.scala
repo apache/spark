@@ -617,7 +617,15 @@ object OrcUtils extends Logging {
    *
    * NOTE: if statistics is missing from ORC file footer, exception would be thrown.
    *
-   * @return Aggregate results in the format of InternalRow
+   * @return Aggregate results in the format of InternalRow, or None if the footer
+   *         statistics cannot answer the aggregation and the caller must fall back
+   *         to scanning the file. That happens for MIN/MAX over a FLOAT/DOUBLE
+   *         column whose statistics sum is NaN: ORC seeds min/max with the first
+   *         value and updates them with </>, so they do not account for NaN
+   *         (a later NaN is ignored, a leading NaN makes min = max = NaN), while
+   *         Spark orders NaN above every other value. A NaN sum also occurs with
+   *         both +Infinity and -Infinity and no NaN, which the fallback scan
+   *         likewise answers correctly.
    */
   def createAggInternalRowFromFooter(
       reader: Reader,
@@ -626,7 +634,7 @@ object OrcUtils extends Logging {
       partitionSchema: StructType,
       aggregation: Aggregation,
       aggSchema: StructType,
-      partitionValues: InternalRow): InternalRow = {
+      partitionValues: InternalRow): Option[InternalRow] = {
     var columnsStatistics: OrcColumnStatistics = null
     try {
       columnsStatistics = OrcFooterReader.readStatistics(reader)
@@ -640,6 +648,24 @@ object OrcUtils extends Logging {
     def getColumnStatistics(columnName: String): ColumnStatistics = {
       val columnIndex = dataSchema.getFieldIndex(columnName).getOrElse(-1)
       columnsStatistics.get(columnIndex).getStatistics
+    }
+
+    val minMaxColumnNames = aggregation.aggregateExpressions.flatMap {
+      case max: Max => V2ColumnUtils.extractV2Column(max.column)
+      case min: Min => V2ColumnUtils.extractV2Column(min.column)
+      case _ => None
+    }
+    val hasUnusableMinMaxStatistics = minMaxColumnNames.exists { columnName =>
+      getColumnStatistics(columnName) match {
+        case s: DoubleColumnStatistics => s.getSum.isNaN
+        case _ => false
+      }
+    }
+    if (hasUnusableMinMaxStatistics) {
+      logWarning(log"ORC aggregate push down cannot use the footer statistics of " +
+        log"${MDC(PATH, filePath)} because a FLOAT/DOUBLE column may contain NaN. " +
+        log"Falling back to scanning the file.")
+      return None
     }
 
     // Get Min/Max statistics and store as ORC `WritableComparable` format.
@@ -733,9 +759,9 @@ object OrcUtils extends Logging {
     if (aggregation.groupByExpressions.nonEmpty) {
       val reOrderedPartitionValues = AggregatePushDownUtils.reOrderPartitionCol(
         partitionSchema, aggregation, partitionValues)
-      new JoinedRow(reOrderedPartitionValues, resultRow)
+      Some(new JoinedRow(reOrderedPartitionValues, resultRow))
     } else {
-      resultRow
+      Some(resultRow)
     }
   }
 
