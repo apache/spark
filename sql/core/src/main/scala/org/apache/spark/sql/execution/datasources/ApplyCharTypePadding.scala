@@ -175,10 +175,12 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
           raw.copyTagsFrom(r)
           raw
         }
+        // Like the padding of other relations, it keeps the type of the column, which for a cache
+        // hit is the type of the cached input rather than the current setting.
         val (read, mapping) = ApplyCharTypePaddingHelper.readSidePadding(r, cleanedRelation,
           attr => CharVarcharUtils.getRawType(attr.metadata).map { raw =>
-            CharVarcharUtils.addPaddingForScan(attr, raw, mode, r.readPolicy.firstClassTypes,
-              r.readPolicy.trustNestedNotNull)
+            CharVarcharUtils.addPaddingForScan(attr, raw, mode,
+              CharVarcharUtils.hasCharVarchar(attr.dataType), r.readPolicy.trustNestedNotNull)
           }.getOrElse(attr))
         read match {
           // Rebuilding a nullable struct can widen its fields' nullability or drop their

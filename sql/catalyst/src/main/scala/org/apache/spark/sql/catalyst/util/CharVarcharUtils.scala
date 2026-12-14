@@ -601,13 +601,15 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     // cleanAttrMetadata, so a second application of the rule finds no raw type and leaves the plan
     // alone. Keying off attr.dataType instead would re-pad an already-padded scan on every pass and
     // break the Once strategy's idempotence check.
+    // The padding keeps the type of `attr`: the plan above it was resolved against that type,
+    // which may not agree with the current configs, e.g. for a relation cached by the catalog.
     getRawType(attr.metadata).map { dt =>
       val mode = if (SQLConf.get.charVarcharStandardSemantics) {
         CharVarcharReadMode.Check
       } else {
         CharVarcharReadMode.Padding
       }
-      lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
+      lazy val firstClassTypes = hasCharVarchar(attr.dataType)
       addPaddingForScan(attr, dt, mode, firstClassTypes, trustsNestedNotNull(SQLConf.get))
     }.getOrElse(attr)
   }

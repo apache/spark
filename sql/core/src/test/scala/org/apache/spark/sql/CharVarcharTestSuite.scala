@@ -1256,6 +1256,53 @@ trait CharVarcharTestSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62940: read-side CHAR padding keeps the column type when the CHAR/VARCHAR type " +
+    "configs change after the table is resolved") {
+    // The compared values fill the CHAR length, so the results do not depend on whether a
+    // comparison pads its shorter side.
+    def checkQueries(): Unit = {
+      checkAnswer(sql("SELECT id FROM t WHERE c = 'abcde'"), Row(2))
+      checkAnswer(sql("SELECT id FROM t WHERE c IN ('abcde', 'xyz')"), Row(2))
+      checkAnswer(sql("SELECT t1.id, t2.id FROM t t1 JOIN t t2 ON t1.c = t2.s"), Row(2, 2))
+      checkAnswer(
+        sql("SELECT c, count(*) FROM t GROUP BY c HAVING c <> 'abcde'"), Row("ab   ", 1))
+      checkAnswer(
+        sql("SELECT CASE WHEN id = 1 THEN c ELSE 'none' END FROM t"),
+        Seq(Row("ab   "), Row("none")))
+      checkAnswer(sql("SELECT concat(c, '|') FROM t"), Seq(Row("ab   |"), Row("abcde|")))
+    }
+    val typesAsString = Seq(
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+    val typesAsStringNoPadding = typesAsString :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false")
+    val charAsType = Seq(
+      Seq(
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"),
+      Seq(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"))
+    // The table is resolved with CHAR as STRING and read with CHAR as a type. A table cached
+    // without read-side padding is reused as it is.
+    for {
+      resolveConfs <- Seq(typesAsString, typesAsStringNoPadding)
+      readConfs <- charAsType
+      cacheTable <- Seq(false, true)
+    } {
+      withTable("t") {
+        withSQLConf(resolveConfs: _*) {
+          sql(s"CREATE TABLE t(id INT, c CHAR(5), s STRING) USING $format")
+          sql("INSERT INTO t VALUES (1, 'ab', 'ab'), (2, 'abcde', 'abcde')")
+          checkAnswer(sql("SELECT id FROM t WHERE c = 'abcde'"), Row(2))
+          if (cacheTable) sql("CACHE TABLE t")
+        }
+        withSQLConf(readConfs: _*) {
+          checkQueries()
+        }
+      }
+    }
+  }
+
   test("SPARK-50847: Deny ApplyCharTypePadding from applying on specific In expressions") {
     withTable("mytable") {
       sql(s"CREATE TABLE mytable(col CHAR(10)) USING $format")
