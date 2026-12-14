@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, Limit, LogicalPlan, Offset, OneRowRelation, Project, Sort}
 import org.apache.spark.sql.catalyst.util.{CharVarcharCodegenUtils, CharVarcharUtils, V2ExpressionBuilder}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.functions.YearsFunction
 import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, Extract => V2Extract, FieldReference, GeneralScalarExpression, LiteralValue, SortOrder => V2SortOrder, VariantGet => V2VariantGet}
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate}
@@ -2871,6 +2872,18 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     // no subquery result, so no row can match
     assert(DataSourceV2Strategy.translateRuntimeFilterV2(
       runtimeFilter($"cint".int, Array.empty[Any])).contains(new AlwaysFalse()))
+  }
+
+  test("SPARK-62922: NULL comparison over a data source function becomes ALWAYS_FALSE") {
+    val years = ApplyFunctionExpression(YearsFunction, Seq($"cts".timestamp))
+    val nullInt = Literal(null, IntegerType)
+    Seq(
+      GreaterThan(years, nullInt),
+      GreaterThan(Add(years, nullInt), Literal(5)),
+      EqualTo(Cast(Add(years, nullInt), StringType), Literal("113"))).foreach { filter =>
+      assert(DataSourceV2Strategy.translateScalarSubqueryFilterV2(filter)
+        .contains(new AlwaysFalse()), filter)
+    }
   }
 
   test("SPARK-59301: translate runtime IN filter on a cast column") {

@@ -24,7 +24,8 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.EXPR
 import org.apache.spark.sql.catalyst.analysis.{NamedRelation, ResolvedIdentifier, ResolvedNamespace, ResolvedPartitionSpec, ResolvedPersistentView, ResolvedTable, ResolvedTempView}
 import org.apache.spark.sql.catalyst.catalog.CatalogUtils
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquery, UnwrapCastInBinaryComparison}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
@@ -36,7 +37,7 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Dependency, DependencyList, Identifier, StagingTableCatalog, SupportsDeleteV2, SupportsNamespaces, SupportsPartitionManagement, SupportsWrite, TableCapability, TableCatalog, TableSummary, TruncatableTable, V1Table, V1View, ViewCatalog}
 import org.apache.spark.sql.connector.catalog.TableChange
 import org.apache.spark.sql.connector.catalog.index.SupportsIndex
-import org.apache.spark.sql.connector.expressions.{FieldReference, LiteralValue}
+import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, FieldReference, GeneralScalarExpression, LiteralValue}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate}
 import org.apache.spark.sql.connector.read.LocalScan
 import org.apache.spark.sql.connector.read.streaming.{ContinuousStream, MicroBatchStream, SupportsRealTimeMode}
@@ -53,6 +54,7 @@ import org.apache.spark.sql.internal.StaticSQLConf.WAREHOUSE_PATH
 import org.apache.spark.sql.internal.connector.SupportsRuntimeCatalystFiltering
 import org.apache.spark.sql.metricview.logical.CreateMetricView
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
+import org.apache.spark.sql.types.NullType
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.SparkStringUtils
@@ -1138,9 +1140,6 @@ private[sql] object DataSourceV2Strategy extends Logging {
     translateFilterV2(ExecScalarSubquery.replaceWithLiterals(expr)).map(replaceNullPredicates(_))
   }
 
-  private val nullIntolerantPredicates =
-    Set("=", "<>", "<", "<=", ">", ">=", "STARTS_WITH", "ENDS_WITH", "CONTAINS")
-
   private def replaceNullPredicates(p: Predicate, negated: Boolean = false): Predicate = p match {
     case and: V2And =>
       (replaceNullPredicates(and.left, negated), replaceNullPredicates(and.right, negated)) match {
@@ -1165,10 +1164,29 @@ private[sql] object DataSourceV2Strategy extends Logging {
         case doubleNot: V2Not => doubleNot.child
         case child => new V2Not(child)
       }
-    case _ if nullIntolerantPredicates.contains(p.name) &&
-        p.children.exists { case LiteralValue(null, _) => true; case _ => false } =>
+    case _ if isAlwaysNullV2(p) =>
       if (negated) new AlwaysTrue else new AlwaysFalse
     case _ => p
+  }
+
+  private def isAlwaysNullV2(e: V2Expression): Boolean = e match {
+    case l: LiteralValue[_] => l.value == null
+    case c: V2Cast => isAlwaysNullV2(c.expression)
+    case g: GeneralScalarExpression =>
+      val nullChildren = g.children.map(isAlwaysNullV2)
+      nullChildren.contains(true) && {
+        val nullValue = LiteralValue(null, NullType)
+        val unknownValue = FieldReference.column("")
+        val shell = new GeneralScalarExpression(
+          g.name, nullChildren.map[V2Expression](if (_) nullValue else unknownValue))
+        V2ExpressionUtils.toCatalyst(shell).exists(isAlwaysNull)
+      }
+    case _ => false
+  }
+
+  private def isAlwaysNull(e: Expression): Boolean = e match {
+    case expressions.Literal(null, _) => true
+    case _ => e.nullIntolerant && e.children.exists(isAlwaysNull)
   }
 
   // Only an unfiltered, full-row read in its original order keeps its mode.
