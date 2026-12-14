@@ -3565,6 +3565,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     )
   }
 
+  def invalidNotNullPartitionValueError(columnName: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_NOT_NULL_PARTITION_VALUE",
+      messageParameters = Map("columnName" -> toSQLId(columnName)))
+  }
+
   def invalidDatetimeUnitError(
       functionName: String,
       invalidValue: String): Throwable = {
