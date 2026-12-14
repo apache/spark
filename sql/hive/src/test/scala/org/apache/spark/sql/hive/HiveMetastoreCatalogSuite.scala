@@ -23,6 +23,9 @@ import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.SubqueryAlias
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelationWithTable}
+import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
+import org.apache.spark.sql.hive.orc.{OrcFileFormat => HiveOrcFileFormat}
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.{HiveSerDe, SQLConf}
 import org.apache.spark.sql.test.ExamplePointUDT
@@ -351,12 +354,7 @@ class DataSourceWithHiveMetastoreCatalogSuite
       val partitionLikeDir = s"$baseDir/dt=20191113"
       spark.range(3).selectExpr("id").write.parquet(partitionLikeDir)
       withTable("non_partition_table") {
-        // The single-pass analyzer accepts this table without the conversion (SPARK-62872), so
-        // pin the fixed-point analyzer to check its error.
-        withSQLConf(
-          HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true",
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        withSQLConf(HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true") {
           spark.sql(
             s"""
                |CREATE TABLE non_partition_table (id bigint)
@@ -373,6 +371,112 @@ class DataSourceWithHiveMetastoreCatalogSuite
         }
       }
     })
+  }
+
+  Seq(
+    "single-pass" -> Seq(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true"),
+    "tentative" -> Seq(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true"),
+    "dual run" -> Seq(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_RELATION_BRIDGING_ENABLED.key -> "true")
+  ).foreach { case (mode, analyzerConfs) =>
+    test(s"SPARK-62872: Reading a Hive table whose conversion fails should fail in $mode mode") {
+      withTempPath { dir =>
+        val baseDir = s"${dir.getCanonicalFile.toURI.toString}/t"
+        spark.range(3).selectExpr("id").write.parquet(s"$baseDir/dt=20191113")
+        withTable("t") {
+          sql(s"CREATE TABLE t (id BIGINT) STORED AS PARQUET LOCATION '$baseDir'")
+          withSQLConf(analyzerConfs :+ (HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true"): _*) {
+            checkError(
+              exception = intercept[AnalysisException](spark.table("t")),
+              condition = "_LEGACY_ERROR_TEMP_3096",
+              parameters = Map(
+                "resLen" -> "2",
+                "relLen" -> "1",
+                "key" -> "spark.sql.hive.convertMetastoreParquet",
+                "ident" -> "`spark_catalog`.`default`.`t`"))
+          }
+        }
+      }
+    }
+
+    test(s"SPARK-62872: A query failing name resolution should not convert its Hive tables " +
+        s"in $mode mode") {
+      withTable("t1", "t2") {
+        sql("CREATE TABLE t1 (id INT) STORED AS PARQUET")
+        sql("CREATE TABLE t2 (id INT) STORED AS PARQUET")
+        withSQLConf(analyzerConfs :+ (HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true"): _*) {
+          checkError(
+            exception = intercept[AnalysisException](sql("SELECT id FROM t1 JOIN t2")),
+            condition = "AMBIGUOUS_REFERENCE",
+            parameters = Map(
+              "name" -> "`id`",
+              "referenceNames" -> ("[`spark_catalog`.`default`.`t1`.`id`, " +
+                "`spark_catalog`.`default`.`t2`.`id`]")),
+            context = ExpectedContext(fragment = "id", start = 7, stop = 8))
+          val metastoreCatalog =
+            spark.sessionState.catalog.asInstanceOf[HiveSessionCatalog].metastoreCatalog
+          assert(metastoreCatalog.getCachedDataSourceTable(TableIdentifier("t1")) === null)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62872: Reading a partitioned Hive table without stats in single-pass mode") {
+    withTable("t") {
+      sql("CREATE TABLE t (id BIGINT) PARTITIONED BY (p INT) STORED AS PARQUET")
+      sql("INSERT INTO t PARTITION (p = 1) SELECT 1")
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+        HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true") {
+        QueryTest.checkAnswer(spark.table("t"), Row(1, 1) :: Nil, checkToRDD = false)
+      }
+    }
+  }
+
+  test("SPARK-62872: Names should resolve against a Hive table before its conversion " +
+      "in single-pass mode") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) STORED AS PARQUET")
+      sql("INSERT INTO t SELECT 1")
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+        SQLConf.LATERAL_COLUMN_ALIAS_IMPLICIT_ENABLED.key -> "true",
+        HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true") {
+        QueryTest.checkAnswer(
+          sql("SELECT 1 AS _metadata, _metadata FROM t"), Row(1, 1) :: Nil, checkToRDD = false)
+      }
+    }
+  }
+
+  test("SPARK-62872: A view should read a Hive ORC table with its captured ORC " +
+      "implementation in single-pass mode") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) PARTITIONED BY (p INT) STORED AS ORC")
+      sql("INSERT INTO t PARTITION (p = 1) SELECT 1")
+      withView("v") {
+        withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "hive") {
+          sql("CREATE VIEW v AS SELECT * FROM t")
+        }
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+          SQLConf.ORC_IMPLEMENTATION.key -> "native",
+          HiveUtils.CONVERT_METASTORE_ORC.key -> "true") {
+          val fileFormats = sql("SELECT * FROM t UNION ALL SELECT * FROM v")
+            .queryExecution.analyzed.collect {
+              case LogicalRelationWithTable(relation: HadoopFsRelation, _) =>
+                relation.fileFormat.getClass
+            }
+          assert(fileFormats === Seq(classOf[OrcFileFormat], classOf[HiveOrcFileFormat]))
+        }
+      }
+    }
   }
 
   Seq(

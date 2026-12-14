@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql
 
+import _root_.test.org.apache.spark.sql.connector.catalog.functions.JavaFileTypeFunction
+
 import org.apache.spark.SparkConf
 import org.apache.spark.api.python.{PythonBroadcast, PythonEvalType, SimplePythonFunction}
 import org.apache.spark.broadcast.Broadcast
@@ -26,7 +28,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable
 import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, DeduplicateWithinWatermark, LogicalPlan, MapInPandas}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryCatalog, TableInfo}
-import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
+import org.apache.spark.sql.connector.catalog.functions.{AggregateFunction, BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.execution.python.{UserDefinedPythonFunction, UserDefinedPythonTableFunction}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.expressions.{MutableAggregationBuffer, UserDefinedAggregateFunction}
@@ -985,6 +987,10 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  private val mapKeyTypes: Seq[DataType] = Seq(
+    MapType(FileType(), IntegerType),
+    ArrayType(MapType(FileType(), IntegerType)))
+
   test("a V2 catalog function declares a plain FILE in its return type") {
     val catalog = spark.sessionState.catalogManager.catalog("testcat").asInstanceOf[InMemoryCatalog]
     val ident = Identifier.of(Array("ns"), "file_fn")
@@ -995,11 +1001,120 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
           analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
         },
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
-        parameters = Map("routineName" -> "`file_fn`"))
+        parameters = Map("routineName" -> "`file_fn`"),
+        context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+      mapKeyTypes.foreach { returnType =>
+        catalog.createFunction(ident, new FileTypeFunction(returnType))
+        checkError(
+          exception = intercept[AnalysisException] {
+            analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
+          },
+          condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
+          sqlState = Some("42601"),
+          parameters = Map("routineName" -> "`file_fn`"),
+          context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+      }
       catalog.createFunction(ident, new FileTypeFunction(FileType()))
       analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
     } finally {
       catalog.dropFunction(ident)
+    }
+  }
+
+  test("SPARK-61303: a V2 catalog function bound through a magic method or an aggregate " +
+    "declares a plain FILE in its return type") {
+    val catalog = spark.sessionState.catalogManager.catalog("testcat").asInstanceOf[InMemoryCatalog]
+    val ident = Identifier.of(Array("ns"), "file_fn")
+    val query = "SELECT testcat.ns.file_fn(id) FROM range(1)"
+    val qualified = Seq(
+      FileType.external,
+      ArrayType(FileType.external),
+      new StructType().add("f", new StructType().add("g", FileType.external)))
+    Seq(true, false).foreach { staticMagic =>
+      qualified.foreach { returnType =>
+        catalog.createFunction(ident, new JavaFileTypeFunction(staticMagic, returnType))
+        try {
+          checkError(
+            exception = intercept[AnalysisException](analyze(query)),
+            condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
+            sqlState = Some("42601"),
+            parameters = Map("routineName" -> "`file_fn`"),
+            context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+        } finally {
+          catalog.dropFunction(ident)
+        }
+      }
+      mapKeyTypes.foreach { returnType =>
+        catalog.createFunction(ident, new JavaFileTypeFunction(staticMagic, returnType))
+        try {
+          checkError(
+            exception = intercept[AnalysisException](analyze(query)),
+            condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
+            sqlState = Some("42601"),
+            parameters = Map("routineName" -> "`file_fn`"),
+            context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+        } finally {
+          catalog.dropFunction(ident)
+        }
+      }
+      // A plain FILE is accepted.
+      Seq(FileType(), ArrayType(FileType())).foreach { returnType =>
+        catalog.createFunction(ident, new JavaFileTypeFunction(staticMagic, returnType))
+        try {
+          analyze(query)
+        } finally {
+          catalog.dropFunction(ident)
+        }
+      }
+    }
+
+    catalog.createFunction(ident, new FileTypeAggregateFunction(FileType.external))
+    try {
+      checkError(
+        exception = intercept[AnalysisException] {
+          analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
+        },
+        condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
+        sqlState = Some("42601"),
+        parameters = Map("routineName" -> "`file_fn`"),
+        context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+      catalog.createFunction(ident, new FileTypeAggregateFunction(
+        MapType(FileType(), IntegerType)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
+        },
+        condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
+        sqlState = Some("42601"),
+        parameters = Map("routineName" -> "`file_fn`"),
+        context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+      catalog.createFunction(ident, new FileTypeAggregateFunction(FileType()))
+      analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
+    } finally {
+      catalog.dropFunction(ident)
+    }
+  }
+
+  test("SPARK-61303: a V2 function registered under another name reports the registered name") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      Seq(
+        (classOf[ExternalFileFn], "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER"),
+        (classOf[MapKeyFileFn], "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY")
+      ).foreach { case (clazz, condition) =>
+        Seq(true, false).foreach { isTemp =>
+          val create = if (isTemp) "CREATE TEMPORARY FUNCTION" else "CREATE FUNCTION"
+          val routineName = if (isTemp) "`my_fn`" else "`spark_catalog`.`default`.`my_fn`"
+          withUserDefinedFunction("my_fn" -> isTemp) {
+            sql(s"$create my_fn AS '${clazz.getName}'")
+            checkError(
+              exception = intercept[AnalysisException](sql("SELECT my_fn(id) FROM range(1)")),
+              condition = condition,
+              sqlState = Some("42601"),
+              parameters = Map("routineName" -> routineName),
+              context = ExpectedContext(fragment = "my_fn(id)", start = 7, stop = 15))
+          }
+        }
+      }
     }
   }
 
@@ -1065,6 +1180,12 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
   }
 }
 
+/** A V2 function registered by class name that returns a FILE EXTERNAL. */
+class ExternalFileFn extends JavaFileTypeFunction(true, FileType.external)
+
+/** A V2 function registered by class name that returns a map with a FILE key. */
+class MapKeyFileFn extends JavaFileTypeFunction(false, MapType(FileType(), IntegerType))
+
 /** A V2 scalar function that returns `dataType`; only its return type is used by the tests. */
 private class FileTypeFunction(dataType: DataType) extends UnboundFunction {
   override def name(): String = "file_fn"
@@ -1090,3 +1211,19 @@ private class FileTypeUDAF(override val dataType: DataType) extends UserDefinedA
 
 /** A UDAF that returns a FILE EXTERNAL, for registration by class name. */
 private class ExternalFileTypeUDAF extends FileTypeUDAF(FileType.external)
+
+/** A V2 aggregate function that returns `dataType`; only its return type is used by the tests. */
+private class FileTypeAggregateFunction(dataType: DataType) extends UnboundFunction {
+  override def name(): String = "file_fn"
+  override def description(): String = name()
+  override def bind(inputType: StructType): BoundFunction =
+    new AggregateFunction[java.lang.Long, AnyRef] {
+      override def inputTypes(): Array[DataType] = Array(LongType)
+      override def resultType(): DataType = dataType
+      override def name(): String = "file_fn"
+      override def newAggregationState(): java.lang.Long = 0L
+      override def update(state: java.lang.Long, input: InternalRow): java.lang.Long = state
+      override def merge(left: java.lang.Long, right: java.lang.Long): java.lang.Long = left
+      override def produceResult(state: java.lang.Long): AnyRef = null
+    }
+}
