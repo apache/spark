@@ -262,6 +262,11 @@ trait LeafNode extends LogicalPlan with LeafLike[LogicalPlan] {
     throw new SparkUnsupportedOperationException("_LEGACY_ERROR_TEMP_3114")
 }
 
+/** A leaf whose read can fail when a predicate first accesses one of these columns. */
+private[sql] trait LeafNodeWithFailableOutput extends LeafNode {
+  def failableOutputAttributes: AttributeSet
+}
+
 /**
  * A single observation of a fully materialized leaf's current cache generation.
  */

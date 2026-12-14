@@ -24,6 +24,7 @@ import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder}
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory, Scan}
 import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset, SupportsRealTimeMode, SupportsRealTimeRead}
 import org.apache.spark.sql.connector.read.streaming.SupportsRealTimeRead.RecordStatus
@@ -121,7 +122,8 @@ case class RealTimeStreamScanExec(
     @transient scan: Scan,
     @transient stream: MicroBatchStream,
     @transient start: Offset,
-    batchDurationMs: Long)
+    batchDurationMs: Long,
+    override val charVarcharReadNormalization: Option[CharVarcharReadNormalization] = None)
     extends LeafExecNode with DataSourceV2ScanExecBase {
 
   assert(stream.isInstanceOf[SupportsRealTimeMode])
@@ -137,11 +139,15 @@ case class RealTimeStreamScanExec(
   override def equals(other: Any): Boolean = other match {
     case other: RealTimeStreamScanExec =>
       this.stream == other.stream &&
-      this.batchDurationMs == other.batchDurationMs
+      this.batchDurationMs == other.batchDurationMs &&
+      charVarcharReadNormalization == other.charVarcharReadNormalization
     case _ => false
   }
 
-  override def hashCode(): Int = Objects.hashCode(stream, batchDurationMs)
+  override def hashCode(): Int = Objects.hash(stream, batchDurationMs, charVarcharReadNormalization)
+
+  // The timed reader calls nextWithTimeout on a row reader and reports its final offset.
+  override def supportsColumnar: Boolean = false
 
   override lazy val readerFactory: PartitionReaderFactory = stream.createReaderFactory()
 
@@ -155,7 +161,6 @@ case class RealTimeStreamScanExec(
     s"${super.simpleString(maxFields)} [batchDurationMs=${batchDurationMs}ms]"
 
   override lazy val inputRDD: RDD[InternalRow] = {
-
     val inputRDD = new DataSourceRDD(
       sparkContext,
       partitions,
@@ -168,6 +173,6 @@ case class RealTimeStreamScanExec(
       customMetrics
     )
     postDriverMetrics(scan.reportDriverMetrics())
-    inputRDD
+    normalizeRows(inputRDD, output)
   }
 }

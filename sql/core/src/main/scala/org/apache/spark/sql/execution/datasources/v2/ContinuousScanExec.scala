@@ -17,9 +17,12 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
+import java.util.Objects
+
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.connector.read.{InputPartition, Scan}
 import org.apache.spark.sql.connector.read.streaming.{ContinuousPartitionReaderFactory, ContinuousStream, Offset}
 import org.apache.spark.sql.execution.LeafExecNode
@@ -35,15 +38,21 @@ case class ContinuousScanExec(
     @transient stream: ContinuousStream,
     @transient start: Offset,
     keyGroupedPartitioning: Option[Seq[Expression]] = None,
-    ordering: Option[Seq[SortOrder]] = None) extends LeafExecNode with DataSourceV2ScanExecBase {
+    ordering: Option[Seq[SortOrder]] = None,
+    override val charVarcharReadNormalization: Option[CharVarcharReadNormalization] = None)
+  extends LeafExecNode with DataSourceV2ScanExecBase {
 
   // TODO: unify the equal/hashCode implementation for all data source v2 query plans.
   override def equals(other: Any): Boolean = other match {
-    case other: ContinuousScanExec => this.stream == other.stream
+    case other: ContinuousScanExec =>
+      stream == other.stream && charVarcharReadNormalization == other.charVarcharReadNormalization
     case _ => false
   }
 
-  override def hashCode(): Int = stream.hashCode()
+  override def hashCode(): Int = Objects.hash(stream, charVarcharReadNormalization)
+
+  // The continuous queue reads and emits rows, regardless of the connector's columnar support.
+  override def supportsColumnar: Boolean = false
 
   override lazy val inputPartitions: Seq[InputPartition] =
     stream.planInputPartitions(start).toImmutableArraySeq
@@ -67,6 +76,16 @@ case class ContinuousScanExec(
       readerFactory,
       customMetrics)
     postDriverMetrics(scan.reportDriverMetrics())
-    inputRDD
+    charVarcharReadNormalization.fold[RDD[InternalRow]](inputRDD) { norm =>
+      // The queue owns offsets and epoch markers. Check rows as this epoch consumes them, not
+      // on the read-ahead thread, where a bad row could fail an earlier epoch.
+      val input = output
+      inputRDD.mapPartitionsWithIndexInternal { (index, rows) =>
+        val project = norm.rowProjection(input)
+        project.initialize(index)
+        // The queue hands out owned rows; the projection's reusable buffer must not escape.
+        rows.map(row => project(row).copy())
+      }
+    }
   }
 }

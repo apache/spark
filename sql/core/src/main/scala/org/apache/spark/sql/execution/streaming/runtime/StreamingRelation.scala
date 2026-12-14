@@ -22,10 +22,11 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.MultiInstanceRelation
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference}
 import org.apache.spark.sql.catalyst.plans.logical.{ExposesMetadataColumns, LeafNode, LogicalPlan, Statistics}
 import org.apache.spark.sql.catalyst.streaming.{HasStreamingSourceIdentifyingName, StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadPolicy, CharVarcharUtils}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.LeafExecNode
@@ -105,7 +106,8 @@ case class StreamingExecutionRelation(
     source: SparkDataStream,
     output: Seq[Attribute],
     catalogTable: Option[CatalogTable],
-    sourceIdentifyingName: StreamingSourceIdentifyingName = Unassigned)
+    sourceIdentifyingName: StreamingSourceIdentifyingName = Unassigned,
+    v2FallbackReadPolicy: Option[CharVarcharReadPolicy] = None)
     (session: SparkSession)
   extends LeafNode with MultiInstanceRelation {
 
@@ -122,6 +124,26 @@ case class StreamingExecutionRelation(
   )
 
   override def newInstance(): LogicalPlan = this.copy(output = output.map(_.newInstance()))(session)
+
+  /** Rebind a V1 batch to the analyzed stream, honoring a V2 declaration on fallback. */
+  def batchAliases(batchOutput: Seq[Attribute]): Seq[Alias] = {
+    output.zip(batchOutput).map { case (to, from) =>
+      v2FallbackReadPolicy match {
+        case Some(policy) =>
+          val input = from.withDataType(CharVarcharUtils.restoreCharVarcharType(
+            from.dataType, to.dataType, policy.firstClassTypes))
+          val normalized = for {
+            mode <- policy.mode
+            raw <- CharVarcharUtils.getRawType(to.metadata)
+          } yield CharVarcharUtils.addPaddingForScan(input, raw, mode,
+            CharVarcharUtils.hasCharVarchar(to.dataType))
+          Alias(normalized.getOrElse(input), to.name)(
+            exprId = to.exprId, explicitMetadata = Some(to.metadata))
+        case None =>
+          Alias(from, to.name)(exprId = to.exprId, explicitMetadata = Some(from.metadata))
+      }
+    }
+  }
 }
 
 /**

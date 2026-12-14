@@ -165,8 +165,7 @@ object ResolveWriteToStream extends Rule[LogicalPlan] {
     val allSourceNames = plan.collect {
       case StreamingRelation(
         _, _, _, sourceIdentifyingName) => sourceIdentifyingName
-      case StreamingRelationV2(
-        _, _, _, _, _, _, _, _, sourceIdentifyingName) => sourceIdentifyingName
+      case s: StreamingRelationV2 => s.sourceIdentifyingName
     }
 
     // Extract actual name strings only from named sources (ignore Unassigned)
