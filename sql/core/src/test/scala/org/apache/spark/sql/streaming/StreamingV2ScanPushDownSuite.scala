@@ -2061,6 +2061,13 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
           val bound = u.select(c).queryExecution.analyzed.output.head
           assert(padding.get(bound.metadata).contains(padding.Mixed), singlePass)
           assert(CharVarcharUtils.getRawTypeString(bound.metadata).contains("char(3)"))
+          // A nested reference, including one to a column that the projection below hides.
+          for (filtered <- Seq(u.where(c === "a  "), u.select(c.as("x")).where(c === "a  "))) {
+            val plan = filtered.queryExecution.analyzed
+            val references = plan.collectFirst { case f: Filter => f.condition.references }.get
+            assert(references.forall(a => padding.get(a.metadata).contains(padding.Mixed)),
+              (singlePass, plan.treeString, references.map(a => padding.get(a.metadata))))
+          }
         }
       }
     }
