@@ -419,12 +419,13 @@ udf_worker = Module(
     ],
     sbt_test_goals=[
         "udf-worker-core/test",
+        "udf-worker-grpc/test",
     ],
 )
 
 core = Module(
     name="core",
-    dependencies=[kvstore, network_common, network_shuffle, unsafe, launcher, utils],
+    dependencies=[kvstore, network_common, network_shuffle, unsafe, launcher, utils, udf_worker],
     source_file_regexes=[
         "core/",
     ],
@@ -446,7 +447,7 @@ api = Module(
 
 catalyst = Module(
     name="catalyst",
-    dependencies=[tags, sketch, variant, core, api],
+    dependencies=[tags, sketch, variant, core, api, udf_worker],
     source_file_regexes=[
         "sql/catalyst/",
     ],
