@@ -1385,10 +1385,11 @@ case class EnsureRequirements(
       val satisfies = k.satisfies(distribution)
       if (satisfies || k.keysMaySatisfy(distribution)) {
         // Every position survives when the distribution names no cluster keys, since then
-        // nothing needs projecting. Keeping a position is only sound because `keysSatisfy`'s
-        // subset branch also requires one reference per expression, so a kept expression is a
-        // function of a single cluster key and coalescing on the projected keys cannot put rows
-        // that share a cluster key on different partitions.
+        // nothing needs projecting. Keeping a position is sound because a kept expression is a
+        // function of the cluster keys: a member admitted by the projection branch keeps only what
+        // `mayKeepInProjection` accepts, and one admitted by `satisfies` keeps expressions that
+        // are functions of the keys. Coalescing on the projected keys then cannot put rows that
+        // share a cluster key on different partitions.
         val positions = distribution match {
           case c: ClusteredDistribution => k.positionsCoveringClusterKeys(c)
           case _ => k.expressions.indices.to(BitSet)

@@ -21,7 +21,7 @@ import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, BindReferences, DirectShufflePartitionID, Expression, GetStructField, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Ascending, Attribute, AttributeReference, BindReferences, DirectShufflePartitionID, Expression, GetStructField, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
@@ -2085,13 +2085,57 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       ClusteredDistribution(Seq(bucketB)))
     assert(byBucket.isCompatibleWith(byBucketOther))
 
-    // A transform over an argument that is not a bare column is out of scope so far, even when it
-    // is its own key: `canPairAsItsKey` refuses it, so it pairs with nothing.
+    // A transform over an argument that is not a bare column does not pair as its own key:
+    // `canPairAsItsKey` refuses it. It would pair through the transform's argument when that
+    // argument is a cluster key, which this distribution does not name.
     val overExpression = TransformExpression(TestBucketFunction, Seq(key), Some(4))
     val byOverExpression = KeyedShuffleSpec(
       KeyedPartitioning(Seq(overExpression), Seq(InternalRow(1))),
       ClusteredDistribution(Seq(overExpression)))
     assert(!byOverExpression.isCompatibleWith(byOverExpression))
+  }
+
+  test("SPARK-62615: a transform pairs through the key it is applied to") {
+    val a = $"a".int
+    val b = $"b".int
+    val x = $"x".int
+    val y = $"y".int
+    def bucketOf(e: Expression): TransformExpression =
+      TransformExpression(TestBucketFunction, Seq(e), Some(4))
+    def specOf(transform: TransformExpression, key: Expression): KeyedShuffleSpec =
+      KeyedShuffleSpec(
+        KeyedPartitioning(Seq(transform), Seq(InternalRow(1))),
+        ClusteredDistribution(Seq(key)))
+
+    // Both take the shared key as the transform's argument, so one function of one key space.
+    val overSum = specOf(bucketOf(a + b), a + b)
+    val overSumOther = specOf(bucketOf(x + y), x + y)
+    assert(overSum.isCompatibleWith(overSumOther))
+    assert(overSumOther.isCompatibleWith(overSum))
+
+    // The argument is not the key, so the same function is not one key space.
+    assert(!specOf(bucketOf(b + 1), b).isCompatibleWith(specOf(bucketOf(x), x)))
+
+    // The key positions differ: the first is a function of position 0 and the second of
+    // position 1, so they are not compatible at either index.
+    val first = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(bucketOf(b - 1)), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(b - 1, b)))
+    val second = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(bucketOf(x + 1)), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(x, x + 1)))
+    assert(!first.areKeysCompatible(second, allowReduce = true))
+
+    // A function of the key that is not the key itself is not admitted: the positional
+    // predicates do not recognize it either, so `satisfies` stays false and no consumer keeps a
+    // layout it cannot project.
+    val c = $"c".int
+    val nested = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(TransformExpression(TestBucketFunction, Seq(Abs(b + c)), Some(4))),
+        Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(b + c)))
+    assert(!nested.partitioning.satisfies(nested.distribution))
+    assert(nested.partitioning.positionsCoveringClusterKeys(nested.distribution).isEmpty)
   }
 
   test("SPARK-62561: a side placed by its own key does not pair with a function of the other key") {

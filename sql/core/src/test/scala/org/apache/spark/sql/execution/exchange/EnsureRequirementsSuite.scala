@@ -2500,13 +2500,14 @@ class EnsureRequirementsSuite extends SharedSparkSession {
   }
 
   test("SPARK-58968: a transform position is kept when its reference is a cluster key") {
-    // `positionsCoveringClusterKeys` keeps a position two ways. The other tests all keep plain
+    // `positionsCoveringClusterKeys` keeps a position three ways. The other tests all keep plain
     // attributes, which the expression-level test matches on its own, so this is the one that
     // turns on the reference-level test: `bucket(4, a)` is not a cluster key, its reference `a` is.
     //
-    // It is also the shape the soundness argument is about. `keysSatisfy`'s subset branch requires
-    // every expression to have a single reference, so a kept expression is a function of one
-    // cluster key, and coalescing on the projected keys cannot separate rows sharing that key.
+    // It is also the shape the soundness argument is about. `keysSatisfy`'s subset branch keeps
+    // only a position `mayKeepInProjection` accepts (a single reference, or a transform whose
+    // argument is a cluster key), so a kept expression is a function of one cluster key, and
+    // coalescing on the projected keys cannot separate rows sharing that key.
     //
     // Two of the three buckets carry the same value, so projecting to position 0 merges them,
     // which is what keeps this out of the needs-no-node case.
