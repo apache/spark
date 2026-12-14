@@ -1162,9 +1162,10 @@ case class EnsureRequirements(
         // whenever `g` already projects, which happens on two paths. `resolveChild` projects a
         // co-partitioned child onto its cluster keys before the pairing declines, and the two
         // derivations disagree about which positions those are. `positionsCoveringClusterKeys`
-        // also keeps an expression that *is* a cluster key, where `KeyedShuffleSpec.keyPositions`
-        // reads an expression's reference. And a re-run reads the positions off a report an
-        // earlier pass already projected.
+        // keeps more than `KeyedShuffleSpec.keyPositions` reads: an expression that *is* a cluster
+        // key, or a transform whose argument is one, where `keyPositions` reads the expression's
+        // references. And a re-run reads the positions off a report an earlier pass already
+        // projected.
         val composed = g.joinKeyPositions.fold(positions)(old => positions.map(old))
         val newGroupPartitions = GroupPartitionsExec(
           g.child, Some(composed), sortedMergeOrdering = g.sortedMergeOrdering)
@@ -1385,11 +1386,11 @@ case class EnsureRequirements(
       if (satisfies || k.keysMaySatisfy(distribution)) {
         // Every position survives when the distribution names no cluster keys, since then
         // nothing needs projecting. Keeping a position is sound because a kept expression is a
-        // function of the cluster keys: a member admitted through the projection keeps only what
-        // `mayKeepInProjection` accepts, and one admitted without a projection, through
-        // `satisfies` or `keysMaySatisfy`, has every partition expression a function of the keys.
-        // Coalescing on the projected keys then cannot put rows that share a cluster key on
-        // different partitions.
+        // function of the cluster keys: a member admitted through the projection keeps only
+        // positions whose expression `isFunctionOfClusterKeys` accepts, and one admitted without
+        // a projection, through `satisfies` or `keysMaySatisfy`, has every partition expression a
+        // function of the keys. Coalescing on the projected keys then cannot put rows that share
+        // a cluster key on different partitions.
         val positions = distribution match {
           case c: ClusteredDistribution => k.positionsCoveringClusterKeys(c)
           case _ => k.expressions.indices.to(BitSet)

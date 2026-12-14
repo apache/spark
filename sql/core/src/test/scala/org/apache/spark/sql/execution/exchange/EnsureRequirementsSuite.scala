@@ -2506,9 +2506,9 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     // is its argument `exprA + 1`, but its reference `exprA` is.
     //
     // It is also the shape the soundness argument is about. `keysSatisfy`'s subset branch keeps
-    // only a position `mayKeepInProjection` accepts (a single reference, or a transform whose
-    // argument is a cluster key), so a kept expression is a function of one cluster key, and
-    // coalescing on the projected keys cannot separate rows sharing that key.
+    // only a position whose expression is a function of the cluster keys (see
+    // `isFunctionOfClusterKeys`), so coalescing on the projected keys cannot separate rows
+    // sharing a key.
     //
     // Two of the three buckets carry the same value, so projecting to position 0 merges them,
     // which is what keeps this out of the needs-no-node case.

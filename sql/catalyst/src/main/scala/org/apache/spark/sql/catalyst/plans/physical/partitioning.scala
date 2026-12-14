@@ -1129,6 +1129,9 @@ case class KeyedPartitioning(
    * of the cluster keys, that one whether its position carries one. A `bucket(4, b, c)` over a
    * clustering naming `b` alone carries a cluster key, yet two rows sharing `b` land in different
    * buckets when their `c` differs, so it is not a function of the cluster keys.
+   *
+   * `projectablePositions` keeps a position only when this holds for its expression, so keeping a
+   * position cannot split the rows that share a cluster key; dropping a position cannot either.
    */
   private def isFunctionOfClusterKeys(
       e: Expression,
@@ -1138,24 +1141,16 @@ case class KeyedPartitioning(
       transformArgument(e, required).isDefined
 
   /**
-   * Whether a subset projection may keep `e`: a function of one cluster key, either through a
-   * single reference or as a transform whose argument is a cluster key itself
-   * (`transformArgument`). A kept expression over several columns that is not such a transform
-   * could split the rows that share a key.
-   */
-  private def mayKeepInProjection(e: Expression, required: ClusteredDistribution): Boolean =
-    e.references.size == 1 || transformArgument(e, required).isDefined
-
-  /**
    * The positions a subset projection may keep, or `None` when the subset permission does not
-   * apply, a kept expression cannot be kept soundly, or no position covers a cluster key.
+   * apply, a kept position is not a function of the cluster keys, or no position covers a
+   * cluster key.
    *
    * Only `spark.sql.sources.v2.bucketing.allowJoinKeysSubsetOfPartitionKeys` permits it, and a
    * marked layout cannot survive it, since the projection coarsens the declared set the out-of-set
    * routing speaks for (see the `@param`). Whole keys co-locate there and subsets do not, so a
    * window or aggregate keyed on a strict subset of the partition columns must still shuffle.
    * Only the positions that survive have to be sound: a dropped expression cannot split the rows
-   * that share a key.
+   * that share a key, and a kept one is a function of the cluster keys, so it cannot either.
    *
    * Read by `keysSatisfy` and `keysCanSatisfy`, which is the point. They ask different things once
    * the projection is permitted, so the permission has to be one rule rather than two spellings.
@@ -1165,7 +1160,7 @@ case class KeyedPartitioning(
         SQLConf.get.v2BucketingAllowKeysSubsetOfPartitionKeys) {
       val positions = positionsCoveringClusterKeys(required)
       if (positions.nonEmpty &&
-          positions.forall(i => mayKeepInProjection(expressions(i), required))) {
+          positions.forall(i => isFunctionOfClusterKeys(expressions(i), required))) {
         Some(positions)
       } else {
         None
