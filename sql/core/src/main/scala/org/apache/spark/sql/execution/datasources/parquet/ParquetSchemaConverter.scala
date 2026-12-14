@@ -807,7 +807,7 @@ class SparkToParquetSchemaConverter(
         }.named(field.name)
 
       case udt: UserDefinedType[_] =>
-        convertField(field.copy(dataType = udt.sqlType), inShredded)
+        convertField(field.copy(dataType = udt.sqlType), repetition, inShredded)
 
       case _ =>
         throw QueryCompilationErrors.cannotConvertDataTypeToParquetTypeError(field)
