@@ -68,17 +68,11 @@ case class JDBCScanBuilder(
 
   private var sortOrders: Array[String] = Array.empty[String]
 
-  private def containsUnsupportedCharPad(expr: Expression): Boolean = {
-    if (dialect.isSupportedFunction(CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING)) {
-      false
-    } else {
-      def walk(e: Expression): Boolean = e match {
-        case g: GeneralScalarExpression
-            if g.name() == CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING => true
-        case _ => Option(e.children()).exists(_.exists(walk))
-      }
-      walk(expr)
-    }
+  private def containsUnsupportedCharRead(expr: Expression): Boolean = expr match {
+    case g: GeneralScalarExpression if g.name() == CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING ||
+        g.name() == CharVarcharUtils.V2_CHAR_READ_SIDE_CHECK =>
+      !dialect.isSupportedFunction(g.name())
+    case _ => Option(expr.children()).exists(_.exists(containsUnsupportedCharRead))
   }
 
   // Compiles under the legacy cast conf value the scan's tasks use.
@@ -90,10 +84,10 @@ case class JDBCScanBuilder(
 
   override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
     if (jdbcOptions.pushDownPredicate) {
-      val (unsupportedCharPad, rest) = predicates.partition(containsUnsupportedCharPad)
+      val (unsupportedCharRead, rest) = predicates.partition(containsUnsupportedCharRead)
       val (pushed, unSupported) = rest.partition(compile(_).isDefined)
       this.pushedPredicate = pushed
-      unSupported ++ unsupportedCharPad
+      unSupported ++ unsupportedCharRead
     } else {
       predicates
     }
@@ -119,8 +113,8 @@ case class JDBCScanBuilder(
 
   override def pushAggregation(aggregation: Aggregation): Boolean = {
     if (!jdbcOptions.pushDownAggregate) return false
-    if (aggregation.aggregateExpressions.exists(containsUnsupportedCharPad) ||
-        aggregation.groupByExpressions.exists(containsUnsupportedCharPad)) {
+    if (aggregation.aggregateExpressions.exists(containsUnsupportedCharRead) ||
+        aggregation.groupByExpressions.exists(containsUnsupportedCharRead)) {
       return false
     }
 
@@ -234,7 +228,7 @@ case class JDBCScanBuilder(
       return false
     }
 
-    if (containsUnsupportedCharPad(condition)) {
+    if (containsUnsupportedCharRead(condition)) {
       return false
     }
 
@@ -353,7 +347,7 @@ case class JDBCScanBuilder(
 
   override def pushTopN(orders: Array[SortOrder], limit: Int): Boolean = {
     if (jdbcOptions.pushDownLimit) {
-      if (orders.exists(containsUnsupportedCharPad)) return false
+      if (orders.exists(containsUnsupportedCharRead)) return false
       if (!dialect.supportsTopN(orders, pushedAggregation)) return false
       val compiledOrders = orders.flatMap(compile)
       if (orders.length != compiledOrders.length) return false
