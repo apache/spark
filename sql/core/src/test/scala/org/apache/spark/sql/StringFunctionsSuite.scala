@@ -367,6 +367,18 @@ class StringFunctionsSuite extends SharedSparkSession {
     checkAnswer(df.select(substring($"a", $"b", $"c")), Row("par"))
   }
 
+  test("SPARK-62933: substring without a length from -2147483648 returns the whole input") {
+    val df = Seq(("abc", Array[Byte](1, 2, 3)), ("", Array.empty[Byte])).toDF("a", "b")
+    checkAnswer(
+      df.selectExpr("substring(a, -2147483648)", "substring(b, -2147483648)"),
+      Seq(Row("abc", Array[Byte](1, 2, 3)), Row("", Array.empty[Byte])))
+    checkAnswer(df.select(substring($"a", Int.MinValue, Int.MaxValue)), Seq(Row("abc"), Row("")))
+    checkAnswer(sql("SELECT substring('abc', -2147483648), hex(substring(X'010203', -2147483648))"),
+      Row("abc", "010203"))
+    // A neighbouring position is unaffected.
+    checkAnswer(df.selectExpr("substring(a, -2147483647)"), Seq(Row("abc"), Row("")))
+  }
+
   test("string encode/decode function") {
     val bytes = Array[Byte](-27, -92, -89, -27, -115, -125, -28, -72, -106, -25, -107, -116)
     // scalastyle:off

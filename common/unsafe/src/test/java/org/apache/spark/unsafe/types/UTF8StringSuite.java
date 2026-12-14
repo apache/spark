@@ -595,6 +595,19 @@ public class UTF8StringSuite {
     assertEquals(EMPTY_UTF8, e.substringSQL(-1207959552, -1207959552));
     assertEquals(fromString("pl"), e.substringSQL(-3, 2));
     assertEquals(EMPTY_UTF8, e.substringSQL(Integer.MIN_VALUE, 6));
+
+    // SPARK-62933: a length of Integer.MAX_VALUE runs to the end of the input from every
+    // position, Integer.MIN_VALUE included. It used to drop the last character there.
+    UTF8String multiByte = fromString("世界ab");
+    assertEquals(e, e.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    assertEquals(multiByte, multiByte.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    assertEquals(EMPTY_UTF8, EMPTY_UTF8.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    // Neighbouring positions and lengths keep their results.
+    assertEquals(e, e.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE));
+    assertEquals(multiByte, multiByte.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE));
+    assertEquals(fromString("examp"), e.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE - 1));
+    assertEquals(fromString("世界"),
+      multiByte.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE - 1));
   }
 
   @Test
