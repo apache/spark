@@ -339,18 +339,15 @@ case class RelationConversions(
 
 /**
  * Converts metastore relations to data source relations for reads in the single-pass
- * [[Resolver]] after it resolves names against them, as [[RelationConversions]] does in the
- * fixed-point [[Analyzer]]. Like the fixed-point [[Analyzer]], it determines the statistics of a
- * relation before converting it.
+ * [[Resolver]] after it resolves names against them and [[DetermineTableStats]] determines their
+ * statistics, as [[RelationConversions]] does in the fixed-point [[Analyzer]].
  *
  * In dual-run mode with relation bridging, the single-pass [[Resolver]] reuses the conversions of
  * the fixed-point [[Analyzer]] and avoids blocking calls, so this rule converts nothing and only
  * rethrows the failure of a conversion in the fixed-point [[Analyzer]].
  */
-case class SinglePassRelationConversions(
-    sessionCatalog: HiveSessionCatalog,
-    session: SparkSession) extends Rule[LogicalPlan] {
-  private val determineTableStats = new DetermineTableStats(session)
+case class SinglePassRelationConversions(sessionCatalog: HiveSessionCatalog)
+    extends Rule[LogicalPlan] {
   private val relationConversions = RelationConversions(sessionCatalog)
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
@@ -364,8 +361,7 @@ case class SinglePassRelationConversions(
               case None => relation
             }
           case None =>
-            relationConversions.convertHiveTableRelationForRead(
-              determineTableStats(relation).asInstanceOf[HiveTableRelation])
+            relationConversions.convertHiveTableRelationForRead(relation)
         }
     }
   }
