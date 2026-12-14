@@ -375,22 +375,6 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     }
   }
 
-  private def withNullablePartitionColumns(plan: LogicalPlan): LogicalPlan = plan match {
-    case r @ LogicalRelationWithTable(fsRelation: HadoopFsRelation, _)
-        if fsRelation.partitionSchema.exists(!_.nullable) =>
-      val partitionSchema = fsRelation.partitionSchema
-      r.copy(
-        relation = fsRelation.copy(partitionSchema = partitionSchema.asNullable)(sparkSession),
-        output = r.output.map { a =>
-          if (partitionSchema.exists(f => conf.resolver(f.name, a.name))) {
-            a.withNullability(true)
-          } else {
-            a
-          }
-        })
-    case other => other
-  }
-
   private def getStreamingRelation(
     table: CatalogTable,
     extraOptions: CaseInsensitiveStringMap,
@@ -477,11 +461,11 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     unresolvedCatalogRelation match {
       case UnresolvedCatalogRelation(tableMeta, options, false)
           if DDLUtils.isDatasourceTable(tableMeta) =>
-        val plan = readDataSourceTable(tableMeta, options)
-        if (conf.getConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE)) {
-          withNullablePartitionColumns(plan)
-        } else {
-          plan
+        readDataSourceTable(tableMeta, options) match {
+          case r: LogicalRelation
+              if conf.getConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE) =>
+            r.withNullablePartitionColumns
+          case plan => plan
         }
 
       case UnresolvedCatalogRelation(tableMeta, _, false) =>

@@ -107,6 +107,26 @@ case class LogicalRelation(
     }
   }
 
+  /**
+   * Returns this relation with the partition columns of its [[HadoopFsRelation]] read as
+   * nullable, see spark.sql.fileSource.read.partitionColumnsAsNullable.
+   */
+  def withNullablePartitionColumns: LogicalRelation = relation match {
+    case fsRelation: HadoopFsRelation if fsRelation.partitionSchema.exists(!_.nullable) =>
+      val partitionSchema = fsRelation.partitionSchema
+      copy(
+        relation = fsRelation.copy(partitionSchema = partitionSchema.asNullable)(
+          fsRelation.sparkSession),
+        output = output.map { a =>
+          if (partitionSchema.exists(f => conf.resolver(f.name, a.name))) {
+            a.withNullability(true)
+          } else {
+            a
+          }
+        })
+    case _ => this
+  }
+
   override def withStream(stream: SparkDataStream): LogicalRelation = copy(stream = Some(stream))
 
   override def getStream: Option[SparkDataStream] = stream
