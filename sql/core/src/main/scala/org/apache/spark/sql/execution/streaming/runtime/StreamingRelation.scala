@@ -136,7 +136,7 @@ case class StreamingExecutionRelation(
             mode <- policy.mode
             raw <- CharVarcharUtils.getRawType(to.metadata)
           } yield CharVarcharUtils.addPaddingForScan(input, raw, mode,
-            CharVarcharUtils.hasCharVarchar(to.dataType))
+            CharVarcharUtils.hasCharVarchar(to.dataType), policy.trustNestedNotNull)
           Alias(normalized.getOrElse(input), to.name)(
             exprId = to.exprId, explicitMetadata = Some(to.metadata))
         case None =>
