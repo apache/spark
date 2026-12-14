@@ -1352,9 +1352,11 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   }
 
   test("FFILL copies a value of any type") {
+    // The second query has a TIMESTAMP grid, which starts at midnight in the session time zone.
     withSQLConf(
         SQLConf.GAP_FILL_ENABLED.key -> "true",
-        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
       checkAnswer(
         sql("SELECT s, a, m, n, CAST(t9 AS STRING) FROM (SELECT ts, " +
           "concat('v', v) AS s, array(v) AS a, map('k', v) AS m, named_struct('x', v) AS n, " +
@@ -1380,9 +1382,11 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     // interpreted projection of the frame copies a string only with the default collation, so the
     // frame must copy the value that it keeps. Only every third row has a value, and the bytes of
     // the pad of the rows between take its place. The query reads the pad, so that it stays in the
-    // buffer. A spill file holds up to 64 rows.
+    // buffer. A spill file holds up to 64 rows. The TIMESTAMP grid starts at midnight in the
+    // session time zone, so the zone is set.
     withSQLConf(
         SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
         SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "1",
         SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
@@ -1556,7 +1560,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         parameters = Map("numRows" -> numRows.toString, "limit" -> "2147483632"))
       // One more bin than the limit, after the first row.
       checkTooManyRows(microsecondGap(GapFillBins.MAX_ADDED_ROWS + 1), 2147483633L)
-      // The message text.
+      // The message shows the number of rows and the limit, and how to add fewer rows.
       assert(intercept[SparkRuntimeException](
         sql(microsecondGap(GapFillBins.MAX_ADDED_ROWS + 1)).collect()).getMessage.startsWith(
         "[GAP_FILL_TOO_MANY_ROWS] GAP FILL would add 2147483633 rows for one input row, more " +

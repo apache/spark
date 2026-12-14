@@ -27,6 +27,8 @@ import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, GeneratorBuild
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
+import org.apache.spark.sql.catalyst.expressions.GapFillNeighbors.{FIRST_FIELD, NEXT_TIME_FIELD}
+import org.apache.spark.sql.catalyst.expressions.GapFillRows.{valueField, TIME_FIELD}
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, GapFillMethod, InputParameter}
@@ -433,14 +435,14 @@ case class GapFillRows(
     val values = valueColumns.zipWithIndex.map { case (column, i) =>
       val value = column.genCode(ctx)
       val set = if (CodeGenerator.isPrimitiveType(column.dataType)) {
-        CodeGenerator.setColumn(row, column.dataType, i + 1, value.value)
+        CodeGenerator.setColumn(row, column.dataType, valueField(i), value.value)
       } else {
-        s"$row.update(${i + 1}, ${value.value})"
+        s"$row.update(${valueField(i)}, ${value.value})"
       }
       s"""
          |${value.code}
          |if (${value.isNull}) {
-         |  $row.setNullAt(${i + 1});
+         |  $row.setNullAt(${valueField(i)});
          |} else {
          |  $set;
          |}
@@ -489,6 +491,15 @@ case class GapFillRows(
 }
 
 object GapFillRows {
+  /** The field of the time column in a row that [[GapFillRows]] makes. */
+  val TIME_FIELD: Int = 0
+
+  /**
+   * The field of value column `column` in a row that [[GapFillRows]] makes. The value columns come
+   * right after the time column, and BIN_START and IS_GENERATED come after the value columns.
+   */
+  def valueField(column: Int): Int = column + 1
+
   /**
    * The arguments of a GAP FILL clause in a readable form for EXPLAIN, with the times in the time
    * zone of the grid.
@@ -549,7 +560,6 @@ object GapFillRows {
  */
 class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] {
   import generator._
-  import GapFillNeighbors.{FIRST_FIELD, NEXT_TIME_FIELD}
 
   private val bins = GapFillBins(binWidth, alignTo, rangeStart, rangeEnd, maxGap, timeZoneId)
   private val numValues = valueColumns.length
@@ -564,18 +574,18 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   private val fieldTypes = neighbors.dataType.asInstanceOf[StructType].fields.map(_.dataType)
   // A DATE time is a number of days.
   private val timeIsDate = timeColumn.dataType == DateType
-  private val binStartIndex = 1 + numValues
+  private val binStartIndex = valueField(numValues)
   private val isGeneratedIndex = if (outputBinStart) binStartIndex + 1 else binStartIndex
   /** The input row. */
   val row = new GenericInternalRow(elementSchema.length)
-  // Every added row. The added rows before the input row come first, so they cannot use [[row]],
-  // which holds the values of the input row until it is returned.
+  // Every added row is this one row object. The added rows before the input row come first, so
+  // they cannot use [[row]], which holds the values of the input row until it is returned.
   private val added = new GenericInternalRow(elementSchema.length)
 
   private var neighborsRow: InternalRow = _
   private var time = 0L
-  // 0 in the rows before the input row, 1 at the input row, 2 after the input row, 3 in the rows
-  // after it.
+  // The stage is 0 while the rows before the input row are made, 1 when the input row comes next,
+  // 2 once the input row is returned, and 3 while the rows after it are made.
   private var stage = 0
   private var timeIsNull = false
   // A long gap adds rows for a long time from one input row, so the iterator checks for a task
@@ -586,7 +596,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
     val rawTime = timeColumn.eval(input)
     var i = 0
     while (i < numValues) {
-      row.update(i + 1, values(i).eval(input))
+      row.update(valueField(i), values(i).eval(input))
       i += 1
     }
     if (rawTime == null) {
@@ -607,11 +617,11 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
     bins.setEmpty()
     stage = 1
     if (timeIsNull) {
-      row.setNullAt(0)
+      row.setNullAt(TIME_FIELD)
       if (outputBinStart) row.setNullAt(binStartIndex)
     } else {
       time = inputTime
-      row.update(0, timeValue(time))
+      row.update(TIME_FIELD, timeValue(time))
       // The bin of every time is computed, so a time whose bin does not fit in a long raises as
       // TIME_BUCKET does, also when no bin start is output.
       val binStart = bins.binOf(time)._2
@@ -665,7 +675,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
         if (context != null) context.killTaskIfInterrupted()
       }
       val bin = timeValue(bins.checked(bins.next()))
-      added.update(0, bin)
+      added.update(TIME_FIELD, bin)
       if (outputBinStart) added.update(binStartIndex, bin)
       added
     }
@@ -680,9 +690,9 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
     while (i < numValues) {
       methods(i) match {
         case GapFillMethod.ForwardFill if afterInput =>
-          added.update(i + 1, neighborsRow.get(fields(i), fieldTypes(fields(i))))
-        case GapFillMethod.ForwardFill | GapFillMethod.Null => added.setNullAt(i + 1)
-        case _: GapFillMethod.Constant => added.update(i + 1, constants(i))
+          added.update(valueField(i), neighborsRow.get(fields(i), fieldTypes(fields(i))))
+        case GapFillMethod.ForwardFill | GapFillMethod.Null => added.setNullAt(valueField(i))
+        case _: GapFillMethod.Constant => added.update(valueField(i), constants(i))
         case GapFillMethod.BackwardFill | GapFillMethod.Linear =>
           // The planner rejects BFILL and LINEAR, because they cannot execute yet.
           throw SparkException.internalError(s"GAP FILL cannot add the rows of ${methods(i)}.")

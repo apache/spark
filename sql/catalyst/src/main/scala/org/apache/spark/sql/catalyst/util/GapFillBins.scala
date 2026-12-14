@@ -33,9 +33,9 @@ import org.apache.spark.unsafe.array.ByteArrayMethods
  * of a day or more of a TIMESTAMP time column follow the calendar days of the session time zone.
  * A TIMESTAMP_NTZ time column gets UTC, which is exact time.
  *
- * After [[setLeading]] or [[setAfter]], [[hasNext]] and [[next]] go through the bin starts of
- * those added rows in increasing order. [[checkAddedRows]] checks the added rows of one row
- * before any of them is written, and then [[setRun]] goes through them.
+ * [[checkAddedRows]] checks the added rows of one row before any of them is written. Then
+ * [[setRun]] picks the rows before or after that row, and [[hasNext]] and [[next]] go through
+ * their bin starts in increasing order.
  *
  * @param isDate whether the time column is a DATE.
  * @param binWidth the bin width in microseconds.
@@ -85,7 +85,10 @@ class GapFillBins(
     }
   }
 
-  /** Checks that a bin start that GAP FILL outputs is between the years 1 and 9999. */
+  /**
+   * Checks that a bin start that GAP FILL outputs is between the years 1 and 9999, which is the
+   * valid range of DATE, TIMESTAMP and TIMESTAMP_NTZ values.
+   */
   def checked(binStart: Long): Long = {
     if (binStart < minBinStart || binStart > maxBinStart) {
       throw QueryExecutionErrors.gapFillOverflowError()
@@ -93,25 +96,23 @@ class GapFillBins(
     binStart
   }
 
-  /** Sets the rows added before the first row of a series that has a time, at `time`. */
-  def setLeading(time: Long): Unit = {
+  // Sets the rows added before the first row of a series that has a time, at `time`.
+  private def setLeading(time: Long): Unit = {
     val (from, to) = leadingRun(time)
     set(from, to)
   }
 
-  /**
-   * Sets the rows added after a row at `time`. `next` is the time of the next row of its series,
-   * unless the row is the last one.
-   */
-  def setAfter(time: Long, next: Long, isLast: Boolean): Unit = {
+  // Sets the rows added after a row at `time`. `next` is the time of the next row of its series,
+  // unless the row is the last one.
+  private def setAfter(time: Long, next: Long, isLast: Boolean): Unit = {
     val (from, to) = afterRun(time, next, isLast)
     set(from, to)
   }
 
   /**
    * Checks the rows that GAP FILL adds next to a row at `time` before any of them is written: the
-   * rows before it when `first` is true, as [[setLeading]] finds, and the rows after it, as
-   * [[setAfter]] finds. The first and the last bin start of each run must be between the years 1
+   * rows before it when `first` is true, as `setLeading` finds, and the rows after it, as
+   * `setAfter` finds. The first and the last bin start of each run must be between the years 1
    * and 9999. Then the bins of both runs, counted by their numbers, can be at most
    * [[MAX_ADDED_ROWS]]. [[setRun]] then sets the rows of a run.
    */
@@ -134,7 +135,7 @@ class GapFillBins(
   }
 
   /**
-   * Whether GAP FILL adds a row next to a row at `time`, as [[setLeading]] and [[setAfter]] find.
+   * Whether GAP FILL adds a row next to a row at `time`, as `setLeading` and `setAfter` find.
    * It does not raise an error. When a bin start overflows, it says that rows are added.
    */
   def addsRows(time: Long, first: Boolean, next: Long, isLast: Boolean): Boolean = {
@@ -291,6 +292,6 @@ object GapFillBins {
   /** The most rows that GAP FILL adds next to one row, the array size limit of `sequence`. */
   val MAX_ADDED_ROWS: Long = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
 
-  // No added rows.
+  // A run that adds no row, because its start equals its end.
   private val NO_RUN = (0L, 0L)
 }

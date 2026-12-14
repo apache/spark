@@ -471,6 +471,12 @@ case class GenerateExec(
    * rows of one input row are never all in memory at once. The loop also stops when a downstream
    * LIMIT has all its rows. It reads the next input row only after the last row of the current
    * one, so the current input row stays valid while its rows are made.
+   *
+   * The generator reads the input columns as variables, read from a local variable holding the
+   * input row, as it reads the variables of a child in its stage. Its code then stays in the loop
+   * and is not split into a method, which could not return the iterator that it makes. The
+   * required child columns are read for every output row, after the loop may have returned, so
+   * they read the field.
    */
   private def codeGenManyRows(ctx: CodegenContext, manyRows: Expression): String = {
     val input = ctx.addMutableState(
@@ -481,11 +487,6 @@ case class GenerateExec(
     val row = ctx.addMutableState("InternalRow", "generateRow", forceInline = true)
     val rows = ctx.addMutableState("scala.collection.Iterator", "generatedRows",
       forceInline = true)
-    // The generator reads the input columns as variables, read from a local variable holding the
-    // input row, as it reads the variables of a child in its stage. Its code then stays in the loop
-    // and is not split into a method, which could not return the iterator that it makes. The
-    // required child columns are read for every output row, after the loop may have returned, so
-    // they read the field.
     val loadRow = ctx.freshName("loadRow")
     ctx.INPUT_ROW = loadRow
     ctx.currentVars = null
