@@ -37,7 +37,7 @@ import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Dependency, Depend
 import org.apache.spark.sql.connector.catalog.TableChange
 import org.apache.spark.sql.connector.catalog.index.SupportsIndex
 import org.apache.spark.sql.connector.expressions.{FieldReference, LiteralValue}
-import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, And => V2And, Not => V2Not, Or => V2Or, Predicate}
+import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate}
 import org.apache.spark.sql.connector.read.LocalScan
 import org.apache.spark.sql.connector.read.streaming.{ContinuousStream, MicroBatchStream, SupportsRealTimeMode}
 import org.apache.spark.sql.connector.write.{V1Write, Write}
@@ -1135,7 +1135,40 @@ private[sql] object DataSourceV2Strategy extends Logging {
    */
   protected[sql] def translateScalarSubqueryFilterV2(
       expr: Expression): Option[Predicate] = {
-    translateFilterV2(ExecScalarSubquery.replaceWithLiterals(expr))
+    translateFilterV2(ExecScalarSubquery.replaceWithLiterals(expr)).map(replaceNullPredicates(_))
+  }
+
+  private val nullIntolerantPredicates =
+    Set("=", "<>", "<", "<=", ">", ">=", "STARTS_WITH", "ENDS_WITH", "CONTAINS")
+
+  private def replaceNullPredicates(p: Predicate, negated: Boolean = false): Predicate = p match {
+    case and: V2And =>
+      (replaceNullPredicates(and.left, negated), replaceNullPredicates(and.right, negated)) match {
+        case (alwaysFalse: AlwaysFalse, _) => alwaysFalse
+        case (_, alwaysFalse: AlwaysFalse) => alwaysFalse
+        case (_: AlwaysTrue, other) => other
+        case (other, _: AlwaysTrue) => other
+        case (left, right) => new V2And(left, right)
+      }
+    case or: V2Or =>
+      (replaceNullPredicates(or.left, negated), replaceNullPredicates(or.right, negated)) match {
+        case (alwaysTrue: AlwaysTrue, _) => alwaysTrue
+        case (_, alwaysTrue: AlwaysTrue) => alwaysTrue
+        case (_: AlwaysFalse, other) => other
+        case (other, _: AlwaysFalse) => other
+        case (left, right) => new V2Or(left, right)
+      }
+    case not: V2Not =>
+      replaceNullPredicates(not.child, !negated) match {
+        case _: AlwaysTrue => new AlwaysFalse
+        case _: AlwaysFalse => new AlwaysTrue
+        case doubleNot: V2Not => doubleNot.child
+        case child => new V2Not(child)
+      }
+    case _ if nullIntolerantPredicates.contains(p.name) &&
+        p.children.exists { case LiteralValue(null, _) => true; case _ => false } =>
+      if (negated) new AlwaysTrue else new AlwaysFalse
+    case _ => p
   }
 
   // Only an unfiltered, full-row read in its original order keeps its mode.
