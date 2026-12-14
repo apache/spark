@@ -245,31 +245,32 @@ private[parquet] class ParquetRowConverter(
       } else {
         Map.empty[Int, Int]
       }
-    // If any fields in the Catalyst result schema have associated existence default values,
-    // maintain a boolean array to track which fields have been explicitly assigned for each row.
-    // A field the file has need not come before every field it lacks (for example, a table with
-    // DEFAULT columns defined over existing files), so a field takes its existence default exactly
-    // when no field of the file maps to it. The loop below clears the bit for each such field.
-    val hasExistenceDefaults = existenceDefaultValues.exists(_ != null)
-    if (hasExistenceDefaults) {
-      for (i <- 0 until existenceDefaultValues.length) {
-        bitmask(i) = existenceDefaultValues(i) != null
-      }
-    }
-    parquetType.getFields.asScala.map { parquetField =>
+    def catalystFieldIndexOf(parquetField: Type): Option[Int] =
       Option(parquetField.getId).flatMap { fieldId =>
         // field has id, try to match by id first before falling back to match by name
         catalystFieldIdxByFieldId.get(fieldId.intValue())
       }.orElse {
         // field doesn't have id, just match by name
         catalystFieldIdxByName.get(parquetField.getName)
-      }.map { catalystFieldIndex =>
-        // Without schema pruning, the requested Parquet schema also holds the fields the file
-        // lacks, so check the file's own schema when it is known.
-        if (hasExistenceDefaults &&
-            parquetFileType.forall(_.containsField(parquetField.getName))) {
-          bitmask(catalystFieldIndex) = false
-        }
+      }
+
+    // If any fields in the Catalyst result schema have associated existence default values,
+    // maintain a boolean array to track which fields have been explicitly assigned for each row.
+    // A field the file has need not come before every field it lacks (for example, a table with
+    // DEFAULT columns defined over existing files), so a field takes its existence default exactly
+    // when no field of the file maps to it. The requested schema can both hold fields the file
+    // lacks and drop fields the file has (see `intersectParquetGroups`), so match against the
+    // file's own schema when it is known.
+    if (existenceDefaultValues.exists(_ != null)) {
+      for (i <- 0 until existenceDefaultValues.length) {
+        bitmask(i) = existenceDefaultValues(i) != null
+      }
+      parquetFileType.getOrElse(parquetType).getFields.asScala.foreach { fileField =>
+        catalystFieldIndexOf(fileField).foreach(bitmask(_) = false)
+      }
+    }
+    parquetType.getFields.asScala.map { parquetField =>
+      catalystFieldIndexOf(parquetField).map { catalystFieldIndex =>
         val catalystField = catalystType(catalystFieldIndex)
         // Create a RowUpdater instance for converting Parquet objects to Catalyst rows.
         val rowUpdater: RowUpdater = new RowUpdater(currentRow, catalystFieldIndex)

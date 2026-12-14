@@ -2209,6 +2209,25 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
     }
   }
 
+  test("Row-based Parquet reader keeps existence defaults off columns the file has " +
+    "when the requested schema drops them") {
+    withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARQUET_RETURN_NULL_STRUCT_IF_ALL_FIELDS_MISSING.key -> "true") {
+      withTempPath { dir =>
+        sql("select 1 as id, named_struct('x', 10) as s").write.parquet(dir.getCanonicalPath)
+        withTable("t") {
+          // The files have `s` but none of its fields in the table, so the requested Parquet
+          // schema drops `s`. It must read as NULL, as with the vectorized reader.
+          sql("create table t (id int, s struct<a: int> default named_struct('a', 5)) " +
+            s"using parquet location '${dir.toURI}'")
+          checkAnswer(spark.table("t"), Row(1, null))
+          checkAnswer(spark.table("t").select("s", "id"), Row(null, 1))
+        }
+      }
+    }
+  }
+
   test("SPARK-39985 Enable implicit DEFAULT column values in inserts from DataFrames") {
     // Negative test: explicit column "default" references are not supported in write operations
     // from DataFrames: since the operators are resolved one-by-one, any .select referring to
