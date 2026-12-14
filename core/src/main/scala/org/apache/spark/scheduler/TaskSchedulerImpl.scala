@@ -167,18 +167,34 @@ private[spark] class TaskSchedulerImpl(
    * The number of outstanding tasks for the given resource profile that belong to work OTHER than
    * the stages in `excludeStageIds`. "Outstanding" is the not-yet-completed demand of each task set
    * -- running plus enqueued (`numTasks - tasksSuccessful`) -- not just the tasks actively running,
-   * so a neighbor's queued backlog is charged against capacity too. Used by the pipelined-group
+   * so a neighbor's queued backlog is charged against capacity too. A task running on a
+   * decommissioning executor is the exception described below. Used by the pipelined-group
    * slot admission check (see DAGScheduler): it compares the group's demand against the slots left
    * free after accounting for everything else in the SAME resource profile, so it excludes the
    * group's own members (whose tasks would otherwise be charged against the group's own admission).
    *
-   * Computed from the TaskSetManagers so it is resource-profile-scoped, skips zombie (superseded)
-   * attempts so a retried stage is not double-counted, and is taken under a single lock so the
-   * count is one consistent snapshot (both the per-profile total and the excluded members are read
-   * together).
+   * Computed from the TaskSetManagers so it is resource-profile-scoped, skips a zombie
+   * (superseded or cancelled) attempt's unlaunched tasks so a retried stage is not double-counted
+   * while still charging any zombie tasks that remain actively running on alive executors, and is
+   * taken under a single lock so the count is one consistent snapshot (the per-profile total, the
+   * excluded members and the set of decommissioning executors are read together).
+   *
+   * A task that is running on a decommissioning executor is not counted. That executor no longer
+   * accepts tasks, so the scheduler backend leaves its slots out of the capacity that this count
+   * is compared against, and the task holds none of the counted slots. The task is counted again
+   * as soon as it no longer runs there while its work still has to be done: when it fails or is
+   * killed there, or when this scheduler learns that the executor is lost. When its stage is
+   * retried, its work is counted again as a task of the new attempt. The work then needs a slot
+   * on another executor, and a pipelined group that was admitted while the task was left out
+   * competes with it for that slot; this is accepted. A task that finishes there is also counted
+   * again until its result has been handled, which errs toward a rejection. This assumes that no
+   * task has a second running copy within its task set. That holds because this count is used
+   * only by the pipelined-group admission, which runs only while speculation, an application-wide
+   * setting, is off.
    */
   private[scheduler] def outstandingTasksForOtherWorkInProfile(
       resourceProfileId: Int, excludeStageIds: Set[Int]): Int = synchronized {
+    val draining = drainingExecutors
     taskSetsByStageIdAndAttempt.iterator.flatMap { case (stageId, attempts) =>
       if (excludeStageIds.contains(stageId)) {
         Iterator.empty
@@ -186,14 +202,29 @@ private[spark] class TaskSchedulerImpl(
         attempts.valuesIterator
           .filter(_.taskSet.resourceProfileId == resourceProfileId)
           .map { tsm =>
-            // Skip a zombie attempt's unlaunched tasks (a live retry, if any, already accounts
-            // for them), but still charge tasks of a zombie attempt that remain actively running
-            // on executors (e.g. a cancelled task that ignored kill and still occupies a core).
-            if (tsm.isZombie) tsm.runningTasks
-            else math.max(tsm.runningTasks, tsm.numTasks - tsm.tasksSuccessful)
+            if (tsm.isZombie) {
+              // Skip a zombie attempt's unlaunched tasks (a live retry, if any, already accounts
+              // for them, and a cancelled attempt will never launch them), but still charge tasks
+              // of a zombie attempt that remain actively running on alive, non-decommissioning
+              // executors (e.g. a cancelled task that ignored kill and still occupies a slot).
+              tsm.runningTasksOnAlive(isExecutorAlive)
+            } else {
+              math.max(0,
+                tsm.numTasks - tsm.tasksSuccessful - tsm.unfinishedTasksRunningOn(draining)) +
+                tsm.succeededTasksRunningOnAlive(isExecutorAlive)
+            }
           }
       }
     }.sum
+  }
+
+  /**
+   * The executors that this scheduler tracks and no longer treats as alive: they are
+   * decommissioning, and the scheduler backend no longer offers them. Must be called while holding
+   * the lock on this scheduler.
+   */
+  private def drainingExecutors: Set[String] = {
+    executorIdToRunningTaskIds.keysIterator.filterNot(isExecutorAlive).toSet
   }
 
   /**
@@ -1193,7 +1224,8 @@ private[spark] class TaskSchedulerImpl(
       // A pipelined task set caps attempts at 1 and aborts on any executor loss regardless of
       // exitCausedByApp, so fail its tasks immediately instead of waiting for the loss reason
       // while surviving peers fail on broken streaming connections. Snapshot first because
-      // executorLost -> abort -> taskSetFinished can remove entries from taskSetsByStageIdAndAttempt.
+      // executorLost -> abort -> taskSetFinished can remove entries from
+      // taskSetsByStageIdAndAttempt.
       val livePipelined = taskSetsByStageIdAndAttempt.valuesIterator
         .flatMap(_.valuesIterator)
         .filter(tsm => !tsm.isZombie && tsm.taskSet.isPipelined)

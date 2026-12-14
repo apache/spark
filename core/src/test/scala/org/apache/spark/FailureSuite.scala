@@ -19,6 +19,7 @@ package org.apache.spark
 
 import java.io.{IOException, NotSerializableException, ObjectInputStream, ObjectOutputStream}
 
+import org.apache.spark.internal.config.Status.LIVE_ENTITY_UPDATE_PERIOD
 import org.apache.spark.internal.config.UNSAFE_EXCEPTION_ON_MEMORY_LEAK
 import org.apache.spark.memory.TestMemoryConsumer
 import org.apache.spark.rdd.RDD
@@ -253,6 +254,25 @@ class FailureSuite extends SparkFunSuite with LocalSparkContext {
     // Each task should fail once due to missing cached data, but then should succeed on its second
     // attempt because the missing cache locations will be purged and the blocks will be recomputed.
     rdd.count()
+  }
+
+  test("SPARK-62711: Free the disk usage of an RDD block cached after a task fails to cache it") {
+    // Write every update of the driver to the status store.
+    val conf = new SparkConf().set(LIVE_ENTITY_UPDATE_PERIOD, 0L)
+    sc = new SparkContext("local[1,2]", "test", conf)
+    // The first attempt of the task fails while caching the partition, and the second attempt
+    // caches it. Broadcast blocks are kept in memory, so only the RDD block uses the disk.
+    val rdd = sc.parallelize(1 to 2, 1).map { i =>
+      if (TaskContext.get().attemptNumber() == 0) throw new Exception("Intentional task failure")
+      i
+    }.persist(StorageLevel.DISK_ONLY)
+    rdd.count()
+    sc.listenerBus.waitUntilEmpty()
+    assert(sc.statusStore.executorSummary(SparkContext.DRIVER_IDENTIFIER).rddBlocks === 1)
+
+    rdd.unpersist(blocking = true)
+    sc.listenerBus.waitUntilEmpty()
+    assert(sc.statusStore.executorSummary(SparkContext.DRIVER_IDENTIFIER).diskUsed === 0)
   }
 
   test("SPARK-16304: Link error should not crash executor") {

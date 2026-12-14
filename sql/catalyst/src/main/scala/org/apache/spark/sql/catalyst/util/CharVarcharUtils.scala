@@ -35,6 +35,58 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   // visible for testing
   private[sql] val CHAR_VARCHAR_TYPE_STRING_METADATA_KEY = "__CHAR_VARCHAR_TYPE_STRING"
 
+  // Internal keys that `Union.mergeChildOutputs` puts on a union's output column so that its
+  // declared VARCHAR type does not depend on how the union is nested. They only live in plans:
+  // `getRawSchema` and `removeInternalMetadata` drop them.
+  // The declared type of the union's first SELECT, set when the merge widened it.
+  private[sql] val UNION_FIRST_SELECT_TYPE_METADATA_KEY = "__union_first_select_char_varchar_type"
+  // Set when some SELECT of the union has no VARCHAR type that the merge can widen with the
+  // others, so that an enclosing union keeps the first SELECT's declared type as well.
+  private[sql] val UNION_VARCHAR_NOT_WIDENED_METADATA_KEY = "__union_varchar_not_widened"
+
+  /** Removes the internal keys of `Union.mergeChildOutputs` from the given metadata. */
+  def removeUnionMergeMetadata(metadata: Metadata): Metadata = {
+    if (metadata.contains(UNION_FIRST_SELECT_TYPE_METADATA_KEY) ||
+        metadata.contains(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY)) {
+      new MetadataBuilder().withMetadata(metadata)
+        .remove(UNION_FIRST_SELECT_TYPE_METADATA_KEY)
+        .remove(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY)
+        .build()
+    } else {
+      metadata
+    }
+  }
+
+  /**
+   * Removes the internal keys of `Union.mergeChildOutputs` from the fields of a schema, including
+   * nested struct fields: a struct built from a union's column, as by `named_struct`, copies the
+   * column's metadata into its field.
+   */
+  def removeUnionMergeMetadata(schema: StructType): StructType =
+    removeUnionMergeMetadataInType(schema).asInstanceOf[StructType]
+
+  private def removeUnionMergeMetadataInType(dt: DataType): DataType = dt match {
+    case s: StructType =>
+      val fields = s.fields.map { f =>
+        f.copy(dataType = removeUnionMergeMetadataInType(f.dataType),
+          metadata = removeUnionMergeMetadata(f.metadata))
+      }
+      if (fields.zip(s.fields).forall { case (n, o) =>
+          (n.dataType eq o.dataType) && (n.metadata eq o.metadata) }) {
+        s
+      } else {
+        StructType(fields)
+      }
+    case a: ArrayType =>
+      val e = removeUnionMergeMetadataInType(a.elementType)
+      if (e eq a.elementType) a else a.copy(elementType = e)
+    case m: MapType =>
+      val k = removeUnionMergeMetadataInType(m.keyType)
+      val v = removeUnionMergeMetadataInType(m.valueType)
+      if ((k eq m.keyType) && (v eq m.valueType)) m else m.copy(keyType = k, valueType = v)
+    case other => other
+  }
+
   /** JVM method name used by [[addPaddingForScan]] when read-side CHAR padding is on. */
   private[sql] val READ_SIDE_PADDING = "readSidePadding"
 
@@ -82,7 +134,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * re-construct the original data type with CharType/VarcharType later when needed.
    */
   def replaceCharVarcharWithStringInSchema(st: StructType): StructType = {
-    replaceCharVarcharWithStringInSchema(st, replaceCharVarcharWithString)
+    charVarcharSchema(st, SQLConf.get.charVarcharFirstClassTypes)
   }
 
   /**
@@ -92,21 +144,77 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * CHAR/VARCHAR types are enabled.
    */
   def replaceCharVarcharWithStringInSchemaAlways(st: StructType): StructType = {
-    replaceCharVarcharWithStringInSchema(st, replaceCharVarcharWithStringAlways)
+    charVarcharSchema(st, firstClassTypes = false)
   }
 
-  private def replaceCharVarcharWithStringInSchema(
+  /** Builds annotated fields in the representation a relation was analyzed with. */
+  private[sql] def charVarcharSchema(
       st: StructType,
-      replace: DataType => DataType): StructType = {
-    StructType(st.map { field =>
-      if (hasCharVarchar(field.dataType)) {
-        val metadata = new MetadataBuilder().withMetadata(field.metadata)
-          .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, field.dataType.catalogString).build()
-        field.copy(dataType = replace(field.dataType), metadata = metadata)
-      } else {
-        field
+      firstClassTypes: => Boolean,
+      restoreDeclaredTypes: Boolean = false): StructType = {
+    lazy val keepTypes = firstClassTypes
+    StructType(st.map(charVarcharField(_, keepTypes, restoreDeclaredTypes)))
+  }
+
+  private[sql] def charVarcharField(
+      field: StructField,
+      firstClassTypes: => Boolean,
+      restoreDeclaredTypes: Boolean = false): StructField = {
+    if (hasCharVarchar(field.dataType)) {
+      val metadata = new MetadataBuilder().withMetadata(field.metadata)
+        .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, field.dataType.catalogString).build()
+      val dt = if (firstClassTypes) field.dataType else {
+        replaceCharVarcharWithStringAlways(field.dataType)
       }
-    })
+      field.copy(dataType = dt, metadata = metadata)
+    } else if (restoreDeclaredTypes) {
+      // Some tables (e.g. JDBC) report fields converted to STRING by the session that loaded
+      // them. The declaration supplies the bounds and collation for this read.
+      getRawType(field.metadata).fold(field) { declared =>
+        field.copy(dataType = restoreCharVarcharType(field.dataType, declared, firstClassTypes))
+      }
+    } else {
+      field
+    }
+  }
+
+  /**
+   * Restores the declared bounds and collation of CHAR/VARCHAR leaves in the reader's layout.
+   * Even in the unbounded STRING representation, comparisons use the declared collation.
+   * Struct fields, their metadata and nested nullability still come from the reader.
+   */
+  private[sql] def restoreCharVarcharType(
+      dt: DataType,
+      declared: DataType,
+      firstClassTypes: Boolean): DataType = {
+    if (firstClassTypes && dt == declared) dt else mapStringLeaves(dt, declared) { (read, target) =>
+      target match {
+        case _: CharType | _: VarcharType =>
+          if (firstClassTypes) target else StringHelper.plainStringType(target)
+        case _ if read.collationId == target.collationId => target
+        case _ => read
+      }
+    }
+  }
+
+  /** Transforms matching string leaves without adding fields omitted by pruning. */
+  private[util] def mapStringLeaves(dt: DataType, declared: DataType)(
+      f: (StringType, StringType) => StringType): DataType = {
+    def recur(read: DataType, target: DataType): DataType = mapStringLeaves(read, target)(f)
+    (dt, declared) match {
+      case (s: StringType, d: StringType) => f(s, d)
+      case (StructType(fields), struct: StructType) =>
+        StructType(fields.map { field =>
+          struct.getFieldIndex(field.name).fold(field) { i =>
+            field.copy(dataType = recur(field.dataType, struct(i).dataType))
+          }
+        })
+      case (a: ArrayType, d: ArrayType) =>
+        a.copy(elementType = recur(a.elementType, d.elementType))
+      case (m: MapType, d: MapType) =>
+        m.copy(keyType = recur(m.keyType, d.keyType), valueType = recur(m.valueType, d.valueType))
+      case _ => dt
+    }
   }
 
   /**
@@ -210,14 +318,14 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * Re-construct the original schema from the type string in the given metadata of each field.
    */
   def getRawSchema(schema: StructType): StructType = {
-    val fields = schema.map { field =>
+    val fields = removeUnionMergeMetadata(schema).map { field =>
       getRawType(field.metadata).map(dt => field.copy(dataType = dt)).getOrElse(field)
     }
     StructType(fields)
   }
 
   def getRawSchema(schema: StructType, conf: SQLConf): StructType = {
-    val fields = schema.map { field =>
+    val fields = removeUnionMergeMetadata(schema).map { field =>
       getRawType(field.metadata).map { dt =>
         if (conf.getConf(SQLConf.CHAR_AS_VARCHAR)) {
           val metadata = new MetadataBuilder().withMetadata(field.metadata)
