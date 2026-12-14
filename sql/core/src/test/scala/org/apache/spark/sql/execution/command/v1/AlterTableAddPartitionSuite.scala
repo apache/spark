@@ -190,12 +190,14 @@ class AlterTableAddPartitionSuite extends AlterTableAddPartitionSuiteBase with C
     withNamespaceAndTable("ns", "tbl") { t =>
       sql(s"CREATE TABLE $t (c INT, p INT NOT NULL) $defaultUsing PARTITIONED BY (p)")
       withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
-        checkError(
-          exception = intercept[SparkRuntimeException] {
-            sql(s"ALTER TABLE $t ADD PARTITION (p = NULL)")
-          },
-          condition = "NOT_NULL_ASSERT_VIOLATION",
-          parameters = Map("walkedTypePath" -> "\np\n"))
+        Seq("NULL", s"'$DEFAULT_PARTITION_NAME'").foreach { value =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              sql(s"ALTER TABLE $t ADD PARTITION (p = $value)")
+            },
+            condition = "NOT_NULL_ASSERT_VIOLATION",
+            parameters = Map("walkedTypePath" -> "\np\n"))
+        }
       }
       checkPartitions(t)
       withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {

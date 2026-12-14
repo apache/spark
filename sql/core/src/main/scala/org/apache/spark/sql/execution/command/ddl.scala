@@ -612,7 +612,9 @@ case class AlterTableAddPartitionCommand(
         locationUri = location.map(CatalogUtils.stringToURI)))
     }
     DDLUtils.verifyNotNullPartitionColumns(
-      sparkSession, table, parts.flatMap(_.spec.collect { case (k, null) => k }).toSet)
+      sparkSession, table, parts.flatMap(_.spec.collect {
+        case (k, null | ExternalCatalogUtils.DEFAULT_PARTITION_NAME) => k
+      }).toSet)
 
     // Hive metastore may not have enough memory to handle millions of partitions in single RPC.
     // Also the request to metastore times out when adding lot of partitions in one shot.
@@ -672,7 +674,9 @@ case class AlterTableRenamePartitionCommand(
       table.identifier.quotedString,
       sparkSession.sessionState.conf.resolver)
     DDLUtils.verifyNotNullPartitionColumns(
-      sparkSession, table, normalizedNewPartition.collect { case (k, null) => k }.toSet)
+      sparkSession, table, normalizedNewPartition.collect {
+        case (k, null | ExternalCatalogUtils.DEFAULT_PARTITION_NAME) => k
+      }.toSet)
 
     catalog.renamePartitions(
       tableName, Seq(normalizedOldPartition), Seq(normalizedNewPartition))

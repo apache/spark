@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.command.v1
 
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{QueryTest, Row}
+import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils.DEFAULT_PARTITION_NAME
 import org.apache.spark.sql.execution.command
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
@@ -84,12 +85,14 @@ class AlterTableRenamePartitionSuite
       sql(s"CREATE TABLE $t (c INT, p INT NOT NULL) $defaultUsing PARTITIONED BY (p)")
       sql(s"ALTER TABLE $t ADD PARTITION (p = 5)")
       withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
-        checkError(
-          exception = intercept[SparkRuntimeException] {
-            sql(s"ALTER TABLE $t PARTITION (p = 5) RENAME TO PARTITION (p = NULL)")
-          },
-          condition = "NOT_NULL_ASSERT_VIOLATION",
-          parameters = Map("walkedTypePath" -> "\np\n"))
+        Seq("NULL", s"'$DEFAULT_PARTITION_NAME'").foreach { value =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              sql(s"ALTER TABLE $t PARTITION (p = 5) RENAME TO PARTITION (p = $value)")
+            },
+            condition = "NOT_NULL_ASSERT_VIOLATION",
+            parameters = Map("walkedTypePath" -> "\np\n"))
+        }
       }
       checkPartitions(t, Map("p" -> "5"))
     }
