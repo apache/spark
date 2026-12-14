@@ -813,6 +813,13 @@ object CatalogTable {
 
   val VIEW_SCHEMA_MODE = VIEW_PREFIX + "schemaMode"
 
+  /**
+   * Set by CREATE VIEW on a view with a column list (`CREATE VIEW v (c1, ...) AS ...`) and removed
+   * by ALTER VIEW ... AS. For such views, ALTER VIEW ... WITH SCHEMA EVOLUTION means TYPE
+   * EVOLUTION, as in CREATE VIEW.
+   */
+  val VIEW_HAS_COLUMN_LIST = VIEW_PREFIX + "hasColumnList"
+
   /** Frozen expanded PATH at view creation (PATH feature); not a SQL config property. */
   val VIEW_RESOLUTION_PATH = VIEW_PREFIX + "resolutionPath"
 

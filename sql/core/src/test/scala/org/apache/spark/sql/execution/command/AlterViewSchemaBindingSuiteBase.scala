@@ -17,7 +17,9 @@
 
 package org.apache.spark.sql.execution.command
 
-import org.apache.spark.sql.QueryTest
+import org.apache.spark.sql.{QueryTest, Row}
+import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_HAS_COLUMN_LIST
+import org.apache.spark.sql.types.LongType
 
 /**
  * Unified tests for `ALTER VIEW ... WITH SCHEMA` against V1 (session) and V2 view catalogs.
@@ -66,5 +68,118 @@ trait AlterViewSchemaBindingSuiteBase extends QueryTest with DDLCommandTestUtils
     sql(s"CREATE VIEW $view AS SELECT 7 AS x")
     sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
     checkAnswer(sql(s"SELECT * FROM $view"), org.apache.spark.sql.Row(7))
+  }
+
+  // The stored properties of the view `name` in `namespace`, including internal ones.
+  protected def storedViewProperties(name: String): Map[String, String]
+
+  // Overwrites the stored query column names of the view `name` in `namespace`.
+  protected def setStoredQueryColumnNames(name: String, names: Seq[String]): Unit
+
+  test("EVOLUTION on a view with a reordered column list keeps the column list") {
+    withTable("prices") {
+      sql("CREATE TABLE prices (sku STRING, list_price INT, sale_price INT) USING parquet")
+      sql("INSERT INTO prices VALUES ('A-1', 100, 80), ('B-2', 50, 45)")
+      val view = s"$catalog.$namespace.v_evo_reordered_column_list"
+      sql(s"CREATE VIEW $view (sku, sale_price, list_price) AS " +
+        "SELECT sku, list_price, sale_price FROM spark_catalog.default.prices")
+      val query = s"SELECT sku, sale_price, list_price FROM $view"
+      val expected = Seq(Row("A-1", 100, 80), Row("B-2", 50, 45))
+      checkAnswer(sql(query), expected)
+
+      sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
+      checkAnswer(sql(query), expected)
+      assert(schemaModeOf(view) == "TYPE EVOLUTION")
+    }
+  }
+
+  test("EVOLUTION on a COMPENSATION view with a renaming column list keeps the column list") {
+    val view = s"$catalog.$namespace.v_evo_renaming_column_list"
+    sql(s"CREATE VIEW $view (id, given) WITH SCHEMA COMPENSATION AS " +
+      "SELECT emp_id, first_name FROM VALUES (1, 'Ada'), (2, 'Alan') AS emp(emp_id, first_name)")
+    sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
+    checkAnswer(sql(s"SELECT id, given FROM $view"), Seq(Row(1, "Ada"), Row(2, "Alan")))
+    assert(schemaModeOf(view) == "TYPE EVOLUTION")
+  }
+
+  test("EVOLUTION on a view without a column list stays EVOLUTION") {
+    val view = s"$catalog.$namespace.v_evo_no_column_list"
+    sql(s"CREATE VIEW $view AS " +
+      "SELECT sku, list_price AS lp FROM VALUES ('A-1', 100) AS prices(sku, list_price)")
+    sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
+    checkAnswer(sql(s"SELECT sku, lp FROM $view"), Row("A-1", 100))
+    assert(schemaModeOf(view) == "EVOLUTION")
+  }
+
+  test("EVOLUTION on a view with an identity column list keeps the column list") {
+    val src = s"$catalog.$namespace.v_evo_identity_src"
+    val viewName = "v_evo_identity_column_list"
+    val view = s"$catalog.$namespace.$viewName"
+    sql(s"CREATE VIEW $src AS SELECT 1 AS a")
+    sql(s"CREATE VIEW $view (a) AS SELECT * FROM $src")
+    sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
+    assert(schemaModeOf(view) == "TYPE EVOLUTION")
+    assert(storedViewProperties(viewName).get(VIEW_HAS_COLUMN_LIST).contains("true"))
+    val userPropertyKeys = sql(s"SHOW TBLPROPERTIES $view").collect().map(_.getString(0))
+    assert(!userPropertyKeys.contains(VIEW_HAS_COLUMN_LIST))
+    assert(!sql(s"SHOW CREATE TABLE $view").head().getString(0).contains(VIEW_HAS_COLUMN_LIST))
+
+    sql(s"CREATE OR REPLACE VIEW $src AS SELECT 1 AS a, 2 AS b")
+    val df = sql(s"SELECT * FROM $view")
+    assert(df.columns.toSeq == Seq("a"))
+    checkAnswer(df, Row(1))
+
+    // TYPE EVOLUTION still adopts a type change of a listed column. The v2 test catalog cannot
+    // store the schema change that this read writes.
+    if (catalogVersion == "V1") {
+      sql(s"CREATE OR REPLACE VIEW $src AS SELECT CAST(1 AS BIGINT) AS a, 2 AS b")
+      val widened = sql(s"SELECT * FROM $view")
+      assert(widened.schema.map(f => f.name -> f.dataType) == Seq("a" -> LongType))
+      checkAnswer(widened, Row(1L))
+    }
+  }
+
+  test("ALTER VIEW ... AS and CREATE OR REPLACE VIEW drop the column list") {
+    val viewName = "v_evo_column_list_replaced"
+    val view = s"$catalog.$namespace.$viewName"
+    Seq(s"ALTER VIEW $view AS SELECT 1 AS a",
+        s"CREATE OR REPLACE VIEW $view AS SELECT 1 AS a").foreach { replace =>
+      withView(view) {
+        sql(s"CREATE VIEW $view (a) AS SELECT 1 AS a")
+        assert(storedViewProperties(viewName).contains(VIEW_HAS_COLUMN_LIST))
+        sql(replace)
+        assert(!storedViewProperties(viewName).contains(VIEW_HAS_COLUMN_LIST))
+        sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
+        assert(schemaModeOf(view) == "EVOLUTION")
+      }
+    }
+  }
+
+  test("EVOLUTION on a view without the column list property detects a renaming column list") {
+    val viewName = "v_evo_column_list_unmarked"
+    val view = s"$catalog.$namespace.$viewName"
+    sql(s"CREATE VIEW $view (id, given) AS " +
+      "SELECT emp_id, first_name FROM VALUES (1, 'Ada') AS emp(emp_id, first_name)")
+    // Views created by older versions do not have the property.
+    sql(s"ALTER VIEW $view UNSET TBLPROPERTIES ('$VIEW_HAS_COLUMN_LIST')")
+    assert(!storedViewProperties(viewName).contains(VIEW_HAS_COLUMN_LIST))
+    sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
+    checkAnswer(sql(s"SELECT id, given FROM $view"), Row(1, "Ada"))
+    assert(schemaModeOf(view) == "TYPE EVOLUTION")
+  }
+
+  test("EVOLUTION on an EVOLUTION view with stale query column names stays EVOLUTION") {
+    val viewName = "v_evo_stale_query_column_names"
+    val view = s"$catalog.$namespace.$viewName"
+    // Names left over from an older write, with fewer and with more columns than the schema.
+    Seq(Seq("a", "b"), Seq("a", "b", "c", "d")).foreach { staleNames =>
+      withView(view) {
+        sql(s"CREATE VIEW $view WITH SCHEMA EVOLUTION AS SELECT 1 AS c1, 2 AS c2, 3 AS c3")
+        setStoredQueryColumnNames(viewName, staleNames)
+        sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
+        assert(schemaModeOf(view) == "EVOLUTION")
+        checkAnswer(sql(s"SELECT * FROM $view"), Row(1, 2, 3))
+      }
+    }
   }
 }

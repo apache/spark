@@ -33,8 +33,11 @@ class AlterViewSchemaBindingSuite
   private def viewMeta(viewName: String): CatalogTable =
     spark.sessionState.catalog.getTableMetadata(TableIdentifier(viewName, Some(namespace)))
 
+  override protected def storedViewProperties(name: String): Map[String, String] =
+    viewMeta(name).properties
+
   // Overwrites the view's stored query column names and keeps its schema.
-  private def setStoredQueryColumnNames(viewName: String, names: Seq[String]): Unit = {
+  override protected def setStoredQueryColumnNames(viewName: String, names: Seq[String]): Unit = {
     val meta = viewMeta(viewName)
     val nameProps = names.zipWithIndex.map { case (name, i) =>
       s"$VIEW_QUERY_OUTPUT_COLUMN_NAME_PREFIX$i" -> name
