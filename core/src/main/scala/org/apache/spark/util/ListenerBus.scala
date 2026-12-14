@@ -30,6 +30,8 @@ import org.apache.spark.internal.{config, Logging}
 import org.apache.spark.internal.LogKeys.{EVENT, LISTENER, TOTAL_TIME}
 import org.apache.spark.scheduler.EventLoggingListener
 import org.apache.spark.scheduler.SparkListenerEnvironmentUpdate
+import org.apache.spark.scheduler.SparkListenerJobStart
+import org.apache.spark.scheduler.SparkListenerStageSubmitted
 
 /**
  * An event bus which posts events to its listeners.
@@ -159,6 +161,12 @@ private[spark] trait ListenerBus[L <: AnyRef, E] extends Logging {
     e match {
       case event: SparkListenerEnvironmentUpdate =>
         EventLoggingListener.redactEvent(env.conf, event).asInstanceOf[E]
+      case event: SparkListenerJobStart =>
+        event.copy(properties = EventLoggingListener.redactProperties(env.conf, event.properties))
+          .asInstanceOf[E]
+      case event: SparkListenerStageSubmitted =>
+        event.copy(properties = EventLoggingListener.redactProperties(env.conf, event.properties))
+          .asInstanceOf[E]
       case _ => e
     }
   }
