@@ -89,6 +89,9 @@ class ExternalAppendOnlyMapSuite extends SparkFunSuite
         }
         val diskBefore = metrics.diskBytesSpilled
         val memoryBefore = metrics.memoryBytesSpilled
+        // SPARK-62700: a spill forced while the result is being consumed must report its write
+        // time, so that the time grows alongside the bytes that this spill reports.
+        val writeTimeBefore = metrics.diskSpillWriteTime
         val first = iterator.next()
         // Pass a trigger other than the map itself, as the memory manager does under pressure,
         // so that the in-memory data is spilled even though the map is not over its own
@@ -96,19 +99,48 @@ class ExternalAppendOnlyMapSuite extends SparkFunSuite
         val released = map.spill(Long.MaxValue, null)
         assert(released > 0)
         assert(metrics.diskBytesSpilled > diskBefore)
+        assert(metrics.diskSpillWriteTime > writeTimeBefore)
         assert(metrics.diskBytesSpilled == map.diskBytesSpilled)
         assert(metrics.memoryBytesSpilled == memoryBefore + released)
         assert(metrics.memoryBytesSpilled == map.memoryBytesSpilled)
         val diskAfter = metrics.diskBytesSpilled
+        val writeTimeAfter = metrics.diskSpillWriteTime
         assert(map.spill(Long.MaxValue, null) == 0)
         assert(metrics.diskBytesSpilled == diskAfter)
+        assert(metrics.diskSpillWriteTime == writeTimeAfter)
         assert(metrics.memoryBytesSpilled == memoryBefore + released)
         assert((Iterator(first) ++ iterator).toSet == records.toSet)
         assert(metrics.diskBytesSpilled == diskAfter)
+        // Reading the spilled files must not report write time again.
+        assert(metrics.diskSpillWriteTime == writeTimeAfter)
       } finally {
         TaskContext.unset()
       }
     }
+  }
+
+  test("SPARK-62700: disk spill write time accumulates across spill files") {
+    // Force spills by element count and disable the memory-based spill so that the amount
+    // spilled depends only on the records, not on how much memory the manager grants.
+    val conf = createSparkConf(loadDefaults = false)
+      .set(SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD, 10)
+      .set(SHUFFLE_SPILL_INITIAL_MEM_THRESHOLD, Long.MaxValue)
+    sc = new SparkContext("local", "test", conf)
+    val context = MemoryTestingUtils.fakeTaskContext(sc.env)
+    val map = new ExternalAppendOnlyMap[Int, Int, Int](
+      identity, _ + _, _ + _, context = context)
+    assert(context.taskMetrics().diskSpillWriteTime == 0L)
+    map.insertAll((1 to 30).iterator.map(i => (i, i)))
+    // The spill writes through a DiskBlockObjectWriter, whose close flushes at least once to
+    // the time tracking stream, so a real write is always observed for a non-empty spill.
+    assert(map.diskBytesSpilled > 0L)
+    val firstWriteTime = context.taskMetrics().diskSpillWriteTime
+    assert(firstWriteTime > 0L)
+    map.insertAll((31 to 60).iterator.map(i => (i, i)))
+    val finalWriteTime = context.taskMetrics().diskSpillWriteTime
+    assert(finalWriteTime > firstWriteTime)
+    assert(map.iterator.toMap == (1 to 60).map(i => (i, i)).toMap)
+    assert(context.taskMetrics().diskSpillWriteTime == finalWriteTime)
   }
 
   for (combineCombiners <- Seq(false, true)) {
