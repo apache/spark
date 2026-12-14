@@ -1092,7 +1092,19 @@ object SQLConf {
     buildConf("spark.sql.optimizer.pushDownJoinThroughUnion.enabled")
       .doc("When true, pushes down Join through Union when every Union branch would broadcast " +
         "the right side of the join. This can improve performance by allowing each Union branch " +
-        "to directly perform a broadcast join, avoiding materializing the entire Union result.")
+        "to directly perform a broadcast join, avoiding materializing the entire Union result. " +
+        "In a streaming query, the rewrite is decided again in every micro-batch, from that " +
+        "micro-batch's size estimates unless a join hint decides it. This setting is not stored " +
+        "in the checkpoint, so changing it across a restart changes the plan too. Either way, " +
+        "the number of stateful operators can change between micro-batches or restarts. For a " +
+        "stream-stream join over a " +
+        "streaming Union, a change from one join to one join per Union input fails the query, " +
+        "and a change back to one join can silently lose the rows that the other inputs' joins " +
+        "stored: their matches and, for a left outer join, their NULL-padded rows are never " +
+        "output. A stateful operator in a streaming right side is likewise planned once per " +
+        "Union input in some micro-batches and once in others. Keep this setting off for such " +
+        "streaming queries, unless a broadcast hint on the right side makes every micro-batch " +
+        "push the join down.")
       .version("4.2.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

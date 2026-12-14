@@ -56,6 +56,16 @@ case class PushDownJoinThroughUnion(override val conf: SQLConf)
     plan.transformUpWithPruning(
       _.containsAllPatterns(JOIN, UNION), ruleId) {
 
+    // In a streaming query this rule runs again in every micro-batch and, unless a join hint
+    // decides the outcome, decides from that micro-batch's size estimates, so the number of
+    // stateful operators can change between micro-batches. A stream-stream join pushed below a
+    // streaming Union becomes one stateful join per branch, each owning state keyed by its operator
+    // id: a change from one join to one join per branch fails the query, and a change back to one
+    // join can silently miss matches with rows that the other branches' joins stored. SPARK-62903
+    // tracks the fix on master and branch-4.x. A stateless join whose streaming right side contains
+    // a stateful operator, such as an inner join of a batch Union with a deduplicated stream, is
+    // pushed down the same way, so that operator is planned once per branch in some micro-batches
+    // and once in others.
     case join @ Join(u: Union, right, joinType, _, _)
       if (joinType == Inner || joinType == LeftOuter) &&
         broadcastsRightForEveryBranch(u, join) &&
