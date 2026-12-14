@@ -411,6 +411,23 @@ class SparkSessionE2ESuite extends ConnectFunSuite with RemoteSparkSession {
     }
   }
 
+  test("addArtifact invalidates a server-closed session") {
+    val session = SparkSession.builder().remote(s"sc://localhost:$serverPort").create()
+    try {
+      assert(session.client.validateSession(5))
+      session.client.releaseSession()
+      assert(session.client.isSessionValid)
+
+      val error = intercept[SparkException] {
+        session.addArtifact(Array[Byte](1), "example.class")
+      }
+      assert(error.getMessage.contains("[INVALID_HANDLE.SESSION_CLOSED]"))
+      assert(!session.client.isSessionValid)
+    } finally {
+      session.close()
+    }
+  }
+
   test("SPARK-47986: get or create after session changed") {
     val remote = s"sc://localhost:$serverPort"
 

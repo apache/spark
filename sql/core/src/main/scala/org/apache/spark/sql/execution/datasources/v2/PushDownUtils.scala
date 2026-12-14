@@ -17,7 +17,11 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
+import java.util.IdentityHashMap
+
+import scala.annotation.nowarn
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, LogKeys}
@@ -26,22 +30,98 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeS
 import org.apache.spark.sql.catalyst.plans.logical.SampleMethod
 import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, InternalRowComparableWrapper}
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.expressions.{IdentityTransform, SortOrder, Transform}
-import org.apache.spark.sql.connector.expressions.filter.Predicate
+import org.apache.spark.sql.connector.expressions.filter.{And => V2And, Not => V2Not, Or => V2Or, Predicate}
 import org.apache.spark.sql.connector.read.{HasPartitionKey, InputPartition, SampleMethod => SampleMethodV2, Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTableSample, SupportsPushDownTopN, SupportsPushDownV2Filters, SupportsRuntimeV2Filtering}
 import org.apache.spark.sql.execution.{InSubqueryExec, ScalarSubquery => ExecScalarSubquery}
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, DataSourceUtils}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.{PartitionPredicateField, PartitionPredicateImpl, SupportsPushDownCatalystFilters, SupportsRuntimeCatalystFiltering}
+import org.apache.spark.sql.internal.connector.{EvaluatesAllPushedPredicates, PartitionPredicateField, PartitionPredicateImpl, SupportsPushDownCatalystFilters, SupportsRuntimeCatalystFiltering}
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.util.ArrayImplicits.SparkArrayOps
 import org.apache.spark.util.collection.Utils
 
 object PushDownUtils extends Logging {
+
+  /** Returns whether [[pushFilters]] may push filters down to `scanBuilder`. */
+  def supportsFilters(scanBuilder: ScanBuilder): Boolean = scanBuilder match {
+    case _: SupportsPushDownFilters | _: SupportsPushDownV2Filters |
+        _: SupportsPushDownCatalystFilters => true
+    case _ => false
+  }
+
+  /**
+   * Returns whether [[pushFilters]] gives `filter` to `scanBuilder` in some form: whether it
+   * translates it to a data source filter or predicate, or whether it is deterministic for a
+   * [[SupportsPushDownCatalystFilters]] builder. The other filters are only evaluated after the
+   * scan. [[pushFilters]] decides with the same functions.
+   */
+  def getsFilter(scanBuilder: ScanBuilder, filter: Expression): Boolean = scanBuilder match {
+    case _: SupportsPushDownFilters => toDataSourceFilter(filter, None).isDefined
+    case _: SupportsPushDownV2Filters => toPredicate(filter).isDefined
+    case _: SupportsPushDownCatalystFilters => getsCatalystFilter(filter)
+    case _ => false
+  }
+
+  // The data source filter that a `SupportsPushDownFilters` builder gets for `filter`, if any, with
+  // the translated leaf filters mapped to their expressions in `mapping`.
+  private def toDataSourceFilter(
+      filter: Expression,
+      mapping: Option[mutable.HashMap[sources.Filter, Expression]]): Option[sources.Filter] = {
+    DataSourceStrategy.translateFilterWithMapping(filter, mapping,
+      nestedPredicatePushdownEnabled = true)
+  }
+
+  // A nondeterministic filter is only evaluated after the scan, see `pushFilters`.
+  private def toPredicate(filter: Expression): Option[Predicate] = {
+    if (filter.deterministic) {
+      DataSourceV2Strategy.translateFilterV2(filter)
+    } else {
+      None
+    }
+  }
+
+  // Whether a `SupportsPushDownCatalystFilters` builder gets `filter`.
+  private def getsCatalystFilter(filter: Expression): Boolean = filter.deterministic
+
+  /** Matches V2 residuals to whole original offers, in the order the source returned them. */
+  private def matchReturnedPredicates(
+      translated: Seq[(Predicate, Expression)],
+      returned: Seq[Predicate]): Option[Seq[(Predicate, Expression)]] = {
+    // CAST and TRY_CAST can produce equal V2 predicates. Prefer the actual object; accept a
+    // copy only when its value identifies a single Catalyst expression.
+    val originals = new IdentityHashMap[Predicate, Expression](translated.size)
+    translated.foreach { case (p, e) => originals.put(p, e) }
+    lazy val byValue = translated.groupMap(_._1)(_._2)
+    val matched = returned.flatMap { p =>
+      Option(originals.remove(p)).orElse {
+        byValue.get(p).flatMap(es => es.headOption.filter(e => es.forall(_ == e)))
+      }.map(p -> _)
+    }
+    Option.when(matched.size == returned.size)(matched)
+  }
+
+  // A legacy connector could rebuild a residual using the leaves of a partially pushed AND,
+  // OR or NOT, then deduplicate it with another offer. Neither object identity nor the list of
+  // pushed predicates can distinguish that from fully enforcing the omitted compound.
+  private def mayHaveRebuiltResidual(omitted: Seq[Predicate], returned: Seq[Predicate]): Boolean = {
+    def leaves(p: Predicate): Iterator[Predicate] = p match {
+      case a: V2And => leaves(a.left()) ++ leaves(a.right())
+      case o: V2Or => leaves(o.left()) ++ leaves(o.right())
+      case n: V2Not => leaves(n.child())
+      case other => Iterator.single(other)
+    }
+    lazy val residuals = returned.map(p => leaves(p).toSet)
+    returned.nonEmpty && omitted.exists {
+      case p @ (_: V2And | _: V2Or | _: V2Not) =>
+        val available = leaves(p).toSet
+        residuals.exists(_.subsetOf(available))
+      case _ => false
+    }
+  }
 
   /**
    * Pushes down filters to the data source reader.
@@ -74,9 +154,7 @@ object PushDownUtils extends Logging {
         val untranslatableExprs = mutable.ArrayBuffer.empty[Expression]
 
         for (filterExpr <- filters) {
-          val translated =
-            DataSourceStrategy.translateFilterWithMapping(filterExpr, Some(translatedFilterToExpr),
-              nestedPredicatePushdownEnabled = true)
+          val translated = toDataSourceFilter(filterExpr, Some(translatedFilterToExpr))
           if (translated.isEmpty) {
             untranslatableExprs += filterExpr
           } else {
@@ -93,66 +171,71 @@ object PushDownUtils extends Logging {
         // Normally translated filters (postScanFilters) are simple filters that can be evaluated
         // faster, while the untranslated filters are complicated filters that take more time to
         // evaluate, so we want to evaluate the postScanFilters filters first.
+        // V2ScanRelationPushDown may restore the original query order afterward.
         (Left(r.pushedFilters().toImmutableArraySeq),
           (postScanFilters ++ untranslatableExprs).toImmutableArraySeq)
 
       case r: SupportsPushDownV2Filters =>
-        // Divide the filters into those translatable and untranslatable to data source filters.
-        // For the translated filters, we will try to push them down to the data source,
-        // and the data source will return the filters that it cannot guarantee to be true
-        // for all returned rows.
-        val translatedFilterToExpr = mutable.HashMap.empty[Predicate, Expression]
-        val translatedFilters = mutable.ArrayBuffer.empty[Predicate]
-        val untranslatableExprs = mutable.ArrayBuffer.empty[Expression]
+        // Keep the whole original for each offer: CAST and TRY_CAST, for example, can
+        // translate to the same V2 predicate.
+        val (translated, untranslatableExprs) = deterministicFilters.partitionMap { expr =>
+          toPredicate(expr).map(_ -> expr).toLeft(expr)
+        }
+        val offered = translated.map(_._1)
+        val returned = r.pushPredicates(offered.toArray).toImmutableArraySeq
+        val firstPushed = r.pushedPredicates().toImmutableArraySeq
+        val omitted = offered.diff(returned)
 
-        for (filterExpr <- deterministicFilters) {
-          val translated =
-            DataSourceV2Strategy.translateFilterV2WithMapping(
-              filterExpr, Some(translatedFilterToExpr))
-          if (translated.isEmpty) {
-            untranslatableExprs += filterExpr
-          } else {
-            translatedFilters += translated.get
-          }
+        def recheckAll(reason: String, ordered: Seq[Expression] = filters) = {
+          logDebug("Rechecking all filters after the scan and skipping iterative pushdown for " +
+            s"${r.getClass.getName}: $reason")
+          (Right(firstPushed), ordered)
         }
 
-        val postScanPredicates = r.pushPredicates(translatedFilters.toArray)
-
-        val finalPostScanFilters =
-          if (!partitionFields.exists(_.nonEmpty) || !r.supportsIterativePushdown) {
-            rebuildExpressions(postScanPredicates.toSeq, translatedFilterToExpr) ++
-              untranslatableExprs
-          } else {
-            // Second pass: only filters that were not already pushed down (partially or fully)
-            // in the first pass (not in pushedPredicates) are eligible to be pushed down again.
-            // This avoids pushing the same filter down twice.
-            val (pushedPostScanFilters, notPushedPostScanFilters) =
-              postScanPredicates.toSeq.partition(r.pushedPredicates().toSet.contains)
-            val candidates = rebuildExpressions(notPushedPostScanFilters, translatedFilterToExpr) ++
-              untranslatableExprs
-            pushPartitionPredicates(r, partitionFields.get, candidates) ++
-              rebuildExpressions(pushedPostScanFilters, translatedFilterToExpr)
+        if (returned.diff(offered).nonEmpty) {
+          recheckAll("pushPredicates returned a new predicate or too many copies of one")
+        } else if (omitted.diff(firstPushed).nonEmpty) {
+          recheckAll("an offered predicate was neither returned nor reported as pushed")
+        } else {
+          matchReturnedPredicates(translated, returned) match {
+            case None =>
+              recheckAll("a returned predicate matches distinct original expressions")
+            case Some(postScan) if mayHaveRebuiltResidual(omitted, returned) =>
+              // Keep a conforming source's residual order when query order is not required.
+              val ordered = if (SQLConf.get.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER) ||
+                  r.isInstanceOf[EvaluatesAllPushedPredicates]) {
+                filters
+              } else {
+                val residuals = postScan.map(_._2)
+                residuals ++ filters.diff(residuals)
+              }
+              recheckAll("a residual may have been rebuilt from an omitted predicate", ordered)
+            case Some(postScan) =>
+              val (finalPostScanFilters, pushed) = partitionFields match {
+                case Some(fields) if fields.nonEmpty && r.supportsIterativePushdown =>
+                  // Do not re-offer a filter already pushed, even partially.
+                  val pushedSet = firstPushed.toSet
+                  val (partial, notPushed) = postScan.partition { case (p, _) => pushedSet(p) }
+                  val candidates = notPushed.map(_._2) ++ untranslatableExprs
+                  val remaining = pushPartitionPredicates(r, fields, candidates)
+                  (remaining ++ partial.map(_._2), r.pushedPredicates().toImmutableArraySeq)
+                case _ =>
+                  (postScan.map(_._2) ++ untranslatableExprs, firstPushed)
+              }
+              val ordered = r match {
+                // Spark evaluates every original filter after the scan in query order.
+                case _: EvaluatesAllPushedPredicates => filters
+                case _ => prioritizeFilters(finalPostScanFilters,
+                  ExpressionSet(untranslatableExprs)) ++ nonDeterministicFilters
+              }
+              (Right(pushed), ordered)
           }
-
-        val orderedPostScanFilters = prioritizeFilters(finalPostScanFilters,
-          ExpressionSet(untranslatableExprs)) ++ nonDeterministicFilters
-        (Right(r.pushedPredicates.toImmutableArraySeq), orderedPostScanFilters)
+        }
       case r: SupportsPushDownCatalystFilters =>
-        val postScanFilters = r.pushFilters(deterministicFilters) ++ nonDeterministicFilters
+        val (pushedFilters, otherFilters) = filters.partition(getsCatalystFilter)
+        val postScanFilters = r.pushFilters(pushedFilters) ++ otherFilters
         (Right(r.pushedFilters.toImmutableArraySeq), postScanFilters)
       case _ => (Left(Nil), filters)
-    }
-  }
-
-  /**
-   * Rebuilds the Catalyst [[Expression]]s for a sequence of data source [[Predicate]]s, using the
-   * mapping from translated data source predicates to their original Catalyst expressions.
-   */
-  private def rebuildExpressions(
-      predicates: Seq[Predicate],
-      translatedFilterToExpr: mutable.HashMap[Predicate, Expression]): Seq[Expression] = {
-    predicates.map { predicate =>
-      DataSourceV2Strategy.rebuildExpressionFromFilter(predicate, translatedFilterToExpr)
     }
   }
 
@@ -172,9 +255,16 @@ object PushDownUtils extends Logging {
    * `FilterExec` above the scan, so pushing a non-deterministic one would evaluate it twice with
    * different results.
    *
-   * A scan implementing [[SupportsRuntimeCatalystFiltering]] takes a separate path: all
-   * runtime filters are pushed as Catalyst expressions in a single call, with no translation to
-   * connector predicates and no `filterAttributes` gating. The two paths are mutually exclusive.
+   * A scan implementing [[SupportsRuntimeCatalystFiltering]] gets its runtime filters through
+   * [[replanWithRuntimeFilters]] instead, so this method pushes nothing to it and returns false.
+   * Correctness never depends on that pruning: the join applies a DPP filter, the `FilterExec`
+   * above the scan applies a scalar subquery filter, and a row-level group filter only narrows
+   * the groups read. The exception is a fully pushed filter (see [[isFullyPushedRuntimeFilter]]),
+   * which has no other evaluator, so this method rejects the scan rather than leave it unapplied.
+   * A scan whose classes do not declare `planInputPartitionsWithRuntimeFilters`, such as one built
+   * against Spark 4.3, instead gets its screened filters through the deprecated `filter`, as in
+   * Spark 4.3. A Scala scan compiled against this trait takes the path above even if it overrides
+   * only `filter`.
    *
    * @return true if any filters were pushed to the data source
    */
@@ -230,36 +320,93 @@ object PushDownUtils extends Logging {
 
         translatedFiltersPushed || partPredicatesPushed
 
-      case catalystScan: SupportsRuntimeCatalystFiltering if pushableFilters.nonEmpty =>
-        // A runtime filter is normally evaluated twice: the source prunes with it, and the
-        // FilterExec above the scan applies it again. The two have to agree, so this screen
-        // pushes only predicates the source can be trusted to evaluate in Spark's place.
-        //
-        // But pushing a non-deterministic one would let the source prune on its own coin flip and
-        // Spark flip again for the rows that survive, so we handle that specially.
-        //
-        // Not pushing a filter is safe only while its FilterExec still evaluates it. A fully
-        // pushed filter has none, so the source is its only evaluator. That is why
-        // DataSourceV2Strategy deletes a FilterExec at planning time only for a filter we push
-        // below, and we use the same method (isPushablePartitionFilter) to determine if we
-        // should push it.
-        //
-        // A DPP filter degrades to TrueLiteral once its subquery is pruned away, so it matches
-        // every row. The V2 path above drops these implicitly, since translateRuntimeFilterV2
-        // returns None; here we push Catalyst expressions directly, so we remove them explicitly.
-        val catalystFilters = pushableFilters
-          .flatMap(unwrapRuntimeFilterExpression)
-          .filterNot(_ == Literal.TrueLiteral)
-        if (catalystFilters.nonEmpty) {
-          catalystScan.filter(catalystFilters.toArray)
-          true
-        } else {
-          false
+      case catalystScan: SupportsRuntimeCatalystFiltering
+          if runtimeFilters.nonEmpty && implementsOnlyDeprecatedFilter(catalystScan) =>
+        filterWithDeprecatedMethod(catalystScan, runtimeFilters, output)
+
+      case catalystScan: SupportsRuntimeCatalystFiltering =>
+        // Resolved only when a filter could be fully pushed, so a node with no such filter does
+        // not ask the scan.
+        lazy val fullyPushedAttrs = V2ExpressionUtils.resolveDataSourceRuntimeFilterRefs(
+          catalystScan.fullyPushedFilterAttributes(),
+          output,
+          "fullyPushedFilterAttributes()",
+          catalystScan.getClass.getName)
+        val evaluatedOnlyByScan =
+          runtimeFilters.filter(isFullyPushedRuntimeFilter(_, fullyPushedAttrs))
+        if (evaluatedOnlyByScan.nonEmpty) {
+          throw SparkException.internalError(
+            s"${scan.getClass.getName} fully evaluates the runtime filters " +
+            s"${evaluatedOnlyByScan.mkString(", ")}, so they must go through " +
+            "PushDownUtils.replanWithRuntimeFilters, not pushRuntimeFilters.")
         }
+        false
 
       case _ =>
         false
     }
+  }
+
+  /**
+   * Screens runtime filters for a [[SupportsRuntimeCatalystFiltering]] scan and unwraps them to the
+   * Catalyst predicates the scan plans with, untranslated.
+   *
+   * A filter is kept only if it references attributes the scan declared filterable and passes
+   * `isPushablePartitionFilter`, the check `DataSourceV2Strategy` uses to drop a pushed filter's
+   * `FilterExec`. A DPP filter degraded to true is removed, as the V2 path does by not translating
+   * it. `DataSourceV2Strategy` already plans only filters over the declared attributes, so the
+   * first check matters only for a scan node built elsewhere.
+   */
+  private def catalystRuntimeFilters(
+      scan: SupportsRuntimeCatalystFiltering,
+      runtimeFilters: Seq[Expression],
+      output: Seq[AttributeReference]): Seq[Expression] = {
+    val filterAttrs = V2ExpressionUtils.resolveDataSourceRuntimeFilterRefs(
+      scan.filterAttributes(),
+      output,
+      "filterAttributes()",
+      scan.getClass.getName)
+    runtimeFilters
+      .filter(f => f.references.subsetOf(filterAttrs))
+      .filter(isPushablePartitionFilter(_, includeSubquery = true))
+      .flatMap(unwrapRuntimeFilterExpression)
+      .filterNot(_ == Literal.TrueLiteral)
+  }
+
+  /**
+   * Whether `scan` gets `planInputPartitionsWithRuntimeFilters` from the default in
+   * [[SupportsRuntimeCatalystFiltering]], such as a class compiled against Spark 4.3 or a Java
+   * class implementing the trait directly that overrides only `filter`. A Scala class that mixes in
+   * the trait gets a forwarder, so it and its subclasses take the general path.
+   */
+  private def implementsOnlyDeprecatedFilter(scan: SupportsRuntimeCatalystFiltering): Boolean =
+    inheritsDefaultReplanning.get(scan.getClass)
+
+  /**
+   * [[implementsOnlyDeprecatedFilter]], one reflective lookup per class. The lookup can resolve
+   * the public methods of the class and its supertypes, so a method whose signature names a class
+   * the class loader cannot load fails it, with a `LinkageError` or whatever the loader throws.
+   * Such a class takes the general path, as a Scala scan compiled against this version does.
+   */
+  private val inheritsDefaultReplanning: ClassValue[java.lang.Boolean] =
+    new ClassValue[java.lang.Boolean] {
+      override def computeValue(c: Class[_]): java.lang.Boolean = try {
+        c.getMethod("planInputPartitionsWithRuntimeFilters", classOf[Array[Expression]])
+          .getDeclaringClass == classOf[SupportsRuntimeCatalystFiltering]
+      } catch {
+        case NonFatal(_) | _: LinkageError => false
+      }
+    }
+
+  /** Pushes the screened filters through the deprecated `filter`, as Spark 4.3 did. */
+  @nowarn("cat=deprecation")
+  private def filterWithDeprecatedMethod(
+      scan: SupportsRuntimeCatalystFiltering,
+      runtimeFilters: Seq[Expression],
+      output: Seq[AttributeReference]): Boolean = {
+    val catalystFilters = catalystRuntimeFilters(scan, runtimeFilters, output)
+    if (catalystFilters.nonEmpty) scan.filter(catalystFilters.toArray)
+    catalystFilters.nonEmpty
   }
 
   /**
@@ -268,10 +415,13 @@ object PushDownUtils extends Logging {
    * partitioning and pads with `None` to preserve key alignment with the pre-filter partition set.
    *
    * Notes:
-   *  - `filter` is mutating, and Spark may call this more than once for the same `scan` instance
-   *    (see [[pushRuntimeFilters]]); successive calls are additive.
-   *  - With a [[KeyedPartitioning]], every split from `planInputPartitions()` used on this path
-   *    must implement [[HasPartitionKey]].
+   *  - A [[SupportsRuntimeV2Filtering]] scan is filtered through the mutating `filter`, and Spark
+   *    may call this more than once for the same `scan` instance (see [[pushRuntimeFilters]]);
+   *    successive calls are additive. A [[SupportsRuntimeCatalystFiltering]] scan re-plans from
+   *    the given expressions, once per scan node with runtime filters, unless it declares only
+   *    the deprecated `filter`, which is then called as in Spark 4.3.
+   *  - With a [[KeyedPartitioning]], every split returned on this path must implement
+   *    [[HasPartitionKey]].
    *
    * @param scan                the V2 scan to push filters into
    * @param runtimeFilters      runtime filters to translate and push
@@ -282,9 +432,11 @@ object PushDownUtils extends Logging {
    *                            The raw [[HasPartitionKey]] rows are read and ordered against it, so
    *                            a projected partitioning must not be passed here: it would read each
    *                            key row at the wrong positions and types
-   * @param originalPartitions  unfiltered partitions, consulted only when no runtime filters fire
-   * @return one entry per original input partition: `Some(part)` for surviving partitions and
-   *         `None` for partition keys whose splits were entirely pruned (SPJ alignment)
+   * @param originalPartitions  unfiltered partitions, read only when the scan is not re-planned
+   * @return the partitions to read. Under a [[KeyedPartitioning]] there is one entry per original
+   *         input partition: `Some(part)` for a survivor and `None` where a key's splits were
+   *         entirely pruned, which is what preserves SPJ key alignment. Otherwise the entries are
+   *         the partitions the scan re-planned, and their number need not match the original's.
    */
   def replanWithRuntimeFilters(
       scan: Scan,
@@ -293,11 +445,21 @@ object PushDownUtils extends Logging {
       output: Seq[AttributeReference],
       keyedPartitioning: Option[KeyedPartitioning],
       originalPartitions: => Seq[InputPartition]): Seq[Option[InputPartition]] = {
-    val filtered = pushRuntimeFilters(scan, runtimeFilters, table, output)
+    val (filtered, newPartitions) = scan match {
+      // A Catalyst scan is asked even when screening leaves no filter, unless it also implements
+      // SupportsRuntimeV2Filtering, which pushRuntimeFilters rejects, or declares only the
+      // deprecated `filter`, which pushRuntimeFilters calls as Spark 4.3 did.
+      case catalystScan: SupportsRuntimeCatalystFiltering
+          if runtimeFilters.nonEmpty && !catalystScan.isInstanceOf[SupportsRuntimeV2Filtering] &&
+            !implementsOnlyDeprecatedFilter(catalystScan) =>
+        val catalystFilters = catalystRuntimeFilters(catalystScan, runtimeFilters, output)
+        (true, catalystScan.planInputPartitionsWithRuntimeFilters(catalystFilters.toArray))
+      case _ =>
+        val pushed = pushRuntimeFilters(scan, runtimeFilters, table, output)
+        // call toBatch again to get filtered partitions
+        (pushed, if (pushed) scan.toBatch.planInputPartitions() else Array.empty[InputPartition])
+    }
     if (filtered) {
-      // call toBatch again to get filtered partitions
-      val newPartitions = scan.toBatch.planInputPartitions()
-
       keyedPartitioning match {
         case Some(k) =>
           if (newPartitions.exists(!_.isInstanceOf[HasPartitionKey])) {
@@ -530,6 +692,20 @@ object PushDownUtils extends Logging {
       (includeSubquery || !SubqueryExpression.hasSubquery(f))
 
   /**
+   * Whether `DataSourceV2Strategy` leaves no `FilterExec` for runtime filter `f`, so the scan is
+   * its only evaluator: a pushable scalar subquery filter, not a DPP filter, over attributes the
+   * scan declared fully pushed. Both that strategy and [[pushRuntimeFilters]] decide with this.
+   */
+  private[v2] def isFullyPushedRuntimeFilter(
+      f: Expression,
+      fullyPushedAttrs: => AttributeSet): Boolean =
+    mayBeFullyPushed(f) && f.references.subsetOf(fullyPushedAttrs)
+
+  private def mayBeFullyPushed(f: Expression): Boolean =
+    !f.isInstanceOf[DynamicPruning] && f.references.nonEmpty &&
+      isPushablePartitionFilter(f, includeSubquery = true)
+
+  /**
    * Replaces all partition column references with canonical [[AttributeReference]]s
    * provided by the matching [[PartitionPredicateField]].
    *
@@ -603,6 +779,7 @@ object PushDownUtils extends Logging {
    * evaluated faster, while the untranslated filters are complicated filters
    * that take more time to evaluate, so we want to evaluate the translatable
    * filters first.
+   * V2ScanRelationPushDown may restore the original query order afterward.
    */
   private def prioritizeFilters(
       filters: Seq[Expression],
@@ -712,13 +889,35 @@ object PushDownUtils extends Logging {
     }
   }
 
+  // The reader determines the layout; the analyzed CHAR/VARCHAR declaration determines the
+  // bounds and collation. Do not restore nested fields the source pruned.
+  private def toOutputField(
+      field: StructField,
+      analyzed: AttributeReference,
+      restoreFromMetadata: Boolean): StructField = {
+    val keepTypes = CharVarcharUtils.hasCharVarchar(analyzed.dataType)
+    val read = CharVarcharUtils.charVarcharField(field, keepTypes)
+    // A flag-off STRING output keeps the reader's collation, even if the table metadata
+    // records a CHAR/VARCHAR declaration. First-class types remain part of the analyzed plan.
+    if (read.dataType == analyzed.dataType || (!keepTypes && !restoreFromMetadata)) {
+      read
+    } else {
+      val declared = if (keepTypes) Some(analyzed.dataType) else {
+        CharVarcharUtils.getRawType(analyzed.metadata)
+      }
+      declared.fold(read) { dt =>
+        read.copy(dataType = CharVarcharUtils.restoreCharVarcharType(read.dataType, dt, keepTypes))
+      }
+    }
+  }
+
   def toOutputAttrs(
       schema: StructType,
       relation: DataSourceV2Relation): Seq[AttributeReference] = {
     val nameToAttr = Utils.toMap(relation.output.map(_.name), relation.output)
-    val cleaned = CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema)
-    toAttributes(cleaned).map { a =>
-      val orig = nameToAttr(a.name)
+    schema.map { field =>
+      val orig = nameToAttr(field.name)
+      val readField = toOutputField(field, orig, restoreFromMetadata = relation.readPolicy.inScan)
       // Keep exprId. Drop __CHAR_VARCHAR_TYPE_STRING only when the relation
       // attribute already has none; keep it otherwise. This runs in the
       // optimizer with no second padding pass, so re-stamping a cleaned
@@ -728,11 +927,12 @@ object PushDownUtils extends Logging {
       // cleaned metadata across versioned-table refresh, so a padded
       // relation still arrives unstamped. Do not key off the session conf.
       val metadata = if (CharVarcharUtils.getRawTypeString(orig.metadata).isEmpty) {
-        CharVarcharUtils.cleanMetadata(a.metadata)
+        CharVarcharUtils.cleanMetadata(readField.metadata)
       } else {
-        a.metadata
+        readField.metadata
       }
-      a.withExprId(orig.exprId).withMetadata(metadata)
+      AttributeReference(readField.name, readField.dataType, readField.nullable, metadata)(
+        orig.exprId)
     }
   }
 }

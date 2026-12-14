@@ -61,15 +61,27 @@ object ResolveTableSpec extends Rule[LogicalPlan] {
   private def resolveTableSpec(
       input: LogicalPlan,
       tableSpec: TableSpecBase,
-      withNewSpec: TableSpecBase => LogicalPlan): LogicalPlan = tableSpec match {
-    // Check this before `childrenResolved`: `ResolveSubquery` skips these commands, so the subquery
-    // may never resolve, and `toV2Constraint` below would drop one that needs no resolution.
-    case u: UnresolvedTableSpec if u.constraints.exists(SubqueryExpression.hasSubquery) =>
+      withNewSpec: TableSpecBase => LogicalPlan): LogicalPlan = {
+    val resolvedSpec = resolveTableSpec(tableSpec)
+    if (resolvedSpec eq tableSpec) input else withNewSpec(resolvedSpec)
+  }
+
+  /** Resolves a table specification after its expressions have been analyzed. */
+  def resolveTableSpec(tableSpec: TableSpecBase): TableSpecBase = tableSpec match {
+    // Check this before `childrenResolved`: `ResolveSubquery` skips these commands, so a subquery
+    // may never resolve. One that needs no resolution would be dropped by `toV2Constraint` or
+    // evaluated as an option value below.
+    case u: UnresolvedTableSpec if SubqueryExpression.hasSubquery(u) =>
       u.constraints.foreach {
         case check: CheckConstraint => check.failIfContainsSubquery()
         case _ =>
       }
-      input
+      u.optionExpression.options.foreach {
+        case (key, value) if SubqueryExpression.hasSubquery(value) =>
+          throw QueryCompilationErrors.optionMustBeConstant(key)
+        case _ =>
+      }
+      tableSpec
     case u: UnresolvedTableSpec if u.childrenResolved =>
       val newOptions: Seq[(String, String)] = u.optionExpression.options.map {
         case (key: String, null) =>
@@ -113,6 +125,12 @@ object ResolveTableSpec extends Rule[LogicalPlan] {
               messageParameters = Map("checkCondition" -> check.condition)
             )
           }
+          check.child.collectFirst { case g: Generator => g }.foreach { generator =>
+            generator.failAnalysis(
+              errorClass = "GENERATOR_IN_CHECK_CONSTRAINT",
+              messageParameters = Map("checkCondition" -> check.condition)
+            )
+          }
           check.failIfCallsUserDefinedFunction()
         case _ =>
       }
@@ -127,8 +145,8 @@ object ResolveTableSpec extends Rule[LogicalPlan] {
         serde = u.serde,
         external = u.external,
         constraints = u.constraints.map(_.toV2Constraint))
-      withNewSpec(newTableSpec)
+      newTableSpec
     case _ =>
-      input
+      tableSpec
   }
 }

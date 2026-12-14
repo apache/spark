@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.parser
 import org.json4s._
 import org.json4s.jackson.JsonMethods.parse
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -103,14 +103,15 @@ class ParseSqlResultSuite extends SparkFunSuite {
       Seq(JInt(1), JInt(sqlWithDroppedComment.lastIndexOf("SELECT 2") + 1)))
 
     val emoji = new String(Character.toChars(0x1F600))
-    val unicodeSql = s"SELECT '$emoji$emoji'; SELECT 2;"
+    val cjk = 0x6F22.toChar
+    val unicodeSql = s"SELECT '$emoji$emoji'; /* $cjk$emoji */; SELECT 2;"
     val unicodeStatements = objs(unicodeSql)
     val spans = unicodeStatements.map { statement =>
       val JInt(start) = statement \ "start"
       val JInt(length) = statement \ "length"
       (start.toInt, length.toInt)
     }
-    assert(spans === Seq((1, 11), (14, 8)))
+    assert(spans === Seq((1, 11), (24, 8)))
     assert(spans.map { case (start, length) =>
       sliceByCodePoints(unicodeSql, start, length)
     } === Seq(s"SELECT '$emoji$emoji'", "SELECT 2"))
@@ -199,6 +200,10 @@ class ParseSqlResultSuite extends SparkFunSuite {
     assert(targetTableRefs("CREATE TABLE x AS SELECT a FROM src") === Set(Seq("x")))
     assert(sourceTableRefs("CREATE TABLE x AS SELECT a FROM src") === Set(Seq("src")))
 
+    val like = "CREATE TABLE db.copy LIKE src"
+    assert(targetTableRefs(like) === Set(Seq("db", "copy")))
+    assert(sourceTableRefs(like) === Set(Seq("src")))
+
     assert(targetTableRefs("DROP TABLE t") === Set(Seq("t")))
     assert(sourceTableRefs("DROP TABLE t").isEmpty)
   }
@@ -228,14 +233,28 @@ class ParseSqlResultSuite extends SparkFunSuite {
     assert(targetTableRefs(insert) === Set(Seq("t")))
     assert(sourceTableRefs(insert) === Set(Seq("src")))
 
+    // DELETE, UPDATE and MERGE targets are not resolved against a CTE either, while the rest of
+    // the statement still sees the CTE.
     val otherDml = Seq(
-      "WITH t AS (SELECT * FROM src) DELETE FROM t WHERE a = 1",
-      "WITH t AS (SELECT * FROM src) UPDATE t SET a = 1",
+      "WITH t AS (SELECT * FROM src) DELETE FROM t WHERE a IN (SELECT a FROM t)",
+      "WITH t AS (SELECT * FROM src) UPDATE t SET a = 1 WHERE a IN (SELECT a FROM t)",
       "WITH t AS (SELECT * FROM src) " +
         "MERGE INTO t USING t AS s ON t.a = s.a WHEN MATCHED THEN DELETE")
     otherDml.foreach { sql =>
-      assert(targetTableRefs(sql).isEmpty, sql)
+      assert(targetTableRefs(sql) === Set(Seq("t")), sql)
       assert(sourceTableRefs(sql) === Set(Seq("src")), sql)
+    }
+
+    // The legacy config substitutes DELETE, UPDATE and MERGE targets with the CTE again, so the
+    // CTE shadows them. It does not change INSERT.
+    SQLConf.withExistingConf(new SQLConf) {
+      SQLConf.get.setConf(SQLConf.LEGACY_CTE_SUBSTITUTE_DML_TARGET, true)
+      otherDml.foreach { sql =>
+        assert(targetTableRefs(sql).isEmpty, sql)
+        assert(sourceTableRefs(sql) === Set(Seq("src")), sql)
+      }
+      assert(targetTableRefs(insert) === Set(Seq("t")))
+      assert(sourceTableRefs(insert) === Set(Seq("src")))
     }
   }
 
@@ -248,10 +267,47 @@ class ParseSqlResultSuite extends SparkFunSuite {
     assert(sourceTableRefs("BEGIN SELECT * FROM t WHERE a = ?; END") === Set(Seq("t")))
   }
 
+  test("BEGIN END lists nested statements and conditions with code-point spans") {
+    val emoji = new String(Character.toChars(0x1F600))
+    val sql = s"SELECT 0; BEGIN SELECT '$emoji' AS e FROM t1; " +
+      "IF x > 1 THEN DELETE FROM t2; END IF; FOR r AS SELECT 1 AS c DO SELECT c; END FOR; END"
+    val script = objs(sql)(1)
+    val nested = script \ "statements" match {
+      case JArray(values) => values
+      case other => fail(s"expected statements, got: $other")
+    }
+    val texts = nested.map { n =>
+      (n \ "start", n \ "length") match {
+        case (JInt(start), JInt(length)) => sliceByCodePoints(sql, start.toInt, length.toInt)
+        case other => fail(s"unexpected span: $other")
+      }
+    }
+    assert(texts === Seq(
+      s"SELECT '$emoji' AS e FROM t1", "x > 1", "DELETE FROM t2", "SELECT 1 AS c", "SELECT c"))
+    assert(nested.map(_ \ "statement_identifier") === Seq(
+      JString("SELECT"), JString("SELECT"), JString("DELETE WHERE"), JString("SELECT"),
+      JString("SELECT")))
+    assert(nested(2) \ "target_table_references" === JArray(List(JArray(List(JString("t2"))))))
+    assert(script \ "analyze_success" === JNothing)
+  }
+
   test("syntax error returns STANDARD error JSON without throwing") {
     val j = obj("SELEC FROM t")
     assert(j \ "parse_success" === JBool(false))
     assert(j \ "error" \ "errorClass" === JString("PARSE_SYNTAX_ERROR"))
+  }
+
+  test("PARSE temp-view DDL keeps the syntax name") {
+    assert(targetTableRefs("CREATE TEMP VIEW v AS SELECT 1") === Set(Seq("v")))
+    assert(targetTableRefs("CREATE GLOBAL TEMP VIEW v AS SELECT 1") === Set(Seq("v")))
+    assert(targetTableRefs("CREATE TEMPORARY VIEW v USING parquet") === Set(Seq("v")))
+  }
+
+  test("ANALYZE without a session fails with PARSE_SQL_ANALYZE_REQUIRES_SESSION") {
+    val e = intercept[SparkThrowable] {
+      ParseSqlResult.fromSql("SELECT 1", ParseSqlMode.Analyze)
+    }
+    assert(e.getCondition === "PARSE_SQL_ANALYZE_REQUIRES_SESSION")
   }
 
   test("error queryContext indexes are Unicode code points") {
@@ -278,7 +334,8 @@ class ParseSqlResultSuite extends SparkFunSuite {
     val JInt(literalStart) = literalCtx \ "startIndex"
     val JInt(literalStop) = literalCtx \ "stopIndex"
     assert(literalCtx \ "fragment" === JString("DATE 'bad'"))
-    assert(literalStart.toInt === literalSql.codePointCount(0, literalSql.indexOf("DATE")) + 1)
+    assert(literalStart.toInt ===
+      literalSql.codePointCount(0, literalSql.indexOf("DATE")) + 1)
     assert(literalStop.toInt === literalSql.codePointCount(0, literalSql.length))
 
     val failedAfterEmoji = s"SELECT '$emoji'; SELECT '$emoji' FRUM t"
@@ -290,7 +347,8 @@ class ParseSqlResultSuite extends SparkFunSuite {
     assert(sliceByCodePoints(failedAfterEmoji, failedStart.toInt, failedLength.toInt) ===
       s"SELECT '$emoji' FRUM t")
 
-    val scriptSql = s"BEGIN SELECT '$emoji'; lbl_begin: BEGIN SELECT 1; END lbl_end; END"
+    val scriptSql =
+      s"BEGIN SELECT '$emoji'; lbl_begin: BEGIN SELECT 1; END lbl_end; END"
     val script = obj(scriptSql)
     assert(script \ "error" \ "errorClass" === JString("LABELS_MISMATCH"))
     val scriptCtx = (script \ "error" \ "queryContext")(0)

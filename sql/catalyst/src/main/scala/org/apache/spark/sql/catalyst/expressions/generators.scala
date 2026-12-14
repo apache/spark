@@ -22,13 +22,14 @@ import scala.jdk.CollectionConverters.CollectionHasAsScala
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
-import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, GeneratorBuilder, TypeCheckResult}
+import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, GeneratorBuilder, MultiAlias}
+import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, InputParameter}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{GENERATOR, TreePattern}
+import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, GapFillMethod, InputParameter}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{GAP_FILL_ROWS, GENERATOR, TreePattern}
 import org.apache.spark.sql.catalyst.util.{ArrayData, CollationFactory, MapData}
 import org.apache.spark.sql.catalyst.util.SQLKeywordUtils._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -76,6 +77,16 @@ trait Generator extends Expression {
   def terminate(): IterableOnce[InternalRow] = Nil
 
   /**
+   * Whether [[terminate]] may produce rows, i.e. rows emitted after the last input row with no
+   * input row to pair them with. Only generators that override [[terminate]] to return rows (a
+   * Hive UDTF forwarding rows from `close()` is the only built-in case) should set this. It lets a
+   * rule that would otherwise pair every generated row with an input row (for example by widening
+   * [[org.apache.spark.sql.execution.GenerateExec]]'s `requiredChildOutput`) leave such a generator
+   * alone, so its terminate rows are not routed onto a branch that reads a missing input row.
+   */
+  def mayProduceRowsOnTerminate: Boolean = false
+
+  /**
    * Check if this generator supports code generation.
    */
   def supportCodegen: Boolean = !isInstanceOf[CodegenFallback]
@@ -105,11 +116,10 @@ case class UserDefinedGenerator(
     children: Seq[Expression])
   extends Generator with CodegenFallback {
 
-  @transient private[this] var inputRow: InterpretedProjection = _
   @transient private[this] var convertToScala: (InternalRow) => Row = _
+  @transient private lazy val inputExpressions = children.toArray
 
   private def initializeConverters(): Unit = {
-    inputRow = new InterpretedProjection(children)
     convertToScala = {
       val inputSchema = StructType(children.map { e =>
         StructField(e.simpleString(SQLConf.get.maxToStringFields), e.dataType, nullable = true)
@@ -119,11 +129,22 @@ case class UserDefinedGenerator(
   }
 
   override def eval(input: InternalRow): IterableOnce[InternalRow] = {
-    if (inputRow == null) {
+    if (convertToScala == null) {
       initializeConverters()
     }
+    // GenerateExec initializes these children for the partition. A projection would fresh-copy
+    // stateful expressions without initializing the copies. Fill the final array directly to
+    // avoid creating an intermediate collection for each row.
+    val expressions = inputExpressions
+    val outputArray = new Array[Any](expressions.length)
+    var i = 0
+    while (i < expressions.length) {
+      outputArray(i) = expressions(i).eval(input)
+      i += 1
+    }
+    val inputRow = new GenericInternalRow(outputArray)
     // Convert the objects into Scala Type before calling function, we need schema to support UDT
-    function(convertToScala(inputRow(input)))
+    function(convertToScala(inputRow))
   }
 
   override def toString: String = s"UserDefinedGenerator(${children.mkString(",")})"
@@ -319,6 +340,90 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
 }
 
 /**
+ * The generator of the GAP FILL relation operator. For each input row it makes that row and the
+ * rows that GAP FILL adds next to it, from the row alone: its time and values, and `neighbors`,
+ * the struct that [[GapFillNeighbors]] computes for the row over its series. Its Generate keeps
+ * only the partition columns of its input, so they pass through to every row it makes.
+ *
+ * Its children are, in this order, `neighbors`, the time column, the value columns (the input
+ * columns other than the partition and time columns), the clause values from `binWidth` to
+ * `maxGap`, and the CONSTANT values of `fillMethods`, which has one method per value column. When
+ * the input sets the time or a value column to a constant, FoldablePropagation can replace that
+ * column here with the constant, so these children are not always attributes. Each row it makes
+ * has the time column, the value columns, and then BIN_START and IS_GENERATED when they are asked
+ * for. The clause values and the CONSTANT values are literals once the Finish Analysis batch of
+ * the optimizer has run. `alignTo`, `rangeStart` and `rangeEnd` have the type of the time column.
+ * `timeZoneId` is the session time zone for a TIMESTAMP time column, so that bins of a day or more
+ * get the same grid as TIME_BUCKET.
+ */
+case class GapFillRows(
+    neighbors: Expression,
+    timeColumn: Expression,
+    valueColumns: Seq[Expression],
+    fillMethods: Seq[GapFillMethod],
+    binWidth: Expression,
+    alignTo: Expression,
+    rangeStart: Option[Expression],
+    rangeEnd: Option[Expression],
+    maxGap: Option[Expression],
+    outputBinStart: Boolean,
+    outputIsGenerated: Boolean,
+    timeZoneId: Option[String]) extends Generator {
+
+  protected override val nodePatterns: Seq[TreePattern] = Seq(GENERATOR, GAP_FILL_ROWS)
+
+  override def children: Seq[Expression] =
+    neighbors +: ((timeColumn +: valueColumns) ++
+      (binWidth +: alignTo +: (rangeStart ++ rangeEnd ++ maxGap).toSeq) ++
+      fillMethods.collect { case GapFillMethod.Constant(value) => value })
+
+  override def elementSchema: StructType = {
+    // A CONSTANT column has the type of its value, which can allow a NULL inside an ARRAY, MAP
+    // or STRUCT where the input column allows none.
+    val types = timeColumn.dataType +: valueColumns.zip(fillMethods).map {
+      case (_, GapFillMethod.Constant(value)) => value.dataType
+      case (column, _) => column.dataType
+    }
+    val columns = types.zipWithIndex.map {
+      case (dataType, index) => StructField(s"col$index", dataType)
+    }
+    StructType(columns ++
+      Option.when(outputBinStart)(StructField("bin_start", timeColumn.dataType)) ++
+      Option.when(outputIsGenerated)(StructField("is_generated", BooleanType, nullable = false)))
+  }
+
+  final override def eval(input: InternalRow = null): IterableOnce[InternalRow] =
+    throw QueryExecutionErrors.cannotEvaluateExpressionError(this)
+
+  final override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    throw QueryExecutionErrors.cannotGenerateCodeForExpressionError(this)
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[Expression]): GapFillRows = {
+    val (newColumns, newValues) = newChildren.tail.splitAt(valueColumns.length + 1)
+    val values = newValues.iterator
+    val newBinWidth = values.next()
+    val newAlignTo = values.next()
+    val newRangeStart = rangeStart.map(_ => values.next())
+    val newRangeEnd = rangeEnd.map(_ => values.next())
+    val newMaxGap = maxGap.map(_ => values.next())
+    copy(
+      neighbors = newChildren.head,
+      timeColumn = newColumns.head,
+      valueColumns = newColumns.tail,
+      binWidth = newBinWidth,
+      alignTo = newAlignTo,
+      rangeStart = newRangeStart,
+      rangeEnd = newRangeEnd,
+      maxGap = newMaxGap,
+      fillMethods = fillMethods.map {
+        case GapFillMethod.Constant(_) => GapFillMethod.Constant(values.next())
+        case method => method
+      })
+  }
+}
+
+/**
  * Wrapper around another generator to specify outer behavior. This is used to implement functions
  * such as explode_outer. This expression gets replaced during analysis.
  */
@@ -335,6 +440,29 @@ case class GeneratorOuter(child: Generator) extends UnaryExpression with Generat
 
   override protected def withNewChildInternal(newChild: Expression): GeneratorOuter =
     copy(child = newChild.asInstanceOf[Generator])
+}
+
+/**
+ * Extracts the parts of a generator item, as ExtractGenerator plans it: a [[Generator]], optionally
+ * wrapped in [[GeneratorOuter]], and then optionally in a [[MultiAlias]] that names its output
+ * columns. Returns the generator inside any GeneratorOuter, the MultiAlias names (None without a
+ * MultiAlias), and whether the generator is outer. Neither wrapper reports itself resolved, so
+ * callers test the returned generator instead.
+ */
+object GeneratorItem {
+  def unapply(e: Expression): Option[(Generator, Option[Seq[String]], Boolean)] = e match {
+    case MultiAlias(child, names) => unwrapOuter(child).map { case (g, outer) =>
+      (g, Some(names), outer)
+    }
+    case _ => unwrapOuter(e).map { case (g, outer) => (g, None, outer) }
+  }
+
+  // GeneratorOuter is itself a Generator, so it must be matched first.
+  private def unwrapOuter(e: Expression): Option[(Generator, Boolean)] = e match {
+    case GeneratorOuter(g) => Some((g, true))
+    case g: Generator => Some((g, false))
+    case _ => None
+  }
 }
 
 /**
@@ -742,16 +870,13 @@ object InlineOuterGeneratorBuilder extends InlineGeneratorBuilderBase {
  *   20   NULL   2
  * }}}
  *
- * This generator uses interpreted evaluation ([[CodegenFallback]]); `GenerateExec` therefore
- * disables whole-stage codegen for the enclosing `Generate`. The per-array/per-ordinality zip with
- * NULL padding does not map onto the existing [[CollectionGenerator]] codegen path (which emits a
- * single `ArrayData`/`MapData`), and its interpreted `eval` is already lazy (one row built per
- * pull). Interpreted generation is the same choice made by other non-`CollectionGenerator`
- * generators such as [[ReplicateRows]]. A dedicated codegen path (analogous to `arrays_zip`) is
- * possible future work if UNNEST becomes hot in whole-stage-codegen pipelines.
+ * Under whole-stage codegen, `GenerateExec` generates the loop over the arrays itself (see
+ * `GenerateExec.codeGenUnnest`): the per-array zip with NULL padding and the ordinality do not
+ * map onto the [[CollectionGenerator]] code path, which reads a single `ArrayData`/`MapData`.
+ * Both that loop and [[eval]], the interpreted path, build the rows lazily.
  */
 case class Unnest(children: Seq[Expression], withOrdinality: Boolean)
-  extends Generator with CodegenFallback {
+  extends Generator {
 
   private lazy val arrayElementTypes: Seq[ArrayType] =
     children.map(_.dataType.asInstanceOf[ArrayType])
@@ -805,9 +930,10 @@ case class Unnest(children: Seq[Expression], withOrdinality: Boolean)
     val numArrays = arrays.length
     val numFields = if (withOrdinality) numArrays + 1 else numArrays
     // Build each output row lazily so that neither a single wide array nor a correlated LATERAL
-    // UNNEST over many input rows materializes the whole expansion up front; GenerateExec pulls
-    // rows one at a time. The iterator is single-pass but only ever traversed once per input row
-    // (GenerateExec's `outer` emptiness check uses `hasNext`, which does not build a row).
+    // UNNEST over many input rows materializes the whole expansion up front; the interpreted
+    // GenerateExec pulls rows one at a time (whole-stage codegen does not call this). The iterator
+    // is single-pass but only ever traversed once per input row (GenerateExec's `outer` emptiness
+    // check uses `hasNext`, which does not build a row).
     (0 until numRows).iterator.map { row =>
       val fields = new Array[Any](numFields)
       var col = 0
@@ -829,6 +955,11 @@ case class Unnest(children: Seq[Expression], withOrdinality: Boolean)
       new GenericInternalRow(fields)
     }
   }
+
+  // `GenerateExec` generates the code of UNNEST itself and does not call this; UNNEST can only
+  // appear as the generator of a `Generate`.
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    throw QueryExecutionErrors.cannotGenerateCodeForExpressionError(this)
 
   override def prettyName: String = "unnest"
 

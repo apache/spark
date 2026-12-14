@@ -21,7 +21,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
-import org.apache.spark.sql.execution.exchange.{PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 
 /**
@@ -34,6 +34,14 @@ import org.apache.spark.sql.execution.joins.ShuffledJoin
  * rewrite: a mixed plan can lose its materialized outputs between actions, and the pipelined
  * group cannot recover those outputs. Reused exchanges and unsupported consumers also retain
  * regular execution. The shared environment gate excludes streaming, RDD and cache boundaries.
+ *
+ * The rule never crosses a guaranteed CTE reuse boundary: a `LOCAL_SHUFFLE_FOR_CTE` shuffle is the
+ * root stage of an inner adaptive plan that every reference of the CTE reads. The regular-prefix
+ * check treats a CTE reference as a regular prefix, because its shuffle is materialized by the
+ * inner plan, which the check cannot see through. So every plan that reads a CTE reference is
+ * left regular as a whole, and no exchange that reads one is pipelined. The check covers both
+ * forms of a reference: the [[CTEReuseExchange]] leaf of the initial adaptive plan and of every
+ * replan before its stage is created, and the [[CTEReuseQueryStageExec]] that replaces it.
  */
 object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
 
@@ -50,9 +58,15 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
    * The plan-shape core of the rule, factored out of [[apply]]'s environment guards (opt-in flag,
    * local mode, channel manager) so it can be unit-tested on a hand-built plan directly. Collects
    * the eligible exchanges and returns the plan with each flipped to `pipelined = true`.
+   *
+   * The pipelined field participates in canonicalization, so already-flipped exchanges do not
+   * pair with unflipped twins in the duplicate scan. Reuse normally collapses twins before this
+   * rule runs; if a shared pipelined producer escapes the scan, the scheduler's fan-out check
+   * rejects it rather than producing wrong results.
    */
   private[adaptive] def flipEligibleExchanges(plan: SparkPlan): SparkPlan = {
-    val shared = if (conf.exchangeReuseEnabled) duplicatedShuffleForms(plan) else Set.empty[Any]
+    val shared =
+      if (conf.exchangeReuseEnabled) AQEUtils.duplicatedShuffleForms(plan) else Set.empty[SparkPlan]
     // Collect the exchanges to flip BY IDENTITY (SparkPlan.id, unique per instance), not by the
     // node itself: TreeNode overrides hashCode but not equals, so a HashSet[ShuffleExchangeExec]
     // matches structurally, and the transformDown below would then flip EVERY exchange
@@ -72,6 +86,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     def hasRegularPrefix(p: SparkPlan): Boolean = p match {
       case s: ShuffleExchangeExec =>
         (!s.pipelined && !toFlip.contains(s.id)) || hasRegularPrefix(s.child)
+      case _: CTEReuseQueryStageExec | _: CTEReuseExchange => true
       case q: QueryStageExec => hasRegularPrefix(q.plan)
       case r: ReusedExchangeExec => hasRegularPrefix(r.child)
       case other => other.children.exists(hasRegularPrefix)
@@ -91,8 +106,9 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     }
   }
 
-  private def isCandidate(s: ShuffleExchangeExec, shared: Set[Any]): Boolean =
-    !s.pipelined && !shared.contains(s.canonicalized)
+  private def isCandidate(s: ShuffleExchangeExec, shared: Set[SparkPlan]): Boolean =
+    !s.pipelined && !s.isCreatedForSubplanReuse &&
+      (shared.isEmpty || !shared.contains(s.canonicalized))
 
   /**
    * Top-down walk collecting exchanges to flip. `blocked` is true once the path from the
@@ -101,7 +117,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
   private def collectCandidates(
       plan: SparkPlan,
       blocked: Boolean,
-      shared: Set[Any],
+      shared: Set[SparkPlan],
       out: mutable.HashSet[Int]): Unit = plan match {
     case s: ShuffleExchangeExec =>
       val flipped = !blocked && isCandidate(s, shared)
@@ -147,7 +163,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
    */
   private def immediateShuffleInput(
       plan: SparkPlan,
-      shared: Set[Any]): Option[ShuffleExchangeExec] = plan match {
+      shared: Set[SparkPlan]): Option[ShuffleExchangeExec] = plan match {
     case s: ShuffleExchangeExec => Some(s).filter(isCandidate(_, shared))
     case _: QueryStageExec => None
     case p if isStatsSensitive(p) => None
@@ -163,43 +179,4 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     case _ => false
   }
 
-  /**
-   * Canonicalized forms of shuffle exchanges occurring more than once across the plan,
-   * materialized stages, and subquery plans -- flipping one of these loses stage reuse.
-   *
-   * Note: `ShuffleExchangeExec.pipelined` is a plain case-class field with no doCanonicalize
-   * override, so it PARTICIPATES in the canonical form. An already-flipped (pipelined = true)
-   * exchange and a structurally identical unflipped twin therefore canonicalize DIFFERENTLY and
-   * would not be paired here. The counts are taken over the CURRENT plan on each replanning
-   * round (and this rule does re-run in later rounds on a plan that may already contain an
-   * earlier round's flip -- it is NOT a before-any-flip pass). That is still safe: a flipped and
-   * an unflipped structural twin cannot coexist as a real duplicate, because reuse collapses
-   * twins (ReuseExchangeAndSubquery / ShuffleQueryStageExec) before this rule runs, and if one
-   * somehow slipped through, the DAGScheduler's fan-out check rejects a multi-consumer pipelined
-   * producer rather than producing wrong results. So missing such a pair here is fail-safe.
-   */
-  private def duplicatedShuffleForms(plan: SparkPlan): Set[Any] = {
-    val counts = mutable.HashMap.empty[Any, Int]
-    def inc(s: ShuffleExchangeExec): Unit = {
-      val c = s.canonicalized
-      counts.update(c, counts.getOrElse(c, 0) + 1)
-    }
-    def visit(p: SparkPlan): Unit = p.foreach {
-      case s: ShuffleExchangeExec => inc(s)
-      case q: ShuffleQueryStageExec =>
-        q.plan match {
-          case s: ShuffleExchangeExec => inc(s)
-          case r: ReusedExchangeExec =>
-            r.child match {
-              case s: ShuffleExchangeExec => inc(s)
-              case _ =>
-            }
-          case _ =>
-        }
-      case _ =>
-    }
-    visit(plan)
-    plan.subqueriesAll.foreach(visit)
-    counts.filter(_._2 > 1).keys.toSet
-  }
 }
