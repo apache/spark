@@ -47,9 +47,11 @@ import org.scalatest.time.SpanSugar._
 import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.{SparkConf, SparkException, SparkFunSuite, TaskContext}
+import org.apache.spark.executor.Executor
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Tests.IS_TESTING
 import org.apache.spark.launcher.SparkLauncher
+import org.apache.spark.memory.SparkOutOfMemoryError
 import org.apache.spark.network.util.ByteUnit
 import org.apache.spark.scheduler.SparkListener
 import org.apache.spark.util.collection.Utils.createArray
@@ -1491,7 +1493,7 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     }
     assert(thrown eq cleanup)
     assert(thrown.getSuppressed.toSeq === Seq(original))
-    assert(org.apache.spark.executor.Executor.isFatalError(thrown, 1))
+    assert(Executor.isFatalError(thrown, 1))
 
     val fatalOriginal = new OutOfMemoryError("block failed")
     val secondFatal = new OutOfMemoryError("cleanup failed")
@@ -1501,8 +1503,8 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     assert(thrownOriginal eq fatalOriginal)
     assert(thrownOriginal.getSuppressed.toSeq === Seq(secondFatal))
 
-    def taskMemoryError(): org.apache.spark.memory.SparkOutOfMemoryError = {
-      new org.apache.spark.memory.SparkOutOfMemoryError(
+    def taskMemoryError(): SparkOutOfMemoryError = {
+      new SparkOutOfMemoryError(
         "_LEGACY_ERROR_USER_RAISED_EXCEPTION", java.util.Collections.singletonMap(
           "errorMessage", "task memory exhausted"))
     }
@@ -1529,7 +1531,7 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     }
     assert(thrownWrapped eq wrappedFatal)
     assert(thrownWrapped.getSuppressed.toSeq === Seq(blockFailure))
-    assert(org.apache.spark.executor.Executor.isFatalError(thrownWrapped, 5))
+    assert(Executor.isFatalError(thrownWrapped, 5))
   }
 
   test("tryWithSafeFailureCallback preserves the original error if logging fails") {

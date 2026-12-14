@@ -66,6 +66,7 @@ import org.slf4j.Logger
 
 import org.apache.spark.{SPARK_VERSION, _}
 import org.apache.spark.deploy.SparkHadoopUtil
+import org.apache.spark.executor.Executor
 import org.apache.spark.executor.Executor.TASK_THREAD_NAME_PREFIX
 import org.apache.spark.internal.{Logging, MessageWithContext}
 import org.apache.spark.internal.LogKeys
@@ -1363,11 +1364,12 @@ private[spark] object Utils
           failureCallback
         } catch {
           case callbackError: Throwable if callbackError ne t =>
-            // Match the executor's cause-chain check, including SparkOutOfMemoryError handling.
+            // Use the executor's fatal error check, but always check the direct error even when
+            // the configured depth is zero, so a fatal cleanup error can take precedence.
             val fatalDepth = Option(SparkEnv.get)
               .map(_.conf.get(KILL_ON_FATAL_ERROR_DEPTH)).getOrElse(5).max(1)
-            if (org.apache.spark.executor.Executor.isFatalError(callbackError, fatalDepth) &&
-                !org.apache.spark.executor.Executor.isFatalError(t, fatalDepth)) {
+            if (Executor.isFatalError(callbackError, fatalDepth) &&
+                !Executor.isFatalError(t, fatalDepth)) {
               callbackError.addSuppressed(t)
               throw callbackError
             }

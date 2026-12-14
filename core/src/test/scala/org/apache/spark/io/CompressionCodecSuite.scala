@@ -145,8 +145,65 @@ class CompressionCodecSuite extends SparkFunSuite {
     assert(sinkCloseCalls === 1)
   }
 
-  test("SPARK-62048: parallel lzf output stream does not close the codec again") {
-    val failure = new IllegalStateException("close failed")
+  test("SPARK-62048: parallel lzf output stream is not used again after a fatal error") {
+    val failure = new OutOfMemoryError("fatal write failure")
+    var codecCloseCalls = 0
+    // Stand in for PLZFOutputStream failing after submitting a buffer.
+    val inner = new OutputStream {
+      override def write(b: Int): Unit = throw failure
+      override def close(): Unit = codecCloseCalls += 1
+    }
+    var sinkCloseCalls = 0
+    val sink = new ByteArrayOutputStream() {
+      override def close(): Unit = sinkCloseCalls += 1
+    }
+    val out = new FailureGuardedLZFOutputStream(inner, sink)
+    assert(intercept[OutOfMemoryError](out.write(1)) eq failure)
+    intercept[IOException](out.write(1))
+    out.close()
+    out.close()
+    assert(codecCloseCalls === 0)
+    assert(sinkCloseCalls === 1)
+  }
+
+  test("SPARK-62048: parallel lzf closes the codec after a non-interrupt failure") {
+    val failures = Seq(
+      new IOException("sink failed"),
+      new RuntimeException(new IllegalStateException("not an interruption")),
+      new IllegalStateException(new InterruptedException("not the buffer-pool exception")))
+    failures.foreach { failure =>
+      var closeCalls = 0
+      // Stand in for PLZFOutputStream reporting a failure without losing its current buffer.
+      val inner = new OutputStream {
+        override def write(b: Int): Unit = throw failure
+        override def close(): Unit = closeCalls += 1
+      }
+      val out = new FailureGuardedLZFOutputStream(inner, new ByteArrayOutputStream())
+      assert(intercept[Exception](out.write(1)) eq failure)
+      out.close()
+      assert(closeCalls === 1)
+    }
+  }
+
+  test("SPARK-62048: parallel lzf can retry a non-interrupt close failure") {
+    val failure = new IOException("sink failed")
+    var closeCalls = 0
+    // A codec can report a write failure before close has shut down its executors.
+    val inner = new OutputStream {
+      override def write(b: Int): Unit = {}
+      override def close(): Unit = {
+        closeCalls += 1
+        if (closeCalls == 1) throw failure
+      }
+    }
+    val out = new FailureGuardedLZFOutputStream(inner, new ByteArrayOutputStream())
+    assert(intercept[IOException](out.close()) eq failure)
+    out.close()
+    assert(closeCalls === 2)
+  }
+
+  test("SPARK-62048: parallel lzf output stream does not retry an interrupted close") {
+    val failure = new RuntimeException(new InterruptedException("close interrupted"))
     var closeCalls = 0
     val inner = new OutputStream {
       override def write(b: Int): Unit = {}
@@ -161,7 +218,7 @@ class CompressionCodecSuite extends SparkFunSuite {
     }
     val out = new FailureGuardedLZFOutputStream(inner, sink)
     out.write(1)
-    assert(intercept[IllegalStateException](out.close()) eq failure)
+    assert(intercept[RuntimeException](out.close()) eq failure)
     out.close()
     out.close()
     assert(closeCalls === 1)

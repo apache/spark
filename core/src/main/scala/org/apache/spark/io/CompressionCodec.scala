@@ -20,6 +20,8 @@ package org.apache.spark.io
 import java.io._
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import com.github.luben.zstd.{NoPool, RecyclingBufferPool, ZstdInputStreamNoFinalizer, ZstdOutputStreamNoFinalizer}
 import com.ning.compress.lzf.{LZFInputStream, LZFOutputStream}
 import com.ning.compress.lzf.parallel.PLZFOutputStream
@@ -185,11 +187,12 @@ class LZFCompressionCodec(conf: SparkConf) extends CompressionCodec {
 }
 
 /**
- * Stops using a parallel LZF stream once one of its operations has failed. If a write is
- * interrupted while waiting for a free buffer, compress-lzf 1.2.1 keeps the buffer it has already
- * submitted as its current buffer, so a later flush() or close() submits it again and can block
- * forever. After a failure, write() and flush() throw, and close() closes only `sink`, the stream
- * that `out` writes to, leaving the failed codec to the garbage collector.
+ * Stops using a parallel LZF stream if a buffer-pool operation is interrupted or a fatal error
+ * occurs. If a write is interrupted while waiting for a free buffer, compress-lzf 1.2.1 keeps the
+ * buffer it has already submitted as its current buffer, so a later write() or close() can submit
+ * it again and block forever. After such a failure, write() and flush() throw, and close() closes
+ * only `sink`, the stream that `out` writes to, leaving the failed codec to the garbage collector.
+ * Other failures still allow close() to release the codec's resources.
  */
 private[io] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputStream)
   extends OutputStream {
@@ -201,7 +204,8 @@ private[io] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputS
       throw new IOException("Cannot use the parallel LZF output stream after a failure")
     }
     try f catch {
-      case t: Throwable =>
+      case t: Throwable if !NonFatal(t) || (t.getClass == classOf[RuntimeException] &&
+          t.getCause.isInstanceOf[InterruptedException]) =>
         failed = true
         throw t
     }
