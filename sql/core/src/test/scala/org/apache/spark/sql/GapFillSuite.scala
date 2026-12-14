@@ -1644,6 +1644,13 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         Row(Date.valueOf("2026-01-03"), 1, Date.valueOf("2026-01-02"), false),
         Row(Date.valueOf("2026-01-09"), 1, Date.valueOf("2026-01-09"), true),
         Row(Date.valueOf("2026-01-10"), 2, Date.valueOf("2026-01-09"), false)))
+      // A row before the ALIGN TO date is in the bin that starts a whole number of bins before
+      // that date, so the row of 2026-01-03 is in the bin of 2025-12-30.
+      checkAnswer(query("INTERVAL 7 DAYS ALIGN TO DATE '2026-01-06'"), Seq(
+        Row(Date.valueOf("2025-12-30"), null, Date.valueOf("2025-12-30"), true),
+        Row(Date.valueOf("2026-01-03"), 1, Date.valueOf("2025-12-30"), false),
+        Row(Date.valueOf("2026-01-06"), 1, Date.valueOf("2026-01-06"), true),
+        Row(Date.valueOf("2026-01-10"), 2, Date.valueOf("2026-01-06"), false)))
       // A whole number of days by value is a day bin, also when it is written in hours. The
       // clocks move forward on 2026-03-08 in the session time zone.
       checkAnswer(
@@ -1870,13 +1877,22 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         assert(wholeStage == interpreted, query)
       }
       // A LIMIT in the stage stops the rows of a gap with the most bins that one row can add.
+      // The GAP FILL Generate outputs only the 5 rows that the LIMIT takes: the generated loop
+      // checks the LIMIT before each row, and without whole-stage code generation the LIMIT reads
+      // the rows of the generator one at a time.
       codegenModes.foreach { mode =>
         withSQLConf(mode: _*) {
-          checkAnswer(sql("SELECT count(*), count_if(is_generated) FROM (SELECT * FROM VALUES " +
+          val df = sql("SELECT count(*), count_if(is_generated) FROM (SELECT * FROM VALUES " +
             "(TIMESTAMP_NTZ '1970-01-01 00:00:00'), " +
             "(TIMESTAMP_NTZ '1970-01-01 00:00:00' + INTERVAL '2147.483633' SECOND) " +
             "AS t(ts) GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 MICROSECOND IS_GENERATED) " +
-            "LIMIT 5)"), Row(5, 4))
+            "LIMIT 5)")
+          checkAnswer(df, Row(5, 4))
+          val generatedRows = df.queryExecution.executedPlan.collectFirst {
+            case generate: GenerateExec if generate.generator.isInstanceOf[GapFillRows] =>
+              generate.metrics("numOutputRows").value
+          }.get
+          assert(generatedRows == 5, mode)
         }
       }
       overflows.foreach { query =>
@@ -1947,8 +1963,9 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       Row("b", ntz("2026-01-01 00:30:00"), null, true),
       Row("b", ntz("2026-01-01 00:35:00"), 3, false),
       Row("b", ntz("2026-01-01 00:45:00"), 3, true))
-    // One partition and no shuffle, so the rows come in the order of the window, also between
-    // the two series.
+    // With one shuffle partition, the shuffle below the Window puts both series in one partition,
+    // sorted by the partition column and the time, and no exchange above the Window changes the
+    // order. So the rows come in the order of the window, also between the two series.
     withSQLConf(
         SQLConf.GAP_FILL_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
