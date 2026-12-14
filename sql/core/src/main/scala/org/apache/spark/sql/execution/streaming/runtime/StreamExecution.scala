@@ -852,9 +852,7 @@ object StreamExecution {
     classOf[ClosedByInterruptException].getName)
   val PROXY_ERROR = (
     "py4j.protocol.Py4JJavaError: An error occurred while calling" +
-      // Matches what `(.|\r\n|\r|\n)*` matches: any char but the line terminators U+0085,
-      // U+2028 and U+2029. The regex engine repeats a char class in a loop, but recurses once
-      // per repetition of a group with alternation, which overflows the stack on a long message.
+      // Unlike `(.|\r\n|\r|\n)*`, this class doesn't recurse per character, so it can't overflow.
       s"([^\\u0085\\u2028\\u2029]*)(${IO_EXCEPTION_NAMES.mkString("|")})").r
 
   def queryFailureCause(e: Throwable): Throwable = e match {
