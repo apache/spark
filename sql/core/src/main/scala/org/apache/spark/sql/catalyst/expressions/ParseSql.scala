@@ -187,7 +187,9 @@ import org.apache.spark.unsafe.types.UTF8String
     in a `DECLARE CURSOR` query. `ANALYZE` resolves the query at each `OPEN`, against the
     objects then in scope. Its markers bind to the `USING` arguments, not to the enclosing
     script. Literal arguments supply values; other supported arguments supply only their
-    types. A successful analysis does not mean `OPEN` will succeed: under ANSI mode,
+    types. `ANALYZE` preserves the declared ARRAY, MAP, or STRUCT type of a NULL argument;
+    by default, `OPEN` substitutes a bare NULL of type `void` for that argument.
+    A successful analysis does not mean `OPEN` will succeed: under ANSI mode,
     `OPEN c USING 1 DIV 0` can pass analysis and fail at execution with `DIVIDE_BY_ZERO`.
     Arguments still undergo ordinary SQL type checks, which can load and initialize classes.
     `OPEN` reports the resolved query's columns and references. A `CURSOR` error location
