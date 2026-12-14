@@ -693,15 +693,7 @@ class ResolverGuard(
       unresolvedPredicate.children.collectFirst { case CheckExpression(reason) => reason }
   }
 
-  // Only the fixed-point analyzer refreshes the CHAR read policy of a captured Dataset column.
-  private def checkAttributeReference(attributeReference: AttributeReference) = {
-    if (attributeReference.containsTag(AttributeReferenceTreeBits.capturedChar) &&
-        conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)) {
-      Some("Dataset column with a CHAR or VARCHAR read policy")
-    } else {
-      None
-    }
-  }
+  private def checkAttributeReference(attributeReference: AttributeReference) = None
 
   private def checkCreateNamedStruct(createNamedStruct: CreateNamedStruct) = {
     createNamedStruct.children.collectFirst { case CheckExpression(reason) => reason }

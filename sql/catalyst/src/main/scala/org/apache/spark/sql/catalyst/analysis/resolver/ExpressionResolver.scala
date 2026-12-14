@@ -1285,8 +1285,15 @@ class ExpressionResolver(
     val resultAttributeWithNullability = if (existingAttributeWithId.isEmpty) {
       resultAttribute
     } else {
-      val nullability = existingAttributeWithId.get.nullable || resultAttribute.nullable
-      resultAttribute.withNullability(nullability)
+      // A Dataset Column can retain a union child's ExprId but not the union's CHAR read policy.
+      val boundAttribute = if (!inOuterReferenceSubtree &&
+          attributeReference.containsTag(AttributeReferenceTreeBits.capturedChar)) {
+        CharVarcharUtils.StreamingCharPadding.bind(resultAttribute, existingAttributeWithId.get)
+      } else {
+        resultAttribute
+      }
+      val nullability = existingAttributeWithId.get.nullable || boundAttribute.nullable
+      boundAttribute.withNullability(nullability)
     }
 
     tryAddReferencedAttribute(resultAttributeWithNullability)
