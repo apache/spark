@@ -1961,10 +1961,13 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     val lambdaCases = Seq("JSON_ARRAY(x NULL ON NULL)", "JSON_ARRAY(JSON_ARRAY(x))",
       "JSON_OBJECT('d' VALUE JSON_OBJECT('e' VALUE x))")
       .map(ctor => (lambda.format(ctor), lambda.format("CAST(x AS STRING)")))
-    (cases ++ lambdaCases)
-      .foreach { case (query, baseline) =>
-        assert(iterations(query) <= iterations(baseline), s"for $query")
-      }
+    // Counts invocations of the fixed-point analyzer's rules; pin to the fixed-point analyzer.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      (cases ++ lambdaCases)
+        .foreach { case (query, baseline) =>
+          assert(iterations(query) <= iterations(baseline), s"for $query")
+        }
+    }
   }
 
 }
