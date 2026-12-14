@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{EstimationUt
 import org.apache.spark.sql.catalyst.streaming.{StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DATA_SOURCE_V2_RELATION, DATA_SOURCE_V2_SCAN_RELATION, LOOKUP_ONLY_RELATION, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.{fromAttributes, toAttributes}
-import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, truncatedString, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, truncatedString, CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, FunctionCatalog, Identifier, SupportsMetadataColumns, Table, TableCapability, TableCatalog, V2TableUtil}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.CatalogHelper
 import org.apache.spark.sql.connector.catalog.constraints.{Constraint, PrimaryKey}
@@ -120,14 +120,15 @@ case class DataSourceV2Relation(
     catalog: Option[CatalogPlugin],
     identifier: Option[Identifier],
     options: CaseInsensitiveStringMap,
-    timeTravelSpec: Option[TimeTravelSpec] = None)
+    timeTravelSpec: Option[TimeTravelSpec] = None,
+    charVarcharReadMode: Option[CharVarcharReadMode] = CharVarcharReadMode.fromConf(SQLConf.get))
   extends DataSourceV2RelationBase(table, output, catalog, identifier, options, timeTravelSpec)
   with ExposesMetadataColumns {
 
   import DataSourceV2Implicits._
 
   override protected[sql] lazy val knownDistinctKeys: Set[ExpressionSet] =
-    DataSourceV2Relation.trustedPrimaryKeys(table, output)
+    DataSourceV2Relation.trustedPrimaryKeys(table, output, charVarcharReadMode)
 
   override def newInstance(): DataSourceV2Relation = {
     copy(output = output.map(_.newInstance()))
@@ -300,10 +301,10 @@ case class DataSourceV2ScanRelation(
     if (propagatesTableDistinctKeys) {
       val outputDataTypes = AttributeMap(output.map(a => a -> a.dataType))
       relation.knownDistinctKeys.filter { key =>
-        key.forall {
-          case attribute: Attribute =>
+        key.forall { expression =>
+          expression.references.forall { attribute =>
             outputDataTypes.get(attribute).contains(attribute.dataType)
-          case _ => false
+          }
         }
       }
     } else {
@@ -701,7 +702,7 @@ object ExtractV2Table {
 object ExtractV2CatalogAndIdentifier {
   def unapply(relation: DataSourceV2Relation): Option[(TableCatalog, Identifier)] = {
     relation match {
-      case DataSourceV2Relation(_, _, Some(catalog), Some(identifier), _, _) =>
+      case DataSourceV2Relation(_, _, Some(catalog), Some(identifier), _, _, _) =>
         Some((catalog.asTableCatalog, identifier))
       case _ =>
         None
@@ -727,7 +728,8 @@ object DataSourceV2Relation {
 
   private[v2] def trustedPrimaryKeys(
       table: Table,
-      output: Seq[Attribute]): Set[ExpressionSet] = {
+      output: Seq[Attribute],
+      readMode: Option[CharVarcharReadMode]): Set[ExpressionSet] = {
     Option(table.constraints()).toSeq.flatten.collect {
       case primaryKey: PrimaryKey if isTrusted(primaryKey) => primaryKey
     }.flatMap { primaryKey =>
@@ -749,7 +751,16 @@ object DataSourceV2Relation {
         }
         if (resolvedColumns.forall(_.isDefined) &&
             resolvedColumns.flatten.map(_.exprId).distinct.length == fieldNames.length) {
-          Some(ExpressionSet(resolvedColumns.flatten))
+          val keys = resolvedColumns.flatten.map { attribute =>
+            readMode.flatMap { mode =>
+              table.columns().find(column => SQLConf.get.resolver(column.name(), attribute.name))
+                .map { column =>
+                  CharVarcharUtils.addPaddingForScan(attribute, column.dataType(), mode,
+                    CharVarcharUtils.hasCharVarchar(attribute.dataType))
+                }
+            }.getOrElse(attribute)
+          }
+          Some(ExpressionSet(keys))
         } else {
           None
         }

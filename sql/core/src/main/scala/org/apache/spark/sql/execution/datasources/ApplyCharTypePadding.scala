@@ -111,7 +111,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
           r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
       case r: DataSourceV2Relation =>
         ApplyCharTypePaddingHelper.readSidePadding(r, () =>
-          r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
+          r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata),
+            charVarcharReadMode = Some(mode)))
       // A lookup-only table is read through an external lookup join, which evaluates the
       // padding projection on the lookup results.
       case r: ExternalLookupRelation =>

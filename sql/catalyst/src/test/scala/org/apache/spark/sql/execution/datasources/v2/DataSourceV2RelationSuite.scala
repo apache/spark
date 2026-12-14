@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Filter, Histogram, Histogram
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.catalyst.util.INTERNAL_METADATA_KEYS
 import org.apache.spark.sql.connector.catalog.{Column, MetadataColumn, SupportsMetadataColumns, Table, TableCapability}
@@ -38,7 +38,7 @@ import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReferenc
 import org.apache.spark.sql.connector.read.{Scan, Statistics => V2Statistics, SupportsReportStatistics}
 import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CharType, DataType, IntegerType, MetadataBuilder, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, IntegerType, MetadataBuilder, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
@@ -840,6 +840,57 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
 
       assert(relation.distinctKeys === expectedKeys,
         s"validationStatus=$validationStatus, rely=$rely")
+    }
+  }
+
+  test("primary keys describe read-normalized values and survive metadata cleanup") {
+    for {
+      dataType <- Seq(CharType(5), VarcharType(5), ArrayType(CharType(5)),
+        StructType(Seq(StructField("c", CharType(5)), StructField("v", VarcharType(5)))))
+      mode <- Seq(CharVarcharReadMode.Padding, CharVarcharReadMode.Check)
+      preserve <- Seq(false, true)
+    } {
+      withSQLConf(
+          SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve.toString,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key ->
+            (mode == CharVarcharReadMode.Check).toString,
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        val primaryKey = Constraint.primaryKey("pk", Array(FieldReference.column("id")))
+          .validationStatus(ValidationStatus.VALID)
+          .build()
+        val table = new FakeTableWithSchema(
+          StructType(Seq(StructField("id", dataType))), Array(primaryKey))
+        val relation = DataSourceV2Relation.create(table, None, None)
+        val attribute = relation.output.head
+        val key = CharVarcharUtils.addPaddingForScan(attribute)
+        val expected = Set(ExpressionSet(Seq(key)))
+        assert(relation.distinctKeys == expected)
+        val cleaned = relation.copy(
+          output = relation.output.map(CharVarcharUtils.cleanAttrMetadata))
+        val scan = new Scan {
+          override def readSchema(): StructType = cleaned.schema
+        }
+        val scanRelation = DataSourceV2ScanRelation(
+          cleaned, scan, cleaned.output, propagatesTableDistinctKeys = true)
+        val project = Alias(key, "id")()
+        val outputKey = Set(ExpressionSet(Seq(project.toAttribute)))
+        assert(Project(Seq(project), scanRelation).distinctKeys == outputKey)
+        assert(scanRelation.distinctKeys == expected)
+        if (!key.semanticEquals(attribute)) {
+          assert(Project(Seq(attribute), scanRelation).distinctKeys.isEmpty)
+        }
+        assert(scanRelation.copy(output = Nil).distinctKeys.isEmpty)
+        assert(scanRelation.copy(propagatesTableDistinctKeys = false).distinctKeys.isEmpty)
+        val instance = cleaned.newInstance()
+        assert(instance.distinctKeys.head.flatMap(_.references).toSeq == instance.output)
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          assert(cleaned.copy().distinctKeys == expected)
+        }
+      }
     }
   }
 
