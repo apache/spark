@@ -145,7 +145,8 @@ private[parquet] class ParquetPrimitiveConverter(val updater: ParentContainerUpd
  * @param int96RebaseSpec the specification of rebasing INT96 timestamp from Julian to Proleptic
  *                        Gregorian calendar
  * @param updater An updater which propagates converted field values to the parent container
- * @param parquetFileType The file's own schema, when `parquetType` may differ from it
+ * @param catalystFieldsInFile For each field of `catalystType`, whether the file has it, when
+ *                             `parquetType` may differ from the file's own schema
  */
 private[parquet] class ParquetRowConverter(
     schemaConverter: ParquetToSparkSchemaConverter,
@@ -155,7 +156,7 @@ private[parquet] class ParquetRowConverter(
     datetimeRebaseSpec: RebaseSpec,
     int96RebaseSpec: RebaseSpec,
     updater: ParentContainerUpdater,
-    parquetFileType: Option[GroupType] = None)
+    catalystFieldsInFile: Option[Array[Boolean]] = None)
   extends ParquetGroupConverter(updater) with Logging {
 
   assert(
@@ -256,15 +257,16 @@ private[parquet] class ParquetRowConverter(
 
     // If any fields in the Catalyst result schema have associated existence default values,
     // maintain a boolean array to track which fields have been explicitly assigned for each row.
-    // A field the file has need not come before every field it lacks (for example, a table with
-    // DEFAULT columns defined over existing files), so a field takes its existence default exactly
-    // when no field of the file maps to it. The requested schema can both hold fields the file
-    // lacks and drop fields the file has (see `intersectParquetGroups`), so match against the
-    // file's own schema when it is known.
+    // A field takes its existence default exactly when the file lacks it. The requested schema
+    // can both hold fields the file lacks and drop fields the file has (see
+    // `intersectParquetGroups`), so use the clipping result when it is known.
     if (existenceDefaultValues.exists(_ != null)) {
       resetExistenceDefaultsBitmask(existenceDefaultValues, bitmask)
-      parquetFileType.getOrElse(parquetType).getFields.asScala.foreach { fileField =>
-        catalystFieldIndexOf(fileField).foreach(bitmask(_) = false)
+      catalystFieldsInFile match {
+        case Some(inFile) =>
+          for (i <- inFile.indices if inFile(i)) bitmask(i) = false
+        case None =>
+          parquetType.getFields.asScala.flatMap(catalystFieldIndexOf).foreach(bitmask(_) = false)
       }
     }
     parquetType.getFields.asScala.map { parquetField =>
