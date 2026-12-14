@@ -753,7 +753,7 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
   test("SPARK-62664: postToAll keeps posting to other listeners if logging a slow event fails") {
     // The slow-event log reads its configs from `SparkEnv`.
     sc = new SparkContext("local", "SparkListenerSuite",
-      new SparkConf(false)
+      new SparkConf()
         .set(LISTENER_BUS_LOG_SLOW_EVENT_ENABLED, true)
         .set(LISTENER_BUS_LOG_SLOW_EVENT_TIME_THRESHOLD, 0L))
     // Only the events of listeners that have a timer are checked for slowness.
@@ -771,6 +771,21 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
       bus.postToAll(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
     }
     assert(appender.failures.get() === 2)
+    assert(counter.count === 1)
+  }
+
+  test("SPARK-62664: postToAll logs the failure of a null listener") {
+    val bus = new SparkListenerBus {}
+    val counter = new BasicJobCounter
+    bus.addListener(null)
+    bus.addListener(counter)
+
+    val appender = new LogAppender("null listener")
+    withLogAppender(appender) {
+      bus.postToAll(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    }
+    assert(appender.loggingEvents.count(
+      _.getMessage.getFormattedMessage.contains("Listener null threw an exception")) === 1)
     assert(counter.count === 1)
   }
 

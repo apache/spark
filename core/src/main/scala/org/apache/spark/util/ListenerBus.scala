@@ -113,7 +113,9 @@ private[spark] trait ListenerBus[L <: AnyRef, E] extends Logging {
       } else {
         null
       }
-      lazy val listenerName = Utils.getFormattedClassName(listener)
+      // Null-safe, so that the failure of a null listener is logged rather than dropped.
+      lazy val listenerName =
+        if (listener == null) "null" else Utils.getFormattedClassName(listener)
       try {
         doPostEvent(listener, event)
         if (Thread.interrupted()) {
@@ -150,10 +152,12 @@ private[spark] trait ListenerBus[L <: AnyRef, E] extends Logging {
   /**
    * Runs a logging call of `postToAll` on a best-effort basis. A failure to log, e.g. from an
    * appender that does not ignore exceptions, must not escape `postToAll`: the remaining listeners
-   * would not get the event, an interrupted listener would not be removed, and an
-   * `AsyncEventQueue` would stop the SparkContext. The failure is dropped, as there is nowhere to
-   * report it: `postToAll` does not rethrow the failure of a listener, and log4j reports the
-   * failure of an appender to its status logger.
+   * would not get the event, an interrupted listener would not be removed, and the dispatch thread
+   * of an `AsyncEventQueue` would exit, which also stops the SparkContext if that error can be
+   * logged.
+   *
+   * The failure is dropped. log4j reports the failure of an appender to its status logger, but a
+   * failure before log4j is called, e.g. while building the message, is not reported anywhere.
    */
   private def logBestEffort(logIt: => Unit): Unit = {
     try {
