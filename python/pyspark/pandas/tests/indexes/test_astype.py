@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 import pyspark.pandas as ps
+from pyspark.loose_version import LooseVersion
 from pyspark.testing.pandasutils import PandasOnSparkTestCase, TestUtils
 
 
@@ -116,9 +117,10 @@ class IndexesAsTypeMixin:
             self.assertEqual(psidx.astype(object).dtype, np.dtype("O"))
 
         # The original index is not changed.
-        psidx = ps.from_pandas(pd.DatetimeIndex(["2020-01-01"]))
+        pidx = pd.DatetimeIndex(["2020-01-01"])
+        psidx = ps.from_pandas(pidx)
         psidx.astype(object)
-        self.assertEqual(psidx.dtype, np.dtype("datetime64[ns]"))
+        self.assertEqual(psidx.dtype, pidx.dtype)
 
         # Series, including empty and all-null ones, keeps its (datetime) index.
         for pser in [
@@ -148,11 +150,17 @@ class IndexesAsTypeMixin:
         # An object column of timestamps or timedeltas from pandas keeps its existing behavior:
         # the object dtype on the pandas-on-Spark side, and the dtype pandas infers in
         # to_pandas(). Only an explicit `astype(object)` changes what to_pandas() returns.
-        for values, index_type, dtype in [
-            ([pd.Timestamp("2020-01-01"), pd.Timestamp("2020-01-02")], "DatetimeIndex", "<M8[ns]"),
-            ([pd.Timedelta("1 day"), pd.Timedelta("2 days")], "TimedeltaIndex", "<m8[ns]"),
+        # pandas 3 does not infer the dtype of an object column, so it stays object there.
+        is_pandas_3 = LooseVersion(pd.__version__) >= LooseVersion("3.0.0")
+        for values, index_type in [
+            ([pd.Timestamp("2020-01-01"), pd.Timestamp("2020-01-02")], "DatetimeIndex"),
+            ([pd.Timedelta("1 day"), pd.Timedelta("2 days")], "TimedeltaIndex"),
         ]:
-            obj, dtype = np.dtype("O"), np.dtype(dtype)
+            obj = np.dtype("O")
+            # The dtype pandas infers, e.g. datetime64[ns] before pandas 3 and datetime64[us] in 3.
+            inferred = pd.Series(values).dtype
+            dtype = obj if is_pandas_3 else inferred
+            pandas_index_type = "Index" if is_pandas_3 else index_type
             pdf = pd.DataFrame({"t": pd.Series(values, dtype=object), "b": [1, 2]})
             psdf = ps.from_pandas(pdf)
 
@@ -171,14 +179,15 @@ class IndexesAsTypeMixin:
                     self.assertEqual(type(result.index).__name__, index_type, name)
                     self.assertEqual(result.index.dtype, obj, name)
                     for pidx in [result.to_pandas().index, result.index.to_pandas()]:
-                        self.assertEqual(type(pidx).__name__, index_type, name)
+                        self.assertEqual(type(pidx).__name__, pandas_index_type, name)
                         self.assertEqual(pidx.dtype, dtype, name)
                 self.assertEqual(psdfs["drop=False"]["t"].dtype, obj)
                 self.assertEqual(psdfs["drop=False"]["t"].to_pandas().dtype, dtype)
                 self.assertEqual(psdfs["drop=False"].to_pandas()["t"].dtype, dtype)
 
                 result = ps.from_pandas(pdf.set_index("t"))
-                self.assertEqual(result.index.dtype, dtype)
+                # from_pandas infers the dtype of an object index with any pandas version.
+                self.assertEqual(result.index.dtype, inferred)
                 self.assertEqual(type(result.to_pandas().index).__name__, index_type)
 
                 # Only an explicit `astype(object)` gives an object Index.

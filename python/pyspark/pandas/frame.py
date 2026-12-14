@@ -4441,20 +4441,24 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
             ]
         else:
             column_labels = self._internal.column_labels
+        # pandas < 3 infers a DatetimeIndex or TimedeltaIndex from an object column of timestamps
+        # or timedeltas, so the object dtype set by `astype(object)` is dropped there. pandas 3
+        # keeps the object Index.
+        keep_object_cast = LooseVersion(pd.__version__) >= LooseVersion("3.0.0")
+        key_fields = [
+            field if keep_object_cast else field.without_object_cast()
+            for field in (self._internal.field_for(label) for label in key_list)
+        ]
         if append:
             index_spark_columns = self._internal.index_spark_columns + [
                 self._internal.spark_column_for(label) for label in key_list
             ]
             index_names = self._internal.index_names + key_list
-            index_fields = self._internal.index_fields + [
-                self._internal.field_for(label).without_object_cast() for label in key_list
-            ]
+            index_fields = self._internal.index_fields + key_fields
         else:
             index_spark_columns = [self._internal.spark_column_for(label) for label in key_list]
             index_names = key_list
-            index_fields = [
-                self._internal.field_for(label).without_object_cast() for label in key_list
-            ]
+            index_fields = key_fields
 
         internal = self._internal.copy(
             index_spark_columns=index_spark_columns,

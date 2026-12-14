@@ -20,6 +20,7 @@ import datetime
 import numpy as np
 import pandas as pd
 
+from pyspark.loose_version import LooseVersion
 from pyspark.pandas.internal import (
     SPARK_DEFAULT_INDEX_NAME,
     SPARK_INDEX_NAME_FORMAT,
@@ -166,6 +167,7 @@ class InternalFrameTestsMixin:
             ).index
 
         obj = np.dtype("O")
+        is_pandas_3 = LooseVersion(pd.__version__) >= LooseVersion("3.0.0")
         timestamps = pd.to_datetime(["2020-01-01", None, "2020-01-03"])
         timedeltas = pd.to_timedelta(["1 day", None, "3 days"])
 
@@ -185,9 +187,13 @@ class InternalFrameTestsMixin:
             self.assertEqual(len(index), 0)
 
             # Any other object field, e.g. from an object column in pandas, is inferred by
-            # pandas as before.
+            # pandas as before. pandas 3 does not infer it and keeps the object Index.
             index = restore_index(pd.DataFrame({"x": values}), [obj], [spark_type])
-            self.assertIsInstance(index, index_type)
+            if is_pandas_3:
+                self.assertEqual(type(index), pd.Index)
+                self.assertEqual(index.dtype, obj)
+            else:
+                self.assertIsInstance(index, index_type)
             index = restore_index(pd.DataFrame({"x": values}), [values.dtype], [spark_type])
             self.assertIsInstance(index, index_type)
 
@@ -211,7 +217,10 @@ class InternalFrameTestsMixin:
             [TimestampType(), LongType()],
         )
         self.assertIsInstance(index, pd.MultiIndex)
-        self.assertIsInstance(index.levels[0], pd.DatetimeIndex)
+        if is_pandas_3:
+            self.assertEqual(index.levels[0].dtype, obj)
+        else:
+            self.assertIsInstance(index.levels[0], pd.DatetimeIndex)
 
     def test_internal_field_object_cast(self):
         field = InternalField(
@@ -233,15 +242,17 @@ class InternalFrameTestsMixin:
         # The dtype is inferred again from the Spark type when the flag is dropped.
         reinferred = field.without_object_cast()
         self.assertFalse(reinferred.is_object_cast)
-        self.assertEqual(reinferred.dtype, np.dtype("datetime64[ns]"))
+        self.assertEqual(reinferred.dtype, pd.to_datetime(["2020-01-01"]).dtype)
         plain = InternalField(np.dtype("O"), StructField("x", TimestampType()))
         self.assertIs(plain.without_object_cast(), plain)
 
     def test_from_pandas_object_datetime_like(self):
         # An object column of timestamps or timedeltas keeps the object dtype at ingestion, and
-        # pandas infers datetime64 or timedelta64 again in to_pandas(). This is the existing
-        # behavior, which `astype(object)` must not change.
+        # pandas infers datetime64 or timedelta64 again in to_pandas() (not with pandas 3, which
+        # keeps object). This is the existing behavior, which `astype(object)` must not change.
         obj = np.dtype("O")
+        is_pandas_3 = LooseVersion(pd.__version__) >= LooseVersion("3.0.0")
+        expected_dtype = obj if is_pandas_3 else None
         timestamps = [pd.Timestamp("2020-01-01"), pd.Timestamp("2020-01-02")]
         timedeltas = [pd.Timedelta("1 day"), pd.Timedelta("2 days")]
         pdf = pd.DataFrame(
@@ -254,10 +265,14 @@ class InternalFrameTestsMixin:
             }
         )
         internal = InternalFrame.from_pandas(pdf)
-        self.assertEqual([field.dtype for field in internal.data_fields], [obj] * 5)
+        self.assertEqual([field.dtype for field in internal.data_fields], list(pdf.dtypes))
         self.assertFalse(any(field.is_object_cast for field in internal.data_fields))
-        self.assert_eq(internal.to_pandas_frame["ts"], pd.Series(timestamps, name="ts"))
-        self.assert_eq(internal.to_pandas_frame["td"], pd.Series(timedeltas, name="td"))
+        self.assert_eq(
+            internal.to_pandas_frame["ts"], pd.Series(timestamps, name="ts", dtype=expected_dtype)
+        )
+        self.assert_eq(
+            internal.to_pandas_frame["td"], pd.Series(timedeltas, name="td", dtype=expected_dtype)
+        )
 
         internal = InternalFrame.from_pandas(pdf.set_index(pd.Index(timestamps, dtype=obj)))
         self.assertFalse(internal.index_fields[0].is_object_cast)
