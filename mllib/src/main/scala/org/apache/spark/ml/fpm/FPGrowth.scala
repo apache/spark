@@ -26,7 +26,7 @@ import org.json4s.JsonDSL._
 import org.apache.spark.annotation.Since
 import org.apache.spark.ml.{Estimator, Model}
 import org.apache.spark.ml.param._
-import org.apache.spark.ml.param.shared.HasPredictionCol
+import org.apache.spark.ml.param.shared.{HasIntermediateStorageLevel, HasPredictionCol}
 import org.apache.spark.ml.util._
 import org.apache.spark.ml.util.Instrumentation.instrumented
 import org.apache.spark.mllib.fpm.{AssociationRules => MLlibAssociationRules, FPGrowth => MLlibFPGrowth}
@@ -41,7 +41,8 @@ import org.apache.spark.util.{SizeEstimator, VersionUtils}
 /**
  * Common params for FPGrowth and FPGrowthModel
  */
-private[fpm] trait FPGrowthParams extends Params with HasPredictionCol {
+private[fpm] trait FPGrowthParams extends Params with HasPredictionCol
+  with HasIntermediateStorageLevel {
 
   /**
    * Items column name.
@@ -153,6 +154,11 @@ class FPGrowth @Since("2.2.0") (
   @Since("2.2.0")
   def setPredictionCol(value: String): this.type = set(predictionCol, value)
 
+  /** @group expertSetParam */
+  @Since("4.5.0")
+  def setIntermediateStorageLevel(value: String): this.type =
+    set(intermediateStorageLevel, value)
+
   @Since("2.2.0")
   override def fit(dataset: Dataset[_]): FPGrowthModel = {
     transformSchema(dataset.schema, logging = true)
@@ -174,7 +180,7 @@ class FPGrowth @Since("2.2.0") (
     }
 
     if (handlePersistence) {
-      items.persist(StorageLevel.MEMORY_AND_DISK)
+      items.persist(StorageLevel.fromString($(intermediateStorageLevel)))
     }
     val inputRowCount = items.count()
     instr.logNumExamples(inputRowCount)

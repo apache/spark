@@ -637,7 +637,10 @@ class RelationResolution(
   private def adaptCachedRelation(cached: LogicalPlan, planId: Option[Long]): LogicalPlan = {
     val plan = cached transform {
       case multi: MultiInstanceRelation =>
-        val newRelation = multi.newInstance()
+        val newRelation = multi match {
+          case r: DataSourceV2Relation => DataSourceV2Relation.newInstanceForRead(r)
+          case _ => multi.newInstance()
+        }
         newRelation.copyTagsFrom(multi)
         newRelation
     }
@@ -822,19 +825,14 @@ class RelationResolution(
       resolvedCatalog: TableCatalog,
       table: Table): DataSourceV2Relation = {
     V2ReferenceUtils.validateLoadedTable(table, ref)
-    DataSourceV2Relation(
-      table = table,
-      output = ref.output,
-      catalog = Some(resolvedCatalog),
-      identifier = Some(ref.identifier),
-      options = ref.options)
+    ref.toRelation(table, resolvedCatalog)
   }
 
   private def adaptCachedRelation(cached: LogicalPlan, ref: V2TableReference): LogicalPlan = {
     cached transform {
       case r: DataSourceV2Relation if matchesReference(r, ref) =>
         V2ReferenceUtils.validateLoadedTable(r.table, ref)
-        r.copy(output = ref.output, options = ref.options)
+        ref.toRelation(r.table, r.catalog.get.asTableCatalog)
     }
   }
 

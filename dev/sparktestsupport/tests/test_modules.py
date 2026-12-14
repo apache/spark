@@ -256,3 +256,24 @@ class ModuleDefinitionsTests(unittest.TestCase):
                 is_input = is_instruction or agent_docs_lint.is_detail_file(path)
                 self.assertEqual(modules.lint_agent_docs.contains_file(path), is_input)
                 self.assertEqual(modules.is_ignored_file(path), is_input)
+
+    def test_udf_worker_changes_select_core_catalyst_sql_and_root(self):
+        changed_modules = determine_modules_for_files(
+            ["udf/worker/grpc/src/main/scala/GrpcWorkerSession.scala"]
+        )
+        self.assertIn(modules.udf_worker, changed_modules)
+        self.assertIn(modules.udf_worker, modules.core.dependencies)
+        self.assertIn(modules.udf_worker, modules.catalyst.dependencies)
+        self.assertIn(modules.udf_worker, modules.sql.dependencies)
+        self.assertEqual(determine_modules_to_test(changed_modules), [modules.root])
+        all_modules_to_test = determine_modules_to_test(changed_modules, deduplicated=False)
+        self.assertIn(modules.udf_worker, all_modules_to_test)
+        self.assertIn(modules.core, all_modules_to_test)
+        self.assertIn(modules.catalyst, all_modules_to_test)
+        self.assertIn(modules.sql, all_modules_to_test)
+
+    def test_udf_worker_runs_core_and_grpc_tests(self):
+        self.assertEqual(
+            set(modules.udf_worker.sbt_test_goals),
+            {"udf-worker-core/test", "udf-worker-grpc/test"},
+        )
