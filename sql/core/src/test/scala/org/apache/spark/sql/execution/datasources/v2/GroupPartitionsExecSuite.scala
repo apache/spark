@@ -185,6 +185,27 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     assert(!leftColumn.hasSameReducedKeys(rightExpr), "a column member and an expression member")
   }
 
+  test("SPARK-50593: a reordered member that reads no column at a reduced position is left out") {
+    // Members [a, b] and [c, 1] share one layout. Projected onto [1, 0] they are [b, a] and
+    // [1, c], and only projected position 0 is reduced, so [1, c] reads no column there.
+    val kp = KeyedPartitioning(Seq(exprA, exprB), Seq(row(1, 4), row(2, 5)))
+    val literalMember = kp.copy(expressions = Seq(exprC, Literal(1)))
+    val child =
+      DummySparkPlan(outputPartitioning = PartitioningCollection(Seq(kp, literalMember)))
+    val reduced = TransformExpression(BucketFunction, Seq(Literal(2), exprB))
+    val gpe = GroupPartitionsExec(child, joinKeyPositions = Some(Seq(1, 0)),
+      reducers = Some(Seq(Some(KeyReducer(BucketReducer(2), reduced)), None)))
+    val members = PartitioningCollection.flatten(gpe.outputPartitioning)
+      .collect { case k: KeyedPartitioning => k.expressions }
+    assert(members.size == 1 && members.head.head.references.nonEmpty, members)
+    // The mirrored member [1, c] is [c, 1] there and reads a column at position 0, so it stays.
+    val mirrored = GroupPartitionsExec(DummySparkPlan(outputPartitioning =
+        PartitioningCollection(Seq(kp, kp.copy(expressions = Seq(Literal(1), exprC))))),
+      joinKeyPositions = Some(Seq(1, 0)),
+      reducers = Some(Seq(Some(KeyReducer(BucketReducer(2), reduced)), None)))
+    assert(PartitioningCollection.flatten(mirrored.outputPartitioning).size == 2)
+  }
+
   test("SPARK-59285: a reduced key space's type reaches the reported partitioning with no key " +
       "left") {
     // A both-sides reduce is the shape whose reported expression does not produce the key type. The

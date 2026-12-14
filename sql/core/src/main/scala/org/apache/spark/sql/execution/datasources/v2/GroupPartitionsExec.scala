@@ -726,13 +726,17 @@ private[sql] object GroupPartitionsExec {
       // child's marker, and the guard above is what lets that carry over, and the origin this
       // node's producer stamped, which `computeGrouping` wrote into it.
       val layout = grouping.layout
+      // A member's expressions at the projected positions, which both the filter and the rewrite
+      // below read, so they read the same positions.
+      def projected(k: KeyedPartitioning): Seq[Expression] =
+        joinKeyPositions.fold(k.expressions)(_.map(k.expressions))
       // A member whose argument at a reduced position reads no column, e.g. a side shuffled onto
       // an identity layout over the literal of an as-of join's `ON i.id = 1`, cannot have the
       // reduced transform rebuilt over it, since the literal would read as one of its parameters.
       // Such a member says nothing about the reduced keys, so it is left out of what this node
       // reports, and the other members still describe them.
       def readsNoColumnAtReducedPosition(k: KeyedPartitioning): Boolean = reducers.exists { rs =>
-        joinKeyPositions.fold(k.expressions)(_.map(k.expressions)).zip(rs).exists {
+        projected(k).zip(rs).exists {
           case (expr, Some(_: KeyReducer)) => expr.references.isEmpty
           case _ => false
         }
@@ -755,7 +759,7 @@ private[sql] object GroupPartitionsExec {
       }
       reported.transform {
         case k: KeyedPartitioning =>
-          val projectedExpressions = joinKeyPositions.fold(k.expressions)(_.map(k.expressions))
+          val projectedExpressions = projected(k)
           val effectiveExpressions = reducers match {
             case Some(exprs) =>
               assert(projectedExpressions.length == exprs.length)

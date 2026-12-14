@@ -3067,8 +3067,9 @@ class KeyGroupedPartitioningSuite
   }
 
   test("SPARK-50593: an identity side is not reduced onto a transform with a null parameter") {
-    // A transform with a null or complex literal parameter has no reducer, so the join shuffles,
-    // as the `ReducibleFunction` javadoc says, also against an identity side.
+    // A transform with a null or complex literal parameter is not reduced, against another
+    // transform (see the `ReducibleFunction` javadoc) or an identity side, so with nothing else
+    // to pair on, the join shuffles.
     val nullWidth = Expressions.apply("truncate", Expressions.column("data"),
       LiteralValue(null, IntegerType))
     createTable("tn", columns, Array(nullWidth))
@@ -10473,6 +10474,27 @@ class KeyGroupedPartitioningSuite
     assert(intTruncate.eval(InternalRow(7)) == 4)
     assert(intTruncate.eval(InternalRow(null)) == null)
     assert(IntTruncateReducer(4, 2).reduce(null) == null)
+  }
+
+  test("SPARK-50593: an aggregate and a window over a truncate scan do not shuffle") {
+    createTable("ta", columns, Array(Expressions.apply("truncate", Expressions.column("data"),
+      Expressions.literal(3))))
+    sql("INSERT INTO testcat.ns.ta VALUES (1, 'aaa1', CAST('2022-01-01' AS timestamp)), " +
+      "(2, 'aaa2', CAST('2022-01-01' AS timestamp)), (3, 'bbb3', CAST('2022-01-01' AS timestamp))")
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        val agg = sql("SELECT data, count(*) FROM testcat.ns.ta GROUP BY data")
+        checkAnswer(agg, Seq(Row("aaa1", 1L), Row("aaa2", 1L), Row("bbb3", 1L)))
+        assert(collectAllShuffles(agg.queryExecution.executedPlan).isEmpty, s"AQE $aqe")
+        // One partition per partition key: "aaa" and "bbb".
+        assert(agg.queryExecution.toRdd.getNumPartitions == 2, s"AQE $aqe")
+        val window = sql("SELECT id, row_number() OVER (PARTITION BY data ORDER BY id) " +
+          "FROM testcat.ns.ta")
+        checkAnswer(window, Seq(Row(1, 1), Row(2, 1), Row(3, 1)))
+        assert(collectAllShuffles(window.queryExecution.executedPlan).isEmpty, s"AQE $aqe")
+        assert(window.queryExecution.toRdd.getNumPartitions == 2, s"AQE $aqe")
+      }
+    }
   }
 
   test("SPARK-50593: identical truncate widths trigger SPJ under the default config") {
