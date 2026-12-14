@@ -461,31 +461,6 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
   private def mapOutputBlocks(size: Long, mapIndexes: Int*): Seq[(BlockId, Long, Int)] =
     mapIndexes.map(mapIndex => (mapOutputBlock(mapIndex), size, mapIndex))
 
-  test("currentMapIndex reports the map index of each local and remote block") {
-    // Map outputs 0 and 1 are local, and 2 and 3 are remote.
-    val blockManager = createMockBlockManager()
-    Seq(0, 1).foreach { mapIndex =>
-      doReturn(createMockManagedBuffer())
-        .when(blockManager)
-        .getLocalBlockData(meq(mapOutputBlock(mapIndex)))
-    }
-    val remoteBmId = BlockManagerId("test-remote-client-1", "test-remote-host", 2)
-    configureMockTransfer(Seq(2, 3).map(i => mapOutputBlock(i) -> createMockManagedBuffer()).toMap)
-    val iterator = createShuffleBlockIteratorWithDefaults(
-      Map(
-        blockManager.blockManagerId -> mapOutputBlocks(1L, 0, 1),
-        remoteBmId -> mapOutputBlocks(1L, 2, 3)),
-      blockManager = Some(blockManager))
-
-    assert(iterator.currentMapIndex === -1)
-    val mapIndexes = iterator.map { case (blockId, inputStream) =>
-      inputStream.close()
-      assert(blockId === mapOutputBlock(iterator.currentMapIndex))
-      iterator.currentMapIndex
-    }.toList
-    assert(mapIndexes.sorted === Seq(0, 1, 2, 3))
-  }
-
   test("requestsInMapIndexOrder sends the remote requests in map index order") {
     // Two remote hosts hold alternating map outputs.
     val numMaps = 6
@@ -504,15 +479,16 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
 
     // The mocked transfer returns the blocks of each request as soon as the request is sent, so
     // the blocks come back in the order the requests were sent.
-    val mapIndexes = iterator.map { case (_, inputStream) =>
+    val mapIndexesByBlock = (0 until numMaps).map(i => mapOutputBlock(i) -> i).toMap
+    val mapIndexes = iterator.map { case (blockId, inputStream) =>
       inputStream.close()
-      iterator.currentMapIndex
+      mapIndexesByBlock(blockId)
     }.toList
     assert(mapIndexes === (0 until numMaps))
     verifyFetchBlocksInvocationCount(numMaps)
   }
 
-  test("requestsInMapIndexOrder reports the map index of a block fetched again after corruption") {
+  test("requestsInMapIndexOrder returns a block fetched again after corruption by its block ID") {
     val remoteBmId = BlockManagerId("test-remote-client-1", "test-remote-host", 2)
     var numFetches = 0
     answerFetchBlocks { invocation =>
@@ -535,13 +511,13 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       streamWrapperLimitSize = Some(100),
       requestsInMapIndexOrder = true)
 
-    val mapIndexes = iterator.map { case (blockId, inputStream) =>
+    // `BlockStoreShuffleReader.readMapOutputs` labels each stream by its block ID.
+    val blockIds = iterator.map { case (blockId, inputStream) =>
       inputStream.close()
-      assert(blockId === mapOutputBlock(iterator.currentMapIndex))
-      iterator.currentMapIndex
+      blockId
     }.toList
     // Map output 1 is fetched again after map output 2 has arrived, so it comes back last.
-    assert(mapIndexes === Seq(2, 1))
+    assert(blockIds === Seq(mapOutputBlock(2), mapOutputBlock(1)))
     verifyFetchBlocksInvocationCount(2)
   }
 

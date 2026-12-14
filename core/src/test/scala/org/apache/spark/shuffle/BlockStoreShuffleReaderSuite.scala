@@ -20,12 +20,13 @@ package org.apache.spark.shuffle
 import java.io.{ByteArrayOutputStream, InputStream}
 import java.nio.ByteBuffer
 
-import org.mockito.ArgumentMatchers.{eq => meq}
+import org.mockito.ArgumentMatchers.{any, eq => meq}
 import org.mockito.Mockito.{mock, when}
 
 import org.apache.spark._
 import org.apache.spark.internal.config
 import org.apache.spark.network.buffer.{ManagedBuffer, NioManagedBuffer}
+import org.apache.spark.network.shuffle.{BlockFetchingListener, BlockStoreClient}
 import org.apache.spark.serializer.{JavaSerializer, SerializerManager}
 import org.apache.spark.storage.{BlockManager, BlockManagerId, ShuffleBlockId}
 
@@ -153,27 +154,31 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
   }
 
   /**
-   * Creates a reader of local map outputs, listed in reverse. Map output `m` holds the records
+   * Creates a reader of map outputs, listed in reverse. Map output `m` holds the records
    * `(m, value)` for each value in `mapValues(m)`, in one block per reduce partition.
    *
    * @param listedMapIndex the map index that the blocks of map output `m` are listed with.
+   * @param remoteMapIndexes map outputs served by a remote block store.
    */
   private def mapOutputReader(
       mapValues: Seq[Seq[Int]],
       numReducePartitions: Int = 1,
-      listedMapIndex: Int => Int = identity): BlockStoreShuffleReader[Int, Int] = {
+      listedMapIndex: Int => Int = identity,
+      remoteMapIndexes: Set[Int] = Set.empty): BlockStoreShuffleReader[Int, Int] = {
     val testConf = new SparkConf(false)
     sc = new SparkContext("local", "test", testConf)
 
     val shuffleId = 3
     val serializer = new JavaSerializer(testConf)
-    // As in the test above, the BlockManager is mocked so that each map output is served as a
-    // local block from an in-memory buffer, without running a shuffle map stage.
+    // As in the test above, the BlockManager is mocked so that each map output is served from an
+    // in-memory buffer, without running a shuffle map stage.
     val blockManager = mock(classOf[BlockManager])
     val localBlockManagerId = BlockManagerId("test-client", "test-client", 1)
+    val remoteBlockManagerId = BlockManagerId("remote-client", "remote-host", 2)
     when(blockManager.blockManagerId).thenReturn(localBlockManagerId)
+    when(blockManager.hostLocalDirManager).thenReturn(None)
 
-    val blockInfos = mapValues.zipWithIndex.flatMap { case (values, mapIndex) =>
+    val blockInfosAndBuffers = mapValues.zipWithIndex.flatMap { case (values, mapIndex) =>
       val byteOutputStream = new ByteArrayOutputStream()
       val serializationStream = serializer.newInstance().serializeStream(byteOutputStream)
       values.foreach { value =>
@@ -185,8 +190,27 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
       (0 until numReducePartitions).map { reduceId =>
         val shuffleBlockId = ShuffleBlockId(shuffleId, 100 + mapIndex, reduceId)
         val managedBuffer = new NioManagedBuffer(ByteBuffer.wrap(bytes))
-        when(blockManager.getLocalBlockData(meq(shuffleBlockId))).thenReturn(managedBuffer)
-        (shuffleBlockId, bytes.length.toLong, listedMapIndex(mapIndex))
+        ((shuffleBlockId, bytes.length.toLong, listedMapIndex(mapIndex)), managedBuffer)
+      }
+    }
+    val (remoteBlocks, localBlocks) = blockInfosAndBuffers.partition { case ((blockId, _, _), _) =>
+      remoteMapIndexes.contains(blockId.asInstanceOf[ShuffleBlockId].mapId.toInt - 100)
+    }
+    localBlocks.foreach { case ((blockId, _, _), buffer) =>
+      when(blockManager.getLocalBlockData(meq(blockId))).thenReturn(buffer)
+    }
+    if (remoteBlocks.nonEmpty) {
+      // The mocked client returns the requested remote buffers synchronously, without network I/O.
+      val transfer = mock(classOf[BlockStoreClient])
+      val buffersById = remoteBlocks.map { case ((blockId, _, _), buffer) =>
+        blockId.toString -> buffer
+      }.toMap
+      when(blockManager.blockStoreClient).thenReturn(transfer)
+      when(transfer.fetchBlocks(any(), any(), any(), any(), any(), any())).thenAnswer {
+        invocation =>
+          val blockIds = invocation.getArgument[Array[String]](3)
+          val listener = invocation.getArgument[BlockFetchingListener](4)
+          blockIds.foreach(blockId => listener.onBlockFetchSuccess(blockId, buffersById(blockId)))
       }
     }
 
@@ -205,9 +229,12 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
         .set(config.SHUFFLE_COMPRESS, false)
         .set(config.SHUFFLE_SPILL_COMPRESS, false))
     val taskContext = TaskContext.empty()
+    val blocksByAddress = Seq(
+      localBlockManagerId -> localBlocks.map(_._1).reverse,
+      remoteBlockManagerId -> remoteBlocks.map(_._1).reverse).filter(_._2.nonEmpty)
     new BlockStoreShuffleReader(
       shuffleHandle,
-      Seq((localBlockManagerId, blockInfos.reverse)).iterator,
+      blocksByAddress.iterator,
       taskContext,
       taskContext.taskMetrics.createTempShuffleReadMetrics(),
       serializerManager,
@@ -224,6 +251,22 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
     assert(mapIndexes.toSeq === (0 until numMaps))
     // Local blocks are read in the order they are listed, here in reverse.
     assert(mapOutputs.map(_._1) === (0 until numMaps).reverse)
+    mapOutputs.foreach { case (mapIndex, records) =>
+      assert(records === (0 to mapIndex).map(value => (mapIndex, value)))
+    }
+  }
+
+  test("readMapOutputs() labels out-of-order local and remote map outputs") {
+    val numMaps = 4
+    val (mapIndexes, mapOutputIterator) = mapOutputReader(
+      (0 until numMaps).map(mapIndex => 0 to mapIndex), remoteMapIndexes = Set(1, 3))
+      .readMapOutputs()
+    val mapOutputs = mapOutputIterator.map { case (mapIndex, records) =>
+      mapIndex -> records.map(record => (record._1, record._2)).toList
+    }.toList
+    assert(mapIndexes.toSeq === (0 until numMaps))
+    assert(mapOutputs.map(_._1).sorted === (0 until numMaps))
+    assert(mapOutputs.map(_._1) !== (0 until numMaps))
     mapOutputs.foreach { case (mapIndex, records) =>
       assert(records === (0 to mapIndex).map(value => (mapIndex, value)))
     }

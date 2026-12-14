@@ -10065,7 +10065,9 @@ object SQLConf {
         "partition index order before applying LIMIT and OFFSET, unless the planner knows that " +
         "the child's rows come in no particular order. The map outputs are read in batches. " +
         "Within a batch, a map output that arrives on its turn is returned as it is read, and " +
-        "the others are spooled to local disk until their turn.")
+        "the others are spooled to local disk until their turn. With a shuffle manager other " +
+        "than SortShuffleManager, such as a shuffle plugin, the gather returns the partitions " +
+        "in arrival order, as when this is false, and logs a warning at most once an hour.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

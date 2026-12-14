@@ -100,14 +100,14 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         // plan, instead of planning limit and offset separately.
         case LimitAndOffset(limit, offset, child) =>
           CollectLimitExec(limit = limit, child = planLater(child), offset = offset,
-            childMayBeOrdered = mayBeOrdered(child))
+            childMayBeOrdered = mayBeOrderedForGather(child))
         case OffsetAndLimit(offset, limit, child) =>
           // 'Offset a' then 'Limit b' is the same as 'Limit a + b' then 'Offset a'.
           CollectLimitExec(limit = offset + limit, child = planLater(child), offset = offset,
-            childMayBeOrdered = mayBeOrdered(child))
+            childMayBeOrdered = mayBeOrderedForGather(child))
         case Limit(IntegerLiteral(limit), child) =>
           CollectLimitExec(limit = limit, child = planLater(child),
-            childMayBeOrdered = mayBeOrdered(child))
+            childMayBeOrdered = mayBeOrderedForGather(child))
         case logical.Offset(IntegerLiteral(0), child) =>
           // OFFSET 0 is a no-op. It is normally removed by the EliminateOffsets optimizer rule,
           // but that rule is excludable, so handle it defensively here to avoid constructing a
@@ -115,7 +115,7 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
           planLater(child)
         case logical.Offset(IntegerLiteral(offset), child) =>
           CollectLimitExec(child = planLater(child), offset = offset,
-            childMayBeOrdered = mayBeOrdered(child))
+            childMayBeOrdered = mayBeOrderedForGather(child))
         case Tail(IntegerLiteral(limit), child) =>
           CollectTailExec(limit, planLater(child))
         case other => planLater(other)
@@ -123,6 +123,15 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
 
       case other => planTakeOrdered(other).toSeq
     }
+
+    /**
+     * The `childMayBeOrdered` of a root `CollectLimitExec`. Only the ordered gather reads it, so
+     * the child is walked only when the gather is enabled. Otherwise this is true, which is always
+     * correct: a plan built with the gather disabled and run with it enabled gathers in order,
+     * which may cost time but never changes the rows.
+     */
+    private def mayBeOrderedForGather(child: LogicalPlan): Boolean =
+      !conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED) || mayBeOrdered(child)
 
     /**
      * Returns false if the partitions of `plan` are known to carry no order across them, so that a

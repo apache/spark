@@ -252,6 +252,9 @@ private[execution] class OrderedGatherIterator(
           spools.iterator.collect { case (i, spool) if i < mapIndex => spool.numRows }.sum
       }
       if (maxRows > 0) {
+        // TODO: an early map output is spooled here, up to the rows that can still be returned.
+        // Map outputs local to this executor, or on its host, could instead be read from their
+        // shuffle files when their turn comes. Left for a follow-up.
         val spool = new Spool(mapIndex)
         // Register the spool before writing it, so that it is deleted if the task fails.
         spools(mapIndex) = spool

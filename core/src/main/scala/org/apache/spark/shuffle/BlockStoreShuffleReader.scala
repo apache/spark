@@ -110,6 +110,9 @@ private[spark] class BlockStoreShuffleReader[K, C](
     // Otherwise a map output would be returned once per block.
     require(mapIndexes.distinct.length == mapIndexes.length,
       "Map outputs can only be read separately with a single block per map output")
+    val blockMapIndexes = blocks.flatMap(_._2.map { case (blockId, _, mapIndex) =>
+      blockId -> mapIndex
+    }).toMap
     val fetcher = createFetcherIterator(blocks.iterator, requestsInMapIndexOrder = true)
     val streams = fetcher.toCompletionIterator
     val serializerInstance = dep.serializer.newInstance()
@@ -121,8 +124,9 @@ private[spark] class BlockStoreShuffleReader[K, C](
           throw SparkCoreErrors.endOfStreamError()
         }
         val (blockId, wrappedStream) = streams.next()
-        val mapIndex = fetcher.currentMapIndex
-        // A push-merged block holds the blocks of several map outputs.
+        // A push-merged block holds the blocks of several map outputs, so it is listed with a
+        // negative map index.
+        val mapIndex = blockMapIndexes.getOrElse(blockId, -1)
         if (mapIndex < 0) {
           throw SparkException.internalError(
             s"Unknown map index for shuffle block $blockId", category = "SHUFFLE")

@@ -232,6 +232,21 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("CollectLimitExec assumes an ordered child when the ordered gather is disabled") {
+    withTempPath { path =>
+      spark.range(0, 80, 1, 8).write.parquet(path.getCanonicalPath)
+      for (enabled <- Seq(true, false)) {
+        withSQLConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> enabled.toString) {
+          // A new DataFrame per setting, since the plan is built once per DataFrame.
+          val df = spark.read.parquet(path.getCanonicalPath).limit(20)
+          df.collect()
+          // The planner walks the unordered scan only with the gather enabled.
+          assert(executedCollectLimit(df).childMayBeOrdered === !enabled, s"enabled: $enabled")
+        }
+      }
+    }
+  }
+
   for (aqe <- Seq(false, true)) {
     test(s"CollectLimitExec keeps the order that a DSv2 scan reports (AQE = $aqe)") {
       withSQLConf(
