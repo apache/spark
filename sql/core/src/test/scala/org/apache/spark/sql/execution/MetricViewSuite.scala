@@ -483,6 +483,33 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62921: WHERE and ORDER BY cannot read a source column that a metric view hides") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT region, measure(count_sum) FROM test_metric_view WHERE count > 75 " +
+            "GROUP BY region")
+        },
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map(
+          "objectName" -> "`count`",
+          "proposal" -> "`count_sum`, `product`, `region`, `price_avg`, `region_upper`"),
+        queryContext = Array(ExpectedContext(fragment = "count", start = 62, stop = 66)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT region, measure(count_sum) FROM test_metric_view GROUP BY region " +
+            "ORDER BY count")
+        },
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map(
+          "objectName" -> "`count`",
+          "proposal" -> "`region`, `measure(count_sum)`"),
+        queryContext = Array(ExpectedContext(fragment = "count", start = 81, stop = 85)))
+    }
+  }
+
   test("test ORDER BY and LIMIT clauses") {
     val metricView = MetricView(
       "0.1", AssetSource(testTableName), None, testMetricViewColumns)
@@ -572,6 +599,37 @@ abstract class MetricViewSuite extends QueryTest {
         parameters = Map("sqlExpr" -> "\"measure(count_sum)\""),
         queryContext = Array(
           ExpectedContext(fragment = "measure(count_sum)", start = 7, stop = 24)))
+    }
+  }
+
+  test("SPARK-62921: measure() in HAVING over a metric view with a window function") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkAnswer(
+        sql("SELECT region, measure(count_sum), rank() OVER (ORDER BY region) " +
+          "FROM test_metric_view GROUP BY region HAVING measure(count_sum) > 100"),
+        sql("SELECT region, sum(count), rank() OVER (ORDER BY region) " +
+          "FROM test_table GROUP BY region HAVING sum(count) > 100"))
+    }
+  }
+
+  test("SPARK-62921: a typo in HAVING over one of two reads of a metric view") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT region, measure(count_sum) FROM test_metric_view GROUP BY region " +
+            "UNION ALL " +
+            "SELECT region, measure(count_sum) FROM test_metric_view GROUP BY region " +
+            "HAVING typo > 1")
+        },
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map(
+          "objectName" -> "`typo`",
+          "proposal" -> "`region`, `measure(count_sum)`"),
+        queryContext = Array(ExpectedContext(fragment = "typo", start = 161, stop = 164)))
     }
   }
 
