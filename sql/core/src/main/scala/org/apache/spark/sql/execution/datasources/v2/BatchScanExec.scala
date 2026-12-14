@@ -134,6 +134,26 @@ case class BatchScanExec(
     }
   }
 
+  /**
+   * A reduce (`spjParams.reducers`) or a projection onto a subset of the partition keys
+   * (`spjParams.joinKeyPositions`) makes one task read the splits of several of the scan's
+   * partition keys, one after the other. The ordering the source reports holds within each
+   * split, not across them. A sort order on a partition expression of the output partitioning
+   * other than a transform still holds, since that expression has one value in a task.
+   */
+  override def outputOrdering: Seq[SortOrder] = {
+    val ordering = super.outputOrdering
+    val mergesKeys = spjParams.reducers.exists(_.exists(_.isDefined)) ||
+      spjParams.joinKeyPositions.isDefined
+    outputPartitioning match {
+      case k: KeyGroupedPartitioning if mergesKeys =>
+        val keys = ExpressionSet(
+          k.expressions.filterNot(_.exists(_.isInstanceOf[TransformExpression])))
+        ordering.filter(order => keys.contains(order.child))
+      case _ => ordering
+    }
+  }
+
   override def readerFactory: PartitionReaderFactory = plannedScan.readerFactory
 
   override lazy val inputRDD: RDD[InternalRow] = {

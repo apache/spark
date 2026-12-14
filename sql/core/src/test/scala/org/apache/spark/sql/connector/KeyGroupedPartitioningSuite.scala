@@ -2307,6 +2307,86 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
     }
   }
 
+  private def createOrderedTable(
+      table: String,
+      columns: Array[Column],
+      partitions: Array[Transform],
+      ordering: Array[String]): Unit = {
+    val sortOrders: Array[SortOrder] = ordering.map { col =>
+      LogicalExpressions.sort(FieldReference(col), SortDirection.ASCENDING,
+        NullOrdering.NULLS_FIRST)
+    }
+    catalog.createTable(Identifier.of(Array("ns"), table),
+      columns, partitions, emptyProps, Distributions.unspecified(), sortOrders, None, None,
+      numRowsPerSplit = 1)
+  }
+
+  test("SPARK-62930: a reduce drops the ordering the source reports") {
+    // `bucket(8, id)` reports `[id]`, with one split per key: 8 -> 0, 4 -> 4, 9 -> 1, 5 -> 5.
+    // Reduced onto `bucket(4, id)`, the task of key 0 reads id 8 and then id 4, so `[id]` no
+    // longer holds there, and the join has to sort that side.
+    createOrderedTable("l8", Array(Column.create("id", LongType)), Array(bucket(8, "id")),
+      Array("id"))
+    sql("INSERT INTO testcat.ns.l8 VALUES (8), (4), (9), (5)")
+    createTable("r4", Array(Column.create("id", LongType)), Array(bucket(4, "id")))
+    sql("INSERT INTO testcat.ns.r4 VALUES (4), (8), (5), (9)")
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+        val df = sql(
+          s"""
+             |${selectWithMergeJoinHint("l8", "r4")}
+             |l8.id FROM testcat.ns.l8 JOIN testcat.ns.r4 ON l8.id = r4.id
+             |""".stripMargin)
+        checkAnswer(df, Seq(4L, 5L, 8L, 9L).map(Row(_)))
+        assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty,
+          "SPJ should be triggered")
+        val l8Scan = collectScans(df.queryExecution.executedPlan)
+          .filter(_.table.name() == "testcat.ns.l8")
+        assert(l8Scan.size == 1 && l8Scan.head.outputOrdering.isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62930: a projection onto a subset of the partition keys keeps the ordering " +
+      "on the kept key") {
+    // The join on `a` projects `[a, b]` onto `[a]`, so a task reads the splits of `(1, 1)` and
+    // `(1, 2)` one after the other. `[a, c]` holds within each split, but only `[a]` holds across
+    // them, and that is all the join needs.
+    val abc = Array(Column.create("a", LongType), Column.create("b", LongType),
+      Column.create("c", LongType))
+    createOrderedTable("l", abc, Array(identity("a"), identity("b")), Array("a", "c"))
+    sql("INSERT INTO testcat.ns.l VALUES (1, 1, 5), (1, 2, 3), (2, 1, 7), (2, 2, 6)")
+    createTable("r", abc, Array(identity("a"), identity("b")))
+    sql("INSERT INTO testcat.ns.r VALUES (1, 1, 0), (2, 1, 0)")
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_JOIN_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+        val df = sql(
+          s"""
+             |${selectWithMergeJoinHint("l", "r")}
+             |l.a, l.b, l.c, r.b FROM testcat.ns.l JOIN testcat.ns.r ON l.a = r.a
+             |""".stripMargin)
+        // `b` is read on both sides: a scan that prunes a partition column reports no partitioning.
+        checkAnswer(df, Seq(Row(1L, 1L, 5L, 1L), Row(1L, 2L, 3L, 1L), Row(2L, 1L, 7L, 1L),
+          Row(2L, 2L, 6L, 1L)))
+        assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty,
+          "SPJ should be triggered")
+        val lScan = collectScans(df.queryExecution.executedPlan)
+          .filter(_.table.name() == "testcat.ns.l")
+        assert(lScan.size == 1 &&
+          lScan.head.outputOrdering.flatMap(_.child.references.map(_.name)) == Seq("a"))
+      }
+    }
+  }
+
   test("SPARK-47094: Support compatible buckets with less join keys than partition keys") {
     val table1 = "tab1e1"
     val table2 = "table2"
