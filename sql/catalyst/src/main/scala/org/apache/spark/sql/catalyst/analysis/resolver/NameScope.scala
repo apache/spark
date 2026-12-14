@@ -1634,10 +1634,14 @@ class NameScopeStack(
       if (nameTargetFromCurrentScope.candidates.nonEmpty) {
         nameTargetFromCurrentScope
       } else {
-        val nameTargetFromFallback = resolveMultipartNameFromOuterScopeOrAsVariable(
-          multipartName,
-          parameters
-        ).filterNot(_ => isUnresolvableAggregateInputReference(multipartName, parameters))
+        // The ownership check comes first, because resolving the name from the outer scope or as
+        // a variable can fail, e.g. on a field of a variable that is not a struct.
+        val nameTargetFromFallback =
+          if (isUnresolvableAggregateInputReference(multipartName, parameters)) {
+            None
+          } else {
+            resolveMultipartNameFromOuterScopeOrAsVariable(multipartName, parameters)
+          }
 
         nameTargetFromFallback.getOrElse {
           tryResolveOptionalReferenceAsNull(multipartName, parameters)

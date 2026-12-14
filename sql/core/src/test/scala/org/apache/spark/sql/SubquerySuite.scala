@@ -3822,4 +3822,27 @@ class SubquerySuite extends SharedSparkSession
       }
     }
   }
+
+  test("SPARK-62934: an ungrouped HAVING column does not resolve to a field of a variable") {
+    sql("DECLARE OR REPLACE VARIABLE info INT DEFAULT 1")
+    try {
+      val query = "SELECT store_id FROM VALUES (1, named_struct('status', 'open')) " +
+        "t(store_id, info) GROUP BY store_id HAVING info.status = 'open'"
+      val start = query.indexOf("info.status")
+      Seq(false, true).foreach { singlePassResolverEnabled =>
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassResolverEnabled.toString) {
+          checkError(
+            exception = intercept[AnalysisException](sql(query)),
+            condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+            sqlState = Some("42703"),
+            parameters = Map("objectName" -> "`info`.`status`", "proposal" -> "`t`.`store_id`"),
+            queryContext = Array(
+              ExpectedContext(fragment = "info.status", start = start, stop = start + 10)))
+        }
+      }
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS info")
+    }
+  }
 }
