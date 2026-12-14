@@ -127,3 +127,26 @@ SELECT col2 FROM hav_outer GROUP BY col2 HAVING (SELECT max(col1)) > 1;
 SELECT col2 FROM hav_outer GROUP BY col2 HAVING (SELECT col1);
 
 DROP VIEW hav_outer;
+
+-- A name in HAVING or ORDER BY that is a column of the aggregate input, neither grouped nor
+-- aggregated, and also a SELECT alias, an outer column or a session variable of a different type
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5;
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING abs(v) >= 2.5;
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING max(v) >= 3 AND v >= 2.5;
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY ROLLUP(k) HAVING v >= 2.5;
+SELECT k, max(ts) AS d
+FROM VALUES (1, DATE'2024-01-01', TIMESTAMP'2024-01-01 10:00:00'),
+            (2, DATE'2024-01-01', TIMESTAMP'2024-01-01 08:00:00') AS t(k, d, ts)
+GROUP BY k HAVING d > '2024-01-01 09:00:00';
+SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
+  SELECT k FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr) GROUP BY k HAVING count(*) >= hav_thr
+);
+DECLARE VARIABLE hav_thr DOUBLE DEFAULT 1.5;
+SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k HAVING count(*) >= hav_thr;
+SET VARIABLE hav_thr = 0.5;
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k ORDER BY count(*) * hav_thr DESC, k;
+DROP TEMPORARY VARIABLE hav_thr;

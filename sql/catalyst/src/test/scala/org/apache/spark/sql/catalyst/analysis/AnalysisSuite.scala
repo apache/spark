@@ -1834,6 +1834,36 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     )
   }
 
+  test("SPARK-62941: HAVING coerces a name re-resolved to a SELECT alias for the alias type") {
+    def havingCondition(query: String): Expression = {
+      getAnalyzer.execute(parsePlan(query)).collectFirst {
+        case Filter(condition, _: Aggregate) => condition
+      }.get
+    }
+
+    havingCondition(
+      """
+        |SELECT k, avg(v) AS v
+        |FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+        |GROUP BY k
+        |HAVING v >= 2.5""".stripMargin) match {
+      case GreaterThanOrEqual(v: AttributeReference, Cast(_: Literal, DoubleType, _, _)) =>
+        assert(v.name == "v" && v.dataType == DoubleType)
+      case other => fail(s"Unexpected HAVING condition: $other")
+    }
+
+    havingCondition(
+      """
+        |SELECT k, max(ts) AS d
+        |FROM VALUES (1, DATE'2024-01-01', TIMESTAMP'2024-01-01 10:00:00') AS t(k, d, ts)
+        |GROUP BY k
+        |HAVING d > '2024-01-01 09:00:00'""".stripMargin) match {
+      case GreaterThan(d: AttributeReference, Cast(_: Literal, TimestampType, _, _)) =>
+        assert(d.name == "d" && d.dataType == TimestampType)
+      case other => fail(s"Unexpected HAVING condition: $other")
+    }
+  }
+
   test("SPARK-39354: should be [TABLE_OR_VIEW_NOT_FOUND]") {
     assertAnalysisErrorCondition(parsePlan(
       s"""
