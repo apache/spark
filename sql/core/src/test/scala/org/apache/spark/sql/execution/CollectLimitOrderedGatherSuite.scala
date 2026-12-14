@@ -23,12 +23,15 @@ import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
 
-import org.apache.spark.{SparkContext, SparkEnv, SparkException, TaskContext}
+import org.scalatest.Assertions
+
+import org.apache.spark.{ShuffleDependency, SparkContext, SparkEnv, SparkException, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Dataset, QueryTest}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, UnsafeProjection}
-import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
+import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, RoundRobinPartitioning,
+  SinglePartition}
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryTableCatalog}
 import org.apache.spark.sql.connector.distributions.Distributions
@@ -89,25 +92,6 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
   /** Returns the `CollectLimitExec` that `df` is planned with. Requires AQE to be disabled. */
   private def plannedCollectLimit(df: Dataset[_]): CollectLimitExec = {
     df.queryExecution.executedPlan match {
-      case collectLimit: CollectLimitExec => collectLimit
-      case other => fail(s"Expected a CollectLimitExec, found:\n$other")
-    }
-  }
-
-  /**
-   * Returns the `CollectLimitExec` that `df` was executed with. With AQE, this is the one of the
-   * final plan, which is planned again with the completed query stages.
-   */
-  private def executedCollectLimit(df: Dataset[_]): CollectLimitExec = {
-    val executedPlan = df.queryExecution.executedPlan match {
-      // With AQE, the final plan runs as a result query stage.
-      case adaptive: AdaptiveSparkPlanExec => adaptive.executedPlan match {
-        case stage: QueryStageExec => stage.plan
-        case plan => plan
-      }
-      case plan => plan
-    }
-    executedPlan match {
       case collectLimit: CollectLimitExec => collectLimit
       case other => fail(s"Expected a CollectLimitExec, found:\n$other")
     }
@@ -301,36 +285,38 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  /** Returns a shuffle dependency of 4 empty partitions of a single column. */
+  private def shuffleDependency(partitioning: Partitioning) = {
+    val sc = spark.sparkContext
+    ShuffleExchangeExec.prepareShuffleDependency(
+      sc.parallelize(Seq.empty[InternalRow], 4),
+      Seq(AttributeReference("id", LongType)()),
+      partitioning,
+      new UnsafeRowSerializer(1),
+      SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(sc))
+  }
+
+  /** Returns an ordered gather of `dependency`. */
+  private def orderedGatherRDD(dependency: ShuffleDependency[Int, InternalRow, InternalRow]) = {
+    val sc = spark.sparkContext
+    new ShuffledRowRDD(dependency, SQLShuffleReadMetricsReporter.createShuffleReadMetrics(sc),
+      OrderedGatherOptions(spark.sessionState.conf, 4, 5), OrderedGatherMetrics(sc))
+  }
+
   test("ordered gather disallows shuffle merging") {
-    withOrderedGather() {
-      val sc = spark.sparkContext
-      val child = spark.range(0, 10, 1, 4).queryExecution.executedPlan
-      val gather = gatherRDD(CollectLimitExec(5, child).execute())
-      // Local mode never allows push-based shuffle merging, so allow it to check that the ordered
-      // gather disallows it. Merged map outputs lose their map indexes.
-      gather.dependency.setShuffleMergeAllowed(true)
-      gather.enableOrderedGather(
-        OrderedGatherOptions(spark.sessionState.conf, 4, 5), OrderedGatherMetrics(sc))
-      assert(!gather.dependency.shuffleMergeAllowed)
-    }
+    val dependency = shuffleDependency(SinglePartition)
+    // Local mode never allows push-based shuffle merging, so allow it to check that the ordered
+    // gather disallows it. Merged map outputs lose their map indexes.
+    dependency.setShuffleMergeAllowed(true)
+    assert(orderedGatherRDD(dependency).isOrderedGather)
+    assert(!dependency.shuffleMergeAllowed)
   }
 
   test("ordered gather requires a single-partition shuffle") {
-    val sc = spark.sparkContext
-    val shuffled = new ShuffledRowRDD(
-      ShuffleExchangeExec.prepareShuffleDependency(
-        sc.parallelize(Seq.empty[InternalRow], 4),
-        Seq(AttributeReference("id", LongType)()),
-        RoundRobinPartitioning(2),
-        new UnsafeRowSerializer(1),
-        SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(sc)),
-      SQLShuffleReadMetricsReporter.createShuffleReadMetrics(sc))
     val e = intercept[IllegalArgumentException] {
-      shuffled.enableOrderedGather(
-        OrderedGatherOptions(spark.sessionState.conf, 4, 5), OrderedGatherMetrics(sc))
+      orderedGatherRDD(shuffleDependency(RoundRobinPartitioning(2)))
     }
     assert(e.getMessage.contains("The ordered gather requires a single-partition shuffle"))
-    assert(!shuffled.isOrderedGather)
   }
 
   /** Collects the long values of `df` through `toLocalIterator`. */
@@ -554,6 +540,35 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
     assert(result.spoolFilesLeft.isEmpty)
   }
 
+  test("OrderedGatherIterator closes early map outputs instead of reading rows it cannot return") {
+    val metrics = OrderedGatherMetrics(spark.sparkContext)
+    val (values, closed) = runInTask(spark.sparkContext) { context =>
+      val closedMapIndexes = mutable.ArrayBuffer.empty[Int]
+      // Fails if a row that can never be returned is read.
+      def rows(returnable: Long*): Iterator[InternalRow] = longRows(returnable.iterator) ++
+        Iterator.continually[InternalRow](throw new IllegalStateException("Read a skipped row"))
+      def mapOutput(mapIndex: Int, mapRows: Iterator[InternalRow])
+          : (Int, Iterator[InternalRow], () => Unit) =
+        (mapIndex, mapRows, () => { closedMapIndexes += mapIndex; () })
+      val readMapOutputs = (start: Int, _: Int) => if (start == 0) {
+        new MapOutputBatch(Array(0), Iterator((0, longRows(Iterator(0L)), () => ())))
+      } else {
+        // The second batch reads map outputs [1, 4), with map output 1 last. Map output 2 spools
+        // the two rows that can still be returned, and none of map output 3 can be returned.
+        new MapOutputBatch(Array(1, 2, 3), Iterator(
+          mapOutput(2, rows(200L, 201L)),
+          mapOutput(3, rows()),
+          (1, longRows(Iterator(100L)), () => ())))
+      }
+      val gathered = new OrderedGatherIterator(context,
+        testOptions(numMaps = 4, limit = 3, maxBatchSize = 4), metrics,
+        new UnsafeRowSerializer(1), readMapOutputs)
+      (gathered.map(_.getLong(0)).toList, closedMapIndexes.toList)
+    }
+    assert(values === Seq(0L, 100L, 200L))
+    assert(closed === Seq(2, 3))
+  }
+
   /**
    * Runs an [[OrderedGatherIterator]] in a task over a single batch of `numMaps` map outputs that
    * lists `listed` and returns `returned`, a row each. Returns the error that the task fails with,
@@ -566,7 +581,8 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
       runInTask(spark.sparkContext) { context =>
         val readMapOutputs = (_: Int, _: Int) => new MapOutputBatch(
           listed.toArray,
-          returned.iterator.map(mapIndex => (mapIndex, longRows(Iterator(mapIndex.toLong)))))
+          returned.iterator.map(mapIndex =>
+            (mapIndex, longRows(Iterator(mapIndex.toLong)), () => ())))
         new OrderedGatherIterator(context, testOptions(numMaps, limit = -1, numMaps), metrics,
           new UnsafeRowSerializer(1), readMapOutputs).length
       }
@@ -588,9 +604,9 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
         val readMapOutputs = (_: Int, _: Int) => new MapOutputBatch(
           Array(0, 1, 2),
           Iterator(
-            (2, longRows(Iterator(200L, 201L))),
-            (1, failingRows),
-            (0, longRows(Iterator(0L)))))
+            (2, longRows(Iterator(200L, 201L)), () => ()),
+            (1, failingRows, () => ()),
+            (0, longRows(Iterator(0L)), () => ())))
         new OrderedGatherIterator(context, testOptions(numMaps = 3, limit = -1, maxBatchSize = 3),
           metrics, new UnsafeRowSerializer(1), readMapOutputs).length
       }
@@ -617,10 +633,30 @@ class CollectLimitOrderedGatherSuite extends QueryTest with SharedSparkSession {
 }
 
 /**
- * Helpers of `CollectLimitOrderedGatherSuite`. The ones that run in tasks are here, because the
- * suite is not serializable.
+ * Helpers of `CollectLimitOrderedGatherSuite`, some also used by
+ * `CollectLimitOrderedGatherClusterSuite`. The ones that run in tasks are here, because the suite
+ * is not serializable.
  */
 private object CollectLimitOrderedGatherSuite {
+
+  /**
+   * Returns the `CollectLimitExec` that `df` was executed with. With AQE, this is the one of the
+   * final plan, which is planned again with the completed query stages.
+   */
+  def executedCollectLimit(df: Dataset[_]): CollectLimitExec = {
+    val executedPlan = df.queryExecution.executedPlan match {
+      // With AQE, the final plan runs as a result query stage.
+      case adaptive: AdaptiveSparkPlanExec => adaptive.executedPlan match {
+        case stage: QueryStageExec => stage.plan
+        case plan => plan
+      }
+      case plan => plan
+    }
+    executedPlan match {
+      case collectLimit: CollectLimitExec => collectLimit
+      case other => Assertions.fail(s"Expected a CollectLimitExec, found:\n$other")
+    }
+  }
 
   /** The result of `CollectLimitOrderedGatherSuite.orderedGather`. */
   case class OrderedGatherResult(
@@ -664,7 +700,8 @@ private object CollectLimitOrderedGatherSuite {
     val (withRows, empty) = (start until end).partition(mapSizes(_) > 0)
     val listed = if (listEmpty) withRows ++ empty else withRows
     val outputs = arrivalOrder(listed.sorted).iterator.map { mapIndex =>
-      (mapIndex, longRows((0 until mapSizes(mapIndex)).iterator.map(mapOutputValue(mapIndex, _))))
+      (mapIndex, longRows((0 until mapSizes(mapIndex)).iterator.map(mapOutputValue(mapIndex, _))),
+        () => ())
     }
     new MapOutputBatch(listed.sorted.toArray, outputs)
   }

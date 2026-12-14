@@ -23,10 +23,8 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.shuffle.{BlockingShuffleManager, ShuffleBlockResolver, ShuffleHandle,
   ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteMetricsReporter, ShuffleWriter}
 import org.apache.spark.shuffle.sort.SortShuffleManager
-import org.apache.spark.sql.Dataset
 import org.apache.spark.sql.catalyst.{InternalRow, SQLConfHelper}
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 
@@ -39,27 +37,10 @@ import org.apache.spark.sql.internal.SQLConf
 class CollectLimitOrderedGatherClusterSuite
     extends SparkFunSuite with LocalSparkContext with SQLConfHelper {
 
+  import CollectLimitOrderedGatherSuite.executedCollectLimit
+
   private val numRows = 20000L
   private val numPartitions = 20
-
-  /**
-   * Returns the `CollectLimitExec` that `df` was executed with. With AQE, this is the one of the
-   * final plan, which is planned again with the completed query stages.
-   */
-  private def executedCollectLimit(df: Dataset[_]): CollectLimitExec = {
-    val executedPlan = df.queryExecution.executedPlan match {
-      // With AQE, the final plan runs as a result query stage.
-      case adaptive: AdaptiveSparkPlanExec => adaptive.executedPlan match {
-        case stage: QueryStageExec => stage.plan
-        case plan => plan
-      }
-      case plan => plan
-    }
-    executedPlan match {
-      case collectLimit: CollectLimitExec => collectLimit
-      case other => fail(s"Expected a CollectLimitExec, found:\n$other")
-    }
-  }
 
   /** Returns the `ShuffledRowRDD` that `rdd` gathers its rows with in partition order. */
   private def orderedGatherRDD(rdd: RDD[_]): ShuffledRowRDD = {
@@ -97,7 +78,11 @@ class CollectLimitOrderedGatherClusterSuite
           SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
           SQLConf.SHUFFLE_PARTITIONS.key -> numPartitions.toString,
           // So that a LIMIT + OFFSET of a sort is not planned as a top-K sort.
-          SQLConf.TOP_K_SORT_FALLBACK_THRESHOLD.key -> "1000") {
+          SQLConf.TOP_K_SORT_FALLBACK_THRESHOLD.key -> "1000",
+          // Read all map outputs in one batch, so that some arrive before their turn unless the
+          // reducer's executor holds exactly the lowest ones. With smaller batches, whether any
+          // map output is spooled would depend on which executor ran which map task.
+          SQLConf.LIMIT_INITIAL_NUM_PARTITIONS.key -> numPartitions.toString) {
           val sorted = spark.range(0, numRows, 1, numPartitions).orderBy(col("id").desc)
           val ids = (0L until numRows).reverse
           for ((df, expected) <- Seq(
@@ -240,7 +225,7 @@ class CollectLimitOrderedGatherFallbackSuite
         var collectLimit: CollectLimitExec = null
         var rdd: RDD[InternalRow] = null
         // The gather decides when the plan is built or executed, whichever reads it first.
-        withLogAppender(appender, loggerNames = Seq(classOf[ShuffledRowRDD].getName)) {
+        withLogAppender(appender, loggerNames = Seq(classOf[OrderedGatherIterator].getName)) {
           collectLimit = df.queryExecution.executedPlan match {
             case collectLimit: CollectLimitExec => collectLimit
             case other => fail(s"Expected a CollectLimitExec, found:\n$other")

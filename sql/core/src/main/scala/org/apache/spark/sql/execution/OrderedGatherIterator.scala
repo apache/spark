@@ -21,12 +21,15 @@ import java.io.{BufferedInputStream, BufferedOutputStream, FileInputStream, File
   InputStream}
 
 import scala.collection.mutable
+import scala.concurrent.duration._
 
 import org.apache.spark.{InterruptibleIterator, SparkContext, SparkEnv, SparkException,
   TaskContext}
 import org.apache.spark.errors.SparkCoreErrors
-import org.apache.spark.internal.config
+import org.apache.spark.internal.{config, Logging, LogKeys, LogThrottler}
 import org.apache.spark.serializer.Serializer
+import org.apache.spark.shuffle.ShuffleManager
+import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.SQLConf
@@ -87,13 +90,14 @@ private[execution] object OrderedGatherMetrics {
  * @param mapIndexes the indexes of the map outputs in the range that may have data to read, in
  *                   increasing order. The other map outputs in the range are empty.
  * @param outputs returns each of the `mapIndexes` map outputs exactly once, in any order, with its
- *                map index and rows, if read to the end. The rows of a map output must be read
- *                before the next map output is requested. A listed map output that is not returned
- *                fails the read with an internal error.
+ *                map index, its rows, if read to the end, and a function that closes it, which
+ *                skips the rows left. The rows of a map output must be read to the end, or it must
+ *                be closed, before the next map output is requested. A listed map output that is
+ *                not returned fails the read with an internal error.
  */
 private[execution] class MapOutputBatch(
     val mapIndexes: Array[Int],
-    val outputs: Iterator[(Int, Iterator[InternalRow])])
+    val outputs: Iterator[(Int, Iterator[InternalRow], () => Unit)])
 
 /**
  * Returns the map outputs of a single-partition shuffle in map index order, the same way driver
@@ -136,7 +140,7 @@ private[execution] class OrderedGatherIterator(
   private var batchStart = 0
   private var batchEnd = 0
   // The map outputs of the current batch, in arrival order.
-  private var batchOutputs: Iterator[(Int, Iterator[InternalRow])] = Iterator.empty
+  private var batchOutputs: Iterator[(Int, Iterator[InternalRow], () => Unit)] = Iterator.empty
   // The map indexes of the current batch whose map outputs may have data and have not arrived yet.
   private val pendingMapIndexes = new mutable.BitSet
   // The map outputs of the current batch that arrived before their turn, by map index. A spool is
@@ -231,7 +235,7 @@ private[execution] class OrderedGatherIterator(
    * one to return, and spooled otherwise.
    */
   private def takeArrivedMapOutput(): Unit = {
-    val (mapIndex, mapRows) = batchOutputs.next()
+    val (mapIndex, mapRows, closeMapOutput) = batchOutputs.next()
     if (!pendingMapIndexes.remove(mapIndex)) {
       throw SparkException.internalError(
         s"Unexpected map output $mapIndex when reading map outputs [$batchStart, $batchEnd)",
@@ -259,9 +263,11 @@ private[execution] class OrderedGatherIterator(
         // Register the spool before writing it, so that it is deleted if the task fails.
         spools(mapIndex) = spool
         spool.write(mapRows, maxRows)
-      } else {
-        // None of its rows can be returned, but they must be read before the next map output.
-        mapRows.foreach(_ => ())
+      }
+      // The rows left can never be returned. Skip them, rather than read them, before the next
+      // map output.
+      if (mapRows.hasNext) {
+        closeMapOutput()
       }
     }
   }
@@ -328,10 +334,7 @@ private[execution] class OrderedGatherIterator(
     /** The number of rows spooled. */
     def numRows: Long = rowsWritten
 
-    /**
-     * Writes at most `maxRows` of `mapRows`. The other rows are never returned, but are still read,
-     * because they must be read before the next map output.
-     */
+    /** Writes at most `maxRows` of `mapRows`. The other rows are never returned. */
     def write(mapRows: Iterator[InternalRow], maxRows: Long): Unit = {
       val out = Utils.tryInitializeResource(
           new BufferedOutputStream(new FileOutputStream(file), fileBufferSize)) { fileOut =>
@@ -339,13 +342,15 @@ private[execution] class OrderedGatherIterator(
       }
       Utils.tryWithSafeFinally {
         while (rowsWritten < maxRows && mapRows.hasNext) {
+          // `read` reads key-value pairs, so write a dummy key with each row. The serializer of a
+          // shuffle of rows, `UnsafeRowSerializer`, writes nothing for it.
+          out.writeKey(0)
           out.writeValue(mapRows.next())
           rowsWritten += 1
         }
       } {
         out.close()
       }
-      mapRows.foreach(_ => ())
       val spoolSize = file.length()
       context.taskMetrics().incDiskBytesSpilled(spoolSize)
       metrics.spoolSize += spoolSize
@@ -374,4 +379,31 @@ private[execution] class OrderedGatherIterator(
       file.delete()
     }
   }
+}
+
+private[execution] object OrderedGatherIterator extends Logging {
+
+  // The shuffle manager is the same for every query of the JVM, so the warning of
+  // `logArrivalOrderGather` says the same each time.
+  private val arrivalOrderGatherLogThrottler =
+    new LogThrottler(bucketSize = 1, tokenRecoveryInterval = 1.hour)
+
+  /**
+   * Logs that the `CollectLimitExec` gather returns the child partitions in arrival order, since
+   * the ordered gather cannot read the shuffles of `shuffleManager`. At most once an hour.
+   */
+  private[execution] def logArrivalOrderGather(shuffleManager: ShuffleManager): Unit =
+    arrivalOrderGatherLogThrottler.throttled { skipped =>
+      logWarning(log"The CollectLimitExec gather returns the child partitions in arrival " +
+        log"order: the ordered gather cannot read the shuffles of " +
+        log"${MDC(LogKeys.CLASS_NAME, shuffleManager.getClass.getName)} (" +
+        log"${MDC(LogKeys.NUM_SKIPPED, skipped)} warnings skipped since the last one).")
+    }
+
+  /** Whether the ordered gather can read the shuffles of `shuffleManager` in map index order. */
+  private[execution] def supportsOrderedGather(shuffleManager: ShuffleManager): Boolean =
+    shuffleManager match {
+      case _: SortShuffleManager => true
+      case _ => false
+    }
 }

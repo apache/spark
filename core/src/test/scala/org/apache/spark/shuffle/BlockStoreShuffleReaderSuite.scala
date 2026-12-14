@@ -20,6 +20,8 @@ package org.apache.spark.shuffle
 import java.io.{ByteArrayOutputStream, InputStream}
 import java.nio.ByteBuffer
 
+import scala.collection.mutable
+
 import org.mockito.ArgumentMatchers.{any, eq => meq}
 import org.mockito.Mockito.{mock, when}
 
@@ -159,12 +161,15 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
    *
    * @param listedMapIndex the map index that the blocks of map output `m` are listed with.
    * @param remoteMapIndexes map outputs served by a remote block store.
+   * @param localBuffers collects the buffers of the local map outputs, to check their release.
    */
   private def mapOutputReader(
       mapValues: Seq[Seq[Int]],
       numReducePartitions: Int = 1,
       listedMapIndex: Int => Int = identity,
-      remoteMapIndexes: Set[Int] = Set.empty): BlockStoreShuffleReader[Int, Int] = {
+      remoteMapIndexes: Set[Int] = Set.empty,
+      localBuffers: mutable.Buffer[RecordingManagedBuffer] = mutable.Buffer.empty)
+    : BlockStoreShuffleReader[Int, Int] = {
     val testConf = new SparkConf(false)
     sc = new SparkContext("local", "test", testConf)
 
@@ -197,7 +202,9 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
       remoteMapIndexes.contains(blockId.asInstanceOf[ShuffleBlockId].mapId.toInt - 100)
     }
     localBlocks.foreach { case ((blockId, _, _), buffer) =>
-      when(blockManager.getLocalBlockData(meq(blockId))).thenReturn(buffer)
+      val recordingBuffer = new RecordingManagedBuffer(buffer)
+      localBuffers += recordingBuffer
+      when(blockManager.getLocalBlockData(meq(blockId))).thenReturn(recordingBuffer)
     }
     if (remoteBlocks.nonEmpty) {
       // The mocked client returns the requested remote buffers synchronously, without network I/O.
@@ -245,7 +252,7 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
     val numMaps = 4
     val (mapIndexes, mapOutputIterator) =
       mapOutputReader((0 until numMaps).map(mapIndex => 0 to mapIndex)).readMapOutputs()
-    val mapOutputs = mapOutputIterator.map { case (mapIndex, records) =>
+    val mapOutputs = mapOutputIterator.map { case (mapIndex, records, _) =>
       mapIndex -> records.map(record => (record._1, record._2)).toList
     }.toList
     assert(mapIndexes.toSeq === (0 until numMaps))
@@ -261,7 +268,7 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
     val (mapIndexes, mapOutputIterator) = mapOutputReader(
       (0 until numMaps).map(mapIndex => 0 to mapIndex), remoteMapIndexes = Set(1, 3))
       .readMapOutputs()
-    val mapOutputs = mapOutputIterator.map { case (mapIndex, records) =>
+    val mapOutputs = mapOutputIterator.map { case (mapIndex, records, _) =>
       mapIndex -> records.map(record => (record._1, record._2)).toList
     }.toList
     assert(mapIndexes.toSeq === (0 until numMaps))
@@ -269,6 +276,26 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
     assert(mapOutputs.map(_._1) !== (0 until numMaps))
     mapOutputs.foreach { case (mapIndex, records) =>
       assert(records === (0 to mapIndex).map(value => (mapIndex, value)))
+    }
+  }
+
+  test("readMapOutputs() releases the block of a map output that is closed without being read") {
+    val numMaps = 3
+    val localBuffers = mutable.Buffer.empty[RecordingManagedBuffer]
+    val reader = mapOutputReader(
+      (0 until numMaps).map(mapIndex => 0 to 10), localBuffers = localBuffers)
+    val (_, mapOutputs) = reader.readMapOutputs()
+    // The fetcher only releases the block it returned last, so a map output that is neither read
+    // to the end nor closed would keep its block until the end of the task.
+    val closedMapIndexes = mapOutputs.map { case (mapIndex, _, close) =>
+      close()
+      mapIndex
+    }.toList
+    assert(closedMapIndexes.sorted === (0 until numMaps))
+    assert(localBuffers.size === numMaps)
+    localBuffers.foreach { buffer =>
+      assert(buffer.callsToRetain === 1)
+      assert(buffer.callsToRelease === 1)
     }
   }
 

@@ -89,9 +89,9 @@ case class CollectLimitExec(
   private lazy val orderedGather: Boolean =
     childMayBeOrdered && conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED) && {
       val shuffleManager = SparkEnv.get.blockingShuffleManager
-      val supported = ShuffledRowRDD.supportsOrderedGather(shuffleManager)
+      val supported = OrderedGatherIterator.supportsOrderedGather(shuffleManager)
       if (!supported) {
-        ShuffledRowRDD.logArrivalOrderGather(shuffleManager)
+        OrderedGatherIterator.logArrivalOrderGather(shuffleManager)
       }
       supported
     }
@@ -109,14 +109,12 @@ case class CollectLimitExec(
         } else {
           childRDD
         }
-        val shuffled = new ShuffledRowRDD(
-          ShuffleExchangeExec.prepareShuffleDependency(
-            locallyLimited,
-            child.output,
-            SinglePartition,
-            serializer,
-            writeMetrics),
-          readMetrics)
+        val dependency = ShuffleExchangeExec.prepareShuffleDependency(
+          locallyLimited,
+          child.output,
+          SinglePartition,
+          serializer,
+          writeMetrics)
         // Return the child partitions in partition index order, so that LIMIT and OFFSET apply
         // to the same rows as on the driver. This matters when the child is sorted, at any LIMIT:
         // only a LIMIT, or a LIMIT with an OFFSET, over a sort or a projection of a sort is
@@ -128,10 +126,11 @@ case class CollectLimitExec(
         // arrival order, and relies on the best-effort `InsertSortForLimitAndOffset`. It is not
         // covered by the ordered gather yet.
         if (orderedGather) {
-          shuffled.enableOrderedGather(
+          new ShuffledRowRDD(dependency, readMetrics,
             OrderedGatherOptions(conf, childRDD.getNumPartitions, limit), orderedGatherMetrics)
+        } else {
+          new ShuffledRowRDD(dependency, readMetrics)
         }
-        shuffled
       }
       if (limit >= 0) {
         if (offset > 0) {

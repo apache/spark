@@ -99,10 +99,12 @@ private[spark] class BlockStoreShuffleReader[K, C](
    * put them back in map index order. Requires no aggregation, no key ordering, and one block per
    * map output.
    *
-   * @return the map indexes to expect, in increasing order, and each of those map outputs with its
-   *         records, in arrival order. Read a map output's records before asking for the next one.
+   * @return the map indexes to expect, in increasing order, and each of those map outputs, in
+   *         arrival order, with its records and a function that closes it. Before asking for the
+   *         next map output, read the records of this one to the end, or close it to skip the
+   *         records left, which are then not read or counted as read.
    */
-  def readMapOutputs(): (Array[Int], Iterator[(Int, Iterator[Product2[K, C]])]) = {
+  def readMapOutputs(): (Array[Int], Iterator[(Int, Iterator[Product2[K, C]], () => Unit)]) = {
     require(dep.aggregator.isEmpty && dep.keyOrdering.isEmpty,
       "Map outputs can only be read separately without aggregation and key ordering")
     val blocks = blocksByAddress.toArray
@@ -116,10 +118,10 @@ private[spark] class BlockStoreShuffleReader[K, C](
     val fetcher = createFetcherIterator(blocks.iterator, requestsInMapIndexOrder = true)
     val streams = fetcher.toCompletionIterator
     val serializerInstance = dep.serializer.newInstance()
-    val mapOutputs = new Iterator[(Int, Iterator[Product2[K, C]])] {
+    val mapOutputs = new Iterator[(Int, Iterator[Product2[K, C]], () => Unit)] {
       override def hasNext: Boolean = streams.hasNext
 
-      override def next(): (Int, Iterator[Product2[K, C]]) = {
+      override def next(): (Int, Iterator[Product2[K, C]], () => Unit) = {
         if (!hasNext) {
           throw SparkCoreErrors.endOfStreamError()
         }
@@ -131,17 +133,21 @@ private[spark] class BlockStoreShuffleReader[K, C](
           throw SparkException.internalError(
             s"Unknown map index for shuffle block $blockId", category = "SHUFFLE")
         }
-        val records = serializerInstance.deserializeStream(wrappedStream).asKeyValueIterator.map {
-          record =>
-            readMetrics.incRecordsRead(1)
-            record.asInstanceOf[Product2[K, C]]
+        val deserializationStream = serializerInstance.deserializeStream(wrappedStream)
+        val records = deserializationStream.asKeyValueIterator.map { record =>
+          readMetrics.incRecordsRead(1)
+          record.asInstanceOf[Product2[K, C]]
         }
-        (mapIndex, new InterruptibleIterator[Product2[K, C]](context, records))
+        // Closing the stream releases the fetched block, as reading it to the end does, so that
+        // the fetcher can move on to the next one.
+        (mapIndex, new InterruptibleIterator[Product2[K, C]](context, records),
+          () => deserializationStream.close())
       }
     }
     // Update the context task metrics once all map outputs have been read.
     val metricIter = CompletionIterator[
-      (Int, Iterator[Product2[K, C]]), Iterator[(Int, Iterator[Product2[K, C]])]](
+      (Int, Iterator[Product2[K, C]], () => Unit),
+      Iterator[(Int, Iterator[Product2[K, C]], () => Unit)]](
       mapOutputs, context.taskMetrics().mergeShuffleReadMetrics())
     (mapIndexes, new InterruptibleIterator(context, metricIter))
   }

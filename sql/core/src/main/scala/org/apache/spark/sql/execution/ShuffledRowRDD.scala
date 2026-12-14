@@ -19,12 +19,9 @@ package org.apache.spark.sql.execution
 
 import java.util.Arrays
 
-import scala.concurrent.duration._
-
 import org.apache.spark._
-import org.apache.spark.internal.{Logging, LogKeys, LogThrottler}
 import org.apache.spark.rdd.RDD
-import org.apache.spark.shuffle.{BlockStoreShuffleReader, ShuffleManager}
+import org.apache.spark.shuffle.BlockStoreShuffleReader
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
@@ -130,11 +127,15 @@ class CoalescedPartitioner(val parent: Partitioner, val partitionStartIndices: A
  * `dependency.partitioner` is the original partitioner used to partition
  * map output, and `dependency.partitioner.numPartitions` is the number of pre-shuffle partitions
  * (i.e. the number of partitions of the map output).
+ *
+ * With `orderedGather`, the options and metrics of an [[OrderedGatherIterator]], this RDD must have
+ * a single partition, and returns the map outputs in map index order. See `CollectLimitExec`.
  */
 class ShuffledRowRDD(
     var dependency: ShuffleDependency[Int, InternalRow, InternalRow],
     metrics: Map[String, SQLMetric],
-    partitionSpecs: Array[ShufflePartitionSpec])
+    partitionSpecs: Array[ShufflePartitionSpec],
+    orderedGather: Option[(OrderedGatherOptions, OrderedGatherMetrics)] = None)
   extends RDD[InternalRow](dependency.rdd.context, Nil)
   with org.apache.spark.rdd.ShuffleReducePartitionMapping {
 
@@ -166,21 +167,25 @@ class ShuffledRowRDD(
       Array.tabulate(dependency.partitioner.numPartitions)(i => CoalescedPartitionSpec(i, i + 1)))
   }
 
-  // Set when the map outputs must be returned in map index order. See `enableOrderedGather`.
-  private var orderedGather: Option[(OrderedGatherOptions, OrderedGatherMetrics)] = None
-
-  /** Makes this single-partition RDD return the map outputs in map index order. */
-  private[execution] def enableOrderedGather(
+  /** Returns the map outputs of a single-partition shuffle in map index order. */
+  private[execution] def this(
+      dependency: ShuffleDependency[Int, InternalRow, InternalRow],
+      metrics: Map[String, SQLMetric],
       options: OrderedGatherOptions,
-      gatherMetrics: OrderedGatherMetrics): this.type = {
+      gatherMetrics: OrderedGatherMetrics) = {
+    this(dependency, metrics,
+      Array.tabulate[ShufflePartitionSpec](dependency.partitioner.numPartitions)(
+        i => CoalescedPartitionSpec(i, i + 1)),
+      Some((options, gatherMetrics)))
+  }
+
+  if (orderedGather.isDefined) {
     // The ordered gather reads all map outputs into this RDD's only partition, in map index order.
     // With more than one output partition, each would only hold part of every map output.
     require(partitionSpecs.length == 1 && dependency.partitioner.numPartitions == 1,
       "The ordered gather requires a single-partition shuffle")
     // Merged map outputs would lose the map index of their rows.
     dependency.setShuffleMergeAllowed(false)
-    orderedGather = Some((options, gatherMetrics))
-    this
   }
 
   private[execution] def isOrderedGather: Boolean = orderedGather.isDefined
@@ -253,8 +258,8 @@ class ShuffledRowRDD(
       reader match {
         case blockReader: BlockStoreShuffleReader[_, _] =>
           val (mapIndexes, mapOutputs) = blockReader.readMapOutputs()
-          new MapOutputBatch(mapIndexes, mapOutputs.map { case (mapIndex, records) =>
-            (mapIndex, records.map(_._2.asInstanceOf[InternalRow]))
+          new MapOutputBatch(mapIndexes, mapOutputs.map { case (mapIndex, records, close) =>
+            (mapIndex, records.map(_._2.asInstanceOf[InternalRow]), close)
           })
         case _ =>
           // Without per-map reads, the map outputs could not be returned in order. Fail rather
@@ -274,7 +279,7 @@ class ShuffledRowRDD(
     orderedGather match {
       case Some((options, gatherMetrics)) =>
         // The CollectLimitExec gather returns the map outputs in map index order, so that LIMIT
-        // and OFFSET apply to the same rows as driver collection. See `enableOrderedGather`.
+        // and OFFSET apply to the same rows as driver collection.
         return computeOrderedGather(options, gatherMetrics, context)
       case None =>
     }
@@ -328,31 +333,4 @@ class ShuffledRowRDD(
     super.clearDependencies()
     dependency = null
   }
-}
-
-object ShuffledRowRDD extends Logging {
-
-  // The shuffle manager is the same for every query of the JVM, so the warning of
-  // `logArrivalOrderGather` says the same each time.
-  private val arrivalOrderGatherLogThrottler =
-    new LogThrottler(bucketSize = 1, tokenRecoveryInterval = 1.hour)
-
-  /**
-   * Logs that the `CollectLimitExec` gather returns the child partitions in arrival order, since
-   * the ordered gather cannot read the shuffles of `shuffleManager`. At most once an hour.
-   */
-  private[execution] def logArrivalOrderGather(shuffleManager: ShuffleManager): Unit =
-    arrivalOrderGatherLogThrottler.throttled { skipped =>
-      logWarning(log"The CollectLimitExec gather returns the child partitions in arrival " +
-        log"order: the ordered gather cannot read the shuffles of " +
-        log"${MDC(LogKeys.CLASS_NAME, shuffleManager.getClass.getName)} (" +
-        log"${MDC(LogKeys.NUM_SKIPPED, skipped)} warnings skipped since the last one).")
-    }
-
-  /** Whether the ordered gather can read the shuffles of `shuffleManager` in map index order. */
-  private[execution] def supportsOrderedGather(shuffleManager: ShuffleManager): Boolean =
-    shuffleManager match {
-      case _: SortShuffleManager => true
-      case _ => false
-    }
 }
