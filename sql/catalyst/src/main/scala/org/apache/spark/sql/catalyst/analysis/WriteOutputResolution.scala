@@ -74,7 +74,7 @@ private[sql] object WriteOutputResolution {
     val (projection, autoFilledGenCols) = resolveOutput(StoredExpressionText.parse)
     val rebuiltTable = v2Write.table match {
       case r: DataSourceV2Relation =>
-        val cleaned = r.output.map(CharVarcharUtils.cleanAttrMetadata)
+        val cleaned = r.output.map(CharVarcharUtils.cleanWriteTargetAttr)
         val newOutput = GeneratedColumn.markAutoFilledGeneratedColumns(cleaned, autoFilledGenCols)
         if (projection != v2Write.query || newOutput != r.output) {
           val cleanedRelation = r.copy(output = newOutput)

@@ -545,15 +545,34 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     !conf.getConf(SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL)
 
   /**
-   * The CHAR/VARCHAR type of `attr` restored from its metadata. While [[trustsNestedNotNull]]
-   * holds for the session, it takes the nested nullability of the type of `attr` where the two
-   * have the same shape; otherwise it is the metadata type, whose nested fields, elements and
-   * values are all nullable. The type string in the metadata does not record a nested NOT NULL,
-   * so a write resolved against it would not check one.
+   * The CHAR/VARCHAR type of `attr` restored from its metadata, parsed against the type of `attr`
+   * as by `getRawType(dataType, metadata)`, so that struct field names that need quoting parse.
+   * While [[trustsNestedNotNull]] holds for the session, it takes the nested nullability of the
+   * type of `attr` where the two have the same shape; otherwise it is the metadata type, whose
+   * nested fields, elements and values are all nullable. The type string in the metadata does not
+   * record a nested NOT NULL, so a write resolved against it would not check one.
    */
   def getRawTypeWithNullability(attr: Attribute): Option[DataType] = {
-    getRawType(attr.metadata).map { rawType =>
+    getRawType(attr.dataType, attr.metadata).map { rawType =>
       if (trustsNestedNotNull(SQLConf.get)) withNullabilityOf(rawType, attr.dataType) else rawType
+    }
+  }
+
+  /**
+   * The column `attr` of a write target without its CHAR/VARCHAR metadata, once the write output
+   * is resolved against [[getRawTypeWithNullability]] of `attr`. While [[trustsNestedNotNull]]
+   * does not hold, that type has no nested NOT NULL, so the column takes its nested nullability.
+   * Otherwise the resolved write would be resolved again against the nested NOT NULL of the
+   * column's own type, and would check it.
+   */
+  def cleanWriteTargetAttr(attr: AttributeReference): AttributeReference = {
+    val cleaned = cleanAttrMetadata(attr)
+    if (trustsNestedNotNull(SQLConf.get)) {
+      cleaned
+    } else {
+      getRawTypeWithNullability(attr)
+        .map(rawType => cleaned.withDataType(withNullabilityOf(attr.dataType, rawType)))
+        .getOrElse(cleaned)
     }
   }
 
