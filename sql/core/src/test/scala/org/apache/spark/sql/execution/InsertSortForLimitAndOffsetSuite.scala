@@ -243,10 +243,16 @@ class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
         (_.limit(3), Seq(Row(10, -10), Row(9, -9), Row(8, -8))),
         (_.filter($"c1" % 2 === 0).limit(2), Seq(Row(10, -10), Row(8, -8))),
         (_.offset(7), Seq(Row(3, -3), Row(2, -2), Row(1, -1))),
-        (_.limit(5).offset(2), Seq(Row(8, -8), Row(7, -7), Row(6, -6)))
+        (_.limit(5).offset(2), Seq(Row(8, -8), Row(7, -7), Row(6, -6))),
+        // The scan does not read the sort key unless the rule adds it.
+        (_.select($"c2").limit(3), Seq(Row(-10), Row(-9), Row(-8))),
+        (_.select($"c2").offset(7), Seq(Row(-3), Row(-2), Row(-1))),
+        (_.select($"c2").limit(5).offset(2), Seq(Row(-8), Row(-7), Row(-6))),
+        (_.filter($"c1" % 2 === 0).select($"c2").limit(2), Seq(Row(-10), Row(-8)))
       ).foreach { case (query, expected) =>
         // The query either reads a cache that is already built, or builds it.
-        Seq(true, false).foreach { materialized =>
+        for (materialized <- Seq(true, false); aqe <- Seq("true", "false")) withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
           val cached = sorted.cache()
           try {
             if (materialized) cached.count()
@@ -276,7 +282,12 @@ class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
           "SELECT * FROM sorted LIMIT 3 OFFSET 2" -> offset2,
           // These do not name the cache, but read it because they contain the cached query.
           s"SELECT * FROM ($sortedQuery) LIMIT 3" -> first3,
-          s"SELECT * FROM ($sortedQuery) LIMIT 3 OFFSET 2" -> offset2
+          s"SELECT * FROM ($sortedQuery) LIMIT 3 OFFSET 2" -> offset2,
+          // The scan does not read the sort key unless the rule adds it.
+          "SELECT c2 FROM sorted LIMIT 3" -> first3.map(r => Row(r(1))),
+          "SELECT c2 FROM sorted LIMIT 3 OFFSET 2" -> offset2.map(r => Row(r(1))),
+          s"SELECT c2 FROM ($sortedQuery) LIMIT 3" -> first3.map(r => Row(r(1))),
+          s"SELECT c2 FROM ($sortedQuery) LIMIT 3 OFFSET 2" -> offset2.map(r => Row(r(1)))
         ).foreach { case (query, expected) =>
           assertReadsCacheInPartitions(sql(query))
           withTable("t") {

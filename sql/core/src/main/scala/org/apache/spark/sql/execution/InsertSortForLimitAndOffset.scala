@@ -17,11 +17,13 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.sql.catalyst.expressions.SortOrder
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{Project, Sort}
 import org.apache.spark.sql.catalyst.plans.physical.{PartitioningCollection, RangePartitioning,
   SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.python.{EvalPythonExec, EvalPythonUDTFExec}
 import org.apache.spark.sql.internal.SQLConf
@@ -74,6 +76,24 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
       plan: SparkPlan): Option[(Seq[SortOrder], SparkPlan)] = plan match {
     case p: SortExec if p.global => Some(p.sortOrder, p)
     case p @ GloballySorted(ordering) => Some(ordering, p)
+    case s: InMemoryTableScanExec =>
+      // The scan of a cached global sort. Make it read the ordering columns, which the sort after
+      // the shuffle needs, also when the query does not select them.
+      cachedGlobalOrdering(s).map { ordering =>
+        val orderingCols = ordering.flatMap(_.references)
+        if (orderingCols.forall(s.outputSet.contains)) {
+          (ordering, s)
+        } else {
+          val newScan = s.copy(attributes = s.relation.output.filter(a =>
+            s.outputSet.contains(a) || orderingCols.contains(a)))
+          newScan.copyTagsFrom(s)
+          // The scan no longer computes the projection it was planned from, but a subset of the
+          // columns of the cache, so link it to the cache. AQE replaces the logical node a query
+          // stage links to, and the new scan does not output what the projection outputs.
+          newScan.setLogicalLink(s.relation)
+          (ordering, newScan)
+        }
+      }
     case p: UnaryExecNode if
         p.isInstanceOf[LocalLimitExec] ||
           p.isInstanceOf[WholeStageCodegenExec] ||
@@ -178,5 +198,21 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
             SortOrder.orderingSatisfies(plan.outputOrdering, ordering) =>
           ordering
       }
+  }
+
+  /**
+   * The ordering of a cached global sort, over the columns of the cache. For an adaptive cached
+   * plan, the scan of the cache reports its ordering only once the cache is built, so take it from
+   * the current plan of the cache, which has the exchanges already before it is built.
+   */
+  private def cachedGlobalOrdering(scan: InMemoryTableScanExec): Option[Seq[SortOrder]] = {
+    val cachedPlan = scan.relation.cachedPlan match {
+      case adaptive: AdaptiveSparkPlanExec => adaptive.executedPlan
+      case other => other
+    }
+    val attrMap = AttributeMap(cachedPlan.output.zip(scan.relation.output))
+    GloballySorted.unapply(cachedPlan).map(_.map(_.transform {
+      case a: Attribute => attrMap.getOrElse(a, a)
+    }.asInstanceOf[SortOrder]))
   }
 }
