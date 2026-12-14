@@ -123,8 +123,10 @@ class HigherOrderFunctionResolver(
     }
 
     val higherOrderFunctionWithResolvedArguments =
-      partiallyResolvedHigherOrderFunction
-        .withNewChildren(resolvedArguments ++ partiallyResolvedHigherOrderFunction.functions)
+      ResolvesExpressionChildren.withNewChildrenKeepingRuntimeMetadata(
+        partiallyResolvedHigherOrderFunction,
+        resolvedArguments ++ partiallyResolvedHigherOrderFunction.functions
+      )
 
     val functionWithCoercedArguments =
       coerceMapZipWithArgumentTypesForBinding(higherOrderFunctionWithResolvedArguments)

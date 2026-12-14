@@ -732,7 +732,10 @@ class ExpressionResolver(
         val newChildren = baseGroupingSets.children.map { expression =>
           resolveGroupingExpressionsElement(expression, unresolvedAggregate)
         }
-        baseGroupingSets.withNewChildren(newChildren)
+        ResolvesExpressionChildren.withNewChildrenKeepingRuntimeMetadata(
+          baseGroupingSets,
+          newChildren
+        )
       case other =>
         resolveGroupingExpressionsElement(other, unresolvedAggregate)
     }

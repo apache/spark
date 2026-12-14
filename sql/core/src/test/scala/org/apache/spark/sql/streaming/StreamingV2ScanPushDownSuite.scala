@@ -31,10 +31,10 @@ import org.scalatest.BeforeAndAfter
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, Encoder, Encoders, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, ProjectingInternalRow, StructFilters}
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, ArrayContains, AttributeReference, AttributeSet, BoundReference, Cast, Divide, EqualTo, EvalMode, Expression, GetArrayItem, GetStructField, GreaterThan, In, IsNotNull, LeafExpression, LessThan, Literal, Or, OuterReference, Pow, Predicate => CatalystPredicate, Rand, RLike, ScalarSubquery, ScalaUDF, TypeOf}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, ArrayContains, Attribute, AttributeReference, AttributeSet, BoundReference, Cast, Divide, EqualTo, EvalMode, Expression, GetArrayItem, GetStructField, GreaterThan, In, IsNotNull, LeafExpression, LessThan, Literal, NamedLambdaVariable, Or, OuterReference, Pow, Predicate => CatalystPredicate, Rand, RLike, ScalarSubquery, ScalaUDF, TypeOf}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, InferFiltersFromConstraints, InferFiltersFromGenerate, PruneFilters}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LocalRelation, LogicalPlan, Project, Union, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.trees.TreePattern.CAPTURED_CHAR_ATTRIBUTE
@@ -2050,6 +2050,13 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
       AttributeReference("k", StringType, nullable = true, padding.mark(declared, policy))()))
     val p = input(padding.Raw)
     val u = p.union(input(padding.Padded))
+    def nested(policy: padding.Value): Dataset[Row] = Dataset.ofRows(spark, LocalRelation(
+      AttributeReference("a", ArrayType(StructType(Seq(
+        StructField("k", StringType, nullable = true, padding.mark(declared, policy))))))()))
+    val pa = nested(padding.Raw)
+    val ua = pa.union(nested(padding.Padded))
+    def mixed(attrs: Iterable[Attribute]): Boolean =
+      attrs.forall(a => padding.get(a.metadata).contains(padding.Mixed))
     // An unsupported plan fails here instead of falling back to the fixed-point analyzer.
     for (singlePass <- Seq(false, true)) {
       withSQLConf(
@@ -2065,9 +2072,25 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
           for (filtered <- Seq(u.where(c === "a  "), u.select(c.as("x")).where(c === "a  "))) {
             val plan = filtered.queryExecution.analyzed
             val references = plan.collectFirst { case f: Filter => f.condition.references }.get
-            assert(references.forall(a => padding.get(a.metadata).contains(padding.Mixed)),
+            assert(mixed(references),
               (singlePass, plan.treeString, references.map(a => padding.get(a.metadata))))
           }
+          val kId = u.queryExecution.analyzed.output.head.exprId
+          val cubed = u.cube(c).count().queryExecution.analyzed
+          val keys = cubed.collect {
+            case op if !op.isInstanceOf[Union] && !op.isInstanceOf[LeafNode] =>
+              op.expressions.flatMap(_.references).filter(_.exprId == kId)
+          }.flatten
+          assert(keys.nonEmpty && mixed(keys), (singlePass, cubed.treeString))
+        }
+        for (c <- Seq(ua("a"), pa("a"))) {
+          val plan = ua.select(transform(c, x => x("k") === "a  ")).queryExecution.analyzed
+          val fields = plan.expressions.flatMap(_.collect {
+            case v: NamedLambdaVariable => v.dataType.asInstanceOf[StructType].head
+          })
+          assert(fields.nonEmpty &&
+            fields.forall(f => padding.get(f.metadata).contains(padding.Mixed)),
+            (singlePass, plan.treeString))
         }
       }
     }
