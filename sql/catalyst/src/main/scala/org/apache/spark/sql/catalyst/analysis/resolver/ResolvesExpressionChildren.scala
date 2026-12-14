@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   TernaryExpression,
   UnaryExpression
 }
+import org.apache.spark.sql.catalyst.trees.TreePattern.CAPTURED_CHAR_ATTRIBUTE
 
 trait ResolvesExpressionChildren {
 
@@ -36,7 +37,7 @@ trait ResolvesExpressionChildren {
       unresolvedExpression: UnaryExpression,
       resolveChild: Expression => Expression): Expression = {
     val newChildren = Seq(resolveChild(unresolvedExpression.child))
-    unresolvedExpression.withNewChildren(newChildren)
+    withNewChildren(unresolvedExpression, newChildren)
   }
 
   /**
@@ -47,7 +48,7 @@ trait ResolvesExpressionChildren {
       resolveChild: Expression => Expression): Expression = {
     val newChildren =
       Seq(resolveChild(unresolvedExpression.left), resolveChild(unresolvedExpression.right))
-    unresolvedExpression.withNewChildren(newChildren)
+    withNewChildren(unresolvedExpression, newChildren)
   }
 
   /**
@@ -61,7 +62,7 @@ trait ResolvesExpressionChildren {
       resolveChild(unresolvedExpression.second),
       resolveChild(unresolvedExpression.third)
     )
-    unresolvedExpression.withNewChildren(newChildren)
+    withNewChildren(unresolvedExpression, newChildren)
   }
 
   /**
@@ -76,7 +77,7 @@ trait ResolvesExpressionChildren {
       resolveChild(unresolvedExpression.third),
       resolveChild(unresolvedExpression.fourth)
     )
-    unresolvedExpression.withNewChildren(newChildren)
+    withNewChildren(unresolvedExpression, newChildren)
   }
 
   /**
@@ -104,6 +105,19 @@ trait ResolvesExpressionChildren {
         newChildren += resolveChild(childrenIterator.next())
       }
 
-      unresolvedExpression.withNewChildren(newChildren.toSeq)
+      withNewChildren(unresolvedExpression, newChildren.toSeq)
+  }
+
+  // A resolved Dataset Column can be rebound to a different CHAR read policy, which is runtime
+  // metadata that equality ignores, so compare its children by reference.
+  private def withNewChildren(
+      unresolvedExpression: Expression,
+      newChildren: Seq[Expression]): Expression = {
+    if (unresolvedExpression.containsPattern(CAPTURED_CHAR_ATTRIBUTE)) {
+      val newChildrenIterator = newChildren.iterator
+      unresolvedExpression.mapChildrenWithReferenceEquality(_ => newChildrenIterator.next())
+    } else {
+      unresolvedExpression.withNewChildren(newChildren)
+    }
   }
 }

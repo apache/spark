@@ -1281,17 +1281,20 @@ class ExpressionResolver(
       expressionIdAssigner.mapOuterReference(attributeReference)
     }
 
+    // A Dataset Column can retain a union child's ExprId but not the union's CHAR read policy,
+    // including when it refers to a column that a projection below hides.
     val existingAttributeWithId = scopes.current.getAttributeById(resultAttribute.exprId)
-    val resultAttributeWithNullability = if (existingAttributeWithId.isEmpty) {
-      resultAttribute
+    val boundAttribute = if (!inOuterReferenceSubtree &&
+        attributeReference.containsTag(AttributeReferenceTreeBits.capturedChar)) {
+      existingAttributeWithId
+        .orElse(scopes.current.getHiddenAttributeById(resultAttribute.exprId))
+        .fold(resultAttribute)(CharVarcharUtils.StreamingCharPadding.bind(resultAttribute, _))
     } else {
-      // A Dataset Column can retain a union child's ExprId but not the union's CHAR read policy.
-      val boundAttribute = if (!inOuterReferenceSubtree &&
-          attributeReference.containsTag(AttributeReferenceTreeBits.capturedChar)) {
-        CharVarcharUtils.StreamingCharPadding.bind(resultAttribute, existingAttributeWithId.get)
-      } else {
-        resultAttribute
-      }
+      resultAttribute
+    }
+    val resultAttributeWithNullability = if (existingAttributeWithId.isEmpty) {
+      boundAttribute
+    } else {
       val nullability = existingAttributeWithId.get.nullable || boundAttribute.nullable
       boundAttribute.withNullability(nullability)
     }
