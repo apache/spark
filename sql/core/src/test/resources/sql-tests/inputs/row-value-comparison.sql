@@ -110,6 +110,12 @@ SELECT (CAST(NULL AS BIGINT), 0) = (1E-30BD, 0), (CAST(NULL AS BIGINT), 1) = (1E
 SELECT (0D, id) < (0D, 1E-30BD), (rand(0) * 0, id) < (0D, 1E-30BD),
   (rand(0) * 0, id) >= (0D, 1E-30BD), (rand(0) * 0, id, 0) <= (0D, 0, -1E-30BD)
 FROM range(1);
+-- A foldable field read once still takes the query's start time, as current_timestamp() does
+-- everywhere else in the query.
+SELECT (rand(0) * 0, current_timestamp()) > (0D, start_ts),
+  (rand(0) * 0, current_timestamp()) <= (0D, start_ts),
+  (rand(0) * 0, current_timestamp(), 1) < (0D, start_ts, 2)
+FROM (SELECT current_timestamp() AS start_ts) AS v;
 
 -- Every row value comparison coerces a pair as its ordering does, here comparing strings, so
 -- exactly one of <, = and > holds for the same rows. A scalar = compares them as timestamps.

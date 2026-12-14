@@ -506,6 +506,17 @@ true	true	false	false
 
 
 -- !query
+SELECT (rand(0) * 0, current_timestamp()) > (0D, start_ts),
+  (rand(0) * 0, current_timestamp()) <= (0D, start_ts),
+  (rand(0) * 0, current_timestamp(), 1) < (0D, start_ts, 2)
+FROM (SELECT current_timestamp() AS start_ts) AS v
+-- !query schema
+struct<(((rand(0) * 0), current_timestamp()) > (0.0, start_ts)):boolean,(((rand(0) * 0), current_timestamp()) <= (0.0, start_ts)):boolean,(((rand(0) * 0), current_timestamp(), 1) < (0.0, start_ts, 2)):boolean>
+-- !query output
+false	true	true
+
+
+-- !query
 SET spark.sql.ansi.enabled=false
 -- !query schema
 struct<key:string,value:string>

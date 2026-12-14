@@ -5840,6 +5840,13 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             "FROM range(1)"),
           Row(false, true, null, true) :: Nil,
           checkToRDD = false)
+        // A foldable field read once still takes the query's start time.
+        QueryTest.checkAnswer(
+          sql("SELECT (rand(0) * 0, current_timestamp()) > (0D, start_ts), " +
+            "(rand(0) * 0, current_timestamp()) <= (0D, start_ts) " +
+            "FROM (SELECT current_timestamp() AS start_ts) AS v"),
+          Row(false, true) :: Nil,
+          checkToRDD = false)
         withSQLConf(
             SQLConf.ANSI_ENABLED.key -> "false",
             SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {

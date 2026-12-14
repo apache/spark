@@ -164,15 +164,18 @@ object RowValueComparison {
         val leadingNondeterministic = left.init.exists(!_.deterministic) ||
           right.init.exists(!_.deterministic)
         if (leadingNondeterministic) {
-          // A constant field is left in place: reading it again is harmless, and type coercion
+          // A literal field is left in place: reading it again is harmless, and type coercion
           // compares an integral field with a decimal literal exactly only when it sees the
-          // literal (see `DecimalPrecisionTypeCoercion`).
+          // literal (see `DecimalPrecisionTypeCoercion`). Any other field, even a foldable one
+          // such as current_timestamp(), stays a child, which the optimizer may rewrite.
           val fields = left ++ right
-          def isConstant(field: Expression): Boolean = field.foldable && field.deterministic
-          With(fields.filterNot(isConstant): _*) { refs =>
+          With(fields.filterNot(_.isInstanceOf[Literal]): _*) { refs =>
             val readOnce = refs.iterator
             val (leftFields, rightFields) = fields
-              .map(field => if (isConstant(field)) field else readOnce.next())
+              .map {
+                case literal: Literal => literal
+                case _ => readOnce.next()
+              }
               .splitAt(left.length)
             lexicographic(symbol, leftFields, rightFields)
           }

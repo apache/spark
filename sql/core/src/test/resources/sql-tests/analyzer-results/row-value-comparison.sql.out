@@ -510,6 +510,15 @@ FROM range(1)
 
 
 -- !query
+SELECT (rand(0) * 0, current_timestamp()) > (0D, start_ts),
+  (rand(0) * 0, current_timestamp()) <= (0D, start_ts),
+  (rand(0) * 0, current_timestamp(), 1) < (0D, start_ts, 2)
+FROM (SELECT current_timestamp() AS start_ts) AS v
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
 SET spark.sql.ansi.enabled=false
 -- !query analysis
 SetCommand (spark.sql.ansi.enabled,Some(false))
