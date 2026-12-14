@@ -155,7 +155,7 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
   }
 
   test("SPARK-61669: an argument with an IN subquery inside a scalar subquery") {
-    // Like the case above, `CheckAnalysis` accepts the IN subquery inside the scalar subquery,
+    // Unlike the case above, `CheckAnalysis` accepts the IN subquery inside the scalar subquery,
     // but the scalar subquery itself is rejected before the optimizer would inline it and
     // `RewritePredicateSubquery` would evaluate the IN subquery in a join under the `Call`.
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)

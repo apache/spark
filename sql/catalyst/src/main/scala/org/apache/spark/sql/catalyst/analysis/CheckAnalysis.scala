@@ -1109,11 +1109,14 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             // not run, as for `EXPLAIN CALL`. The checks of the subquery itself run before it.
             c.procedure match {
               case ResolvedBoundProcedure(_, _, procedure) =>
-                c.args.flatMap(_.collect { case s: SubqueryExpression => s }).headOption.foreach {
-                  subquery =>
+                c.args.iterator
+                  .filter(_.containsPattern(PLAN_EXPRESSION))
+                  .flatMap(_.collectFirst { case s: SubqueryExpression => s })
+                  .nextOption()
+                  .foreach { subquery =>
                     throw QueryCompilationErrors.subqueryInCallError(
                       procedure.name, subquery.origin)
-                }
+                  }
               case _ => // Unreachable: the unbound case above has failed the analysis already.
             }
 
