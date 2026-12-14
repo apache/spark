@@ -370,11 +370,14 @@ object AnalysisContext {
    */
   private def withoutSuppliedObjects[A](f: => A): A = {
     // With nothing supplied, the empty handles would install the state that is already in place.
-    if (SuppliedRelationRegistry.get().isEmpty && SuppliedVariableRegistry.get().isEmpty) {
+    if (SuppliedRelationRegistry.get().isEmpty && SuppliedVariableRegistry.get().isEmpty &&
+        SuppliedLocalScopeRegistry.get().isEmpty) {
       f
     } else {
       SuppliedRelationRegistry.create(Nil).runWith {
-        SuppliedVariableRegistry.create(Nil).runWith(f)
+        SuppliedVariableRegistry.create(Nil).runWith {
+          SuppliedLocalScopeRegistry.create(Nil).runWith(f)
+        }
       }
     }
   }
@@ -568,6 +571,12 @@ class Analyzer(
   }
 
   def getRelationResolution: RelationResolution = relationResolution
+
+  /** The first candidate that owns a scalar or table-valued reference, without binding it. */
+  private[sql] def lookupFunctionIdentity(
+      nameParts: Seq[String],
+      tableFunction: Boolean): Option[Seq[String]] =
+    functionResolution.lookupFunctionIdentity(nameParts, tableFunction)
 
   /** Whether a temporary function owns the unqualified built-in `name` under the SQL path. */
   private[sql] def unqualifiedFunctionResolvesToTemp(name: String): Boolean =
@@ -1703,7 +1712,8 @@ class Analyzer(
         val attr = local.resolve(Seq(col), this.resolver).getOrElse(
           throw QueryCompilationErrors.unresolvedAttributeError(
             "UNRESOLVED_COLUMN", col, local.output.map(_.name), i.origin))
-        attr.name -> Alias(Cast(Literal(value), attr.dataType), attr.name)()
+        attr.name -> Alias(
+          Cast(Literal(value), attr.dataType, Option(conf.sessionLocalTimeZone)), attr.name)()
       }
       val withPartitions = if (staticPartitions.isEmpty) {
         query
@@ -1950,7 +1960,7 @@ class Analyzer(
         val resolvedBasic = p.projectList.map(resolveExpressionByPlanChildren(_, p))
         // Lateral column alias has higher priority than outer reference.
         val resolvedWithLCA = resolveLateralColumnAlias(resolvedBasic)
-        val resolvedFinal = resolvedWithLCA.map(resolveColsLastResort)
+        val resolvedFinal = resolveSelectListColsLastResort(resolvedWithLCA)
         p.copy(projectList =
           resolvedFinal.map(e => aliasIfOuterReference(e.asInstanceOf[NamedExpression])))
 

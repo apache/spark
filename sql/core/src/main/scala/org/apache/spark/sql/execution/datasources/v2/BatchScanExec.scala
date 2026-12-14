@@ -26,8 +26,9 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.PerPartitionSizing
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{PartitioningCollection, SinglePartition}
-import org.apache.spark.sql.catalyst.util.truncatedString
+import org.apache.spark.sql.catalyst.util.{truncatedString, CharVarcharReadNormalization}
 import org.apache.spark.sql.connector.catalog.Table
+import org.apache.spark.sql.connector.metric.CustomTaskMetric
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.DELETE
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
@@ -36,7 +37,9 @@ import org.apache.spark.sql.execution.datasources.StorageFilterPlanning
 import org.apache.spark.sql.execution.metric.{SQLLastAttemptMetrics, SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.connector.{StorageFilterImpl, StorageFilterRequestImpl}
 import org.apache.spark.sql.types.BooleanType
+import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.Utils
 
 /**
  * Physical plan node for scanning a batch of data from a data source v2.
@@ -59,6 +62,12 @@ import org.apache.spark.util.ArrayImplicits._
  * @param bloomFilterAggregate The aggregate of the creation side of `perPartitionBloomFilter`, with
  *                             a bloom filter for each group of its partition transform. The only
  *                             child of the scan, set only with `perPartitionBloomFilter`.
+ * @param charVarcharReadNormalization The CHAR/VARCHAR values of the output that the scan
+ *                                     normalizes, see [[CharVarcharReadNormalization]]. The scan
+ *                                     returns the normalized values as rows. Only an unfiltered
+ *                                     direct read keeps a read mode. Its reported key layout and
+ *                                     ordering cannot depend on a normalized column, since the
+ *                                     source describes the raw values.
  */
 case class BatchScanExec(
     output: Seq[AttributeReference],
@@ -70,7 +79,8 @@ case class BatchScanExec(
     storageFilters: Seq[Expression] = Nil,
     appendsCheckedColumn: Boolean = false,
     perPartitionBloomFilter: Option[PerPartitionBloomFilter] = None,
-    bloomFilterAggregate: Option[SparkPlan] = None
+    bloomFilterAggregate: Option[SparkPlan] = None,
+    charVarcharReadNormalization: Option[CharVarcharReadNormalization] = None
   ) extends DataSourceV2ScanExecBase {
 
   // The readers are asked for the column only with storage filters, and append it last.
@@ -131,13 +141,15 @@ case class BatchScanExec(
           this.storageFilters == other.storageFilters &&
           this.appendsCheckedColumn == other.appendsCheckedColumn &&
           this.perPartitionBloomFilter == other.perPartitionBloomFilter &&
-          this.bloomFilterAggregate == other.bloomFilterAggregate
+          this.bloomFilterAggregate == other.bloomFilterAggregate &&
+          this.charVarcharReadNormalization == other.charVarcharReadNormalization
     case _ =>
       false
   }
 
   override def hashCode(): Int = Objects.hash(batch, runtimeFilters, prunedKeyGroupedPartitioning,
-    storageFilters, appendsCheckedColumn, perPartitionBloomFilter, bloomFilterAggregate)
+    storageFilters, appendsCheckedColumn, perPartitionBloomFilter, bloomFilterAggregate,
+    charVarcharReadNormalization)
 
   /**
    * The reported partitioning keys restricted to those still present in `output`. A key may
@@ -162,7 +174,20 @@ case class BatchScanExec(
       reportedKeyedPartitioning,
       inputPartitions)
 
-  override def readerFactory: PartitionReaderFactory = plannedScan.readerFactory
+  // A scan that normalizes CHAR/VARCHAR values reads rows, see `supportsColumnar`.
+  override def readerFactory: PartitionReaderFactory = {
+    val delegate = plannedScan.readerFactory
+    if (charVarcharReadNormalization.nonEmpty && readsColumnarBatches(delegate)) {
+      new BatchRowsReaderFactory(delegate)
+    } else {
+      delegate
+    }
+  }
+
+  // The readers of a normalizing scan return rows, which the normalization projects. A reader that
+  // returns batches is read row by row. Normalizing the batches in place is not done yet.
+  override def supportsColumnar: Boolean =
+    charVarcharReadNormalization.isEmpty && super.supportsColumnar
 
   // The storage filters ANDed into one. A runtime bloom arrives as a ScalarSubquery over the build
   // side, which SparkPlan has computed by the time this is forced. The readers get its result, so
@@ -185,7 +210,16 @@ case class BatchScanExec(
         storageFilterRequest, checkedOutputWidth))
     }
     postDriverMetrics(scan.reportDriverMetrics())
-    rdd
+    charVarcharReadNormalization.fold(rdd) { norm =>
+      // Apply the projection to the rows the reader actually returned. In particular, a native
+      // row reader and its metrics must finish producing each row before a length check runs.
+      val input = scanOutput
+      rdd.mapPartitionsWithIndexInternal { (index, iter) =>
+        val projection = norm.rowProjection(input)
+        projection.initialize(index)
+        iter.map(row => projection(row): InternalRow)
+      }
+    }
   }
 
   // The RDD whose readers get the per-partition bloom filter of their split's partition key. None
@@ -258,8 +292,9 @@ case class BatchScanExec(
     val truncatedOutputString = truncatedString(output, "[", ", ", "]", maxFields)
     val runtimeFiltersString = s"RuntimeFilters: ${runtimeFilters.mkString("[", ",", "]")}"
     val storageFiltersString = storageFiltersDescription.map(" " + _).getOrElse("")
+    val normalizationString = normalizationDescription.map(" " + _).getOrElse("")
     val result = s"$nodeName$truncatedOutputString ${scan.description()} " +
-      s"$runtimeFiltersString$storageFiltersString"
+      s"$runtimeFiltersString$storageFiltersString$normalizationString"
     redact(result)
   }
 
@@ -269,8 +304,16 @@ case class BatchScanExec(
     val runtimeFiltersDescription = Option.when(runtimeFilters.nonEmpty) {
       s"RuntimeFilters: ${runtimeFilters.mkString("[", ",", "]")}"
     }
-    (runtimeFiltersDescription ++ storageFiltersDescription)
+    (runtimeFiltersDescription ++ storageFiltersDescription ++ normalizationDescription)
       .foldLeft(super.verboseStringWithOperatorId())((verbose, d) => verbose + redact(d) + "\n")
+  }
+
+  // Only for a scan that normalizes CHAR/VARCHAR values, which has no projection to show it.
+  private def normalizationDescription: Option[String] = {
+    charVarcharReadNormalization.map { norm =>
+      val columns = norm.columns.map(column => scanOutput(column.ordinal).name).mkString(", ")
+      s"ReadSideNormalization: ${norm.mode}($columns)"
+    }
   }
 
   // Only when the scan has some, since an empty one would change every other scan's description.
@@ -320,4 +363,46 @@ private[v2] final class PlannedScan(val scan: Scan) {
   lazy val batch: Batch = scan.toBatch
   lazy val inputPartitions: Seq[InputPartition] = batch.planInputPartitions().toImmutableArraySeq
   lazy val readerFactory: PartitionReaderFactory = batch.createReaderFactory()
+}
+
+private class BatchRowsReaderFactory(delegate: PartitionReaderFactory)
+  extends PartitionReaderFactory {
+  override def createReader(partition: InputPartition): PartitionReader[InternalRow] =
+    new BatchRowsReader(delegate.createColumnarReader(partition))
+}
+
+/** Reads rows before advancing the delegate, which may refill the same batch in `next()`. */
+private class BatchRowsReader(
+    reader: PartitionReader[ColumnarBatch]) extends PartitionReader[InternalRow] {
+
+  private var batch: ColumnarBatch = _
+  private var rows: java.util.Iterator[InternalRow] = java.util.Collections.emptyIterator()
+  private var current: InternalRow = _
+
+  // Like ColumnarToRow, release only consumer-owned vectors. A reader that reuses its vectors
+  // (e.g. ReusedArrowColumnVector) makes closeIfFreeable a no-op and frees them in close().
+  private def releaseBatch(): Unit = {
+    val previous = batch
+    batch = null
+    rows = java.util.Collections.emptyIterator()
+    current = null
+    if (previous != null) previous.closeIfFreeable()
+  }
+
+  override def next(): Boolean = {
+    while (!rows.hasNext) {
+      releaseBatch()
+      if (!reader.next()) return false
+      batch = reader.get()
+      rows = batch.rowIterator()
+    }
+    current = rows.next()
+    true
+  }
+
+  override def get(): InternalRow = current
+
+  override def currentMetricsValues(): Array[CustomTaskMetric] = reader.currentMetricsValues()
+
+  override def close(): Unit = Utils.tryWithSafeFinally(releaseBatch())(reader.close())
 }

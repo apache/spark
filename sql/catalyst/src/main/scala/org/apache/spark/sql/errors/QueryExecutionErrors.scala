@@ -3986,6 +3986,17 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "invalidValue" -> toSQLValue(value, StringType)))
   }
 
+  /** A duplicate identity in a parse_sql context array. */
+  def invalidParseSqlContextDuplicate(parameter: String, value: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" ->
+          s"${toSQLValue(value, StringType)}, which has the same identity as an earlier entry"))
+  }
+
   /** A NULL element or field of a parse_sql context argument. The value is named as is. */
   def invalidParseSqlContextNull(parameter: String, nullPart: String): SparkRuntimeException = {
     new SparkRuntimeException(

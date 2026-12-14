@@ -18,6 +18,7 @@
 package org.apache.spark.shuffle.streaming
 
 import java.nio.ByteBuffer
+import java.security.PrivilegedExceptionAction
 import java.util.Properties
 import java.util.concurrent.{CountDownLatch, LinkedBlockingQueue, Semaphore, TimeoutException, TimeUnit}
 
@@ -30,6 +31,7 @@ import io.netty.buffer.{ByteBuf, ByteBufOutputStream, PooledByteBufAllocator}
 import io.netty.channel.embedded.EmbeddedChannel
 import io.netty.util.ResourceLeakDetector
 import io.netty.util.concurrent.{Future => NettyFuture}
+import org.apache.hadoop.security.UserGroupInformation
 import org.scalatest.Assertions.intercept
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.concurrent.Eventually.eventually
@@ -41,11 +43,12 @@ import org.scalatestplus.mockito.MockitoSugar
 import org.apache.spark._
 import org.apache.spark.LocalSparkContext.withSpark
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.config.{SHUFFLE_MANAGER_INCREMENTAL, STREAMING_SHUFFLE_CHECKSUM_ENABLED, STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE, STREAMING_SHUFFLE_READER_MAX_MEMORY, STREAMING_SHUFFLE_WRITER_MAX_MEMORY}
+import org.apache.spark.internal.config.{AUTH_SECRET, NETWORK_AUTH_ENABLED, SHUFFLE_MANAGER_INCREMENTAL, STREAMING_SHUFFLE_CHECKSUM_ENABLED, STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE, STREAMING_SHUFFLE_READER_MAX_MEMORY, STREAMING_SHUFFLE_WRITER_MAX_MEMORY}
+import org.apache.spark.internal.config.Network.NETWORK_CRYPTO_ENABLED
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
 import org.apache.spark.network.buffer.{ManagedBuffer, NettyManagedBuffer}
-import org.apache.spark.network.client.{RpcResponseCallback, TransportClient, TransportClientFactory, TransportResponseHandler}
+import org.apache.spark.network.client.{RpcResponseCallback, TransportClient, TransportClientBootstrap, TransportClientFactory, TransportResponseHandler}
 import org.apache.spark.network.protocol.{MessageEncoder, OneWayMessage}
 import org.apache.spark.network.server.TransportRequestHandler
 import org.apache.spark.network.shuffle.streaming.{DataMessage, ShuffleChecksum, StreamingShuffleMessage, StreamingShuffleMessageType, TerminationControlMessage}
@@ -55,7 +58,7 @@ import org.apache.spark.scheduler.MyRDD
 import org.apache.spark.serializer.JavaSerializerInstance
 import org.apache.spark.shuffle.ShuffleHandle
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager.QUERY_ID_PROPERTY_KEY
-import org.apache.spark.util.{ErrorNotifier, NextIterator, ThreadUtils}
+import org.apache.spark.util.{ErrorNotifier, NextIterator, SslTestUtils, ThreadUtils}
 
 class StreamingShuffleSuite
   extends SparkFunSuite
@@ -295,6 +298,69 @@ class StreamingShuffleSuite
 
       await(g.read(0)._2) should be(Set((2, 2), (4, 4)))
       await(g.read(1)._2) should be(Set((1, 1), (3, 3)))
+    }
+  }
+
+  test("SPARK-62760: read and write with spark.authenticate") {
+    Seq(false, true).foreach { aesEncryption =>
+      val conf = sparkConf.clone
+        .set(NETWORK_AUTH_ENABLED, true)
+        .set(AUTH_SECRET, "secret")
+        .set(NETWORK_CRYPTO_ENABLED, aesEncryption)
+      // A local SparkContext stores its auth secret in the current user's credentials, which
+      // outlive this test, so run it as a test user.
+      val readAndWrite: PrivilegedExceptionAction[Unit] = () =>
+        withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
+          val g = new ShuffleGroup[Int](sc, 1, 1)
+          val write = g.write(0, Iterator((1, 1), (2, 2)))
+          await(g.read(0)._2) should be(Set((1, 1), (2, 2)))
+          await(write)
+        }
+      UserGroupInformation.createUserForTesting("authTest", Array()).doAs(readAndWrite)
+    }
+  }
+
+  test("shared reader client factory authenticates and transfers across multiple writers") {
+    Seq(
+      (false, None),
+      (true, Some("AES/CTR/NoPadding")),
+      (true, Some("AES/GCM/NoPadding"))
+    ).foreach { case (aesEncryption, cipherOpt) =>
+      val conf = sparkConf.clone
+        .set(NETWORK_AUTH_ENABLED, true)
+        .set(AUTH_SECRET, "secret")
+        .set(NETWORK_CRYPTO_ENABLED, aesEncryption)
+      cipherOpt.foreach(conf.set("spark.network.crypto.cipher", _))
+      val readAndWrite: PrivilegedExceptionAction[Unit] = () =>
+        withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
+          val g = new ShuffleGroup[Int](sc, 2, 2)
+          val w0 = g.write(0, Iterator((1, 1), (2, 2)))
+          val w1 = g.write(1, Iterator((3, 3), (4, 4)))
+          await(g.read(0)._2) should be(Set((2, 2), (4, 4)))
+          await(g.read(1)._2) should be(Set((1, 1), (3, 3)))
+          await(w0)
+          await(w1)
+          g.readers.foreach { reader =>
+            val channels = Seq(0L, 1L).map(id => reader.clientMap.get(id).getChannel)
+            assert(channels.head.eventLoop() eq channels.last.eventLoop())
+          }
+        }
+      UserGroupInformation.createUserForTesting("authMultiWriterTest", Array()).doAs(readAndWrite)
+    }
+  }
+
+  test("SPARK-62760: read and write with RPC SSL") {
+    // Only the RPC SSL flag is in the `spark.ssl.rpc` namespace, so the key and trust
+    // stores come from `spark.ssl`.
+    val conf = SslTestUtils.updateWithSSLConfig(sparkConf.clone)
+      .remove("spark.ssl.rpc.openSslEnabled")
+      .remove("spark.ssl.rpc.privateKey")
+      .remove("spark.ssl.rpc.certChain")
+    withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
+      val g = new ShuffleGroup[Int](sc, 1, 1)
+      val write = g.write(0, Iterator((1, 1), (2, 2)))
+      await(g.read(0)._2) should be(Set((1, 1), (2, 2)))
+      await(write)
     }
   }
 
@@ -1461,6 +1527,52 @@ class StreamingShuffleSuite
       reloaderThreads() should be(numThreads + 2)
       g.readers(0).context.markTaskCompleted(None)
       g.writers(0).context.markTaskCompleted(None)
+      reloaderThreads() should be(numThreads)
+    }
+  }
+
+  test("reader shares one SSL transport context across writers and cleans up on init failure") {
+    def reloaderThreads(): Int = Thread.getAllStackTraces.keySet.asScala
+      .count(_.getName == "Truststore reloader thread")
+    val conf = SslTestUtils.updateWithSSLConfig(sparkConf.clone)
+      .remove("spark.ssl.rpc.openSslEnabled")
+      .remove("spark.ssl.rpc.privateKey")
+      .remove("spark.ssl.rpc.certChain")
+      .set("spark.ssl.trustStoreReloadingEnabled", "true")
+    withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
+      val numThreads = reloaderThreads()
+      val g = new ShuffleGroup[Int](sc, 2, 1)
+      eventually(Timeout(30.seconds)) {
+        g.readers(0).clientMap.size should be(2)
+      }
+      // 2 writers + 1 shared reader TransportContext = 3 reloader threads (not 4).
+      reloaderThreads() should be(numThreads + 3)
+
+      val w0 = g.write(0, Iterator((1, 1), (2, 2)))
+      val w1 = g.write(1, Iterator((3, 3), (4, 4)))
+      await(g.read(0)._2) should be(Set((1, 1), (2, 2), (3, 3), (4, 4)))
+      await(w0)
+      await(w1)
+      reloaderThreads() should be(numThreads)
+
+      // Simulate an initialization failure after TransportContext (and its SSLFactory reloader
+      // thread) has been constructed, without calling markTaskCompleted yet.
+      val failingContext = createTaskContext(sc.conf, 0)
+      try {
+        val err = intercept[RuntimeException] {
+          new StreamingShuffleReader[Int, Int](g.handle, failingContext, reducePartitionId = 0) {
+            override protected def createClientFactory(
+                transportContext: org.apache.spark.network.TransportContext,
+                bootstraps: Seq[TransportClientBootstrap]): TransportClientFactory = {
+              throw new RuntimeException("simulated clientFactory failure")
+            }
+          }
+        }
+        err.getMessage should include("simulated clientFactory failure")
+        reloaderThreads() should be(numThreads)
+      } finally {
+        failingContext.markTaskCompleted(None)
+      }
       reloaderThreads() should be(numThreads)
     }
   }

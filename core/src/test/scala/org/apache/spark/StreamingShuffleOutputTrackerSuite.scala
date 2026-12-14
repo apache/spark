@@ -741,4 +741,41 @@ class StreamingShuffleOutputTrackerSuite
     }
     writerThread.join(5000L)
   }
+
+  test("awaitAvailableShuffleWriterTaskLocations handles zero-mapper shuffles before and after " +
+      "registration") {
+    val master = newTrackerMaster()
+    val worker = newTrackerWorker()
+    val awaitRpcCount = new AtomicInteger(0)
+
+    val rpcEnv = createRpcEnv("test")
+    val rpcEndpoint = rpcEnv.setupEndpoint(
+      StreamingShuffleOutputTracker.ENDPOINT_NAME,
+      new StreamingShuffleOutputTrackerMasterEndpoint(rpcEnv, master, conf) {
+        override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+          case msg: AwaitAvailableStreamingShuffleTaskLocations =>
+            awaitRpcCount.incrementAndGet()
+            super.receiveAndReply(context)(msg)
+          case other =>
+            super.receiveAndReply(context)(other)
+        }
+      })
+    master.trackerEndpoint = rpcEndpoint
+    worker.trackerEndpoint = rpcEndpoint
+
+    val shuffleId = 0
+    // Before registration, worker returns None immediately without parking or caching.
+    assert(worker.awaitAvailableShuffleWriterTaskLocations(shuffleId, 0L, 5000L).isEmpty)
+    assert(awaitRpcCount.get() === 1)
+    assert(worker.numCachedShuffles === 0)
+
+    // Register a zero-mapper shuffle; worker returns empty locations with numShuffleWriterTasks = 0
+    // immediately without waiting for timeoutMs, and caches it for subsequent readers.
+    master.registerShuffle(shuffleId, numMaps = 0, numReduces = 2, jobId = 1)
+    val expected = Some(VersionedShuffleLocationResponse(ShuffleLocationResponse(Map.empty, 0), 0L))
+    assert(worker.awaitAvailableShuffleWriterTaskLocations(shuffleId, 0L, 30000L) === expected)
+    assert(awaitRpcCount.get() === 2)
+    assert(worker.awaitAvailableShuffleWriterTaskLocations(shuffleId, 0L, 30000L) === expected)
+    assert(awaitRpcCount.get() === 2)
+  }
 }
