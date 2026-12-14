@@ -20,6 +20,8 @@ package org.apache.spark.sql.hive
 import java.io.IOException
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import org.apache.hadoop.fs.{FileSystem, Path}
 
 import org.apache.spark.sql._
@@ -262,7 +264,15 @@ case class RelationConversions(
 
       // Read path
       case relation: HiveTableRelation if doConvertHiveTableRelationForRead(relation) =>
-        val logicalRelation = convertHiveTableRelationForRead(relation)
+        val logicalRelation = try {
+          convertHiveTableRelationForRead(relation)
+        } catch {
+          case NonFatal(e) =>
+            AnalysisContext.get.getSinglePassResolverBridgeState.foreach { bridgeState =>
+              bridgeState.addHiveRelationConversionFailure(relation, e)
+            }
+            throw e
+        }
         // We put the resolved relation into the [[AnalyzerBridgeState]] for
         // it to be later reused by the single-pass [[Resolver]] to avoid resolving the
         // relation metadata twice.
@@ -324,6 +334,36 @@ case class RelationConversions(
   private[hive] def convertHiveTableRelationForRead(
       relation: HiveTableRelation): LogicalRelation = {
     metastoreCatalog.convert(relation, isWrite = false)
+  }
+}
+
+/**
+ * Converts metastore relations to data source relations for reads in the single-pass
+ * [[Resolver]] after it resolves names against them and [[DetermineTableStats]] determines their
+ * statistics, as [[RelationConversions]] does in the fixed-point [[Analyzer]].
+ *
+ * In dual-run mode with relation bridging, the single-pass [[Resolver]] reuses the conversions of
+ * the fixed-point [[Analyzer]] and avoids blocking calls, so this rule converts nothing and only
+ * rethrows the failure of a conversion in the fixed-point [[Analyzer]].
+ */
+case class SinglePassRelationConversions(sessionCatalog: HiveSessionCatalog)
+    extends Rule[LogicalPlan] {
+  private val relationConversions = RelationConversions(sessionCatalog)
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    plan resolveOperators {
+      case relation: HiveTableRelation
+          if relationConversions.doConvertHiveTableRelationForRead(relation) =>
+        AnalysisContext.get.getSinglePassResolverBridgeState match {
+          case Some(bridgeState) =>
+            bridgeState.getHiveRelationConversionFailure(relation) match {
+              case Some(failure) => throw failure
+              case None => relation
+            }
+          case None =>
+            relationConversions.convertHiveTableRelationForRead(relation)
+        }
+    }
   }
 }
 
