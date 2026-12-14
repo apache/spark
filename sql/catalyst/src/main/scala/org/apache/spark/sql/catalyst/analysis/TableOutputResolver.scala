@@ -466,8 +466,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         matchedCols += matched.head.name
         val matchedCol = matched.head
         val actualExpectedCol = expectedCol.withDataType {
-          CharVarcharUtils.getRawType(expectedCol.dataType, expectedCol.metadata)
-            .getOrElse(expectedCol.dataType)
+          CharVarcharUtils.getRawTypeWithNullability(expectedCol).getOrElse(expectedCol.dataType)
         }
         val childFillDefaultValue = defaultValueFillMode == RECURSE
         (matchedCol.dataType, actualExpectedCol.dataType) match {
@@ -535,7 +534,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     val autoFilledGenCols = mutable.Set.empty[String]
     val actualExpectedCols = expectedCols.map { attr =>
       attr.withDataType {
-        CharVarcharUtils.getRawType(attr.dataType, attr.metadata).getOrElse(attr.dataType)
+        CharVarcharUtils.getRawTypeWithNullability(attr).getOrElse(attr.dataType)
       }
     }
     if (inputCols.size > actualExpectedCols.size) {
