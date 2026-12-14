@@ -6644,7 +6644,7 @@
   },
   "LOAD_FILE_ERROR" : {
     "message" : [
-      "Cannot read the content of a FILE value. Use `try_cast(... AS STRING|BINARY)` to get a NULL instead of an error."
+      "Cannot read FILE content. TRY_CAST returns NULL for invalid values and some read failures."
     ],
     "subClass" : {
       "CONTENT_TOO_LARGE" : {

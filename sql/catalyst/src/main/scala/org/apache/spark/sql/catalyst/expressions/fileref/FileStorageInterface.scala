@@ -92,6 +92,12 @@ object FileStorageInterface {
     new HadoopFileStorage(hadoopConf)
 }
 
+private[fileref] class FileIsDirectoryException(path: String)
+  extends IOException(s"$path is a directory")
+
+private[fileref] class InvalidFilePathException(cause: IllegalArgumentException)
+  extends IllegalArgumentException(cause.getMessage, cause)
+
 /**
  * Reads files through the Hadoop FileSystem API. The FileSystem is found by the scheme of the
  * path, `fs.<scheme>.impl` and the credentials come from the Hadoop configuration, and a path
@@ -109,7 +115,11 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
       // the FILE specification (SPARK-59132). Until then the uri is passed to `Path` as it is,
       // without decoding percent-escapes, so `file:/data/Q1%20report.pdf` names a file called
       // `Q1%20report.pdf`.
-      val hadoopPath = new Path(path)
+      val hadoopPath = try new Path(path) catch {
+        case e: IllegalArgumentException =>
+          throw QueryExecutionErrors.loadFileContentFailedToReadError(
+            path, new InvalidFilePathException(e))
+      }
       val fs = hadoopPath.getFileSystem(hadoopConf)
       request match {
         case FileByteRequest.WholeFile => readWholeFile(fs, hadoopPath, path, limit)
@@ -124,11 +134,19 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
         // one that a store opens lazily. A local file system reports a directory, or a file that
         // the process may not read, as not found. So the status decides: only a path that has
         // none does not exist.
-        statusOf(path) match {
-          case Some(status) if status.isDirectory =>
+        val status = try statusOf(path) catch {
+          case denied @ (_: AccessDeniedException | _: AccessControlException) =>
+            throw QueryExecutionErrors.loadFileContentReadUnauthorizedError(path, denied)
+          case NonFatal(other) =>
+            throw QueryExecutionErrors.loadFileContentFailedToReadError(path, other)
+        }
+        status match {
+          case Some(s) if s.isDirectory =>
             throw QueryExecutionErrors.loadFileContentFailedToReadError(
-              path, new IOException(s"$path is a directory"))
+              path, new FileIsDirectoryException(path))
           case Some(_) =>
+            // An existing file's FileNotFoundException can mean permission denied, but a
+            // connector may also use it for a temporary failure. Do not assume it is repeatable.
             throw QueryExecutionErrors.loadFileContentFailedToReadError(path, e)
           case None =>
             throw QueryExecutionErrors.loadFileContentNotExistsError(path, e)
@@ -140,13 +158,14 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
     }
   }
 
-  // The status of `path`, or None when the lookup finds no file or fails.
+  // The status of `path`, or None only when the lookup finds no file. Other failures must not
+  // turn a transient status lookup into a missing file.
   private def statusOf(path: String): Option[FileStatus] = {
     try {
       val hadoopPath = new Path(path)
       Some(hadoopPath.getFileSystem(hadoopConf).getFileStatus(hadoopPath))
     } catch {
-      case NonFatal(_) => None
+      case _: FileNotFoundException => None
     }
   }
 
@@ -158,7 +177,7 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
         throw QueryExecutionErrors.loadFileContentNotExistsError(path, e)
     }
     if (status.isDirectory) {
-      throw new IOException(s"$path is a directory")
+      throw new FileIsDirectoryException(path)
     }
     status
   }

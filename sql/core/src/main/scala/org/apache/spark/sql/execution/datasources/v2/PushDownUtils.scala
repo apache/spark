@@ -657,7 +657,7 @@ object PushDownUtils extends Logging {
     f.deterministic &&
       !f.exists(_.isInstanceOf[PythonUDF]) &&
       // The tasks read files, not the driver that evaluates a partition filter.
-      !LoadFileContent.readsFile(f) &&
+      !LoadFileContent.readsFileInExpression(f) &&
       (includeSubquery || !SubqueryExpression.hasSubquery(f))
 
   /**

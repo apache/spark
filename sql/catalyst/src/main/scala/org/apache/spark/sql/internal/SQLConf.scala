@@ -913,12 +913,20 @@ object SQLConf {
         "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. A cast of " +
         "a FILE value to BINARY or STRING reads the file where the expression is evaluated: " +
         "in the tasks, or on the driver for the operators that evaluate expressions there " +
-        "while a query runs, such as the projection of a top-N collect. The read uses the " +
+        "while a query runs, such as the projection of a top-N collect. TRY_CAST returns NULL " +
+        "for an invalid value or range, a missing file, a short read, a read above " +
+        "spark.sql.fileType.maxBytesToRead, a denied read, or a directory. Other I/O failures " +
+        "fail the task so it can be retried. The read uses the " +
         "Hadoop configuration of the session, which every analysis of a plan with such a cast " +
         "broadcasts to the executors, including an analysis that only asks for the schema or " +
         "explains the plan; a subquery or view that is analyzed on its own broadcasts its own. " +
         "A read in a sort or join key is evaluated several times for each row; to read each " +
-        "file once, sort or join on a materialized column that holds the read. The planner " +
+        "file once, sort or join on a materialized column that holds the read. A global sort " +
+        "into multiple ranges samples its input in a separate job, so a read below it is " +
+        "evaluated twice; reading after the sort avoids this. A sort on a read evaluates it " +
+        "again on both rows of each comparison with tied 8-byte prefixes. A runtime filter " +
+        "of a join key computed by a projection with a read reads that side again. A read in " +
+        "a non-equi join condition is evaluated for each pair of rows compared. The planner " +
         "estimates a read at the default size of a BINARY or STRING value, whatever the size " +
         "of the file, so a join can broadcast a side that projects one; reading the file after " +
         "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter with " +

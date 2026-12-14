@@ -46,16 +46,15 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  * A read is evaluated each time an operator evaluates the expression that holds it, as any
  * deterministic expression is. A read in a sort key or a join key is evaluated several times for
  * one row: by the shuffle that partitions the rows, by the sort and its comparisons, and by the
- * join, so each such row reads its file more than once, and under `TRY_CAST` the evaluations can
- * disagree when a read fails only once. A join key that a projection below the join computes
- * with a read, and that no filter uses, still gets a runtime filter, whose subquery reads the
- * files of that side again. To read each file once, project the read into a column and sort or
- * join on that column after it is materialized, for example with `Dataset.localCheckpoint`, or
- * join on another key and read the file after the join.
+ * join, so each such row reads its file more than once. A join key that a projection below the
+ * join computes with a read, and that no filter uses, still gets a runtime filter, whose subquery
+ * reads the files of that side again. To read each file once, project the read into a column and
+ * sort or join on that column after it is materialized, for example with `Dataset.localCheckpoint`,
+ * or join on another key and read the file after the join.
  *
- * No planner reads a file while it analyzes, optimizes or explains a query: every planner path that
- * evaluates a deterministic expression on the driver checks [[LoadFileContent.readsFile]] first,
- * see there for the list. Operators that evaluate expressions on the driver while a query runs,
+ * No planner reads a file while it analyzes, optimizes or explains a query: planner paths that
+ * evaluate expressions on the driver check for reads first; see [[LoadFileContent.readsFile]].
+ * Operators that evaluate expressions on the driver while a query runs,
  * such as the projection of a top-N collect and the build keys of a broadcast hash join, read
  * there.
  *
@@ -63,13 +62,17 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  * holds it is written, as the size of a row is limited as well. That failure is not a
  * `LOAD_FILE_ERROR`.
  *
- * It returns NULL for a NULL FILE. A failed read throws a `LOAD_FILE_ERROR` error, or returns
- * NULL when `failOnError` is false, which is the case of `TRY_CAST`.
+ * It returns NULL for a NULL FILE. A failed read throws a `LOAD_FILE_ERROR`. Under `TRY_CAST`,
+ * invalid references or ranges, missing files, short reads, oversized reads, denied reads and
+ * directories return NULL. Other I/O failures fail the task so it can be retried. In particular,
+ * a `FileNotFoundException` opening an existing file may indicate a transient failure rather
+ * than permission denied, so it fails the task unless the directory or denial is explicit.
+ * Interrupts and failures to set up the reader also fail, including on the driver.
  *
  * @param child
  *   the FILE value
  * @param failOnError
- *   whether a failed read throws instead of returning NULL
+ *   whether repeatable read failures throw instead of returning NULL
  * @param hadoopConf
  *   the Hadoop configuration of the session, which tasks read files with. The analyzer sets it,
  *   see the rule `BindFileTypeHadoopConf`, so it is the configuration at the time of the
@@ -98,8 +101,8 @@ case class LoadFileContent(
 
   override def nullIntolerant: Boolean = true
 
-  // Each evaluation is a status lookup, an open and a read, and under TRY_CAST two reads can
-  // disagree. Being expensive keeps PushPredicateThroughNonJoin from copying it into a filter
+  // Each evaluation is a status lookup, an open and a read. Being expensive keeps
+  // PushPredicateThroughNonJoin from copying it into a filter
   // below a projection; InjectRuntimeFilter keeps it out of a runtime filter by its
   // LOAD_FILE_CONTENT tree pattern, not by this flag, and OperationHelper keeps a filter on a
   // projected read above the projection. Operators still evaluate a read in a sort or join key
@@ -146,11 +149,11 @@ case class LoadFileContent(
     try {
       FileContentReader.read(row, storage, maxBytes)
     } catch {
-      // Only a failed read is NULL, not a failure to set the reader up, such as the fetch of the
-      // Hadoop configuration, which fails the task. An interrupted read stops, in a task or on the
-      // driver, instead of turning into NULLs.
+      // Only repeatable read errors become NULL. A transient failure must fail the task so that
+      // two evaluations cannot route and match the same row using different values.
       case e: SparkThrowable
-          if !failOnError && LoadFileContent.isReadError(e) && !LoadFileContent.isInterrupt(e) =>
+          if !failOnError && LoadFileContent.isDeterministicReadError(e) &&
+            !LoadFileContent.isInterrupt(e) =>
         null
     }
   }
@@ -187,12 +190,30 @@ object LoadFileContent {
    *  - An OPTIONS value of a table fails with `INVALID_SQL_SYNTAX.OPTION_IS_INVALID`, and a
    *    time-travel timestamp with `INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE`.
    *
-   * A maintainer who adds an evaluator on the driver adds it to this list.
+   * FileSourceStrategy, HiveTableScans and PushDownUtils partition filters that accept subqueries
+   * use [[readsFileInExpression]] instead: the subquery runs its own plan before the driver
+   * applies the filter to partitions. The pattern check here includes subquery plans. A
+   * maintainer who adds an evaluator on the driver adds it to this list.
    */
   def readsFile(e: Expression): Boolean = e.containsPattern(LOAD_FILE_CONTENT)
 
-  private def isReadError(e: SparkThrowable): Boolean =
-    Option(e.getCondition).exists(_.startsWith("LOAD_FILE_ERROR"))
+  /** Whether the expression itself reads a file, excluding any subquery plans. */
+  def readsFileInExpression(e: Expression): Boolean = e.exists(_.isInstanceOf[LoadFileContent])
+
+  private def isDeterministicReadError(e: SparkThrowable with Throwable): Boolean = {
+    e.getCondition match {
+      case "LOAD_FILE_ERROR.INVALID_FILE_REFERENCE" | "LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE" |
+          "LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE" | "LOAD_FILE_ERROR.INVALID_BYTE_RANGE" |
+          "LOAD_FILE_ERROR.SHORT_READ" | "LOAD_FILE_ERROR.FILE_NOT_EXISTS" |
+          "LOAD_FILE_ERROR.CONTENT_TOO_LARGE" | "LOAD_FILE_ERROR.READ_UNAUTHORIZED" => true
+      // FAILED_TO_READ_FILE also wraps transient failures, unlike these known input errors.
+      case "LOAD_FILE_ERROR.FAILED_TO_READ_FILE" => e.getCause match {
+        case _: FileIsDirectoryException | _: InvalidFilePathException => true
+        case _ => false
+      }
+      case _ => false
+    }
+  }
 
   // A file system client may report an interrupt as an `InterruptedIOException` without an
   // `InterruptedException` cause, so the interrupt flag of the thread counts too. It is read

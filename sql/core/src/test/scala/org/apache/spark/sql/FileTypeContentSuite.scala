@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.execution.{ExtendedMode, FileSourceScanExec, FilterExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.FileScan
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
@@ -509,20 +510,42 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
               }
             }
           }
-          // A table that normalizes its VARCHAR partition column in the scan keeps the filter out
+          // A table that normalizes its CHAR partition column in the scan keeps the filter out
           // of the partition filters, as the filters of the other columns are rewritten there.
-          withTable("pv") {
-            sql("CREATE TABLE pv (id INT, p VARCHAR(5)) USING parquet PARTITIONED BY (p)")
-            sql("INSERT INTO pv VALUES (1, 'x'), (2, 'y'), (3, 'x')")
-            Seq("true", "false").foreach { inScan =>
-              withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan) {
-                withClue(s"read side in scan $inScan: ") {
-                  checkNotReadWhilePlanned(
-                    s"SELECT id FROM pv WHERE ${filter(missing)}", missing)
-                  val kept = sql(s"SELECT id FROM pv WHERE ${filter(x)}")
-                  checkAnswer(kept, Seq(Row(1), Row(3)))
-                  checkReadStaysAboveScan(kept)
-                  assertNoDriverAccess()
+          withSQLConf(
+              SQLConf.FILE_TYPE_ENABLED.key -> "true",
+              SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+              SQLConf.CHAR_AS_VARCHAR.key -> "false",
+              SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+              SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+            withTable("pv") {
+              sql("CREATE TABLE pv (id INT, p CHAR(5)) USING parquet PARTITIONED BY (p)")
+              sql("INSERT INTO pv VALUES (1, 'x'), (2, 'y'), (3, 'x')")
+              val paddedFile = new File(dir, "padded.txt")
+              Files.write(paddedFile.toPath, utf8("x    "))
+              val padded = FileTypeDriverAccessFileSystem.uriOf(paddedFile)
+              Seq("true", "false").foreach { inScan =>
+                withSQLConf(
+                    SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+                    SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan) {
+                  withClue(s"read side in scan $inScan: ") {
+                    checkNotReadWhilePlanned(
+                      s"SELECT id FROM pv WHERE ${filter(missing)}", missing)
+                    val kept = sql(s"SELECT id FROM pv WHERE ${filter(padded)}")
+                    if (inScan == "true") {
+                      val relations = kept.queryExecution.optimizedPlan.collect {
+                        case r: LogicalRelation => r
+                      }
+                      assert(relations.exists(_.charVarcharReadMode.isDefined), relations)
+                      val scans = collect(kept.queryExecution.executedPlan) {
+                        case scan: FileSourceScanExec => scan
+                      }
+                      assert(scans.exists(_.normalization.exists(_.columns.nonEmpty)), scans)
+                    }
+                    checkAnswer(kept, Seq(Row(1), Row(3)))
+                    checkReadStaysAboveScan(kept)
+                    assertNoDriverAccess()
+                  }
                 }
               }
             }
@@ -558,6 +581,47 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
                 sql(s"SELECT max(p) FROM parquet.`${path.getCanonicalPath}` " +
                   s"WHERE ${filter(x)}"),
                 Row("x"))
+              assertNoDriverAccess()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("dynamic pruning keeps a partition filter whose subquery reads a file") {
+    withTempDir { dir =>
+      val keep = new File(dir, "keep.txt")
+      val drop = new File(dir, "drop.txt")
+      Files.write(keep.toPath, utf8("keep"))
+      Files.write(drop.toPath, utf8("drop"))
+      withSQLConf(
+          SQLConf.FILE_TYPE_ENABLED.key -> "true",
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true") {
+        withTable("fact") {
+          sql("CREATE TABLE fact (id INT, p INT) USING parquet PARTITIONED BY (p)")
+          sql("INSERT INTO fact VALUES (10, 1), (20, 2), (30, 3)")
+          withDriverAccessFs {
+            withFilesView(
+                (1, ref(FileTypeDriverAccessFileSystem.uriOf(keep))),
+                (2, ref(FileTypeDriverAccessFileSystem.uriOf(drop)))) {
+              val df = sql("SELECT /*+ BROADCAST(d) */ fact.id FROM fact JOIN files d " +
+                "ON fact.p = d.id WHERE CAST(d.f AS STRING) LIKE '%keep%'")
+              val plan = df.queryExecution.executedPlan
+              val scans = collect(plan) {
+                case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "fact") => s
+              }
+              assert(scans.size === 1, plan.toString)
+              val scan = scans.head
+              assert(scan.partitionFilters.exists(_.toString.contains("dynamicpruning")),
+                plan.toString)
+              assertNoDriverAccess()
+              checkAnswer(df, Row(10))
+              assert(scan.metrics("numPartitions").value === 1L, plan.toString)
               assertNoDriverAccess()
             }
           }

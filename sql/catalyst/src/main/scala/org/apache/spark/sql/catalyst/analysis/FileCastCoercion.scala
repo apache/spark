@@ -32,9 +32,9 @@ import org.apache.spark.sql.types.{BinaryType, FileType, StringType}
  *   CAST(f AS STRING)  ==>  CAST(LoadFileContent(f) AS STRING)
  * }}}
  *
- * A read that fails throws, unless the cast is a `TRY_CAST`, whatever the value of
- * `spark.sql.ansi.enabled` is. The cast to STRING then decodes the bytes as a cast of a BINARY
- * does, so it does not check that they are UTF-8.
+ * A read that fails throws, except for the repeatable failures that `TRY_CAST` turns into NULL,
+ * whatever the value of `spark.sql.ansi.enabled` is; see [[LoadFileContent]]. The cast to STRING
+ * then decodes the bytes as a cast of a BINARY does, so it does not check that they are UTF-8.
  *
  * Only a FILE that is the value to cast itself is rewritten. A FILE inside an array, struct or
  * map is not, and the cast of such a value keeps failing. The functions `string(expr)` and

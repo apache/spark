@@ -16,13 +16,13 @@
  */
 package org.apache.spark.sql.catalyst.expressions.fileref
 
-import java.io.{File, InterruptedIOException}
+import java.io.{File, FileNotFoundException, InterruptedIOException}
 import java.net.SocketTimeoutException
 import java.nio.channels.ClosedByInterruptException
 import java.nio.charset.StandardCharsets
 import java.nio.file.{AccessDeniedException, Files}
 
-import org.apache.hadoop.fs.{FSDataInputStream, Path, RawLocalFileSystem}
+import org.apache.hadoop.fs.{FileStatus, FSDataInputStream, Path, RawLocalFileSystem}
 
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -154,6 +154,57 @@ class LoadFileContentSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("TRY_CAST returns NULL for a directory and an invalid path") {
+    withTempDir { dir =>
+      val uri = dir.toURI.toString
+      Seq(fileRow(uri), fileRow(uri, 0L, 4L), fileRow(uri, 2L, 4L),
+        fileRow("file:")).foreach { row =>
+        checkEvaluation(load(false), null, input(row))
+      }
+    }
+  }
+
+  test("TRY_CAST fails on a generic file system I/O error") {
+    withSQLConf(
+        "spark.hadoop.fs.fake.impl" -> classOf[FileContentReaderSuite.FakeFileSystem].getName,
+        "spark.hadoop.fs.fake.impl.disable.cache" -> "true") {
+      val uri = "fake:///broken"
+      Seq(true, false).foreach { failOnError =>
+        checkErrorInExpression[SparkRuntimeException](
+          load(failOnError), input(fileRow(uri)), "LOAD_FILE_ERROR.FAILED_TO_READ_FILE",
+          Map("path" -> uri, "cause" -> "the disk is gone"))
+      }
+    }
+  }
+
+  test("TRY_CAST fails when an existing file cannot be opened as not found") {
+    withFile(digits) { uri =>
+      withSQLConf(
+        "spark.hadoop.fs.file.impl" ->
+          classOf[LoadFileContentSuite.MissingOnOpenFileSystem].getName,
+        "spark.hadoop.fs.file.impl.disable.cache" -> "true") {
+        Seq(true, false).foreach { failOnError =>
+          checkErrorInExpression[SparkRuntimeException](
+            load(failOnError), input(fileRow(uri)), "LOAD_FILE_ERROR.FAILED_TO_READ_FILE",
+            Map("path" -> uri, "cause" -> "not found on open"))
+        }
+      }
+    }
+  }
+
+  test("TRY_CAST fails when checking a missing open has a transient status failure") {
+    withFile(digits) { uri =>
+      withSQLConf(
+        "spark.hadoop.fs.file.impl" ->
+          classOf[LoadFileContentSuite.StatusTimingOutFileSystem].getName,
+        "spark.hadoop.fs.file.impl.disable.cache" -> "true") {
+        checkErrorInExpression[SparkRuntimeException](
+          load(false), input(fileRow(uri, 0L, 4L)), "LOAD_FILE_ERROR.FAILED_TO_READ_FILE",
+          Map("path" -> uri, "cause" -> "status timed out"))
+      }
+    }
+  }
+
   test("the maximum size is the configured one") {
     withFile(digits) { uri =>
       withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "9") {
@@ -215,12 +266,16 @@ class LoadFileContentSuite extends SparkFunSuite with ExpressionEvalHelper {
           Thread.interrupted()
         }
       }
-      // A timeout is an InterruptedIOException too, but on a thread that is not interrupted it
-      // is a failed read, which is NULL.
+      // A timeout is an InterruptedIOException too, but fails even without an interrupt because
+      // it is transient and a second evaluation may succeed.
       withSQLConf(
         "spark.hadoop.fs.file.impl" -> classOf[LoadFileContentSuite.TimingOutFileSystem].getName,
         "spark.hadoop.fs.file.impl.disable.cache" -> "true") {
-        checkEvaluation(load(false), null, input(fileRow(uri)))
+        Seq(true, false).foreach { failOnError =>
+          checkErrorInExpression[SparkRuntimeException](
+            load(failOnError), input(fileRow(uri)), "LOAD_FILE_ERROR.FAILED_TO_READ_FILE",
+            Map("path" -> uri, "cause" -> "timed out"))
+        }
         assert(!Thread.currentThread().isInterrupted)
       }
     }
@@ -263,6 +318,21 @@ object LoadFileContentSuite {
   class TimingOutFileSystem extends RawLocalFileSystem {
     override def open(path: Path, bufferSize: Int): FSDataInputStream =
       throw new SocketTimeoutException("timed out")
+  }
+
+  /** A local file system that cannot open an existing file. */
+  class MissingOnOpenFileSystem extends RawLocalFileSystem {
+    override def open(path: Path, bufferSize: Int): FSDataInputStream =
+      throw new FileNotFoundException("not found on open")
+  }
+
+  /** An open reported missing whose status lookup times out. */
+  class StatusTimingOutFileSystem extends RawLocalFileSystem {
+    override def open(path: Path, bufferSize: Int): FSDataInputStream =
+      throw new FileNotFoundException("not found on open")
+
+    override def getFileStatus(path: Path): FileStatus =
+      throw new SocketTimeoutException("status timed out")
   }
 
   /** A local file system that refuses to open a file. */

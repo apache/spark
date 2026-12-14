@@ -341,7 +341,8 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       // A filter that reads a file is evaluated by the tasks above the scan: the driver does not
       // read files to prune partitions.
       val normalizedFilters = DataSourceStrategy.normalizeExprs(
-        pushableFilters.filter(f => f.deterministic && !LoadFileContent.readsFile(f)), l.output)
+        pushableFilters.filter(f => f.deterministic && !LoadFileContent.readsFileInExpression(f)),
+        l.output)
 
       val partitionColumns =
         l.resolve(
@@ -355,8 +356,9 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       // PruneFileSourcePartitions
       val normalizeRefs =
         CharVarcharReadNormalization.refNormalizer(relationNormalization, l.output)
-      val partitionFilterPairs =
-        filters.filter(f => f.deterministic && !LoadFileContent.readsFile(f)).map { f =>
+      val partitionFilterPairs = filters
+        .filter(f => f.deterministic && !LoadFileContent.readsFileInExpression(f))
+        .map { f =>
           if (f.references.exists(normalizedOutput.contains)) f -> normalizeRefs(f) else f -> f
         }
       val partitionKeyFilters = DataSourceStrategy.getPushedDownFilters(partitionColumns,

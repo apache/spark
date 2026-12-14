@@ -356,12 +356,13 @@ private[hive] trait HiveStrategies {
         // to prune partitions, so it stays above the scan for the tasks, as
         // PruneHiveTablePartitions does not apply it either.
         val normalizedFilters = DataSourceStrategy.normalizeExprs(
-          filters.filter(f => f.deterministic && !LoadFileContent.readsFile(f)), sourceOutput)
+          filters.filter(f => f.deterministic && !LoadFileContent.readsFileInExpression(f)),
+          sourceOutput)
         val partitionFilters = DataSourceStrategy.getPushedDownFilters(
           relation.partitionCols, normalizedFilters).toSeq
         // A non-deterministic predicate on partition columns must still run once per row.
         val residual = filters.filterNot { f =>
-          f.deterministic && !LoadFileContent.readsFile(f) && f.references.nonEmpty &&
+          f.deterministic && !LoadFileContent.readsFileInExpression(f) && f.references.nonEmpty &&
             f.references.subsetOf(partitionKeyIds)
         }
         val directScan = relation.readNormalization.flatMap { normalization =>
