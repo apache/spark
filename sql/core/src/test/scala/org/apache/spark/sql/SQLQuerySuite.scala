@@ -33,12 +33,13 @@ import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticExcept
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, ExactDecimalBound, Expression, GenericRow, Hex, IsNotNull, With}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, ExactDecimalBound, Expression, GenericRow, GreaterThan, Hex, IsNotNull, With}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LogicalPlan, Project, RepartitionByExpression, Sort, Union}
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LogicalPlan, Project, RepartitionByExpression, Sort, Union}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -3513,7 +3514,6 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         sql("CREATE TABLE t (a DECIMAL(38, 6), b DECIMAL(38, 3), c DECIMAL(20, 3)) USING parquet")
         val exact = sql("SELECT a = b, a < b, a IN (b, 1.5), a IN (SELECT b FROM t) FROM t")
         assert(roundings(exact).nonEmpty)
-        assert(narrowingCasts(exact).isEmpty)
         // A nondeterministic operand keeps the rounding cast to the common type.
         Seq("CAST(rand(7) AS DECIMAL(38, 6)) = b", "CAST(rand(7) AS DECIMAL(38, 6)) < b",
             "CAST(rand(7) AS DECIMAL(38, 6)) IN (b)",
@@ -3529,7 +3529,6 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
               "NULLIF(CAST(rand(7) AS DECIMAL(38, 6)), b)").foreach { expression =>
             val df = sql(s"SELECT $expression FROM t")
             assert(roundings(df).nonEmpty, expression)
-            assert(narrowingCasts(df).isEmpty, expression)
           }
         }
         // An equality or IN reads its operands twice, so an operand that holds a subquery keeps
@@ -3649,6 +3648,29 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           case IsNotNull(attribute: Attribute) => attribute.name == "a"
           case _ => false
         })))
+        // The exact equality has one equi-join key, the rounding cast of a, as the rounding
+        // equality had.
+        val joinKeys = join.queryExecution.optimizedPlan.collect {
+          case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) => (leftKeys, rightKeys)
+        }
+        assert(joinKeys.length == 1 && joinKeys.head._1.length == 1, joinKeys)
+        assert(joinKeys.head._1.head.exists {
+          case Cast(attribute: Attribute, DecimalType.Fixed(38, 3), _, _) => attribute.name == "a"
+          case _ => false
+        }, joinKeys)
+        // With ANSI mode off, constraint inference carries a filter on b across the cast
+        // equality to the rounded side, as it did for the rounding equality.
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          val filtered = sql("SELECT l.id, r.id FROM t l JOIN t r ON l.a = r.b WHERE r.b > 1.5")
+          checkAnswer(filtered, Row(3, 2))
+          assert(filtered.queryExecution.optimizedPlan.exists {
+            case Filter(condition, _) => condition.exists {
+              case GreaterThan(Cast(attribute: Attribute, _, _, _), _) => attribute.name == "a"
+              case _ => false
+            }
+            case _ => false
+          }, filtered.queryExecution.optimizedPlan)
+        }
         // A comparison of constants stays a constant during analysis.
         checkAnswer(sql("SELECT sort_array(array(2, 1), " +
           "CAST(1.0005 AS DECIMAL(38, 6)) < CAST(1.001 AS DECIMAL(38, 3)))"), Row(Seq(1, 2)))

@@ -137,21 +137,30 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
     def ceil(e: Expression, scale: Int): Expression = ExactDecimalBound(e, Literal(scale), true)
     val floorA = Cast(floor(a, 3), DecimalType(38, 3))
     val ceilA = Cast(ceil(a, 3), DecimalType(38, 3))
-    checkExact(LessThan(a, c), LessThan(floorA, c))
-    checkExact(GreaterThanOrEqual(a, c), GreaterThanOrEqual(floorA, c))
-    checkExact(GreaterThan(a, c), GreaterThan(ceilA, c))
-    checkExact(LessThanOrEqual(a, c), LessThanOrEqual(ceilA, c))
-    checkExact(LessThan(c, a), LessThan(c, ceilA))
-    checkExact(GreaterThanOrEqual(c, a), GreaterThanOrEqual(c, ceilA))
-    checkExact(GreaterThan(c, a), GreaterThan(c, floorA))
-    checkExact(LessThanOrEqual(c, a), LessThanOrEqual(c, floorA))
-    checkExact(EqualTo(a, c), And(EqualTo(floorA, c), EqualTo(ceilA, c)))
-    checkExact(EqualNullSafe(c, a), And(EqualNullSafe(c, floorA), EqualNullSafe(c, ceilA)))
+    // Each keeps the rounding cast comparison, with < and > relaxed, beside the exact one.
+    val castA = Cast(a, DecimalType(38, 3))
+    checkExact(LessThan(a, c), And(LessThanOrEqual(castA, c), LessThan(floorA, c)))
+    checkExact(GreaterThanOrEqual(a, c),
+      And(GreaterThanOrEqual(castA, c), GreaterThanOrEqual(floorA, c)))
+    checkExact(GreaterThan(a, c), And(GreaterThanOrEqual(castA, c), GreaterThan(ceilA, c)))
+    checkExact(LessThanOrEqual(a, c), And(LessThanOrEqual(castA, c), LessThanOrEqual(ceilA, c)))
+    checkExact(LessThan(c, a), And(LessThanOrEqual(c, castA), LessThan(c, ceilA)))
+    checkExact(GreaterThanOrEqual(c, a),
+      And(GreaterThanOrEqual(c, castA), GreaterThanOrEqual(c, ceilA)))
+    checkExact(GreaterThan(c, a), And(GreaterThanOrEqual(c, castA), GreaterThan(c, floorA)))
+    checkExact(LessThanOrEqual(c, a), And(LessThanOrEqual(c, castA), LessThanOrEqual(c, floorA)))
+    // An equality bounds the rounded operand, and its cast equality is its only equi-join key.
+    def equalBounds(floor: Expression, ceil: Expression, other: Expression): Expression =
+      And(GreaterThanOrEqual(floor, other), LessThanOrEqual(ceil, other))
+    checkExact(EqualTo(a, c), And(EqualTo(castA, c), equalBounds(floorA, ceilA, c)))
+    checkExact(EqualNullSafe(c, a), And(EqualNullSafe(c, castA),
+      Coalesce(Seq(equalBounds(floorA, ceilA, c), IsNull(a)))))
     // IN keeps an IN when it rounds only the value or only literal items.
     val items = Seq(c, Cast(d, DecimalType(38, 3)))
     analyze(In(a, Seq(c, d))) match {
       // The floor of the value is bound once, as it is read twice.
-      case ExactDecimalComparison(_: In, With(child, Seq(definition))) =>
+      case ExactDecimalComparison(_: In, And(castIn, With(child, Seq(definition)))) =>
+        assert(castIn == withTimeZones(In(castA, items)))
         assert(definition.child == withTimeZones(floorA))
         val inlined = child.transform {
           case ref: CommonExpressionRef if ref.id == definition.id => definition.child
@@ -172,16 +181,19 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
     val typedNull = Literal(null, DecimalType(38, 18))
     checkExact(In(c, Seq(typedNull)), In(c, Seq(Cast(typedNull, DecimalType(38, 3)))))
     // Otherwise it becomes an OR of exact equalities.
-    checkExact(In(c, Seq(a)), And(EqualTo(c, floorA), EqualTo(c, ceilA)))
+    checkExact(In(c, Seq(a)), And(In(c, Seq(castA)),
+      And(EqualTo(c, castA), equalBounds(floorA, ceilA, c))))
     val literal = decimal("1.0000005")
-    checkExact(In(a, Seq(c, literal)),
-      Or(And(EqualTo(floorA, c), EqualTo(ceilA, c)),
-        And(EqualTo(a, Cast(floor(literal, 6), DecimalType(38, 6))),
-          EqualTo(a, Cast(ceil(literal, 6), DecimalType(38, 6))))))
+    val castLiteral = Cast(literal, DecimalType(38, 3))
+    checkExact(In(a, Seq(c, literal)), And(In(castA, Seq(c, castLiteral)),
+      Or(And(EqualTo(castA, c), equalBounds(floorA, ceilA, c)),
+        And(EqualTo(a, Cast(literal, DecimalType(38, 6))),
+          equalBounds(Cast(floor(literal, 6), DecimalType(38, 6)),
+            Cast(ceil(literal, 6), DecimalType(38, 6)), a)))))
     // BIGINT is DECIMAL(20, 0), and its common type with DECIMAL(38, 20) is DECIMAL(38, 18).
     val decimalQ = Cast(Cast(q, DecimalType(20, 0)), DecimalType(38, 18))
-    checkExact(LessThan(q, e),
-      LessThan(decimalQ, Cast(ceil(e, 18), DecimalType(38, 18))))
+    checkExact(LessThan(q, e), And(LessThanOrEqual(decimalQ, Cast(e, DecimalType(38, 18))),
+      LessThan(decimalQ, Cast(ceil(e, 18), DecimalType(38, 18)))))
     // `map_contains_key` casts the key to the map's key type where that is exact, and otherwise
     // finds no match.
     val noMatch = LessThan(Size(m, legacySizeOfNull = false), Literal(0))

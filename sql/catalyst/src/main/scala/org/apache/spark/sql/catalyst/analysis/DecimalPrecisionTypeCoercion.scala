@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import java.math.RoundingMode
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, And, ArrayContains, BinaryComparison, BinaryOperator, Cast, DecimalLiteral, EqualNullSafe, EqualTo, ExactDecimalBound, ExactDecimalComparison, Expression, GreaterThan, GreaterThanOrEqual, If, In, InSubquery, IsNull, LessThan, LessThanOrEqual, ListQuery, Literal, MapContainsKey, MapKeys, Or, PredicateHelper, RoundCeil, RoundFloor, Size, SubqueryExpression, With}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, And, ArrayContains, BinaryComparison, BinaryOperator, Cast, Coalesce, DecimalLiteral, EqualNullSafe, EqualTo, ExactDecimalBound, ExactDecimalComparison, Expression, GreaterThan, GreaterThanOrEqual, If, In, InSubquery, IsNull, LessThan, LessThanOrEqual, ListQuery, Literal, MapContainsKey, MapKeys, Or, PredicateHelper, RoundCeil, RoundFloor, Size, SubExprUtils, SubqueryExpression, With}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -159,40 +159,56 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
    * than [[DecimalType.MAX_PRECISION]] digits it drops fraction digits of the operand with the
    * most of them: the common type of DECIMAL(38, 6) and DECIMAL(38, 3) is DECIMAL(38, 3). Casting
    * that operand to it rounds the operand, which suits the result type of UNION or COALESCE but
-   * makes comparisons wrong, e.g. 1.0005 = 1.001. Only the operand with the most fraction digits
-   * loses digits, and the others are exactly representable in the common type, so a comparison
-   * rounds that operand with FLOOR or CEILING, whichever keeps the answer:
+   * makes comparisons wrong, e.g. 1.0005 = 1.001. Only the operand `a` with the most fraction
+   * digits loses digits, and the other operand `b` is exactly representable in the common type
+   * DECIMAL(p, s), so a comparison bounds `a` with its FLOOR and CEILING:
    *  - `a < b` and `a >= b` compare `floor(a, s)`, `a > b` and `a <= b` compare `ceil(a, s)`.
-   *  - `a = b` becomes `floor(a, s) = b AND ceil(a, s) = b`, and likewise for `<=>`.
-   * where `a` is the operand that the common type DECIMAL(p, s) rounds.
+   *  - `a = b` holds when `floor(a, s) >= b AND ceil(a, s) <= b`, as the floor is never above the
+   *    ceiling, and likewise for `<=>`.
+   * The rounding cast comparison `CAST(a AS DECIMAL(p, s)) op b` is kept beside the bounds, with
+   * `<` relaxed to `<=` and `>` to `>=`. Whenever the exact comparison holds, so does the cast one,
+   * as `a` rounds to a neighboring value with `s` fraction digits, so the result does not change.
+   * It keeps the plans of the rounding comparison: one equi-join key for an equality, the
+   * constraints inferred across it, and the predicates pushed down to data sources. The cast
+   * cannot overflow, as `a` has fewer integral digits than the common type.
    */
   private def exactComparison(b: BinaryComparison, commonType: DecimalType): Expression = {
     val leftIsRounded = roundsOperand(Seq(b.left.dataType), commonType)
+    val (rounded, other) = if (leftIsRounded) (b.left, b.right) else (b.right, b.left)
     val scale = Literal(commonType.scale)
-    def compareRounded(ceiling: Boolean): Expression = {
-      val children = if (leftIsRounded) {
-        Seq(ExactDecimalBound(b.left, scale, ceiling), b.right)
-      } else {
-        Seq(b.left, ExactDecimalBound(b.right, scale, ceiling))
-      }
-      b.withNewChildren(children.map(castIfNeeded(_, commonType)))
+    def bound(ceiling: Boolean): Expression =
+      castIfNeeded(ExactDecimalBound(rounded, scale, ceiling), commonType)
+    val castOther = castIfNeeded(other, commonType)
+    def compareBound(ceiling: Boolean): Expression = b.withNewChildren(
+      if (leftIsRounded) Seq(bound(ceiling), castOther) else Seq(castOther, bound(ceiling)))
+    // The equality's bound checks compare both operands, so that they stay in a join condition:
+    // a stream-stream join applies its condition to the rows it stored before a restart.
+    def equalBounds: Expression =
+      And(GreaterThanOrEqual(bound(ceiling = false), castOther),
+        LessThanOrEqual(bound(ceiling = true), castOther))
+    // A correlated subquery can pull up an equality of an outer reference, e.g. over an
+    // aggregate, but not the inequalities of the bound checks, and is planned as a join of its
+    // own, so such an equality compares both bounds by equality instead.
+    val correlatedEquality = isEquality(b) && b.children.exists(SubExprUtils.containsOuter)
+    val exact = b match {
+      case _ if correlatedEquality =>
+        And(compareBound(ceiling = false), compareBound(ceiling = true))
+      case _: EqualTo => equalBounds
+      case _: EqualNullSafe => Coalesce(Seq(equalBounds, IsNull(rounded)))
+      case _: LessThan | _: GreaterThanOrEqual => compareBound(ceiling = !leftIsRounded)
+      case _ => compareBound(ceiling = leftIsRounded)
     }
-    def floor = compareRounded(ceiling = false)
-    def ceil = compareRounded(ceiling = true)
-    b match {
-      // TODO: An equi-join on this equality gets two keys, so a side already partitioned on the
-      // unrounded key is shuffled again. `floor(a, s) = b AND (floor(a, s) = ceil(a, s) OR
-      // b IS NULL)` compares exactly with one join key.
-      // TODO: With spark.sql.ansi.enabled=false, constraint inference no longer carries a filter
-      // on `b` to the rounded side of an equi-join on this equality, as it did across
-      // `cast(a) = b`: `inferAdditionalConstraints` substitutes only across `attribute =
-      // attribute` and `Cast(attribute) = attribute`. Restoring it needs that substitution across
-      // a cast floor or ceiling of an attribute, and the floor and ceiling declared total for a
-      // decimal rounded to a non-negative literal scale, as `InferFiltersFromConstraints` adds
-      // only inferred constraints that cannot fail.
-      case _: EqualTo | _: EqualNullSafe => And(floor, ceil)
-      case _: LessThan | _: GreaterThanOrEqual => if (leftIsRounded) floor else ceil
-      case _ => if (leftIsRounded) ceil else floor
+    if (correlatedEquality || b.children.exists(SubqueryExpression.hasSubquery)) {
+      // An inequality reads an operand that holds a subquery once.
+      exact
+    } else {
+      val Seq(castLeft, castRight) = b.children.map(castIfNeeded(_, commonType))
+      val castComparison = b match {
+        case _: EqualTo | _: EqualNullSafe => b.withNewChildren(Seq(castLeft, castRight))
+        case _: LessThan | _: LessThanOrEqual => LessThanOrEqual(castLeft, castRight)
+        case _ => GreaterThanOrEqual(castLeft, castRight)
+      }
+      And(castComparison, exact)
     }
   }
 
@@ -208,7 +224,10 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
    *    with a no-match term for each literal it drops, which keeps the NULL semantics if
    *    analysis later replaces that literal with a nullable column.
    *  - Otherwise: `v = e1 OR v = e2 OR ...`, with each equality compared exactly.
-   * The first two keep the IN, which the optimizer can turn into a hash set lookup.
+   * The first two keep the IN, which the optimizer can turn into a hash set lookup. The first and
+   * the last are ANDed with the rounding `CAST(v AS DECIMAL(p, s)) IN (...)`, which holds whenever
+   * `v` equals an item and is NULL or true when the exact IN is NULL, so the result does not
+   * change; it keeps the predicate that data sources can evaluate, and the hash set lookup.
    */
   object ExactIn {
     def unapply(expression: Expression): Option[Expression] = expression match {
@@ -226,11 +245,13 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
             val noMatch = buildBalancedPredicate(items.map(noMatchUnlessNull), Or)
             def lookup(floor: Expression): Expression =
               If(EqualNullSafe(floor, ceil), In(floor, items), noMatch)
-            if (value.foldable || conf.getConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR)) {
-              lookup(floor)
-            } else {
-              With(floor) { case Seq(floorRef) => lookup(floorRef) }
-            }
+            val exactLookup =
+              if (value.foldable || conf.getConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR)) {
+                lookup(floor)
+              } else {
+                With(floor) { case Seq(floorRef) => lookup(floorRef) }
+              }
+            And(In(Cast(value, commonType), items), exactLookup)
           } else if (!roundsOperand(Seq(value.dataType), commonType) &&
               roundedItems.forall(_.isInstanceOf[Literal])) {
             // The cast of a literal with at most `s` fraction digits is exact.
@@ -247,15 +268,17 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
             val lookup = if (items.isEmpty) noMatchUnlessNull(castValue) else In(castValue, items)
             buildBalancedPredicate(lookup +: droppedItems.map(noMatchUnlessNull), Or)
           } else {
-            // TODO: The OR chain loses the hash set lookup. An IN of the items that need no
-            // exact equality, ORed with exact equalities for the other items, would keep it.
+            // TODO: The OR chain runs on every row that the rounding IN matches. An IN of the
+            // items that need no exact equality, ORed with exact equalities for the other items,
+            // would compare fewer.
             val equalities = list.map { item =>
               decimalAndDecimal.applyOrElse(EqualTo(value, item), identity) match {
                 case ExactDecimalComparison(_, exact) => exact
                 case coerced => coerced
               }
             }
-            buildBalancedPredicate(equalities, Or)
+            And(In(castIfNeeded(value, commonType), list.map(castIfNeeded(_, commonType))),
+              buildBalancedPredicate(equalities, Or))
           }
           exactDecimalComparison(in, exact)
         }
