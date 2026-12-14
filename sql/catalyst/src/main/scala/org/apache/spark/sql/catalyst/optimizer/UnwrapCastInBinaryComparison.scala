@@ -40,9 +40,6 @@ import org.apache.spark.unsafe.types.UTF8String
  * - `BinaryComparison(Literal(value, toType), Cast(fromExp, toType))`
  * - `In(Cast(fromExp, toType), Seq(Literal(v1, toType), Literal(v2, toType), ...)`
  * - `InSet(Cast(fromExp, toType), Set(v1, v2, ...))`
- * - `BinaryComparison(Cast(dateExp, StringType), Literal(value, StringType))`, handled by
- *   `unwrapStringToDate` (see its doc) via a different, round-trip-canonicalization algorithm
- *   rather than the min/max-of-`fromType` algorithm below; `In`/`InSet` don't support it.
  *
  * This rule optimizes expressions with the above pattern by either replacing the cast with simpler
  * constructs, or moving the cast from the expression side to the literal side, which enables them
@@ -50,7 +47,7 @@ import org.apache.spark.unsafe.types.UTF8String
  *
  * Currently this only handles cases where:
  *   1). `fromType` (of `fromExp`) and `toType` are of numeric types (i.e., short, int, float,
- *     decimal, etc), boolean type or datetime type
+ *     decimal, etc), boolean type, datetime type, or `DateType` to `StringType`
  *   2). `fromType` can be safely coerced to `toType` without precision loss (e.g., short to int,
  *     int to long, time(3) to time(6), but not long to int, nor int to boolean)
  *
@@ -429,39 +426,31 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
   }
 
   /**
-   * Unwraps `Cast(fromExp, StringType) op literal` when `fromExp` is of `DateType`, moving the
-   * comparison to `DateType` so it can be pushed down past the cast. Requires the literal to
-   * round-trip through `Cast(Date, String)` exactly, fall within DateType's documented range, and
-   * avoid the Julian/Gregorian cutover gap -- pushdown converts the result to an external value
-   * via `DateTimeUtils.toJavaDate`, which is unsound otherwise. Skipped entirely under
-   * `spark.sql.legacy.timeParserPolicy=LEGACY` (see the caller), whose formatter breaks these
-   * invariants. The gap guard only covers the 1582 Julian/Gregorian cutover; `toJavaDate` can still
-   * be non-round-tripping for other JVM-default-time-zone-dependent dates (e.g. a historical
-   * date-line shift), which this rewrite doesn't guard against. See
-   * `UnwrapCastInBinaryComparisonSuite` for the cases pinning each guard.
+   * Unwraps `Cast(fromExp, StringType) op literal` when `fromExp` is `DateType`
+   * (skipped under `LEGACY` timeParserPolicy, whose formatter is neither order-preserving
+   * nor injective).
    */
   private def unwrapStringToDate(
       exp: BinaryComparison,
       fromExp: Expression,
       literal: UTF8String): Option[Expression] = {
     val dateValue = Cast(Literal(literal, StringType), DateType, ansiEnabled = false).eval()
-    // Only rewrite if the literal round-trips exactly through Cast(Date, String); a non-canonical
-    // literal can parse to a valid date without sorting the same as its canonical form.
+    // Reject non-canonical strings (e.g. "2023-1-1") that don't match Cast(Date, String) output.
     val roundTrips = dateValue != null &&
       Cast(Literal(dateValue, DateType), StringType, ansiEnabled = false).eval() == literal
     if (!roundTrips) {
       None
     } else {
       val dateDays = dateValue.asInstanceOf[Int]
-      // Outside DateType's documented range or in the Julian/Gregorian gap, `toJavaDate` can
-      // collapse distinct dates to the same value or overflow; decline every operator here.
+      // Pushdown converts DateType literals via `toJavaDate`, which overflows or collapses
+      // distinct dates outside [0001-01-01, 9999-12-31] or in the 1582 Julian/Gregorian gap.
       if (dateDays < minDateDays || dateDays > maxDateDays ||
           RebaseDateTime.isInGregorianJulianGap(dateDays)) {
         None
       } else {
         val rewritten = exp.withNewChildren(Seq(fromExp, Literal(dateValue, DateType)))
-        // Range predicates embed fromExp twice, so only rewrite when it's cheap to duplicate
-        // (CollapseProject.isCheap) and deterministic, so both copies agree.
+        // Range rewrites evaluate `fromExp` twice; years > 9999 format with '+' (< '0'),
+        // so as strings they sort before [0001, 9999] while years <= 0 already match date order.
         val canRewriteRangePredicate = CollapseProject.isCheap(fromExp) && fromExp.deterministic
         exp match {
           case Equality(_, _) => Some(rewritten)
