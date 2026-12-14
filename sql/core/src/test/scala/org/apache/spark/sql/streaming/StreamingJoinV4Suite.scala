@@ -21,7 +21,7 @@ import org.apache.hadoop.fs.Path
 import org.scalatest.Tag
 
 import org.apache.spark.SparkIllegalArgumentException
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.execution.datasources.v2.state.StateSourceOptions
 import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
@@ -32,6 +32,7 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.util.Utils
 
 /**
  * Trait that overrides test execution to run with state format version 4.
@@ -668,6 +669,52 @@ class StreamingOuterJoinV4Suite
             AddData(rightInput, (2, 50)), CheckNewAnswer(), StopStream)): _*)
         }
       }
+    }
+  }
+
+  // Spark 4.3.0 wrote this checkpoint with state format 4, the RocksDB state store and 1 shuffle
+  // partition, in two micro-batches of the left input: key 1 at t + 1, then key 2 at t + 5,
+  // where t = 1700000000. Its window struct has end first, as JSON schema inference orders the
+  // fields, and 4.3.0 indexed each row by the second field, start. Its offset log has no
+  // readWindowEnd, so the restart reads false, keeps that index and gives the 4.3.0 answer: both
+  // keys match. Reading the window end instead would look the rows up by end, miss both matches
+  // and later emit all four rows as unmatched.
+  test("SPARK-XXXXX: a join on an end-first window struct restarts from a Spark 4.3.0 " +
+      "checkpoint as Spark 4.3.0 does") {
+    val t = 1700000000
+    withTempDir { checkpoint =>
+      val resource = getClass.getResource(
+        "/structured-streaming/checkpoint-version-4.3.0-window-watermark-join-v4-end-first/").toURI
+      Utils.copyDirectory(new java.io.File(resource), checkpoint)
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      def side(input: MemoryStream[(Int, Int)], p: String): DataFrame = {
+        val start = timestamp_seconds($"t" - $"t" % 10)
+        input.toDF().toDF(s"${p}k", "t")
+          .select($"${p}k", struct((start + expr("INTERVAL 10 SECONDS")).as("end"),
+            start.as("start")).as(s"${p}w"), $"t".as(s"${p}t"))
+          .withWatermark(s"${p}w", "20 seconds")
+      }
+      val joined = side(leftInput, "l").join(side(rightInput, "r"),
+          expr("lk = rk AND lw = rw"), "full_outer")
+        .select($"lk", $"lt", $"rk", $"rt")
+      leftInput.addData((1, t + 1))
+      leftInput.addData((2, t + 5))
+      testStream(joined)(
+        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+        AddData(rightInput, (1, t + 3), (2, t + 7)),
+        CheckNewAnswer(Row(1, t + 1, 1, t + 3), Row(2, t + 5, 2, t + 7)),
+        MultiAddData(leftInput, (9, t + 100))(rightInput, (8, t + 100)),
+        CheckNewAnswer(),
+        AddData(leftInput, (7, t + 101)),
+        CheckNewAnswer(),
+        AddData(leftInput, (6, t + 300)),
+        CheckNewAnswer(),
+        Execute { q =>
+          val metadata = q.offsetLog.getLatest().get._2.metadataOpt.get
+          assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key)
+            .contains("false"))
+        })
     }
   }
 }
