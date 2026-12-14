@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 import functools
-import json
 import os
 import sys
 import threading
@@ -76,6 +75,7 @@ from pyspark.sql.connect.profiler import ProfilerCollector
 from pyspark.sql.connect.readwriter import DataFrameReader
 from pyspark.sql.connect.streaming.query import StreamingQueryManager
 from pyspark.sql.connect.streaming.readwriter import DataStreamReader
+from pyspark.sql.connect.utils import remote_init_conf_from_env
 from pyspark.sql.dataframe import DataFrame as ParentDataFrame
 from pyspark.sql.pandas.conversion import create_arrow_table_from_pandas
 from pyspark.sql.pandas.types import (
@@ -89,22 +89,63 @@ from pyspark.sql.profiler import Profile
 from pyspark.sql.session import SparkSession as PySparkSession
 from pyspark.sql.session import classproperty
 from pyspark.sql.types import (
+    ArrayType,
     AtomicType,
+    CharType,
     DataType,
     DayTimeIntervalType,
     MapType,
     Row,
     StringType,
+    StructField,
     StructType,
     TimestampType,
+    VarcharType,
+    _from_numpy_type,
     _has_nulltype,
     _infer_schema,
     _merge_type,
 )
 from pyspark.sql.utils import to_str
 
+
+def _replace_char_varchar_with_collation_preserving_string(
+    data_type: DataType,
+) -> DataType:
+    """Lower CHAR/VARCHAR recursively for Arrow storage, preserving explicit collations."""
+    if isinstance(data_type, (CharType, VarcharType)):
+        if data_type.collation is None:
+            return StringType()
+        return StringType(data_type.collation)
+    if isinstance(data_type, ArrayType):
+        return ArrayType(
+            _replace_char_varchar_with_collation_preserving_string(data_type.elementType),
+            data_type.containsNull,
+        )
+    if isinstance(data_type, MapType):
+        return MapType(
+            _replace_char_varchar_with_collation_preserving_string(data_type.keyType),
+            _replace_char_varchar_with_collation_preserving_string(data_type.valueType),
+            data_type.valueContainsNull,
+        )
+    if isinstance(data_type, StructType):
+        return StructType(
+            [
+                StructField(
+                    field.name,
+                    _replace_char_varchar_with_collation_preserving_string(field.dataType),
+                    field.nullable,
+                    field.metadata,
+                )
+                for field in data_type.fields
+            ]
+        )
+    return data_type
+
+
 if TYPE_CHECKING:
     import pyspark.sql.connect.proto as pb2
+    from pyspark.sql.column import Column
     from pyspark.sql.connect._typing import OptionalPrimitiveType
     from pyspark.sql.connect.catalog import Catalog
     from pyspark.sql.connect.datasource import DataSourceRegistration
@@ -202,9 +243,7 @@ class SparkSession:
             )
 
         def _apply_options(self, session: "SparkSession") -> None:
-            init_opts = {}
-            for i in range(int(os.environ.get("PYSPARK_REMOTE_INIT_CONF_LEN", "0"))):
-                init_opts = json.loads(os.environ[f"PYSPARK_REMOTE_INIT_CONF_{i}"])
+            init_opts = remote_init_conf_from_env()
 
             # The options are applied after session creation,
             # so options ["spark.remote", "spark.master"] always take no effect.
@@ -390,6 +429,15 @@ class SparkSession:
 
     table.__doc__ = PySparkSession.table.__doc__
 
+    def getOrCreateDataFrame(
+        self, path: str, create: Callable[[], ParentDataFrame]
+    ) -> ParentDataFrame:
+        raise PySparkNotImplementedError(
+            errorClass="NOT_IMPLEMENTED", messageParameters={"feature": "getOrCreateDataFrame"}
+        )
+
+    getOrCreateDataFrame.__doc__ = PySparkSession.getOrCreateDataFrame.__doc__
+
     @property
     def read(self) -> "DataFrameReader":
         return DataFrameReader(self)
@@ -525,7 +573,9 @@ class SparkSession:
         elif isinstance(data, Sized) and len(data) == 0:
             if _schema is not None:
                 return DataFrame(LocalRelation(table=None, schema=_schema.json()), self)
-            else:
+            # An empty NumPy array or PyArrow Table still carries its column types,
+            # so there is nothing to infer. They are converted below like non-empty ones.
+            elif not isinstance(data, (np.ndarray, pa.Table)):
                 raise PySparkValueError(
                     errorClass="CANNOT_INFER_EMPTY_SCHEMA",
                     messageParameters={},
@@ -744,7 +794,13 @@ class SparkSession:
             # Spark Connect will try its best to build the Arrow table with the
             # inferred schema in the client side, and then rename the columns and
             # cast the datatypes in the server side.
-            _table = LocalDataToArrowConversion.convert(_data, _schema, prefers_large_types)
+            arrow_compatible_schema = cast(
+                StructType,
+                _replace_char_varchar_with_collation_preserving_string(_schema),
+            )
+            _table = LocalDataToArrowConversion.convert(
+                _data, arrow_compatible_schema, prefers_large_types
+            )
 
         # TODO: Beside the validation on number of columns, we should also check
         # whether the Arrow Schema is compatible with the user provided Schema.
@@ -776,7 +832,9 @@ class SparkSession:
             configs["spark.sql.session.localRelationChunkSizeBytes"]  # type: ignore[arg-type]
         )
         max_batch_of_chunks_size_bytes = int(
-            configs["spark.sql.session.localRelationBatchOfChunksSizeBytes"]  # type: ignore[arg-type]
+            configs[  # type: ignore[arg-type]
+                "spark.sql.session.localRelationBatchOfChunksSizeBytes"
+            ]
         )
         plan: LogicalPlan = local_relation
         if cache_threshold <= _table.nbytes:
@@ -806,15 +864,43 @@ class SparkSession:
         args: Optional[Union[Dict[str, Any], List[Any]]] = None,
         **kwargs: Any,
     ) -> "ParentDataFrame":
+        from pyspark.sql.connect.column import Column as ConnectColumn
+        from pyspark.sql.connect.expressions import LiteralExpression
+
+        def has_ndarray(value: Any) -> bool:
+            if isinstance(value, np.ndarray):
+                return True
+            return isinstance(value, list) and any(has_ndarray(v) for v in value)
+
+        def to_arg(value: Any) -> "Column":
+            # `lit` turns a 1-dim NumPy array into a cast of `array(...)`, also when the array
+            # is in a list, and `sql()` does not accept a cast in an argument. Build these
+            # arrays here without the cast, as each element is already a literal of the
+            # array's type. An empty array has no element to carry its type, so send it as
+            # a typed literal.
+            if isinstance(value, np.ndarray) and value.ndim == 1:
+                dt = _from_numpy_type(value.dtype)
+                if dt is not None:
+                    if len(value) == 0:
+                        return ConnectColumn(LiteralExpression([], ArrayType(dt)))
+                    return F.array(*[F.lit(v) for v in value])
+            if (
+                isinstance(value, list)
+                and has_ndarray(value)
+                and not any(isinstance(v, ConnectColumn) for v in value)
+            ):
+                return F.array(*[to_arg(v) for v in value])
+            return F.lit(value)
+
         _args = []
         _named_args = {}
         if args is not None:
             if isinstance(args, Dict):
                 for k, v in args.items():
                     assert isinstance(k, str)
-                    _named_args[k] = F.lit(v)
+                    _named_args[k] = to_arg(v)
             elif isinstance(args, List):
-                _args = [F.lit(v) for v in args]
+                _args = [to_arg(v) for v in args]
             else:
                 raise PySparkTypeError(
                     errorClass="INVALID_TYPE",
@@ -1124,6 +1210,18 @@ class SparkSession:
 
     addArtifact = addArtifacts
 
+    def listFiles(self) -> List[str]:
+        # LIST FILES and LIST ARCHIVES do not list the artifacts of the other sessions of the
+        # server since Spark 4.5.
+        return [row[0] for row in self.sql("LIST FILES").collect()]
+
+    listFiles.__doc__ = PySparkSession.listFiles.__doc__
+
+    def listArchives(self) -> List[str]:
+        return [row[0] for row in self.sql("LIST ARCHIVES").collect()]
+
+    listArchives.__doc__ = PySparkSession.listArchives.__doc__
+
     def _cache_local_relation(
         self,
         local_relation: LocalRelation,
@@ -1236,9 +1334,7 @@ class SparkSession:
 
         session = PySparkSession._instantiatedSession
         if session is None or session._sc._jsc is None:
-            init_opts = {}
-            for i in range(int(os.environ.get("PYSPARK_REMOTE_INIT_CONF_LEN", "0"))):
-                init_opts = json.loads(os.environ[f"PYSPARK_REMOTE_INIT_CONF_{i}"])
+            init_opts = remote_init_conf_from_env()
             init_opts.update(opts)
             opts = init_opts
 
@@ -1425,6 +1521,8 @@ def _test() -> None:
     # Spark Connect does not support to set master together.
     pyspark.sql.connect.session.SparkSession.__doc__ = None
     del pyspark.sql.connect.session.SparkSession.Builder.master.__doc__
+    # Classic only.
+    del pyspark.sql.connect.session.SparkSession.getOrCreateDataFrame.__doc__
 
     failure_count, test_count = doctest.testmod(
         pyspark.sql.connect.session,

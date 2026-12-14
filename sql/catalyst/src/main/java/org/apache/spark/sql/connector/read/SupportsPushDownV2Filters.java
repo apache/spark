@@ -42,8 +42,11 @@ public interface SupportsPushDownV2Filters extends ScanBuilder {
 
   /**
    * Pushes down predicates, and returns predicates that need to be evaluated after scanning.
-   * Any predicate that the data source cannot fully push down must be returned as-is so that
-   * Spark can evaluate it after the scan; the data source must not modify or drop such predicates.
+   * For each predicate the data source cannot fully push down, return the whole input predicate,
+   * not just the part that still needs evaluation. Prefer returning the original instance: an
+   * equal copy is sufficient only if it unambiguously identifies the original Spark expression.
+   * If Spark cannot tell which inputs still need evaluation, it rechecks all original filters
+   * after the scan and skips the iterative pushdown pass.
    * <p>
    * Rows should be returned from the data source if and only if all of the predicates match.
    * That is, predicates must be interpreted as ANDed together.
@@ -60,6 +63,16 @@ public interface SupportsPushDownV2Filters extends ScanBuilder {
    * partition spec evolution may return predicates that reference later-added partition
    * transforms (incompletely partitioned data) so Spark evaluates them after the scan, while
    * predicates that reference only initially-added partition transforms may be fully pushed.
+   * <p>
+   * The scans of streaming queries get the predicates too, since 4.4.0, if the table returns
+   * {@link org.apache.spark.sql.connector.catalog.TableCapability#STREAMING_FILTER_PUSHDOWN} and
+   * {@code spark.sql.streaming.v2FilterPushdown.enabled} is true: the predicates that the query
+   * applies first, in their order, and then those that cannot fail, such as comparisons of columns
+   * with values, that it applies wherever they are. The streams of the scan must not evaluate a
+   * predicate on a row that a predicate before it drops (see
+   * {@link org.apache.spark.sql.connector.catalog.TableCapability#STREAMING_FILTER_PUSHDOWN} for
+   * the conditions that Spark may evaluate before them). Spark evaluates all of them after a
+   * streaming scan, also those that this does not return.
    */
   Predicate[] pushPredicates(Predicate[] predicates);
 
@@ -75,8 +88,9 @@ public interface SupportsPushDownV2Filters extends ScanBuilder {
    *  <li>non-pushable predicates.</li>
    * </ol>
    * <p>
-   * Both case 1 and 2 should be considered as pushed predicates and should be returned
-   * by this method.
+   * This method must report every input predicate the data source accepted, fully or partially
+   * (cases 1 and 2). A partially accepted predicate must therefore appear both here and in the
+   * result of {@link #pushPredicates(Predicate[])}.
    * <p>
    * When iterative pushdown is supported and {@link #pushPredicates(Predicate[])} was called
    * multiple times, this method must return predicates from <i>all</i> calls.

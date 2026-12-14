@@ -19,15 +19,20 @@ package org.apache.spark.sql
 
 import java.util.Random
 
+import scala.collection.mutable
+
 import org.scalatest.matchers.must.Matchers._
 
 import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.execution.stat.StatFunctions
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.BoundReference
+import org.apache.spark.sql.catalyst.util.ArrayData
+import org.apache.spark.sql.execution.stat.{CollectFrequentItems, StatFunctions}
 import org.apache.spark.sql.functions.{col, lit, struct, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, DoubleType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DoubleType, StringType, StructField, StructType}
 
 class DataFrameStatSuite extends SharedSparkSession {
   import testImplicits._
@@ -461,6 +466,46 @@ class DataFrameStatSuite extends SharedSparkSession {
     assert(resultRow.get(1).asInstanceOf[scala.collection.Seq[String]].toSet == Set("a", "b", null))
   }
 
+  test("SPARK-59898: freqItems compares BinaryType values by content") {
+    // Every row holds the same value, each in its own byte array. Without the fix, the value
+    // came back n % 3 times: twice for 11 rows and not at all for 12.
+    Seq(11, 12).foreach { n =>
+      val df = Seq.fill(n)(Array[Byte](1, 2)).toDF("b")
+      val items = df.stat.freqItems(Array("b"), 0.5).collect().head.getSeq[Array[Byte]](0)
+      assert(items.map(_.toSeq) === Seq(Seq[Byte](1, 2)))
+    }
+    // A value in half of the rows, among distinct values spread across partitions, is found.
+    val distinct = $"id".cast("string").cast("binary")
+    val skewed = spark.range(0, 100, 1, 4)
+      .select(when($"id" % 2 === 0, lit(Array[Byte](1, 2))).otherwise(distinct).as("b"))
+    val items = skewed.stat.freqItems(Array("b"), 0.4).collect().head.getSeq[Array[Byte]](0)
+    assert(items.map(_.toSeq).contains(Seq[Byte](1, 2)))
+  }
+
+  test("SPARK-59898: collect_frequent_items keys BinaryType values by content") {
+    val agg = new CollectFrequentItems(BoundReference(0, BinaryType, nullable = true), 10)
+    def items(buffer: mutable.Map[Any, Long]): Seq[Option[Seq[Byte]]] =
+      agg.eval(buffer).asInstanceOf[ArrayData].toObjectArray(BinaryType).toSeq
+        .map(v => Option(v.asInstanceOf[Array[Byte]]).map(_.toSeq))
+        .sortBy(_.map(_.mkString(",")))
+    val buffer = agg.createAggregationBuffer()
+    (1 to 3).foreach(_ => agg.update(buffer, InternalRow(Array[Byte](1, 2))))
+    (1 to 2).foreach(_ => agg.update(buffer, InternalRow(Array[Byte](3, 4))))
+    agg.update(buffer, InternalRow(null))
+    // Equal values share a key, and distinct values keep separate keys.
+    val expected = Seq(None, Some(Seq[Byte](1, 2)), Some(Seq[Byte](3, 4)))
+    assert(items(buffer) === expected)
+    // Keys read back from a serialized buffer match keys added by update.
+    val roundTripped = agg.deserialize(agg.serialize(buffer))
+    assert(items(roundTripped) === expected)
+    agg.merge(buffer, roundTripped)
+    assert(items(buffer) === expected)
+    // A buffer serialized before this fix can hold equal keys, whose counts are added up.
+    val legacy = mutable.Map[Any, Long](Array[Byte](1, 2) -> 1L, Array[Byte](1, 2) -> 1L)
+    assert(legacy.size === 2)
+    assert(agg.deserialize(agg.serialize(legacy)).values.toSeq === Seq(2L))
+  }
+
   test("sampleBy") {
     val df = spark.range(0, 100).select((col("id") % 3).as("key"))
     val sampled = df.stat.sampleBy("key", Map(0 -> 0.1, 1 -> 0.2), 0L)
@@ -525,12 +570,14 @@ class DataFrameStatSuite extends SharedSparkSession {
   test("Bloom filter") {
     val df = spark.range(1000)
 
+    // `expectedFpp` estimates the probability from the share of set bits. For a filter of its
+    // expected number of items at 3%, that is 2.9% on average, with a deviation of about 0.1%.
     val filter1 = df.stat.bloomFilter("id", 1000, 0.03)
-    assert(filter1.expectedFpp() - 0.03 < 1e-3)
+    assert(filter1.expectedFpp() - 0.03 < 2e-3)
     assert(0.until(1000).forall(filter1.mightContain))
 
     val filter2 = df.stat.bloomFilter($"id" * 3, 1000, 0.03)
-    assert(filter2.expectedFpp() - 0.03 < 1e-3)
+    assert(filter2.expectedFpp() - 0.03 < 2e-3)
     assert(0.until(1000).forall(i => filter2.mightContain(i * 3)))
 
     val filter3 = df.stat.bloomFilter("id", 1000, 64 * 5)
@@ -540,6 +587,46 @@ class DataFrameStatSuite extends SharedSparkSession {
     val filter4 = df.stat.bloomFilter($"id" * 3, 1000, 64 * 5)
     assert(filter4.bitSize() == 64 * 5)
     assert(0.until(1000).forall(i => filter4.mightContain(i * 3)))
+  }
+
+  test("SPARK-62645: the max numbers of items and bits of runtime bloom filters do not cap " +
+      "bloomFilter") {
+    withSQLConf(
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "10",
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> "64") {
+      val filter = spark.range(1000).stat.bloomFilter("id", 1000, 0.03)
+      // The bits that 1000 items need for 3%, rounded up to 64-bit words.
+      assert(filter.bitSize() == 7360)
+      assert(filter.expectedFpp() < 0.04)
+    }
+  }
+
+  test("SPARK-62714: bloomFilter with zero items or bits reports a range that excludes zero") {
+    val df = spark.range(1000)
+    checkError(
+      exception = intercept[AnalysisException] {
+        df.stat.bloomFilter("id", 0L, 0.03)
+      },
+      condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
+      parameters = Map(
+        "sqlExpr" -> "\"bloom_filter_agg(id, 0, 0)\"",
+        "exprName" -> "estimatedNumItems",
+        "valueRange" -> s"(0, ${Long.MaxValue}]",
+        "currentValue" -> "0L"),
+      context = ExpectedContext(
+        fragment = "bloomFilter", callSitePattern = getCurrentClassCallSitePattern))
+    checkError(
+      exception = intercept[AnalysisException] {
+        df.stat.bloomFilter("id", 1000L, 0L)
+      },
+      condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
+      parameters = Map(
+        "sqlExpr" -> "\"bloom_filter_agg(id, 1000, 0)\"",
+        "exprName" -> "numBits",
+        "valueRange" -> s"(0, ${Long.MaxValue}]",
+        "currentValue" -> "0L"),
+      context = ExpectedContext(
+        fragment = "bloomFilter", callSitePattern = getCurrentClassCallSitePattern))
   }
 
   test("SPARK-34165: Add count_distinct to summary") {

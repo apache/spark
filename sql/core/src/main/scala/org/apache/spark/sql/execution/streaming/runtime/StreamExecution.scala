@@ -366,32 +366,35 @@ abstract class StreamExecution(
         getLatestExecutionContext().updateStatusMessage("Stopped")
       case e: Throwable =>
         val message = if (e.getMessage == null) "" else e.getMessage
-        val cause = if (e.isInstanceOf[ForeachBatchUserFuncException] ||
-          e.isInstanceOf[ForeachUserFuncException]) {
-          // We want to maintain the current way users get the causing exception
-          // from the StreamingQueryException.
-          // Hence the ForeachBatch/Foreach exception is unwrapped here.
-          e.getCause
-        } else {
-          e
-        }
+        val cause = StreamExecution.queryFailureCause(e)
 
-        streamDeathCause = new StreamingQueryException(
-          toDebugString(includeLogicalPlan = isInitialized),
-          cause = cause,
-          getLatestExecutionContext().startOffsets
-            .toOffsets(sources.toSeq, sourceToIdMap.map(_.swap),
-              getLatestExecutionContext().offsetSeqMetadata)
-            .toString,
-          getLatestExecutionContext().endOffsets
-            .toOffsets(sources.toSeq, sourceToIdMap.map(_.swap),
-              getLatestExecutionContext().offsetSeqMetadata)
-            .toString,
-          errorClass = "STREAM_FAILED",
-          messageParameters = Map(
-            "id" -> id.toString,
-            "runId" -> runId.toString,
-            "message" -> message))
+        try {
+          streamDeathCause = new StreamingQueryException(
+            toDebugString(includeLogicalPlan = isInitialized),
+            cause = cause,
+            getLatestExecutionContext().startOffsets
+              .toOffsets(sources.toSeq, sourceToIdMap.map(_.swap),
+                getLatestExecutionContext().offsetSeqMetadata)
+              .toString,
+            getLatestExecutionContext().endOffsets
+              .toOffsets(sources.toSeq, sourceToIdMap.map(_.swap),
+                getLatestExecutionContext().offsetSeqMetadata)
+              .toString,
+            errorClass = "STREAM_FAILED",
+            messageParameters = Map(
+              "id" -> id.toString,
+              "runId" -> runId.toString,
+              "message" -> message))
+        } catch {
+          // If building the detailed exception fails (e.g. a source's `toString` throws), the
+          // query failure must still be reported instead of the query looking stopped cleanly.
+          case buildFailure: Throwable =>
+            streamDeathCause = fallbackStreamDeathCause(cause, message, buildFailure)
+            // Like a fatal `cause` below, hand fatal errors to the `UncaughtExceptionHandler`.
+            if (!NonFatal(buildFailure)) {
+              throw buildFailure
+            }
+        }
 
         errorClassOpt = e match {
           case t: SparkThrowable => Option(t.getCondition)
@@ -478,9 +481,7 @@ abstract class StreamExecution(
    *
    * Every default applied here is logged, so those changes are recoverable from the driver log.
    *
-   * Deliberately not set, though Databricks Runtime does default them for Real-Time Mode:
-   *  - The incremental state-cleanup factor: that mechanism does not exist in OSS yet.
-   *  - The Python/Pandas UDF latency knobs: those configs do not exist in OSS.
+   * The Python/Pandas UDF latency knobs defaulted by Databricks Runtime do not exist in OSS.
    */
   private def setSparkSessionConfigsForRealTimeMode(sparkSessionForStream: SparkSession): Unit = {
     val conf = sparkSessionForStream.conf
@@ -521,6 +522,13 @@ abstract class StreamExecution(
       conf.set(changelogKey, "true")
     }
 
+    // Spread eviction across the long-running batch to reduce cleanup latency at batch boundaries.
+    val incrementalCleanupConf = SQLConf.STREAMING_STATE_INCREMENTAL_CLEANUP_FACTOR
+    if (!conf.contains(incrementalCleanupConf.key)) {
+      logInfo(log"Setting incremental cleanup factor to 2 for real-time mode")
+      conf.set(incrementalCleanupConf, 2L)
+    }
+
     // SOFT DEFAULT. `repartition(n)` uses RoundRobinPartitioning, and by default (SPARK-23207)
     // Spark inserts a local sort before a round-robin shuffle so the row-to-partition assignment is
     // deterministic -- otherwise a retried task could emit rows in a different order and lose data.
@@ -543,7 +551,7 @@ abstract class StreamExecution(
     }
   }
 
-  private def isInterruptedByStop(e: Throwable, sc: SparkContext): Boolean = {
+  protected def isInterruptedByStop(e: Throwable, sc: SparkContext): Boolean = {
     if (state.get == TERMINATED) {
       StreamExecution.isInterruptionException(e, sc)
     } else {
@@ -732,6 +740,24 @@ abstract class StreamExecution(
     s"Streaming Query $prettyIdString [state = $state]"
   }
 
+  /** The query failure without the debug string and offsets that could not be built. */
+  private def fallbackStreamDeathCause(
+      cause: Throwable,
+      message: String,
+      buildFailure: Throwable): StreamingQueryException = {
+    logWarning(log"Failed to build the detailed exception for query " +
+      log"${MDC(PRETTY_ID_STRING, prettyIdString)}", buildFailure)
+    val fallback = new StreamingQueryException(
+      queryDebugString = "",
+      cause = cause,
+      startOffset = "",
+      endOffset = "",
+      errorClass = "STREAM_FAILED",
+      messageParameters = Map("id" -> id.toString, "runId" -> runId.toString, "message" -> message))
+    fallback.addSuppressed(buildFailure)
+    fallback
+  }
+
   private def toDebugString(includeLogicalPlan: Boolean): String = {
     val debugString =
       s"""|=== Streaming Query ===
@@ -764,7 +790,8 @@ abstract class StreamExecution(
     val info = LogicalWriteInfoImpl(
       queryId = id.toString,
       inputPlan.schema,
-      new CaseInsensitiveStringMap(options.asJava))
+      new CaseInsensitiveStringMap(options.asJava),
+      isStreaming = true)
     val writeBuilder = table.newWriteBuilder(info)
     outputMode match {
       case Append =>
@@ -826,6 +853,12 @@ object StreamExecution {
   val PROXY_ERROR = (
     "py4j.protocol.Py4JJavaError: An error occurred while calling" +
       s"((.|\\r\\n|\\r|\\n)*)(${IO_EXCEPTION_NAMES.mkString("|")})").r
+
+  def queryFailureCause(e: Throwable): Throwable = e match {
+    // Unwrapped so that users keep getting the exception their foreach function threw.
+    case _: ForeachBatchUserFuncException | _: ForeachUserFuncException => e.getCause
+    case _ => e
+  }
 
   @scala.annotation.tailrec
   def isInterruptionException(e: Throwable, sc: SparkContext): Boolean = {
