@@ -1695,7 +1695,10 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
   }
 
   test("SPARK-62936: decimal arithmetic that Spark rounds to its result scale is not pushed down") {
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        // The result types below, and so the rows Spark returns, assume precision loss is allowed.
+        SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
       withTable("h2.test.decimal_arith") {
         withConnection { conn =>
           conn.prepareStatement("CREATE TABLE \"test\".\"decimal_arith\" (id INTEGER, " +
