@@ -95,14 +95,18 @@ sealed class Metadata private[types] (private[types] val map: Map[String, Any])
     if (keysToRemove.isEmpty) {
       this
     } else {
-      new Metadata(this.map -- keysToRemove)
+      val result = new Metadata(this.map -- keysToRemove)
+      if (runtimeMap != null) result.setRuntimeMap(runtimeMap -- keysToRemove)
+      result
     }
   }
 
   /** Return a copy with a key removed */
   def withKeyRemoved(keyToRemove: String): Metadata = {
     if (map.contains(keyToRemove)) {
-      new Metadata(map - keyToRemove)
+      val result = new Metadata(map - keyToRemove)
+      if (runtimeMap != null) result.setRuntimeMap(runtimeMap - keyToRemove)
+      result
     } else {
       this
     }
@@ -143,10 +147,12 @@ sealed class Metadata private[types] (private[types] val map: Map[String, Any])
   }
 
   private[sql] def getExpression[E](key: String): (String, Option[E]) = {
-    val sql = getString(key)
-    val expr = Option(runtimeMap).flatMap(_.get(key).map(_.asInstanceOf[E]))
-    sql -> expr
+    getString(key) -> getRuntimeValue[E](key)
   }
+
+  /** Driver-only companion to a metadata value; not part of schema equality or serialization. */
+  private[sql] def getRuntimeValue[T](key: String): Option[T] =
+    if (runtimeMap == null) None else runtimeMap.get(key).map(_.asInstanceOf[T])
 
   private[sql] def jsonValue: JValue = Metadata.toJsonValue(this)
 }
@@ -346,6 +352,12 @@ class MetadataBuilder {
   private[sql] def putExpression[E](key: String, sql: String, expr: Option[E]): this.type = {
     map.put(key, sql)
     expr.foreach(runtimeMap.put(key, _))
+    this
+  }
+
+  private[sql] def putRuntimeValue(key: String, value: Any): this.type = {
+    require(map.contains(key))
+    runtimeMap.put(key, value)
     this
   }
 

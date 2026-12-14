@@ -19,10 +19,10 @@ package org.apache.spark.sql.execution.datasources.v2
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeSet, Expression, ExpressionSet, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSet, Expression, ExpressionSet, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.physical
 import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
-import org.apache.spark.sql.catalyst.util.truncatedString
+import org.apache.spark.sql.catalyst.util.{truncatedString, CharVarcharReadNormalization}
 import org.apache.spark.sql.connector.read.{HasPartitionKey, InputPartition, PartitionReaderFactory, Scan}
 import org.apache.spark.sql.execution.{ExplainUtils, SafeForKWayMerge, SparkPlan}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
@@ -51,6 +51,9 @@ trait DataSourceV2ScanExecBase
   def scan: Scan
 
   def readerFactory: PartitionReaderFactory
+
+  /** The CHAR/VARCHAR columns normalized by this scan, by ordinal in its actual output. */
+  def charVarcharReadNormalization: Option[CharVarcharReadNormalization] = None
 
   /**
    * Optional partitioning expressions provided by the V2 data sources, through
@@ -205,7 +208,9 @@ trait DataSourceV2ScanExecBase
 
   private def holdsTransform(e: Expression): Boolean = e.exists(_.isInstanceOf[TransformExpression])
 
-  override def supportsColumnar: Boolean = readsColumnarBatches(readerFactory)
+  // The normalizing projection produces rows, even if the delegate reads columnar batches.
+  override def supportsColumnar: Boolean =
+    charVarcharReadNormalization.isEmpty && readsColumnarBatches(readerFactory)
 
   // A fixed support mode does not need to create the scan's reader factory during planning.
   protected def readsColumnarBatches(readerFactory: => PartitionReaderFactory): Boolean = {
@@ -223,6 +228,21 @@ trait DataSourceV2ScanExecBase
   }
 
   def inputRDD: RDD[InternalRow]
+
+  // The reader (including its metrics or real-time offset handling) produces each raw row
+  // before the projection checks it. An unnormalized scan keeps its original RDD.
+  protected def normalizeRows(
+      rdd: RDD[InternalRow],
+      scanOutput: => Seq[Attribute]): RDD[InternalRow] = {
+    charVarcharReadNormalization.fold(rdd) { norm =>
+      val input = scanOutput
+      rdd.mapPartitionsWithIndexInternal { (index, iter) =>
+        val projection = norm.rowProjection(input)
+        projection.initialize(index)
+        iter.map(row => projection(row): InternalRow)
+      }
+    }
+  }
 
   def inputRDDs(): Seq[RDD[InternalRow]] = Seq(inputRDD)
 

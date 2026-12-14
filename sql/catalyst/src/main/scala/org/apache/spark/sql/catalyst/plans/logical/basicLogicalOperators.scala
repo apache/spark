@@ -521,12 +521,22 @@ object Union {
     val parsedTypes = mutable.HashMap.empty[String, Option[DataType]]
     childOutputs.transpose.map { attrs =>
       val firstAttr = attrs.head
+      val padding = CharVarcharUtils.StreamingCharPadding
       val nullable = attrs.exists(_.nullable)
-      val newDt = attrs.map(_.dataType).reduce(StructType.unionLikeMerge)
-      val merged = if (firstAttr.dataType == newDt) {
+      val metadata = attrs.iterator.map(_.metadata).reduce(padding.merge)
+      var changedField = false
+      val dt = attrs.iterator.map(_.dataType).reduce { (l, r) =>
+        val common = StructType.unionLikeMerge(l, r)
+        val annotated = padding.forAlternatives(common, l, r)
+        changedField ||= annotated ne common
+        annotated
+      }
+      // Runtime metadata does not participate in data type equality.
+      val merged = if (!changedField && (metadata eq firstAttr.metadata) &&
+          firstAttr.dataType == dt) {
         firstAttr.withNullability(nullable)
       } else {
-        AttributeReference(firstAttr.name, newDt, nullable, firstAttr.metadata)(
+        AttributeReference(firstAttr.name, dt, nullable, metadata)(
           firstAttr.exprId, firstAttr.qualifier)
       }
       if (mergeVarchar) mergeVarcharTypes(attrs, merged, parsedTypes) else merged
@@ -618,7 +628,7 @@ object Union {
     } else {
       widestVarcharType(distinct.flatten, merged.dataType, parsedTypes)
     }
-    val builder = new MetadataBuilder().withMetadata(first)
+    val builder = new MetadataBuilder().withMetadata(merged.metadata)
       .remove(UNION_FIRST_SELECT_TYPE_METADATA_KEY)
       .remove(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY)
     (widest, firstSelect) match {
@@ -633,7 +643,11 @@ object Union {
       case (_, None) =>
         builder.remove(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY)
     }
-    val metadata = builder.build()
+    // Replacing the declared type clears its streaming read policy, which this merge keeps.
+    val built = builder.build()
+    val metadata = StreamingCharPadding.get(merged.metadata)
+      .filter(_ => built.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY))
+      .fold(built)(StreamingCharPadding.mark(built, _))
     if (metadata == merged.metadata) merged else merged.withMetadata(metadata)
   }
 

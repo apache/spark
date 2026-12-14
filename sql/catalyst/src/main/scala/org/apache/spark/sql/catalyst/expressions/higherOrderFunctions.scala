@@ -1230,7 +1230,31 @@ case class ArrayAggregate(
 
   override def nullable: Boolean = argument.nullable || finish.nullable
 
-  override def dataType: DataType = finish.dataType
+  @transient override lazy val dataType: DataType = {
+    if (!resolved || (!StructType.hasCharVarcharMetadata(zero.dataType) &&
+        !StructType.hasCharVarcharMetadata(merge.dataType))) {
+      finish.dataType
+    } else {
+      def bodyType(lambda: Expression, variable: NamedLambdaVariable, dt: DataType): DataType =
+        lambda.asInstanceOf[LambdaFunction].function.transformUp {
+          case v: NamedLambdaVariable if v.exprId == variable.exprId =>
+            v.toAttribute.withDataType(dt)
+        }.dataType
+
+      // The accumulator can contain the initial value or any previous merge result. A merge
+      // can copy one accumulator field into another. A field can acquire a Mixed policy or
+      // lose its common declaration permanently; the accumulator shape is fixed.
+      val initial = accForFinishVar.dataType
+      var acc = initial
+      var next = CharVarcharUtils.StreamingCharPadding.forAlternatives(acc, acc, merge.dataType)
+      while (next ne acc) {
+        acc = next
+        val merged = bodyType(merge, accForMergeVar, acc)
+        next = CharVarcharUtils.StreamingCharPadding.forAlternatives(acc, acc, merged)
+      }
+      if (acc eq initial) finish.dataType else bodyType(finish, accForFinishVar, acc)
+    }
+  }
 
   override def checkInputDataTypes(): TypeCheckResult = {
     checkArgumentDataTypes() match {

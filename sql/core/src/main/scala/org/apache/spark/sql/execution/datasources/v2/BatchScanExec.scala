@@ -80,7 +80,7 @@ case class BatchScanExec(
     appendsCheckedColumn: Boolean = false,
     perPartitionBloomFilter: Option[PerPartitionBloomFilter] = None,
     bloomFilterAggregate: Option[SparkPlan] = None,
-    charVarcharReadNormalization: Option[CharVarcharReadNormalization] = None
+    override val charVarcharReadNormalization: Option[CharVarcharReadNormalization] = None
   ) extends DataSourceV2ScanExecBase {
 
   // The readers are asked for the column only with storage filters, and append it last.
@@ -184,11 +184,6 @@ case class BatchScanExec(
     }
   }
 
-  // The readers of a normalizing scan return rows, which the normalization projects. A reader that
-  // returns batches is read row by row. Normalizing the batches in place is not done yet.
-  override def supportsColumnar: Boolean =
-    charVarcharReadNormalization.isEmpty && super.supportsColumnar
-
   // The storage filters ANDed into one. A runtime bloom arrives as a ScalarSubquery over the build
   // side, which SparkPlan has computed by the time this is forced. The readers get its result, so
   // the task does not carry the subquery's plan.
@@ -210,16 +205,7 @@ case class BatchScanExec(
         storageFilterRequest, checkedOutputWidth))
     }
     postDriverMetrics(scan.reportDriverMetrics())
-    charVarcharReadNormalization.fold(rdd) { norm =>
-      // Apply the projection to the rows the reader actually returned. In particular, a native
-      // row reader and its metrics must finish producing each row before a length check runs.
-      val input = scanOutput
-      rdd.mapPartitionsWithIndexInternal { (index, iter) =>
-        val projection = norm.rowProjection(input)
-        projection.initialize(index)
-        iter.map(row => projection(row): InternalRow)
-      }
-    }
+    normalizeRows(rdd, scanOutput)
   }
 
   // The RDD whose readers get the per-partition bloom filter of their split's partition key. None
@@ -365,7 +351,7 @@ private[v2] final class PlannedScan(val scan: Scan) {
   lazy val readerFactory: PartitionReaderFactory = batch.createReaderFactory()
 }
 
-private class BatchRowsReaderFactory(delegate: PartitionReaderFactory)
+private[v2] class BatchRowsReaderFactory(delegate: PartitionReaderFactory)
   extends PartitionReaderFactory {
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] =
     new BatchRowsReader(delegate.createColumnarReader(partition))

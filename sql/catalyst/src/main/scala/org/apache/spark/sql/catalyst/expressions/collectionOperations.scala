@@ -5898,7 +5898,14 @@ case class ArrayInsert(
   override def third: Expression = itemExpr
 
   override def prettyName: String = "array_insert"
-  override def dataType: DataType = first.dataType.asNullable // out of range pos will add nulls
+  @transient override lazy val dataType: DataType = first.dataType.asNullable match {
+    // Out-of-range positions add nulls. The element can come from the array or the inserted item.
+    case a: ArrayType if third.resolved =>
+      val dt = CharVarcharUtils.StreamingCharPadding.forAlternatives(
+        a.elementType, elementType, third.dataType)
+      if (dt eq a.elementType) a else a.copy(elementType = dt)
+    case other => other
+  }
   override def nullable: Boolean = first.nullable | second.nullable
 
   @transient private lazy val elementType: DataType =
