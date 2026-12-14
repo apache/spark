@@ -22,7 +22,7 @@ import scala.collection.mutable
 import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, PartitioningCollection,
-  RoundRobinPartitioning}
+  RoundRobinPartitioning, UnknownPartitioning}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.exchange.{REQUIRED_BY_STATEFUL_OPERATOR, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.CartesianProductExec
@@ -142,6 +142,15 @@ class StreamingStatefulCartesianSuite extends StreamTest with StatefulCartesianE
     p.collectFirst {
       case c: CartesianProductExec => c.children.collectFirst { case s: ShuffleExchangeExec => s }
     }.flatten
+
+  /** Asserts the side the rule shuffled declares no partition count, so the fallback ran. */
+  private val assertShuffledSideDeclaresNoCount: AssertOnQuery = AssertOnQuery { q =>
+    val plan = q.lastExecution.executedPlan
+    val shuffle = shuffleUnderCartesian(plan)
+      .getOrElse(fail(s"no shuffle under the Cartesian product:\n$plan"))
+    assert(shuffle.child.outputPartitioning == UnknownPartitioning(0), s"plan:\n$plan")
+    true
+  }
 
   /** The plan without the shuffle the rule put under the Cartesian product, to apply it again. */
   private def withoutInsertedShuffle(plan: SparkPlan): SparkPlan = plan.transformUp {
@@ -285,6 +294,7 @@ class StreamingStatefulCartesianSuite extends StreamTest with StatefulCartesianE
       testStream(counts.crossJoin(static), OutputMode.Append())(
         AddData(input, 1, 1, 2),
         CheckNewAnswer((1, 2L, 0L), (1, 2L, 1L), (2, 1L, 0L), (2, 1L, 1L)),
+        assertShuffledSideDeclaresNoCount,
         assertInsertedShuffle(keepsHashPartitioning = false),
         AssertOnQuery { q =>
           // The state partition count sizes the fallback, not spark.sql.shuffle.partitions.
@@ -310,14 +320,15 @@ class StreamingStatefulCartesianSuite extends StreamTest with StatefulCartesianE
         shuffleEnabledKey -> "true") {
       val deduped = MemoryStream[Int]
       val plain = MemoryStream[Int]
-      // With spark.sql.unionOutputPartitioning at its default, the union reports
-      // UnknownPartitioning(0).
+      // The union reports UnknownPartitioning(0) whatever spark.sql.unionOutputPartitioning is
+      // set to: its deduplicated and plain branches share no partitioning.
       val unioned = deduped.toDS().dropDuplicates().union(plain.toDS())
       val static = spark.range(0, 2, 1, numPartitions = 3)
       testStream(unioned.crossJoin(static))(
         AddData(deduped, 1, 1, 2),
         AddData(plain, 3),
         CheckAnswer((1, 0L), (1, 1L), (2, 0L), (2, 1L), (3, 0L), (3, 1L)),
+        assertShuffledSideDeclaresNoCount,
         assertInsertedShuffle(keepsHashPartitioning = false))
     }
   }
