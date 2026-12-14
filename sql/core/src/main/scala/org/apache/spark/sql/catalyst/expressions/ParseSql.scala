@@ -70,15 +70,25 @@ import org.apache.spark.unsafe.types.UTF8String
     `mode` is `PARSE` (default) or `ANALYZE` (case-insensitive). `PARSE` is unresolved and
     does not need a catalog. `ANALYZE` needs an active session; it types selected columns,
     fully qualifies resolved relations and routines, and reports analysis failures as JSON
-    without aborting the batch. Each statement is analyzed against the session as it is,
-    without being executed, so a DECLARE, CREATE, USE, or SET does not affect later
-    statements. `CALL` is analyzed but the procedure is not run. A SQL script calling
-    `parse_sql` does not lend it its locals or cursors. `ANALYZE` uses the invoker's current
-    catalog, schema, and SQL path unless `current_catalog`, `current_schema`, or
-    `current_path` gives one for the call; the session is not changed. The body of an
-    `EXECUTE IMMEDIATE` is analyzed with the call's catalog, schema, and path. It sees the
-    call's session variables and `relations`, whose unqualified names are qualified with the
-    call's catalog and schema, but not its supplied locals such as a procedure parameter.
+    without aborting the batch. Later statements, including those in scripts, see the types
+    of declared variables and the known schemas of created tables and views. DROP removes
+    only these or caller-supplied stand-ins; it does not hide a table or view that exists
+    in the catalog. After IF or CASE only bindings shared by all branches carry forward.
+    Loops and handlers are analyzed without predicting how many times they run. Other effects,
+    including ALTER, USE, SET, and effects of dynamic SQL, are not carried forward.
+    Catalog-only DDL still resolves its source or target against the real catalog.
+    A SQL script (`BEGIN ... END`) lists its SQL statements and control-flow conditions in a
+    `statements` array. Control-only constructs such as `LEAVE`, `ITERATE`, and condition
+    declarations have no entry. In `ANALYZE` each listed statement sees the script
+    locals in scope (by block label or FOR variable). Conditions must be a single BOOLEAN
+    column, and a simple CASE is checked as `operand = value` per WHEN. `CALL` is analyzed
+    but the procedure is not run. A SQL script calling `parse_sql` does not lend it its
+    locals or cursors. `ANALYZE` uses the invoker's current catalog, schema, and SQL path
+    unless `current_catalog`, `current_schema`, or `current_path` gives one for the call;
+    the session is not changed. The body of an `EXECUTE IMMEDIATE` is analyzed with the
+    call's catalog, schema, and path. It sees the call's session variables and `relations`,
+    whose unqualified names are qualified with the call's catalog and schema, but not its
+    supplied locals such as a procedure parameter or script locals.
     Analysis may still run time-travel subqueries, infer file schemas, and call Python UDTF
     `analyze`.
     Statement length excludes surrounding
@@ -111,20 +121,27 @@ import org.apache.spark.unsafe.types.UTF8String
       * variables - Optional constant array of `named_struct('name', ..., 'type', ...)`
         entries. Each name is a variable that `ANALYZE` treats as declared with the DDL
         type: a session variable (`v`, `session.v`, or `system.session.v`) or a qualified
-        local such as a procedure parameter (`proc.p`). The variable is not created, and
-        the body of a view or SQL function still reads the real variable.
+        local such as a procedure parameter (`proc.p`). A supplied session variable shadows
+        one of the same name declared in the session. It does not create or change a variable,
+        and the body of a view or SQL function still reads the real variable.
       * relations - Optional constant array of `named_struct('name', ..., 'schema', ...)`
         entries. Each name is a relation that `ANALYZE` treats as existing with the DDL
         schema; nothing is created. Query sources and the targets of INSERT, UPDATE,
         DELETE, and MERGE resolve to the entry. DDL and other commands that name a table
         act on the catalog's own objects, and the body of a view or SQL function, or the
-        source of a metric view, still reads the real relation. A time-travel read
-        (`VERSION AS OF`, `TIMESTAMP AS OF`), a streaming read (`STREAM`), and a `CHANGES`
-        read of a supplied relation fail as the lookup the entry eclipses does for a
-        temp view, since a stand-in is a batch schema with no versions or changes.
+        definition of a metric view, still reads the real relation. A time-travel read
+        (`VERSION AS OF`, `TIMESTAMP AS OF`) or a write with time-travel options fails with
+        UNSUPPORTED_FEATURE.TIME_TRAVEL, and a streaming read (`STREAM`) fails with the error
+        for a streaming read of a batch temp view, or with UNSUPPORTED_FEATURE.TABLE_OPERATION
+        for a persistent name, since a stand-in is a batch schema with no versions. A `CHANGES`
+        read of a supplied persistent or global temp relation fails with
+        UNSUPPORTED_FEATURE.CHANGE_DATA_CAPTURE_ON_RELATION; `CHANGES` never reads temp views,
+        so a session entry does not affect it.
       * parameter_markers - Optional constant array of `named_struct('name', ..., 'type', ...)`
         entries. The name is `?` for a positional marker or the marker name for a named
-        marker. A marker without a type leaves the statement unresolved.
+        marker. A NULL entry, or a NULL or blank name or type, fails the outer query; a marker
+        that has no entry leaves the statement unresolved. In `ANALYZE`, a script does not accept
+        positional arguments or a mix of `?` and named markers, even in separate statements.
   """,
   examples = """
     Examples:
@@ -138,6 +155,8 @@ import org.apache.spark.unsafe.types.UTF8String
        int
       > SELECT get_json_object(_FUNC_('SELECT a FROM missing_t', 'ANALYZE'), '$[0].analyze_success');
        false
+      > SELECT get_json_object(_FUNC_('BEGIN DECLARE x INT DEFAULT 1; SELECT x AS y; END', 'ANALYZE'), '$[0].statements[1].select_list[0].type.name');
+       int
   """,
   note = """
     Requires spark.sql.function.parseSql.enabled=true. The result type is STRING JSON.
@@ -154,11 +173,16 @@ import org.apache.spark.unsafe.types.UTF8String
     ANALYZE lists the output columns, with `*` expanded, and adds `type` as a
     DESCRIBE TABLE EXTENDED AS JSON type object), `parameter_markers` (`named` and/or
     `unnamed_count`), and `error` (STANDARD format). Nested error locations are
-    statement-relative Unicode code points. Later statements are still processed
-    after a per-statement parse or analysis failure. ANALYZE of a SQL script reports
-    `analyze_success` false without executing the script. Path-based relations keep
-    `[format, path]` as written. Analysis may still run time-travel subqueries,
-    infer file schemas, and call Python UDTF `analyze`.
+    statement-relative Unicode code points.
+    A SQL script object also has `statements`: one object of the same shape per listed SQL
+    statement or condition, ordered by `start` (batch-relative); nested error indexes are
+    relative to that nested statement. In ANALYZE the script succeeds only if its context and
+    marker bindings are valid and every listed statement analyzed. An invalid overlay or
+    script-wide marker error is reported on the script, even when empty, and on each listed
+    statement. The script's references are the nested union.
+    Later statements are still processed after a per-statement parse or analysis failure.
+    Path-based relations keep `[format, path]` as written. Analysis may still run
+    time-travel subqueries, infer file schemas, and call Python UDTF `analyze`.
   """,
   group = "misc_funcs",
   since = "4.4.0")

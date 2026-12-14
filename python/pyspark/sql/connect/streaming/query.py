@@ -41,7 +41,7 @@ from pyspark.sql.streaming.query import (
 from pyspark.sql.streaming.query import (
     StreamingQueryManager as PySparkStreamingQueryManager,
 )
-from pyspark.sql.streaming.query import _validate_timeout_type
+from pyspark.sql.streaming.query import _validate_timeout
 
 if TYPE_CHECKING:
     from pyspark.sql.connect.client.core import _ExecutePlanResponseItem
@@ -84,7 +84,7 @@ class StreamingQuery:
     def awaitTermination(self, timeout: Optional[int] = None) -> Optional[bool]:
         cmd = pb2.StreamingQueryCommand()
         if timeout is not None:
-            _validate_timeout_type(timeout)
+            _validate_timeout(timeout)
             if timeout <= 0:
                 raise PySparkValueError(
                     errorClass="VALUE_NOT_POSITIVE",
@@ -220,7 +220,7 @@ class StreamingQueryManager:
     def awaitAnyTermination(self, timeout: Optional[int] = None) -> Optional[bool]:
         cmd = pb2.StreamingQueryManagerCommand()
         if timeout is not None:
-            _validate_timeout_type(timeout)
+            _validate_timeout(timeout)
             if timeout <= 0:
                 raise PySparkValueError(
                     errorClass="VALUE_NOT_POSITIVE",

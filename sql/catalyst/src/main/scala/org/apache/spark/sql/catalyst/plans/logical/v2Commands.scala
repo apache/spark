@@ -128,14 +128,23 @@ trait V2WriteCommand
     assert(table.resolved && query.resolved,
       "`outputResolved` can only be called when `table` and `query` are both resolved.")
     // If the table doesn't require schema match, we don't need to resolve the output columns.
-    table.skipSchemaResolution || areCompatible(query.output, table.output)
+    table.skipSchemaResolution ||
+      (areCompatible(query.output, table.output) && !hasWidenedUnionVarchar(query.output))
   }
+
+  // A union whose declared VARCHAR type was widened trusts each SELECT's declared type to bound
+  // its values, which a table or view created from a union with a STRING SELECT does not. So such
+  // a write always gets the output projection and its length check, as when the types differ.
+  // That also keeps the write resolved when the optimizer rebuilds the union.
+  private def hasWidenedUnionVarchar(attrs: Seq[Attribute]): Boolean =
+    attrs.exists(_.metadata.contains(CharVarcharUtils.UNION_FIRST_SELECT_TYPE_METADATA_KEY))
 
   protected def areCompatible(inAttrs: Seq[Attribute], outAttrs: Seq[Attribute]): Boolean = {
     inAttrs.size == outAttrs.size && inAttrs.zip(outAttrs).forall {
       case (inAttr, outAttr) =>
-        val inType = CharVarcharUtils.getRawType(inAttr.metadata).getOrElse(inAttr.dataType)
-        val outType = CharVarcharUtils.getRawType(outAttr.metadata).getOrElse(outAttr.dataType)
+        val inType = CharVarcharUtils.getRawTypeWithNullability(inAttr).getOrElse(inAttr.dataType)
+        val outType =
+          CharVarcharUtils.getRawTypeWithNullability(outAttr).getOrElse(outAttr.dataType)
         // names and types must match, nullability must be compatible
         inAttr.name == outAttr.name &&
           DataType.equalsIgnoreCompatibleNullability(inType, outType) &&
