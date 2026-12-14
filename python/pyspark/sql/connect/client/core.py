@@ -2038,6 +2038,12 @@ class SparkConnectClient(object):
                 }
             if b.HasField("ml_command_result"):
                 yield {"ml_command_result": b.ml_command_result}
+            if b.HasField("load_or_compute_dataframe_command_result"):
+                yield {
+                    "load_or_compute_dataframe_command_result": (
+                        b.load_or_compute_dataframe_command_result.materialized
+                    )
+                }
 
         try:
             if self._use_reattachable_execute:

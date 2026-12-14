@@ -424,17 +424,17 @@ class SparkSession private(
   }
 
   /** @inheritdoc */
-  override def getOrCreateDataFrame(
+  override def loadOrComputeDataFrame(
       path: String,
-      create: () => org.apache.spark.sql.DataFrame): DataFrame = {
+      compute: () => org.apache.spark.sql.DataFrame): DataFrame = {
     if (!isDataFrameMaterialized(path)) {
-      materializeDataFrame(create(), path)
+      materializeDataFrame(compute(), path)
     }
     read.parquet(path)
   }
 
   private[sql] def isDataFrameMaterialized(path: String): Boolean = {
-    val markerPath = new Path(path, SparkSession.GET_OR_CREATE_MARKER)
+    val markerPath = new Path(path, SparkSession.LOAD_OR_COMPUTE_MARKER)
     markerPath.getFileSystem(sessionState.newHadoopConf()).exists(markerPath)
   }
 
@@ -443,7 +443,7 @@ class SparkSession private(
     // replaced instead of blocking every later run.
     df.write.mode(SaveMode.Overwrite).parquet(path)
     // Written last, so that the marker is only there once the data is complete.
-    val markerPath = new Path(path, SparkSession.GET_OR_CREATE_MARKER)
+    val markerPath = new Path(path, SparkSession.LOAD_OR_COMPUTE_MARKER)
     markerPath.getFileSystem(sessionState.newHadoopConf()).create(markerPath, true).close()
   }
 
@@ -976,10 +976,10 @@ object SparkSession extends SparkSessionCompanion with Logging {
   override private[sql] type Session = SparkSession
 
   /**
-   * Name of the file that marks a dataset written by `SparkSession.getOrCreateDataFrame` as
+   * Name of the file that marks a dataset written by `SparkSession.loadOrComputeDataFrame` as
    * complete. It starts with an underscore so that it is ignored when the dataset is read back.
    */
-  private[sql] val GET_OR_CREATE_MARKER = "_spark_getorcreate_success"
+  private[sql] val LOAD_OR_COMPUTE_MARKER = "_spark_load_or_compute_success"
 
   /**
    * Builder for [[SparkSession]].

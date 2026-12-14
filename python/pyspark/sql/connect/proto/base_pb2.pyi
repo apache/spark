@@ -1795,6 +1795,7 @@ class ExecutePlanResponse(google.protobuf.message.Message):
     PIPELINE_EVENT_RESULT_FIELD_NUMBER: builtins.int
     PIPELINE_COMMAND_RESULT_FIELD_NUMBER: builtins.int
     PIPELINE_QUERY_FUNCTION_EXECUTION_SIGNAL_FIELD_NUMBER: builtins.int
+    LOAD_OR_COMPUTE_DATAFRAME_COMMAND_RESULT_FIELD_NUMBER: builtins.int
     EXTENSION_FIELD_NUMBER: builtins.int
     METRICS_FIELD_NUMBER: builtins.int
     OBSERVED_METRICS_FIELD_NUMBER: builtins.int
@@ -1877,6 +1878,11 @@ class ExecutePlanResponse(google.protobuf.message.Message):
         register its result with the server.
         """
     @property
+    def load_or_compute_dataframe_command_result(
+        self,
+    ) -> global___LoadOrComputeDataFrameCommandResult:
+        """Response for command 'SparkSession.loadOrComputeDataFrame'."""
+    @property
     def extension(self) -> google.protobuf.any_pb2.Any:
         """Support arbitrary result objects."""
     @property
@@ -1925,6 +1931,8 @@ class ExecutePlanResponse(google.protobuf.message.Message):
         | None = ...,
         pipeline_query_function_execution_signal: pyspark.sql.connect.proto.pipelines_pb2.PipelineQueryFunctionExecutionSignal
         | None = ...,
+        load_or_compute_dataframe_command_result: global___LoadOrComputeDataFrameCommandResult
+        | None = ...,
         extension: google.protobuf.any_pb2.Any | None = ...,
         metrics: global___ExecutePlanResponse.Metrics | None = ...,
         observed_metrics: collections.abc.Iterable[global___ExecutePlanResponse.ObservedMetrics]
@@ -1946,6 +1954,8 @@ class ExecutePlanResponse(google.protobuf.message.Message):
             b"extension",
             "get_resources_command_result",
             b"get_resources_command_result",
+            "load_or_compute_dataframe_command_result",
+            b"load_or_compute_dataframe_command_result",
             "metrics",
             b"metrics",
             "ml_command_result",
@@ -1989,6 +1999,8 @@ class ExecutePlanResponse(google.protobuf.message.Message):
             b"extension",
             "get_resources_command_result",
             b"get_resources_command_result",
+            "load_or_compute_dataframe_command_result",
+            b"load_or_compute_dataframe_command_result",
             "metrics",
             b"metrics",
             "ml_command_result",
@@ -2046,6 +2058,7 @@ class ExecutePlanResponse(google.protobuf.message.Message):
             "pipeline_event_result",
             "pipeline_command_result",
             "pipeline_query_function_execution_signal",
+            "load_or_compute_dataframe_command_result",
             "extension",
         ]
         | None
@@ -4299,6 +4312,23 @@ class CheckpointCommandResult(google.protobuf.message.Message):
     ) -> None: ...
 
 global___CheckpointCommandResult = CheckpointCommandResult
+
+class LoadOrComputeDataFrameCommandResult(google.protobuf.message.Message):
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    MATERIALIZED_FIELD_NUMBER: builtins.int
+    materialized: builtins.bool
+    """(Required) Whether `path` holds a complete dataset once the command has run."""
+    def __init__(
+        self,
+        *,
+        materialized: builtins.bool = ...,
+    ) -> None: ...
+    def ClearField(
+        self, field_name: typing_extensions.Literal["materialized", b"materialized"]
+    ) -> None: ...
+
+global___LoadOrComputeDataFrameCommandResult = LoadOrComputeDataFrameCommandResult
 
 class CloneSessionRequest(google.protobuf.message.Message):
     DESCRIPTOR: google.protobuf.descriptor.Descriptor

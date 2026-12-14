@@ -1989,7 +1989,7 @@ class SparkSession(SparkConversionMixin):
 
         return DataFrame(self._jsparkSession.table(tableName), self)
 
-    def getOrCreateDataFrame(self, path: str, create: Callable[[], DataFrame]) -> DataFrame:
+    def loadOrComputeDataFrame(self, path: str, compute: Callable[[], DataFrame]) -> DataFrame:
         """Returns the :class:`DataFrame` stored at ``path``, computing and storing it first if
         it is not already there. The dataset is stored as Parquet.
 
@@ -2000,7 +2000,7 @@ class SparkSession(SparkConversionMixin):
         path : str
             Directory holding the dataset. The caller supplies it, so a scheduled pipeline can
             keep its runs apart by including a run identifier in it.
-        create : function
+        compute : function
             Zero-argument function returning the :class:`DataFrame` to store. It is called only
             when ``path`` does not already hold a complete dataset.
 
@@ -2010,9 +2010,10 @@ class SparkSession(SparkConversionMixin):
 
         Notes
         -----
-        Supports Spark Classic only.
-
         This API is experimental.
+
+        With Spark Connect, ``path`` is on the server's file system and ``compute`` runs on the
+        client.
 
         Completeness is tracked with a marker file written under ``path`` once the data is
         stored, so a path left behind by an interrupted write is recomputed rather than read
@@ -2023,13 +2024,13 @@ class SparkSession(SparkConversionMixin):
         >>> import tempfile
         >>> with tempfile.TemporaryDirectory() as d:
         ...     path = os.path.join(d, "ids")
-        ...     spark.getOrCreateDataFrame(path, lambda: spark.range(3)).count()
-        ...     spark.getOrCreateDataFrame(path, lambda: spark.range(100)).count()
+        ...     spark.loadOrComputeDataFrame(path, lambda: spark.range(3)).count()
+        ...     spark.loadOrComputeDataFrame(path, lambda: spark.range(100)).count()
         3
         3
         """
         if not self._jsparkSession.isDataFrameMaterialized(path):
-            self._jsparkSession.materializeDataFrame(create()._jdf, path)
+            self._jsparkSession.materializeDataFrame(compute()._jdf, path)
         return self.read.parquet(path)
 
     @property

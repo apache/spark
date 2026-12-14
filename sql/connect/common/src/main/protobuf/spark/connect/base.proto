@@ -435,6 +435,9 @@ message ExecutePlanResponse {
     // register its result with the server.
     PipelineQueryFunctionExecutionSignal pipeline_query_function_execution_signal = 23;
 
+    // Response for command 'SparkSession.loadOrComputeDataFrame'.
+    LoadOrComputeDataFrameCommandResult load_or_compute_dataframe_command_result = 24;
+
     // Support arbitrary result objects.
     google.protobuf.Any extension = 999;
   }
@@ -1199,6 +1202,11 @@ message FetchErrorDetailsResponse {
 message CheckpointCommandResult {
   // (Required) The logical plan checkpointed.
   CachedRemoteRelation relation = 1;
+}
+
+message LoadOrComputeDataFrameCommandResult {
+  // (Required) Whether `path` holds a complete dataset once the command has run.
+  bool materialized = 1;
 }
 
 message CloneSessionRequest {

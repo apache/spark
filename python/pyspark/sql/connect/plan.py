@@ -2411,6 +2411,19 @@ class Checkpoint(LogicalPlan):
         return cmd
 
 
+class LoadOrComputeDataFrame(LogicalPlan):
+    def __init__(self, child: Optional["LogicalPlan"], path: str) -> None:
+        super().__init__(child)
+        self._path = path
+
+    def command(self, session: "SparkConnectClient") -> proto.Command:
+        cmd = proto.Command()
+        cmd.load_or_compute_dataframe_command.path = self._path
+        if self._child is not None:
+            cmd.load_or_compute_dataframe_command.relation.CopyFrom(self._child.plan(session))
+        return cmd
+
+
 # Catalog API (internal-only)
 class CurrentDatabase(LogicalPlan):
     def __init__(self) -> None:
