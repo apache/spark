@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, INSET}
 import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType}
-import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.catalyst.util.{DateFormatter, DateTimeUtils}
 import org.apache.spark.sql.internal.LegacyBehaviorPolicy
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
@@ -47,7 +47,8 @@ import org.apache.spark.unsafe.types.UTF8String
  *
  * Currently this only handles cases where:
  *   1). `fromType` (of `fromExp`) and `toType` are of numeric types (i.e., short, int, float,
- *     decimal, etc), boolean type, datetime type, or `DateType` to `StringType`
+ *     decimal, etc), boolean type or datetime type; or `fromType` is `DateType` and `toType`
+ *     is `StringType`
  *   2). `fromType` can be safely coerced to `toType` without precision loss (e.g., short to int,
  *     int to long, time(3) to time(6), but not long to int, nor int to boolean)
  *
@@ -434,32 +435,25 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
       exp: BinaryComparison,
       fromExp: Expression,
       literal: UTF8String): Option[Expression] = {
-    val dateValue = Cast(Literal(literal, StringType), DateType, ansiEnabled = false).eval()
-    // Reject non-canonical strings (e.g. "2023-1-1") that don't match Cast(Date, String) output.
-    val roundTrips = dateValue != null &&
-      Cast(Literal(dateValue, DateType), StringType, ansiEnabled = false).eval() == literal
-    if (!roundTrips) {
-      None
-    } else {
-      val dateDays = dateValue.asInstanceOf[Int]
-      // Range ordering and `toJavaDate` pushdown require [0001-01-01, 9999-12-31], and `toJavaDate`
-      // must round-trip (rejecting the 1582 Julian/Gregorian gap and JVM-zone-skipped days).
-      if (dateDays < minDateDays || dateDays > maxDateDays ||
-          DateTimeUtils.fromJavaDate(DateTimeUtils.toJavaDate(dateDays)) != dateDays) {
-        None
-      } else {
-        val rewritten = exp.withNewChildren(Seq(fromExp, Literal(dateValue, DateType)))
-        // Range rewrites evaluate `fromExp` twice; years > 9999 format with '+' (< '0'),
-        // so as strings they sort before [0001, 9999] while years <= 0 already match date order.
-        val canRewriteRangePredicate = CollapseProject.isCheap(fromExp) && fromExp.deterministic
-        exp match {
-          case Equality(_, _) => Some(rewritten)
-          case _: LessThan | _: LessThanOrEqual if canRewriteRangePredicate =>
-            Some(Or(rewritten, GreaterThan(fromExp, maxDateLit)))
-          case _: GreaterThan | _: GreaterThanOrEqual if canRewriteRangePredicate =>
-            Some(And(rewritten, LessThanOrEqual(fromExp, maxDateLit)))
-          case _ => None
-        }
+    // Require exact formatting round-trip (e.g. reject "2023-1-1"), [0001-01-01, 9999-12-31]
+    // (for range ordering and `toJavaDate` pushdown), and lossless `toJavaDate` round-trip
+    // (rejecting the 1582 Julian/Gregorian gap and JVM-zone-skipped days).
+    DateTimeUtils.stringToDate(literal).filter { dateDays =>
+      dateDays >= minDateDays && dateDays <= maxDateDays &&
+        DateFormatter().format(dateDays) == literal.toString &&
+        DateTimeUtils.fromJavaDate(DateTimeUtils.toJavaDate(dateDays)) == dateDays
+    }.flatMap { dateDays =>
+      val rewritten = exp.withNewChildren(Seq(fromExp, Literal(dateDays, DateType)))
+      // Range rewrites evaluate `fromExp` twice; years > 9999 format with '+' (< '0'),
+      // so as strings they sort before [0001, 9999] while years <= 0 already match date order.
+      val canRewriteRange = CollapseProject.isCheap(fromExp) && fromExp.deterministic
+      exp match {
+        case Equality(_, _) => Some(rewritten)
+        case _: LessThan | _: LessThanOrEqual if canRewriteRange =>
+          Some(Or(rewritten, GreaterThan(fromExp, maxDateLit)))
+        case _: GreaterThan | _: GreaterThanOrEqual if canRewriteRange =>
+          Some(And(rewritten, LessThanOrEqual(fromExp, maxDateLit)))
+        case _ => None
       }
     }
   }
