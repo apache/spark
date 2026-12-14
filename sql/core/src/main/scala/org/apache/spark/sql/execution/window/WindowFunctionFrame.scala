@@ -966,6 +966,8 @@ final class GapFillNeighborsWindowFunctionFrame(
   private[this] val timeType = function.timeColumn.dataType
   private[this] val timeIsDate = timeType == DateType
   private[this] val result = new GenericInternalRow(function.dataType.length)
+  // The first struct field of each value column.
+  private[this] val valueFields = GapFillNeighbors.firstValueFields(function.fillMethods)
 
   // The time and every value of a row, and the time of the row ahead.
   private[this] val rowInputs =
@@ -999,9 +1001,13 @@ final class GapFillNeighborsWindowFunctionFrame(
     val nextTime = if (ahead.hasNext) aheadTime(ahead.next()) else null
     val isLast = nextTime == null || nextTime.isNullAt(0)
     val next = if (isLast) 0L else time(nextTime, 0)
-    if (isLast) result.setNullAt(0) else result.update(0, nextTime.get(0, timeType))
+    if (isLast) {
+      result.setNullAt(GapFillNeighbors.NEXT_TIME_FIELD)
+    } else {
+      result.update(GapFillNeighbors.NEXT_TIME_FIELD, nextTime.get(0, timeType))
+    }
     val first = previousTimeIsNull
-    result.setBoolean(1, first)
+    result.setBoolean(GapFillNeighbors.FIRST_FIELD, first)
     previousTimeIsNull = inputs.isNullAt(0)
     val adds = !inputs.isNullAt(0) && {
       var column = 0
@@ -1015,7 +1021,11 @@ final class GapFillNeighborsWindowFunctionFrame(
     }
     var column = 0
     while (column < numColumns) {
-      if (adds) result.update(column + 2, last(column)) else result.setNullAt(column + 2)
+      if (adds) {
+        result.update(valueFields(column), last(column))
+      } else {
+        result.setNullAt(valueFields(column))
+      }
       column += 1
     }
     var i = 0

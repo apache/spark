@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.expressions
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.CollectionHasAsScala
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, GeneratorBuilder, MultiAlias}
@@ -510,10 +510,12 @@ object GapFillRows {
       case DateType =>
         val formatter = DateFormatter()
         days => formatter.format(days.asInstanceOf[Int])
-      case _ =>
+      // A TIMESTAMP_NTZ time has no zone, so it is shown in UTC.
+      case TimestampType | TimestampNTZType =>
         val formatter = TimestampFormatter.getFractionFormatter(
           DateTimeUtils.getZoneId(timeZoneId.getOrElse("UTC")))
         micros => formatter.format(micros.asInstanceOf[Long])
+      case other => throw SparkException.internalError(s"GAP FILL has no time of type $other.")
     }
     def value(expression: Expression, show: Any => String): String = expression match {
       case Literal(literal, _) if literal != null => show(literal)
@@ -547,6 +549,7 @@ object GapFillRows {
  */
 class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] {
   import generator._
+  import GapFillNeighbors.{FIRST_FIELD, NEXT_TIME_FIELD}
 
   private val bins = GapFillBins(binWidth, alignTo, rangeStart, rangeEnd, maxGap, timeZoneId)
   private val numValues = valueColumns.length
@@ -556,13 +559,8 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
     case GapFillMethod.Constant(value) => value.eval()
     case _ => null
   }
-  // The first struct field of `neighbors` of each column, after the time of the next row and
-  // whether the row is the first one.
-  private val fields: Array[Int] = methods.scanLeft(2) {
-    case (field, GapFillMethod.ForwardFill | GapFillMethod.BackwardFill) => field + 1
-    case (field, GapFillMethod.Linear) => field + 4
-    case (field, _) => field
-  }
+  // The first struct field of `neighbors` of each column.
+  private val fields: Array[Int] = GapFillNeighbors.firstValueFields(fillMethods)
   private val fieldTypes = neighbors.dataType.asInstanceOf[StructType].fields.map(_.dataType)
   // A DATE time is a number of days.
   private val timeIsDate = timeColumn.dataType == DateType
@@ -621,9 +619,14 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
       neighborsRow = inputNeighbors
       // The added rows are checked before any of them is written, so a row that would add too
       // many rows fails at once.
-      val next = if (timeIsDate) neighborsRow.getInt(0).toLong else neighborsRow.getLong(0)
-      bins.checkAddedRows(time, neighborsRow.getBoolean(1), next, neighborsRow.isNullAt(0))
-      if (neighborsRow.getBoolean(1)) {
+      val next = if (timeIsDate) {
+        neighborsRow.getInt(NEXT_TIME_FIELD).toLong
+      } else {
+        neighborsRow.getLong(NEXT_TIME_FIELD)
+      }
+      val first = neighborsRow.getBoolean(FIRST_FIELD)
+      bins.checkAddedRows(time, first, next, neighborsRow.isNullAt(NEXT_TIME_FIELD))
+      if (first) {
         bins.setRun(0)
         setAddedValues(afterInput = false)
         stage = 0
@@ -678,8 +681,11 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
       methods(i) match {
         case GapFillMethod.ForwardFill if afterInput =>
           added.update(i + 1, neighborsRow.get(fields(i), fieldTypes(fields(i))))
+        case GapFillMethod.ForwardFill | GapFillMethod.Null => added.setNullAt(i + 1)
         case _: GapFillMethod.Constant => added.update(i + 1, constants(i))
-        case _ => added.setNullAt(i + 1)
+        case GapFillMethod.BackwardFill | GapFillMethod.Linear =>
+          // The planner rejects BFILL and LINEAR, because they cannot execute yet.
+          throw SparkException.internalError(s"GAP FILL cannot add the rows of ${methods(i)}.")
       }
       i += 1
     }

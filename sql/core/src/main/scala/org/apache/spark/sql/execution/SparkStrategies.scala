@@ -1177,7 +1177,7 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       case logical.Generate(gapFill: GapFillRows, _, _, _, _, _)
           if gapFill.fillMethods.exists {
             case GapFillMethod.BackwardFill | GapFillMethod.Linear => true
-            case _ => false
+            case GapFillMethod.ForwardFill | GapFillMethod.Null | _: GapFillMethod.Constant => false
           } =>
         // TODO(SPARK-62458): remove this case once BFILL and LINEAR can execute.
         throw new SparkUnsupportedOperationException("UNSUPPORTED_FEATURE.GAP_FILL")

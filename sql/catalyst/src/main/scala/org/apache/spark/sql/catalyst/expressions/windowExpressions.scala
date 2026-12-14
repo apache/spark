@@ -1265,13 +1265,15 @@ case class GapFillNeighbors(
         Seq(StructField(s"last_$k", column.dataType))
       case ((column, GapFillMethod.BackwardFill), k) =>
         Seq(StructField(s"next_$k", column.dataType))
-      // LINEAR
-      case ((column, _), k) => Seq(
+      case ((column, GapFillMethod.Linear), k) => Seq(
         StructField(s"last_$k", column.dataType),
         StructField(s"last_time_$k", timeType),
         StructField(s"next_$k", column.dataType),
         StructField(s"next_time_$k", timeType))
+      // A NULL or CONSTANT column reads no value around its row, so it has no field.
+      case ((_, GapFillMethod.Null | _: GapFillMethod.Constant), _) => Seq.empty
     }
+    // The positions of these fields are named in the companion object.
     StructType(StructField("next_time", timeType) +:
       StructField("first", BooleanType, nullable = false) +: fields)
   }
@@ -1297,5 +1299,29 @@ case class GapFillNeighbors(
       rangeStart = rangeStart.map(_ => values.next()),
       rangeEnd = rangeEnd.map(_ => values.next()),
       maxGap = maxGap.map(_ => values.next()))
+  }
+}
+
+object GapFillNeighbors {
+  /** The field of the [[GapFillNeighbors]] struct with the time of the next row. */
+  val NEXT_TIME_FIELD: Int = 0
+
+  /** The field of the [[GapFillNeighbors]] struct that says whether the row before has no time. */
+  val FIRST_FIELD: Int = 1
+
+  /**
+   * The first field of each value column in the [[GapFillNeighbors]] struct, in the order of
+   * `fillMethods`: `last_k` for FFILL and LINEAR, and `next_k` for BFILL. The value fields come
+   * after `next_time` and `first`. A NULL or CONSTANT column has no field, so its entry is the
+   * field of the column after it.
+   */
+  def firstValueFields(fillMethods: Seq[GapFillMethod]): Array[Int] =
+    fillMethods.scanLeft(FIRST_FIELD + 1)((field, method) => field + numFields(method)).toArray
+
+  /** The number of fields of a value column in the [[GapFillNeighbors]] struct. */
+  def numFields(method: GapFillMethod): Int = method match {
+    case GapFillMethod.ForwardFill | GapFillMethod.BackwardFill => 1
+    case GapFillMethod.Linear => 4
+    case GapFillMethod.Null | _: GapFillMethod.Constant => 0
   }
 }
