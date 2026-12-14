@@ -24,10 +24,32 @@ import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, Call, Logica
 import org.apache.spark.sql.connector.catalog.procedures.BoundProcedure
 import org.apache.spark.sql.errors.QueryCompilationErrors
 
-/** Validates optimized CALL arguments without executing the procedure. */
+/**
+ * Checks a runnable CALL without executing the procedure:
+ *  - It must be the root of its plan. A CALL's columns are known only after it runs, so an
+ *    operator above it would be resolved against no columns. A staged CALL, as under EXPLAIN,
+ *    does not run and may be nested.
+ *  - Its optimized arguments must fold. A CALL analyzed only to be explained or validated, under
+ *    `CallAnalysis.withoutExecution`, will not run, so this is not checked there, as for
+ *    `EXPLAIN CALL`.
+ */
 class CheckProcedureArguments(session: SparkSession) extends (LogicalPlan => Unit) {
-  override def apply(plan: LogicalPlan): Unit = plan.foreachUp {
-    case c: Call if !c.analyzed && c.resolved && c.bound && c.execute =>
+  override def apply(plan: LogicalPlan): Unit = check(plan)
+
+  // An analyzed operator and its descendants were checked when they were analyzed. The children of
+  // an operator that is not analyzed yet are tested even when analyzed themselves, which a CALL
+  // that EXECUTE IMMEDIATE spliced in is.
+  private def check(plan: LogicalPlan): Unit = if (!plan.analyzed) {
+    plan.children.foreach {
+      case c: Call if c.execute => throw QueryCompilationErrors.nestedCallError(c.origin)
+      case _ =>
+    }
+    plan.children.foreach(check)
+    if (!CallAnalysis.executionSuppressed) checkCall(plan)
+  }
+
+  private def checkCall(plan: LogicalPlan): Unit = plan match {
+    case c: Call if c.resolved && c.bound && c.execute =>
       val ResolvedBoundProcedure(_, _, procedure) = c.procedure: @unchecked
       // The optimizer uses general tree transforms; analyze the copy without mutating the CALL.
       val optimized = AnalysisHelper.allowInvokingTransformsInAnalyzer {

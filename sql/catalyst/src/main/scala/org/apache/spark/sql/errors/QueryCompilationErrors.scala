@@ -1712,6 +1712,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "mode" -> mode.name))
   }
 
+  def nestedCallError(origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.NESTED_CALL",
+      messageParameters = Map.empty,
+      origin = origin)
+  }
+
   def nonFoldableArgumentError(
       funcName: String,
       paramName: String,

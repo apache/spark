@@ -249,9 +249,11 @@ class SparkConnectPlanner(
       }
       plan
     }
-    // A cached plan containing a CALL may have already executed or may not have been staged.
+    // A cached plan containing a CALL may have already executed or may not have been staged. The
+    // CALL detection parses SQL, so it runs only when the plan cache could read or write `rel`.
     val plan =
-      if ((deferSqlWithRefs && containsDeferredSql(rel)) ||
+      if (!sessionHolder.canUsePlanCache(rel) ||
+        (deferSqlWithRefs && containsDeferredSql(rel)) ||
         (stageSqlCalls && containsSqlCall(rel))) {
         transform(rel)
       } else {
@@ -404,15 +406,7 @@ class SparkConnectPlanner(
   }
 
   private def transformSql(sql: proto.SQL): LogicalPlan = {
-    val parameterContext = buildParameterContext(sql)
-    val plan = parameterContext match {
-      case Some(ctx) =>
-        // Use parsePlanWithParameters for proper position mapping
-        parser.parsePlanWithParameters(sql.getQuery, ctx)
-      case None =>
-        // No parameters - use regular parsing
-        parser.parsePlan(sql.getQuery)
-    }
+    val plan = parseSql(sql)
     if (stageSqlCalls) {
       plan.transformDown { case c: logical.Call => c.copy(execute = false) }
     } else {
@@ -481,7 +475,20 @@ class SparkConnectPlanner(
     case _ => false
   }
 
-  private def isPotentialSqlCall(sql: proto.SQL): Boolean = parser.parsePlan(sql.getQuery) match {
+  /**
+   * Parses the SQL of a relation with its arguments bound, as executing it does. Without them,
+   * the grammar could meet a parameter marker where only a literal is allowed.
+   */
+  private def parseSql(sql: proto.SQL): LogicalPlan = buildParameterContext(sql) match {
+    case Some(ctx) =>
+      // Use parsePlanWithParameters for proper position mapping
+      parser.parsePlanWithParameters(sql.getQuery, ctx)
+    case None =>
+      // No parameters - use regular parsing
+      parser.parsePlan(sql.getQuery)
+  }
+
+  private def isPotentialSqlCall(sql: proto.SQL): Boolean = parseSql(sql) match {
     case _: logical.Call | _: UnresolvedExecuteImmediate => true
     case _ => false
   }
@@ -497,7 +504,7 @@ class SparkConnectPlanner(
       case _ => false
     }
 
-  private def isSqlCall(sql: proto.SQL): Boolean = parser.parsePlan(sql.getQuery) match {
+  private def isSqlCall(sql: proto.SQL): Boolean = parseSql(sql) match {
     case _: logical.Call => true
     case _: UnresolvedExecuteImmediate =>
       // Dynamic SQL cannot see CTEs attached to its outer plan. If analysis needs those
@@ -519,7 +526,10 @@ class SparkConnectPlanner(
     if (!isValidSQLWithRefs(query)) {
       throw InvalidInputErrors.invalidSQLWithReferences(query)
     }
-    if (deferSqlWithRefs || (stageSqlCalls && isSqlCall(query.getRoot.getSql))) {
+    // `containsSqlCall` reuses the verdict cached for the root, so only a root that may be a CALL
+    // is analyzed by `isSqlCall`.
+    val root = query.getRoot.getSql
+    if (deferSqlWithRefs || (stageSqlCalls && containsSqlCall(root) && isSqlCall(root))) {
       val cteRelations = query.getReferencesList.asScala.map { ref =>
         val alias = ref.getSubqueryAlias.getAlias
         UnresolvedCTERelation(

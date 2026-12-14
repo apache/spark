@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.connect.service
 
+import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
@@ -29,13 +30,14 @@ import org.apache.spark.internal.LogKeys.BYTE_SIZE
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.{CallAnalysis, UnresolvedExecuteImmediate}
 import org.apache.spark.sql.catalyst.encoders.RowEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, Literal, VariableReference}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, Literal, VariableReference}
 import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, LogicalPlan, OneRowRelation, Project, SingleStatement, SubqueryAlias, UnresolvedWith}
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
 import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, StorageLevelProtoConverter}
 import org.apache.spark.sql.connect.planner.SparkConnectPlanner
 import org.apache.spark.sql.connect.utils.PipelineAnalysisContextUtils
 import org.apache.spark.sql.execution.{CodegenMode, CommandExecutionMode, CostMode, ExtendedMode, FormattedMode, SimpleMode}
+import org.apache.spark.sql.execution.command.v2.ParameterBindingUtils
 import org.apache.spark.sql.types.{DataType, StringType, StructType}
 import org.apache.spark.util.ArrayImplicits._
 
@@ -108,28 +110,52 @@ private[connect] class SparkConnectAnalyzeHandler(
       }
     }
 
+    // Analyzes an expression of an EXECUTE IMMEDIATE statement without running a CALL, or
+    // returns None if it does not resolve.
+    def analyzeExpression(expression: Expression): Option[Expression] = expression match {
+      case literal: Literal => Some(literal)
+      case other =>
+        try {
+          Some(CallAnalysis.withoutExecution {
+            val project = Project(Seq(Alias(other, "value")()), OneRowRelation())
+            session.sessionState
+              .executePlan(project, CommandExecutionMode.SKIP)
+              .analyzed
+              .expressions
+              .head
+              .asInstanceOf[Alias]
+              .child
+          })
+        } catch {
+          case _: AnalysisException => None
+        }
+    }
+
+    // Parses the text of an EXECUTE IMMEDIATE statement with its USING arguments bound, as
+    // ResolveExecuteImmediate does, or returns None if an argument does not resolve or bind.
+    def parseWithArguments(sql: String, args: Seq[Expression]): Option[LogicalPlan] = {
+      val analyzedArgs = args.map {
+        case alias: Alias => analyzeExpression(alias.child).map(Alias(_, alias.name)())
+        case arg => analyzeExpression(arg)
+      }
+      if (analyzedArgs.exists(_.isEmpty)) {
+        None
+      } else {
+        val bound =
+          try {
+            Some(ParameterBindingUtils.buildUnifiedParameters(analyzedArgs.flatten))
+          } catch {
+            case NonFatal(_) => None
+          }
+        bound.map { case (values, names) => session.parseParameterizedPlan(sql, values, names) }
+      }
+    }
+
     // Check for CALL without invoking it. Reject dynamic SQL when its text cannot be fixed.
     def mayRunCall(plan: LogicalPlan): Boolean = plan match {
       case _: Call => true
       case executeImmediate: UnresolvedExecuteImmediate =>
-        val expression = executeImmediate.sqlStmtStr match {
-          case literal: Literal => Some(literal)
-          case other =>
-            try {
-              Some(CallAnalysis.withoutExecution {
-                val project = Project(Seq(Alias(other, "sql_text")()), OneRowRelation())
-                session.sessionState
-                  .executePlan(project, CommandExecutionMode.SKIP)
-                  .analyzed
-                  .expressions
-                  .head
-                  .asInstanceOf[Alias]
-                  .child
-              })
-            } catch {
-              case _: AnalysisException => None
-            }
-        }
+        val expression = analyzeExpression(executeImmediate.sqlStmtStr)
         val text = expression
           .filter { e =>
             // VariableReference can be foldable, but its value may change before execution.
@@ -143,13 +169,10 @@ private[connect] class SparkConnectAnalyzeHandler(
               case NonFatal(_) => None
             }
           }
-        text match {
-          case Some(sql) =>
-            // Its references may be installed only by the normal SQL-with-references path.
-            mayRunCall(session.sessionState.sqlParser.parsePlan(sql))
-          // Unknown or mutable statement text cannot safely be classified before execution.
-          case None => true
-        }
+        // Its references may be installed only by the normal SQL-with-references path. Unknown or
+        // mutable statement text, or arguments that cannot be bound, cannot safely be classified
+        // before execution.
+        text.flatMap(parseWithArguments(_, executeImmediate.args)).forall(mayRunCall)
       case script: CompoundBody => scriptStatements(script).exists(mayRunCall)
       case _ => false
     }
@@ -280,7 +303,7 @@ private[connect] class SparkConnectAnalyzeHandler(
         // the unexecuted plan of any other SQL relation. A statement that cannot be parsed or
         // analyzed here fails the request, so the relation is not transformed while a CALL
         // cannot be ruled out.
-        val mustReject = sqlRelationsIn(relation).exists { sql =>
+        val mustReject = existsSqlRelation(relation, mutable.HashSet.empty[proto.SQL]) { sql =>
           mayRunCall(
             planner.transformRelationWithoutSqlExecution(
               proto.Relation.newBuilder().setSql(sql).build()))
@@ -347,13 +370,17 @@ private[connect] class SparkConnectAnalyzeHandler(
   }
 
   /**
-   * Returns every SQL relation in a message, including those in references and nested relations.
+   * Whether `p` holds for a SQL relation in a message, including those in references and nested
+   * relations. The message is walked once, depth first, and stops at the first match. A SQL
+   * relation equal to one already in `seen` is skipped, as `p` depends only on its value.
    */
-  private def sqlRelationsIn(value: Any): Seq[proto.SQL] = value match {
-    case sql: proto.SQL => Seq(sql)
-    case message: Message => message.getAllFields.values().asScala.toSeq.flatMap(sqlRelationsIn)
-    case values: java.util.Collection[_] => values.asScala.toSeq.flatMap(sqlRelationsIn)
-    case _ => Nil
+  private def existsSqlRelation(value: Any, seen: mutable.HashSet[proto.SQL])(
+      p: proto.SQL => Boolean): Boolean = value match {
+    case sql: proto.SQL => seen.add(sql) && p(sql)
+    case message: Message =>
+      message.getAllFields.values().asScala.exists(existsSqlRelation(_, seen)(p))
+    case values: java.util.Collection[_] => values.asScala.exists(existsSqlRelation(_, seen)(p))
+    case _ => false
   }
 
   /** Returns the statements of a SQL script, including those of its exception handlers. */

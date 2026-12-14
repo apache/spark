@@ -21,7 +21,7 @@ import scala.jdk.CollectionConverters.IteratorHasAsScala
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, GenericInternalRow}
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.connector.catalog.procedures.BoundProcedure
@@ -63,8 +63,14 @@ private[sql] object CallExec {
 }
 
 /**
- * Physical plan node for the CALL statement. The owning QueryExecution shares the result cell
- * across physical plan copies, then replaces the CALL with a CommandResult.
+ * Physical plan node for the CALL statement. The QueryExecution that plans the CALL owns the
+ * result cell, which all copies of this node share, so the copies run the procedure at most
+ * once; the parent QueryExecution, whose command execution ran this plan, then replaces the
+ * CALL in its own plan with a CallResult built from this plan's output and rows.
+ *
+ * Reading `output` runs the procedure, as its columns are known only after it runs. So nothing
+ * may read it before `run()`, which runs inside the CALL's SQL execution: `producedAttributes` is
+ * empty, unlike other commands, and whole-stage codegen skips this node.
  */
 private[sql] case class CallExec(
     procedure: BoundProcedure,
@@ -72,6 +78,10 @@ private[sql] case class CallExec(
     executionResult: CallExecutionResult) extends LeafV2CommandExec {
 
   override protected def stringArgs: Iterator[Any] = Iterator(procedure, args)
+
+  // `references` and `missingInput` subtract this, so they would read `output`; a leaf with only
+  // foldable arguments produces nothing that an expression could reference.
+  override def producedAttributes: AttributeSet = AttributeSet.empty
 
   private def relations: Seq[LocalRelation] = executionResult.get {
     procedure.call(toInternalRow(args)).asScala.map(toRelation).toSeq

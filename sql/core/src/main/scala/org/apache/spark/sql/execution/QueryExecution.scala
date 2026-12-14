@@ -606,7 +606,9 @@ class QueryExecution(
     callForExplain
   }
 
-  private def callForExplain: QueryExecution = Try(analyzed).toOption match {
+  // Built once: every explain string and SQL UI description of a runnable CALL renders this
+  // staged copy, which plans the CALL without running it.
+  private lazy val callForExplain: QueryExecution = Try(analyzed).toOption match {
     case Some(call: Call) if call.execute =>
       new QueryExecution(
         sparkSession,

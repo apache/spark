@@ -617,6 +617,12 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
    * @return
    *   The logical plan.
    */
+  /** Whether [[usePlanCache]] could read or write a plan for `rel`. */
+  private[connect] def canUsePlanCache(rel: proto.Relation): Boolean = {
+    planCache.isDefined && rel.hasCommon && rel.getCommon.hasPlanId && Option(session)
+      .forall(_.sessionState.conf.getConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED, true))
+  }
+
   private[connect] def usePlanCache(rel: proto.Relation, cachePlan: Boolean)(
       transform: proto.Relation => LogicalPlan): LogicalPlan = {
     val planCacheEnabled = Option(session)
