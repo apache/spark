@@ -1375,9 +1375,8 @@ case class EnsureRequirements(
     // only for a member this loop then rejects. Every other case short-circuits: a non-grouped one
     // never reaches it through `satisfies0`, a wrong partition count stops before `satisfies0`, and
     // when either `keysSatisfy` or `keysCanSatisfy`'s projection question says yes the `||` above
-    // stops. What is left is a grouped member whose keys match neither way, and the second
-    // derivation there reads a partition key only in the shape where the two position derivations
-    // disagree, an expression that *is* a cluster key while its references are not.
+    // stops. What is left is a grouped member whose keys match neither way. `keysCanSatisfy`
+    // found no positions to project onto, so neither derivation reads a partition key for it.
     //
     // The positions are only computed for a member that can satisfy. For one that cannot, no
     // position would be covered, and an empty set means something else there.
@@ -1386,10 +1385,11 @@ case class EnsureRequirements(
       if (satisfies || k.keysMaySatisfy(distribution)) {
         // Every position survives when the distribution names no cluster keys, since then
         // nothing needs projecting. Keeping a position is sound because a kept expression is a
-        // function of the cluster keys: a member admitted by the projection branch keeps only what
-        // `mayKeepInProjection` accepts, and one admitted by `satisfies` keeps expressions that
-        // are functions of the keys. Coalescing on the projected keys then cannot put rows that
-        // share a cluster key on different partitions.
+        // function of the cluster keys: a member admitted through the projection keeps only what
+        // `mayKeepInProjection` accepts, and one admitted without a projection, through
+        // `satisfies` or `keysMaySatisfy`, has every partition expression a function of the keys.
+        // Coalescing on the projected keys then cannot put rows that share a cluster key on
+        // different partitions.
         val positions = distribution match {
           case c: ClusteredDistribution => k.positionsCoveringClusterKeys(c)
           case _ => k.expressions.indices.to(BitSet)

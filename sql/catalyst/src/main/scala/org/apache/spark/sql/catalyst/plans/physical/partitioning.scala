@@ -1100,7 +1100,8 @@ case class KeyedPartitioning(
    * Whether these keys meet the V2 co-partition key requirement
    * (`spark.sql.sources.v2.bucketing.requireAllClusterKeysForCoPartition.enabled`), which a layout
    * that a co-partitioned operator runs on has to meet. With the requirement on, every cluster key
-   * of `required` must be the reference of some partition expression, in any order.
+   * of `required` must be covered by some partition expression, in any order: as the expression's
+   * single reference, or as the argument its transform is applied to (`transformArgument`).
    * `mayCoPartition`, which the pairing asks of a child's layout and of a projected one, and
    * `KeyedShuffleSpec.canCreatePartitioning` both ask it, so the config and the rule stay one rule
    * rather than two spellings.
@@ -1271,9 +1272,9 @@ case class KeyedPartitioning(
   override def createShuffleSpec(distribution: ClusteredDistribution): KeyedShuffleSpec = {
     val result = KeyedShuffleSpec(this, distribution)
     if (SQLConf.get.v2BucketingAllowKeysSubsetOfPartitionKeys) {
-      // TODO(SPARK-62614): `keyPositions` maps an own-key position to nothing, so the projection
-      // drops that position where another expression maps. Project onto the positions either
-      // form covers instead.
+      // TODO(SPARK-62614): `keyPositions` maps an own-key position and a transform argument
+      // that is not a bare column to nothing, so the projection drops such a position where
+      // another expression maps. Project onto the positions those forms cover as well.
       val joinKeyPositions = result.keyPositions.map(_.nonEmpty).zipWithIndex.filter(_._1).map(_._2)
       // No position covers a cluster key, so there is nothing to project onto. Projecting onto
       // none would coalesce every partition into one, which is never the answer, and it is the
@@ -1295,7 +1296,10 @@ case class KeyedPartitioning(
       // no function of one, nothing is lost: `keysSatisfy` does not call such a child grouped
       // either. An expression that *is* a cluster key is the identity form, which cannot serve as
       // a template but does pair as it stands through `isKeyCompatible`'s identity clause,
-      // unless it is a transform `canPairAsItsKey` refuses.
+      // unless it is a transform `canPairAsItsKey` refuses. A transform whose argument is a
+      // cluster key that `keyPositions` does not map, e.g. `bucket(4, b + c)` clustered on
+      // `b + c`, is no template either, and it pairs as it stands through `isKeyCompatible`'s
+      // argument clause.
       // `projectedOnto` never projects a layout that may hold undeclared rows. It returns `None`,
       // or this spec itself when the positions keep every index in order.
       result.projectedOnto(joinKeyPositions).getOrElse(result)
@@ -1695,10 +1699,12 @@ case class PartitioningCollection(partitionings: Seq[Partitioning])
     // `maySatisfyAfterProjection`, not `satisfies`. A spec says what its partitioning could
     // co-partition on, and a grouped `KeyedPartitioning` whose keys are coarser than the
     // operation's still can, through the projection a `GroupPartitionsExec` performs. That is the
-    // admission set this filter had before `satisfies` became strict, plus one shape: a partition
-    // expression that *is* a cluster key. That member pairs as it stands through the identity
-    // clause (see `KeyedShuffleSpec.identityPositions`), unless it is a transform
-    // `canPairAsItsKey` refuses, so the collection has to keep it to answer for the pair. The set
+    // admission set this filter had before `satisfies` became strict, plus two shapes: a
+    // partition expression that *is* a cluster key, which pairs as it stands through the identity
+    // clause (see `KeyedShuffleSpec.identityPositions`) unless it is a transform
+    // `canPairAsItsKey` refuses; and a transform whose argument is a cluster key, which pairs as
+    // it stands through the argument clause (see `KeyedShuffleSpec.transformArgumentPositions`).
+    // The collection has to keep such members to answer for the pair. The set
     // matters because the planner's `shuffleToCoPartition` reads it through here, both to pick the
     // layout the other children are laid out on and to pair the sides, and a member this filter
     // drops cannot be offered for either role.
@@ -1993,8 +1999,9 @@ sealed trait ShuffleSpec {
    * Note that Spark assumes this to be reflexive, symmetric and transitive. Some specs are not
    * reflexive:
    *  - a [[RangeShuffleSpec]], whose boundaries are sampled;
-   *  - a [[KeyedShuffleSpec]] whose partition expression `keyPositions` maps to no cluster key
-   *    and which is not that cluster key itself, e.g. `bucket(4, b + c)` clustered on `b`;
+   *  - a [[KeyedShuffleSpec]] whose partition expression `keyPositions` maps to no cluster key,
+   *    which is not that cluster key itself, and whose transform does not take a cluster key as
+   *    an argument, e.g. `bucket(4, b + c)` clustered on `b`;
    *  - a [[KeyedShuffleSpec]] whose partition expression is neither a column nor a transform and
    *    is not its own clustering key, e.g. `b + 1` clustered on `b`, or `s.a` clustered on `s`;
    *  - a [[KeyedShuffleSpec]] whose partition expression is its own clustering key and a transform
@@ -2489,9 +2496,10 @@ case class KeyedShuffleSpec(
     //        at one common cluster key position: both are the cluster key at one of the shared
     //        positions (a bare reference is that key), or both are functions of it, reached
     //        through a reference or by taking it as the transform's argument, and their transforms
-    //        describe one space. A transform of an expression counts only against one over the
-    //        same argument shape. A pair the join would first reduce onto one key space does not
-    //        count, see `areKeysCompatible`'s `allowReduce`.
+    //        describe one space. Through a reference, a transform of an expression counts only
+    //        against one over the same argument shape; when both take the shared key as their
+    //        transform's argument, the shapes need not match. A pair the join would first reduce
+    //        onto one key space does not count, see `areKeysCompatible`'s `allowReduce`.
     //  5. the partition values from both sides are following the same order.
     case otherSpec @ KeyedShuffleSpec(otherPartitioning, otherDistribution, _) =>
       distribution.clustering.length == otherDistribution.clustering.length &&
@@ -2807,13 +2815,16 @@ case class KeyedShuffleSpec(
    * `keyPositions` pairs two sides up by the column each expression references. That pairing
    * describes one key space when the argument is the column itself. `bucket(4, b + 1)` is a
    * function of `b`, but not the same function of it as `bucket(4, x)` is of `x`. Nor is
-   * `bucket(4, s.a)` the same function of `s` as `bucket(4, t.b)` is of `t`. So such a transform
-   * pairs with a transform over the same `argumentShape`, or with one that takes the shared key as
-   * its argument (`argumentsAreTheKey`). Over the same shape, the two compare as two transforms of
-   * columns do, e.g. `bucket(4, b + 1)` with `bucket(4, c + 1)` on a join `b = c`. A reduce of
-   * `bucket(8, b + 1)` onto `bucket(4, c + 1)` is fine too, since it maps the partition keys and
-   * evaluates no argument. An identity side is not reduced onto such a transform, since that would
-   * evaluate `id + 1` on keys the query never computes it for, which can overflow.
+   * `bucket(4, s.a)` the same function of `s` as `bucket(4, t.b)` is of `t`. So, through a
+   * reference, such a transform pairs only with a transform over the same `argumentShape`, and
+   * the two compare as two transforms of columns do, e.g. `bucket(4, b + 1)` with
+   * `bucket(4, c + 1)` on a join `b = c`. When both sides take the shared cluster key itself as
+   * their transform's argument (`argumentsAreTheKey`), the shapes need not match, e.g.
+   * `bucket(4, b + 1)` clustered on `b + 1` with `bucket(4, x)` clustered on `x` on a join
+   * `b + 1 = x`. A reduce of `bucket(8, b + 1)` onto `bucket(4, c + 1)` is fine too, since it
+   * maps the partition keys and evaluates no argument. An identity side is not reduced onto such
+   * a transform, since that would evaluate `id + 1` on keys the query never computes it for,
+   * which can overflow.
    */
   private def argumentsAreColumns(transform: TransformExpression): Boolean =
     transform.children.forall(_.isInstanceOf[Attribute])
