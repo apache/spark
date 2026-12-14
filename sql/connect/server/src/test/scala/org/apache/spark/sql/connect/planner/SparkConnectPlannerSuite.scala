@@ -819,20 +819,22 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     val serialize = ExpressionEncoder(AgnosticEncoders.FileRefEncoder()).createSerializer()
     val row = UnsafeProjection.create(schema)(serialize(file)).copy()
     val input = createLocalRelationProto(schema, Seq(row))
-    val argument = proto.Expression.newBuilder()
+    val argument = proto.Expression
+      .newBuilder()
       .setUnresolvedAttribute(
         proto.Expression.UnresolvedAttribute.newBuilder().setUnparsedIdentifier("f"))
       .build()
     val project = proto.Project.newBuilder().setInput(input)
     Seq("string", "binary").foreach { name =>
-      val function = proto.Expression.UnresolvedFunction.newBuilder()
-        .setFunctionName(name).addArguments(argument)
+      val function = proto.Expression.UnresolvedFunction
+        .newBuilder()
+        .setFunctionName(name)
+        .addArguments(argument)
       project.addExpressions(proto.Expression.newBuilder().setUnresolvedFunction(function))
     }
-    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true",
-        SQLConf.ANSI_ENABLED.key -> "true") {
-      val df = Dataset.ofRows(spark,
-        transform(proto.Relation.newBuilder().setProject(project).build()))
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> "true") {
+      val df =
+        Dataset.ofRows(spark, transform(proto.Relation.newBuilder().setProject(project).build()))
       assert(df.columns.toSeq === Seq("f", "f"))
       val result = df.collect().head
       assert(result.getString(0) === "contents")
