@@ -24,9 +24,10 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
-import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
+import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, LikeSimplification}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Unit tests for regular expression (regexp) related SQL expressions.
@@ -268,6 +269,165 @@ class RegexpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       // example
       checkLiteralRow(s"""%SystemDrive%${escapeChar}Users${escapeChar}John""" like(_, escapeChar),
         s"""$escapeChar%SystemDrive$escapeChar%$escapeChar${escapeChar}Users%""", true)
+    }
+  }
+
+  test("SPARK-59354: LIKE with a foldable pattern checks the UTF-8 byte length of the input") {
+    val str = $"s".string.at(0)
+    // Checks a foldable pattern, which has byte-length bounds, against the expected result and
+    // against the same pattern when it is not foldable, which has none. `LikeSimplification`
+    // would replace some of the patterns with a comparison of bytes.
+    def checkLike(input: Any, pattern: String, expected: Any, escapeChar: Char = '\\'): Unit = {
+      val row = create_row(input match {
+        case bytes: Array[Byte] => UTF8String.fromBytes(bytes)
+        case other => other
+      })
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> LikeSimplification.ruleName) {
+        checkEvaluation(Like(str, Literal.create(pattern, StringType), escapeChar), expected, row)
+      }
+      val dynamic = Like(str, NonFoldableLiteral.create(pattern, StringType), escapeChar)
+      assert(evaluateWithoutCodegen(dynamic, row) == expected)
+    }
+    def cp(codePoint: Int): String = new String(Character.toChars(codePoint))
+    val twoBytes = cp(0xE9)
+    val threeBytes = cp(0x20AC)
+    val fourBytes = cp(0x1F600)
+
+    // 'a_b' matches 3 to 6 bytes.
+    checkLike("ab", "a_b", false)
+    checkLike("axb", "a_b", true)
+    checkLike(s"a${twoBytes}b", "a_b", true)
+    checkLike(s"a${threeBytes}b", "a_b", true)
+    checkLike(s"a${fourBytes}b", "a_b", true)
+    checkLike(s"a${fourBytes}xb", "a_b", false)
+    checkLike("axxb", "a_b", false)
+    checkLike("a" * 50 + "b" * 50, "a_b", false)
+    // '__' matches 2 to 8 bytes, but only 2 code points.
+    checkLike("a", "__", false)
+    checkLike("ab", "__", true)
+    checkLike(fourBytes, "__", false)
+    checkLike(fourBytes * 2, "__", true)
+    checkLike(fourBytes * 2 + "a", "__", false)
+    // A literal matches its own UTF-8 encoding: '_' + 3 bytes matches 4 to 7 bytes.
+    checkLike(threeBytes, s"_$threeBytes", false)
+    checkLike(s"a$threeBytes", s"_$threeBytes", true)
+    checkLike(s"$fourBytes$threeBytes", s"_$threeBytes", true)
+    checkLike(s"ab$threeBytes", s"_$threeBytes", false)
+    checkLike(fourBytes, fourBytes, true)
+    checkLike("abcd", fourBytes, false)
+    checkLike(s"$twoBytes$twoBytes", s"$twoBytes$twoBytes", true)
+    checkLike(s"$twoBytes$twoBytes", s"$twoBytes", false)
+
+    // A '%' removes the upper bound but keeps the lower one: 'a%b_' matches at least 3 bytes.
+    checkLike("ab", "a%b_", false)
+    checkLike("abx", "a%b_", true)
+    checkLike("a" + "x" * 100 + "bx", "a%b_", true)
+    checkLike("a" + fourBytes * 100 + "b" + fourBytes, "a%b_", true)
+    checkLike("prefix", "prefix_0123456789%", false)
+    checkLike("prefix_012345678", "prefix_0123456789%", false)
+    checkLike("prefix_0123456789", "prefix_0123456789%", true)
+    checkLike("prefix.0123456789xyz", "prefix_0123456789%", true)
+
+    // Empty input and empty pattern.
+    checkLike("", "", true)
+    checkLike("a", "", false)
+    checkLike("", "_", false)
+    checkLike("", "%", true)
+    checkLike("", "%%", true)
+    checkLike("a" * 100, "%", true)
+
+    // An escaped wildcard is a literal, and does not remove the upper bound.
+    checkLike("_", "\\_", true)
+    checkLike("a", "\\_", false)
+    checkLike("__", "\\_", false)
+    checkLike("%", "\\%", true)
+    checkLike("", "\\%", false)
+    checkLike("%%", "\\%", false)
+    checkLike("\\", "\\\\", true)
+    checkLike("\\\\", "\\\\", false)
+    checkLike("a_%\\b", "a\\_\\%\\\\_", true)
+    checkLike("a_%\\bc", "a\\_\\%\\\\_", false)
+    // A custom escape character, including a wildcard.
+    checkLike("_", "/_", true, '/')
+    checkLike("__", "/_", false, '/')
+    checkLike("/a", "//_", true, '/')
+    checkLike("_", "__", true, '_')
+    checkLike("a", "__", false, '_')
+    checkLike("__", "__", false, '_')
+    checkLike("a%", "a_%", true, '_')
+    checkLike("a%b", "a_%", false, '_')
+    checkLike("ab", "a%", true, '_')
+    checkLike("%", "%%", true, '%')
+    checkLike("%%", "%%", false, '%')
+    checkLike("_x", "%_x", true, '%')
+    checkLike("ax", "%_x", false, '%')
+    checkLike("_xx", "%_x", false, '%')
+    val nul = 0.toChar
+    checkLike("abc", s"a${nul}_c", false, nul)
+    checkLike("a_c", s"a${nul}_c", true, nul)
+    checkLike("abbc", "a_c", false, nul)
+
+    // U+FFFD also matches the invalid bytes that decode to it.
+    val replacement = 0xFFFD.toChar.toString
+    checkLike(Array(0xFF.toByte), replacement, true)
+    checkLike(Array(0xF0, 0x90, 0x80).map(_.toByte), replacement, true)
+    checkLike(Array(0xEF, 0xBF, 0xBD).map(_.toByte), replacement, true)
+    checkLike(Array(0xFF, 0xFF).map(_.toByte), replacement, false)
+    checkLike(Array('a', 0xFF, 'b').map(_.toByte), s"a${replacement}b", true)
+    checkLike(Array('a', 0xFF, 'b').map(_.toByte), "a_b", true)
+    checkLike(Array(0xFF.toByte), "_", true)
+    checkLike("ab", replacement, false)
+
+    // Null input and null pattern.
+    checkEvaluation(Like(str, Literal("a_b"), '\\'), null, create_row(null))
+    checkEvaluation(Like(str, Literal.create(null, StringType), '\\'), null, create_row("abc"))
+
+    // A pattern that is not foldable.
+    val dynamic = Like(str, $"p".string.at(1), '\\')
+    checkEvaluation(dynamic, true, create_row("axb", "a_b"))
+    checkEvaluation(dynamic, false, create_row("axxb", "a_b"))
+    checkEvaluation(dynamic, false, create_row("ab", "a_b"))
+    checkEvaluation(dynamic, null, create_row("ab", null))
+
+    // A nondeterministic input is evaluated once.
+    Seq(0L, 1L, 2L, 3L, 5L, 8L, 13L).foreach { seed =>
+      val digits = Cast(Floor(Multiply(Rand(seed), Literal(1000.0))), StringType)
+      val value = evaluateWithoutCodegen(digits).toString
+      checkEvaluation(Like(digits, Literal("__"), '\\'), value.length == 2)
+      checkEvaluation(Like(digits, Literal("_%"), '\\'), true)
+    }
+  }
+
+  test("SPARK-59354: LIKE with an invalid escape fails regardless of the input length") {
+    val str = $"s".string.at(0)
+    Seq("", "a" * 100).foreach { input =>
+      checkErrorInExpression[AnalysisException](
+        Like(str, Literal("a\\"), '\\'), create_row(input), "INVALID_FORMAT.ESC_AT_THE_END",
+        Map("format" -> """'a\\'"""))
+      checkErrorInExpression[AnalysisException](
+        Like(str, Literal("_\\a"), '\\'), create_row(input), "INVALID_FORMAT.ESC_IN_THE_MIDDLE",
+        Map("format" -> """'_\\a'""", "char" -> "'a'"))
+      checkErrorInExpression[AnalysisException](
+        Like(str, Literal("a_"), '_'), create_row(input), "INVALID_FORMAT.ESC_AT_THE_END",
+        Map("format" -> "'a_'"))
+      checkErrorInExpression[AnalysisException](
+        Like(str, Literal("_a"), '_'), create_row(input), "INVALID_FORMAT.ESC_IN_THE_MIDDLE",
+        Map("format" -> "'_a'", "char" -> "'a'"))
+    }
+  }
+
+  test("SPARK-59354: LIKE generates only the byte-length checks that a pattern needs") {
+    val str = $"s".string.at(0)
+    def genCode(pattern: Expression): String =
+      Like(str, pattern, '\\').genCode(new CodegenContext).code.toString
+    val bounded = genCode(Literal("a_b"))
+    assert(bounded.contains(".numBytes() >= 3") && bounded.contains(".numBytes() <= 6"))
+    val noUpperBound = genCode(Literal("a_b%"))
+    assert(noUpperBound.contains(".numBytes() >= 3") && !noUpperBound.contains("<="))
+    val empty = genCode(Literal(""))
+    assert(empty.contains(".numBytes() <= 0") && !empty.contains(">="))
+    Seq(genCode(Literal("%")), genCode($"p".string.at(1))).foreach { code =>
+      assert(!code.contains("numBytes()") && code.contains(".matches()"))
     }
   }
 
