@@ -1089,6 +1089,11 @@ class CatalystTranspiler(AbstractTranspiler):
         self._nonnull_params = frozenset()
         self._null_guard_emitted = False
         function_body = function_ast.body
+        # A leading docstring has no runtime effect, so drop it when other statements
+        # follow (`"""doc"""` then `pass` or `return ...`). A lone docstring is handled below.
+        match function_body:
+            case [ast.Expr(value=ast.Constant(value=str())), _, *_]:
+                function_body = function_body[1:]
         # Normalize `if <test>: return y\nreturn body` (2-stmt early-return)
         # into a single if/else so null narrowing can apply to the main body.
         match function_body:
