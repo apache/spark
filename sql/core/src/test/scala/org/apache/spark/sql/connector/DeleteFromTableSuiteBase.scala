@@ -19,8 +19,10 @@ package org.apache.spark.sql.connector
 
 import org.apache.spark.internal.config
 import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
+import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.expressions.CheckInvariant
-import org.apache.spark.sql.catalyst.plans.logical.Filter
+import org.apache.spark.sql.catalyst.plans.logical.{BatchEvalPython, Filter}
 import org.apache.spark.sql.connector.catalog.{Aborted, Committed}
 import org.apache.spark.sql.connector.catalog.InMemoryTable
 import org.apache.spark.sql.connector.write.DeleteSummary
@@ -1073,6 +1075,28 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       case other =>
         fail("unexpected executed plan: " + other)
     }
+  }
+
+  test("SPARK-62908: delete evaluates a Python UDF in the condition once") {
+    assume(shouldTestPythonUDFs)
+    createAndInitTable("pk INT NOT NULL, id INT, dep STRING",
+      """{ "pk": 1, "id": 1, "dep": "hr" }
+        |{ "pk": 2, "id": 2, "dep": "hr" }
+        |{ "pk": 3, "id": 3, "dep": "software" }
+        |""".stripMargin)
+
+    withUserDefinedFunction("pyudf" -> true) {
+      registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+      val Seq(qe) = withQueryExecutionsCaptured(spark) {
+        sql(s"DELETE FROM $tableNameAsString WHERE pyudf(pk) = 2")
+      }
+      val evals = qe.optimizedPlan.collect { case e: BatchEvalPython => e }
+      assert(evals.size === 1, qe.optimizedPlan)
+    }
+
+    checkAnswer(
+      sql(s"SELECT * FROM $tableNameAsString"),
+      Row(1, 1, "hr") :: Row(3, 3, "software") :: Nil)
   }
 
   private def executeDeleteWithRewrite(query: String): Unit = {
