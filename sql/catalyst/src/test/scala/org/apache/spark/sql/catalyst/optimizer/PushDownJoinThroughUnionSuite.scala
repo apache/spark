@@ -394,35 +394,20 @@ class PushDownJoinThroughUnionSuite extends PlanTest {
     assert(union.children.forall(_.isInstanceOf[Join]))
   }
 
+  // On branch-4.4 this rule pushes a stream-stream join below a streaming Union, as in 4.3. With
+  // one join over the union, a later union input's rows would be judged late by the first input's
+  // watermarked column (SPARK-62903), so a change that keeps the join above the union must come
+  // with the fix for that.
   Seq(Inner, LeftOuter).foreach { joinType =>
-    test(s"SPARK-62478: do not push a stream-stream $joinType join through a streaming Union") {
+    test(s"SPARK-62904: push a stream-stream $joinType join through a streaming Union") {
       val left1 = LocalRelation(Seq($"a".int, $"b".int), isStreaming = true)
       val left2 = LocalRelation(Seq($"c".int, $"d".int), isStreaming = true)
       val streamingRight = LocalRelation(Seq($"e".int, $"f".int), isStreaming = true)
-      def query(right: LogicalPlan): LogicalPlan =
-        Union(left1, left2).join(right, joinType, Some($"a" === right.output.head)).analyze
-      def pushedDown(right: LogicalPlan): LogicalPlan = Union(
-        left1.join(right, joinType, Some($"a" === right.output.head)),
-        left2.join(right, joinType, Some($"c" === right.output.head))).analyze
-
-      comparePlans(Optimize.execute(query(streamingRight)), query(streamingRight))
-      // A stream-static join is stateless, so it is still pushed down.
-      comparePlans(Optimize.execute(query(testRelation3)), pushedDown(testRelation3))
-      // So is a join of a batch union with a streaming right side.
-      comparePlans(
-        Optimize.execute(Union(testRelation1, testRelation2)
-          .join(streamingRight, joinType, Some($"a" === $"e")).analyze),
-        Union(
-          testRelation1.join(streamingRight, joinType, Some($"a" === $"e")),
-          testRelation2.join(streamingRight, joinType, Some($"c" === $"e"))).analyze)
-
-      val legacyConf = testConf.clone()
-      legacyConf.setConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION, true)
-      object OptimizeLegacy extends RuleExecutor[LogicalPlan] {
-        val batches = Batch("PushDownJoinThroughUnion", FixedPoint(10),
-          PushDownJoinThroughUnion(legacyConf)) :: Nil
-      }
-      comparePlans(OptimizeLegacy.execute(query(streamingRight)), pushedDown(streamingRight))
+      val query = Union(left1, left2).join(streamingRight, joinType, Some($"a" === $"e")).analyze
+      val expected = Union(
+        left1.join(streamingRight, joinType, Some($"a" === $"e")),
+        left2.join(streamingRight, joinType, Some($"c" === $"e"))).analyze
+      comparePlans(Optimize.execute(query), expected)
     }
   }
 }
