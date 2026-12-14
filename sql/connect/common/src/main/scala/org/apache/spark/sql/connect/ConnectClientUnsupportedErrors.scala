@@ -39,11 +39,11 @@ private[sql] object ConnectClientUnsupportedErrors {
   def experimental(): SparkUnsupportedOperationException =
     unsupportedFeatureException("SESSION_EXPERIMENTAL_METHODS")
 
-  def getOrCreateDataFrame(): SparkUnsupportedOperationException =
-    unsupportedFeatureException("SESSION_GET_OR_CREATE_DATAFRAME")
-
   def listenerManager(): SparkUnsupportedOperationException =
     unsupportedFeatureException("SESSION_LISTENER_MANAGER")
+
+  def loadOrComputeDataFrame(): SparkUnsupportedOperationException =
+    unsupportedFeatureException("SESSION_LOAD_OR_COMPUTE_DATAFRAME")
 
   def sessionState(): SparkUnsupportedOperationException =
     unsupportedFeatureException("SESSION_SESSION_STATE")

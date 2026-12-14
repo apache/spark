@@ -302,10 +302,10 @@ class SparkSession private[sql] (
     throw ConnectClientUnsupportedErrors.baseRelationToDataFrame()
 
   /** @inheritdoc */
-  override def getOrCreateDataFrame(
+  override def loadOrComputeDataFrame(
       path: String,
-      create: () => org.apache.spark.sql.DataFrame): DataFrame =
-    throw ConnectClientUnsupportedErrors.getOrCreateDataFrame()
+      compute: () => org.apache.spark.sql.DataFrame): DataFrame =
+    throw ConnectClientUnsupportedErrors.loadOrComputeDataFrame()
 
   /** @inheritdoc */
   override def executeCommand(
