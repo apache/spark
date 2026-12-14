@@ -104,7 +104,7 @@ private[spark] class EventLoggingListener(
 
   // Events that do not trigger a flush
   override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit = {
-    logEvent(event.copy(properties = redactProperties(sparkConf, event.properties)))
+    logEvent(redactEvent(sparkConf, event))
     if (shouldLogStageExecutorMetrics) {
       // record the peak metrics for the new stage
       liveStageExecutorMetrics.put((event.stageInfo.stageId, event.stageInfo.attemptNumber()),
@@ -158,8 +158,7 @@ private[spark] class EventLoggingListener(
   }
 
   override def onJobStart(event: SparkListenerJobStart): Unit = {
-    logEvent(
-      event.copy(properties = redactProperties(sparkConf, event.properties)), flushLogger = true)
+    logEvent(redactEvent(sparkConf, event), flushLogger = true)
   }
 
   override def onJobEnd(event: SparkListenerJobEnd): Unit = logEvent(event, flushLogger = true)
@@ -307,7 +306,18 @@ private[spark] object EventLoggingListener extends Logging {
     SparkListenerEnvironmentUpdate(redactedProps)
   }
 
-  private[spark] def redactProperties(sparkConf: SparkConf, properties: Properties): Properties = {
+  private[spark] def redactEvent(
+      sparkConf: SparkConf,
+      event: SparkListenerEvent): SparkListenerEvent = event match {
+    case e: SparkListenerEnvironmentUpdate => redactEvent(sparkConf, e)
+    case e: SparkListenerJobStart =>
+      e.copy(properties = redactProperties(sparkConf, e.properties))
+    case e: SparkListenerStageSubmitted =>
+      e.copy(properties = redactProperties(sparkConf, e.properties))
+    case _ => event
+  }
+
+  private def redactProperties(sparkConf: SparkConf, properties: Properties): Properties = {
     if (properties == null) {
       return properties
     }

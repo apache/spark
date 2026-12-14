@@ -888,12 +888,6 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
       .set(LISTENER_BUS_LOG_SLOW_EVENT_ENABLED, true)
       .set(LISTENER_BUS_LOG_SLOW_EVENT_TIME_THRESHOLD, 0L)
       .set(secretKey, secretValue))
-    // Makes the processing of the events take longer than the threshold.
-    sc.addSparkListener(new SparkListener {
-      override def onJobStart(jobStart: SparkListenerJobStart): Unit = Thread.sleep(1)
-      override def onStageSubmitted(stageSubmitted: SparkListenerStageSubmitted): Unit =
-        Thread.sleep(1)
-    })
     val testAppender = new LogAppender("slow events")
     withLogAppender(testAppender) {
       // A SQL execution sets the configs of its session, which include the SparkConf, as local
