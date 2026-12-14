@@ -307,7 +307,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     comparePlans(optimized, correctAnswer)
   }
 
-  test("SPARK-62478: Union: stream-stream LeftSemi join stays above a streaming Union") {
+  test("SPARK-62903: Union: stream-stream LeftSemi join is pushed below a streaming Union") {
     val left1 = LocalRelation(Seq($"a".int), isStreaming = true)
     val left2 = LocalRelation(Seq($"x".int), isStreaming = true)
     val streamingRight = LocalRelation(Seq($"d".int), isStreaming = true)
@@ -319,7 +319,13 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       left2.join(right, joinType = LeftSemi, condition = Some($"x" === right.output.head))))
       .analyze
 
-    comparePlans(Optimize.execute(query(streamingRight)), query(streamingRight))
+    // A new query plans one join per Union child, as Spark 4.3 does (SPARK-62903).
+    comparePlans(Optimize.execute(query(streamingRight)), pushedDown(streamingRight))
+    // A checkpoint written by a build with SPARK-62478 keeps the join above the Union.
+    withSQLConf(
+        SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key -> "false") {
+      comparePlans(Optimize.execute(query(streamingRight)), query(streamingRight))
+    }
     // A stream-static join is stateless, so it is still pushed down.
     comparePlans(Optimize.execute(query(testRelation1)), pushedDown(testRelation1))
     // So is a join of a batch union with a streaming right side.
@@ -333,7 +339,9 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         batchLeft2.join(streamingRight, joinType = LeftSemi, condition = Some($"x" === $"d"))))
         .analyze)
 
-    withSQLConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true") {
+    // A checkpoint written before SPARK-62478 pushes it down.
+    withSQLConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true",
+        SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key -> "false") {
       comparePlans(Optimize.execute(query(streamingRight)), pushedDown(streamingRight))
     }
   }

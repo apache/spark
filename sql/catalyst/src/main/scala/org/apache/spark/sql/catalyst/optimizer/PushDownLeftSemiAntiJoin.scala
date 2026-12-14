@@ -84,13 +84,18 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
       val partitionAttrs = AttributeSet(w.partitionSpec.flatMap(_.references)) ++ rightOp.outputSet
       pushDownJoin(join, _.references.subsetOf(partitionAttrs), _.reduce(And))
 
-    // LeftSemi/LeftAnti over Union. A stream-stream join stays above a streaming Union: pushing
-    // it down plans one stateful join per Union child, and each owns state keyed by its operator
-    // id, so a checkpoint only fits the plan with the number of joins it was written with.
+    // LeftSemi/LeftAnti over Union. Pushing a stream-stream join down plans one stateful join per
+    // Union child, and each owns state keyed by its operator id, so a checkpoint only fits the
+    // plan with the number of joins it was written with. A new query pushes a left semi join
+    // down, so that each join judges its Union child's rows by that child's own watermark, as
+    // Spark 4.3 does (SPARK-62903). The decision depends only on the plan, so it is the same in
+    // every micro-batch. A checkpoint written before keeps the plan that its restored confs give.
     case join @ Join(union: Union, rightOp, LeftSemiOrAnti(joinType), joinCond, hint)
         if canPushThroughCondition(union.children, joinCond, rightOp) &&
           (!join.isStateful ||
-            conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION)) =>
+            conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION) ||
+            (joinType == LeftSemi &&
+              conf.getConf(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION))) =>
       if (joinCond.isEmpty) {
         // Push down the Join below Union
         val newGrandChildren = union.children.map { Join(_, rightOp, joinType, joinCond, hint) }

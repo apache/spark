@@ -19,9 +19,10 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.plans.PlanTest
+import org.apache.spark.sql.catalyst.plans.{LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
+import org.apache.spark.sql.internal.SQLConf
 
 class RemoveNoopUnionSuite extends PlanTest {
 
@@ -80,5 +81,23 @@ class RemoveNoopUnionSuite extends PlanTest {
     val optimized2 = Optimize.execute(deduplicate)
     comparePlans(optimized2,
       Deduplicate(testRelation.output, Union(testRelation :: testRelation2 :: Nil)))
+  }
+
+  test("SPARK-62903: keep the stateful children of a streaming Union") {
+    // Two stream-stream joins of sources without data in a micro-batch are equal plans, but each
+    // owns its own state, so removing one changes the stateful operators between micro-batches.
+    val left1 = LocalRelation(Seq($"a".int, $"b".int), Nil, isStreaming = true)
+    val left2 = LocalRelation(Seq($"a".int, $"b".int), Nil, isStreaming = true)
+    val right = LocalRelation(Seq($"c".int), Nil, isStreaming = true)
+    def joinWith(left: LocalRelation): LogicalPlan =
+      Join(left, right, LeftSemi, Some(left.output.head === right.output.head), JoinHint.NONE)
+    val union = Union(joinWith(left1) :: joinWith(left2) :: Nil)
+    val deduplicate = Deduplicate(union.output, union)
+    comparePlans(Optimize.execute(deduplicate), deduplicate)
+    // A checkpoint written before SPARK-62903 keeps the earlier rule.
+    withSQLConf(
+        SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key -> "false") {
+      comparePlans(Optimize.execute(deduplicate), Deduplicate(union.output, joinWith(left1)))
+    }
   }
 }

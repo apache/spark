@@ -944,12 +944,23 @@ object RemoveNoopUnion extends Rule[LogicalPlan] {
   private def simplifyUnion(u: Union): LogicalPlan = {
     val uniqueChildren = mutable.ArrayBuffer.empty[LogicalPlan]
     val uniqueChildrenKey = mutable.HashSet.empty[LogicalPlan]
+    // A child of a streaming Union that holds a stateful operator, such as one of the joins that
+    // PushDownLeftSemiAntiJoin plans per Union child, owns its own state. Two such children can
+    // be equal in a micro-batch in which their sources have no data, and removing one would
+    // change the stateful operators from one micro-batch to the next (SPARK-62903). A checkpoint
+    // written before keeps the earlier rule.
+    val keepsStatefulChildren = u.isStreaming &&
+      conf.getConf(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION)
 
     u.children.foreach { c =>
-      val key = removeAliasOnlyProject(c).canonicalized
-      if (!uniqueChildrenKey.contains(key)) {
+      if (keepsStatefulChildren && c.exists(_.isStateful)) {
         uniqueChildren += c
-        uniqueChildrenKey += key
+      } else {
+        val key = removeAliasOnlyProject(c).canonicalized
+        if (!uniqueChildrenKey.contains(key)) {
+          uniqueChildren += c
+          uniqueChildrenKey += key
+        }
       }
     }
     if (uniqueChildren.size == 1) {
