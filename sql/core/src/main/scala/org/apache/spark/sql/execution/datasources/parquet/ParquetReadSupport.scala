@@ -110,7 +110,8 @@ class ParquetReadSupport(
       new ParquetToSparkSchemaConverter(conf),
       convertTz,
       datetimeRebaseSpec,
-      int96RebaseSpec)
+      int96RebaseSpec,
+      Some(fileSchema))
   }
 }
 

@@ -2158,6 +2158,57 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
     }
   }
 
+  test("Row-based Parquet reader fills existence defaults of columns the file lacks, " +
+    "wherever they are in the schema") {
+    withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+      withTempPath { dir =>
+        Seq((1, "click", "app"), (2, "view", "store")).toDF("event_id", "kind", "channel")
+          .write.parquet(dir.getCanonicalPath)
+        withTable("t") {
+          // `source` is missing from the files and comes before `kind` and `channel`, which the
+          // files have; `channel` has a default but must read its stored values.
+          sql("create table t (event_id int, source string default 'legacy', kind string, " +
+            s"channel string default 'web') using parquet location '${dir.toURI}'")
+          val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t"))
+          // Without schema pruning the requested Parquet schema keeps the fields the file lacks.
+          for (useV1 <- Seq(true, false); pruning <- Seq(true, false)) {
+            withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> (if (useV1) "parquet" else ""),
+                SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning.toString) {
+              // The catalog table reads through the V1 file format; reading the files by path
+              // with the table schema, which carries the existence defaults, goes through V2.
+              def read(columns: String*): DataFrame = if (useV1) {
+                spark.table("t").select(columns.head, columns.tail: _*)
+              } else {
+                spark.read.schema(table.schema).parquet(dir.getCanonicalPath)
+                  .select(columns.head, columns.tail: _*)
+              }
+              val clue = s"useV1 = $useV1, pruning = $pruning"
+              val all = read("event_id", "source", "kind", "channel")
+              assert(!all.queryExecution.executedPlan.exists {
+                case scan: FileSourceScanExec => scan.supportsColumnar
+                case scan: BatchScanExec => scan.supportsColumnar
+                case _ => false
+              }, clue)
+              checkAnswer(all, Seq(Row(1, "legacy", "click", "app"),
+                Row(2, "legacy", "view", "store")))
+              // Without `source`, every column the file lacks comes after the ones it has.
+              checkAnswer(read("event_id", "channel"), Seq(Row(1, "app"), Row(2, "store")))
+              checkAnswer(read("source", "event_id"), Seq(Row("legacy", 1), Row("legacy", 2)))
+            }
+          }
+          // A column added after the ones the file has still reads its default.
+          sql("alter table t add column (region string default 'us')")
+          Seq(true, false).foreach { pruning =>
+            withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning.toString) {
+              checkAnswer(spark.table("t"), Seq(Row(1, "legacy", "click", "app", "us"),
+                Row(2, "legacy", "view", "store", "us")))
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-39985 Enable implicit DEFAULT column values in inserts from DataFrames") {
     // Negative test: explicit column "default" references are not supported in write operations
     // from DataFrames: since the operators are resolved one-by-one, any .select referring to

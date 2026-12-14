@@ -145,6 +145,7 @@ private[parquet] class ParquetPrimitiveConverter(val updater: ParentContainerUpd
  * @param int96RebaseSpec the specification of rebasing INT96 timestamp from Julian to Proleptic
  *                        Gregorian calendar
  * @param updater An updater which propagates converted field values to the parent container
+ * @param parquetFileType The file's own schema, when `parquetType` may hold fields the file lacks
  */
 private[parquet] class ParquetRowConverter(
     schemaConverter: ParquetToSparkSchemaConverter,
@@ -153,7 +154,8 @@ private[parquet] class ParquetRowConverter(
     convertTz: Option[ZoneId],
     datetimeRebaseSpec: RebaseSpec,
     int96RebaseSpec: RebaseSpec,
-    updater: ParentContainerUpdater)
+    updater: ParentContainerUpdater,
+    parquetFileType: Option[GroupType] = None)
   extends ParquetGroupConverter(updater) with Logging {
 
   assert(
@@ -245,18 +247,13 @@ private[parquet] class ParquetRowConverter(
       }
     // If any fields in the Catalyst result schema have associated existence default values,
     // maintain a boolean array to track which fields have been explicitly assigned for each row.
-    if (existenceDefaultValues.exists(_ != null)) {
+    // A field the file has need not come before every field it lacks (for example, a table with
+    // DEFAULT columns defined over existing files), so a field takes its existence default exactly
+    // when no field of the file maps to it. The loop below clears the bit for each such field.
+    val hasExistenceDefaults = existenceDefaultValues.exists(_ != null)
+    if (hasExistenceDefaults) {
       for (i <- 0 until existenceDefaultValues.length) {
-       bitmask(i) =
-          // Assume the schema for a Parquet file-based table contains N fields. Then if we later
-          // run a command "ALTER TABLE t ADD COLUMN c DEFAULT <value>" on the Parquet table, this
-          // adds one field to the Catalyst schema. Then if we query the old files with the new
-          // Catalyst schema, we should only apply the existence default value to all columns >= N.
-          if (i < parquetType.getFieldCount) {
-            false
-          } else {
-            existenceDefaultValues(i) != null
-          }
+        bitmask(i) = existenceDefaultValues(i) != null
       }
     }
     parquetType.getFields.asScala.map { parquetField =>
@@ -267,6 +264,12 @@ private[parquet] class ParquetRowConverter(
         // field doesn't have id, just match by name
         catalystFieldIdxByName.get(parquetField.getName)
       }.map { catalystFieldIndex =>
+        // Without schema pruning, the requested Parquet schema also holds the fields the file
+        // lacks, so check the file's own schema when it is known.
+        if (hasExistenceDefaults &&
+            parquetFileType.forall(_.containsField(parquetField.getName))) {
+          bitmask(catalystFieldIndex) = false
+        }
         val catalystField = catalystType(catalystFieldIndex)
         // Create a RowUpdater instance for converting Parquet objects to Catalyst rows.
         val rowUpdater: RowUpdater = new RowUpdater(currentRow, catalystFieldIndex)
