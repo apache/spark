@@ -37,7 +37,7 @@ import org.apache.spark.sql.types.StructType
  *                           Gregorian calendar: mode + optional original time zone
  * @param int96RebaseSpec the specification of rebasing INT96 timestamp from Julian to Proleptic
  *                        Gregorian calendar
- * @param fileSchema the file's own schema, when `parquetSchema` may hold fields the file lacks
+ * @param fileSchema the file's own schema, when `parquetSchema` may differ from it
  */
 private[parquet] class ParquetRecordMaterializer(
     parquetSchema: MessageType,

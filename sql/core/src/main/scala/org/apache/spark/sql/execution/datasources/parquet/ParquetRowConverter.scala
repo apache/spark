@@ -145,7 +145,7 @@ private[parquet] class ParquetPrimitiveConverter(val updater: ParentContainerUpd
  * @param int96RebaseSpec the specification of rebasing INT96 timestamp from Julian to Proleptic
  *                        Gregorian calendar
  * @param updater An updater which propagates converted field values to the parent container
- * @param parquetFileType The file's own schema, when `parquetType` may hold fields the file lacks
+ * @param parquetFileType The file's own schema, when `parquetType` may differ from it
  */
 private[parquet] class ParquetRowConverter(
     schemaConverter: ParquetToSparkSchemaConverter,
@@ -262,9 +262,7 @@ private[parquet] class ParquetRowConverter(
     // lacks and drop fields the file has (see `intersectParquetGroups`), so match against the
     // file's own schema when it is known.
     if (existenceDefaultValues.exists(_ != null)) {
-      for (i <- 0 until existenceDefaultValues.length) {
-        bitmask(i) = existenceDefaultValues(i) != null
-      }
+      resetExistenceDefaultsBitmask(existenceDefaultValues, bitmask)
       parquetFileType.getOrElse(parquetType).getFields.asScala.foreach { fileField =>
         catalystFieldIndexOf(fileField).foreach(bitmask(_) = false)
       }
