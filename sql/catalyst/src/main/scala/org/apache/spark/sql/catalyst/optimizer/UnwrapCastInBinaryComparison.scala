@@ -40,6 +40,9 @@ import org.apache.spark.unsafe.types.UTF8String
  * - `BinaryComparison(Literal(value, toType), Cast(fromExp, toType))`
  * - `In(Cast(fromExp, toType), Seq(Literal(v1, toType), Literal(v2, toType), ...)`
  * - `InSet(Cast(fromExp, toType), Set(v1, v2, ...))`
+ * - `BinaryComparison(Cast(dateExp, StringType), Literal(value, StringType))`, handled by
+ *   `unwrapStringToDate` (see its doc) via a different, round-trip-canonicalization algorithm
+ *   rather than the min/max-of-`fromType` algorithm below; `In`/`InSet` don't support it.
  *
  * This rule optimizes expressions with the above pattern by either replacing the cast with simpler
  * constructs, or moving the cast from the expression side to the literal side, which enables them
@@ -104,9 +107,6 @@ import org.apache.spark.unsafe.types.UTF8String
  *   ...
  * )`
  * and using the same rule with `BinaryComparison` show as before to optimize each `EqualTo`.
- *
- * `Cast(dateExp, StringType)` is handled separately by `unwrapStringToDate` (see its doc);
- * `In`/`InSet` don't support this direction.
  */
 object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper {
 
@@ -435,7 +435,10 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
    * avoid the Julian/Gregorian cutover gap -- pushdown converts the result to an external value
    * via `DateTimeUtils.toJavaDate`, which is unsound otherwise. Skipped entirely under
    * `spark.sql.legacy.timeParserPolicy=LEGACY` (see the caller), whose formatter breaks these
-   * invariants. See `UnwrapCastInBinaryComparisonSuite` for the cases pinning each guard.
+   * invariants. The gap guard only covers the 1582 Julian/Gregorian cutover; `toJavaDate` can still
+   * be non-round-tripping for other JVM-default-time-zone-dependent dates (e.g. a historical
+   * date-line shift), which this rewrite doesn't guard against. See
+   * `UnwrapCastInBinaryComparisonSuite` for the cases pinning each guard.
    */
   private def unwrapStringToDate(
       exp: BinaryComparison,
