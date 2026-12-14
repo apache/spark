@@ -21,12 +21,14 @@ import scala.collection.mutable
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
-import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RoundRobinPartitioning}
+import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, PartitioningCollection,
+  RoundRobinPartitioning}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.exchange.{REQUIRED_BY_STATEFUL_OPERATOR, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.CartesianProductExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StreamingDeduplicateExec,
   StreamingGlobalLimitExec}
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
 import org.apache.spark.sql.execution.streaming.runtime.InsertShuffleBeforeStatefulCartesianProduct
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
@@ -353,6 +355,32 @@ class StreamingStatefulCartesianSuite extends StreamTest with StatefulCartesianE
           assert(partitioning.numPartitions == 3, s"partitioning: $partitioning")
           true
         })
+    }
+  }
+
+  test("shuffle: round-robin over the partitioning collection of a stream-stream inner join") {
+    withSQLConf(
+        SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        shuffleEnabledKey -> "true") {
+      val left = MemoryStream[Int]
+      val right = MemoryStream[Int]
+      // Keep both join keys in the output: a projection that drops one would narrow the
+      // collection to a single reusable hash partitioning.
+      val joined = left.toDF().join(right.toDF().toDF("r"), $"value" === $"r")
+      val static = spark.range(0, 2, 1, numPartitions = 3)
+      testStream(joined.crossJoin(static))(
+        MultiAddData(left, 1, 2)(right, 2, 3),
+        CheckAnswer((2, 2, 0L), (2, 2, 1L)),
+        AssertOnQuery { q =>
+          val plan = q.lastExecution.executedPlan
+          val join = plan.collectFirst { case j: StreamingSymmetricHashJoinExec => j }
+            .getOrElse(fail(s"no stream-stream join:\n$plan"))
+          assert(join.outputPartitioning.isInstanceOf[PartitioningCollection], s"plan:\n$plan")
+          true
+        },
+        assertInsertedShuffle(keepsHashPartitioning = false))
     }
   }
 }
