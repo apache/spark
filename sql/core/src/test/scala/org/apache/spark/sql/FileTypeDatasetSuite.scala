@@ -431,14 +431,13 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
     withTable("testcat.docs") {
       sql("CREATE TABLE testcat.docs (id INT, " +
         "docs ARRAY<STRUCT<name: STRING, f: FILE EXTERNAL, payload: BINARY>>, " +
-        "nested ARRAY<STRUCT<s: STRUCT<f: FILE EXTERNAL, x: INT>, name: STRING, n: INT>>)")
-      // The offset is non-NULL, so that a read of the wrong field shows in the rows. The struct
-      // `s` comes first, as the in-memory test table reads a pruned nested struct by position.
+        "nested ARRAY<STRUCT<name: STRING, s: STRUCT<f: FILE EXTERNAL, x: INT>, n: INT>>)")
+      // The offset is non-NULL, so that a read of the wrong field shows in the rows.
       val file = "CAST(named_struct('uri', 's3://bucket/a.txt', 'offset', 7L, 'size', 5L, " +
         "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE)"
       sql("INSERT INTO testcat.docs SELECT 1, " +
         s"array(named_struct('name', 'a', 'f', $file, 'payload', X'01')), " +
-        s"array(named_struct('s', named_struct('f', $file, 'x', 3), 'name', 'a', 'n', 4))")
+        s"array(named_struct('name', 'a', 's', named_struct('f', $file, 'x', 3), 'n', 4))")
       val cases = Seq(
         "SELECT d.f, d.F.uri FROM testcat.docs LATERAL VIEW explode(docs) e AS d" ->
           "s3://bucket/a.txt",
