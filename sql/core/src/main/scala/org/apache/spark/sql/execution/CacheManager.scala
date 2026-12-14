@@ -708,6 +708,17 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     lookupCachedDataInternal(normalized)
   }
 
+  /**
+   * Optionally returns cached data for the given [[Dataset]], also matching an entry built with
+   * the other value of a read mode setting, see [[matchesAcrossReadModes]].
+   */
+  private[sql] def lookupCachedDataAcrossReadModes(query: Dataset[_]): Option[CachedData] = {
+    val matches = matchesAcrossReadModes(query.queryExecution.normalized) {
+      (entryPlan, target) => entryPlan.sameResult(target)
+    }
+    cachedData.find(cd => matches(cd.plan))
+  }
+
   private def lookupCachedDataInternal(
       plan: LogicalPlan,
       canUse: CachedData => Boolean = _ => true,
