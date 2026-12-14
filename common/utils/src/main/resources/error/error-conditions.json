@@ -7636,7 +7636,8 @@
   },
   "PARSE_SQL_ANALYZE_AMBIGUOUS_CURSOR" : {
     "message" : [
-      "Cannot determine a single declaration of cursor <cursorName> across all control-flow paths during parse_sql analysis."
+      "The declaration of cursor <cursorName> depends on which control-flow path reaches this statement.",
+      "For OPEN, use the same cursor query text on every path. For DECLARE, ensure no path has already declared the cursor in this scope."
     ],
     "sqlState" : "0A000"
   },

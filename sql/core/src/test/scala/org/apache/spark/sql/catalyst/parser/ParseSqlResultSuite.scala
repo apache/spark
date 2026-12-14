@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.parser
 import org.json4s._
 import org.json4s.jackson.JsonMethods.parse
 
-import org.apache.spark.{SparkFunSuite, SparkThrowable}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -336,6 +336,25 @@ class ParseSqlResultSuite extends SparkFunSuite {
       ParseSqlResult.fromSql("SELECT 1", ParseSqlMode.Analyze)
     }
     assert(e.getCondition === "PARSE_SQL_ANALYZE_REQUIRES_SESSION")
+  }
+
+  test("UserError catches user exceptions but propagates internal and non-Spark failures") {
+    def catchUserError(error: Throwable): SparkThrowable with Throwable = try {
+      throw error
+    } catch {
+      case ParseSqlResult.UserError(e) => e
+    }
+
+    val user = new SparkException("legacy error without SQLSTATE")
+    assert(catchUserError(user) eq user)
+    val internal = SparkException.internalError("internal failure")
+    assert(intercept[SparkException](catchUserError(internal)) eq internal)
+    // SQLSTATE class XX is internal even without the INTERNAL_ERROR condition prefix.
+    val xx = new SparkException("AMBIGUOUS_RESOLVER_EXTENSION",
+      Map("operator" -> "Project", "extensions" -> "a, b"), null)
+    assert(intercept[SparkException](catchUserError(xx)) eq xx)
+    val unexpected = new IllegalStateException("unexpected failure")
+    assert(intercept[IllegalStateException](catchUserError(unexpected)) eq unexpected)
   }
 
   test("error queryContext indexes are Unicode code points") {

@@ -213,10 +213,11 @@ object BindParameters extends Rule[LogicalPlan] with QueryErrorsBase {
     def atMarker(value: Expression): Expression = value match {
       case lit: Literal
           if CurrentOrigin.get.objectType.contains(CursorDefinition.OriginObjectType) =>
+        // The new Literal captures the current origin, which is the marker's.
         lit.copy()
       case other => other
     }
-    val replace = f.andThen((value: Expression) => atMarker(value))
+    val bindAtMarker = f.andThen((value: Expression) => atMarker(value))
     var stop = false
     p0.resolveOperatorsDownWithPruning(_.containsPattern(PARAMETER) && !stop) {
       case p1 =>
@@ -235,7 +236,7 @@ object BindParameters extends Rule[LogicalPlan] with QueryErrorsBase {
           case other => other
         }
         withBoundTable.transformExpressionsWithPruning(_.containsPattern(PARAMETER)) (
-          replace orElse {
+          bindAtMarker orElse {
             case sub: SubqueryExpression => sub.withNewPlan(bind(sub.plan)(f))
           })
     }

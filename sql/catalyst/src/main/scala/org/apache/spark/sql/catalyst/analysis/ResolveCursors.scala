@@ -35,6 +35,7 @@ import org.apache.spark.sql.internal.SQLConf
  * 2. Separates qualified cursor names (label.cursor) into scope label and cursor name
  * 3. Looks up the cursor in the scripting context or the scopes supplied for analysis
  * 4. Fails early if cursor is not found
+ * 5. Rejects subqueries in OPEN USING arguments
  */
 class ResolveCursors extends Rule[LogicalPlan] with DataTypeErrorsBase {
 
@@ -44,17 +45,19 @@ class ResolveCursors extends Rule[LogicalPlan] with DataTypeErrorsBase {
       p.transformExpressionsWithPruning(_.containsPattern(UNRESOLVED_CURSOR)) {
         case uc: UnresolvedCursor =>
           val ref = resolveCursor(uc)
-          p match {
-            case open: OpenCursor =>
-              // OPEN accepts only variables and foldable expressions. Its USING clause is
-              // not a subquery host, so reject a subquery before CheckAnalysis visits it.
-              open.args.find(SubqueryExpression.hasSubquery).foreach { arg =>
-                throw QueryCompilationErrors.unsupportedParameterExpression(arg)
-              }
-            case _ =>
-          }
+          rejectSubqueryInOpenArgs(p)
           ref
       }
+  }
+
+  private def rejectSubqueryInOpenArgs(plan: LogicalPlan): Unit = plan match {
+    case open: OpenCursor =>
+      // OPEN accepts only variables and foldable expressions. Its USING clause is
+      // not a subquery host, so reject a subquery before CheckAnalysis visits it.
+      open.args.find(SubqueryExpression.hasSubquery).foreach { arg =>
+        throw QueryCompilationErrors.unsupportedParameterExpression(arg)
+      }
+    case _ =>
   }
 
   private def resolveCursor(uc: UnresolvedCursor): CursorReference = {

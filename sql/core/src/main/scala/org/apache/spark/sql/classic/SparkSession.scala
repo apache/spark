@@ -693,10 +693,10 @@ class SparkSession private(
     // Even if args is empty, we need to detect and reject parameter markers in the SQL.
     val parsedPlan = if (args.nonEmpty) {
       // Resolve and validate parameter arguments
-      val expressions = args.iterator.map {
+      val expressions = args.map {
         case literal: Literal => literal
         case arg => lit(arg).expr
-      }.toSeq
+      }.toImmutableArraySeq
       val paramContext = HybridParameterContext.prepare(
         expressions, paramNames.toImmutableArraySeq)(resolveAndValidateParameters)
       val parsed = sessionState.sqlParser.parsePlanWithParameters(sqlText, paramContext)

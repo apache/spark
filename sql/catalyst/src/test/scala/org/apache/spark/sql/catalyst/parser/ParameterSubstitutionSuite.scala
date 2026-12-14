@@ -101,8 +101,8 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
     val context = AnalyzeParameterContext(params, Set(1))
     assert(ParameterHandler.substituteParameters("SELECT ?, ?", context).sqlText ===
       s"SELECT ${value.sql}, ?")
-    assert(ParameterHandler.substituteParameters("SELECT :b, :a", context).sqlText ===
-      s"SELECT :b, ${value.sql}")
+    assert(ParameterHandler.substituteParameters("SELECT :b, :a, :b", context).sqlText ===
+      s"SELECT :b, ${value.sql}, :b")
   }
 
   test("ParameterHandler - auto rule detection") {

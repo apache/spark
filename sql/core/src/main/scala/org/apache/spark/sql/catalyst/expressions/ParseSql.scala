@@ -50,8 +50,8 @@ import org.apache.spark.unsafe.types.UTF8String
  * User-facing parse / analyze errors become JSON; unexpected internal
  * failures propagate. `ANALYZE` needs an active Spark session (catalog)
  * and uses the invoker's current catalog, schema, and SQL path unless the
- * call gives `current_catalog`, `current_schema`, or `current_path`; the
- * session is never changed.
+ * call gives `current_catalog`, `current_schema`, or `current_path`. These
+ * overrides do not change the invoker's catalog, schema, or SQL path.
  */
 // scalastyle:off line.size.limit
 // scalastyle:off nonascii
@@ -84,11 +84,12 @@ import org.apache.spark.unsafe.types.UTF8String
     column, and a simple CASE is checked as `operand = value` per WHEN. `CALL` is analyzed
     but the procedure is not run. A SQL script calling `parse_sql` does not lend it its
     locals or cursors. `ANALYZE` uses the invoker's current catalog, schema, and SQL path
-    unless `current_catalog`, `current_schema`, or `current_path` gives one for the call;
-    the session is not changed. The body of an `EXECUTE IMMEDIATE` is analyzed with the
-    call's catalog, schema, and path. It sees the call's session variables and `relations`,
-    whose unqualified names are qualified with the call's catalog and schema, but not its
-    supplied locals such as a procedure parameter or script locals.
+    unless `current_catalog`, `current_schema`, or `current_path` gives one for the call.
+    These overrides do not change the invoker's settings. Looking up a persistent function
+    can cache it in the session's function registry. The body of an `EXECUTE IMMEDIATE`
+    uses the call's catalog, schema, and path. It sees the call's session variables and
+    `relations`, whose unqualified names are qualified with the call's catalog and schema,
+    but not its supplied locals such as a procedure parameter or script locals.
     Analysis may still run time-travel subqueries, infer file schemas, and call Python UDTF
     `analyze`.
     Statement length excludes surrounding
@@ -185,12 +186,19 @@ import org.apache.spark.unsafe.types.UTF8String
     With `spark.sql.scripting.cursorEnabled=true`, `PARSE` lists the unresolved references
     in a `DECLARE CURSOR` query. `ANALYZE` resolves the query at each `OPEN`, against the
     objects then in scope. Its markers bind to the `USING` arguments, not to the enclosing
-    script. Literal arguments supply values; other arguments supply only their types.
+    script. Literal arguments supply values; other supported arguments supply only their
+    types. A successful analysis does not mean `OPEN` will succeed: under ANSI mode,
+    `OPEN c USING 1 DIV 0` can pass analysis and fail at execution with `DIVIDE_BY_ZERO`.
+    Arguments still undergo ordinary SQL type checks, which can load and initialize classes.
     `OPEN` reports the resolved query's columns and references. A `CURSOR` error location
     refers to the declared query text. Analysis does not open a cursor, fetch rows, or
-    check whether the cursor is already open or exhausted. If every path declares a visible
-    cursor but the query text differs, `FETCH` and `CLOSE` can resolve its name; `OPEN`
-    reports `PARSE_SQL_ANALYZE_AMBIGUOUS_CURSOR` instead of choosing one query.
+    check whether the cursor is already open or exhausted. Loop bodies are analyzed once:
+    if a `WHILE`, `REPEAT`, or `LOOP` executes a `DECLARE CURSOR` twice in the same scope,
+    the second declaration fails at runtime with `CURSOR_ALREADY_EXISTS`. To declare a fresh
+    cursor per iteration, put the declaration inside a nested `BEGIN ... END`.
+    If every path declares a visible cursor but the query text differs, `FETCH` and `CLOSE`
+    can resolve its name; `OPEN` reports `PARSE_SQL_ANALYZE_AMBIGUOUS_CURSOR` instead of
+    choosing one query.
     Later statements are still processed after a per-statement parse or analysis failure.
     Path-based relations keep `[format, path]` as written. Analysis may still run
     time-travel subqueries, infer file schemas, and call Python UDTF `analyze`.
