@@ -86,26 +86,27 @@ object MaximalIndependentSetExample {
 
     // Two campaigns with different seeds. Both are valid: no two targets share an ego-network,
     // no target can be added, and every user is at most two hops from a target. But they reach
-    // different numbers of users. Over the seeds 1 to 20, the reach is between 9 and 15.
-    Seq(15L, 19L).foreach { seed =>
+    // different numbers of users, with different numbers of targets. Over the seeds 1 to 20, the
+    // reach is between 9 and 15.
+    Seq(3L, 4L).foreach { seed =>
       val targets = twoHops.maximalIndependentSet.setSeed(seed).run()
       println(s"Seed $seed:")
       reach(network, targets).show(truncate = false)
     }
-    // Seed 15:
-    // +-------------------------+-------+
-    // |targets                  |reached|
-    // +-------------------------+-------+
-    // |[carol, grace, leo, nina]|9      |
-    // +-------------------------+-------+
-    // Seed 19:
+    // Seed 3:
     // +------------------------+-------+
     // |targets                 |reached|
     // +------------------------+-------+
-    // |[kate, liam, maya, nina]|15     |
+    // |[judy, liam, maya, nina]|15     |
     // +------------------------+-------+
+    // Seed 4:
+    // +-------------------+-------+
+    // |targets            |reached|
+    // +-------------------+-------+
+    // |[alice, grace, leo]|9      |
+    // +-------------------+-------+
 
-    // The campaign that reaches the most users, by an exhaustive search on the driver. Seed 19
+    // The campaign that reaches the most users, by an exhaustive search on the driver. Seed 3
     // reaches as many users with other targets: the maximum is not unique.
     val (bestTargets, bestReach) = maximumReach(network, twoHops)
     println(s"Maximum: targets ${bestTargets.sorted.mkString("[", ", ", "]")}, reached $bestReach")

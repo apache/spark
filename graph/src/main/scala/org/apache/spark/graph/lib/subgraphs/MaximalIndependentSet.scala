@@ -25,7 +25,7 @@ import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.{GraphFrame, GraphUtils}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.sql.{Column, DataFrame}
-import org.apache.spark.sql.functions.{bool_or, col, least, lit, shiftrightunsigned, sum, when, xxhash64}
+import org.apache.spark.sql.functions.{array, col, inline, lit, min, struct, xxhash64}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf, ParquetCheckpointer}
 import org.apache.spark.storage.StorageLevel
 
@@ -35,23 +35,26 @@ import org.apache.spark.storage.StorageLevel
  * to a vertex of the set. The set is maximal, not maximum: no vertex can be added to it, but
  * another independent set can be larger.
  *
- * The result has one column only, "id", one row per vertex of the set. Join the vertex columns
- * with `GraphFrame.joinVertices` when needed. Self-loops, parallel edges and the edge directions
- * do not change the result. A vertex without edges is always in the set.
+ * The result has one column only, "id", one row per vertex of the set. To get the vertex columns
+ * of the members, join the result with the vertices, for example
+ * `graph.vertices.join(result, "id")`. To mark the members in the graph, add a flag column to the
+ * result, such as `lit(true)` under a name that the vertices do not have, before
+ * `GraphFrame.joinVertices`. Self-loops, parallel edges and the edge directions do not change the
+ * result. A vertex without edges is always in the set.
  *
- * The algorithm is from Ghaffari, "An improved distributed algorithm for maximal independent
- * set", SODA 2016. Every vertex starts with the probability 1/2. In every round, every remaining
- * vertex is nominated with its probability, and joins the set if no remaining neighbor is
- * nominated. Then the new members and their neighbors are removed, and every remaining vertex
- * halves its probability if the sum of the probabilities of its remaining neighbors is at least
- * 2, or doubles it, up to 1/2, otherwise. The rounds run until no vertex is left. The number of
- * rounds grows logarithmically with the maximal degree and with the number of vertices; it is not
- * bounded, but every vertex is removed after a few rounds with a high probability.
+ * The algorithm is the random-priority variant of Luby, "A simple parallel algorithm for the
+ * maximal independent set problem", SIAM Journal on Computing, 1986. In every round, every
+ * remaining vertex gets a new pseudo-random priority, and joins the set if its priority is lower
+ * than the priorities of all its remaining neighbors, or if it has no remaining neighbor. Then
+ * the new members and their neighbors are removed. The rounds run until no vertex is left. The
+ * remaining vertex with the lowest priority joins the set in every round, so there are at most as
+ * many rounds as vertices; the expected number of rounds grows logarithmically with the number of
+ * vertices, and is usually a few rounds only.
  *
- * The nominations are not drawn with `rand`: they are pseudo-random values of a hash of the
- * vertex ID and of a value derived from the seed (see `setSeed`). So the same graph with the same
- * seed gives the same set in every run, whatever the partitioning of the data, the number of
- * shuffle partitions and adaptive query execution are.
+ * The priorities are not drawn with `rand`: they are a 64-bit hash of the vertex ID and of a
+ * value derived from the seed (see `setSeed`), and equal hashes are ordered by the vertex ID. So
+ * the same graph with the same seed gives the same set in every run, whatever the partitioning of
+ * the data, the number of shuffle partitions and adaptive query execution are.
  *
  * Edges whose "src" or "dst" is not in the vertices make the graph invalid, which is not checked
  * (see `GraphFrame`). Such edges are ignored.
@@ -62,9 +65,9 @@ import org.apache.spark.storage.StorageLevel
  * and the remaining vertices, and the result reads the state of all the rounds. So a run needs a
  * working directory: see `setWorkDir`. The rounds do not use "spark.graph.checkpointMode" and
  * "spark.graph.checkpointInterval": the Parquet files cut the lineage in every round. Each round
- * runs three Spark jobs: one that writes its state, one that writes the remaining vertices, and
- * one that checks whether any vertex remains. The files of the states take the space of the
- * remaining vertices of every round, with an ID and two small values each.
+ * runs a few Spark jobs: it writes its state and the remaining vertices, and checks whether any
+ * vertex remains. The files of the states take the space of the remaining vertices of every
+ * round, with an ID and a flag each.
  *
  * The result is a checkpoint that the caller owns, as set with `setUseLocalCheckpoints` and
  * `setIntermediateStorageLevel`. There is no method to release it explicitly: drop the references
@@ -91,7 +94,7 @@ class MaximalIndependentSet private[graph] (private val graph: GraphFrame) {
   private var jobDescriptionPrefix: Option[String] = None
 
   /**
-   * Sets the seed of the pseudo-random nominations (default: 42). Another seed usually gives
+   * Sets the seed of the pseudo-random priorities (default: 42). Another seed usually gives
    * another set.
    *
    * @param value
@@ -107,7 +110,7 @@ class MaximalIndependentSet private[graph] (private val graph: GraphFrame) {
   }
 
   /**
-   * Gets the seed of the pseudo-random nominations.
+   * Gets the seed of the pseudo-random priorities.
    *
    * @return
    *   the seed set with `setSeed`, or 42 if it is not set
@@ -119,8 +122,9 @@ class MaximalIndependentSet private[graph] (private val graph: GraphFrame) {
   /**
    * Sets the working directory for the Parquet files of the algorithm. When it is not set,
    * "spark.graph.workDir" is used and, if that is not set either, the checkpoint directory of the
-   * `SparkContext`. Each run uses its own subdirectory and deletes it before it returns. Reliable
-   * checkpoints are not affected: they always use the checkpoint directory of the `SparkContext`.
+   * `SparkContext`. Each run uses its own subdirectories and deletes them before it returns.
+   * Reliable checkpoints are not affected: they always use the checkpoint directory of the
+   * `SparkContext`.
    *
    * @param value
    *   a directory path, for example on a distributed file system, not empty
@@ -306,11 +310,15 @@ class MaximalIndependentSet private[graph] (private val graph: GraphFrame) {
     val numPartitions = spark.sessionState.conf.numShufflePartitions
 
     GraphUtils.setJobDescription(spark, prefix, "preparing graph")
-    // Without duplicates, which would count a neighbor twice in the sum of probabilities. The
-    // repartition by SRC also clusters the rows for the distinct, so the edges are shuffled once.
+    // Both directions from one read of the edges, without duplicates, which every round would
+    // read again. The repartition by SRC also clusters the rows for the distinct, so the edges are
+    // shuffled once.
     val symmetric = graph.edges
-      .select(col(SRC), col(DST))
-      .union(graph.edges.select(col(DST).as(SRC), col(SRC).as(DST)))
+      .select(
+        inline(
+          array(
+            struct(col(SRC).as(SRC), col(DST).as(DST)),
+            struct(col(DST).as(SRC), col(SRC).as(DST)))))
       .filter(col(SRC) =!= col(DST))
       .repartition(numPartitions, col(SRC))
       .distinct()
@@ -320,7 +328,7 @@ class MaximalIndependentSet private[graph] (private val graph: GraphFrame) {
     // stored, so that they are computed once: Spark does not reuse a shuffle over the reads of
     // stored partitioned data.
     var remaining = remainingStorage.pushPartitioned(
-      graph.vertices.select(col(ID), lit(INITIAL_PROBABILITY).as(PROBABILITY)),
+      graph.vertices.select(col(ID)),
       "remaining-0",
       ID,
       numPartitions)
@@ -353,36 +361,27 @@ class MaximalIndependentSet private[graph] (private val graph: GraphFrame) {
    * @param edges
    *   the stored edges in both directions, partitioned by `SRC`
    * @param remaining
-   *   the `ID` and `PROBABILITY` columns of the remaining vertices, partitioned by `ID`
+   *   the `ID` column of the remaining vertices, partitioned by `ID`
    * @param roundSeed
-   *   the seed of the nominations of this round
+   *   the seed of the priorities of this round
    * @return
-   *   the `ID`, `MEMBER` and `PROBABILITY` columns: whether the vertex joins the set, and its
-   *   probability for the next round
+   *   the `ID` and `MEMBER` columns: whether the vertex joins the set
    */
   private def nextRound(edges: DataFrame, remaining: DataFrame, roundSeed: Long): DataFrame = {
-    // `remaining` is read twice, and the nomination is a function of the ID: both reads see the
-    // same nominations.
-    val nominated =
-      remaining.withColumn(NOMINATED, uniform(col(ID), roundSeed) < col(PROBABILITY))
-    // One pass over the edges gives both the sum of the probabilities of the remaining
-    // neighbors and whether one of them is nominated. A removed vertex is not in `remaining`,
-    // so it sends nothing.
+    // `remaining` is read twice, and the key is a function of the ID: both reads see the same
+    // keys.
+    val keyed = remaining.select(col(ID), key(col(ID), roundSeed).as(KEY))
+    // The lowest key of the remaining neighbors. A removed vertex is not in `remaining`, so it
+    // sends nothing.
     val received = edges
-      .join(nominated, col(SRC) === col(ID))
+      .join(keyed, col(SRC) === col(ID))
       .groupBy(col(DST))
-      .agg(sum(col(PROBABILITY)).as(DEGREE), bool_or(col(NOMINATED)).as(NOMINATED_NEIGHBOR))
-    // A vertex that receives nothing has no remaining neighbor and joins the set. As in the
-    // paper, the nomination uses the probability of this round, and the new probability is only
-    // read by the next round.
-    nominated
+      .agg(min(col(KEY)).as(NEIGHBOR_KEY))
+    // A vertex that receives nothing has no remaining neighbor and joins the set. The keys are
+    // distinct, so of two neighbors at most one has the lower key.
+    keyed
       .join(received, col(ID) === col(DST), "left_outer")
-      .select(
-        col(ID),
-        (col(DEGREE).isNull || (col(NOMINATED) && !col(NOMINATED_NEIGHBOR))).as(MEMBER),
-        when(col(DEGREE) >= 2.0, col(PROBABILITY) / 2.0)
-          .otherwise(least(col(PROBABILITY) * 2.0, lit(INITIAL_PROBABILITY)))
-          .as(PROBABILITY))
+      .select(col(ID), (col(NEIGHBOR_KEY).isNull || col(KEY) < col(NEIGHBOR_KEY)).as(MEMBER))
   }
 
   /**
@@ -393,7 +392,7 @@ class MaximalIndependentSet private[graph] (private val graph: GraphFrame) {
    * @param state
    *   the stored state of the round, partitioned by `ID`
    * @return
-   *   the lazy `ID` and `PROBABILITY` columns, partitioned by `ID`
+   *   the lazy `ID` column, partitioned by `ID`
    */
   private def remainingAfter(edges: DataFrame, state: DataFrame): DataFrame = {
     // Not deduplicated: the anti join ignores duplicates on its right side.
@@ -403,43 +402,43 @@ class MaximalIndependentSet private[graph] (private val graph: GraphFrame) {
     state
       .filter(!col(MEMBER))
       .join(neighbors, col(ID) === col(NEIGHBOR), "left_anti")
-      .select(col(ID), col(PROBABILITY))
+      .select(col(ID))
   }
 
   /**
-   * A pseudo-random value in [0, 1) for every value of `id`: the 53 high bits of a 64-bit hash of
-   * the ID and the seed, as in `java.util.SplittableRandom.nextDouble`.
+   * The priority of every vertex in a round, lower first: a struct of a 64-bit hash of the ID and
+   * the seed, and of the ID itself, compared field by field. Distinct vertices have distinct
+   * keys, also when their hashes are equal.
    *
    * Why a hash and not `rand`: the value of `rand(seed)` depends on the partition and on the
    * position of the row in it. After a shuffle, a recomputation (a retried task, an evicted
-   * block, a plan that reads the same data twice, AQE) can give a vertex another nomination
-   * within the same round, which breaks the algorithm, not only its statistics. A hash of the ID
-   * is the same wherever and however often it is computed.
+   * block, a plan that reads the same data twice, AQE) can give a vertex another priority within
+   * the same round, which breaks the algorithm, not only its statistics. A hash of the ID is the
+   * same wherever and however often it is computed.
    *
-   * Why the hash is not worse than `rand` for Ghaffari's algorithm:
+   * Why the hash is not worse than `rand` for this algorithm:
    *   - For a long ID, Spark computes `XXH64.hashLong(roundSeed, XXH64.hashLong(id, 42))`. Every
    *     step of `hashLong` is invertible modulo 2^64 (multiplication by odd constants, additions,
    *     rotations, xor-shifts), both in the input and in the seed, so for a fixed round seed the
    *     map from the ID to the hash is a permutation of the 64-bit values: two vertices never get
-   *     the same value in a round, and over all the 64-bit values the hash is exactly uniform.
-   *   - The probabilities are powers of two, so `uniform < 2^-k` holds exactly when the top k
-   *     bits of the hash are zero: there is no rounding bias for k up to 53. Below 2^-53 the
-   *     chance stays at 2^-53, the resolution of the doubles of `rand` as well.
-   *   - The analysis of the paper assumes independent nominations across vertices and rounds. No
-   *     deterministic generator gives this, `rand` included: it is a linear xorshift generator
+   *     the same hash in a round, and over all the 64-bit values the hash is exactly uniform.
+   *   - The analysis of the algorithm assumes independent priorities across vertices and rounds.
+   *     No deterministic generator gives this, `rand` included: it is a linear xorshift generator
    *     seeded per partition. For both, this is an empirical property. Checked for the hash on
-   *     2^24 sequential, negative, high-bits-only and string IDs (uniformity, the nomination
-   *     events for k up to 20, correlations of neighboring IDs and of the same ID in two rounds)
-   *     against the generator of `rand` and `java.util.SplittableRandom`: no test told them
-   *     apart. Simulations of this algorithm on chains, grids, random, power-law, complete and
-   *     star graphs, 300 seeds each, gave the same distributions of the number of rounds and of
-   *     the set size with the hash as with independent coins.
-   *   - The hash is not cryptographic: IDs chosen with the knowledge of the seed could correlate
-   *     the nominations and slow the algorithm down. The result stays a maximal independent set:
-   *     the correctness does not depend on the nominations, only the number of rounds does.
+   *     2^24 sequential, negative, high-bits-only and string IDs (uniformity, correlations of
+   *     neighboring IDs and of the same ID in two rounds) against the generator of `rand` and
+   *     `java.util.SplittableRandom`: no test told them apart. Simulations of this algorithm on
+   *     chains, grids, random, power-law, complete and star graphs, 300 seeds each, gave the same
+   *     distributions of the number of rounds and of the set size with the hash as with
+   *     independent priorities.
+   *   - The hash is not cryptographic: STRING IDs can be chosen whose hashes are equal, for one
+   *     seed or even for every seed. The ID in the key orders such vertices, so they can only
+   *     slow the algorithm down: the remaining vertex with the lowest key still joins the set in
+   *     every round. The result stays a maximal independent set: the correctness does not depend
+   *     on the priorities, only the number of rounds does.
    */
-  private def uniform(id: Column, roundSeed: Long): Column =
-    shiftrightunsigned(xxhash64(id, lit(roundSeed)), 11).cast("double") * DOUBLE_UNIT
+  private def key(id: Column, roundSeed: Long): Column =
+    struct(xxhash64(id, lit(roundSeed)).as(PRIORITY), id.as(ID))
 }
 
 private object MaximalIndependentSet {
@@ -450,19 +449,11 @@ private object MaximalIndependentSet {
 
   private val DEFAULT_JOB_DESCRIPTION_PREFIX: String = "MaximalIndependentSet"
 
-  // The probabilities are powers of two between 2^-1074 and 1/2, so they and the sums of a few
-  // of them are exact doubles: the sums do not depend on the order of the additions.
-  private val INITIAL_PROBABILITY: Double = 0.5
+  private val PRIORITY: String = "_priority"
 
-  private val DOUBLE_UNIT: Double = 1.0 / (1L << 53)
+  private val KEY: String = "_key"
 
-  private val PROBABILITY: String = "_probability"
-
-  private val NOMINATED: String = "_nominated"
-
-  private val DEGREE: String = "_degree"
-
-  private val NOMINATED_NEIGHBOR: String = "_nominated_neighbor"
+  private val NEIGHBOR_KEY: String = "_neighbor_key"
 
   private val MEMBER: String = "_member"
 

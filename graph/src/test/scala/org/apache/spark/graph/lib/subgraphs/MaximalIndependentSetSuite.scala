@@ -23,22 +23,38 @@ import scala.collection.mutable
 import scala.util.Random
 
 import org.apache.hadoop.fs.Path
+import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
+import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.{SparkContext, SparkException}
 import org.apache.spark.graph.{GraphFrame, GraphFrameTestBase}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
-import org.apache.spark.sql.execution.LogicalRDD
+import org.apache.spark.sql.catalyst.expressions.XXH64
+import org.apache.spark.sql.execution.{LogicalRDD, QueryExecution, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.command.DataWritingCommandExec
+import org.apache.spark.sql.execution.datasources.InsertIntoHadoopFsRelationCommand
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.functions.{col, lit, raise_error, when}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, LongType, StringType}
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.storage.StorageLevel
+import org.apache.spark.unsafe.types.UTF8String
 
-class MaximalIndependentSetSuite extends QueryTest with GraphFrameTestBase {
+class MaximalIndependentSetSuite
+    extends QueryTest
+    with GraphFrameTestBase
+    with AdaptiveSparkPlanHelper
+    with TimeLimits {
 
   import testImplicits._
+
+  // Interrupts a run that does not end, so that a regression fails instead of hanging.
+  implicit val defaultSignaler: Signaler = ThreadSignaler
 
   private def chain(n: Long): GraphFrame = GraphFrame(
     spark.range(n).toDF(ID),
@@ -265,10 +281,58 @@ class MaximalIndependentSetSuite extends QueryTest with GraphFrameTestBase {
     assert(members(shuffled.maximalIndependentSet.setSeed(7L)) === expected)
   }
 
+  test("the edge directions and duplicates do not change the set") {
+    val graph = randomGraph(500, 2000, 11L)
+    val expected = members(graph.maximalIndependentSet.setSeed(11L))
+    val reversed = graph.edges.select(col(DST).as(SRC), col(SRC).as(DST))
+    val noisy = GraphFrame(graph.vertices, graph.edges.union(reversed).union(reversed))
+    assert(members(noisy.maximalIndependentSet.setSeed(11L)) === expected)
+  }
+
   test("another seed gives another set") {
     val graph = randomGraph(500, 2000, 7L)
     val sets = Seq(1L, 2L, 3L).map(seed => members(graph.maximalIndependentSet.setSeed(seed)))
     assert(sets.distinct.length > 1)
+  }
+
+  // The hash of a STRING ID under the seed of xxhash64: equal hashes give equal priorities.
+  private def stringHash(id: String, seed: Long): Long = {
+    val bytes = UTF8String.fromString(id)
+    XXH64.hashUnsafeBytes(bytes.getBaseObject, bytes.getBaseOffset, bytes.numBytes, seed)
+  }
+
+  // Two linked vertices with equal priorities in every round never left the set before the IDs
+  // ordered equal hashes: neither had the lower priority, so the rounds did not end.
+  private def assertOneOfTwo(a: String, b: String): Unit = {
+    val graph = GraphFrame(Seq(a, b).toDF(ID), Seq((a, b)).toDF(SRC, DST))
+    Seq(42L, 1L, 7L).foreach { seed =>
+      failAfter(2.minutes) {
+        withMis(graph.maximalIndependentSet.setSeed(seed)) { mis =>
+          val ids = mis.as[String].collect().toSet
+          assert(ids === Set(a) || ids === Set(b), s"seed $seed: $ids")
+        }
+      }
+    }
+  }
+
+  test("STRING IDs whose hashes are equal for the seed of xxhash64") {
+    // Spark hashes the ID under the fixed seed 42 before the round seed, so these IDs have equal
+    // priorities in every round, whatever the seed of the algorithm is.
+    val (a, b) = ("vertex-a00000001", "v0000372oK4V;O]J")
+    assert(stringHash(a, 42L) === stringHash(b, 42L))
+    assertOneOfTwo(a, b)
+  }
+
+  test("STRING IDs whose hashes are equal for every seed") {
+    // Non-ASCII IDs of 16 UTF-8 bytes each, built so that the differences of their hashes cancel
+    // whatever the seed is. Written as character codes: the sources are ASCII only.
+    def chars(codes: Int*): String = codes.map(_.toChar).mkString
+    val a = chars('K', 0x418, 0x4e28, 0x443, 0x121, 0x117, 0x411, 0x3c8)
+    val b = chars('k', 0xd7, 'L', ']', '\\', '?', 'w', 0x121, 0x117, '!', 'F', 'B', 'r')
+    Seq(42L, 0L, 1L, 7L, -5L, Long.MaxValue).foreach { seed =>
+      assert(stringHash(a, seed) === stringHash(b, seed), s"seed $seed")
+    }
+    assertOneOfTwo(a, b)
   }
 
   test("the vertex and edge columns are not in the result") {
@@ -420,6 +484,51 @@ class MaximalIndependentSetSuite extends QueryTest with GraphFrameTestBase {
         }
       }
       assert(entries === entriesBefore)
+    }
+  }
+
+  // The physical plans of the Parquet writes that `body` runs, by the name of the checkpoint.
+  private def writes(body: => Unit): Map[String, SparkPlan] = {
+    val plans = mutable.Map.empty[String, SparkPlan]
+    // The checkpoint directories are "<number>-<name>".
+    val checkpoint = "\\d+-(.+)".r
+    val listener = new QueryExecutionListener {
+      override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit =
+        // The write is under an AdaptiveSparkPlanExec, which the AQE-aware `collect` enters.
+        collect(qe.executedPlan) {
+          case DataWritingCommandExec(c: InsertIntoHadoopFsRelationCommand, child) =>
+            (c.outputPath.getName, child)
+        }.foreach {
+          case (checkpoint(name), child) => plans.synchronized(plans(name) = child)
+          case _ =>
+        }
+      override def onFailure(funcName: String, qe: QueryExecution, error: Exception): Unit = ()
+    }
+    spark.listenerManager.register(listener)
+    try {
+      body
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+    } finally {
+      spark.listenerManager.unregister(listener)
+    }
+    plans.synchronized(plans.toMap)
+  }
+
+  test("a round shuffles only the messages and the neighbors of the new members") {
+    Seq(true, false).foreach { adaptive =>
+      // A broadcast would hide the shuffles of the joins.
+      withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+        val plans =
+          writes(withMis(chain(50L).maximalIndependentSet, adaptive = adaptive)(_ => ()))
+        assert(plans.keySet.contains("edges") && plans.keySet.contains("round-2"), plans.keySet)
+        // The edges and the remaining vertices are shuffled once when they are stored. A round
+        // shuffles the messages to aggregate them, and the remaining vertices after it shuffle
+        // the neighbors of the new members: the stored data is never shuffled again.
+        plans.foreach { case (name, plan) =>
+          val numExchanges = collect(plan) { case e: ShuffleExchangeExec => e }.length
+          assert(numExchanges === 1, s"$name, adaptive = $adaptive:\n$plan")
+        }
+      }
     }
   }
 
