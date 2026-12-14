@@ -440,6 +440,12 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    * an entry built under either value of the setting. Cache lookup compares the plans as they are,
    * so a scan that normalizes and a projection never share an entry.
    *
+   * Likewise, a file source relation reads its partition columns as NOT NULL or as nullable, see
+   * spark.sql.fileSource.read.partitionColumnsAsNullable. So when either plan reads a partition
+   * column as NOT NULL, the plans are compared again with the partition columns of each such
+   * relation read as nullable. Cache lookup keeps the two apart, as an entry that reads them as
+   * NOT NULL can hold a wrong value for a NULL one.
+   *
    * The checks returned for one `target` share the plans without their read modes: the target's
    * and each entry plan's are derived at most once, so one invalidation can apply several checks
    * to the same entries. The checks are not thread-safe.
@@ -462,10 +468,14 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
 
   /**
    * `plan` with each relation that records a CHAR/VARCHAR read mode replaced by the padding
-   * projection of that mode, or None if no relation of `plan` records a read mode.
+   * projection of that mode and the partition columns of each file source relation read as
+   * nullable, or None if no relation of `plan` records a read mode or reads a partition column as
+   * NOT NULL.
    */
   private def withoutReadModes(plan: LogicalPlan): Option[LogicalPlan] = {
     val hasReadMode = existsWithSubqueries(plan) {
+      case r @ LogicalRelationWithTable(fsRelation: HadoopFsRelation, _) =>
+        r.charVarcharReadMode.isDefined || fsRelation.partitionSchema.exists(!_.nullable)
       case r: LogicalRelation => r.charVarcharReadMode.isDefined
       case r: HiveTableRelation => r.charVarcharReadMode.isDefined
       case r: DataSourceV2Relation => r.charVarcharReadMode.isDefined
@@ -473,8 +483,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     }
     Option.when(hasReadMode) {
       plan.transformUpWithSubqueries {
-        case r: LogicalRelation if r.charVarcharReadMode.isDefined =>
-          ApplyCharTypePadding.withReadModeAsProjection(r)
+        case r: LogicalRelation =>
+          ApplyCharTypePadding.withReadModeAsProjection(r.withNullablePartitionColumns)
         case r: HiveTableRelation if r.charVarcharReadMode.isDefined =>
           ApplyCharTypePadding.withReadModeAsProjection(r)
         case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>

@@ -3302,28 +3302,57 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
 
   test("SPARK-62920: V1 read returns NULL for a NULL value of a NOT NULL partition column " +
       "when its partition columns are read as nullable") {
-    withTable("t") {
-      sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
-      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
-        sql("INSERT INTO t VALUES (0, NULL), (1, 1)")
-      }
-      withSQLConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key -> "true") {
-        Seq("true", "false").foreach { vectorized =>
-          withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized) {
-            checkAnswer(sql("SELECT i, p FROM t"), Seq(Row(0, null), Row(1, 1)))
+    Seq(("INT", "1", 1), ("STRING", "'x'", "x")).foreach { case (tpe, literal, value) =>
+      withTable("t") {
+        sql(s"CREATE TABLE t(i INT, p $tpe NOT NULL) USING parquet PARTITIONED BY (p)")
+        withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+          sql(s"INSERT INTO t VALUES (0, NULL), (1, $literal)")
+        }
+        withSQLConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key -> "true") {
+          Seq("true", "false").foreach { vectorized =>
+            withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized) {
+              checkAnswer(sql("SELECT i, p FROM t"), Seq(Row(0, null), Row(1, value)))
+            }
+          }
+          withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+            checkError(
+              exception = intercept[SparkRuntimeException] {
+                sql("INSERT INTO t VALUES (2, NULL)")
+              },
+              condition = "NOT_NULL_ASSERT_VIOLATION",
+              parameters = Map("walkedTypePath" -> "\np\n"))
           }
         }
-        withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
-          checkError(
-            exception = intercept[SparkRuntimeException] {
-              sql("INSERT INTO t VALUES (2, NULL)")
-            },
-            condition = "NOT_NULL_ASSERT_VIOLATION",
-            parameters = Map("walkedTypePath" -> "\np\n"))
+        withSQLConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key -> "false") {
+          assert(!spark.table("t").schema("p").nullable)
         }
       }
-      withSQLConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key -> "false") {
-        assert(!spark.table("t").schema("p").nullable)
+    }
+  }
+
+  test("SPARK-62920: DROP PARTITION and UNCACHE TABLE reach a table cached with its partition " +
+      "columns read with the other nullability") {
+    val key = SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key
+    Seq(("true", "false"), ("false", "true")).foreach { case (cacheConf, commandConf) =>
+      withTable("t") {
+        sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+        sql("INSERT INTO t VALUES (0, 1), (1, 2)")
+        withSQLConf(key -> cacheConf) {
+          sql("CACHE TABLE t")
+        }
+        withSQLConf(key -> commandConf) {
+          sql("ALTER TABLE t DROP PARTITION (p = 1)")
+        }
+        withSQLConf(key -> cacheConf) {
+          assert(spark.catalog.isCached("t"))
+          checkAnswer(spark.table("t"), Row(1, 2))
+        }
+        withSQLConf(key -> commandConf) {
+          sql("UNCACHE TABLE t")
+        }
+        withSQLConf(key -> cacheConf) {
+          assert(!spark.catalog.isCached("t"))
+        }
       }
     }
   }
