@@ -15,10 +15,13 @@
 # limitations under the License.
 #
 
+import itertools
 import os
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from lint.agent_docs import agent_docs_lint
 
 from sparktestsupport import SPARK_HOME, modules
 from sparktestsupport.shellutils import is_exe
@@ -231,3 +234,25 @@ class ModuleDefinitionsTests(unittest.TestCase):
 
     def test_sql_changes_do_not_select_rust_sdk_tests(self):
         self.assertNotIn(modules.rust_sdk, determine_modules_to_test([modules.sql]))
+
+    def test_lint_agent_docs_matches_linter_inputs(self):
+        dirs = ("", "python/pyspark/ml/connect/")
+        names = {
+            *agent_docs_lint.NAMES,
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "CLAUDE.md",
+            ".agents/x.md",
+            ".agents/x.txt",
+            ".agents/sub/x.md",
+            "x.agents/y.md",
+            "NOT_AGENTS.md",
+            "AGENTS.MD",
+        }
+        for directory, name in itertools.product(dirs, sorted(names)):
+            path = directory + name
+            with self.subTest(path=path):
+                is_instruction = os.path.basename(path) in agent_docs_lint.NAMES
+                is_input = is_instruction or agent_docs_lint.is_detail_file(path)
+                self.assertEqual(modules.lint_agent_docs.contains_file(path), is_input)
+                self.assertEqual(modules.is_ignored_file(path), is_input)
