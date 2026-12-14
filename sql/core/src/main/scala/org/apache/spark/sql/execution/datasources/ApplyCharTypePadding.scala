@@ -330,7 +330,7 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         norm.columns.map { column =>
           val attr = r.output(column.ordinal)
           attr -> CharVarcharUtils.addPaddingForScan(CharVarcharUtils.cleanAttrMetadata(attr),
-            column.rawType, norm.mode, r.readPolicy.firstClassTypes)
+            column.rawType, norm.mode, r.readPolicy.firstClassTypes, norm.trustNestedNotNull)
         }
       case Project(projectList, r @ ExtractV2Table(_: RowLevelOperationTable))
           if r.charVarcharReadMode.isEmpty =>
