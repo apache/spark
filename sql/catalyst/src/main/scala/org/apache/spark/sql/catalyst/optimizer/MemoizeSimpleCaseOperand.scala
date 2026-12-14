@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Expression, ExternalUserDefinedFunction, LambdaFunction, PythonUDF, With}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.CASE_WHEN
 import org.apache.spark.sql.internal.SQLConf
 
@@ -30,7 +31,9 @@ import org.apache.spark.sql.internal.SQLConf
  * WHEN 2 ... END` could return NULL. This puts the operand in a [[With]] around the CASE instead.
  *
  * It is the last batch that [[Optimizer]] defines, so the rules that simplify a CASE see it as it
- * was written, and it runs after [[RewriteWithExpression]]: the `With` is never hoisted into a
+ * was written, and it runs after [[RewriteWithExpression]], which leaves a `With` marked with
+ * [[READ_IN_PLACE]] where it is when a plan is optimized again, as `UnionLoopExec` does with the
+ * anchor and the recursive step of a recursive CTE. So the `With` is never hoisted into a
  * `Project`, and the operand is still read where the CASE reads it, at its first WHEN, only for the
  * rows an `AND` reaches, inside a `TryEval`, and per element in a lambda function. Subqueries are
  * left to `OptimizeSubqueries`, which runs the whole optimizer on them. A deterministic operand
@@ -46,6 +49,9 @@ import org.apache.spark.sql.internal.SQLConf
  * other's.
  */
 object MemoizeSimpleCaseOperand extends Rule[LogicalPlan] {
+  /** Marks each `With` this rule builds. */
+  val READ_IN_PLACE = TreeNodeTag[Unit]("read_in_place")
+
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (conf.getConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR)) {
       plan
@@ -110,9 +116,12 @@ object MemoizeSimpleCaseOperand extends Rule[LogicalPlan] {
           other != id && otherCopies.exists(_._2.contains(id))
         }
       }
-      With(first.map { case (_, sameOperand) => replace(sameOperand.head._1) }: _*) { refs =>
+      val defs = first.map { case (_, sameOperand) => replace(sameOperand.head._1) }
+      val w = With(defs: _*) { refs =>
         memoize(holding, refOf ++ first.map(_._1).zip(refs), caseWhen)
       }
+      w.setTagValue(READ_IN_PLACE, ())
+      w
     }
   }
 }

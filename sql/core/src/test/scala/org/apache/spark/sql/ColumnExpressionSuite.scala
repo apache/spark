@@ -1294,6 +1294,28 @@ class ColumnExpressionSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62715: simple CASE in a recursive CTE reads its operand only where the CASE is") {
+    withSQLConf(
+        SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      onEachEvalPath {
+        // `UnionLoopExec` optimizes the recursive step again, and the AND still keeps the rows with
+        // a % 3 = 0 from the division in the operand.
+        checkAnswer(
+          sql(
+            """WITH RECURSIVE r(a) AS (
+              |  SELECT id FROM range(0, 300, 1, 1)
+              |  UNION ALL
+              |  SELECT a + 1000 FROM r WHERE a < 1000 AND a % 3 <> 0 AND
+              |    CASE (CAST(rand(0) * 2 AS INT) + a) DIV (a % 3)
+              |      WHEN 0 THEN false WHEN 1 THEN true WHEN 2 THEN true END)
+              |SELECT count(*) FROM r
+              |""".stripMargin),
+          Row(302))
+      }
+    }
+  }
+
   test("in") {
     val df = Seq((1, "x"), (2, "y"), (3, "z")).toDF("a", "b")
     checkAnswer(df.filter($"a".isin(1, 2)),
