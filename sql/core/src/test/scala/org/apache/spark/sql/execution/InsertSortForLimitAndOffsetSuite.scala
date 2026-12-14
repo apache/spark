@@ -17,10 +17,16 @@
 
 package org.apache.spark.sql.execution
 
+import org.apache.spark.{SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.api.python.PythonEvalType
+import org.apache.spark.internal.config.SHUFFLE_MANAGER
+import org.apache.spark.shuffle.{BaseShuffleHandle, ShuffleHandle, ShuffleReader}
+import org.apache.spark.shuffle.ShuffleReadMetricsReporter
+import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.{DataFrame, Dataset, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils._
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.functions.{array, explode, explode_outer, posexplode, rand}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -29,6 +35,12 @@ import org.apache.spark.sql.types.{IntegerType, StructType}
 class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
   with AdaptiveSparkPlanHelper {
   import testImplicits._
+
+  // Local shuffle blocks are read in map order, which hides a LIMIT/OFFSET that relies on the
+  // arrival order of the blocks. Read them in reverse instead, so that such a query returns the
+  // wrong rows deterministically.
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set(SHUFFLE_MANAGER.key, classOf[ReverseMapOrderShuffleManager].getName)
 
   private def assertHasTopKSort(plan: SparkPlan): Unit = {
     assert(find(plan) {
@@ -214,6 +226,72 @@ class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
     }
   }
 
+  // Keeps a cached global sort in several partitions. Coalescing would read its small range
+  // shuffle into one partition, and the shuffle under the LIMIT/OFFSET would then have one block.
+  private def withCachedSortConfs(f: => Unit): Unit =
+    withSQLConf(SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false")(f)
+
+  private def assertReadsCacheInPartitions(df: DataFrame): Unit = {
+    val scans = collect(df.queryExecution.executedPlan) { case s: InMemoryTableScanExec => s }
+    assert(scans.nonEmpty && scans.forall(_.outputPartitioning.numPartitions > 1))
+  }
+
+  test("SPARK-62945: middle LIMIT/OFFSET over a cached global sort preserves data ordering") {
+    withCachedSortConfs {
+      val sorted = 1.to(10).map(v => v -> -v).toDF("c1", "c2").orderBy($"c1".desc)
+      Seq[(DataFrame => DataFrame, Seq[Row])](
+        (_.limit(3), Seq(Row(10, -10), Row(9, -9), Row(8, -8))),
+        (_.filter($"c1" % 2 === 0).limit(2), Seq(Row(10, -10), Row(8, -8))),
+        (_.offset(7), Seq(Row(3, -3), Row(2, -2), Row(1, -1))),
+        (_.limit(5).offset(2), Seq(Row(8, -8), Row(7, -7), Row(6, -6)))
+      ).foreach { case (query, expected) =>
+        // The query either reads a cache that is already built, or builds it.
+        Seq(true, false).foreach { materialized =>
+          val cached = sorted.cache()
+          try {
+            if (materialized) cached.count()
+            val df = query(cached)
+            // UNION ALL keeps duplicates and makes the LIMIT/OFFSET non-root.
+            checkAnswer(df.union(df), expected ++ expected)
+            assertReadsCacheInPartitions(df)
+            verifySortAdded(df)
+          } finally {
+            cached.unpersist(blocking = true)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62945: middle LIMIT/OFFSET over a cached ORDER BY query preserves data ordering") {
+    withCachedSortConfs {
+      withTempView("src", "sorted") {
+        1.to(10).map(v => v -> -v).toDF("c1", "c2").createOrReplaceTempView("src")
+        sql("CACHE TABLE sorted AS SELECT * FROM src ORDER BY c1 DESC")
+        val sortedQuery = "SELECT * FROM src ORDER BY c1 DESC"
+        val first3 = Seq(Row(10, -10), Row(9, -9), Row(8, -8))
+        val offset2 = Seq(Row(8, -8), Row(7, -7), Row(6, -6))
+        Seq(
+          "SELECT * FROM sorted LIMIT 3" -> first3,
+          "SELECT * FROM sorted LIMIT 3 OFFSET 2" -> offset2,
+          // These do not name the cache, but read it because they contain the cached query.
+          s"SELECT * FROM ($sortedQuery) LIMIT 3" -> first3,
+          s"SELECT * FROM ($sortedQuery) LIMIT 3 OFFSET 2" -> offset2
+        ).foreach { case (query, expected) =>
+          assertReadsCacheInPartitions(sql(query))
+          withTable("t") {
+            sql(s"CREATE TABLE t USING parquet AS $query")
+            checkAnswer(spark.table("t"), expected)
+            sql(s"INSERT INTO t $query")
+            checkAnswer(spark.table("t"), expected ++ expected)
+          }
+          checkAnswer(sql(s"($query) UNION ALL ($query)"), expected ++ expected)
+          verifySortAdded(sql(query))
+        }
+      }
+    }
+  }
+
   private def verifySortAdded(df: Dataset[_]): Unit = {
     // Do distinct to trigger a shuffle, so that the LIMIT/OFFSET below won't be planned as
     // `CollectLimitExec`
@@ -225,5 +303,36 @@ class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
     assert(hasLocalSort(physicalPlan))
     // Make sure the schema does not change.
     assert(physicalPlan.schema == shuffled.schema)
+  }
+}
+
+/**
+ * Reads the map outputs of a reduce partition in reverse map order. Only for shuffles without an
+ * aggregator or key ordering, which a reader must apply across all map outputs.
+ */
+private[spark] class ReverseMapOrderShuffleManager(conf: SparkConf)
+  extends SortShuffleManager(conf) {
+
+  override def getReader[K, C](
+      handle: ShuffleHandle,
+      startMapIndex: Int,
+      endMapIndex: Int,
+      startPartition: Int,
+      endPartition: Int,
+      context: TaskContext,
+      metrics: ShuffleReadMetricsReporter): ShuffleReader[K, C] = {
+    val dep = handle.asInstanceOf[BaseShuffleHandle[K, _, C]].dependency
+    if (dep.aggregator.isDefined || dep.keyOrdering.isDefined) {
+      super.getReader(
+        handle, startMapIndex, endMapIndex, startPartition, endPartition, context, metrics)
+    } else {
+      val mapIndices = SparkEnv.get.mapOutputTracker.getMapSizesByExecutorId(
+          handle.shuffleId, startMapIndex, endMapIndex, startPartition, endPartition)
+        .flatMap(_._2.map(_._3)).toSeq.distinct.sorted.reverse
+      val readers = mapIndices.map { i =>
+        super.getReader[K, C](handle, i, i + 1, startPartition, endPartition, context, metrics)
+      }
+      () => readers.iterator.flatMap(_.read())
+    }
   }
 }

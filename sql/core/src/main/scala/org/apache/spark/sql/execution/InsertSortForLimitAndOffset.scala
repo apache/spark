@@ -19,7 +19,8 @@ package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.catalyst.expressions.SortOrder
 import org.apache.spark.sql.catalyst.plans.logical.{Project, Sort}
-import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
+import org.apache.spark.sql.catalyst.plans.physical.{PartitioningCollection, RangePartitioning,
+  SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.python.{EvalPythonExec, EvalPythonUDTFExec}
@@ -72,6 +73,7 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
   private def extractOrderingAndPropagateOrderingColumns(
       plan: SparkPlan): Option[(Seq[SortOrder], SparkPlan)] = plan match {
     case p: SortExec if p.global => Some(p.sortOrder, p)
+    case p @ GloballySorted(ordering) => Some(ordering, p)
     case p: UnaryExecNode if
         p.isInstanceOf[LocalLimitExec] ||
           p.isInstanceOf[WholeStageCodegenExec] ||
@@ -160,5 +162,21 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
         case _ => None
       }
     case _ => None
+  }
+
+  /**
+   * Matches a plan that is globally sorted without a global [[SortExec]] in it, such as the scan
+   * of a cached global sort: it is range partitioned over several partitions by an ordering, and
+   * sorted within each partition by the same ordering. The ordering columns must be in its output
+   * and deterministic, as the sort after the shuffle evaluates them again.
+   */
+  private object GloballySorted {
+    def unapply(plan: SparkPlan): Option[Seq[SortOrder]] =
+      PartitioningCollection.flatten(plan.outputPartitioning).collectFirst {
+        case RangePartitioning(ordering, numPartitions) if numPartitions > 1 &&
+            ordering.forall(o => o.deterministic && o.references.subsetOf(plan.outputSet)) &&
+            SortOrder.orderingSatisfies(plan.outputOrdering, ordering) =>
+          ordering
+      }
   }
 }
