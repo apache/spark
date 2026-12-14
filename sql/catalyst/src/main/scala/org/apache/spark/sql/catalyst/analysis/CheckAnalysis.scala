@@ -1379,7 +1379,8 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
    * routine is registered. This covers routines whose signature is not checked when they are
    * created, such as UDFs that are not registered and UDAF classes registered with
    * `CREATE FUNCTION ... AS`. SQL functions are checked by `CREATE FUNCTION`. V2 catalog functions
-   * are covered only when they are bound as an [[ApplyFunctionExpression]]. A non-scalar Python
+   * are checked when they are bound, whichever way they are invoked; an
+   * [[ApplyFunctionExpression]] is checked here too. A non-scalar Python
    * UDF is skipped, as its data type is the schema of the rows it returns. As in
    * `checkAnalysis0`, sub-plans that are already analyzed are skipped, as they were checked when
    * they were analyzed.
