@@ -389,6 +389,15 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
       ctx)
   }
 
+  def invalidColumnsExpressionArgumentError(
+      argument: String,
+      ctx: ParserRuleContext): Throwable = {
+    new ParseException(
+      errorClass = "INVALID_COLUMNS_EXPRESSION.INVALID_ARGUMENT",
+      messageParameters = Map("argument" -> quoteByDefault(argument)),
+      ctx)
+  }
+
   def cannotParseValueTypeError(
       valueType: String,
       value: String,

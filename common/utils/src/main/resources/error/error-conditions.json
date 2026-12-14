@@ -4564,6 +4564,54 @@
     },
     "sqlState" : "42K04"
   },
+  "INVALID_COLUMNS_EXPRESSION" : {
+    "message" : [
+      "Invalid COLUMNS expression."
+    ],
+    "subClass" : {
+      "ALIAS" : {
+        "message" : [
+          "<expr> cannot have an alias, because COLUMNS expands it to one column per matching column."
+        ]
+      },
+      "DIFFERENT_COLUMNS" : {
+        "message" : [
+          "All COLUMNS expressions in <expr> must match the same columns."
+        ]
+      },
+      "GROUP_BY_ORDINAL" : {
+        "message" : [
+          "COLUMNS is not allowed in the select list when GROUP BY uses an ordinal position."
+        ]
+      },
+      "INVALID_ARGUMENT" : {
+        "message" : [
+          "The argument <argument> must be a star (*, t.* or * EXCEPT (...)), a constant STRING regular expression, or a lambda function with one parameter."
+        ]
+      },
+      "INVALID_LAMBDA_FUNCTION" : {
+        "message" : [
+          "The lambda function in <columns> must return BOOLEAN and depend only on its parameter, the column name. It cannot be non-deterministic, contain aggregate, window, generator or subquery expressions, or use an expression that Spark cannot evaluate while analyzing the query, such as a Python UDF or current_user()."
+        ]
+      },
+      "INVALID_REGEX" : {
+        "message" : [
+          "<pattern> is not a valid regular expression."
+        ]
+      },
+      "NO_MATCHING_COLUMNS" : {
+        "message" : [
+          "<columns> does not match any column."
+        ]
+      },
+      "UNSUPPORTED_CLAUSE" : {
+        "message" : [
+          "<columns> is only allowed in the select list and in the WHERE clause."
+        ]
+      }
+    },
+    "sqlState" : "42K0E"
+  },
   "INVALID_COLUMN_NAME_AS_PATH" : {
     "message" : [
       "The datasource <datasource> cannot save the column <columnName> because its name contains some characters that are not allowed in file paths. Please, use an alias to rename it."

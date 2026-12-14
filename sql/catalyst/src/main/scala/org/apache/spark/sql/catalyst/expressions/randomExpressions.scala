@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.ExpectsInputTypes.{toSQLExpr, toSQLId, toSQLValue}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, FalseLiteral}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.catalyst.trees.{BinaryLike, TernaryLike, UnaryLike}
+import org.apache.spark.sql.catalyst.trees.{BinaryLike, TernaryLike, TreeNodeTag, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXPRESSION_WITH_RANDOM_SEED, RUNTIME_REPLACEABLE, TreePattern}
 import org.apache.spark.sql.catalyst.util.UnsignedMath
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -84,6 +84,15 @@ trait ExpressionWithRandomSeed extends Expression {
 }
 
 private[catalyst] object ExpressionWithRandomSeed {
+  // Marks a seed that the analyzer chose, not the user.
+  val AUTO_SEED_TAG = TreeNodeTag[Unit]("autoSeed")
+
+  def withAutoSeed(e: ExpressionWithRandomSeed, seed: Long): Expression = {
+    val seeded = e.withNewSeed(seed)
+    seeded.setTagValue(AUTO_SEED_TAG, ())
+    seeded
+  }
+
   def expressionToSeed(e: Expression, source: String): Option[Long] = e match {
     case IntegerLiteral(seed) => Some(seed)
     case LongLiteral(seed) => Some(seed)

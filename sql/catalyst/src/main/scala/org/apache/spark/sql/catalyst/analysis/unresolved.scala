@@ -1048,6 +1048,52 @@ case class UnresolvedRegex(regexPattern: String, table: Option[String], caseSens
 }
 
 /**
+ * A `COLUMNS(...)` expression, for example in "SELECT max(COLUMNS('price_.*')) FROM ...".
+ * [[ResolveColumnsExpression]] replaces the select item or WHERE conjunct that contains it with
+ * one copy per matching input column.
+ *
+ * Exactly one of `star` and `selector` is set.
+ *
+ * @param star the star of `COLUMNS(*)`, `COLUMNS(t.*)` or `COLUMNS(* EXCEPT (...))`. It is not a
+ *             child, so the star expansion in other rules does not see it.
+ * @param selector a constant string regular expression, or a lambda function with one STRING
+ *                 parameter, the column name, that returns true for the columns to select.
+ */
+case class UnresolvedColumns(star: Option[Star], selector: Option[Expression])
+  extends Expression with Unevaluable {
+  assert(star.isDefined != selector.isDefined)
+
+  override def children: Seq[Expression] = selector.toSeq
+  override def dataType: DataType = throw new UnresolvedException("dataType")
+  override def nullable: Boolean = throw new UnresolvedException("nullable")
+  override lazy val resolved = false
+  final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_COLUMNS)
+
+  override def sql: String = {
+    val argument = (star, selector) match {
+      case (Some(UnresolvedStarExceptOrReplace(target, excepts, None, _)), _) =>
+        val prefix = target.map(_.map(quoteIfNeeded).mkString("", ".", ".")).getOrElse("")
+        s"$prefix* EXCEPT (${excepts.map(UnresolvedAttribute(_).sql).mkString(", ")})"
+      case (Some(s), _) => s.toString
+      case (_, Some(LambdaFunction(body, arguments, _))) =>
+        val bodySql = body.transform {
+          case v: NamedLambdaVariable => UnresolvedNamedLambdaVariable(Seq(v.name))
+        }.sql
+        s"${arguments.map(_.name).mkString(", ")} -> $bodySql"
+      case (_, Some(e)) => e.sql
+      case _ => throw SparkException.internalError("COLUMNS without an argument")
+    }
+    s"COLUMNS($argument)"
+  }
+
+  override def toString: String = sql
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[Expression]): UnresolvedColumns =
+    copy(selector = newChildren.headOption)
+}
+
+/**
  * Used to assign new names to Generator's output, such as hive udtf.
  * For example the SQL expression "stack(2, key, value, key, value) as (a, b)" could be represented
  * as follows:

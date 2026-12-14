@@ -225,3 +225,4 @@ SELECT [ hints , ... ] [ ALL | DISTINCT ] { [ [ named_expression | regex_column_
 * [TRANSFORM Clause](sql-ref-syntax-qry-select-transform.html)
 * [LATERAL Subquery](sql-ref-syntax-qry-select-lateral-subquery.html)
 * [star (*) Clause](sql-ref-syntax-qry-star.html)
+* [COLUMNS Expression](sql-ref-syntax-qry-columns.html)

@@ -97,3 +97,4 @@ SELECT c1.* FROM VALUES(named_struct('x', 1, 'y', 2)) AS TA(c1);
 
 * [SELECT Main](sql-ref-syntax-qry-select.html)
 * [WHERE Clause](sql-ref-syntax-qry-select-where.html)
+* [COLUMNS Expression](sql-ref-syntax-qry-columns.html)

@@ -4566,6 +4566,8 @@ class AstBuilder extends DataTypeAstBuilder
       ctx.nullsOption == null &&
       ctx.windowSpec == null) {
       new ExpressionWithUnresolvedIdentifier(arguments.head, UnresolvedAttribute(_))
+    } else if (isColumnsExpression(ctx, arguments)) {
+      buildColumnsExpression(ctx.argument.get(0), arguments.head)
     } else {
       // It's a function call
       val funcCtx = ctx.functionName
@@ -4592,6 +4594,44 @@ class AstBuilder extends DataTypeAstBuilder
           WindowExpression(func, visitWindowDef(spec))
         case _ => func
       }
+    }
+  }
+
+  /**
+   * Returns true if the call is a COLUMNS expression: the unquoted, unqualified name COLUMNS with
+   * one positional argument and no other clause. A quoted or qualified name calls a function, and
+   * so does COLUMNS when [[SQLConf.COLUMNS_EXPRESSION_ENABLED]] is false.
+   */
+  private def isColumnsExpression(
+      ctx: FunctionCallContext,
+      arguments: Seq[Expression]): Boolean = {
+    val name = ctx.functionName.qualifiedName
+    name != null && name.identifier.size == 1 &&
+      name.identifier.get(0).getStart.getType == SqlBaseParser.COLUMNS &&
+      arguments.size == 1 && !arguments.head.isInstanceOf[NamedArgumentExpression] &&
+      ctx.setQuantifier == null && ctx.sortItem.isEmpty && ctx.where == null &&
+      ctx.nullsOption == null && ctx.windowSpec == null &&
+      conf.getConf(SQLConf.COLUMNS_EXPRESSION_ENABLED)
+  }
+
+  /**
+   * Create an [[UnresolvedColumns]] from the argument of COLUMNS(...).
+   */
+  private def buildColumnsExpression(
+      ctx: FunctionArgumentContext,
+      argument: Expression): UnresolvedColumns = {
+    if (argument.exists(_.isInstanceOf[UnresolvedColumns])) {
+      throw QueryParsingErrors.invalidColumnsExpressionArgumentError(source(ctx), ctx)
+    }
+    argument match {
+      case star: Star => UnresolvedColumns(Some(star), None)
+      case LambdaFunction(body, Seq(UnresolvedNamedLambdaVariable(Seq(name))), _) =>
+        // The parameter is the column name.
+        val parameter = NamedLambdaVariable(name, StringType, nullable = false)
+        UnresolvedColumns(None, Some(LambdaFunction(body, Seq(parameter))))
+      case _: LambdaFunction =>
+        throw QueryParsingErrors.invalidColumnsExpressionArgumentError(source(ctx), ctx)
+      case regex => UnresolvedColumns(None, Some(regex))
     }
   }
 
