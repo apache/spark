@@ -1708,6 +1708,11 @@ functionArgument
     | namedArgumentExpression
     ;
 
+// Kept out of `primaryExpression` so its generated method stays under the JIT size limit.
+functionArgumentOrder
+    : ORDER BY sortItem (COMMA sortItem)*
+    ;
+
 expressionSeq
     : expression (COMMA expression)*
     ;
@@ -1801,7 +1806,7 @@ primaryExpression
     | LEFT_PAREN namedExpression (COMMA namedExpression)+ RIGHT_PAREN                          #rowConstructor
     | LEFT_PAREN query RIGHT_PAREN                                                             #subqueryExpression
     | functionName LEFT_PAREN (setQuantifier? argument+=functionArgument
-       (COMMA argument+=functionArgument)*)? RIGHT_PAREN
+       (COMMA argument+=functionArgument)* functionArgumentOrder?)? RIGHT_PAREN
        (WITHIN GROUP LEFT_PAREN ORDER BY sortItem (COMMA sortItem)* RIGHT_PAREN)?
        (FILTER LEFT_PAREN WHERE where=booleanExpression RIGHT_PAREN)?
        (nullsOption=(IGNORE | RESPECT) NULLS)? ( OVER windowSpec)?                             #functionCall

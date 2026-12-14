@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   AliasHelper,
+  And,
   Attribute,
   AttributeSet,
   Cast,
@@ -30,19 +31,26 @@ import org.apache.spark.sql.catalyst.expressions.{
   ExtractValue,
   If,
   Literal,
-  NamedExpression
+  NamedExpression,
+  UserDefinedExpression
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AggregateFunction,
+  AnyValue,
   ApproximatePercentile,
+  CollectList,
+  CollectSet,
   First,
   Last,
-  PivotFirst
+  ListAgg,
+  PivotFirst,
+  V2Aggregator
 }
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StringType
 
 /**
@@ -88,6 +96,8 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
    *        - Wrap aggregate children with `If(pivotColumn == pivotValue, expr, null)` expressions.
    *        - Handle special cases for [[First]], [[Last]], and [[ApproximatePercentile]] which
    *          have specific semantics around null handling.
+   *        - Use a FILTER instead of the If for some aggregates, such as listagg, see
+   *          [[isRestrictedByFilter]].
    */
   def apply(
       child: LogicalPlan,
@@ -156,6 +166,22 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
         aggregates.map { aggregate =>
           val filteredAggregate = aggregate
             .transformDown {
+              // TODO: Evaluate these FILTERs with one generated projection per task instead of one
+              // predicate per pivot value, and let any_value stop testing them once it has a value.
+              case aggregateExpression: AggregateExpression
+                  if isRestrictedByFilter(aggregateExpression.aggregateFunction) =>
+                val condition = pivotValueCondition(pivotColumn, value)
+                aggregateExpression.copy(
+                  // One copy per pivot value: a declarative aggregate's buffer is tied to its
+                  // instance.
+                  aggregateFunction =
+                    aggregateExpression.aggregateFunction.clone().asInstanceOf[AggregateFunction],
+                  filter = Some(aggregateExpression.filter.map(And(_, condition))
+                    .getOrElse(condition)))
+              // Already restricted by the FILTER added above.
+              case aggregateFunction: AggregateFunction
+                  if isRestrictedByFilter(aggregateFunction) =>
+                aggregateFunction
               case First(expression, _) =>
                 First(createIfExpression(expression, pivotColumn, value), true)
               case Last(expression, _) =>
@@ -209,17 +235,45 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
     }
   }
 
+  /**
+   * Returns true if `aggregateFunction` is restricted to a pivot value by a FILTER instead of by
+   * wrapping its children in If. The If breaks constant arguments and ORDER BY keys, as in
+   * listagg, an ordered collect_list or histogram_numeric(v, 2). It also passes a NULL for each
+   * row of another pivot value to aggregates that keep NULLs, such as collect_list with RESPECT
+   * NULLS, any_value, and user-defined and V2 aggregates; the legacy setting keeps the If for
+   * those.
+   */
+  private def isRestrictedByFilter(aggregateFunction: AggregateFunction): Boolean = {
+    def restrictsNulls: Boolean =
+      !conf.getConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES)
+    def hasConstantBesideInput: Boolean =
+      aggregateFunction.children.exists(_.foldable) &&
+        aggregateFunction.children.exists(!_.foldable)
+    aggregateFunction match {
+      case _: ListAgg => true
+      case collectList: CollectList =>
+        collectList.orderingFilled || (!collectList.ignoreNulls && restrictsNulls)
+      case collectSet: CollectSet => !collectSet.ignoreNulls && restrictsNulls
+      case anyValue: AnyValue => !anyValue.ignoreNulls && restrictsNulls
+      case _: First | _: Last | _: ApproximatePercentile => false
+      // The legacy setting restores the If for these, whatever their arguments.
+      case _: UserDefinedExpression | _: V2Aggregator[_, _] => restrictsNulls
+      case _ => hasConstantBesideInput
+    }
+  }
+
+  /** Returns the condition that the pivot column has the pivot value `value`. */
+  private def pivotValueCondition(pivotColumn: Expression, value: Expression): Expression = {
+    EqualNullSafe(
+      pivotColumn,
+      Cast(value, pivotColumn.dataType, Some(conf.sessionLocalTimeZone))
+    )
+  }
+
   private def createIfExpression(
       expression: Expression,
       pivotColumn: Expression,
       value: Expression) = {
-    If(
-      EqualNullSafe(
-        pivotColumn,
-        Cast(value, pivotColumn.dataType, Some(conf.sessionLocalTimeZone))
-      ),
-      expression,
-      Literal(null)
-    )
+    If(pivotValueCondition(pivotColumn, value), expression, Literal(null))
   }
 }
