@@ -42,6 +42,9 @@ trait EvalPythonUDTFExec extends UnaryExecNode {
 
   def resultAttrs: Seq[Attribute]
 
+  /** Returns a copy that passes through `requiredChildOutput` of the child. */
+  def withRequiredChildOutput(requiredChildOutput: Seq[Attribute]): EvalPythonUDTFExec
+
   override def output: Seq[Attribute] = requiredChildOutput ++ resultAttrs
 
   override def producedAttributes: AttributeSet = AttributeSet(resultAttrs)
@@ -108,7 +111,9 @@ trait EvalPythonUDTFExec extends UnaryExecNode {
       val outputRowIterator = evaluate(argMetas, projectedRowIter, schema, context)
 
       val pruneChildForResult: InternalRow => InternalRow =
-        if (child.outputSet == AttributeSet(requiredChildOutput)) {
+        // Compare exprIds by position: a reordered pass-through list must be projected, while
+        // differences in nullability or qualifier do not change the row layout.
+        if (child.output.map(_.exprId) == requiredChildOutput.map(_.exprId)) {
           identity
         } else {
           UnsafeProjection.create(requiredChildOutput, child.output)
