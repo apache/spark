@@ -507,7 +507,8 @@ case class StructType(fields: Array[StructField]) extends DataType with Seq[Stru
   @transient private[sql] lazy val hasRuntimeMetadata: Boolean =
     fields.exists(f => f.metadata.runtimeMap != null || StructType.hasRuntimeMetadata(f.dataType))
 
-  // Unlike declarations can meet before either input carries a runtime comparison policy.
+  // Checks declarations, not policies: two differently declared fields must be merged even
+  // when neither carries a runtime policy yet.
   @transient private[sql] lazy val hasCharVarcharMetadata: Boolean = fields.exists { f =>
     f.metadata.contains(StructType.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) ||
     StructType.hasCharVarcharMetadata(f.dataType)

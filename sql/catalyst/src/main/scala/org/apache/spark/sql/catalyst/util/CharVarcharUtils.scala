@@ -100,20 +100,19 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }
 
     // A Dataset Column can retain a union child's ExprId but not its current read policy.
-    // Keep the reference's name, qualifier, nullability and all unrelated metadata.
+    // Refresh only that policy: the reference keeps its declared type, as it does without the
+    // policy, even when the union declares a wider VARCHAR.
     def bind(ref: AttributeReference, input: Attribute): AttributeReference = {
       if (ref eq input) return ref
       def fromInput(md: Metadata, actual: Metadata): Metadata = {
         if (md eq actual) return md
         val key = CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
-        val policy = get(actual)
-        if (get(md) == policy && (policy.isEmpty || md.getString(key) == actual.getString(key))) {
-          return md
+        if (!md.contains(key)) return md
+        val policy = get(actual).map { p =>
+          if (md.getString(key) == actual.getString(key)) p else NoCommonDeclaration
         }
-        if (!actual.contains(key)) return md.withKeyRemoved(key)
-        val builder = new MetadataBuilder().withMetadata(md).putString(key, actual.getString(key))
-        policy.foreach(builder.putRuntimeValue(key, _))
-        builder.build()
+        if (get(md) == policy) md
+        else policy.fold(unmark(md))(mark(md, _))
       }
       val md = fromInput(ref.metadata, input.metadata)
       val old = ref.dataType

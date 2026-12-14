@@ -574,7 +574,9 @@ object Union {
           builder.putString(key, attr.metadata.getString(key))
         }
       }
-      Some(builder.build())
+      // The cast keeps the values, so it also keeps their streaming read policy.
+      val md = builder.build()
+      Some(StreamingCharPadding.get(attr.metadata).fold(md)(StreamingCharPadding.mark(md, _)))
     } else {
       None
     }

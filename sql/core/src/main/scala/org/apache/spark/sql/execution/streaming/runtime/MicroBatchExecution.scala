@@ -380,7 +380,8 @@ class MicroBatchExecution(
                   case _ => None
                 },
                 sourceIdentifyingName,
-                s.charVarcharReadMode
+                s.charVarcharReadMode,
+                s.charVarcharTrustNestedNotNull
               )
             streamingScan.toRelation(s.withAnalyzedOutput(relation), output)
           })

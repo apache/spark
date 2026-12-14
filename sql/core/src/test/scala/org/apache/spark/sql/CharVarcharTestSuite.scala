@@ -1891,6 +1891,24 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62533: a Dataset column of a widened UNION keeps its own declared VARCHAR type") {
+    val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+    def df(length: Int, value: String): DataFrame = spark.createDataFrame(
+      java.util.Arrays.asList(Row(value)),
+      new StructType().add("v", StringType, nullable = true,
+        new MetadataBuilder().putString(key, s"varchar($length)").build()))
+    val a = df(5, "x")
+    val u = a.union(df(10, "y"))
+    assert(u.schema("v").metadata.getString(key) === "varchar(10)")
+    for (inScan <- Seq(false, true)) {
+      withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString) {
+        val selected = u.select(a("v"))
+        assert(selected.schema("v").metadata.getString(key) === "varchar(5)", inScan)
+        checkAnswer(selected, Seq(Row("x"), Row("y")))
+      }
+    }
+  }
+
   private def assertParseExceedLimit(query: String, expectedLimit: String = "5"): Unit = {
     assertParseExceedLimitError(sql(query).collect(), expectedLimit)
   }

@@ -713,7 +713,8 @@ case class StreamingDataSourceV2Relation(
     metadataPath: String,
     realTimeModeDuration: Option[Long] = None,
     sourceIdentifyingName: StreamingSourceIdentifyingName = Unassigned,
-    charVarcharReadMode: Option[CharVarcharReadMode] = None)
+    charVarcharReadMode: Option[CharVarcharReadMode] = None,
+    charVarcharTrustNestedNotNull: Boolean = true)
   extends DataSourceV2RelationBase(table, output, catalog, identifier, options) {
 
   override def isStreaming: Boolean = true
@@ -752,7 +753,7 @@ case class StreamingDataSourceV2ScanRelation(
   val (catalog, identifier) = (relation.catalog, relation.identifier)
 
   private lazy val readNormalization = CharVarcharReadNormalization.ofRelation(
-    relation.charVarcharReadMode, output)
+    relation.charVarcharReadMode, output, relation.charVarcharTrustNestedNotNull)
 
   override def failableOutputAttributes: AttributeSet =
     AttributeSet(readNormalization.toSeq.flatMap(_.failableColumns).map(c => output(c.ordinal)))

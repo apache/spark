@@ -355,7 +355,8 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         // use fewer columns. Bind the descriptor to the reader's order, with this occurrence's
         // attributes (newInstance can renew their ids independently of r.relation).
         val read = AttributeSet((p ++ f).flatMap(_.references))
-        CharVarcharReadNormalization.fromScanOutput(mode, output, r.output, read.contains)
+        CharVarcharReadNormalization.fromScanOutput(mode, output, r.output, read.contains,
+          r.relation.charVarcharTrustNestedNotNull)
       }
       // Do not drop rows in a streaming reader: progress and offsets count input rows before
       // the filter. If a check can fail and a filter or expression may skip its input, evaluate
@@ -1247,7 +1248,7 @@ private[sql] object DataSourceV2Strategy extends Logging {
     def normalize(e: Expression): Expression = rawType(e) match {
       case Some(dt) =>
         CharVarcharUtils.addPaddingForScan(e, dt, norm.mode,
-          firstClassTypes = CharVarcharUtils.hasCharVarchar(e.dataType))
+          CharVarcharUtils.hasCharVarchar(e.dataType), norm.trustNestedNotNull)
       case None => e.mapChildren(normalize)
     }
     normalize

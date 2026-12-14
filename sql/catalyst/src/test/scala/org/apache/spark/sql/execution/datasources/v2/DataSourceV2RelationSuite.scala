@@ -1276,6 +1276,69 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-62533: a streaming relation keeps the nested NOT NULL handling of its analysis") {
+    val table = new FakeTableWithSchema() with SupportsMetadataColumns {
+      override def metadataColumns(): Array[MetadataColumn] = Array(new MetadataColumn {
+        override def name(): String = "tag"
+        override def dataType(): DataType = CharType(3)
+      })
+    }
+    for (legacy <- Seq(false, true)) {
+      val relation = withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key -> legacy.toString) {
+        StreamingRelationV2.create(None, table.name(), table, CaseInsensitiveStringMap.empty(),
+          None, None, None)
+      }
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key -> (!legacy).toString) {
+        val read = relation.withMetadataColumns()
+        assert(read.charVarcharReadMode.isDefined)
+        assert(read.charVarcharTrustNestedNotNull == !legacy)
+      }
+    }
+  }
+
+  test("SPARK-62533: a union keeps the CHAR read policy when it widens a declared VARCHAR") {
+    val padding = CharVarcharUtils.StreamingCharPadding
+    def attr(length: Option[Int], policy: padding.Value): Attribute = {
+      val dt = StructType(Seq(StructField("c", StringType), StructField("v", StringType)))
+      val metadata = length.fold(Metadata.empty) { n =>
+        padding.mark(new MetadataBuilder().putString(
+          CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY,
+          s"struct<c:char(3),v:varchar($n)>").build(), policy)
+      }
+      AttributeReference("s", dt, nullable = true, metadata)()
+    }
+    def merge(children: Attribute*): Attribute =
+      Union.mergeChildOutputs(children.map(Seq(_))).head
+    def declared(a: Attribute): Option[String] = CharVarcharUtils.getRawTypeString(a.metadata)
+    val Seq(raw3, raw10) = Seq(3, 10).map(n => attr(Some(n), padding.Raw))
+    val padded3 = attr(Some(3), padding.Padded)
+    val string = attr(None, padding.Raw)
+
+    // The same declaration keeps a policy for the values of both children.
+    assert(padding.get(merge(raw3, padded3).metadata).contains(padding.Mixed))
+    // Different declarations have no common policy, also after widening or restoring the type.
+    for (widened <- Seq(merge(raw3, raw10), merge(merge(raw3, raw10), raw10))) {
+      assert(declared(widened).contains("struct<c:char(3),v:varchar(10)>"))
+      assert(padding.get(widened.metadata).contains(padding.NoCommonDeclaration))
+    }
+    val restored = merge(merge(raw3, string), raw10)
+    assert(declared(restored).contains("struct<c:char(3),v:varchar(3)>"))
+    assert(padding.get(restored.metadata).contains(padding.NoCommonDeclaration))
+    val removed = merge(string, raw3)
+    assert(declared(removed).isEmpty && padding.get(removed.metadata).isEmpty)
+
+    // A union cast that only changes nullability keeps the values and their policy.
+    val notNull = StructType(Seq(StructField("x", StringType, nullable = false)))
+    val childMetadata = padding.mark(new MetadataBuilder()
+      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "struct<x:char(3)>")
+      .build(), padding.Raw)
+    val child = AttributeReference("s", notNull, nullable = true, childMetadata)()
+    val castMetadata = Union.coercionCastMetadata(child, notNull.asNullable)
+    assert(castMetadata.flatMap(padding.get).contains(padding.Raw))
+  }
+
   test("SPARK-62533: a union merges nested CHAR policies, not other metadata") {
     val padding = CharVarcharUtils.StreamingCharPadding
     val dt = CharType(3, "UTF8_LCASE")
