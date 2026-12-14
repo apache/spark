@@ -554,8 +554,8 @@ case class CreateNamedStruct(children: Seq[Expression]) extends Expression with 
          |}
        """.stripMargin
     }
-    val valuesCode = ctx.splitExpressionsWithCurrentInputs(
-      expressions = valCodes,
+    val valuesCode = ctx.splitExpressionsWithSources(
+      pieces = valCodes.zip(valExprs.map(Seq(_))),
       funcName = "createNamedStruct",
       extraArguments = "Object[]" -> values :: Nil)
 

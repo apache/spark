@@ -143,8 +143,10 @@ case class Coalesce(children: Seq[Expression])
        """.stripMargin
     }
 
-    val codes = ctx.splitExpressionsWithCurrentInputs(
-      expressions = evals,
+    // Under whole stage codegen each split method takes the inputs its own children read; a block
+    // left in place works between the calls, as every block sets the same result and `continue`s.
+    val codes = ctx.splitExpressionsWithSources(
+      pieces = evals.zip(children.map(Seq(_))),
       funcName = "coalesce",
       returnType = resultType,
       makeSplitFunction = func =>
@@ -793,8 +795,8 @@ case class AtLeastNNonNulls(n: Int, children: Seq[Expression]) extends Predicate
       }
     }
 
-    val codes = ctx.splitExpressionsWithCurrentInputs(
-      expressions = evals,
+    val codes = ctx.splitExpressionsWithSources(
+      pieces = evals.zip(children.map(Seq(_))),
       funcName = "atLeastNNonNulls",
       extraArguments = (CodeGenerator.JAVA_INT, nonnull) :: Nil,
       returnType = CodeGenerator.JAVA_INT,
