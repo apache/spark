@@ -24,7 +24,7 @@ import java.util.Locale
 import org.apache.hadoop.fs.Path
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.{QueryTest, _}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Hex
@@ -896,6 +896,29 @@ class InsertSuite extends QueryTest with TestHiveSingleton with BeforeAndAfter
         parameters = Map(
           "details" -> "The spec ([d=Some()]) contains an empty partition column value")
       )
+    }
+  }
+
+  test("SPARK-62801: INSERT and saveAsTable append into a converted Hive table reject an " +
+      "empty partition value for a NOT NULL partition column") {
+    withSQLConf(
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> SQLConf.StoreAssignmentPolicy.ANSI.toString,
+      HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true",
+      HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "true",
+      "hive.exec.dynamic.partition.mode" -> "nonstrict") {
+      withTable("t") {
+        sql("CREATE TABLE t(i INT, p STRING NOT NULL) STORED AS PARQUET PARTITIONED BY (p)")
+        val df = Seq((1, "")).toDF("i", "p")
+        Seq(
+          () => sql("INSERT INTO t SELECT 1, ''"),
+          () => df.write.mode(SaveMode.Append).format("hive").partitionBy("p").saveAsTable("t")
+        ).foreach { write =>
+          checkError(
+            exception = intercept[SparkRuntimeException](write()),
+            condition = "INVALID_NOT_NULL_PARTITION_VALUE",
+            parameters = Map("columnName" -> "`p`"))
+        }
+      }
     }
   }
 
