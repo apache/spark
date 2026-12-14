@@ -107,7 +107,8 @@ class ContinuousExecution(
             _.toContinuousStream(metadataPath))
           val relation = StreamingDataSourceV2Relation(
               table, output, catalog, identifier, options, metadataPath,
-              charVarcharReadMode = s.charVarcharReadMode)
+              charVarcharReadMode = s.charVarcharReadMode,
+              charVarcharTrustNestedNotNull = s.charVarcharTrustNestedNotNull)
           streamingScan.toRelation(s.withAnalyzedOutput(relation), output)
         })
     }

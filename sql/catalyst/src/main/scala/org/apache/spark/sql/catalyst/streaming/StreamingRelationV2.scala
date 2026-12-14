@@ -56,6 +56,9 @@ case class StreamingRelationV2(
 
   def charVarcharReadMode: Option[CharVarcharReadMode] = readNormalization.map(_.mode)
 
+  // Captured with the read mode, whose padding it configures.
+  def charVarcharTrustNestedNotNull: Boolean = readNormalization.forall(_.trustNestedNotNull)
+
   // A V1 fallback with no V2 policy reads the V1 batch as-is, so it must keep its policy in
   // the key. Without fallback only the effective normalization determines the results.
   override def doCanonicalize(): StreamingRelationV2 =
@@ -80,7 +83,7 @@ case class StreamingRelationV2(
       val newOutput = output ++ newMetadata
       preserveAnalysis(copy(output = newOutput,
         readNormalization = CharVarcharReadNormalization.ofRelation(
-          readPolicy.flatMap(_.mode), newOutput)))
+          readPolicy.flatMap(_.mode), newOutput, readPolicy.forall(_.trustNestedNotNull))))
     } else {
       this
     }
@@ -149,7 +152,7 @@ object StreamingRelationV2 {
       CharVarcharReadPolicy.fromConf(conf))
     val analyzedOutput = readOutput(output, policy)
     val normalization = CharVarcharReadNormalization.ofRelation(policy.flatMap(_.mode),
-      analyzedOutput)
+      analyzedOutput, policy.forall(_.trustNestedNotNull))
     val retainedPolicy = policy.filter(_ =>
       v1Relation.nonEmpty || table.isInstanceOf[SupportsMetadataColumns])
     new StreamingRelationV2(source, sourceName, table, extraOptions, analyzedOutput,
