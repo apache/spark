@@ -24,7 +24,7 @@ import scala.collection.mutable
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAME, COLUMN_NAMES, EXPR, GROUP_BY_EXPRS, JOIN_CONDITION, JOIN_TYPE, POST_SCAN_FILTERS, PUSHED_FILTERS, RELATION_NAME, RELATION_OUTPUT}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, Expression, ExpressionSet, ExprId, ExprUtils, GetArrayStructFields, GetStructField, InferredFilter, IntegerLiteral, IsNotNull, IsNull, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, Expression, ExpressionSet, ExprId, ExprUtils, GetArrayStructFields, GetStructField, IntegerLiteral, IsNotNull, IsNull, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{CollapseGroupedSumOfCount, CollapseProject}
 import org.apache.spark.sql.catalyst.planning.{PhysicalOperation, ScanOperation}
@@ -40,7 +40,7 @@ import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{LocalScan, Scan, ScanBuilder, ScanContext, Statistics => V2Statistics, SupportsPushDownAggregates, SupportsPushDownFilters, SupportsPushDownJoin, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsPushDownVariantExtractions, SupportsReportStatistics, V1Scan, VariantExtraction}
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, VariantInRelation, VariantMetadata}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.{SupportsPushDownCatalystFilters, VariantExtractionImpl}
+import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters, VariantExtractionImpl}
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.types.{BooleanType, DataType, DecimalType, IntegerType, StringType, StructField, StructType, VariantType}
 import org.apache.spark.sql.util.SchemaUtils._
@@ -1187,7 +1187,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
 
       val inferredAdjustmentFilters: Seq[Expression] =
         if (shouldAddPostPushdownAdjustmentFilters(scanRelation)) {
-          remappedInferredFilters
+          ExpressionSet(remappedInferredFilters).toSeq
         } else {
           Nil
         }
@@ -1518,7 +1518,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       case r: SupportsPushDownCatalystFilters =>
         val queryFilterSet = ExpressionSet(
           queryFilters.filter(_.deterministic).flatMap(splitConjunctivePredicates))
-        val validFilters = r.inferredFilters.flatMap { filter =>
+        r.inferredFilters.flatMap { filter =>
           val originals = filter.originalFilters.flatMap(splitConjunctivePredicates)
           if (originals.isEmpty || !originals.forall(queryFilterSet.contains)) {
             logWarning(log"Ignoring inferred filter with invalid original filters: " +
@@ -1530,15 +1530,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
               .flatMap(splitConjunctivePredicates)
               .map(InferredFilter(_, originals))
           }
-        }
-        val byPredicate = mutable.LinkedHashMap.empty[Expression, InferredFilter]
-        validFilters.foreach { filter =>
-          val key = filter.child.canonicalized
-          val originals = byPredicate.get(key).toSeq.flatMap(_.originalFilters) ++
-            filter.originalFilters
-          byPredicate(key) = filter.copy(originalFilters = ExpressionSet(originals).toSeq)
-        }
-        byPredicate.values.toSeq
+        }.distinct
       case _ =>
         Nil
     }

@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.InjectRuntimeFilter
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan}
 import org.apache.spark.sql.columnar.CachedBatch
-import org.apache.spark.sql.connector.{CatalystFilterLimitDataSourceV2, CatalystFilterScanBuilder, RotatingLimitDataSourceV2, StorageFilterTestSource}
+import org.apache.spark.sql.connector.{CatalystFilterDataSourceV2, CatalystFilterLimitDataSourceV2, CatalystFilterScanBuilder, RotatingLimitDataSourceV2, StorageFilterTestSource}
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.execution.{FileSourceScanExec, InSubqueryExec, ProjectedBroadcastValueSubqueryExec, ReusedSubqueryExec, SubqueryBroadcastExec, SubqueryExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
@@ -285,6 +285,30 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
     }.sum
     assert(numBloomFilterAggs == numMightContains)
     numMightContains
+  }
+
+  gridTest("inferred filters retain runtime bloom filter eligibility")(Seq(false, true)) {
+      cboEnabled =>
+    withSQLConf(
+        SQLConf.CBO_ENABLED.key -> cboEnabled.toString,
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+        SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1",
+        SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD.key -> "10MB") {
+      val creation = spark.read.format(classOf[CatalystFilterDataSourceV2].getName)
+        .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+          CatalystFilterScanBuilder.NEGATE_I_TO_J)
+        .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "false")
+        .option(CatalystFilterScanBuilder.REPORTED_ROW_COUNT, "10")
+        .option(CatalystFilterScanBuilder.REPORT_COLUMN_STATS, "true")
+        .load().filter("i > 7").select("j")
+      val application = spark.range(-100000L, 0L).selectExpr("CAST(id AS INT) AS k")
+      val query = creation.join(application, creation("j") === application("k"))
+      assert(getNumBloomFilters(query.queryExecution.optimizedPlan) == 1)
+      checkAnswer(query, Seq(Row(-8, -8), Row(-9, -9)))
+    }
   }
 
   def columnPruningTakesEffect(plan: LogicalPlan): Boolean = {

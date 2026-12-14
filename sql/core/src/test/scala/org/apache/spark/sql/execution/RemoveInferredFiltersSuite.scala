@@ -18,7 +18,8 @@
 package org.apache.spark.sql.execution
 
 import org.apache.spark.SparkFunSuite
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, GreaterThan, InferredFilter, LessThan, Literal, Or, Rand}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, GreaterThan, LessThan, Literal, Or, Rand}
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types.IntegerType
 
 class RemoveInferredFiltersSuite extends SparkFunSuite {

@@ -15,12 +15,17 @@
  * limitations under the License.
  */
 
-package org.apache.spark.sql.catalyst.expressions
+package org.apache.spark.sql.internal.connector
 
+import org.apache.spark.sql.catalyst.expressions.{Expression, Predicate, TaggingExpression}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{INFERRED_FILTER, TreePattern}
 
 /**
  * A source-guaranteed predicate implied by the conjunction of `originalFilters`.
+ *
+ * Each instance records one sufficient set of originals. Instances with the same child and
+ * different originals describe independent implications; either set is sufficient on its own.
+ * A conjunctive child is equivalent to one instance per conjunct with the same originals.
  *
  * The predicate participates in ordinary expression rewrites. The originals are provenance
  * metadata for statistics estimation. Removal from executable predicates is best effort;
@@ -28,6 +33,10 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{INFERRED_FILTER, TreePat
  */
 case class InferredFilter(child: Expression, originalFilters: Seq[Expression])
   extends TaggingExpression with Predicate {
+
+  override def foldable: Boolean = false
+
+  override protected def stringArgs: Iterator[Any] = Iterator(child)
 
   override val nodePatterns: Seq[TreePattern] = Seq(INFERRED_FILTER)
 

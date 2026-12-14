@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLite
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 
 object FilterEstimation {
@@ -90,15 +91,25 @@ case class FilterEstimation(
    * Predicates shared by two mappings connect their groups. Unrelated predicates and independent
    * groups compound, with each comparison using the same input and separate column statistics.
    */
-  def estimateWithInferredFilters(inferredFilters: Seq[InferredFilter]): Option[Statistics] = {
+  def estimateWithInferredFilters(
+      inferredFilters: Seq[InferredFilter],
+      hasResidualFilters: Boolean = true): Option[Statistics] = {
     if (childStats.rowCount.isEmpty) return None
 
     val originals = ExpressionSet(splitConjunctivePredicates(condition)
       .filterNot(_ == TrueLiteral))
     val outputTypes = AttributeMap(output.map(a => a -> a.dataType))
-    var pending = inferredFilters.map { filter =>
-      ExpressionSet(filter.originalFilters.flatMap(splitConjunctivePredicates)) ->
-        ExpressionSet(splitConjunctivePredicates(filter.child))
+    var pending = inferredFilters.flatMap { filter =>
+      val sources = ExpressionSet(filter.originalFilters.flatMap(splitConjunctivePredicates))
+      // Check each implication before grouping so an unmatched original does not discard an
+      // alternative proof of the same inferred predicate.
+      val missing = sources -- originals
+      val missingInputsPruned = missing.forall(_.references.exists { attr =>
+        !outputTypes.get(attr).contains(attr.dataType)
+      })
+      Option.when(!hasResidualFilters || originals.isEmpty || missingInputsPruned) {
+        sources -> ExpressionSet(splitConjunctivePredicates(filter.child))
+      }
     }
     val groups = mutable.ArrayBuffer.empty[(ExpressionSet, ExpressionSet)]
     while (pending.nonEmpty) {
@@ -108,7 +119,8 @@ case class FilterEstimation(
       var expanded = true
       while (expanded) {
         val (connected, rest) = pending.partition { case (moreSources, moreInferred) =>
-          moreSources.exists(sources.contains) || moreInferred.exists(inferred.contains)
+          moreSources.exists(sources.contains) || moreInferred.exists(inferred.contains) ||
+            moreSources.exists(inferred.contains) || moreInferred.exists(sources.contains)
         }
         connected.foreach { case (moreSources, moreInferred) =>
           sources ++= moreSources
@@ -117,21 +129,19 @@ case class FilterEstimation(
         pending = rest
         expanded = connected.nonEmpty
       }
-      // A rewritten residual may no longer match its reported original. Keep its ordinary
-      // estimate instead of treating it as an unrelated predicate and counting it twice.
-      val missing = sources -- originals
-      val missingInputsPruned = missing.forall(_.references.exists { attr =>
-        !outputTypes.get(attr).contains(attr.dataType)
-      })
-      if (originals.isEmpty || missingInputsPruned) {
-        groups += ((sources.intersect(originals), inferred))
-      }
+      groups += ((sources.intersect(originals), inferred))
     }
 
     val groupedOriginals = groups.foldLeft(ExpressionSet(Nil))(_ ++ _._1)
     val selected = groups.map { case (sources, inferred) =>
       val originalCondition = sources.toSeq.reduceLeftOption(And).getOrElse(TrueLiteral)
-      val inferredCondition = inferred.toSeq.reduceLeft(And)
+      // Derived columns may encode the same restriction, such as day and year for a timestamp.
+      // Combine ranges on the same inputs, then use the strongest estimate across input sets.
+      val byInputs = inferred.toSeq.groupBy(_.references)
+      val inferredCondition = inferred.iterator.map(_.references).toSeq.distinct
+        .map(byInputs(_).reduceLeft(And)).minBy { candidate =>
+          copy(condition = candidate).estimate.get.rowCount.get
+        }
       Seq(originalCondition, inferredCondition).minBy { candidate =>
         copy(condition = candidate).estimate.get.rowCount.get
       }

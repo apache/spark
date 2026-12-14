@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.internal.connector
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, InferredFilter}
+import org.apache.spark.sql.catalyst.expressions.{Expression}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.ScanBuilder
 
@@ -42,19 +42,45 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    * not collect inferred filters through this interface.
    *
    * Each inferred filter must identify the nonempty set of query filters in `originalFilters`
-   * whose conjunction implies its `child`. These must be filters passed to [[pushFilters]].
-   * The inferred predicate must evaluate to SQL `true`
-   * (never `false` or `null`) for every row returned by the scan.
+   * whose conjunction implies its `child`. Reuse the expressions passed to [[pushFilters]],
+   * retaining their attribute bindings, including expression IDs. Spark matches these originals
+   * semantically; it does not resolve their column references by name.
+   *
+   * A child can contain a conjunction of inferred predicates. Separate entries with the same
+   * child describe independent implications. For Boolean expressions `a`, `b`, `c`, and `d`:
+   * {{{
+   * Seq(InferredFilter(c, Seq(a)))                     // a implies c.
+   * Seq(InferredFilter(And(c, d), Seq(a)))             // a implies both c and d.
+   * Seq(InferredFilter(c, Seq(a, b)))                  // a and b together imply c.
+   * Seq(InferredFilter(And(c, d), Seq(a, b)))          // a and b together imply both c and d.
+   * Seq(InferredFilter(c, Seq(a)), InferredFilter(c, Seq(b))) // Each of a and b implies c.
+   * }}}
+   * A conjunctive child is equivalent to separate entries for each conjunct with the same
+   * originals. Alternative implications must remain separate: `Seq(a, b)` only guarantees that
+   * their conjunction suffices.
+   *
+   * For example, for a generated partition column `p = SUBSTRING(value, 1, 3)`, both query
+   * predicates below independently imply the same partition predicate:
+   * {{{
+   * a: value <  'foo'
+   * b: value <= 'foo'
+   * c: p IS NULL OR p <= 'foo'
+   * }}}
+   * Report `Seq(InferredFilter(c, Seq(a)), InferredFilter(c, Seq(b)))` to retain both proofs.
+   * The null branch includes the null partition used for empty partition values.
+   *
+   * Each inferred predicate must evaluate to SQL `true` (never `false` or `null`) for every row
+   * returned by the scan.
    *
    * When `SupportsReportStatistics.reflectsFullyPushedDownFilters` returns `false`, Spark adds
    * inferred predicates as logical filters for statistics adjustment by default. Scans can opt
    * into separate estimation with `SupportsReportStatistics.useInferredFilterEstimation`. For
-   * those scans, inferred filters remain metadata. With CBO enabled, Spark compares each connected
-   * group of original and inferred predicates and combines the smaller estimates with unrelated
-   * filters. Spark attempts to remove inferred predicates from physical filters, including when
-   * the scan does not opt into separate estimation. Removal is best effort: predicates propagated
-   * into other operators may still be evaluated by Spark. Columns are not retained solely for
-   * stats adjustment, and filters that reference pruned columns are dropped.
+   * those scans, inferred filters remain metadata, and CBO uses their provenance to avoid counting
+   * original and inferred selectivity twice. Spark attempts to remove inferred predicates from
+   * physical filters, including when the scan does not opt into separate estimation. Removal is
+   * best effort: predicates propagated into other operators may still be evaluated by Spark.
+   * Columns are not retained solely for stats adjustment, and filters that reference pruned columns
+   * are dropped.
    *
    * Spark discards inferred filters if a join, aggregate, or variant extraction replaces the scan
    * output.
@@ -65,11 +91,12 @@ trait SupportsPushDownCatalystFilters extends ScanBuilder {
    * binding, without further analyzer or optimizer rewrites. Spark ignores invalid inferred
    * filters.
    *
-   * Column references must be represented by `AttributeReference`. A nested column is represented
-   * by a dotted name, with path parts containing dots quoted using Spark SQL identifier syntax.
+   * Column references in `child` must be represented by `AttributeReference`. A nested column is
+   * represented by a dotted name, with path parts containing dots quoted using Spark SQL
+   * identifier syntax.
    * For example, nested column `tz` in `location` is `location.tz`, while nested column `c.d` in
    * top-level column `a.b` is represented as `` `a.b`.`c.d` ``.
-   * Sources must not report ordinal-based field accessors such as `GetStructField` or
+   * The child must not contain ordinal-based field accessors such as `GetStructField` or
    * `GetArrayStructFields`; Spark resolves the dotted names against the relation's schema.
    */
   def inferredFilters: Seq[InferredFilter] = Nil

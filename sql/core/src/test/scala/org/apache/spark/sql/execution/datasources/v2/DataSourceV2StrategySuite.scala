@@ -43,7 +43,7 @@ import org.apache.spark.sql.connector.read.{Batch, InputPartition, LocalScan, Pa
 import org.apache.spark.sql.execution.{InSubqueryExec, LocalTableScanExec, SubqueryExec}
 import org.apache.spark.sql.execution.python.DummyUDF
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.SupportsPushDownCatalystFilters
+import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ArrayType, BooleanType, DateType, DoubleType, FloatType, IntegerType, LongType, MetadataBuilder, StringType, StructField, StructType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VariantType}
@@ -1273,13 +1273,71 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
   test("inferred filters require originals from the pushed query filters") {
     val schema = StructType(Seq(StructField("id", LongType, nullable = false)))
     val inferred = GreaterThanOrEqual(AttributeReference("id", LongType)(), Literal(0L))
-    Seq(Nil, Seq(Literal.TrueLiteral)).foreach { originals =>
+    val reconstructed = GreaterThan(AttributeReference("id", LongType)(), Literal(5L))
+    Seq(Nil, Seq(Literal.TrueLiteral), Seq(reconstructed)).foreach { originals =>
       val relation = DataSourceV2Relation.create(
         new InMemoryCatalystFilterTable(schema, Seq(inferred),
           reportedOriginals = Some(originals)), None, None, CaseInsensitiveStringMap.empty)
       val id = relation.output.head
       val plan = V2ScanRelationPushDown(Filter(GreaterThan(id, Literal(5L)), relation))
       assert(findScan(plan).inferredFilters.isEmpty)
+    }
+  }
+
+  gridTest("inferred filter mappings preserve each implication")(
+      for {
+        estimateInferred <- Seq(false, true)
+        mapping <- Seq("one to one", "one to many", "many to one", "many to many",
+          "alternative proofs", "duplicate proof")
+      } yield (estimateInferred, mapping)) { case (estimateInferred, mapping) =>
+    withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> "true") {
+      val schema = new StructType().add("id", LongType).add("value", LongType)
+      val reportedValue = AttributeReference("value", LongType)()
+      val lower = GreaterThanOrEqual(reportedValue, Literal(0L))
+      val upper = LessThanOrEqual(reportedValue, Literal(100L))
+      val report: Seq[Expression] => Seq[InferredFilter] = { originals =>
+        val Seq(first, second) = originals
+        mapping match {
+          case "one to one" => Seq(InferredFilter(lower, Seq(first)))
+          case "one to many" => Seq(InferredFilter(And(lower, upper), Seq(first)))
+          case "many to one" => Seq(InferredFilter(lower, Seq(first, second)))
+          case "many to many" => Seq(InferredFilter(And(lower, upper), Seq(first, second)))
+          case "alternative proofs" =>
+            Seq(InferredFilter(lower, Seq(first)), InferredFilter(lower, Seq(second)))
+          case "duplicate proof" => Seq.fill(2)(InferredFilter(lower, Seq(first)))
+        }
+      }
+      val relation = DataSourceV2Relation.create(
+        new InMemoryCatalystFilterTable(schema, estimateInferred = estimateInferred,
+          inferredFilterBuilder = Some(report)), None, None, CaseInsensitiveStringMap.empty)
+      val Seq(id, value) = relation.output
+      val first = GreaterThan(id, Literal(5L))
+      val second = LessThan(id, Literal(10L))
+      val plan = V2ScanRelationPushDown(Filter(And(first, second), relation))
+      val scan = findScan(plan)
+      val reboundLower = GreaterThanOrEqual(value, Literal(0L))
+      val reboundUpper = LessThanOrEqual(value, Literal(100L))
+      val expectedOriginals = if (mapping == "many to one" || mapping == "many to many") {
+        Seq(first, second)
+      } else {
+        Seq(first)
+      }
+      val expected = mapping match {
+        case "alternative proofs" =>
+          Seq(InferredFilter(reboundLower, Seq(first)), InferredFilter(reboundLower, Seq(second)))
+        case "one to many" | "many to many" =>
+          Seq(reboundLower, reboundUpper).map(InferredFilter(_, expectedOriginals))
+        case _ => Seq(InferredFilter(reboundLower, expectedOriginals))
+      }
+      assert(scan.inferredFilters == expected)
+      val markers = filterConditions(plan).flatMap(_.collect {
+        case inferred: InferredFilter => inferred
+      })
+      val expectedPredicates = ExpressionSet(expected.map(_.child))
+      assert(markers.size == (if (estimateInferred) 0 else expectedPredicates.size))
+      if (!estimateInferred) {
+        assert(ExpressionSet(markers.map(_.child)) == expectedPredicates)
+      }
     }
   }
 
@@ -2517,7 +2575,9 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       scanFactory: Option[StructType => Scan] = None,
       estimateInferred: Boolean = true,
       fullyPushed: Expression => Boolean = _ => false,
-      reportedOriginals: Option[Seq[Expression]] = None) extends Table with SupportsRead {
+      reportedOriginals: Option[Seq[Expression]] = None,
+      inferredFilterBuilder: Option[Seq[Expression] => Seq[InferredFilter]] = None)
+    extends Table with SupportsRead {
 
     override def name(): String = "in-memory-catalyst-filter-table"
 
@@ -2528,7 +2588,8 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
 
     override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
       new InMemoryCatalystFilterScanBuilder(
-        tableSchema, inferredFilters, scanFactory, estimateInferred, fullyPushed, reportedOriginals)
+        tableSchema, inferredFilters, scanFactory, estimateInferred, fullyPushed, reportedOriginals,
+        inferredFilterBuilder)
   }
 
   private class InMemoryCatalystFilterScanBuilder(
@@ -2537,7 +2598,8 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       scanFactory: Option[StructType => Scan],
       estimateInferred: Boolean,
       fullyPushed: Expression => Boolean,
-      reportedOriginals: Option[Seq[Expression]])
+      reportedOriginals: Option[Seq[Expression]],
+      inferredFilterBuilder: Option[Seq[Expression] => Seq[InferredFilter]])
     extends ScanBuilder
     with SupportsPushDownCatalystFilters
     with SupportsPushDownRequiredColumns {
@@ -2566,8 +2628,11 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
 
     override def pushedFilters: Array[Predicate] = Array.empty
 
-    override def inferredFilters: Seq[InferredFilter] =
-      reportedInferredFilters.map(InferredFilter(_, reportedOriginals.getOrElse(originalFilters)))
+    override def inferredFilters: Seq[InferredFilter] = {
+      inferredFilterBuilder.map(_(originalFilters)).getOrElse {
+        reportedInferredFilters.map(InferredFilter(_, reportedOriginals.getOrElse(originalFilters)))
+      }
+    }
   }
 
   private class PushdownTable(

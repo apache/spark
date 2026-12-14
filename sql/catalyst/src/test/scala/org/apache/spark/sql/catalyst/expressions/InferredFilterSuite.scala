@@ -18,9 +18,10 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkFunSuite
-import org.apache.spark.sql.catalyst.optimizer.BooleanSimplification
+import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, ConstantFolding}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation}
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types.IntegerType
 
 class InferredFilterSuite extends SparkFunSuite with ExpressionEvalHelper {
@@ -43,6 +44,15 @@ class InferredFilterSuite extends SparkFunSuite with ExpressionEvalHelper {
       And(Literal.TrueLiteral, GreaterThan(renamed, Literal(0))), Seq(predicate)))
   }
 
+  test("constant folding preserves inferred filter provenance") {
+    val original = GreaterThan(AttributeReference("value", IntegerType)(), Literal(0))
+    val predicate = EqualTo(Add(Literal(1), Literal(1)), Literal(2))
+    val inferred = InferredFilter(predicate, Seq(original))
+    val optimized = ConstantFolding(Filter(inferred, LocalRelation()))
+    assert(optimized ==
+      Filter(InferredFilter(Literal.TrueLiteral, Seq(original)), LocalRelation()))
+  }
+
   test("original filters do not retain input columns") {
     val data = AttributeReference("data", IntegerType)()
     val partition = AttributeReference("partition", IntegerType)()
@@ -50,6 +60,21 @@ class InferredFilterSuite extends SparkFunSuite with ExpressionEvalHelper {
       Seq(GreaterThan(data, Literal(0))))
     assert(inferred.references == AttributeSet(partition))
     assert(inferred.children == Seq(inferred.child))
+  }
+
+  test("plan strings show the inferred predicate without its provenance") {
+    val value = AttributeReference("value", IntegerType)()
+    val predicate = GreaterThan(value, Literal(0))
+    val original = LessThan(value, Literal(9))
+    assert(InferredFilter(predicate, Seq(original)).toString == s"inferredfilter($predicate)")
+  }
+
+  test("selectivity checks look through inferred filters") {
+    val helper = new PredicateHelper {}
+    val value = AttributeReference("value", IntegerType)()
+    val original = GreaterThan(value, Literal(1))
+    assert(helper.isLikelySelective(InferredFilter(GreaterThan(value, Literal(0)), Seq(original))))
+    assert(!helper.isLikelySelective(InferredFilter(IsNotNull(value), Seq(original))))
   }
 
   test("normalization ignores provenance on pruned original columns") {

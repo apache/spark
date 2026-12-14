@@ -87,10 +87,10 @@ public interface SupportsReportStatistics extends Scan {
   }
 
   /**
-   * Returns whether Spark should compare each connected group of original and inferred filters
-   * against the same reported scan statistics and select the smaller row-count estimate. Spark
-   * combines the selected predicate groups with unrelated filters for its final estimate.
-   * This avoids compounding the selectivity of correlated original and inferred predicates.
+   * Returns whether Spark should use inferred-filter provenance to avoid counting the selectivity
+   * of an inferred predicate and the original query predicates it was derived from twice during
+   * best-effort statistics adjustment.
+   * Estimates remain approximate and use the provenance available at the scan boundary.
    * <p>
    * This option applies only when the source reports inferred filters and
    * {@link #reflectsFullyPushedDownFilters()} returns {@code false}. By default, Spark adds the

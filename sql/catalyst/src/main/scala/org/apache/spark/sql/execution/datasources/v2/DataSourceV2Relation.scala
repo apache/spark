@@ -22,7 +22,7 @@ import java.util.{Collections, Optional, OptionalLong}
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.sql.catalyst.analysis.{MultiInstanceRelation, NamedRelation, TimeTravelSpec}
 import org.apache.spark.sql.catalyst.catalog.{CatalogColumnStat, CatalogStatistics}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSeq, AttributeSet, Expression, ExpressionSet, InferredFilter, Literal, ProjectionOverSchema, SortOrder, V2ExpressionUtils}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSeq, AttributeSet, Expression, ExpressionSet, Literal, ProjectionOverSchema, SortOrder, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, ExposesMetadataColumns, Histogram, HistogramBin, LeafNode, LogicalPlan, Project, Statistics}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{EstimationUtils, FilterEstimation}
@@ -39,7 +39,7 @@ import org.apache.spark.sql.connector.read.streaming.{Offset, SparkDataStream}
 import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperationTable, SupportsDelta}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.{SupportsRuntimeCatalystFiltering, V2StatisticsUtils}
+import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsRuntimeCatalystFiltering, V2StatisticsUtils}
 import org.apache.spark.sql.types.{DataType, MetadataBuilder, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
@@ -565,22 +565,24 @@ case class DataSourceV2ScanRelation(
    * unadjusted scan statistics so a parent filter does not count inferred selectivity twice.
    */
   private[sql] def estimateStatsWithFilters(filters: Seq[Expression]): Option[Statistics] = {
-    estimateStatsWithFilters(computeScanStats(), filters)
+    val residuals = filters.filterNot(_ == Literal.TrueLiteral)
+    estimateStatsWithFilters(computeScanStats(), residuals, hasResidualFilters = residuals.nonEmpty)
   }
 
   private def estimateStatsWithFilters(
       scanStats: Statistics,
-      filters: Seq[Expression]): Option[Statistics] = {
+      filters: Seq[Expression],
+      hasResidualFilters: Boolean): Option[Statistics] = {
     val originalCondition = ExpressionSet(outputBoundPushedFilters ++ filters).toSeq
       .reduceLeftOption(And).getOrElse(Literal.TrueLiteral)
     FilterEstimation(originalCondition, scanStats, output, childIsLeaf = true)
-      .estimateWithInferredFilters(inferredFilters)
+      .estimateWithInferredFilters(inferredFilters, hasResidualFilters)
   }
 
   private def computeFullStats(): Statistics = {
     val scanStats = computeScanStats()
     if (conf.cboEnabled && shouldEstimateInferredFilters) {
-      estimateStatsWithFilters(scanStats, Nil).getOrElse(scanStats)
+      estimateStatsWithFilters(scanStats, Nil, hasResidualFilters = false).getOrElse(scanStats)
     } else {
       scanStats
     }
@@ -676,8 +678,8 @@ case class DataSourceV2ScanRelation(
           .map(o => o.copy(child = QueryPlan.normalizeExpressions(o.child, attributes)))
       ),
       // pushedFilters may reference columns pruned out of `output` (see the field doc), so they are
-      // normalized against the relation's full output. Inferred predicates reference the pruned
-      // output, but their originals can also reference columns pruned from it.
+      // normalized against the relation's full output. InferredFilter.canonicalized drops the
+      // originals, leaving only inferred predicates that reference the pruned output.
       pushedFilters = pushedFilters.map(QueryPlan.normalizeExpressions(_, attributes)),
       inferredFilters = inferredFilters.map(QueryPlan.normalizeExpressions(_, attributes))
     )

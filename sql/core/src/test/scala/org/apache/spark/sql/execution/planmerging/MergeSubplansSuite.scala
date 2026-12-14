@@ -23,7 +23,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, CreateNamedStruct, Expression, ExpressionSet, ExprId, GetStructField, GreaterThan, If, InferredFilter, LessThan, Literal, Or, ScalarSubquery, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, CreateNamedStruct, Expression, ExpressionSet, ExprId, GetStructField, GreaterThan, If, LessThan, Literal, Or, ScalarSubquery, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -37,7 +37,7 @@ import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, ScanContext, Stat
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning => V2KeyGroupedPartitioning, Partitioning => V2Partitioning, UnknownPartitioning => V2UnknownPartitioning}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation, V2ScanPartitioningAndOrdering, V2ScanRelationPushDown}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.SupportsPushDownCatalystFilters
+import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StringType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
@@ -2633,6 +2633,8 @@ class MergeSubplansSuite extends PlanTest {
     val optimized = Optimize.execute(originalQuery)
     val scans = v2Scans(optimized)
     assert(scans.size == 1, s"expected three scans to merge:\n$optimized")
+    assert(!table.offeredFilters.exists(_.exists(_.isInstanceOf[InferredFilter])),
+      "connector callbacks must receive the predicate inside each inferred marker")
     val scan = scans.head
     assert(scan.output.map(_.name).toSet == Set("id", "value", "a", "b", "c"))
     val id = scan.output.find(_.name == "id").get
@@ -3872,6 +3874,8 @@ private class TestInferredFilterTable(estimateInferred: Boolean)
   extends TestV2Table(StructType(Seq("id", "value", "a", "b", "c")
     .map(StructField(_, IntegerType)))) {
 
+  val offeredFilters: ArrayBuffer[Expression] = ArrayBuffer.empty
+
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
     new ScanBuilder with SupportsPushDownCatalystFilters with SupportsPushDownRequiredColumns {
       private var requiredSchema = schema()
@@ -3880,6 +3884,7 @@ private class TestInferredFilterTable(estimateInferred: Boolean)
       override def pruneColumns(schema: StructType): Unit = requiredSchema = schema
 
       override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
+        offeredFilters ++= filters
         val (strict, residual) = filters.partition { filter =>
           filter.references.nonEmpty && filter.references.forall(_.name == "id")
         }

@@ -17,9 +17,10 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.sql.catalyst.expressions.{And, Expression, InferredFilter, Literal, Not, Or}
+import org.apache.spark.sql.catalyst.expressions.{And, Expression, Literal, Not, Or}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.INFERRED_FILTER
+import org.apache.spark.sql.internal.connector.InferredFilter
 
 /**
  * Removes source-guaranteed inferred predicates from [[FilterExec]] conditions.
