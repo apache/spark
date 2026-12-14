@@ -1173,7 +1173,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
             case _: NumericType =>
               Multiply(Cast(lit, DoubleType), Literal(unitMicros))
             case _: TimestampType =>
-              Multiply(PreciseTimestampConversion(lit, TimestampType, LongType), Literal(1000000.0))
+              if (lit.value == null) {
+                invalid = true
+                Literal(0.0)
+              } else {
+                Literal(lit.value.asInstanceOf[Long].toDouble)
+              }
           }
           Seq(negateIfNeeded(castedLit, negate))
         case a @ _ =>
