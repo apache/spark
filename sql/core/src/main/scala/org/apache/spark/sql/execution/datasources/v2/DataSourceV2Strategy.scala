@@ -1197,8 +1197,8 @@ private[sql] object DataSourceV2Strategy extends Logging {
       project: Seq[NamedExpression]): Option[CharVarcharReadNormalization] = {
     relation.charVarcharReadMode.flatMap { mode =>
       val readColumns = AttributeSet(project.flatMap(_.references))
-      CharVarcharReadNormalization.fromScanOutput(
-        mode, output, relation.output, readColumns.contains)
+      CharVarcharReadNormalization.fromScanOutput(mode, output, relation.output,
+        readColumns.contains, relation.readPolicy.trustNestedNotNull)
     }
   }
 
