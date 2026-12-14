@@ -12879,6 +12879,7 @@ class KeyGroupedPartitioningSuite
 
       withSQLConf(
           SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
           SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
           SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false",
           "spark.sql.autoBroadcastJoinThreshold" -> "-1",
@@ -12926,6 +12927,7 @@ class KeyGroupedPartitioningSuite
 
       withSQLConf(
           SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
           SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
           SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false",
           "spark.sql.autoBroadcastJoinThreshold" -> "-1",
@@ -12935,12 +12937,8 @@ class KeyGroupedPartitioningSuite
         val plan = df.queryExecution.executedPlan
         // Only the right side's one-side shuffle; the semi join itself pairs.
         assertShuffleMayContainUnknownPartitionKeys(plan, Seq(true))
-        val semiJoins = collect(plan) { case j: ShuffledJoin if j.joinType == LeftSemi => j }
-        assert(semiJoins.size == 1, s"expected one left semi join:\n$plan")
-        val leaves = physical.PartitioningCollection.flatten(semiJoins.head.outputPartitioning)
-          .collect { case k: KeyedPartitioning => k }
-        assert(leaves.nonEmpty && leaves.forall(!_.mayContainUnknownPartitionKeys),
-          s"the right side's marker must not leak onto the semi join's output: $leaves")
+        // The right side's marker must not leak onto the semi join's output.
+        assertJoinMayContainUnknownPartitionKeys(plan, LeftSemi, expected = false)
       }
     }
   }

@@ -140,8 +140,8 @@ trait ShuffledJoin extends JoinCodegenSupport {
    * the target: the join's equality filters the target's undeclared rows only with that relation,
    * whose other half, that equal join keys give equal partition keys, is the pairing gate's (see
    * the call site). The target is returned untouched unless the other side is unmarked, keyed,
-   * declares no key the target does not, and still describes its keys. The other side's own
-   * partitioning is never rewritten.
+   * on the target's key types and declares no key the target does not, and both sides' expressions
+   * still describe their keys. The other side's own partitioning is never rewritten.
    */
   private def clearUnknownPartitionKeysAbove(
       target: Partitioning,
