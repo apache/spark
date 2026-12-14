@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.command.v1
 
+import java.sql.Date
+
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.SchemaEvolution
@@ -30,8 +32,8 @@ import org.apache.spark.sql.types.{IntegerType, StructType}
 class AlterViewSchemaBindingSuite
   extends command.AlterViewSchemaBindingSuiteBase with ViewCommandSuiteBase {
 
-  private def viewMeta(viewName: String): CatalogTable =
-    spark.sessionState.catalog.getTableMetadata(TableIdentifier(viewName, Some(namespace)))
+  private def viewMeta(viewName: String, ns: String = namespace): CatalogTable =
+    spark.sessionState.catalog.getTableMetadata(TableIdentifier(viewName, Some(ns)))
 
   // Overwrites the view's stored query column names and keeps its schema.
   private def setStoredQueryColumnNames(viewName: String, names: Seq[String]): Unit = {
@@ -150,6 +152,88 @@ class AlterViewSchemaBindingSuite
         sql("SET PATH = DEFAULT_PATH")
         sql(s"DROP VIEW IF EXISTS $view")
         sql(s"DROP SCHEMA IF EXISTS $catalog.alter_view_path_a")
+      }
+    }
+  }
+
+  // ALTER VIEW ... WITH SCHEMA leaves the view text unchanged, so the view must keep the
+  // namespace and SQL configs captured by CREATE VIEW.
+  private val (homeNs, otherNs) = ("avs_ctx_home", "avs_ctx_other")
+  private val schemaModes = Seq("BINDING", "COMPENSATION", "EVOLUTION", "TYPE EVOLUTION")
+
+  /** `homeNs.orders` holds ids 1 and 2, a same-named `otherNs.orders` id 99; runs `f` in UTC. */
+  private def withOrders(f: => Unit): Unit = {
+    withNamespace(s"$catalog.$homeNs", s"$catalog.$otherNs") {
+      withCurrentCatalogAndNamespace {
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          Seq(homeNs -> "(1, TIMESTAMP'2024-03-01 12:00'), (2, TIMESTAMP'2024-03-01 23:30')",
+              otherNs -> "(99, TIMESTAMP'2024-01-01 00:00')").foreach { case (ns, rows) =>
+            sql(s"CREATE NAMESPACE $catalog.$ns")
+            sql(s"CREATE TABLE $catalog.$ns.orders (id INT, ts TIMESTAMP) $defaultUsing")
+            sql(s"INSERT INTO $catalog.$ns.orders VALUES $rows")
+          }
+          f
+        }
+      }
+    }
+  }
+
+  /**
+   * For each schema mode, creates `homeNs.v` over the unqualified `orders` in UTC, then ALTERs
+   * its schema mode from `otherNs` in Asia/Tokyo with `confs` set, and calls `check`.
+   */
+  private def alterFromOtherNamespace(confs: (String, String)*)(check: => Unit): Unit = {
+    withOrders {
+      schemaModes.foreach { mode =>
+        sql(s"USE $catalog.$homeNs")
+        sql("CREATE OR REPLACE VIEW v AS SELECT id, CAST(ts AS DATE) d, hour(ts) h FROM orders")
+        sql(s"USE $catalog.$otherNs")
+        withSQLConf(confs :+ (SQLConf.SESSION_LOCAL_TIMEZONE.key -> "Asia/Tokyo"): _*) {
+          sql(s"ALTER VIEW $catalog.$homeNs.v WITH SCHEMA $mode")
+        }
+        assert(viewMeta("v", homeNs).viewSchemaMode.toString == mode)
+        check
+      }
+    }
+  }
+
+  private val keepsContextTest =
+    "ALTER VIEW ... WITH SCHEMA keeps the view's captured namespace and SQL configs"
+
+  test(keepsContextTest) {
+    alterFromOtherNamespace() {
+      // Reads home's `orders`, not other's, with the view's UTC date and hour.
+      val day = Date.valueOf("2024-03-01")
+      checkAnswer(sql(s"SELECT * FROM $catalog.$homeNs.v"), Seq(Row(1, day, 12), Row(2, day, 23)))
+      val meta = viewMeta("v", homeNs)
+      assert(meta.viewCatalogAndNamespace == Seq(catalog, homeNs))
+      assert(meta.viewSQLConfigs.get(SQLConf.SESSION_LOCAL_TIMEZONE.key).contains("UTC"))
+    }
+  }
+
+  private val legacyRecaptureKey = SQLConf.VIEW_SCHEMA_MODE_CHANGE_RECAPTURES_CONTEXT.key
+
+  test(s"$keepsContextTest unless $legacyRecaptureKey is true") {
+    alterFromOtherNamespace(legacyRecaptureKey -> "true") {
+      // The legacy behavior stores the namespace and time zone of the session running the ALTER.
+      val meta = viewMeta("v", homeNs)
+      assert(meta.viewCatalogAndNamespace == Seq(catalog, otherNs))
+      assert(meta.viewSQLConfigs.get(SQLConf.SESSION_LOCAL_TIMEZONE.key).contains("Asia/Tokyo"))
+      checkAnswer(sql(s"SELECT id FROM $catalog.$homeNs.v"), Row(99))
+    }
+  }
+
+  test("ALTER VIEW ... WITH SCHEMA keeps the view's captured ANSI mode") {
+    val view = s"$catalog.$namespace.v_ansi_off"
+    withView(view) {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+        sql(s"CREATE VIEW $view AS SELECT CAST('abc' AS INT) AS i")
+      }
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        schemaModes.foreach { mode =>
+          sql(s"ALTER VIEW $view WITH SCHEMA $mode")
+          checkAnswer(sql(s"SELECT * FROM $view"), Row(null))
+        }
       }
     }
   }

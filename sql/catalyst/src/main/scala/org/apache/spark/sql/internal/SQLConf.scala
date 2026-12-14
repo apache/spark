@@ -5440,6 +5440,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val VIEW_SCHEMA_MODE_CHANGE_RECAPTURES_CONTEXT =
+    buildConf("spark.sql.legacy.viewSchemaModeChange.recaptureContext")
+      .internal()
+      .doc("When true, ALTER VIEW ... WITH SCHEMA replaces the view's stored default catalog, " +
+        "namespace and SQL configs with the current session's. When false, it keeps the ones " +
+        "captured when the view was created.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val STORE_ANALYZED_PLAN_FOR_VIEW =
     buildConf("spark.sql.legacy.storeAnalyzedPlanForView")
       .internal()

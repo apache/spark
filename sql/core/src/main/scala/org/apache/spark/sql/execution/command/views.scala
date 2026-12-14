@@ -407,7 +407,9 @@ case class AlterViewSchemaBindingCommand(name: TableIdentifier, viewSchemaMode: 
       queryColumnNames,
       schemaFieldNames,
       viewSchemaMode,
-      captureNewPath = false)
+      captureNewPath = false,
+      preserveCapturedContext =
+        !session.sessionState.conf.getConf(SQLConf.VIEW_SCHEMA_MODE_CHANGE_RECAPTURES_CONTEXT))
 
     val updatedViewMeta = viewMeta.copy(properties = newProperties)
 
@@ -551,8 +553,12 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
    * @param stripSystemSessionFromStoredPath when true (persisted views), omit `system.session`
    *                                           from [[VIEW_RESOLUTION_PATH]]; temporary views keep
    *                                           it so nested temp resolution still works.
+   * @param preserveCapturedContext when true (the view text is unchanged, e.g. ALTER VIEW ... WITH
+   *                                SCHEMA), keep the stored default catalog/namespace and SQL
+   *                                configs instead of capturing the current session's.
    * @return new view properties including view default database and query column names properties.
    */
+  // scalastyle:off argcount
   def generateViewProperties(
       properties: Map[String, String],
       session: SparkSession,
@@ -563,7 +569,9 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
       tempFunctionNames: Seq[String] = Seq.empty,
       tempVariableNames: Seq[Seq[String]] = Seq.empty,
       stripSystemSessionFromStoredPath: Boolean = true,
-      captureNewPath: Boolean = true): Map[String, String] = {
+      captureNewPath: Boolean = true,
+      preserveCapturedContext: Boolean = false): Map[String, String] = {
+    // scalastyle:on argcount
 
     val conf = session.sessionState.conf
 
@@ -600,11 +608,19 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
       }
     }
 
-    removeResolutionPath(
-      removeReferredTempNames(removeSQLConfigs(removeQueryColumnNames(properties)))) ++
+    // The stored catalog/namespace properties are never removed below, only overwritten, so
+    // keeping the captured context only needs the stored SQL configs added back.
+    val capturedContextProps = if (preserveCapturedContext) {
+      properties.filter { case (key, _) => key.startsWith(VIEW_SQL_CONFIG_PREFIX) }
+    } else {
       catalogAndNamespaceToProps(
         manager.currentCatalog.name, manager.currentNamespace.toImmutableArraySeq) ++
-      sqlConfigsToProps(conf, VIEW_SQL_CONFIG_PREFIX) ++
+        sqlConfigsToProps(conf, VIEW_SQL_CONFIG_PREFIX)
+    }
+
+    removeResolutionPath(
+      removeReferredTempNames(removeSQLConfigs(removeQueryColumnNames(properties)))) ++
+      capturedContextProps ++
       queryColumnNameProps ++
       referredTempNamesToProps(tempViewNames, tempFunctionNames, tempVariableNames) ++
       viewSchemaModeToProps(viewSchemaMode) ++
