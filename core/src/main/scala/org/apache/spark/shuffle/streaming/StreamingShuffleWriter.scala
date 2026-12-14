@@ -117,8 +117,6 @@ class StreamingShuffleWriter[K, V](
         context,
         errorNotifier))
 
-  private[streaming] val (serverContext, server) = startShuffleServer()
-
   private val memoryConsumer = new MemoryConsumer(
     context.taskMemoryManager(), BUFFER_SIZE.longValue(), MemoryMode.OFF_HEAP) {
     // Spilling not supported for simplicity.
@@ -142,6 +140,14 @@ class StreamingShuffleWriter[K, V](
   private[streaming] val bufferPool = new LinkedBlockingDeque[ByteBuf]()
 
   setShuffleIdForLogging(streamingShuffleHandle.shuffleId)
+
+  private[streaming] val (serverContext, server) = try {
+    startShuffleServer()
+  } catch {
+    case t: Throwable =>
+      Utils.tryLogNonFatalError(shards.foreach(_.cancel()))
+      throw t
+  }
 
   // Ensure resources are cleaned up on any task completion.
   context.addTaskCompletionListener[Unit] { _ =>

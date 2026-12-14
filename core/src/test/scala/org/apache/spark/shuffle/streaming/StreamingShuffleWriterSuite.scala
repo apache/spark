@@ -199,6 +199,24 @@ class StreamingShuffleWriterSuite
     }
   }
 
+  test("SPARK-62911: writer cancels its shards' connection futures when its server fails " +
+    "to start") {
+    val conf = newConf().set("spark.streaming-shuffle-writer-0-0.io.mode", "invalid")
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
+      val rdd = sc.parallelize(1 to 4).map(x => (x, x))
+      val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+      val context = createTaskContext(sc.conf, 0)
+      // The constructor fails, so pass the handler to see the future the shard waits on.
+      val handler = new StreamingShuffleServerHandler(
+        (_: Int, _: Long) => (), 0, 1, context, new ErrorNotifier())
+      intercept[IllegalArgumentException] {
+        new StreamingShuffleWriter[Int, Int](
+          new StreamingShuffleHandle(0, dep), 0, context, Some(handler))
+      }
+      assert(handler.futureClients(0).isCompletedExceptionally)
+    }
+  }
+
   // Builds a single-partition writer against a freshly registered shuffle. The caller must run
   // this inside a withSpark block and must eventually call context.markTaskCompleted(None) to
   // tear down the Netty server the writer starts in its constructor.
