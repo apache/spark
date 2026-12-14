@@ -891,6 +891,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
+  // Async cases retain regression assertions for the shared MBM/RTM pending-commit issue.
   Seq((false, "none"), (true, "none"), (true, "commit"), (true, "write"),
       (true, "sink"), (true, "writer-wait"), (true, "writer-timeout"),
       (true, "queued-write"), (true, "queued-both"))
@@ -994,8 +995,9 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             stopper.start()
             if (async) {
               eventually(timeout(30.seconds)) {
-                assert(execution.queryExecutionThread.getStackTrace.exists {
-                  _.getMethodName == "stopAsyncProgressTracking"
+                assert(execution.queryExecutionThread.getStackTrace.exists { frame =>
+                  frame.getClassName == classOf[AsyncProgressTrackingMicroBatchExecution].getName &&
+                    frame.getMethodName == "cleanup"
                 })
               }
               if (failure == "write") {
@@ -1127,12 +1129,12 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       val forceStop = stopMode != "complete"
       // Split actual socket writes to pause at deterministic protocol boundaries.
       val callbacks = s"""
-        |    def pause(self, stream=None, prefix=b"", suffix=b"", preliminary=False):
+        |    def pause(self, stream=None, prefix=b"", suffix=b""):
         |        if stream is not None:
         |            stream.write(prefix)
         |            stream.flush()
-        |        path = self.options["prepath"] if preliminary else self.options["gatepath"]
-        |        release = self.options["prerelease" if preliminary else "releasepath"]
+        |        path = self.options["gatepath"]
+        |        release = self.options["releasepath"]
         |        with open(path, "w") as output:
         |            output.write(str(os.getpid()))
         |        while not os.path.exists(release):
@@ -1161,6 +1163,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         |            original(value, self.split_stream(stream, 1))
         |        worker.write_int = write
         |    def commit(self, end):
+        |        if "$stage" == "ack" and end["0"] == 0:
+        |            return
         |        with open(self.options["commitpath"], "a") as output:
         |            output.write(str(os.getpid()) + ":" + str(end["0"]) + chr(10))
         |        if self.options.get("gated", "true") == "true" and "$stage" == "ack":
@@ -1171,11 +1175,10 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         .replace(s"class $sourceName(DataSource):", callbacks).replace(
           "def planInputPartitions(self, start):",
           s"""def planInputPartitions(self, start):
-             |        if start["0"] >= 6 and self.options.get("gated", "true") == "true":
+             |        if ("$stage" != "ack" and start["0"] >= 6 and
+             |                self.options.get("gated", "true") == "true"):
              |            if "$stage" == "response":
              |                self.pause()
-             |            elif "$stage" == "ack":
-             |                self.pause(preliminary=True)
              |            elif "$stage" == "header":
              |                self.split_int()
              |            else:
@@ -1192,17 +1195,17 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
         SQLConf.STREAMING_CHECKPOINT_FILE_MANAGER_CLASS.parent.key ->
           classOf[FailureInjectionCheckpointFileManager].getName,
-        SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key -> "true") {
+        // The ACK must start during normal execution while its Python worker is live.
+        SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+          (stage != "ack").toString) {
         withTempDir { directory =>
           val entered = new File(directory, "entered")
           val release = new File(directory, "release")
-          val preliminary = new File(directory, "preliminary")
-          val preRelease = new File(directory, "pre-release")
           val callbackPath = new File(directory, "callbacks")
           val checkpoint = new File(directory, "checkpoint")
           val injection = FailureInjectionFileSystem.registerTempPath(checkpoint.getPath)
           val semaphore = FailureInjectionFileSystem.createAtomicDelaySemaphore
-          injection.delayCreateAtomicRegex = Seq(".*/offsets/1")
+          if (stage != "ack") injection.delayCreateAtomicRegex = Seq(".*/offsets/1")
           val event = new AtomicReference[StreamingQueryListener.QueryTerminatedEvent]()
           val listener = new StreamingQueryListener {
             override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = {}
@@ -1218,8 +1221,6 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             .option("gatePath", entered.getCanonicalPath).option("end", "9")
             .option("idleafter", "true").option("gated", gate)
             .option("releasePath", release.getCanonicalPath)
-            .option("prePath", preliminary.getCanonicalPath)
-            .option("preRelease", preRelease.getCanonicalPath)
             .option("commitPath", callbackPath.getCanonicalPath).load()
             .writeStream.outputMode("update").option("mode", "atLeastOnce")
             .option("checkpointLocation", checkpoint.getCanonicalPath)
@@ -1243,50 +1244,63 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             finally stopElapsedNs.set(System.nanoTime() - started)
           })
           try {
-            val firstWait = if (stage == "ack") preliminary else entered
+            val firstWait = entered
             eventually(timeout(30.seconds)) { assert(firstWait.length() > 0) }
-            assert(semaphore.hasQueuedThreads)
-            assert(!callbackPath.exists())
-            eventually(timeout(30.seconds)) {
-              val frames = execution.queryExecutionThread.getStackTrace.map(_.getMethodName)
-              assert(frames.contains("planRealTimePartitions"))
-              assert(frames.contains(if (stage == "body") "readBytes" else "readStatus"))
-            }
-            if (stopMode == "async-error") {
-              injection.failureCreateAtomicRegex = Seq(".*/commits/1")
-              injection.delayCreateAtomicRegex = Seq.empty
-              semaphore.release()
-            } else {
-              stopper.start()
-            }
-            if (stage == "ack") preRelease.createNewFile()
-            if (!forceStop || stage == "ack") {
-              if (stage != "ack") release.createNewFile()
+            if (stage == "ack") {
+              assert(callbackPath.exists())
               eventually(timeout(30.seconds)) {
-                assert(execution.queryExecutionThread.getStackTrace.exists {
-                  _.getMethodName == "stopAsyncProgressTracking"
-                })
+                val frames = execution.queryExecutionThread.getStackTrace.map(_.getMethodName)
+                assert(frames.contains("commit") && frames.contains("readInt"))
               }
-              injection.delayCreateAtomicRegex = Seq.empty
-              semaphore.release()
-              if (stage == "ack") {
-                eventually(timeout(30.seconds)) {
-                  assert(entered.length() > 0)
-                  val frames = execution.queryExecutionThread.getStackTrace.map(_.getMethodName)
-                  assert(frames.contains("commit") && frames.contains("readInt"))
-                }
-                if (!forceStop) release.createNewFile()
-              }
-            }
-            if (stopMode == "grace" && stage != "ack") {
               val input = scala.io.Source.fromFile(firstWait)
               val pid = try input.mkString.toLong finally input.close()
-              eventually(timeout(20.seconds)) {
-                assert(!ProcessHandle.of(pid).isPresent || !ProcessHandle.of(pid).get().isAlive)
+              assert(ProcessHandle.of(pid).isPresent && ProcessHandle.of(pid).get().isAlive)
+              stopper.start()
+              if (!forceStop) {
+                eventually(timeout(10.seconds)) {
+                  assert(stopper.getStackTrace.exists {
+                    _.getMethodName == "interruptAndAwaitExecutionThreadTermination"
+                  })
+                }
+                release.createNewFile()
               }
-              assert(System.nanoTime() - stopStartedNs.get() >= 10.seconds.toNanos)
-              injection.delayCreateAtomicRegex = Seq.empty
-              semaphore.release()
+            } else {
+              assert(semaphore.hasQueuedThreads)
+              assert(!callbackPath.exists())
+              eventually(timeout(30.seconds)) {
+                val frames = execution.queryExecutionThread.getStackTrace.map(_.getMethodName)
+                assert(frames.contains("planRealTimePartitions"))
+                assert(frames.contains(if (stage == "body") "readBytes" else "readStatus"))
+              }
+              if (stopMode == "async-error") {
+                injection.failureCreateAtomicRegex = Seq(".*/commits/1")
+                injection.delayCreateAtomicRegex = Seq.empty
+                semaphore.release()
+              } else {
+                stopper.start()
+              }
+              if (!forceStop) {
+                release.createNewFile()
+                eventually(timeout(30.seconds)) {
+                  assert(execution.queryExecutionThread.getStackTrace.exists { frame =>
+                    frame.getClassName ==
+                      classOf[AsyncProgressTrackingMicroBatchExecution].getName &&
+                      frame.getMethodName == "cleanup"
+                  })
+                }
+                injection.delayCreateAtomicRegex = Seq.empty
+                semaphore.release()
+              }
+              if (stopMode == "grace") {
+                val input = scala.io.Source.fromFile(firstWait)
+                val pid = try input.mkString.toLong finally input.close()
+                eventually(timeout(20.seconds)) {
+                  assert(!ProcessHandle.of(pid).isPresent || !ProcessHandle.of(pid).get().isAlive)
+                }
+                assert(System.nanoTime() - stopStartedNs.get() >= 10.seconds.toNanos)
+                injection.delayCreateAtomicRegex = Seq.empty
+                semaphore.release()
+              }
             }
             stopper.join(if (stopMode == "grace") 30000 else 10000)
             assert(!stopper.isAlive)
@@ -1349,7 +1363,6 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             injection.failureCreateAtomicRegex = Seq.empty
             semaphore.release()
             release.createNewFile()
-            preRelease.createNewFile()
             stopper.join(10000)
             if (execution.queryExecutionThread.isAlive) query.stop()
             semaphore.drainPermits()
