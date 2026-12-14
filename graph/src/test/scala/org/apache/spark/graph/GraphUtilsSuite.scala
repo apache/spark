@@ -68,8 +68,9 @@ class GraphUtilsSuite extends QueryTest with SharedSparkSession {
 
   test("names follow the case sensitivity of the session") {
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
-      assert(refs(col("DST.Age"), expr("Src.NAME")) ==
-        Map("dst" -> Set("age"), "src" -> Set("name")))
+      assert(
+        refs(col("DST.Age"), expr("Src.NAME")) ==
+          Map("dst" -> Set("age"), "src" -> Set("name")))
       assert(refs(to_json(col("SRC"))) == Map("src" -> Set("id", "age", "name", "address")))
     }
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {

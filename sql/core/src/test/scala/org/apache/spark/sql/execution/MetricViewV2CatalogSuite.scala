@@ -17,11 +17,12 @@
 
 package org.apache.spark.sql.execution
 
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.{NoSuchViewException, ViewAlreadyExistsException}
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTableCatalog, Relation, RelationCatalog, TableCatalog, TableDependency, TableSummary, View}
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, Constants, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
@@ -485,6 +486,73 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
     }
   }
 
+  test("v2 metric view source cannot reference a temporary function") {
+    withTestCatalogTables {
+      withUserDefinedFunction("norm" -> true) {
+        spark.udf.register("norm", (s: String) => s.toLowerCase(Locale.ROOT))
+        Seq(
+          MetricView("0.1", AssetSource(fullSourceTableName),
+            Some("norm(region) = 'region_1'"), metricViewColumns),
+          MetricView("0.1", AssetSource(fullSourceTableName),
+            Some(s"region IN (SELECT norm(region) FROM $fullSourceTableName)"),
+            metricViewColumns),
+          MetricView("0.1",
+            SQLSource(s"SELECT * FROM $fullSourceTableName WHERE norm(region) = 'region_1'"),
+            None, metricViewColumns)
+        ).foreach { metricView =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              createMetricView(fullMetricViewName, metricView)
+            },
+            condition = "INVALID_TEMP_OBJ_REFERENCE",
+            parameters = Map(
+              "obj" -> "VIEW",
+              "objName" -> s"`$testCatalogName`.`$testNamespace`.`$metricViewName`",
+              "tempObj" -> "FUNCTION",
+              "tempObjName" -> "`norm`"))
+        }
+      }
+    }
+  }
+
+  test("CREATE OR REPLACE VIEW compares full v2 names of metric views it reads") {
+    // `testcat.a.b.v` and `testcat.b.v` share their last namespace segment and name.
+    val deepName = s"$testCatalogName.a.b.v"
+    val shallowName = s"$testCatalogName.b.v"
+    withTestCatalogTables {
+      sql(s"CREATE NAMESPACE $testCatalogName.a")
+      sql(s"CREATE NAMESPACE $testCatalogName.a.b")
+      sql(s"CREATE NAMESPACE $testCatalogName.b")
+      try {
+        createMetricView(deepName,
+          MetricView("0.1", AssetSource(fullSourceTableName), None, metricViewColumns))
+        sql(s"CREATE VIEW $shallowName AS SELECT 1 AS count_sum")
+
+        // A different view with a similar name is not a cycle.
+        sql(s"CREATE OR REPLACE VIEW $shallowName AS " +
+          s"SELECT measure(count_sum) AS count_sum FROM $deepName")
+        checkAnswer(sql(s"SELECT * FROM $shallowName"), Row(3))
+
+        // A view reading itself through `measure()` is.
+        val deepIdent = s"`$testCatalogName`.`a`.`b`.`v`"
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"CREATE OR REPLACE VIEW $deepName AS " +
+              s"SELECT measure(count_sum) AS count_sum FROM $deepName")
+          },
+          condition = "RECURSIVE_VIEW",
+          parameters = Map(
+            "viewIdent" -> deepIdent,
+            "newPath" -> s"$deepIdent -> $deepIdent"))
+      } finally {
+        scala.util.Try(sql(s"DROP VIEW IF EXISTS $shallowName"))
+        scala.util.Try(sql(s"DROP VIEW IF EXISTS $deepName"))
+        sql(s"DROP NAMESPACE IF EXISTS $testCatalogName.b CASCADE")
+        sql(s"DROP NAMESPACE IF EXISTS $testCatalogName.a CASCADE")
+      }
+    }
+  }
+
   // ============================================================
   // Section 2: Dependency extraction
   // ============================================================
@@ -641,6 +709,27 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
   // Section 3: SELECT cases
   // ============================================================
 
+
+  test("v2 metric view resolves its source in the namespace it was created in") {
+    withTestCatalogTables {
+      try {
+        sql(s"USE $testCatalogName.$testNamespace")
+        createMetricView(fullMetricViewName,
+          MetricView("0.1", AssetSource(sourceTableName), where = None, select = metricViewColumns))
+        sql(s"CREATE TABLE $testCatalogName.other.$sourceTableName USING foo AS " +
+          "SELECT 'region_9' AS region, 1000 AS count, 1.0 AS price")
+        val expected = sql(s"SELECT sum(count) FROM $fullSourceTableName")
+        // Another namespace with the same table name, and another catalog.
+        Seq(s"$testCatalogName.other", "spark_catalog.default").foreach { namespace =>
+          sql(s"USE $namespace")
+          checkAnswer(sql(s"SELECT measure(count_sum) FROM $fullMetricViewName"), expected)
+        }
+      } finally {
+        sql("USE spark_catalog.default")
+        scala.util.Try(sql(s"DROP TABLE IF EXISTS $testCatalogName.other.$sourceTableName"))
+      }
+    }
+  }
 
   test("SELECT measure(...) from a v2 metric view returns aggregated rows") {
     withTestCatalogTables {

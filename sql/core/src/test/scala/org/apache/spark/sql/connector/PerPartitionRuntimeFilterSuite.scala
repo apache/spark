@@ -48,6 +48,7 @@ import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
+import org.apache.spark.util.sketch.BloomFilter
 
 /**
  * Tests per-partition runtime bloom filters, which the scan of the application side applies as a
@@ -949,6 +950,121 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
     }
   }
 
+  test("the per-partition expected number of items and number of bits take the place of the " +
+      "global ones") {
+    createTables()
+    withSQLConf(
+        CBO_ENABLED.key -> "false",
+        RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "300",
+        RUNTIME_BLOOM_FILTER_NUM_BITS.key -> "2400",
+        RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS.key -> "600",
+        RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS.key -> "6000") {
+      withoutGlobalBloomFilter("dim") {
+        assert(executedSizes(join()) == Seq((400L, 4000L)),
+          "twice the 600 expected items and the 6000 bits over 3 keys")
+      }
+    }
+  }
+
+  test("a per-partition bloom filter has a creation side threshold of its own") {
+    // A creation side over the threshold of a bloom filter of all its keys can get a per-partition
+    // one. Its shares are then checked against the per-partition threshold. `dim` has 3 partition
+    // keys.
+    withSQLConf(CBO_ENABLED.key -> "false") {
+      createTables()
+      val size = creationSideSize("dim")
+      // At a quarter of it, the creation side needs 4 partition keys or more.
+      withoutGlobalBloomFilter("dim") {
+        withSQLConf(
+            RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key -> (size / 4).toString) {
+          val df = join()
+          assert(perPartitionFilters(df).size == 1, "test setup: the rule added it")
+          checkAnswer(df, expectedRows)
+          assert(storageFilterScans(df.queryExecution.executedPlan).isEmpty,
+            df.queryExecution.executedPlan)
+        }
+      }
+      // At half of it, the creation side spans 2 per-partition thresholds, so it needs 2 partition
+      // keys.
+      val half = (size + 1) / 2
+      withSQLConf(
+          RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD.key -> (size / 4).toString,
+          RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key -> half.toString,
+          RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "300",
+          RUNTIME_BLOOM_FILTER_NUM_BITS.key -> "2400") {
+        assert(executedSizes(join()) == Seq((200L, 1600L)),
+          "twice the 300 expected items and the 2400 bits over 3 keys")
+      }
+    }
+  }
+
+  test("with a row count, each per-partition bloom filter gets the number of bits its share of " +
+      "the row count needs for its expected false positive probability") {
+    // With CBO, the creation side of `dim` with `flag = 1` keeps a row count. CBO estimates 3,
+    // one for each of its 3 partition keys, though its 4 rows are 3 in bucket 1 and 1 in bucket 3.
+    createTables()
+    withSQLConf(CBO_ENABLED.key -> "true") {
+      withoutGlobalBloomFilter("dim") {
+        // Without a probability, each gets the bits of a bloom filter of a whole creation side.
+        assert(executedSizes(join()) == Seq((1L, BloomFilter.optimalNumOfBits(1L,
+          conf.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS),
+          conf.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS)))))
+        withSQLConf(RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.01") {
+          assert(executedSizes(join()) == Seq((1L, BloomFilter.optimalNumOfBits(1L, 0.01))))
+        }
+      }
+    }
+  }
+
+  test("each per-partition bloom filter gets the number of bits its share of the expected items " +
+      "needs for its expected false positive probability") {
+    createTables()
+    def numBits(fpp: Double): Long = BloomFilter.optimalNumOfBits(200L, fpp)
+    withSQLConf(
+        CBO_ENABLED.key -> "false",
+        RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "300",
+        RUNTIME_BLOOM_FILTER_NUM_BITS.key -> "2400") {
+      withoutGlobalBloomFilter("dim") {
+        // The per-partition bloom filters take the global probability.
+        withSQLConf(RUNTIME_BLOOM_FILTER_FPP.key -> "0.01") {
+          assert(executedSizes(join()) == Seq((200L, numBits(0.01))))
+          // Their own takes its place.
+          withSQLConf(RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.001") {
+            assert(executedSizes(join()) == Seq((200L, numBits(0.001))))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62757: each per-partition bloom filter with an expected false positive " +
+      "probability gets the number of hash functions of its share of the expected items, even " +
+      "over the max number of items") {
+    createTables()
+    withSQLConf(
+        CBO_ENABLED.key -> "false",
+        RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "300",
+        RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "100",
+        RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.01",
+        LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "3") {
+      withoutGlobalBloomFilter("dim") {
+        val df = join()
+        df.collect()
+        val bloomFilters = storageFilterScans(df.queryExecution.executedPlan)
+          .flatMap(_.bloomFilterAggregate.toSeq.flatMap(_.collect {
+            case a: BaseAggregateExec => a
+          }))
+          .flatMap(_.aggregateExpressions.flatMap(_.collect {
+            case b: BloomFilterAggregate => b.createAggregationBuffer()
+          }))
+          .distinct
+        val numBits = BloomFilter.optimalNumOfBits(200L, 0.01)
+        assert(bloomFilters == Seq(BloomFilter.create(200L, numBits)),
+          "twice the 300 expected items over 3 keys")
+      }
+    }
+  }
+
   test("the scan reads without the bloom filters when the creation side has too few partition " +
       "keys for the size threshold") {
     // The creation side is 4 times the threshold, but `dim` has only 3 partition keys. So a share
@@ -1312,6 +1428,96 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
               df.queryExecution.executedPlan)
             val (_, _, probed) = factReadsOf(join(), probes = Seq(1L, 3L, 5L, 9L))
             assert(probed == Set("1" -> Set(1L, 5L, 9L), "3" -> Set(3L)), probed)
+            // SPARK-62688: with folding, the aggregate folds the two bloom filters to different
+            // sizes, and the scan checks each. At 1e-12, with 40 hash functions, the group of 1
+            // and 9 folds to 2 words and the group of 5 to 1 word. A thousand expected items for
+            // each threshold's worth of the creation side keep the share of a key within what
+            // those bits hold at 1e-12, so it sets no hash functions.
+            withSQLConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> "65536",
+                RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "1e-12",
+                RUNTIME_BLOOM_FILTER_PER_PARTITION_FOLD_ENABLED.key -> "true",
+                LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "3",
+                RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS.key -> "1000") {
+              checkAnswer(join(), expectedRows)
+              assert(factReadsOf(join(), probes = Seq(1L, 3L, 5L, 9L))._3 == probed)
+            }
+          }
+        }
+      }
+    }
+
+    test(s"SPARK-62688: with folding, a key with several bloom filters keeps the false positive " +
+        s"probability of each (AQE $adaptive)") {
+      // As above, the key 5 gets a group of its own in the partition of bucket 1. Folded, its one
+      // item takes one word, and the group of the other ids of bucket 1 more.
+      createBucketFunction() { input =>
+        if (input.getLong(1) == 5L) null else BucketFunction.produceResult(input)
+      }
+      createTables()
+      val more = (0 until 100).map(i => 1001L + 4 * i)
+      sql("INSERT INTO testcat.ns.dim VALUES " + more.map(id => s"($id, 1)").mkString(", "))
+      withSQLConf(ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> "65536",
+          RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.01",
+          RUNTIME_BLOOM_FILTER_PER_PARTITION_FOLD_ENABLED.key -> "true",
+          LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "3",
+          CBO_ENABLED.key -> "false",
+          RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS.key -> "1000") {
+        withoutGlobalBloomFilter("dim") {
+          checkAnswer(join(), expectedRows)
+          // Ids of bucket 1 that `dim` does not hold. About 1% of them pass the folded bloom
+          // filter of the group of 1, 9 and the 100 more ids, and none would pass it unfolded.
+          // One bloom filter of all of them at the size of the one of 5 would keep all of them.
+          val present = Seq(1L, 5L, 9L) ++ more
+          val absent = (0 until 1000).map(i => 100001L + 4 * i)
+          val (_, _, probed) = factReadsOf(join(), probes = present ++ absent)
+          val kept = probed.collect { case ("1", p) => p }
+          assert(kept.nonEmpty && kept.forall { p =>
+            val passed = p.count(absent.contains[Any])
+            present.forall(p.contains) && passed > 0 && passed < 100
+          }, probed)
+        }
+      }
+    }
+
+    test(s"SPARK-62688: with folding, each per-partition bloom filter gets the bits of the " +
+        s"creation side's expected items, up to the max, and the aggregate folds it " +
+        s"(AQE $adaptive)") {
+      createTables()
+      withSQLConf(ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> "65536",
+          RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.5",
+          RUNTIME_BLOOM_FILTER_PER_PARTITION_FOLD_ENABLED.key -> "true",
+          LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "3",
+          CBO_ENABLED.key -> "false",
+          RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS.key -> "1000000") {
+        withoutGlobalBloomFilter("dim") {
+          checkAnswer(join(), expectedRows)
+          // Without CBO the Filter on the creation side drops its row count, so the creation side
+          // expects a million items for each threshold's worth of its size, two million here.
+          // Their bits are over the max. Their share over the 3 keys of `dim` overfills 65536 bits
+          // at 0.5, which hold 45426 items, so the share is the expected number of items. Either
+          // gives 1 hash function.
+          assert(executedSizes(join()) == Seq((666667L, 65536L)))
+          // Folded to 0.5, the bloom filter of bucket 1, which holds 1, 5 and 9, keeps some of the
+          // ids from 100 to 299 too. At 65536 bits, it would keep none of them.
+          val absent = (100L until 300L)
+          val (_, _, probed) = factReadsOf(join(), probes = Seq(1L, 5L, 9L) ++ absent)
+          val kept = probed.collect { case ("1", p) => p }
+          assert(kept.nonEmpty && kept.forall(p =>
+            Set[Any](1L, 5L, 9L).subsetOf(p) && p.exists(absent.contains[Any])), probed)
+          // A creation side that expects few items gets the bits they need, one word here.
+          withSQLConf(RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS.key -> "10") {
+            assert(executedSizes(join()) == Seq((44L, 64L)))
+          }
+          // Version 2 bloom filters do not fold, so they get the sizes they get without folding.
+          val unfolded =
+            withSQLConf(RUNTIME_BLOOM_FILTER_PER_PARTITION_FOLD_ENABLED.key -> "false") {
+              executedSizes(join())
+            }
+          assert(unfolded.nonEmpty && unfolded != Seq((666667L, 65536L)), unfolded)
+          withSQLConf(LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "2") {
+            assert(executedSizes(join()) == unfolded)
           }
         }
       }

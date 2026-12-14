@@ -44,11 +44,25 @@ object MimaExcludes {
   lazy val v45excludes: Seq[Problem => Boolean] = v44excludes ++ Seq(
     // [SPARK-60775][SQL][PYTHON] Add SparkSession.getOrCreateDataFrame
     ProblemFilters.exclude[ReversedMissingMethodProblem](
-      "org.apache.spark.sql.SparkSession.getOrCreateDataFrame")
+      "org.apache.spark.sql.SparkSession.getOrCreateDataFrame"),
+    // [SPARK-60177][SQL] Support CREATE OR REPLACE for metric views in the session catalog
+    ProblemFilters.exclude[IncompatibleResultTypeProblem](
+      "org.apache.spark.sql.metricview.logical.ResolvedMetricView.identifier"),
+    ProblemFilters.exclude[IncompatibleMethTypeProblem](
+      "org.apache.spark.sql.metricview.logical.ResolvedMetricView.copy"),
+    ProblemFilters.exclude[IncompatibleResultTypeProblem](
+      "org.apache.spark.sql.metricview.logical.ResolvedMetricView.copy$default$1"),
+    ProblemFilters.exclude[IncompatibleMethTypeProblem](
+      "org.apache.spark.sql.metricview.logical.ResolvedMetricView.this"),
+    ProblemFilters.exclude[IncompatibleMethTypeProblem](
+      "org.apache.spark.sql.metricview.logical.ResolvedMetricView.apply")
   )
 
   // Exclude rules for 4.4.x from 4.3.0 (add 4.4-specific filters below as needed).
   lazy val v44excludes: Seq[Problem => Boolean] = v43excludes ++ Seq(
+    // [SPARK-57500][SQL] The private MySQLDialect no longer overrides this method.
+    ProblemFilters.exclude[InaccessibleMethodProblem](
+      "org.apache.spark.sql.connector.util.V2ExpressionSQLBuilder.escapeStringLiteralForLikePattern"),
     // [SPARK-60217][SQL] Remove the unused createZstdInputStream overload that built a default
     // Hadoop conf; callers pass the read's conf to the remaining overload.
     ProblemFilters.exclude[DirectMissingMethodProblem](

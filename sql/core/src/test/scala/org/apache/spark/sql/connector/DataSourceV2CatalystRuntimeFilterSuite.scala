@@ -118,6 +118,45 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
     }
   }
 
+  test("an unused CHAR does not change scalar partition pruning") {
+    val tbl = s"$catalogName.orders"
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      withTable(tbl) {
+        sql(s"CREATE TABLE $tbl (units INT, code CHAR(4), part INT) USING $v2Source " +
+          "PARTITIONED BY (part) TBLPROPERTIES('fully-pushed-filter-attributes' = 'part')")
+        sql(s"INSERT INTO $tbl VALUES (0, 'old', 0), (2, 'new', 1)")
+        val latest = s"part = (SELECT max(part) FROM $tbl)"
+        val missing = s"part = (SELECT max(part) FROM $tbl WHERE units < 0)"
+        val unitPrice = "CASE WHEN units < 0 THEN 0 ELSE 100 DIV units END > 0"
+        def ordersWhere(condition: String): DataFrame =
+          sql(s"SELECT units FROM $tbl WHERE $condition")
+
+        for (inScan <- Seq("false", "true")) {
+          withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan) {
+            // Both the partition filter and the division read only raw columns. The scan fully
+            // enforces the scalar filter, so the division never sees the zero denominator.
+            Seq(s"$unitPrice AND $latest" -> Seq(Row(2)),
+              s"$missing AND $unitPrice" -> Seq.empty[Row]).foreach { case (condition, expected) =>
+              val df = ordersWhere(condition)
+              assertScalarSubqueryRuntimeFilters(df)
+              assertScalarSubqueryEvaluatedAfterScan(df, expected = false)
+              checkAnswer(df, expected)
+            }
+            val stateful = ordersWhere(s"rand(42) > 0.5 AND $latest")
+            assertScalarSubqueryRuntimeFilters(stateful)
+          }
+        }
+      }
+    }
+  }
+
   test("Catalyst runtime filtering fixture fully pushes only identity partition sources") {
     val tbl = s"$catalogName.tbl_transformed_fully_pushed"
     val dim = s"$catalogName.dim_transformed_fully_pushed"

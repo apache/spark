@@ -30,7 +30,7 @@ import scala.util.control.NonFatal
 import com.google.common.collect.Lists
 import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.{SparkEnv, SparkException}
+import org.apache.spark.{SparkEnv, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.api.python.SimplePythonFunction
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.IntegratedUDFTestUtils
@@ -47,6 +47,20 @@ import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.ArrayImplicits._
 
 class SparkConnectSessionHolderSuite extends SharedSparkSession {
+
+  test("SPARK-62402: inactive operations cache expiration bounds") {
+    // A static conf, read from `SparkEnv` when a session first uses the cache.
+    val sparkConf = SparkEnv.get.conf
+    val key = Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS.key
+    val previous = sparkConf.getOption(key)
+    try {
+      sparkConf.set(key, Long.MaxValue.toString)
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      assert(sessionHolder.listInactiveOperations().isEmpty)
+    } finally {
+      previous.fold(sparkConf.remove(key))(sparkConf.set(key, _))
+    }
+  }
 
   test("DataFrame cache: Successful put and get") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
@@ -653,6 +667,30 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
   test("listInactiveOperations returns empty for new session") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     assert(sessionHolder.listInactiveOperations().isEmpty)
+  }
+
+  test("SPARK-62546: Reject a negative inactive operations cache expiration") {
+    val key = Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS.key
+    val serverConf = spark.sharedState.conf
+    try {
+      // Each Spark Connect session is a new session of the server, which applies the static
+      // configs of the server.
+      serverConf.set(key, "-1")
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          spark.newSession().conf.get(key)
+        },
+        condition = "INVALID_CONF_VALUE.REQUIREMENT",
+        parameters = Map(
+          "confName" -> key,
+          "confValue" -> "-60000ms",
+          "confRequirement" -> "The expiration time must be non-negative."))
+      // Zero, which expires inactive operations at once, is still allowed.
+      serverConf.set(key, "0")
+      assert(spark.newSession().conf.get(key) === "0")
+    } finally {
+      serverConf.remove(key)
+    }
   }
 
   test("listActiveOperationIds returns all active operations") {

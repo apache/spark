@@ -104,6 +104,10 @@ case class BatchEvalPythonUDTFExec(
     }
   }
 
+  override def withRequiredChildOutput(
+      requiredChildOutput: Seq[Attribute]): BatchEvalPythonUDTFExec =
+    copy(requiredChildOutput = requiredChildOutput)
+
   override protected def withNewChildInternal(newChild: SparkPlan): BatchEvalPythonUDTFExec =
     copy(child = newChild)
 }
