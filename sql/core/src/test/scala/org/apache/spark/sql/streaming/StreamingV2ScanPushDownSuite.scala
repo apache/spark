@@ -34,12 +34,13 @@ import org.apache.spark.sql.catalyst.{InternalRow, ProjectingInternalRow, Struct
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, ArrayContains, AttributeReference, AttributeSet, BoundReference, Cast, Divide, EqualTo, EvalMode, Expression, GetArrayItem, GetStructField, GreaterThan, In, IsNotNull, LeafExpression, LessThan, Literal, Or, OuterReference, Pow, Predicate => CatalystPredicate, Rand, RLike, ScalarSubquery, ScalaUDF, TypeOf}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, InferFiltersFromConstraints, InferFiltersFromGenerate, PruneFilters}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.trees.TreePattern.CAPTURED_CHAR_ATTRIBUTE
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.ArrayData
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.StreamingCharPadding
 import org.apache.spark.sql.classic.{Dataset, ExpressionUtils, SparkSession}
 import org.apache.spark.sql.connector.catalog.{BufferedRows, Identifier, InMemoryBaseTable, InMemoryTableCatalog, MetadataColumn, SupportsMetadataColumns, SupportsRead, Table, TableCapability}
@@ -54,7 +55,7 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{PredicateUtils, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources.{Filter => SourceFilter}
-import org.apache.spark.sql.types.{ArrayType, BooleanType, CharType, DataType, DoubleType, IntegerType, LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, CharType, DataType, DoubleType, IntegerType, LongType, MetadataBuilder, StringType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -2034,6 +2035,32 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
             check(s"SELECT * FROM partial_union UNION ALL ${branch("v")}", "xyz", "xyz", "a")
             check(s"${branch("v")} UNION ALL SELECT * FROM partial_union", "a", "xyz", "xyz")
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62533: the single-pass resolver binds a Dataset column to its union's policy") {
+    // The single-pass resolver does not resolve streaming relations, but a foreachBatch Dataset
+    // can carry a stream's CHAR read policy.
+    val padding = StreamingCharPadding
+    val declared = new MetadataBuilder()
+      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "char(3)").build()
+    def input(policy: padding.Value): Dataset[Row] = Dataset.ofRows(spark, LocalRelation(
+      AttributeReference("k", StringType, nullable = true, padding.mark(declared, policy))()))
+    val p = input(padding.Raw)
+    val u = p.union(input(padding.Padded))
+    // An unsupported plan fails here instead of falling back to the fixed-point analyzer.
+    for (singlePass <- Seq(false, true)) {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        for (c <- Seq(u("k"), p("k"))) {
+          val bound = u.select(c).queryExecution.analyzed.output.head
+          assert(padding.get(bound.metadata).contains(padding.Mixed), singlePass)
+          assert(CharVarcharUtils.getRawTypeString(bound.metadata).contains("char(3)"))
         }
       }
     }
