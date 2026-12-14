@@ -865,7 +865,8 @@ object DataSourceV2Relation {
       DataSourceV2Relation(r.table, output, r.catalog, r.identifier, r.options, r.timeTravelSpec,
         None)(policy)
     } else {
-      // Keep the cached input, but use the current settings for the projection above it.
+      // Keep the cached input and its CHAR/VARCHAR types. The read projection above it keeps those
+      // types too, but takes its read mode and nested NOT NULL handling from the current settings.
       val read = policy.copy(tableFirstClassTypes = r.readPolicy.tableFirstClassTypes)
       if (read == r.readPolicy) r.newInstance() else {
         DataSourceV2Relation(r.table, r.output.map(_.newInstance()), r.catalog, r.identifier,

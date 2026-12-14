@@ -1258,8 +1258,9 @@ trait CharVarcharTestSuite extends QueryTest {
 
   test("SPARK-62940: read-side CHAR padding keeps the column type when the CHAR/VARCHAR type " +
     "configs change after the table is resolved") {
-    // The compared values fill the CHAR length, so the results do not depend on whether a
-    // comparison pads its shorter side.
+    // The literals compared with c either fill the CHAR length or match no row whether or not they
+    // are padded, and the join compares c with the STRING column s, which a comparison does not
+    // pad, so the results do not depend on whether a comparison pads its shorter side.
     def checkQueries(): Unit = {
       checkAnswer(sql("SELECT id FROM t WHERE c = 'abcde'"), Row(2))
       checkAnswer(sql("SELECT id FROM t WHERE c IN ('abcde', 'xyz')"), Row(2))

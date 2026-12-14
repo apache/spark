@@ -179,8 +179,9 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         // hit is the type of the cached input rather than the current setting.
         val (read, mapping) = ApplyCharTypePaddingHelper.readSidePadding(r, cleanedRelation,
           attr => CharVarcharUtils.getRawType(attr.metadata).map { raw =>
-            CharVarcharUtils.addPaddingForScan(attr, raw, mode,
-              CharVarcharUtils.hasCharVarchar(attr.dataType), r.readPolicy.trustNestedNotNull)
+            lazy val firstClassTypes = CharVarcharUtils.hasCharVarchar(attr.dataType)
+            CharVarcharUtils.addPaddingForScan(attr, raw, mode, firstClassTypes,
+              r.readPolicy.trustNestedNotNull)
           }.getOrElse(attr))
         read match {
           // Rebuilding a nullable struct can widen its fields' nullability or drop their
