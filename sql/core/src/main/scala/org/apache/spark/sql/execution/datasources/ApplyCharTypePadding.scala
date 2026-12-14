@@ -276,7 +276,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         }
         val (read, mapping) = ApplyCharTypePaddingHelper.readSidePadding(r, cleanedRelation,
           attr => CharVarcharUtils.getRawType(attr.metadata).map { raw =>
-            CharVarcharUtils.addPaddingForScan(attr, raw, mode, r.readPolicy.firstClassTypes)
+            CharVarcharUtils.addPaddingForScan(attr, raw, mode, r.readPolicy.firstClassTypes,
+              r.readPolicy.trustNestedNotNull)
           }.getOrElse(attr))
         read match {
           // Rebuilding a nullable struct can widen its fields' nullability or drop their
@@ -324,7 +325,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         val projectList = relation.output.map { attr =>
           CharVarcharUtils.getRawType(attr.metadata).map { rawType =>
             CharVarcharUtils.addPaddingForScan(
-              attr, rawType, mode, CharVarcharUtils.hasCharVarchar(attr.dataType)) match {
+              attr, rawType, mode, CharVarcharUtils.hasCharVarchar(attr.dataType),
+              CharVarcharUtils.trustsNestedNotNull(conf)) match {
               case ne: NamedExpression => ne
               case other =>
                 Alias(other, attr.name)(
@@ -353,7 +355,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
             case Some(rawType) =>
               val raw = cleaned.newInstance()
               val value = CharVarcharUtils.addPaddingForScan(
-                raw, rawType, mode, CharVarcharUtils.hasCharVarchar(attr.dataType))
+                raw, rawType, mode, CharVarcharUtils.hasCharVarchar(attr.dataType),
+                relation.readNormalization.forall(_.trustNestedNotNull))
               raw -> Alias(value, attr.name)(exprId = attr.exprId, qualifier = attr.qualifier,
                 explicitMetadata = Some(attr.metadata))
             case None => cleaned -> attr
