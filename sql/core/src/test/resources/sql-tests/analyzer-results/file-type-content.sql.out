@@ -171,6 +171,66 @@ Project [try_cast(loadfilecontent(f#x) as string) AS f#x]
 
 
 -- !query
+SELECT string(f) FROM files WHERE id = 1
+-- !query analysis
+Project [cast(loadfilecontent(f#x) as string) AS f#x]
++- Filter (id#x = 1)
+   +- SubqueryAlias files
+      +- View (`files`, [id#x, f#x])
+         +- Project [cast(id#x as int) AS id#x, cast(f#x as file) AS f#x]
+            +- Union false, false
+               :- Union false, false
+               :  :- Union false, false
+               :  :  :- Union false, false
+               :  :  :  :- Union false, false
+               :  :  :  :  :- Union false, false
+               :  :  :  :  :  :- Project [1 AS id#x, cast(named_struct(uri, file:///no/such/dir/a.bin, offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :  :  :  :  +- OneRowRelation
+               :  :  :  :  :  +- Project [2 AS id#x, cast(named_struct(uri, file:///no/such/dir/b.bin, offset, 5, size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :  :  :     +- OneRowRelation
+               :  :  :  :  +- Project [3 AS id#x, cast(named_struct(uri, file:///no/such/dir/c.bin, offset, cast(null as bigint), size, -1, content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :  :     +- OneRowRelation
+               :  :  :  +- Project [4 AS id#x, cast(named_struct(uri, , offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :     +- OneRowRelation
+               :  :  +- Project [5 AS id#x, cast(null as file) AS f#x]
+               :  :     +- OneRowRelation
+               :  +- Project [6 AS id#x, cast(named_struct(uri, file:///no/such/dir/d.bin, offset, 0, size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :     +- OneRowRelation
+               +- Project [7 AS id#x, cast(named_struct(uri, file:///no/such/dir/e.bin, offset, -1, size, 2, content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+                  +- OneRowRelation
+
+
+-- !query
+SELECT binary(f) FROM files WHERE id = 1
+-- !query analysis
+Project [cast(loadfilecontent(f#x) as binary) AS f#x]
++- Filter (id#x = 1)
+   +- SubqueryAlias files
+      +- View (`files`, [id#x, f#x])
+         +- Project [cast(id#x as int) AS id#x, cast(f#x as file) AS f#x]
+            +- Union false, false
+               :- Union false, false
+               :  :- Union false, false
+               :  :  :- Union false, false
+               :  :  :  :- Union false, false
+               :  :  :  :  :- Union false, false
+               :  :  :  :  :  :- Project [1 AS id#x, cast(named_struct(uri, file:///no/such/dir/a.bin, offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :  :  :  :  +- OneRowRelation
+               :  :  :  :  :  +- Project [2 AS id#x, cast(named_struct(uri, file:///no/such/dir/b.bin, offset, 5, size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :  :  :     +- OneRowRelation
+               :  :  :  :  +- Project [3 AS id#x, cast(named_struct(uri, file:///no/such/dir/c.bin, offset, cast(null as bigint), size, -1, content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :  :     +- OneRowRelation
+               :  :  :  +- Project [4 AS id#x, cast(named_struct(uri, , offset, cast(null as bigint), size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :  :  :     +- OneRowRelation
+               :  :  +- Project [5 AS id#x, cast(null as file) AS f#x]
+               :  :     +- OneRowRelation
+               :  +- Project [6 AS id#x, cast(named_struct(uri, file:///no/such/dir/d.bin, offset, 0, size, cast(null as bigint), content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+               :     +- OneRowRelation
+               +- Project [7 AS id#x, cast(named_struct(uri, file:///no/such/dir/e.bin, offset, -1, size, 2, content_type, cast(null as string), checksum, cast(null as string)) as file) AS f#x]
+                  +- OneRowRelation
+
+
+-- !query
 SELECT CAST(f AS BINARY) FROM files WHERE id = 2
 -- !query analysis
 Project [cast(loadfilecontent(f#x) as binary) AS f#x]
@@ -471,9 +531,10 @@ Project [try_cast(loadfilecontent(f#x) as binary) AS f#x]
 
 
 -- !query
-SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS STRING) FROM files WHERE id = 5
+SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS STRING), string(f), binary(f)
+FROM files WHERE id = 5
 -- !query analysis
-Project [cast(loadfilecontent(f#x) as binary) AS f#x, cast(loadfilecontent(f#x) as string) AS f#x, try_cast(loadfilecontent(f#x) as string) AS f#x]
+Project [cast(loadfilecontent(f#x) as binary) AS f#x, cast(loadfilecontent(f#x) as string) AS f#x, try_cast(loadfilecontent(f#x) as string) AS f#x, cast(loadfilecontent(f#x) as string) AS f#x, cast(loadfilecontent(f#x) as binary) AS f#x]
 +- Filter (id#x = 5)
    +- SubqueryAlias files
       +- View (`files`, [id#x, f#x])
@@ -767,6 +828,50 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "startIndex" : 8,
     "stopIndex" : 21,
     "fragment" : "CAST(f AS INT)"
+  } ]
+}
+
+
+-- !query
+SELECT int(f) FROM files
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"f\"",
+    "srcType" : "\"FILE\"",
+    "targetType" : "\"INT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 13,
+    "fragment" : "int(f)"
+  } ]
+}
+
+
+-- !query
+SELECT date(f) FROM files
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"f\"",
+    "srcType" : "\"FILE\"",
+    "targetType" : "\"DATE\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 14,
+    "fragment" : "date(f)"
   } ]
 }
 

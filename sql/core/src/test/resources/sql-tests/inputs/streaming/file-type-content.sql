@@ -3,6 +3,7 @@
 DROP TABLE IF EXISTS streaming_sql_golden_file_type_content_source;
 DROP TABLE IF EXISTS streaming_sql_golden_file_type_content_sink;
 DROP TABLE IF EXISTS streaming_sql_golden_file_type_content_failed_sink;
+DROP TABLE IF EXISTS streaming_sql_golden_file_type_content_function_sink;
 
 CREATE TABLE streaming_sql_golden_file_type_content_source (id INT, f FILE EXTERNAL) USING parquet;
 INSERT INTO streaming_sql_golden_file_type_content_source
@@ -30,6 +31,16 @@ FROM STREAM(streaming_sql_golden_file_type_content_source);
 
 REFRESH FLOW streaming_sql_golden_file_type_content_failed_flow;
 
+CREATE TABLE streaming_sql_golden_file_type_content_function_sink (id INT, s STRING) USING parquet;
+
+CREATE FLOW streaming_sql_golden_file_type_content_function_flow AS
+INSERT INTO streaming_sql_golden_file_type_content_function_sink BY NAME
+SELECT id, string(f) AS s
+FROM STREAM(streaming_sql_golden_file_type_content_source);
+
+REFRESH FLOW streaming_sql_golden_file_type_content_function_flow;
+
+DROP TABLE streaming_sql_golden_file_type_content_function_sink;
 DROP TABLE streaming_sql_golden_file_type_content_source;
 DROP TABLE streaming_sql_golden_file_type_content_sink;
 DROP TABLE streaming_sql_golden_file_type_content_failed_sink;

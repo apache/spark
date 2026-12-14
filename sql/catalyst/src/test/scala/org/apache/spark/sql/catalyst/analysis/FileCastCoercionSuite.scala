@@ -17,6 +17,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Cast, EvalMode, Expression, Literal}
 import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Project}
@@ -156,10 +157,23 @@ class FileCastCoercionSuite extends AnalysisTest {
     }
   }
 
-  test("the function forms string(f) and binary(f) do not read") {
-    // FunctionRegistry.castAlias builds a cast without the user tag, so the rule leaves it.
-    Seq(StringType, BinaryType).foreach { to =>
-      val cast = Cast(external, to, evalMode = EvalMode.ANSI)
+  test("type-name functions read a FILE only for STRING and BINARY") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true", SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      Seq("string" -> StringType, "binary" -> BinaryType).foreach { case (name, to) =>
+        val cast = FunctionRegistry.builtin.lookupFunction(FunctionIdentifier(name), Seq(external))
+          .asInstanceOf[Cast]
+        assert(cast.containsTag(Cast.FUNCTION_CAST))
+        assert(!cast.containsTag(Cast.USER_SPECIFIED_CAST))
+        checkAnalysis(project(cast), rewritten(external, to, EvalMode.ANSI, failOnError = true))
+      }
+      Seq("boolean", "int", "date").foreach { name =>
+        val cast = FunctionRegistry.builtin.lookupFunction(FunctionIdentifier(name), Seq(external))
+          .asInstanceOf[Cast]
+        assert(cast.containsTag(Cast.FUNCTION_CAST))
+        assert(FileCastCoercion(cast) eq cast)
+      }
+      val s = AttributeReference("s", StringType)()
+      val cast = FunctionRegistry.builtin.lookupFunction(FunctionIdentifier("binary"), Seq(s))
       assert(FileCastCoercion(cast) eq cast)
     }
   }

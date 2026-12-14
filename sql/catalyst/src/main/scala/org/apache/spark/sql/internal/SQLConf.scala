@@ -911,7 +911,8 @@ object SQLConf {
         "data sources store FILE columns. For a Parquet table whose data schema holds a FILE, " +
         "V2 aggregate pushdown answers an aggregation from the file footers only when every " +
         "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. A cast of " +
-        "a FILE value to BINARY or STRING reads the file where the expression is evaluated: " +
+        "a FILE value to BINARY or STRING, including string(f) and binary(f), reads the file " +
+        "where the expression is evaluated: " +
         "in the tasks, or on the driver for the operators that evaluate expressions there " +
         "while a query runs, such as the projection of a top-N collect. TRY_CAST returns NULL " +
         "for an invalid value or range, a missing file, a short read, a read above " +

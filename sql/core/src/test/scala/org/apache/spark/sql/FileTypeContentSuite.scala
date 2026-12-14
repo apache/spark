@@ -38,7 +38,7 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.FileScan
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{call_function, col}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{StreamTest, Trigger}
 import org.apache.spark.sql.types._
@@ -166,29 +166,38 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
   }
 
   test("bytes that are not UTF-8 are kept by the cast to STRING") {
-    val bytes = Array[Byte](0x41, 0xff.toByte, 0xfe.toByte, 0x42)
-    withTempDir { dir =>
-      withFilesView((1, ref(writeFile(dir, "bin", bytes)))) {
-        checkAnswer(sql("SELECT CAST(f AS BINARY) FROM files"), Row(bytes))
-        // The cast to STRING does not validate or change the bytes, as the cast of a BINARY does
-        // not.
-        checkAnswer(
-          sql("SELECT CAST(CAST(f AS STRING) AS BINARY), " +
-            "is_valid_utf8(CAST(f AS BINARY)), is_valid_utf8(CAST(f AS STRING)) FROM files"),
-          Row(bytes, false, false))
-        checkAnswer(
-          sql("SELECT CAST(f AS STRING) = CAST(CAST(f AS BINARY) AS STRING) FROM files"),
-          Row(true))
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      val bytes = Array[Byte](0x41, 0xff.toByte, 0xfe.toByte, 0x42)
+      withTempDir { dir =>
+        withFilesView((1, ref(writeFile(dir, "bin", bytes)))) {
+          checkAnswer(sql("SELECT CAST(f AS BINARY) FROM files"), Row(bytes))
+          checkAnswer(sql("SELECT binary(f), CAST(string(f) AS BINARY) FROM files"),
+            Row(bytes, bytes))
+          // The cast to STRING does not validate or change the bytes, as the cast of a BINARY does
+          // not.
+          checkAnswer(
+            sql("SELECT CAST(CAST(f AS STRING) AS BINARY), " +
+              "is_valid_utf8(CAST(f AS BINARY)), is_valid_utf8(CAST(f AS STRING)) FROM files"),
+            Row(bytes, false, false))
+          checkAnswer(
+            sql("SELECT CAST(f AS STRING) = CAST(CAST(f AS BINARY) AS STRING) FROM files"),
+            Row(true))
+        }
       }
     }
   }
 
   test("the target STRING may have a collation") {
-    withTempDir { dir =>
-      withFilesView((1, ref(writeFile(dir, "a.txt", utf8("Hello"))))) {
-        val df = sql("SELECT CAST(f AS STRING COLLATE UTF8_LCASE) AS s FROM files")
-        assert(df.schema("s").dataType === StringType("UTF8_LCASE"))
-        checkAnswer(df.filter("s = 'hello'"), Row("Hello"))
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        withFilesView((1, ref(writeFile(dir, "a.txt", utf8("Hello"))))) {
+          val df = sql("SELECT CAST(f AS STRING COLLATE UTF8_LCASE) AS s FROM files")
+          assert(df.schema("s").dataType === StringType("UTF8_LCASE"))
+          checkAnswer(df.filter("s = 'hello'"), Row("Hello"))
+          val function = sql("SELECT string(f) COLLATE UTF8_LCASE AS s FROM files")
+          assert(function.schema("s").dataType === StringType("UTF8_LCASE"))
+          checkAnswer(function.filter("s = 'hello'"), Row("Hello"))
+        }
       }
     }
   }
@@ -856,11 +865,7 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
             "SELECT CASE WHEN id = 1 THEN f ELSE 'x' END FROM files" ->
               "CASE WHEN id = 1 THEN f ELSE 'x' END",
             "SELECT upper(f) FROM files" ->
-              "upper(f)",
-            "SELECT string(f) FROM files" ->
-              "string(f)",
-            "SELECT binary(f) FROM files" ->
-              "binary(f)")
+              "upper(f)")
           val queries = Seq(
             ("SELECT concat(f, 'x') FROM files", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
               Map("inputSql" -> "\"f\"", "inputType" -> file, "paramIndex" -> "first",
@@ -885,11 +890,6 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
             ("SELECT upper(f) FROM files", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
               Map("inputSql" -> "\"f\"", "inputType" -> file, "paramIndex" -> "first",
                 "requiredType" -> "\"STRING\"", "sqlExpr" -> "\"upper(f)\"")),
-            // The functions that are named like a type are not a cast that the user wrote.
-            ("SELECT string(f) FROM files", "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-              Map("sqlExpr" -> "\"f\"", "srcType" -> file, "targetType" -> "\"STRING\"")),
-            ("SELECT binary(f) FROM files", "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-              Map("sqlExpr" -> "\"f\"", "srcType" -> file, "targetType" -> "\"BINARY\"")),
             ("INSERT INTO strings SELECT f FROM files",
               "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
               Map("tableName" -> "`spark_catalog`.`default`.`strings`", "colName" -> "`s`",
@@ -919,31 +919,96 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("the functions string(f) and binary(f) do not read the file") {
-    withTempDir { dir =>
-      val uri = writeFile(dir, "a.txt", digits)
-      withLiteralFilesView((1, uri, None, None)) {
-        Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
-            withClue(s"single-pass $singlePass: ") {
-              checkError(
-                exception = intercept[AnalysisException](
-                  spark.table("files").selectExpr("string(f)")),
-                condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-                parameters = Map(
-                  "sqlExpr" -> "\"f\"", "srcType" -> "\"FILE\"", "targetType" -> "\"STRING\""),
-                context = ExpectedContext(fragment = "string(f)", start = 0, stop = 8))
-              // The cast forms read the file.
-              assert(sql("SELECT CAST(f AS STRING), f::string FROM files").collect().toSeq ===
-                Seq(Row("0123456789", "0123456789")))
+  test("implicit FILE casts fail in both ANSI modes") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val uri = writeFile(dir, "a.txt", digits)
+        withLiteralFilesView((1, uri, None, None)) {
+          withTable("strings") {
+            sql("CREATE TABLE strings (s STRING) USING parquet")
+            Seq("false", "true").foreach { ansi =>
+              Seq("false", "true").foreach { singlePass =>
+                withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi,
+                    SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                    SQLConf.STORE_ASSIGNMENT_POLICY.key -> "ANSI") {
+                  val queries = Seq("SELECT concat(f, 'x') FROM files",
+                    "SELECT f = 'x' FROM files", "SELECT coalesce(f, 'x') FROM files")
+                  queries.foreach { query =>
+                    withClue(s"ansi=$ansi, single-pass=$singlePass, $query: ") {
+                      intercept[AnalysisException](sql(query))
+                    }
+                  }
+                  if (singlePass == "false") {
+                    intercept[AnalysisException](sql("INSERT INTO strings SELECT f FROM files"))
+                  }
+                }
+              }
             }
           }
         }
-        // The functions of other types are unchanged.
-        checkAnswer(sql("SELECT string(1), binary('a'), int('7') FROM files LIMIT 1"),
-          Row("1", utf8("a"), 7))
-        assert(sql("SELECT string(id) FROM files").columns.toSeq === Seq("id"))
       }
+    }
+  }
+
+  test("type-name functions read a FILE like CAST") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val uri = writeFile(dir, "a.txt", digits)
+        val missing = new File(dir, "missing.txt").toURI.toString
+        withLiteralFilesView((1, uri, None, None), (2, missing, None, None)) {
+          Seq("false", "true").foreach { ansi =>
+            Seq("false", "true").foreach { singlePass =>
+              withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi,
+                  SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+                withClue(s"ansi=$ansi, single-pass=$singlePass: ") {
+                  val df = sql("SELECT string(f), binary(f), CAST(f AS STRING), " +
+                    "CAST(f AS BINARY), f::string FROM files WHERE id = 1")
+                  assert(df.columns.toSeq === Seq("f", "f", "f", "f", "f"))
+                  assert(df.collect().toSeq === Seq(Row("0123456789", digits,
+                    "0123456789", digits, "0123456789")))
+                  val fromDataset = spark.table("files").where("id = 1")
+                  val expressions = fromDataset.selectExpr("string(f)", "binary(f)")
+                  assert(expressions.columns.toSeq === Seq("f", "f"))
+                  assert(expressions.collect().toSeq === Seq(Row("0123456789", digits)))
+                  val functions = fromDataset.select(
+                    call_function("string", col("f")), call_function("binary", col("f")))
+                  assert(functions.columns.toSeq === Seq("f", "f"))
+                  assert(functions.collect().toSeq === Seq(Row("0123456789", digits)))
+                  Seq("string", "binary").foreach { name =>
+                    checkLoadError("LOAD_FILE_ERROR.FILE_NOT_EXISTS", Map("path" -> missing)) {
+                      sql(s"SELECT $name(f) FROM files WHERE id = 2").collect()
+                    }
+                  }
+                  Seq("boolean", "int", "date").foreach { name =>
+                    val e = intercept[AnalysisException](sql(s"SELECT $name(f) FROM files"))
+                    assert(e.getCondition.startsWith("DATATYPE_MISMATCH"))
+                  }
+                }
+              }
+            }
+          }
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+            val other = sql("SELECT string(id), binary(id), string('a'), binary('a'), int('7') " +
+              "FROM files WHERE id = 1")
+            assert(other.columns.take(4).toSeq === Seq("id", "id", "a", "a"))
+            checkAnswer(other, Row("1", Array[Byte](0, 0, 0, 1), "a", utf8("a"), 7))
+          }
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+            intercept[AnalysisException](sql("SELECT binary(id) FROM files"))
+          }
+        }
+      }
+    }
+  }
+
+  test("type-name functions of other types keep their default collation") {
+    withView("function_cast_collation") {
+      sql("CREATE VIEW function_cast_collation DEFAULT COLLATION UTF8_LCASE AS " +
+        "SELECT string(i) AS s, CAST(i AS STRING) AS c FROM VALUES (1) AS t(i)")
+      val df = spark.table("function_cast_collation")
+      assert(df.schema("s").dataType === StringType)
+      assert(df.schema("c").dataType === StringType("UTF8_LCASE"))
+      checkAnswer(df, Row("1", "1"))
     }
   }
 

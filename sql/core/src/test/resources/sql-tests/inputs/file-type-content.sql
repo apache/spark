@@ -25,6 +25,8 @@ SELECT CAST(f AS BINARY) FROM files WHERE id = 1;
 SELECT CAST(f AS STRING) FROM files WHERE id = 1;
 SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 1;
 SELECT TRY_CAST(f AS STRING) FROM files WHERE id = 1;
+SELECT string(f) FROM files WHERE id = 1;
+SELECT binary(f) FROM files WHERE id = 1;
 
 -- A size is required whenever an offset is set, an offset of 0 included.
 SELECT CAST(f AS BINARY) FROM files WHERE id = 2;
@@ -43,7 +45,8 @@ SELECT CAST(f AS BINARY) FROM files WHERE id = 4;
 SELECT TRY_CAST(f AS BINARY) FROM files WHERE id = 4;
 
 -- A NULL FILE is NULL.
-SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS STRING) FROM files WHERE id = 5;
+SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS STRING), string(f), binary(f)
+FROM files WHERE id = 5;
 
 -- The rows that are not selected, and a column that is not used, are not read.
 SELECT id, CAST(f AS STRING) FROM files WHERE id = 5;
@@ -67,6 +70,8 @@ SELECT f IN ('x', 'y') FROM files;
 SELECT coalesce(f, 'x') FROM files;
 SELECT upper(f) FROM files;
 SELECT CAST(f AS INT) FROM files;
+SELECT int(f) FROM files;
+SELECT date(f) FROM files;
 SELECT CAST(array(f) AS ARRAY<STRING>) FROM files;
 SELECT CAST(array(f) AS STRING) FROM files;
 SELECT CAST(named_struct('x', f) AS STRUCT<x: BINARY>) FROM files;

@@ -337,6 +337,12 @@ object Cast extends QueryErrorsBase {
   val RECOLORED_USER_CAST = new TreeNodeTag[Unit]("recolored_user_cast")
 
   /**
+   * Marks a cast built by a type-name function, without changing its naming or collation.
+   * FileCastCoercion uses this tag to recognize explicit function casts of FILE values.
+   */
+  val FUNCTION_CAST = new TreeNodeTag[Unit]("function_cast")
+
+  /**
    * Returns true iff we can cast `from` type to `to` type.
    */
   def canCast(from: DataType, to: DataType): Boolean = (from, to) match {

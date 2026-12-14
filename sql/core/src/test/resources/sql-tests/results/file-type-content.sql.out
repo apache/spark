@@ -67,6 +67,36 @@ NULL
 
 
 -- !query
+SELECT string(f) FROM files WHERE id = 1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+  "sqlState" : "22KD1",
+  "messageParameters" : {
+    "path" : "file:///no/such/dir/a.bin"
+  }
+}
+
+
+-- !query
+SELECT binary(f) FROM files WHERE id = 1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+  "sqlState" : "22KD1",
+  "messageParameters" : {
+    "path" : "file:///no/such/dir/a.bin"
+  }
+}
+
+
+-- !query
 SELECT CAST(f AS BINARY) FROM files WHERE id = 2
 -- !query schema
 struct<>
@@ -181,11 +211,12 @@ NULL
 
 
 -- !query
-SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS STRING) FROM files WHERE id = 5
+SELECT CAST(f AS BINARY), CAST(f AS STRING), TRY_CAST(f AS STRING), string(f), binary(f)
+FROM files WHERE id = 5
 -- !query schema
-struct<f:binary,f:string,f:string>
+struct<f:binary,f:string,f:string,f:string,f:binary>
 -- !query output
-NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL
 
 
 -- !query
@@ -489,6 +520,54 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "startIndex" : 8,
     "stopIndex" : 21,
     "fragment" : "CAST(f AS INT)"
+  } ]
+}
+
+
+-- !query
+SELECT int(f) FROM files
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"f\"",
+    "srcType" : "\"FILE\"",
+    "targetType" : "\"INT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 13,
+    "fragment" : "int(f)"
+  } ]
+}
+
+
+-- !query
+SELECT date(f) FROM files
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"f\"",
+    "srcType" : "\"FILE\"",
+    "targetType" : "\"DATE\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 14,
+    "fragment" : "date(f)"
   } ]
 }
 

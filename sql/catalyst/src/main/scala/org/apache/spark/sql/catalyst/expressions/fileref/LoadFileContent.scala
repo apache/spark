@@ -33,7 +33,8 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
 
 /**
  * Reads the bytes of a FILE value, see [[FileContentReader]] for which bytes it reads. The
- * analyzer puts it under the user's `CAST(file AS BINARY|STRING)`, see
+ * analyzer puts it under the user's `CAST(file AS BINARY|STRING)` or `binary(file)` or
+ * `string(file)`, see
  * [[org.apache.spark.sql.catalyst.analysis.FileCastCoercion]]; it is never written in a query.
  *
  * The expression reads when it is evaluated, in the tasks. It is marked expensive, as a UDF is,

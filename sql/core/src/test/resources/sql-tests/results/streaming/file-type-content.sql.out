@@ -24,6 +24,14 @@ struct<>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_file_type_content_function_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 CREATE TABLE streaming_sql_golden_file_type_content_source (id INT, f FILE EXTERNAL) USING parquet
 -- !query schema
 struct<>
@@ -110,6 +118,48 @@ org.apache.spark.SparkRuntimeException
     "path" : "file:///no/such/dir/a.bin"
   }
 }
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_file_type_content_function_sink (id INT, s STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_file_type_content_function_flow AS
+INSERT INTO streaming_sql_golden_file_type_content_function_sink BY NAME
+SELECT id, string(f) AS s
+FROM STREAM(streaming_sql_golden_file_type_content_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_file_type_content_function_flow
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+  "sqlState" : "22KD1",
+  "messageParameters" : {
+    "path" : "file:///no/such/dir/a.bin"
+  }
+}
+
+
+-- !query
+DROP TABLE streaming_sql_golden_file_type_content_function_sink
+-- !query schema
+struct<>
+-- !query output
+
 
 
 -- !query
