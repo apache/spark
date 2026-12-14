@@ -3250,7 +3250,9 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
   }
 
   test("SPARK-62801: V1 INSERT accepts an empty string for a NOT NULL data column") {
-    withSQLConf(SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL.key -> "true") {
+    withSQLConf(
+      SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL.key -> "true",
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
       withTable("t") {
         sql("CREATE TABLE t(s STRING NOT NULL) USING parquet")
         sql("INSERT INTO t SELECT ''")
