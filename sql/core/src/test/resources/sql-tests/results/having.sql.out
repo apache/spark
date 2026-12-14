@@ -546,3 +546,367 @@ DROP VIEW hav_outer
 struct<>
 -- !query output
 
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY VIEW hav_stores AS SELECT *, named_struct('status', status) AS info
+FROM VALUES (1, 'open'), (2, 'closed'), (3, 'open') AS t(store_id, status)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY VIEW hav_orders AS SELECT *, named_struct('status', status) AS info
+FROM VALUES (10, 1, 'shipped'), (11, 1, 'open'), (12, 2, 'open'), (13, 3, 'shipped')
+AS t(order_id, store_id, status)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY VIEW hav_shipments AS SELECT * FROM VALUES
+(10, 'done'), (11, 'done'), (12, 'done'), (13, 'done') AS t(order_id, status)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TEMPORARY FUNCTION hav_open_sum(status STRING) RETURNS BIGINT
+RETURN (SELECT sum(store_id) FROM hav_orders HAVING status = 'open')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`sum(store_id)`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 46,
+    "stopIndex" : 51,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY FUNCTION hav_open_sum_qualified(status STRING) RETURNS BIGINT
+RETURN (SELECT sum(store_id) FROM hav_orders HAVING hav_open_sum_qualified.status = 'open')
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 115,
+    "stopIndex" : 120,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING info.status = 'open')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`info`.`status`",
+    "proposal" : "`hav_orders`.`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 115,
+    "stopIndex" : 125,
+    "fragment" : "info.status"
+  } ]
+}
+
+
+-- !query
+SELECT s.store_id FROM hav_stores s WHERE EXISTS (SELECT o.order_id FROM hav_orders o WHERE o.store_id = s.store_id GROUP BY o.order_id HAVING status = 'open')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`order_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 144,
+    "stopIndex" : 149,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 171,
+    "stopIndex" : 176,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id, o.status, sh.status HAVING status = 'open')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 192,
+    "stopIndex" : 197,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING s.status = 'open')
+-- !query schema
+struct<store_id:int>
+-- !query output
+1
+3
+
+
+-- !query
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id, status HAVING status = 'open')
+-- !query schema
+struct<store_id:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING max(status) = 'open')
+-- !query schema
+struct<store_id:int>
+-- !query output
+2
+
+
+-- !query
+SELECT hav_open_sum_qualified('open'), hav_open_sum_qualified('closed')
+-- !query schema
+struct<hav_open_sum_qualified(open):bigint,hav_open_sum_qualified(closed):bigint>
+-- !query output
+7	NULL
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE status STRING DEFAULT 'open'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open'
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 58,
+    "stopIndex" : 63,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 60,
+    "stopIndex" : 65,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable	true
+
+
+-- !query
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open')
+-- !query schema
+struct<store_id:int>
+-- !query output
+1
+3
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open'
+-- !query schema
+struct<store_id:int>
+-- !query output
+1
+2
+3
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY FUNCTION hav_open_sum(status STRING) RETURNS BIGINT
+RETURN (SELECT sum(store_id) FROM hav_orders HAVING status = 'open')
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT hav_open_sum('open'), hav_open_sum('closed')
+-- !query schema
+struct<hav_open_sum(open):bigint,hav_open_sum(closed):bigint>
+-- !query output
+7	NULL
+
+
+-- !query
+RESET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE status
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY FUNCTION hav_open_sum
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY FUNCTION hav_open_sum_qualified
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP VIEW hav_stores
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP VIEW hav_orders
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP VIEW hav_shipments
+-- !query schema
+struct<>
+-- !query output
+

@@ -3776,4 +3776,50 @@ class SubquerySuite extends SharedSparkSession
       }
     }
   }
+
+  test("SPARK-62934: HAVING column that is ungrouped or ambiguous does not resolve to an outer " +
+    "column") {
+    withTempView("hav_stores", "hav_orders", "hav_shipments") {
+      sql("CREATE TEMPORARY VIEW hav_stores AS SELECT * " +
+        "FROM VALUES (1, 'open'), (2, 'closed'), (3, 'open') AS t(store_id, status)")
+      sql("CREATE TEMPORARY VIEW hav_orders AS SELECT * " +
+        "FROM VALUES (10, 1, 'shipped'), (11, 1, 'open'), (12, 2, 'open'), (13, 3, 'shipped') " +
+        "AS t(order_id, store_id, status)")
+      sql("CREATE TEMPORARY VIEW hav_shipments AS SELECT * FROM VALUES " +
+        "(10, 'done'), (11, 'done'), (12, 'done'), (13, 'done') AS t(order_id, status)")
+      def inStores(subquery: String): String =
+        s"SELECT s.store_id FROM hav_stores s WHERE s.store_id IN ($subquery)"
+      val ungroupedQuery =
+        inStores("SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open'")
+      // `status` is ambiguous among the joined inputs, even though both columns are grouped.
+      val ambiguousQuery = inStores("SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh " +
+        "ON sh.order_id = o.order_id GROUP BY o.store_id, o.status, sh.status " +
+        "HAVING status = 'open'")
+      val qualifiedQuery =
+        inStores("SELECT store_id FROM hav_orders GROUP BY store_id HAVING s.status = 'open'")
+
+      Seq(false, true).foreach { singlePassResolverEnabled =>
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassResolverEnabled.toString) {
+          Seq(ungroupedQuery, ambiguousQuery).foreach { query =>
+            val start = query.lastIndexOf("status")
+            checkError(
+              exception = intercept[AnalysisException](sql(query)),
+              condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+              sqlState = Some("42703"),
+              parameters = Map("objectName" -> "`status`", "proposal" -> "`store_id`"),
+              queryContext =
+                Array(ExpectedContext(fragment = "status", start = start, stop = start + 5)))
+          }
+        }
+      }
+      checkAnswer(sql(qualifiedQuery), Seq(Row(1), Row(3)))
+
+      withSQLConf(
+        SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key -> "true") {
+        // `status` resolves to `s.status`.
+        checkAnswer(sql(ungroupedQuery), Seq(Row(1), Row(3)))
+      }
+    }
+  }
 }

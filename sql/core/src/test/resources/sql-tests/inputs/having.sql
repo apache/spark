@@ -127,3 +127,49 @@ SELECT col2 FROM hav_outer GROUP BY col2 HAVING (SELECT max(col1)) > 1;
 SELECT col2 FROM hav_outer GROUP BY col2 HAVING (SELECT col1);
 
 DROP VIEW hav_outer;
+
+-- An ungrouped or ambiguous HAVING / ORDER BY column of the aggregate's input does not resolve to a
+-- same-named outer column, SQL function parameter or session variable.
+CREATE OR REPLACE TEMPORARY VIEW hav_stores AS SELECT *, named_struct('status', status) AS info
+FROM VALUES (1, 'open'), (2, 'closed'), (3, 'open') AS t(store_id, status);
+CREATE OR REPLACE TEMPORARY VIEW hav_orders AS SELECT *, named_struct('status', status) AS info
+FROM VALUES (10, 1, 'shipped'), (11, 1, 'open'), (12, 2, 'open'), (13, 3, 'shipped')
+AS t(order_id, store_id, status);
+CREATE OR REPLACE TEMPORARY VIEW hav_shipments AS SELECT * FROM VALUES
+(10, 'done'), (11, 'done'), (12, 'done'), (13, 'done') AS t(order_id, status);
+-- `status` in the function body is rejected when the function is created.
+CREATE TEMPORARY FUNCTION hav_open_sum(status STRING) RETURNS BIGINT
+RETURN (SELECT sum(store_id) FROM hav_orders HAVING status = 'open');
+CREATE OR REPLACE TEMPORARY FUNCTION hav_open_sum_qualified(status STRING) RETURNS BIGINT
+RETURN (SELECT sum(store_id) FROM hav_orders HAVING hav_open_sum_qualified.status = 'open');
+
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING info.status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE EXISTS (SELECT o.order_id FROM hav_orders o WHERE o.store_id = s.store_id GROUP BY o.order_id HAVING status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id, o.status, sh.status HAVING status = 'open');
+-- Valid: a table- or function-qualified outer name, a grouped column, an aggregate argument.
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING s.status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id, status HAVING status = 'open');
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING max(status) = 'open');
+SELECT hav_open_sum_qualified('open'), hav_open_sum_qualified('closed');
+
+DECLARE OR REPLACE VARIABLE status STRING DEFAULT 'open';
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open';
+SELECT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+
+-- The legacy behavior resolves these names to the outer column, function parameter or variable.
+SET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable=true;
+SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open');
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open';
+CREATE OR REPLACE TEMPORARY FUNCTION hav_open_sum(status STRING) RETURNS BIGINT
+RETURN (SELECT sum(store_id) FROM hav_orders HAVING status = 'open');
+SELECT hav_open_sum('open'), hav_open_sum('closed');
+RESET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable;
+
+DROP TEMPORARY VARIABLE status;
+DROP TEMPORARY FUNCTION hav_open_sum;
+DROP TEMPORARY FUNCTION hav_open_sum_qualified;
+DROP VIEW hav_stores;
+DROP VIEW hav_orders;
+DROP VIEW hav_shipments;

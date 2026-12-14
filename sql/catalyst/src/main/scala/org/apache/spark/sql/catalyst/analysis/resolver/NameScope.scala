@@ -827,6 +827,28 @@ class NameScope(
   }
 
   /**
+   * Whether [[multipartName]], which [[resolveMultipartName]] could not resolve, names an input
+   * column of the [[Aggregate]] of this scope that HAVING or ORDER BY cannot reference: one that is
+   * neither grouped nor under an aggregate function, or one that is ambiguous among these input
+   * columns. Such a name must stay unresolved rather than resolve to an outer column or a variable.
+   */
+  def isUnresolvableAggregateInputReference(
+      multipartName: Seq[String],
+      parameters: NameResolutionParameters): Boolean = {
+    canResolveNameByHiddenOutput && {
+      val hiddenCandidates =
+        getCandidatesForResolution(multipartName, canReferenceAggregatedAccessOnlyAttributes = true)
+          ._1
+          .filter(attribute => !outputById.containsKey(attribute.exprId))
+      val isUngrouped = !parameters.canReferenceAggregatedAccessOnlyAttributes &&
+        hiddenCandidates.exists(_.aggregatedAccessOnly)
+      val isAmbiguous = queryBlockScope.getBaseAggregate.isDefined &&
+        hiddenCandidates.map(_.exprId).distinct.size > 1
+      isUngrouped || isAmbiguous
+    }
+  }
+
+  /**
    * Try resolve [[multipartName]] using attributes from a relevant operator output. This algorithm
    * splits candidates from [[attributesForResolution]] into several groups and picks the best match
    * ensuring that there's no choice ambiguity.
@@ -1612,38 +1634,62 @@ class NameScopeStack(
       if (nameTargetFromCurrentScope.candidates.nonEmpty) {
         nameTargetFromCurrentScope
       } else {
-        val nameTargetFromOuterScope = resolveMultipartNameFromOuterScope(
-          multipartName = multipartName,
-          parameters = NameResolutionParameters(
-            canResolveNameByHiddenOutput = parameters.canResolveNameByHiddenOutputInSubquery,
-            canReferenceAggregatedAccessOnlyAttributes =
-              parameters.canReferenceAggregatedAccessOnlyAttributes
-          )
-        )
+        val nameTargetFromFallback = resolveMultipartNameFromOuterScopeOrAsVariable(
+          multipartName,
+          parameters
+        ).filterNot(_ => isUnresolvableAggregateInputReference(multipartName, parameters))
 
-        if (nameTargetFromOuterScope.candidates.nonEmpty) {
-          nameTargetFromOuterScope
-        } else {
-          val nameTargetFromVariableResolution = resolveMultipartNameAsVariable(
-            multipartName = multipartName,
-            parameters = NameResolutionParameters(
-              restrictTempVariableResolutionToReferredNames =
-                parameters.restrictTempVariableResolutionToReferredNames,
-              resolvingExecuteImmediate = parameters.resolvingExecuteImmediate,
-              referredTempVariableNames = parameters.referredTempVariableNames,
-              optionalNamePartIndices = parameters.optionalNamePartIndices
-            )
-          )
-
-          if (nameTargetFromVariableResolution.candidates.nonEmpty) {
-            nameTargetFromVariableResolution
-          } else {
-            tryResolveOptionalReferenceAsNull(multipartName, parameters)
-              .getOrElse(nameTargetFromCurrentScope)
-          }
+        nameTargetFromFallback.getOrElse {
+          tryResolveOptionalReferenceAsNull(multipartName, parameters)
+            .getOrElse(nameTargetFromCurrentScope)
         }
       }
     }
+  }
+
+  /**
+   * Resolves `multipartName`, which the current scope could not resolve, from the outer scope or
+   * else as a variable. See [[resolveMultipartName]] for more details.
+   */
+  private def resolveMultipartNameFromOuterScopeOrAsVariable(
+      multipartName: Seq[String],
+      parameters: NameResolutionParameters): Option[NameTarget] = {
+    val nameTargetFromOuterScope = resolveMultipartNameFromOuterScope(
+      multipartName = multipartName,
+      parameters = NameResolutionParameters(
+        canResolveNameByHiddenOutput = parameters.canResolveNameByHiddenOutputInSubquery,
+        canReferenceAggregatedAccessOnlyAttributes =
+          parameters.canReferenceAggregatedAccessOnlyAttributes
+      )
+    )
+
+    if (nameTargetFromOuterScope.candidates.nonEmpty) {
+      Some(nameTargetFromOuterScope)
+    } else {
+      val nameTargetFromVariableResolution = resolveMultipartNameAsVariable(
+        multipartName = multipartName,
+        parameters = NameResolutionParameters(
+          restrictTempVariableResolutionToReferredNames =
+            parameters.restrictTempVariableResolutionToReferredNames,
+          resolvingExecuteImmediate = parameters.resolvingExecuteImmediate,
+          referredTempVariableNames = parameters.referredTempVariableNames,
+          optionalNamePartIndices = parameters.optionalNamePartIndices
+        )
+      )
+
+      Some(nameTargetFromVariableResolution).filter(_.candidates.nonEmpty)
+    }
+  }
+
+  /**
+   * Whether `multipartName` must stay unresolved instead of resolving from an outer scope or as a
+   * variable (see [[NameScope.isUnresolvableAggregateInputReference]]).
+   */
+  private def isUnresolvableAggregateInputReference(
+      multipartName: Seq[String],
+      parameters: NameResolutionParameters): Boolean = {
+    !conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE) &&
+      current.isUnresolvableAggregateInputReference(multipartName, parameters)
   }
 
   /**

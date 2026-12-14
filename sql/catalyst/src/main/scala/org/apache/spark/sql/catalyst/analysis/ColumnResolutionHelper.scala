@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.SubExprUtils.wrapOuterReference
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.connector.catalog.CatalogManager
@@ -335,12 +336,12 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
 
     e.transformWithPruning(
       _.containsAnyPattern(UNRESOLVED_ATTRIBUTE, TEMP_RESOLVED_COLUMN)) {
+      case u: UnresolvedAttribute if !skip(u) && isAmbiguousAggregateInputColumn(u) =>
+        resolveAggregateInputColumnByFallback(u, resolve(u.nameParts))
       case u: UnresolvedAttribute if !skip(u) =>
         resolve(u.nameParts).getOrElse(u)
-      // Re-resolves `TempResolvedColumn` as outer references if it has tried to be resolved with
-      // Aggregate but failed.
       case t: TempResolvedColumn if t.hasTried =>
-        resolve(t.nameParts).getOrElse(t)
+        resolveAggregateInputColumnByFallback(t, resolve(t.nameParts))
     }
   }
 
@@ -367,21 +368,25 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       val resolved = e match {
         case u @ UnresolvedAttribute(nameParts) if !skip(u) =>
           val result = withPosition(u) {
-            resolve(nameParts, OptionalReferences.optionalNamePartIndices(u)).getOrElse(u) match {
-              // We trim unnecessary alias here. Note that, we cannot trim the alias at top-level,
-              case Alias(child, _) if !isTopLevel => child
-              case other => other
+            def resolvedVariable =
+              resolve(nameParts, OptionalReferences.optionalNamePartIndices(u)).map {
+                // We trim unnecessary alias here. Note that, we cannot trim the alias at top-level,
+                case Alias(child, _) if !isTopLevel => child
+                case other => other
+              }
+            if (isAmbiguousAggregateInputColumn(u)) {
+              resolveAggregateInputColumnByFallback(u, resolvedVariable)
+            } else {
+              resolvedVariable.getOrElse(u)
             }
           }
           result
 
-        // Re-resolves `TempResolvedColumn` as variable references if it has tried to be
-        // resolved with Aggregate but failed.
         case t: TempResolvedColumn if t.hasTried => withPosition(t) {
-          resolve(t.nameParts, OptionalReferences.optionalNamePartIndices(t)).getOrElse(t) match {
-            case _: UnresolvedAttribute => t
-            case other => other
-          }
+          resolveAggregateInputColumnByFallback(
+            t,
+            resolve(t.nameParts, OptionalReferences.optionalNamePartIndices(t))
+              .filterNot(_.isInstanceOf[UnresolvedAttribute]))
         }
 
         case _ => e.mapChildren(innerResolve(_, isTopLevel = false))
@@ -411,10 +416,44 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
           } catch {
             case ae: AnalysisException =>
               logDebug(ae.getMessage)
-              u
+              markAmbiguousAggregateInputColumn(u, ae)
           }
       }
     case _ => e
+  }
+
+  /**
+   * Tags `attribute` if `error` reports it as ambiguous among the input columns of an Aggregate.
+   * The tag is set in place: a tagged copy would equal `attribute`, so the transform would keep
+   * the untagged original.
+   */
+  private def markAmbiguousAggregateInputColumn(
+      attribute: UnresolvedAttribute,
+      error: AnalysisException): UnresolvedAttribute = {
+    if (error.getCondition == "AMBIGUOUS_REFERENCE") {
+      attribute.setTagValue(ColumnResolutionHelper.AMBIGUOUS_AGGREGATE_INPUT_COLUMN, ())
+    }
+    attribute
+  }
+
+  private def isAmbiguousAggregateInputColumn(attribute: UnresolvedAttribute): Boolean =
+    attribute.getTagValue(ColumnResolutionHelper.AMBIGUOUS_AGGREGATE_INPUT_COLUMN).isDefined
+
+  /**
+   * Resolves `column`, a name in HAVING or ORDER BY that matches an input column of an Aggregate
+   * but is neither grouped nor aggregated (a `TempResolvedColumn` that `hasTried`), or that is
+   * ambiguous among these input columns. As in the SQL standard, the innermost scope that defines
+   * the name owns it, so the name is kept unresolved and fails with `UNRESOLVED_COLUMN`, instead
+   * of resolving to `fallback`, a same-named outer column, SQL function parameter or SQL variable.
+   */
+  private def resolveAggregateInputColumnByFallback(
+      column: Expression,
+      fallback: => Option[Expression]): Expression = {
+    if (conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE)) {
+      fallback.getOrElse(column)
+    } else {
+      column
+    }
   }
 
   protected def resolveLateralColumnAlias(selectList: Seq[Expression]): Seq[Expression] = {
@@ -963,6 +1002,9 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
 }
 
 object ColumnResolutionHelper {
+  /** Marks an `UnresolvedAttribute` that is ambiguous among the input columns of an Aggregate. */
+  val AMBIGUOUS_AGGREGATE_INPUT_COLUMN: TreeNodeTag[Unit] =
+    TreeNodeTag[Unit]("ambiguousAggregateInputColumn")
 
   /**
    * Returns true if `resolveExprsAndAddMissingAttrs` can resolve a name below `plan` and add the
