@@ -2182,15 +2182,6 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("format" -> format))
   }
 
-  def archiveWithDataSourceV2UnsupportedError(format: String, path: String): Throwable = {
-    new AnalysisException(
-      errorClass = "UNSUPPORTED_FEATURE.ARCHIVE_WITH_DATA_SOURCE_V2",
-      messageParameters = Map(
-        "path" -> path,
-        "format" -> format,
-        "config" -> toSQLConf(SQLConf.USE_V1_SOURCE_LIST.key)))
-  }
-
   def dataPathNotExistError(path: String): Throwable = {
     new AnalysisException(
       errorClass = "PATH_NOT_FOUND",

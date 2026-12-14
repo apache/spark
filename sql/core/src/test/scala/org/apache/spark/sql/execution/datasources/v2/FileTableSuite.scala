@@ -16,16 +16,13 @@
  */
 package org.apache.spark.sql.execution.datasources.v2
 
-import java.io.File
-import java.nio.file.Files
 import java.util.{Collections => JCollections}
-import java.util.regex.Pattern
 
 import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.fs.FileStatus
 
-import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, LogicalWriteInfoImpl, WriteBuilder}
 import org.apache.spark.sql.execution.datasources.DataSource
@@ -99,35 +96,6 @@ class FileTableSuite extends SharedSparkSession {
       val table =
         new DummyFileTable(spark, options, Seq(pathName), expectedDataSchema, userSpecifiedSchema)
       assert(table.dataSchema == expectedDataSchema)
-    }
-  }
-
-  test("SPARK-62907: Reject an archive input only when the archive reader is enabled") {
-    withTempDir { dir =>
-      // The check looks only at the file name, so the content does not have to be an archive.
-      val archive = new File(dir, "data.tar")
-      Files.writeString(archive.toPath, "v")
-      val pathName = dir.getCanonicalPath
-      val options = new CaseInsensitiveStringMap(Map("path" -> pathName).asJava)
-      val expectedDataSchema = StructType(Seq(StructField("v", StringType, true)))
-      Seq(None, Some(expectedDataSchema)).foreach { userSpecifiedSchema =>
-        def newTable(): DummyFileTable = new DummyFileTable(
-          spark, options, Seq(pathName), expectedDataSchema, userSpecifiedSchema)
-        withSQLConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED.key -> "false") {
-          assert(newTable().dataSchema == expectedDataSchema)
-        }
-        withSQLConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED.key -> "true") {
-          checkError(
-            exception = intercept[AnalysisException](newTable().dataSchema),
-            condition = "UNSUPPORTED_FEATURE.ARCHIVE_WITH_DATA_SOURCE_V2",
-            sqlState = Some("0A000"),
-            parameters = Map(
-              "path" -> s".*${Pattern.quote(archive.getName)}",
-              "format" -> "Dummy",
-              "config" -> "\"spark.sql.sources.useV1SourceList\""),
-            matchPVals = true)
-        }
-      }
     }
   }
 

@@ -81,12 +81,6 @@ abstract class FileTable(
   }
 
   lazy val dataSchema: StructType = {
-    if (new FileSourceOptions(options.asCaseSensitiveMap.asScala.toMap).archiveFormatEnabled) {
-      fileIndex.allFiles().find(f => SupportsArchiveFormat.isArchivePath(f.getPath)).foreach { f =>
-        throw QueryCompilationErrors.archiveWithDataSourceV2UnsupportedError(
-          formatName, f.getPath.toString)
-      }
-    }
     val schema = userSpecifiedSchema.map { schema =>
       val partitionSchema = fileIndex.partitionSchema
       val resolver = sparkSession.sessionState.conf.resolver
