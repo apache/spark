@@ -1550,8 +1550,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       assert(intercept[SparkRuntimeException](
         sql(microsecondGap(GapFillBins.MAX_ADDED_ROWS + 1)).collect()).getMessage.startsWith(
         "[GAP_FILL_TOO_MANY_ROWS] GAP FILL would add 2147483633 rows for one input row, more " +
-          "than 2147483632, the array size limit of `sequence`. Use a wider BIN WIDTH, a " +
-          "shorter RANGE BETWEEN, or MAX GAP. SQLSTATE: 54000"))
+          "than the limit of 2147483632. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or " +
+          "MAX GAP. SQLSTATE: 54000"))
       // The whole range in 1 second bins, before and after one row. The bin of the row is not
       // added.
       checkTooManyRows("SELECT * FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00') AS t(ts) " +

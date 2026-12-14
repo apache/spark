@@ -3496,7 +3496,7 @@
   },
   "GAP_FILL_TOO_MANY_ROWS" : {
     "message" : [
-      "GAP FILL would add <numRows> rows for one input row, more than <limit>, the array size limit of `sequence`. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or MAX GAP."
+      "GAP FILL would add <numRows> rows for one input row, more than the limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or MAX GAP."
     ],
     "sqlState" : "54000"
   },
