@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.expressions
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.CollectionHasAsScala
 
+import org.apache.spark.TaskContext
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, GeneratorBuilder, MultiAlias}
@@ -93,8 +94,8 @@ trait Generator extends Expression {
 
   /**
    * Whether one input row can make more rows than fit in memory at once. Then the generated code
-   * of a Generate makes the rows of one input row one at a time, as the iterator of `eval` does,
-   * instead of all at once.
+   * of a Generate starts its own stage and makes the rows of one input row one at a time, as the
+   * iterator of `eval` does, instead of all at once.
    */
   def mayMakeManyRows: Boolean = false
 }
@@ -579,6 +580,9 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   // after it.
   private var stage = 0
   private var timeIsNull = false
+  // A long gap adds rows for a long time from one input row, so the iterator checks for a task
+  // kill every KILL_CHECK_INTERVAL added rows, across input rows, as BIN BY does.
+  private var addedSinceKillCheck = 0
 
   def start(input: InternalRow): this.type = {
     val rawTime = timeColumn.eval(input)
@@ -651,6 +655,12 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
       stage = 2
       row
     } else {
+      addedSinceKillCheck += 1
+      if (addedSinceKillCheck == GapFillRowsIterator.KILL_CHECK_INTERVAL) {
+        addedSinceKillCheck = 0
+        val context = TaskContext.get()
+        if (context != null) context.killTaskIfInterrupted()
+      }
       val bin = timeValue(bins.checked(bins.next()))
       added.update(0, bin)
       if (outputBinStart) added.update(binStartIndex, bin)
@@ -675,6 +685,11 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
     }
     if (outputIsGenerated) added.setBoolean(isGeneratedIndex, true)
   }
+}
+
+object GapFillRowsIterator {
+  /** The number of added rows between two checks for a task kill. */
+  val KILL_CHECK_INTERVAL: Int = 1024
 }
 
 /**

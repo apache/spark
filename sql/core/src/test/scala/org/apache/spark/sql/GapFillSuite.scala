@@ -21,7 +21,10 @@ import java.io.File
 import java.sql.Date
 import java.time.{Duration, LocalDateTime}
 
+import scala.concurrent.duration._
+
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions.{Alias, CodegenObjectFactoryMode, GapFillNeighbors, GapFillRows, Literal, WindowExpression}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
@@ -1059,7 +1062,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         Row("p2", null, 1, null, false),
         Row("p2", null, 2, null, false))
       checkAnswer(sql(query("")), rows)
-      // A partition whose rows all have a NULL time gets no rows, also with RANGE BETWEEN.
+      // A partition whose rows all have a NULL time keeps its rows and gets no added row, also
+      // with RANGE BETWEEN.
       checkAnswer(
         sql(query("RANGE BETWEEN TIMESTAMP_NTZ '2026-01-01 00:00:00' " +
           "AND TIMESTAMP_NTZ '2026-01-01 01:00:00'")),
@@ -1096,6 +1100,26 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           Row("p1", ntz("2026-01-01 00:30:00"), 5, true),
           Row("p1", ntz("2026-01-01 00:45:00"), 5, true),
           Row("p1", ntz("2026-01-01 01:10:00"), 8, false)))
+      // A series wholly before the range gets the bins of the range after its last row, and one
+      // wholly after it gets them before its first row, without a FFILL value. Neither gets the
+      // bin between its rows, which is outside the range.
+      checkAnswer(
+        sql("SELECT * FROM VALUES ('a', TIMESTAMP_NTZ '2025-12-31 22:00:00', 1), " +
+          "('a', TIMESTAMP_NTZ '2025-12-31 22:30:00', 2), " +
+          "('b', TIMESTAMP_NTZ '2026-01-01 02:00:00', 3), " +
+          "('b', TIMESTAMP_NTZ '2026-01-01 02:30:00', 4) AS t(p, ts, v) " +
+          "GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
+          "RANGE BETWEEN TIMESTAMP_NTZ '2026-01-01 00:00:00' " +
+          "AND TIMESTAMP_NTZ '2026-01-01 00:30:00' FILL (v FFILL) IS_GENERATED)"),
+        Seq(
+          Row("a", ntz("2025-12-31 22:00:00"), 1, false),
+          Row("a", ntz("2025-12-31 22:30:00"), 2, false),
+          Row("a", ntz("2026-01-01 00:00:00"), 2, true),
+          Row("a", ntz("2026-01-01 00:15:00"), 2, true),
+          Row("b", ntz("2026-01-01 00:00:00"), null, true),
+          Row("b", ntz("2026-01-01 00:15:00"), null, true),
+          Row("b", ntz("2026-01-01 02:00:00"), 3, false),
+          Row("b", ntz("2026-01-01 02:30:00"), 4, false)))
     }
   }
 
@@ -1340,13 +1364,37 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           "BIN WIDTH INTERVAL 15 MINUTES FILL (s FFILL, a FFILL, m FFILL, n FFILL, t9 FFILL) " +
           "IS_GENERATED) WHERE is_generated"),
         Row("v1", Seq(1), Map("k" -> 1), Row(1), "2026-01-01 00:01:00.123456789"))
-      // The rows come from a sort that reuses its buffers, so each value must be copied.
+      // The rows come from a sort that reuses its buffers, so a value that an added row takes from
+      // an earlier row must not point into them.
       checkAnswer(
         sql("SELECT count(*), count_if(s = concat('v', unix_seconds(ts) DIV 1800)) FROM (" +
           "SELECT timestamp_seconds(id * 1800) AS ts, concat('v', id) AS s FROM range(1000)) " +
           "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (s FFILL) IS_GENERATED) " +
           "WHERE is_generated"),
         Row(999, 999))
+    }
+  }
+
+  test("FFILL keeps its value when the window buffer has spilled") {
+    // The rows of one spill file of the window buffer are read into one reused buffer, and the
+    // interpreted projection of the frame copies a string only with the default collation, so the
+    // frame must copy the value that it keeps. Only every third row has a value, and the bytes of
+    // the pad of the rows between take its place. The query reads the pad, so that it stays in the
+    // buffer. A spill file holds up to 64 rows.
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "1",
+        SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.NO_CODEGEN.toString) {
+      checkAnswer(
+        sql("SELECT count(*), count_if(s = concat('v', (unix_seconds(ts) DIV 1800) - " +
+          "(unix_seconds(ts) DIV 1800) % 3)), count(pad) FROM (" +
+          "SELECT timestamp_seconds(id * 1800) AS ts, " +
+          "IF(id % 3 = 0, collate(concat('v', id), 'UTF8_LCASE'), NULL) AS s, " +
+          "repeat('x', 64) AS pad FROM range(300)) GAP FILL (ORDER BY ts " +
+          "BIN WIDTH INTERVAL 15 MINUTES FILL (s FFILL) IS_GENERATED) WHERE is_generated"),
+        Row(299, 299, 0))
     }
   }
 
@@ -1454,6 +1502,38 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
       // The gap has the most bins that one row can add.
       assert(sql(microsecondGap(GapFillBins.MAX_ADDED_ROWS)).limit(3).collect().length == 3)
+    }
+  }
+
+  test("GAP FILL checks for a task kill while it adds the rows of a gap") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      // Cancel the stage after its task starts to add the rows. Then only the kill check in the
+      // loop over the added rows can stop the task.
+      val listener = new SparkListener {
+        override def onTaskStart(taskStart: SparkListenerTaskStart): Unit = {
+          val stageId = taskStart.stageId
+          new Thread(() => {
+            Thread.sleep(2000)
+            sparkContext.cancelStage(stageId)
+          }).start()
+        }
+      }
+      sparkContext.addSparkListener(listener)
+      try {
+        // Each of 100 rows adds about 2 * 10^9 one-microsecond bins. The aggregate in the same
+        // stage takes every row, so the loop does not return between rows.
+        val ex = intercept[SparkException] {
+          sql("SELECT count(*) FROM (SELECT timestamp_micros(id * 2000000000) AS ts " +
+            "FROM range(100)) GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 MICROSECOND)").collect()
+        }
+        assert(Option(ex.getCause).getOrElse(ex).getMessage.contains("cancelled"), ex)
+        sparkContext.listenerBus.waitUntilEmpty(20.seconds.toMillis)
+        eventually(timeout(20.seconds)) {
+          assert(sparkContext.statusTracker.getExecutorInfos.map(_.numRunningTasks()).sum == 0)
+        }
+      } finally {
+        sparkContext.removeSparkListener(listener)
+      }
     }
   }
 
@@ -1808,6 +1888,36 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
               sqlState = "22008",
               parameters = Map("operation" -> "compute GAP FILL bin starts"))
           }
+        }
+      }
+    }
+  }
+
+  test("an expression with state above GAP FILL keeps one state in each code generation mode") {
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      // The stage returns after each row and goes on with the rows of the same input row on its
+      // next call, so its code must hold the state of monotonically_increasing_id only once.
+      val query = "SELECT monotonically_increasing_id() AS id FROM VALUES " +
+        "(TIMESTAMP_NTZ '2026-01-01 00:00:00'), (TIMESTAMP_NTZ '2026-01-01 03:00:00') AS t(ts) " +
+        "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)"
+      // Nothing above GAP FILL reads p, so a Project takes the place of the Window under the
+      // Generate, and GAP FILL still runs in the stage.
+      val overProject = "SELECT max(v) FROM VALUES " +
+        "('p1', TIMESTAMP_NTZ '2026-01-01 00:00:00', 1), " +
+        "('p1', TIMESTAMP_NTZ '2026-01-01 01:00:00', 2) AS t(p, ts, v) " +
+        "GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (v FFILL))"
+      codegenModes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          val wholeStageOn = mode.head._2 == "true"
+          val df = sql(query)
+          assert(generatorInCodegenStage(df) == wholeStageOn, mode)
+          val ids = df.collect().map(_.getLong(0))
+          assert(ids.length == 13 && ids.distinct.length == 13, (mode, ids.toSeq))
+          val pruned = sql(overProject)
+          assert(generatorInCodegenStage(pruned) == wholeStageOn, mode)
+          checkAnswer(pruned, Row(2))
         }
       }
     }
