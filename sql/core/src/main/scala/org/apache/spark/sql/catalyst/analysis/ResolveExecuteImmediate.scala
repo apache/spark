@@ -139,7 +139,7 @@ object ResolveExecuteImmediate {
       objectName = None, // No named object for EXECUTE IMMEDIATE, unlike views
       sqlText = Some(sqlString),
       startIndex = Some(0),
-      stopIndex = Some(sqlString.length - 1)
+      stopIndex = Some(sqlString.codePointCount(0, sqlString.length) - 1)
     )
 
     // Parse and analyze the inner statement with local variables hidden and EXECUTE IMMEDIATE
@@ -192,7 +192,12 @@ object ResolveExecuteImmediate {
       if (parsedPlan.isInstanceOf[CompoundBody]) {
         throw QueryCompilationErrors.sqlScriptInExecuteImmediate(sqlString)
       }
-      session.sessionState.analyzer.executeAndCheck(parsedPlan, new QueryPlanningTracker)
+      // A parse_sql call analyzes its payload with the call's own analyzer, and the payload sees
+      // only session variables, not the supplied locals.
+      val analyzer = CallAnalyzerRegistry.get().getOrElse(session.sessionState.analyzer)
+      SuppliedVariableRegistry.withoutLocals {
+        analyzer.executeAndCheck(parsedPlan, new QueryPlanningTracker)
+      }
     }
   }
 
@@ -227,14 +232,7 @@ object ResolveExecuteImmediate {
   private def extractOriginalText(queryExpr: Expression): String = {
     val origin = queryExpr.origin
     // Try to extract the original text from the origin information
-    (origin.sqlText, origin.startIndex, origin.stopIndex) match {
-      case (Some(sqlText), Some(startIndex), Some(stopIndex)) =>
-        // Extract the substring from the original SQL text
-        sqlText.substring(startIndex, stopIndex + 1)
-      case _ =>
-        // Fallback to the SQL representation if origin information is not available
-        queryExpr.sql
-    }
+    origin.sqlTextSlice.getOrElse(queryExpr.sql)
   }
 
   /**
@@ -264,6 +262,8 @@ object ResolveExecuteImmediate {
         }
       case None => null
     }
-    SqlScriptingContextManager.create(newContextManager).runWith(f)
+    SqlScriptingContextManager.create(newContextManager).runWith {
+      SuppliedLocalScopeRegistry.create(Nil).runWith(f)
+    }
   }
 }

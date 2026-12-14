@@ -19,7 +19,7 @@ package org.apache.spark.sql.jdbc
 
 import java.sql.{Date, SQLException, Timestamp, Types}
 import java.sql.Types.TIMESTAMP
-import java.time.LocalDateTime
+import java.time.{Instant, LocalDateTime}
 import java.util.Locale
 
 import scala.util.control.NonFatal
@@ -53,6 +53,10 @@ private case class OracleDialect() extends JdbcDialect with SQLConfHelper with N
 
   override def isSupportedFunction(funcName: String): Boolean =
     supportedFunctions.contains(funcName)
+
+  // Oracle rounds half away from zero when casting to an integral type.
+  override def truncateFractionalValue(expr: String, from: NumericType): Option[String] =
+    Some(s"TRUNC($expr)")
 
   override def isObjectNotFoundException(e: SQLException): Boolean = {
     e.getMessage.contains("ORA-00942") ||
@@ -213,8 +217,9 @@ private case class OracleDialect() extends JdbcDialect with SQLConfHelper with N
       case BINARY_DOUBLE => Some(DoubleType) // Value for OracleTypes.BINARY_DOUBLE
       case INTERVAL_YM => Some(YearMonthIntervalType())
       case INTERVAL_DS => Some(DayTimeIntervalType())
-      case TIMESTAMP if !conf.legacyOracleTimestampNTZMappingEnabled && typeName != null &&
-          typeName.toUpperCase(Locale.ROOT).matches("DATE|TIMESTAMP") =>
+      case TIMESTAMP if typeName != null &&
+          typeName.toUpperCase(Locale.ROOT).matches("DATE|TIMESTAMP") &&
+          zonelessTimestampAsNTZ(md) =>
         val metadata = if (md != null) md.build() else Metadata.empty
         // Absent scale metadata: Oracle TIMESTAMP defaults to TIMESTAMP(6).
         val scale = if (metadata.contains("scale")) metadata.getLong("scale").toInt else 6
@@ -224,6 +229,16 @@ private case class OracleDialect() extends JdbcDialect with SQLConfHelper with N
           isTimestampNTZ = true, scale = scale, preferTimestampNanos = preferNanos)
         Some(resolved)
       case _ => None
+    }
+  }
+
+  // JdbcUtils.getSchema passes the zonelessTimestampAsNTZ option through the column metadata.
+  private def zonelessTimestampAsNTZ(md: MetadataBuilder): Boolean = {
+    val metadata = if (md != null) md.build() else Metadata.empty
+    if (metadata.contains(JDBCOptions.JDBC_ZONELESS_TIMESTAMP_AS_NTZ)) {
+      metadata.getBoolean(JDBCOptions.JDBC_ZONELESS_TIMESTAMP_AS_NTZ)
+    } else {
+      timestampNTZAsWallClock
     }
   }
 
@@ -255,6 +270,8 @@ private case class OracleDialect() extends JdbcDialect with SQLConfHelper with N
     case stringValue: String => s"'${escapeSql(stringValue)}'"
     case timestampValue: Timestamp => "{ts '" + timestampValue + "'}"
     case localDateTimeValue: LocalDateTime => "{ts '" + Timestamp.valueOf(localDateTimeValue) + "'}"
+    case instantValue: Instant if !JdbcUtils.legacySessionZoneTimestampLiteral =>
+      s"{ts ${super.compileValue(instantValue)}}"
     case dateValue: Date => "{d '" + dateValue + "'}"
     case arrayValue: Array[Any] => arrayValue.map(compileValue).mkString(", ")
     case binaryValue: Array[Byte] =>

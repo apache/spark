@@ -44,7 +44,7 @@ import org.apache.spark.internal.LogKeys.{DATAFRAME_ID, SESSION_ID}
 import org.apache.spark.resource.{ExecutorResourceRequest, ResourceProfile, TaskResourceProfile, TaskResourceRequest}
 import org.apache.spark.sql.{AnalysisException, Column, Encoders, ForeachWriter, Row}
 import org.apache.spark.sql.catalyst.{expressions, AliasIdentifier, FunctionIdentifier, InternalRow, QueryPlanningTracker}
-import org.apache.spark.sql.catalyst.analysis.{ChangelogContextUtils, FunctionRegistry, GlobalTempView, LocalTempView, MultiAlias, RelationChanges, UnresolvedAlias, UnresolvedAttribute, UnresolvedDataFrameStar, UnresolvedDeduplicate, UnresolvedDeserializer, UnresolvedExtractValue, UnresolvedFunction, UnresolvedOrdinal, UnresolvedPlanId, UnresolvedRegex, UnresolvedRelation, UnresolvedStar, UnresolvedStarWithColumns, UnresolvedStarWithColumnsRenames, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTranspose}
+import org.apache.spark.sql.catalyst.analysis.{ChangelogContextUtils, FunctionRegistry, GlobalTempView, LocalTempView, MultiAlias, NamedStreamingRelation, RelationChanges, UnresolvedAlias, UnresolvedAttribute, UnresolvedDataFrameStar, UnresolvedDeduplicate, UnresolvedDeserializer, UnresolvedExtractValue, UnresolvedFunction, UnresolvedOrdinal, UnresolvedPlanId, UnresolvedRegex, UnresolvedRelation, UnresolvedStar, UnresolvedStarWithColumns, UnresolvedStarWithColumnsRenames, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTranspose}
 import org.apache.spark.sql.catalyst.encoders.{encoderFor, AgnosticEncoder, ExpressionEncoder, RowEncoder}
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{ProductEncoder, RowEncoder => AgnosticRowEncoder, StringEncoder, UnboundRowEncoder}
 import org.apache.spark.sql.catalyst.expressions._
@@ -1743,6 +1743,12 @@ class SparkConnectPlanner(
       throw InvalidInputErrors.inputDataForLocalRelationNoSchema()
     }
 
+    // A FILE in uploaded data or in the requested schema needs the same flag as in a query.
+    if (!session.sessionState.conf.isFileTypeEnabled &&
+      (structType +: schemaOpt.toSeq).exists(_.existsRecursively(_.isInstanceOf[FileType]))) {
+      throw QueryCompilationErrors.unsupportedFileTypeError()
+    }
+
     val attributes = DataTypeUtils.toAttributes(structType)
     val initialProjection = UnsafeProjection.create(attributes, attributes)
     val data = rows.map(initialProjection)
@@ -1801,7 +1807,18 @@ class SparkConnectPlanner(
           temporalIdent.nameParts,
           new CaseInsensitiveStringMap(rel.getNamedTable.getOptionsMap),
           isStreaming = rel.getIsStreaming)
-        temporalIdent.wrapTimeTravel(relation)
+        if (rel.getIsStreaming) {
+          val sourceName = if (rel.getNamedTable.hasSourceName) {
+            val name = rel.getNamedTable.getSourceName
+            session.readStream.validateSourceName(name)
+            Some(name)
+          } else {
+            None
+          }
+          NamedStreamingRelation.withUserProvidedName(relation, sourceName)
+        } else {
+          temporalIdent.wrapTimeTravel(relation)
+        }
 
       case proto.Read.ReadTypeCase.DATA_SOURCE if !rel.getIsStreaming =>
         val reader = session.read
@@ -2385,10 +2402,6 @@ class SparkConnectPlanner(
   }
 
   private def transformPythonFunction(fun: proto.PythonUDF): SimplePythonFunction = {
-    // Connect Python commands require worker execution and session isolation.
-    if (fun.getEvalType == PythonEvalType.SQL_SCALAR_ARROW_INPROCESS_UDF) {
-      throw InvalidInputErrors.functionEvalTypeNotSupported(fun.getEvalType)
-    }
     SimplePythonFunction(
       command = fun.getCommand.toByteArray.toImmutableArraySeq,
       // Empty environment variables
@@ -3243,6 +3256,7 @@ class SparkConnectPlanner(
     // Check if command or SQL Script has been executed.
     val isCommand = df.queryExecution.commandExecuted.isInstanceOf[CommandResult]
     val isSqlScript = df.queryExecution.isSqlScript
+    result.setIsCommand(isCommand)
     val rows = df.logicalPlan match {
       case lr: LocalRelation => lr.data
       case cr: CommandResult => cr.rows
@@ -3450,7 +3464,11 @@ class SparkConnectPlanner(
     fun.getDataSourceCase match {
       case proto.CommonInlineUserDefinedDataSource.DataSourceCase.PYTHON_DATA_SOURCE =>
         val ds = fun.getPythonDataSource
-        val dataSource = UserDefinedPythonDataSource(transformPythonDataSource(ds))
+        // A client that does not set the lookup fields registers no lookup support.
+        val dataSource = UserDefinedPythonDataSource(
+          transformPythonDataSource(ds),
+          implementsLookupReader = ds.getImplementsLookupReader,
+          implementsReader = ds.getImplementsReader)
         session.dataSource.registerPython(fun.getName, dataSource)
       case other =>
         throw InvalidInputErrors.invalidOneOfField(other, fun.getDescriptorForType)
@@ -3763,7 +3781,10 @@ class SparkConnectPlanner(
         case StreamingForeachFunction.FunctionCase.PYTHON_FUNCTION =>
           val pythonFn = transformPythonFunction(writeOp.getForeachBatch.getPythonFunction)
           val (fn, cleaner, queryIdRef) =
-            StreamingForeachBatchHelper.pythonForeachBatchWrapper(pythonFn, sessionHolder)
+            StreamingForeachBatchHelper.pythonForeachBatchWrapper(
+              pythonFn,
+              sessionHolder,
+              executeHolder.sparkSessionTags)
           foreachBatchRunnerCleaner = Some(cleaner)
           foreachBatchQueryIdRef = Some(queryIdRef)
           fn

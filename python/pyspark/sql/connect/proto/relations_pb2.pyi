@@ -1153,6 +1153,7 @@ class Read(google.protobuf.message.Message):
 
         UNPARSED_IDENTIFIER_FIELD_NUMBER: builtins.int
         OPTIONS_FIELD_NUMBER: builtins.int
+        SOURCE_NAME_FIELD_NUMBER: builtins.int
         unparsed_identifier: builtins.str
         """(Required) Unparsed identifier for the table."""
         @property
@@ -1160,18 +1161,36 @@ class Read(google.protobuf.message.Message):
             self,
         ) -> google.protobuf.internal.containers.ScalarMap[builtins.str, builtins.str]:
             """Options for the named table. The map key is case insensitive."""
+        source_name: builtins.str
         def __init__(
             self,
             *,
             unparsed_identifier: builtins.str = ...,
             options: collections.abc.Mapping[builtins.str, builtins.str] | None = ...,
+            source_name: builtins.str | None = ...,
         ) -> None: ...
+        def HasField(
+            self,
+            field_name: typing_extensions.Literal[
+                "_source_name", b"_source_name", "source_name", b"source_name"
+            ],
+        ) -> builtins.bool: ...
         def ClearField(
             self,
             field_name: typing_extensions.Literal[
-                "options", b"options", "unparsed_identifier", b"unparsed_identifier"
+                "_source_name",
+                b"_source_name",
+                "options",
+                b"options",
+                "source_name",
+                b"source_name",
+                "unparsed_identifier",
+                b"unparsed_identifier",
             ],
         ) -> None: ...
+        def WhichOneof(
+            self, oneof_group: typing_extensions.Literal["_source_name", b"_source_name"]
+        ) -> typing_extensions.Literal["source_name"] | None: ...
 
     class DataSource(google.protobuf.message.Message):
         DESCRIPTOR: google.protobuf.descriptor.Descriptor
@@ -4503,19 +4522,41 @@ class PythonDataSource(google.protobuf.message.Message):
 
     COMMAND_FIELD_NUMBER: builtins.int
     PYTHON_VER_FIELD_NUMBER: builtins.int
+    IMPLEMENTS_LOOKUP_READER_FIELD_NUMBER: builtins.int
+    IMPLEMENTS_READER_FIELD_NUMBER: builtins.int
     command: builtins.bytes
     """(Required) The encoded commands of the Python data source."""
     python_ver: builtins.str
     """(Required) Python version being used in the client."""
+    implements_lookup_reader: builtins.bool
+    """(Optional) Whether the data source class overrides DataSource.lookupReader(), as the client
+    finds on the class. A client that does not set it registers a data source without lookup
+    support.
+    """
+    implements_reader: builtins.bool
+    """(Optional) Whether the data source class overrides DataSource.reader(). It matters only for
+    a data source that overrides DataSource.lookupReader().
+    """
     def __init__(
         self,
         *,
         command: builtins.bytes = ...,
         python_ver: builtins.str = ...,
+        implements_lookup_reader: builtins.bool = ...,
+        implements_reader: builtins.bool = ...,
     ) -> None: ...
     def ClearField(
         self,
-        field_name: typing_extensions.Literal["command", b"command", "python_ver", b"python_ver"],
+        field_name: typing_extensions.Literal[
+            "command",
+            b"command",
+            "implements_lookup_reader",
+            b"implements_lookup_reader",
+            "implements_reader",
+            b"implements_reader",
+            "python_ver",
+            b"python_ver",
+        ],
     ) -> None: ...
 
 global___PythonDataSource = PythonDataSource

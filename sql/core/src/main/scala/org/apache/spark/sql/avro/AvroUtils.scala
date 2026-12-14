@@ -75,7 +75,8 @@ private[sql] object AvroUtils extends Logging {
   def inferSchema(
       spark: SparkSession,
       options: Map[String, String],
-      files: Seq[FileStatus]): Option[StructType] = {
+      files: Seq[FileStatus],
+      supportsArchiveScan: Boolean): Option[StructType] = {
     val conf = spark.sessionState.newHadoopConfWithOptions(options)
     val parsedOptions = new AvroOptions(options, conf)
 
@@ -83,18 +84,23 @@ private[sql] object AvroUtils extends Logging {
       logWarning(log"Option ${MDC(CONFIG, IGNORE_EXTENSION)} is deprecated. Please use the " +
         log"general data source option pathGlobFilter for filtering file names.")
     }
+    val fileSourceOptions = new FileSourceOptions(CaseInsensitiveMap(options))
+    // Tar archives are inferred by reading each entry's writer schema from its Avro header
+    // (streamed, never unpacked to disk), then any loose files. Avro does not merge schemas, so
+    // this uses the first readable writer schema.
+    val (archives, nonArchives) = if (fileSourceOptions.archiveFormatEnabled) {
+      files.partition(f => SupportsArchiveFormat.isArchivePath(f.getPath))
+    } else {
+      (Seq.empty[FileStatus], files)
+    }
+    if (parsedOptions.schema.isEmpty && archives.nonEmpty && !supportsArchiveScan) {
+      // The caller's scan cannot read archives (e.g. DSv2), so refuse rather than let it
+      // mis-read raw archive bytes as Avro.
+      return None
+    }
     // User can specify an optional avro json schema.
     val avroSchema = parsedOptions.schema
       .getOrElse {
-        val fileSourceOptions = new FileSourceOptions(CaseInsensitiveMap(options))
-        // Tar archives are inferred by reading each entry's writer schema from its Avro header
-        // (streamed, never unpacked to disk), then any loose files. Avro has no DSv2 reader and
-        // does not merge schemas, so this is V1-only and uses the first readable writer schema.
-        val (archives, nonArchives) = if (fileSourceOptions.archiveFormatEnabled) {
-          files.partition(f => SupportsArchiveFormat.isArchivePath(f.getPath))
-        } else {
-          (Seq.empty[FileStatus], files)
-        }
         if (archives.nonEmpty) {
           inferAvroSchemaFromArchives(archives, nonArchives, conf, parsedOptions.ignoreExtension,
             fileSourceOptions.ignoreCorruptFiles, fileSourceOptions.ignoreMissingFiles,

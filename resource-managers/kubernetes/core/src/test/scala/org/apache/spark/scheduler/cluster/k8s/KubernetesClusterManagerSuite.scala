@@ -120,6 +120,21 @@ class KubernetesClusterManagerSuite extends SparkFunSuite with BeforeAndAfter {
     }
   }
 
+  test("SPARK-62647: Driver should reserve off-heap memory in driver-pod-only mode") {
+    val conf = new SparkConf(false)
+      .setAppName("driver-pod-only-off-heap")
+      .setMaster("k8s://test")
+      .set(KUBERNETES_DRIVER_MASTER_URL, "local[2]")
+      .set(MEMORY_OFFHEAP_ENABLED, true)
+      .set(MEMORY_OFFHEAP_SIZE, 5L * 1024 * 1024)
+      .set("spark.ui.enabled", "false")
+
+    // The driver runs all tasks with a LocalSchedulerBackend in this mode.
+    LocalSparkContext.withSpark(new SparkContext(conf)) { context =>
+      assert(context.env.memoryManager.maxOffHeapStorageMemory > 0)
+    }
+  }
+
   test("deployment allocator with dynamic allocation requires deletion cost") {
     val manager = new KubernetesClusterManager()
     sparkConf.set(KUBERNETES_ALLOCATION_PODS_ALLOCATOR, "deployment")

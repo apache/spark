@@ -33,15 +33,18 @@ import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, Identifier
 import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder, Transform}
 import org.apache.spark.sql.connector.metric.CustomMetric
-import org.apache.spark.sql.connector.write.{BatchWrite, DataWriter, DataWriterFactory, DeleteSummaryImpl, DeltaWrite, DeltaWriter, InsertSummaryImpl, MergeSummaryImpl, PhysicalWriteInfoImpl, RowLevelOperation, RowLevelOperationTable, UpdateSummaryImpl, Write, WriterCommitMessage, WriteSummary}
+import org.apache.spark.sql.connector.write.{BatchWrite, DataWriter, DataWriterFactory, DeleteSummary, DeleteSummaryImpl, DeltaWrite, DeltaWriter, InsertSummary, InsertSummaryImpl, MergeSummary, MergeSummaryImpl, PhysicalWriteInfoImpl, RowLevelOperation, RowLevelOperationTable, UpdateSummary, UpdateSummaryImpl, Write, WriterCommitMessage, WriteSummary}
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.{EmptyRDDWithPartitions, QueryExecution, SparkPlan, SQLExecution, UnaryExecNode}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.metric.{CustomMetrics, SQLLastAttemptMetric, SQLLastAttemptMetrics, SQLMetric, SQLMetrics}
+import org.apache.spark.sql.execution.streaming.sources.MicroBatchWrite
+import org.apache.spark.sql.internal.connector.{ColumnarInputDataWriter, SupportsColumnarInput}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.util.SchemaValidationMode.PROHIBIT_CHANGES
+import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
 
@@ -71,6 +74,7 @@ case class WriteToDataSourceV2(
  * CreateTableAsSelectStagingExec.
  */
 case class CreateTableAsSelectExec(
+    override val output: Seq[Attribute],
     catalog: TableCatalog,
     ident: Identifier,
     partitioning: Seq[Transform],
@@ -91,7 +95,7 @@ case class CreateTableAsSelectExec(
   override protected def run(): Seq[InternalRow] = {
     if (catalog.tableExists(ident)) {
       if (ifNotExists) {
-        return Nil
+        return Seq(InternalRow(0L, 0L))
       }
       throw QueryCompilationErrors.tableAlreadyExistsError(ident)
     }
@@ -120,6 +124,7 @@ case class CreateTableAsSelectExec(
  * write fails, the table is instructed to roll back all staged changes.
  */
 case class AtomicCreateTableAsSelectExec(
+    override val output: Seq[Attribute],
     catalog: StagingTableCatalog,
     ident: Identifier,
     partitioning: Seq[Transform],
@@ -139,7 +144,7 @@ case class AtomicCreateTableAsSelectExec(
   override protected def run(): Seq[InternalRow] = {
     if (catalog.tableExists(ident)) {
       if (ifNotExists) {
-        return Nil
+        return Seq(InternalRow(0L, 0L))
       }
       throw QueryCompilationErrors.tableAlreadyExistsError(ident)
     }
@@ -167,6 +172,7 @@ case class AtomicCreateTableAsSelectExec(
  * ReplaceTableAsSelectStagingExec.
  */
 case class ReplaceTableAsSelectExec(
+    override val output: Seq[Attribute],
     catalog: TableCatalog,
     ident: Identifier,
     partitioning: Seq[Transform],
@@ -240,6 +246,7 @@ case class ReplaceTableAsSelectExec(
  * is left untouched.
  */
 case class AtomicReplaceTableAsSelectExec(
+    override val output: Seq[Attribute],
     catalog: StagingTableCatalog,
     ident: Identifier,
     partitioning: Seq[Transform],
@@ -304,6 +311,7 @@ case class AtomicReplaceTableAsSelectExec(
  * Rows in the output data set are appended.
  */
 case class AppendDataExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     write: Write,
@@ -323,6 +331,7 @@ case class AppendDataExec(
  * as a MERGE, with all output rows accounted for as inserts.
  */
 case class InsertOnlyMergeExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     write: Write,
@@ -356,6 +365,7 @@ case class InsertOnlyMergeExec(
  * AlwaysTrue to delete all rows.
  */
 case class OverwriteByExpressionExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     write: Write,
@@ -365,6 +375,9 @@ case class OverwriteByExpressionExec(
     copy(transaction = txn)
   override protected def withNewChildInternal(newChild: SparkPlan): OverwriteByExpressionExec =
     copy(query = newChild)
+
+  override protected def outputRows(
+      writeSummary: Option[WriteSummary]): Seq[InternalRow] = insertOutputRows
 }
 
 /**
@@ -377,6 +390,7 @@ case class OverwriteByExpressionExec(
  * are not modified.
  */
 case class OverwritePartitionsDynamicExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     write: Write,
@@ -386,26 +400,39 @@ case class OverwritePartitionsDynamicExec(
     copy(transaction = txn)
   override protected def withNewChildInternal(newChild: SparkPlan): OverwritePartitionsDynamicExec =
     copy(query = newChild)
+
+  override protected def outputRows(
+      writeSummary: Option[WriteSummary]): Seq[InternalRow] = insertOutputRows
 }
 
 /**
  * Physical plan node to replace data in existing tables.
+ *
+ * @param useWriteColumnUpdate whether UPDATE and COPY rows follow
+ *                             `LogicalWriteInfo.columnUpdateSchema()` and go to
+ *                             `DataWriter.writeColumnUpdate`. A node that replaces this one must
+ *                             send those rows to `writeColumnUpdate` when it is set, or not
+ *                             replace this node.
  */
 case class ReplaceDataExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     projections: ReplaceDataProjections,
     write: Write,
     rowLevelCommand: RowLevelOperation.Command,
     tableName: String,
+    useWriteColumnUpdate: Boolean,
     transaction: Option[Transaction] = None) extends RowLevelWriteExec {
 
   override def writingTask: WritingSparkTask[_] = {
     projections.metadataProjection match {
       case Some(metadataProj) =>
-        DataAndMetadataWritingSparkTask(projections.rowProjection, metadataProj, sparkMetrics)
+        DataAndMetadataWritingSparkTask(
+          projections.rowProjection, metadataProj, useWriteColumnUpdate, sparkMetrics)
       case None =>
-        DataWithProjectionWritingSparkTask(projections.rowProjection, sparkMetrics)
+        DataWithProjectionWritingSparkTask(
+          projections.rowProjection, useWriteColumnUpdate, sparkMetrics)
     }
   }
 
@@ -422,10 +449,11 @@ case class ReplaceDataExec(
         getMetricValue(b.metrics, "numOutputRows")
     }
     val numCopiedRows = getMetricValue(sparkMetrics, "numCopiedRows")
-    val numDeletedRows = if (numScannedRows.exists(_ >= 0) && numCopiedRows >= 0) {
+    val numDeletedRows = if (numCopiedRows >= 0 && numScannedRows.exists(_ >= numCopiedRows)) {
       numScannedRows.get - numCopiedRows
     } else {
-      // One of the metrics couldn't be found, also mark numDeletedRows as not found.
+      // One of the metrics couldn't be found, or the scan count is below the copied count because
+      // the scan metric wasn't fully updated. Either way, mark numDeletedRows as not found.
       -1L
     }
 
@@ -439,6 +467,7 @@ case class ReplaceDataExec(
  * Physical plan node to write a delta of rows to an existing table.
  */
 case class WriteDeltaExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     projections: WriteDeltaProjections,
@@ -476,6 +505,12 @@ case class WriteToDataSourceV2Exec(
   override lazy val customMetrics: Map[String, SQLMetric] =
     createCustomMetrics(writeMetrics.toArray)
 
+  override def supportsColumnarInput: Boolean = batchWrite match {
+    case microBatchWrite: MicroBatchWrite =>
+      microBatchWrite.writeSupport.isInstanceOf[SupportsColumnarInput]
+    case _ => false
+  }
+
   override protected def run(): Seq[InternalRow] = {
     val writtenRows = writeWithV2(batchWrite)
     transaction.foreach(TransactionUtils.commit)
@@ -508,6 +543,8 @@ trait V2ExistingTableWriteExec extends V2TableWriteExec with TransactionalExec {
   override lazy val customMetrics: Map[String, SQLMetric] =
     createCustomMetrics(write.supportedCustomMetrics())
 
+  override def supportsColumnarInput: Boolean = write.isInstanceOf[SupportsColumnarInput]
+
   override protected def run(): Seq[InternalRow] = {
     val writtenRows = try {
       writeWithV2(write.toBatch)
@@ -525,6 +562,9 @@ trait V2ExistingTableWriteExec extends V2TableWriteExec with TransactionalExec {
  */
 trait RowLevelWriteExec extends V2ExistingTableWriteExec {
   def rowLevelCommand: RowLevelOperation.Command
+
+  // Its task writes projections of the rows of the query.
+  override def supportsColumnarInput: Boolean = false
 
   override protected lazy val sparkMetrics: Map[String, SQLMetric] = super.sparkMetrics ++ (
     rowLevelCommand match {
@@ -605,6 +645,24 @@ trait V2TableWriteExec
   def query: SparkPlan
   def writingTask: WritingSparkTask[_] = DataWritingSparkTask
 
+  /**
+   * Whether the data writers take the columnar batches of the query, see
+   * [[SupportsColumnarInput]].
+   */
+  def supportsColumnarInput: Boolean = false
+
+  /**
+   * Whether the write takes the columnar batches of the query: when the data writers take them,
+   * and the query only supports columnar output. A query that supports rows too, such as a scan
+   * of a cached DataFrame, is written as rows. When the write takes the batches, the query gets no
+   * transition to rows (see `ApplyColumnarRulesAndInsertTransitions`), and its batches are written
+   * with `WritingSparkTask.runColumnar` of `writingTask`. With columnar rules of extensions, which
+   * may replace the transitions to rows with their own, the query gets a transition, so the write
+   * then takes rows.
+   */
+  def writesColumnar: Boolean =
+    supportsColumnarInput && query.supportsColumnar && !query.supportsRowBased
+
   var commitProgress: Option[StreamWriterCommitProgress] = None
 
   override def child: SparkPlan = query
@@ -619,8 +677,9 @@ trait V2TableWriteExec
     "numOutputRows" -> numOutputRowsMetric)
 
   protected def writeWithV2(batchWrite: BatchWrite): Seq[InternalRow] = {
-    val rdd: RDD[InternalRow] = {
-      val tempRdd = query.execute()
+    val columnar = writesColumnar
+    val rdd: RDD[_] = {
+      val tempRdd = if (columnar) query.executeColumnar() else query.execute()
       // SPARK-23271 If we are attempting to write a zero partition rdd, create a dummy single
       // partition rdd to make sure we at least set up one write task to write the metadata.
       if (tempRdd.partitions.length == 0) {
@@ -635,6 +694,7 @@ trait V2TableWriteExec
       PhysicalWriteInfoImpl(rdd.getNumPartitions))
     val useCommitCoordinator = batchWrite.useCommitCoordinator
     val messages = new Array[WriterCommitMessage](rdd.partitions.length)
+    var writeSummary: Option[WriteSummary] = None
 
     logInfo(log"Start processing data source write support: " +
       log"${MDC(LogKeys.BATCH_WRITE, batchWrite)}. The input RDD has " +
@@ -646,8 +706,13 @@ trait V2TableWriteExec
     try {
       sparkContext.runJob(
         rdd,
-        (context: TaskContext, iter: Iterator[InternalRow]) =>
-          task.run(writerFactory, context, iter, useCommitCoordinator, writeMetrics),
+        (context: TaskContext, iter: Iterator[Any]) => if (columnar) {
+          task.runColumnar(writerFactory, context,
+            iter.asInstanceOf[Iterator[ColumnarBatch]], useCommitCoordinator, writeMetrics)
+        } else {
+          task.run(writerFactory, context, iter.asInstanceOf[Iterator[InternalRow]],
+            useCommitCoordinator, writeMetrics)
+        },
         rdd.partitions.indices,
         (index, result: DataWritingSparkTaskResult) => {
           val commitMessage = result.writerCommitMessage
@@ -660,7 +725,7 @@ trait V2TableWriteExec
       val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
       SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, Seq(numOutputRowsMetric))
 
-      val writeSummary = getWriteSummary()
+      writeSummary = getWriteSummary()
       logInfo(log"Data source write support ${MDC(LogKeys.BATCH_WRITE, batchWrite)} is committing.")
       writeSummary match {
         case Some(summary) => batchWrite.commit(messages, summary)
@@ -685,7 +750,36 @@ trait V2TableWriteExec
         throw cause
     }
 
-    Nil
+    outputRows(writeSummary)
+  }
+
+  protected def outputRows(writeSummary: Option[WriteSummary]): Seq[InternalRow] = {
+    writeSummary match {
+      case Some(_: InsertSummary) =>
+        insertOutputRows
+
+      case Some(summary: UpdateSummary) =>
+        Seq(InternalRow(summary.numUpdatedRows()))
+
+      case Some(summary: DeleteSummary) =>
+        Seq(InternalRow(summary.numDeletedRows()))
+
+      case Some(summary: MergeSummary) =>
+        val numUpdatedRows = summary.numTargetRowsUpdated()
+        val numDeletedRows = summary.numTargetRowsDeleted()
+        val numInsertedRows = summary.numTargetRowsInserted()
+        val affectedCounts = Seq(numUpdatedRows, numDeletedRows, numInsertedRows)
+        val numAffectedRows = if (affectedCounts.forall(_ >= 0L)) affectedCounts.sum else -1L
+        Seq(InternalRow(numAffectedRows, numUpdatedRows, numDeletedRows, numInsertedRows))
+
+      case _ =>
+        Seq.empty
+    }
+  }
+
+  protected def insertOutputRows: Seq[InternalRow] = {
+    val numInsertedRows = numOutputRowsMetric.value
+    Seq(InternalRow(numInsertedRows, numInsertedRows))
   }
 
   protected def getWriteSummary(): Option[WriteSummary] = None
@@ -701,18 +795,49 @@ trait WritingSparkTask[W <: DataWriter[InternalRow]] extends Logging with Serial
       iter: Iterator[InternalRow],
       useCommitCoordinator: Boolean,
       customMetrics: Map[String, SQLMetric]): DataWritingSparkTaskResult = {
+    val dataWriter =
+      writerFactory.createWriter(context.partitionId(), context.taskAttemptId()).asInstanceOf[W]
+
+    val iterWithMetrics = IteratorWithMetrics(iter, dataWriter, customMetrics)
+
+    writeAndCommit(dataWriter, context, useCommitCoordinator, customMetrics) {
+      write(dataWriter, iterWithMetrics)
+      iterWithMetrics.count
+    }
+  }
+
+  /**
+   * Writes the columnar batches of a query, for a write whose data writers take them (see
+   * [[SupportsColumnarInput]]). Only `DataWritingSparkTask` implements it.
+   */
+  def runColumnar(
+      writerFactory: DataWriterFactory,
+      context: TaskContext,
+      iter: Iterator[ColumnarBatch],
+      useCommitCoordinator: Boolean,
+      customMetrics: Map[String, SQLMetric]): DataWritingSparkTaskResult = {
+    throw SparkException.internalError(s"${getClass.getName} does not write columnar batches.")
+  }
+
+  /**
+   * Writes the data of the task with `writeData`, which returns the number of rows that it wrote,
+   * and commits the data writer, once the output commit coordinator authorizes it if
+   * `useCommitCoordinator` is true. Aborts the data writer if either fails, and closes it.
+   */
+  protected def writeAndCommit(
+      dataWriter: DataWriter[_],
+      context: TaskContext,
+      useCommitCoordinator: Boolean,
+      customMetrics: Map[String, SQLMetric])(writeData: => Long): DataWritingSparkTaskResult = {
     val stageId = context.stageId()
     val stageAttempt = context.stageAttemptNumber()
     val partId = context.partitionId()
     val taskId = context.taskAttemptId()
     val attemptId = context.attemptNumber()
-    val dataWriter = writerFactory.createWriter(partId, taskId).asInstanceOf[W]
-
-    val iterWithMetrics = IteratorWithMetrics(iter, dataWriter, customMetrics)
 
     // write the data and commit this writer.
     Utils.tryWithSafeFinallyAndFailureCallbacks(block = {
-      write(dataWriter, iterWithMetrics)
+      val numRows = writeData
 
       CustomMetrics.updateMetrics(
         dataWriter.currentMetricsValues.toImmutableArraySeq, customMetrics)
@@ -748,7 +873,7 @@ trait WritingSparkTask[W <: DataWriter[InternalRow]] extends Logging with Serial
         log"stage ${MDC(LogKeys.STAGE_ID, stageId)}." +
         log"${MDC(LogKeys.STAGE_ATTEMPT_ID, stageAttempt)})")
 
-      DataWritingSparkTaskResult(iterWithMetrics.count, msg)
+      DataWritingSparkTaskResult(numRows, msg)
 
     })(catchBlock = {
       // If there is an error, abort this writer
@@ -790,6 +915,7 @@ trait WritingSparkTask[W <: DataWriter[InternalRow]] extends Logging with Serial
 case class DataAndMetadataWritingSparkTask(
     dataProj: ProjectingInternalRow,
     metadataProj: ProjectingInternalRow,
+    useWriteColumnUpdate: Boolean,
     sparkMetrics: Map[String, SQLMetric])
   extends WritingSparkTask[DataWriter[InternalRow]] {
 
@@ -797,6 +923,8 @@ case class DataAndMetadataWritingSparkTask(
       writer: DataWriter[InternalRow], iter: java.util.Iterator[InternalRow]): Unit = {
     var numUpdatedRows = 0L
     var numCopiedRows = 0L
+    val writeCopiedOrUpdatedRow: (InternalRow, InternalRow) => Unit =
+      if (useWriteColumnUpdate) writer.writeColumnUpdate(_, _) else writer.write(_, _)
 
     while (iter.hasNext) {
       val row = iter.next()
@@ -807,13 +935,13 @@ case class DataAndMetadataWritingSparkTask(
           numUpdatedRows += 1L
           dataProj.project(row)
           metadataProj.project(row)
-          writer.write(metadataProj, dataProj)
+          writeCopiedOrUpdatedRow(metadataProj, dataProj)
 
         case COPY_OPERATION =>
           numCopiedRows += 1L
           dataProj.project(row)
           metadataProj.project(row)
-          writer.write(metadataProj, dataProj)
+          writeCopiedOrUpdatedRow(metadataProj, dataProj)
 
         case INSERT_OPERATION =>
           dataProj.project(row)
@@ -831,6 +959,7 @@ case class DataAndMetadataWritingSparkTask(
 
 case class DataWithProjectionWritingSparkTask(
     dataProj: ProjectingInternalRow,
+    useWriteColumnUpdate: Boolean,
     sparkMetrics: Map[String, SQLMetric])
   extends WritingSparkTask[DataWriter[InternalRow]] {
 
@@ -838,6 +967,8 @@ case class DataWithProjectionWritingSparkTask(
       writer: DataWriter[InternalRow], iter: java.util.Iterator[InternalRow]): Unit = {
     var numUpdatedRows = 0L
     var numCopiedRows = 0L
+    val writeCopiedOrUpdatedRow: InternalRow => Unit =
+      if (useWriteColumnUpdate) writer.writeColumnUpdate(_) else writer.write(_)
 
     while (iter.hasNext) {
       val row = iter.next()
@@ -847,12 +978,12 @@ case class DataWithProjectionWritingSparkTask(
         case UPDATE_OPERATION =>
           numUpdatedRows += 1L
           dataProj.project(row)
-          writer.write(dataProj)
+          writeCopiedOrUpdatedRow(dataProj)
 
         case COPY_OPERATION =>
           numCopiedRows += 1L
           dataProj.project(row)
-          writer.write(dataProj)
+          writeCopiedOrUpdatedRow(dataProj)
 
         case INSERT_OPERATION =>
           dataProj.project(row)
@@ -872,6 +1003,34 @@ object DataWritingSparkTask extends WritingSparkTask[DataWriter[InternalRow]] {
   override protected def write(
       writer: DataWriter[InternalRow], iter: java.util.Iterator[InternalRow]): Unit = {
     writer.writeAll(iter)
+  }
+
+  override def runColumnar(
+      writerFactory: DataWriterFactory,
+      context: TaskContext,
+      iter: Iterator[ColumnarBatch],
+      useCommitCoordinator: Boolean,
+      customMetrics: Map[String, SQLMetric]): DataWritingSparkTaskResult = {
+    val dataWriter = writerFactory.createWriter(context.partitionId(), context.taskAttemptId())
+    writeAndCommit(dataWriter, context, useCommitCoordinator, customMetrics) {
+      val columnarWriter = dataWriter match {
+        case writer: ColumnarInputDataWriter => writer
+        case writer => throw SparkException.internalError(
+          s"Expected a data writer of columnar batches, but got ${writer.getClass.getName}.")
+      }
+      var numRows = 0L
+      iter.foreach { batch =>
+        // Releases the batch once it is written, as ColumnarToRowExec does once it returned its
+        // rows: a producer of new column vectors for each batch leaves them to the consumer.
+        Utils.tryWithSafeFinally {
+          columnarWriter.writeBatch(batch)
+          numRows += batch.numRows()
+        }(batch.closeIfFreeable())
+        CustomMetrics.updateMetrics(
+          columnarWriter.currentMetricsValues.toImmutableArraySeq, customMetrics)
+      }
+      numRows
+    }
   }
 }
 
@@ -1014,13 +1173,23 @@ private[v2] trait V2CreateTableAsSelectBaseExec extends LeafV2CommandExec {
       } else {
         AppendData.byPosition(relation, query, writeOptions)
       }
-      QueryExecution.runCommand(
+      val (_, result) = QueryExecution.runCommand(
         session,
         writeCommand,
         "inner data writing for CTAS/RTAS",
         refreshPhaseEnabled)
-      DataSourceV2Utils.commitStagedChanges(sparkContext, table, metrics)
-      Nil
+      val reportedMetrics = DataSourceV2Utils.commitStagedChanges(sparkContext, table, metrics)
+      // We don't use `metrics` here, because a catalog might declare the numOutputRows metric for
+      // every table it stages and if a staged table does not report the metric its value stays 0.
+      reportedMetrics.find(_.name() == "numOutputRows") match {
+        case Some(numOutputRows) =>
+          // num_affected_rows, num_inserted_rows
+          Seq(InternalRow(numOutputRows.value(), numOutputRows.value()))
+        case None if result.isEmpty =>
+          Seq(InternalRow(-1L, -1L))
+        case None =>
+          result.toImmutableArraySeq
+      }
     })(catchBlock = {
       table match {
         // Failure rolls back the staged writes and metadata changes.

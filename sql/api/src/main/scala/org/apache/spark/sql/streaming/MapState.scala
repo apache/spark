@@ -36,8 +36,8 @@ trait MapState[K, V] extends Serializable {
    * If the state exists, the value is returned. If the state does not exist,
    * the default value for the type is returned for AnyVal types and null for AnyRef types.
    *
-   * Note that it's always recommended to check whether the state exists or not by calling exists()
-   * before calling get().
+   * It is recommended to check whether the user map key exists by calling containsKey(key)
+   * before calling getValue(key).
    *
    * @return - the value of the state if it exists. If the state does not exist, the default value
    *           for the type is returned for AnyVal types and null for AnyRef types.
