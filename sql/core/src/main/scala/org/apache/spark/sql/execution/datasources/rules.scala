@@ -382,7 +382,10 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
           }
         }.getOrElse(cols)
       } else {
-        cols
+        catalogTable.filterNot(DDLUtils.isHiveTable).map { ct =>
+          val partFields = ct.partitionSchema.fields.map(f => f.name -> f.nullable).toMap
+          cols.map(col => partFields.get(col.name).map(col.withNullability).getOrElse(col))
+        }.getOrElse(cols)
       }
     }
     val expectedColumns = tableColumns.filterNot(a => staticPartCols.contains(a.name))

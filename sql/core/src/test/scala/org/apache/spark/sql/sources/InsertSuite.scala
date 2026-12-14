@@ -3321,6 +3321,15 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
               },
               condition = "NOT_NULL_ASSERT_VIOLATION",
               parameters = Map("walkedTypePath" -> "\np\n"))
+            withTempView("v") {
+              spark.table("t").createOrReplaceTempView("v")
+              checkError(
+                exception = intercept[SparkRuntimeException] {
+                  sql("INSERT INTO v VALUES (2, NULL)")
+                },
+                condition = "NOT_NULL_ASSERT_VIOLATION",
+                parameters = Map("walkedTypePath" -> "\np\n"))
+            }
           }
         }
         withSQLConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key -> "false") {
@@ -3330,11 +3339,11 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62920: DROP PARTITION and UNCACHE TABLE reach a table cached with its partition " +
-      "columns read with the other nullability") {
+  test("SPARK-62920: DROP PARTITION, UNCACHE TABLE and RENAME reach a table cached with its " +
+      "partition columns read with the other nullability") {
     val key = SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key
     Seq(("true", "false"), ("false", "true")).foreach { case (cacheConf, commandConf) =>
-      withTable("t") {
+      withTable("t", "t2") {
         sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
         sql("INSERT INTO t VALUES (0, 1), (1, 2)")
         withSQLConf(key -> cacheConf) {
@@ -3352,6 +3361,14 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
         }
         withSQLConf(key -> cacheConf) {
           assert(!spark.catalog.isCached("t"))
+          sql("CACHE TABLE t")
+        }
+        withSQLConf(key -> commandConf) {
+          sql("ALTER TABLE t RENAME TO t2")
+        }
+        sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+        withSQLConf(key -> cacheConf) {
+          checkAnswer(spark.table("t"), Seq.empty)
         }
       }
     }
