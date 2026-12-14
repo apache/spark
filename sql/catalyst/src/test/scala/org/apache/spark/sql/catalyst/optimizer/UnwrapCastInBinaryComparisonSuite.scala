@@ -572,9 +572,11 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
   }
 
   test("SPARK-62378: range predicates require fromExp to be deterministic") {
-    // CollapseProject.isCheap accepts a PythonUDF unconditionally (see Optimizer.isCheap), but a
-    // Python UDF can be nondeterministic. Embedding one twice -- once in the range guard, once
-    // more in the rewritten comparison -- would then risk two different evaluations for what
+    // CollapseProject.isCheap only accepts a PythonUDF unconditionally when
+    // spark.sql.optimizer.avoidCollapseUDFWithExpensiveExpr (default true) is turned off;
+    // otherwise it recurses into the UDF's children, as it does here since f7 is cheap. Either
+    // way a Python UDF can be nondeterministic. Embedding one twice -- once in the range guard,
+    // once more in the rewritten comparison -- would then risk two different evaluations for what
     // should be a single value, so the range-predicate rewrite must also require fromExp to be
     // deterministic. `=`/`<=>` embed fromExp only once either way and still rewrite.
     val nondeterministicDate = PythonUDF(
