@@ -144,10 +144,10 @@ def _first_present_position(is_present: Callable[[Any], Any], values: Any) -> Op
 def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
     """
     The positions of the columns of a pandas DataFrame whose first non-missing value is a
-    :class:`FileRef`. Only a numpy or sparse object column, or a categorical column through its
-    categories, can hold one. The dtype is tested before the column is built, so the other
-    columns, including extension dtypes such as ``string[pyarrow]``, period and interval, are
-    never read. Positions are used because the labels of a frame need not be unique or strings.
+    :class:`FileRef`. Only a numpy object column, or a categorical column through its
+    categories, can hold one. Every other column, sparse ones included, is decided from its
+    dtype alone and never read. Positions are used because the labels of a frame need not be
+    unique or strings.
 
     Cost: on a frame without FileRef values, each object column is read up to its first present
     value, so an all-missing column is read in full, in vectorized slices of growing size (about
@@ -167,7 +167,7 @@ def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
             first = _first_present_position(lambda c: c >= 0, codes)
             if first is not None and isinstance(col.cat.categories[codes[first]], FileRef):
                 positions.append(i)
-        elif pd.api.types.is_object_dtype(dtype):
+        elif pd.api.types.is_object_dtype(dtype) and not isinstance(dtype, pd.SparseDtype):
             values = pdf.iloc[:, i].to_numpy()
             first = _first_present_position(lambda v: ~pd.isna(v), values)
             if first is not None and isinstance(values[first], FileRef):
@@ -1872,12 +1872,12 @@ def _create_converter_from_pandas(
         elif isinstance(dt, FileType):
 
             def convert_file_ref(value: Any) -> Any:
-                # Arrow struct builder accepts a dict keyed by field name. The outer
-                # wrapper (`pser.apply(... if x is not None else None)`) handles bulk None
-                # filtering, but be defensive here too in case the wrapper hands us
-                # something unexpected: a stray None, an already-converted dict, or
-                # anything else. Mirrors the symmetry of `_create_converter_to_pandas`
-                # for FILE.
+                # PyArrow's struct builder takes a dict keyed by field name, so a FileRef
+                # becomes the dict of its fields, and a dict whose keys are all FILE field
+                # names, with or without a uri, is passed on unchanged. A scalar pandas
+                # missing marker (NaN, NaT, pd.NA) is None, so the null mask built from the
+                # series makes it a NULL FILE value, also when it is nested in a struct,
+                # array or map value.
                 if value is None:
                     return None
                 if isinstance(value, dict):
@@ -1897,10 +1897,12 @@ def _create_converter_from_pandas(
                 # MALFORMED_FILE_REF.EMPTY_VALUE, as the pickle path does. The check is deferred.
                 if isinstance(value, FileRef):
                     return _file_ref_dict(value)
+                if pd.api.types.is_scalar(value) and pd.isna(value):
+                    return None
                 raise PySparkValueError(
                     errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
                     messageParameters={
-                        "expected": "FileRef or dict with 'uri'",
+                        "expected": "FileRef or dict keyed by FILE field names",
                         "actualType": type(value).__name__,
                     },
                 )

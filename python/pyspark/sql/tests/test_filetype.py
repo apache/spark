@@ -76,7 +76,7 @@ class FileRefTests(PySparkErrorTestUtils, unittest.TestCase):
         self.assertEqual(ref.size, 4)
         self.assertEqual(ref, FileRef(None, None, 4, None, None, b"data"))
         self.assertNotEqual(ref, FileRef("/a.pdf", None, 4, None, None, b"data"))
-        self.assertEqual(repr(ref), "FileRef(None, None, 4, None, None)")
+        self.assertEqual(repr(ref), "FileRef(None, None, 4, None, None, inline=<4 bytes>)")
 
     def test_file_ref_uri_must_be_string_or_none(self):
         with self.assertRaises(PySparkTypeError) as ctx:
@@ -116,10 +116,15 @@ class FileRefTests(PySparkErrorTestUtils, unittest.TestCase):
         self.assertEqual(
             repr(FileRef("/a.pdf", 0, 1, "t", "e")), "FileRef('/a.pdf', 0, 1, 't', 'e')"
         )
-        # The inline bytes can be large; they stay out of the repr.
+        # The inline bytes can be large; they stay out of the repr, which shows only their
+        # length, as the JVM FileRef.toString does.
         with_inline = FileRef("/a.pdf", 0, 1, "t", "e", b"xyz")
-        self.assertEqual(repr(with_inline), "FileRef('/a.pdf', 0, 1, 't', 'e')")
+        self.assertEqual(repr(with_inline), "FileRef('/a.pdf', 0, 1, 't', 'e', inline=<3 bytes>)")
         self.assertEqual(str(with_inline), repr(with_inline))
+        # Without inline bytes, the repr has no inline marker.
+        self.assertEqual(
+            repr(FileRef("/a.pdf", 0, 1, "t", "e")), "FileRef('/a.pdf', 0, 1, 't', 'e')"
+        )
 
     def test_file_type_fields(self):
         self.assertEqual(
@@ -861,6 +866,65 @@ class FileTypeValueTestsMixin:
         not have_pandas or not have_pyarrow,
         pandas_requirement_message or pyarrow_requirement_message,
     )
+    def test_create_dataframe_from_pandas_missing_markers(self):
+        # pandas marks a missing entry of an object column with NaN, NaT or pd.NA, not only
+        # None; each becomes a NULL FILE value, also nested in a column of arrays of FILE.
+        import pandas as pd
+
+        ref = FileRef("s3://bucket/a.pdf", 0, 1024)
+        pdf = pd.DataFrame(
+            {
+                "id": [0, 1, 2, 3],
+                "f": [ref, float("nan"), pd.NaT, pd.NA],
+                "a": [[ref, float("nan")], None, [pd.NA], [ref]],
+            }
+        )
+        schema = StructType(
+            [
+                StructField("id", IntegerType()),
+                StructField("f", FileType()),
+                StructField("a", ArrayType(FileType())),
+            ]
+        )
+        with self.sql_conf(
+            {
+                **FILE_CONF,
+                "spark.sql.execution.arrow.pyspark.enabled": "true",
+                "spark.sql.execution.arrow.pyspark.fallback.enabled": "false",
+            }
+        ):
+            df = self.spark.createDataFrame(pdf, schema)
+            rows = df.orderBy("id").collect()
+            self.assertEqual([r.f for r in rows], [ref, None, None, None])
+            self.assertEqual([r.a for r in rows], [[ref, None], None, [None], [ref]])
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
+    def test_create_dataframe_from_pandas_categorical_file_column(self):
+        # A categorical FILE column is detected through its categories; the batch builder
+        # casts it to its categories' dtype before the FILE converter runs, so its missing
+        # entry arrives as NaN and becomes a NULL FILE value.
+        import pandas as pd
+
+        ref = FileRef("s3://bucket/a.pdf", 0, 1024)
+        pdf = pd.DataFrame({"id": [0, 1, 2], "f": pd.Categorical([None, ref, ref])})
+        with self.sql_conf(
+            {
+                **FILE_CONF,
+                "spark.sql.execution.arrow.pyspark.enabled": "true",
+                "spark.sql.execution.arrow.pyspark.fallback.enabled": "false",
+            }
+        ):
+            df = self.spark.createDataFrame(pdf)
+            self.assertEqual(df.schema["f"].dataType, FileType())
+            self.assertEqual([r.f for r in df.orderBy("id").collect()], [None, ref, ref])
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
     def test_create_dataframe_from_pandas_without_file_columns_keeps_inference(self):
         import pandas as pd
 
@@ -907,8 +971,9 @@ class FileTypeValueTestsMixin:
                 "sp": pd.arrays.SparseArray([None, ref, None], dtype=pd.SparseDtype(object)),
             }
         )
-        # Fail if a column of an extension dtype is converted to a numpy array: it cannot hold a
-        # FileRef, so detection must decide from the dtype alone.
+        # Record each Series converted to a numpy array. Only object columns and categorical
+        # codes may be read; columns of other dtypes, such as sparse, string[pyarrow], period,
+        # interval and Int64, are skipped from their dtype alone.
         read = []
         original = pd.Series.to_numpy
 
@@ -921,9 +986,9 @@ class FileTypeValueTestsMixin:
             positions = _file_ref_column_positions(pdf)
         finally:
             pd.Series.to_numpy = original
-        self.assertEqual(positions, [4, 5, 6])
-        # Only the object, the categorical (through its codes) and the sparse object columns.
-        self.assertEqual(sorted(read), ["Sparse[object, nan]", "int8", "object"])
+        self.assertEqual(positions, [4, 5])
+        # Only the object column and the categorical codes.
+        self.assertEqual(sorted(read), ["int8", "object"])
 
     @unittest.skipIf(
         not have_pandas or not have_pyarrow,
@@ -1093,6 +1158,32 @@ class FileTypeValueTestsMixin:
 
             grouped = df.groupBy("id").applyInPandas(group_func, df.schema)
             self.assertEqual([r.f for r in grouped.orderBy("id").collect()], refs)
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
+    def test_pandas_function_file_result_missing_markers(self):
+        # A pandas function that marks a missing FILE value with NaN, not with None.
+        import pandas as pd
+
+        ref = FileRef("s3://bucket/a.pdf", 0, 1024)
+        with self.sql_conf(FILE_CONF):
+
+            def map_func(iterator):
+                for pdf in iterator:
+                    yield pd.DataFrame(
+                        {
+                            "id": pdf["id"],
+                            "f": [ref if id % 2 == 0 else float("nan") for id in pdf["id"]],
+                        }
+                    )
+
+            out = self.spark.range(4).mapInPandas(
+                map_func,
+                StructType([StructField("id", LongType()), StructField("f", FileType())]),
+            )
+            self.assertEqual([r.f for r in out.orderBy("id").collect()], [ref, None, ref, None])
 
     @unittest.skipIf(
         not have_pandas or not have_pyarrow,

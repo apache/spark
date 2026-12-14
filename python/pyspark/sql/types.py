@@ -2613,7 +2613,18 @@ class FileRef:
         self._inline = bytes(_inline) if isinstance(_inline, bytearray) else _inline
 
     def __repr__(self) -> str:
-        # Omit _inline, which can be large or binary; __eq__ and __hash__ still use it.
+        # The inline bytes stay out of the repr, as in the JVM FileRef.toString; only their
+        # length is shown, so two values that differ only there do not print alike.
+        # __eq__ and __hash__ still use the bytes.
+        if self._inline is not None:
+            return "FileRef(%r, %r, %r, %r, %r, inline=<%d bytes>)" % (
+                self.uri,
+                self.offset,
+                self.size,
+                self.content_type,
+                self.checksum,
+                len(self._inline),
+            )
         return "FileRef(%r, %r, %r, %r, %r)" % (
             self.uri,
             self.offset,
