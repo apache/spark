@@ -4863,6 +4863,26 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS =
+    buildConf("spark.sql.streaming.join.legacy.useAnySignCutoffs")
+      .internal()
+      .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, every range " +
+        "conjunct of a stream-stream join condition gives a state cutoff, as in Spark 4.4 and " +
+        "earlier, also one without the other input's watermarked column, such as " +
+        "CAST(leftTime AS LONG) > 10, which caps the cutoff of the other conjuncts, and one " +
+        "that, written as leftTime > ..., subtracts that column, such as " +
+        "CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100, which evicts rows that later " +
+        "rows of the other input still match. When false, outside the legacy mode with a single " +
+        "global watermark, an input has a cutoff only when a conjunct that, written as " +
+        "leftTime > ..., adds that column gives it one, and an outer join without a watermark " +
+        "in the join keys fails when an input whose unmatched rows it emits, a full outer " +
+        "join's included, has an event time but no such cutoff. The checkpoint pins the value " +
+        "across restarts. Checkpoints written without this setting restore true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK =
     buildConf("spark.sql.streaming.join.legacy.ignoreKeyShiftInStateWatermark")
       .internal()
@@ -4954,21 +4974,6 @@ object SQLConf {
       .version("3.1.0")
       .booleanConf
       .createWithDefault(false)
-
-  val STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED =
-    buildConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled")
-      .internal()
-      .doc("When true, the stateful operators for streaming query will be checked for possible " +
-        "correctness issue due to global watermark. The correctness issue comes from queries " +
-        "containing stateful operation which can emit rows older than the current watermark " +
-        "plus allowed late record delay, which are \"late rows\" in downstream stateful " +
-        "operations and these rows can be discarded. Please refer the programming guide doc for " +
-        "more details. Once the issue is detected, Spark will throw analysis exception. " +
-        "When this config is disabled, Spark will just print warning message for users. " +
-        "Prior to Spark 3.1.0, the behavior is disabling this config.")
-      .version("3.1.0")
-      .booleanConf
-      .createWithDefault(true)
 
   val STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN =
     buildConf("spark.sql.streaming.join.legacy.allowLateRowDropAfterJoin")
@@ -7361,10 +7366,11 @@ object SQLConf {
 
   val GAP_FILL_ENABLED =
     buildConf("spark.sql.gapFillRelationOperator.enabled")
-      .doc("Gate for the GAP FILL relation operator, which is under development. GAP FILL " +
-        "queries are rejected whatever the value. When true, the rejection waits until the " +
-        "input relation resolves, so errors that leave it unresolved, such as a missing " +
-        "table, are reported first.")
+      .doc("Gate for the GAP FILL relation operator, which is under development. When false, " +
+        "GAP FILL queries are rejected during analysis. When true, they are analyzed, and " +
+        "until GapFillRows and GapFillNeighbors can execute, a query that passes analysis is " +
+        "rejected when it is planned, unless the optimizer removes the GAP FILL, as it does " +
+        "under LIMIT 0.")
       .internal()
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
@@ -9251,6 +9257,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(sys.env.get("SPARK_SQL_LEGACY_CREATE_HIVE_TABLE").contains("true"))
 
+  val LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH =
+    buildConf("spark.sql.legacy.union.varcharFirstChildLength")
+      .internal()
+      .doc("When true, a UNION of VARCHAR columns of different lengths keeps the VARCHAR length " +
+        "of its first SELECT, as Spark did before 4.5, instead of the widest length, and the " +
+        "casts that union type coercion adds keep no declared CHAR/VARCHAR type.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_CHAR_VARCHAR_AS_STRING =
     buildConf("spark.sql.legacy.charVarcharAsString")
       .internal()
@@ -9258,6 +9275,17 @@ object SQLConf {
         "behavior of Spark 3.0 and earlier. This means no length check for CHAR/VARCHAR type and " +
         "no padding for CHAR type when writing data to the table.")
       .version("3.1.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL =
+    buildConf("spark.sql.legacy.charVarcharIgnoreNestedNotNull")
+      .internal()
+      .doc("When true, reading a struct, array or map column that holds a CHAR/VARCHAR field " +
+        "can report its nested NOT NULL fields as nullable, and writing such a column does not " +
+        "check the NOT NULL of its nested fields, which is the behavior of Spark 4.3 and earlier.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
@@ -10018,6 +10046,17 @@ object SQLConf {
     .version("4.0.0")
     .booleanConf
     .createWithDefault(true)
+
+  val LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE =
+    buildConf("spark.sql.legacy.orderingAwareLimitOffset.ignoreGenerate")
+      .internal()
+      .doc("When true, the local sort for a non-root LIMIT/OFFSET is not inserted when a " +
+        "generator or a Python UDTF sits between the sort and the limit, so the limit may keep " +
+        "arbitrary rows.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   val LAZY_SET_OPERATOR_OUTPUT = buildConf("spark.sql.lazySetOperatorOutput.enabled")
     .internal()
@@ -10840,7 +10879,14 @@ object SQLConf {
         s"Use '${AVRO_REBASE_MODE_IN_WRITE.key}' instead."),
       RemovedConfig("spark.sql.legacy.avro.datetimeRebaseModeInRead", "4.0.0",
         LegacyBehaviorPolicy.CORRECTED.toString,
-        s"Use '${AVRO_REBASE_MODE_IN_READ.key}' instead.")
+        s"Use '${AVRO_REBASE_MODE_IN_READ.key}' instead."),
+      RemovedConfig("spark.sql.streaming.statefulOperator.checkCorrectness.enabled", "5.0.0",
+        "true",
+        "It was deprecated in Spark 4.5 (SPARK-62866). Spark always fails a streaming query " +
+          "that the correctness check for chained stateful operators rejects, because such a " +
+          "query can return wrong results, unless all streaming unsupported-operation checks " +
+          s"are turned off with ${UNSUPPORTED_OPERATION_CHECK_ENABLED.key}. See the Structured " +
+          "Streaming migration guide for how to change such a query.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)
@@ -11022,9 +11068,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def isUnsupportedOperationCheckEnabled: Boolean = getConf(UNSUPPORTED_OPERATION_CHECK_ENABLED)
 
   def useDeprecatedKafkaOffsetFetching: Boolean = getConf(USE_DEPRECATED_KAFKA_OFFSET_FETCHING)
-
-  def statefulOperatorCorrectnessCheckEnabled: Boolean =
-    getConf(STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED)
 
   def fileStreamSinkMetadataIgnored: Boolean = getConf(FILESTREAM_SINK_METADATA_IGNORED)
 
