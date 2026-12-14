@@ -202,8 +202,11 @@ class GapFillBins(
     }
   }
 
-  // MAX GAP compares microseconds, so a DATE gap counts 24 hours a day. A gap too long for a long
-  // is longer than any MAX GAP.
+  // MAX GAP compares microseconds, so a DATE gap counts 24 hours a day. For a TIMESTAMP time
+  // column it compares the exact elapsed time, while the grid adds whole days as calendar days in
+  // `zone`. So across a daylight saving change, a gap of a whole number of days is an hour longer
+  // or shorter than that many days of MAX GAP. A gap too long for a long is longer than any MAX
+  // GAP.
   private def tooLong(from: Long, to: Long): Boolean = maxGap.exists { max =>
     try {
       val length = Math.subtractExact(to, from)

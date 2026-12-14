@@ -1472,6 +1472,16 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           "Generate gapfillrows(neighbors=neighbors#x, orderBy=ts#x, " +
           "binWidth=INTERVAL '0 00:15:00' DAY TO SECOND, alignTo=1970-01-01 00:00:00), " +
           "[p#x], false, [ts#x, v#x]")
+        // A DATE time column shows ALIGN TO and RANGE BETWEEN as dates, and no time zone, also
+        // when the session has one.
+        assert(explain("SELECT * FROM (SELECT p, CAST(ts AS DATE) AS day, v FROM readings) " +
+          "GAP FILL (PARTITION BY p ORDER BY day BIN WIDTH INTERVAL 7 DAYS " +
+          "ALIGN TO DATE '2026-01-02' RANGE BETWEEN DATE '2025-12-26' AND DATE '2026-01-16' " +
+          "MAX GAP INTERVAL 14 DAYS FILL (v FFILL))") ==
+          "Generate gapfillrows(neighbors=neighbors#x, orderBy=day#x, " +
+          "binWidth=INTERVAL '7 00:00:00' DAY TO SECOND, alignTo=2026-01-02, " +
+          "range=[2025-12-26, 2026-01-16), maxGap=INTERVAL '14 00:00:00' DAY TO SECOND, " +
+          "fill=[v#x FFILL]), [p#x], false, [day#x, v#x]")
       }
     }
   }
