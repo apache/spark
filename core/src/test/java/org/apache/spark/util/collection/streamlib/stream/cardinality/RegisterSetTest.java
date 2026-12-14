@@ -1,3 +1,7 @@
+// Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
+//   src/test/java/com/clearspring/analytics/stream/cardinality/RegisterSetTest.java
+// Changed: the package prefix, and JUnit 4 to JUnit 5.
+
 /*
  * Copyright (C) 2012 Clearspring Technologies, Inc.
  *

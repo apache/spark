@@ -1,3 +1,7 @@
+// Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
+//   src/test/java/com/clearspring/analytics/hash/TestMurmurHash.java
+// Changed: the package prefix, and JUnit 4 to JUnit 5.
+
 package org.apache.spark.util.collection.streamlib.hash;
 /**
  * Licensed to the Apache Software Foundation (ASF) under one or more

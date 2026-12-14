@@ -1,3 +1,7 @@
+// Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
+//   src/test/java/com/clearspring/analytics/TestUtils.java
+// Only the package prefix com.clearspring.analytics is changed.
+
 package org.apache.spark.util.collection.streamlib;
 
 import java.io.*;

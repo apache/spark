@@ -1,3 +1,7 @@
+// Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
+//   src/main/java/com/clearspring/analytics/util/Bits.java
+// Only the package prefix com.clearspring.analytics is changed.
+
 /*
  * Copyright (C) 2011 Clearspring Technologies, Inc.
  *

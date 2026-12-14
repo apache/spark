@@ -1,3 +1,7 @@
+// Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
+//   src/main/java/com/clearspring/analytics/util/Varint.java
+// Only the package prefix com.clearspring.analytics is changed.
+
 /**
  * Licensed to the Apache Software Foundation (ASF) under one or more
  * contributor license agreements.  See the NOTICE file distributed with
