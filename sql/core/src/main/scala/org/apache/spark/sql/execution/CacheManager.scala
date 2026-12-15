@@ -546,7 +546,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private def hasReadMode(plan: LogicalPlan): Boolean = existsWithSubqueries(plan) {
     case r @ LogicalRelationWithTable(fsRelation: HadoopFsRelation, Some(table))
-        if table.partitionSchema.exists(!_.nullable) =>
+        if table.schema.exists(f => !f.nullable && table.partitionColumnNames.contains(f.name)) =>
       r.charVarcharReadMode.isDefined || fsRelation.partitionSchema.forall(_.nullable)
     case r: LogicalRelation => r.charVarcharReadMode.isDefined
     case r: HiveTableRelation => r.charVarcharReadMode.isDefined

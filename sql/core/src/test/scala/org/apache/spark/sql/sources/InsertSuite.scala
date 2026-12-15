@@ -3481,6 +3481,29 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62920: INSERT and cache invalidation work for a partitioned table with an empty " +
+      "catalog schema") {
+    withTempPath { path =>
+      Seq((1, 2)).toDF("i", "p").write.partitionBy("p").parquet(path.getCanonicalPath)
+      withTable("t", "u") {
+        spark.sessionState.catalog.createTable(CatalogTable(
+          identifier = TableIdentifier("t"),
+          tableType = CatalogTableType.EXTERNAL,
+          storage = CatalogStorageFormat.empty.copy(locationUri = Some(path.toURI)),
+          schema = new StructType(),
+          provider = Some("parquet"),
+          partitionColumnNames = Seq("p")), ignoreIfExists = false)
+        sql("CREATE TABLE u(i INT) USING parquet")
+        sql("INSERT INTO t VALUES (5, 3)")
+        sql("CACHE TABLE t")
+        sql("CACHE TABLE u")
+        sql("REFRESH TABLE u")
+        sql("REFRESH TABLE t")
+        checkAnswer(spark.table("t"), Seq(Row(1, 2), Row(5, 3)))
+      }
+    }
+  }
+
   test("UNSUPPORTED_OVERWRITE.PATH: Can't overwrite a path that is also being read from") {
     val tableName = "t1"
     withTable(tableName) {
