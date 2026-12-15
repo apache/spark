@@ -30,7 +30,7 @@ import org.apache.spark.annotation.Stable
 import org.apache.spark.sql.catalyst.analysis.SqlApiAnalysis
 import org.apache.spark.sql.catalyst.parser.{DataTypeParser, LegacyTypeStringParser}
 import org.apache.spark.sql.catalyst.trees.Origin
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, StringConcat}
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, SparkCharVarcharUtils, StringConcat}
 import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.internal.SqlApiConf
@@ -505,13 +505,15 @@ case class StructType(fields: Array[StructField]) extends DataType with Seq[Stru
 
   // Skip per-field annotation walks on ordinary schemas. Runtime companions are driver-only.
   @transient private[sql] lazy val hasRuntimeMetadata: Boolean =
-    fields.exists(f => f.metadata.runtimeMap != null || StructType.hasRuntimeMetadata(f.dataType))
+    fields.exists { f =>
+      f.metadata.runtimeMap != null || SparkCharVarcharUtils.hasRuntimeMetadata(f.dataType)
+    }
 
   // Checks declarations, not policies: two differently declared fields must be merged even
   // when neither carries a runtime policy yet.
   @transient private[sql] lazy val hasCharVarcharMetadata: Boolean = fields.exists { f =>
-    f.metadata.contains(StructType.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) ||
-    StructType.hasCharVarcharMetadata(f.dataType)
+    f.metadata.contains(SparkCharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) ||
+    SparkCharVarcharUtils.hasCharVarcharMetadata(f.dataType)
   }
 
   override private[spark] def existsRecursively(f: (DataType) => Boolean): Boolean = {
@@ -537,20 +539,6 @@ case class StructType(fields: Array[StructField]) extends DataType with Seq[Stru
 @Stable
 object StructType extends AbstractDataType {
   private[sql] val SQL_FUNCTION_DEFAULT_METADATA_KEY = "default"
-  private[sql] val CHAR_VARCHAR_TYPE_STRING_METADATA_KEY = "__CHAR_VARCHAR_TYPE_STRING"
-
-  private[sql] def hasRuntimeMetadata(dt: DataType): Boolean =
-    existsStruct(dt)(_.hasRuntimeMetadata)
-
-  private[sql] def hasCharVarcharMetadata(dt: DataType): Boolean =
-    existsStruct(dt)(_.hasCharVarcharMetadata)
-
-  private def existsStruct(dt: DataType)(f: StructType => Boolean): Boolean = dt match {
-    case s: StructType => f(s)
-    case a: ArrayType => existsStruct(a.elementType)(f)
-    case m: MapType => existsStruct(m.keyType)(f) || existsStruct(m.valueType)(f)
-    case _ => false
-  }
 
   override private[sql] def defaultConcreteType: DataType = new StructType
 

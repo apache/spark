@@ -1231,8 +1231,8 @@ case class ArrayAggregate(
   override def nullable: Boolean = argument.nullable || finish.nullable
 
   @transient override lazy val dataType: DataType = {
-    if (!resolved || (!StructType.hasCharVarcharMetadata(zero.dataType) &&
-        !StructType.hasCharVarcharMetadata(merge.dataType))) {
+    if (!resolved || (!SparkCharVarcharUtils.hasCharVarcharMetadata(zero.dataType) &&
+        !SparkCharVarcharUtils.hasCharVarcharMetadata(merge.dataType))) {
       finish.dataType
     } else {
       def bodyType(lambda: Expression, variable: NamedLambdaVariable, dt: DataType): DataType =
