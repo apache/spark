@@ -264,10 +264,11 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         // operands of an OR in this OR are taken as one list, so that each is checked once.
         val operands = operandsOf(o)
         var afterFoldedZero = false
-        val newOperands = operands.map { operand =>
+        val newOperands = operands.zipWithIndex.map { case (operand, i) =>
           val (newOperand, _) = traverse(operand, replaceChildren = true, nullIsFalse, columns,
             mayEnd && !afterFoldedZero)
-          afterFoldedZero = afterFoldedZero || mayFoldZeroAnywhere(operand, columns)
+          afterFoldedZero = afterFoldedZero || (mayEnd && i < operands.length - 1 &&
+            mayFoldZeroAnywhere(operand, columns))
           newOperand
         }
         val newSelf = if (newOperands.exists(_.isDefined)) {
@@ -318,20 +319,20 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    *    does not put `id = 7` into a `CASE WHEN` that reads another column;
    *  - otherwise, where one of them fails to fold with all of the constants in, outside of a
    *    conditional branch, which fails the query while it is optimized, the equalities are
-   *    handled as since SPARK-60983, with no column taken as one that can fail (see
-   *    [[FailableColumns.none]]), e.g. with `id > 10 / 0` for `i = 0 AND id > 10 / i`, or with
-   *    `10 / (7 - 6 - 1)` for `10 / (id - 6 - i) > 0 AND i = 1 AND id = 7`;
+   *    handled as since SPARK-60983, but for the signed-zero checks of [[replaceConstants]],
+   *    which still take the columns that can fail; only [[moveEqualitiesFirst]] takes none as
+   *    one that can fail (see [[FailableColumns.none]]), e.g. with `id > 10 / 0` for
+   *    `i = 0 AND id > 10 / i`, or with `10 / (7 - 6 - 1)` for
+   *    `10 / (id - 6 - i) > 0 AND i = 1 AND id = 7`;
    *  - where one of them fails to fold only as rewritten, as [[replaceConstants]] does not put
    *    a constant into an operand that decides whether one that can fail runs unless it ends the
    *    operator with it, nor a constant that a later iteration folds, it is replaced with what it
    *    folds to with all of the constants in, as before SPARK-60983, e.g. with TRUE for
-   *    `x > 0 AND (id > 0 OR 10 / i > 1) AND i = 0 AND id = CAST(7 AS BIGINT)` for a BIGINT `id`,
-   *    or `10 / x > 5` for `((id > 10 AND 10 / i > 1) OR 10 / x > 5) AND i = 0 AND id = 7`, where
-   *    `7 > 10` ends the AND but not the OR. That is its value on the rows where the equalities
-   *    hold, and the AND is not TRUE on the others. If such a replacement can fail, as
-   *    `10 / x > 5` can, the equalities over the other columns, also those whose constant is not
-   *    folded yet, but for one over a column that can fail, go first, so that it runs only on the
-   *    rows where those hold.
+   *    `x > 0 AND (id > 0 OR 10 / i > 1) AND i = 0 AND id = CAST(7 AS BIGINT)` for a BIGINT `id`.
+   *    That is its value on the rows where the equalities hold, and the AND is not TRUE on the
+   *    others. If such a replacement can fail, e.g. `10 / x > 5`, the equalities over the other
+   *    columns, also those whose constant is not folded yet, but for one over a column that can
+   *    fail, go first, so that it runs only on the rows where those hold.
    *
    * The equality over a column that can fail stays in the condition, so the rule checks such
    * conjuncts again each time it runs on the filter, e.g. for `id = 7 AND (id < 3 OR 10 / x > 1)
@@ -551,6 +552,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * [[mayHoldSignedZero]]).
    */
   private def holdsSignedZero(value: Any, dt: DataType): Boolean = (value, dt) match {
+    case (_, dt) if !mayHoldSignedZero(dt) => false
     case (null, _) => false
     case (d: Double, DoubleType) => d == 0.0
     case (f: Float, FloatType) => f == 0.0f
@@ -594,7 +596,8 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
   /**
    * Whether `e` may fold a zero of a column that can fail, also one that gets its constant
    * elsewhere: whether it tells apart the zeros of such a column of a FLOAT or a DOUBLE, e.g.
-   * `CAST(d AS STRING) = '0.0'` (see [[tellsApart]]).
+   * `CAST(d AS STRING) = '0.0'` (see [[tellsApart]]). The constants are not known here, so this
+   * also holds where the column gets a constant that is not a zero, e.g. `d = 1.0`.
    */
   private def mayFoldZeroAnywhere(e: Expression, columns: FailableColumns): Boolean =
     tellsApart(e, AttributeSet(
@@ -737,7 +740,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       equalityPredicates: AttributeMap[(Literal, BinaryComparison)],
       columns: FailableColumns,
       foldOnly: AttributeMap[(Literal, BinaryComparison)] = AttributeMap.empty,
-      mayEnd: Boolean = true): Expression = {
+      mayEnd: Boolean): Expression = {
     def constants(equalities: AttributeMap[(Literal, BinaryComparison)]) =
       AttributeMap(equalities.map { case (attr, (lit, _)) => attr -> lit })
     val constantsMap = constants(equalityPredicates)
@@ -788,6 +791,10 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       val canFold = replaceableIn(b, foldConstants)
       def replace(e: Expression, mayEnd: Boolean): Expression = e match {
         case a: AttributeReference if canReplace(a) => constantsMap(a)
+        // A comparison inside, e.g. in an operand of a COALESCE, may also go in whole.
+        case c: BinaryComparison if foldsWhole(c) =>
+          fold(c.transform { case a: AttributeReference if canFold(a) => foldConstants(a) })
+            .getOrElse(c.mapChildren(replace(_, mayEnd)))
         case _: And | _: Or | _: Coalesce | _: In =>
           replaceOperands(e, replace, tellsApart(_, foldedZeros), mayFoldZero, mayEnd)
         case _ if ExprUtils.isTotalOperator(e) => e.mapChildren(replace(_, mayEnd))
@@ -799,9 +806,10 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       }
       // A comparison that tells a zero apart only inside, e.g. `length(CAST(d AS STRING)) > 0`,
       // may still give the same with either zero, which then goes in whole.
-      val foldsWhole = b.references.nonEmpty && b.references.forall(canFold) &&
-        tellsApart(b, keptZeros) && foldsAlike(b)
-      if (foldsWhole) {
+      def foldsWhole(c: BinaryComparison): Boolean = c.references.nonEmpty &&
+        c.references.forall(a => canFold(a) && replaceableIn(c, foldConstants)(a)) &&
+        tellsApart(c, keptZeros) && foldsAlike(c)
+      if (foldsWhole(b)) {
         fold(b.transform { case a: AttributeReference if canFold(a) => foldConstants(a) })
           .getOrElse(b.mapChildren(replace(_, mayEnd)))
       } else {
@@ -863,10 +871,16 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     val operands = operandsOf(e).toIndexedSeq
     // TODO(SPARK-xxxxx): An operand that reads a column that can fail under an operator that is
     // not total, but gives the same with either zero, e.g. `CAST(dd AS INT) = 5` in ANSI mode,
-    // still stops the operands inside the operands after it from ending their operator, e.g.
-    // `id > 0` in `(CAST(dd AS INT) = 5 OR (s2 <> '' AND (id > 0 OR CAST(s2 AS INT) > 1)))`
-    // with `id = 7`, so the filter can compute the cast of `s2` on rows on which it does not run.
-    val afterFoldedZero = operands.map(mayFoldZero).scanLeft(false)(_ || _).init
+    // still stops the operands inside the operands after it, and in a COALESCE the operands
+    // after it, from ending their operator, e.g. `id > 0` in
+    // `(CAST(dd AS INT) = 5 OR (s2 <> '' AND (id > 0 OR CAST(s2 AS INT) BETWEEN 1 AND 100)))`
+    // with `id = 7`, so the filter can compute the cast of `s2` on rows where the OR as written
+    // does not run it.
+    // Only read where `mayEnd` holds. The last operand comes after none.
+    val firstFoldingZero = if (!mayEnd) operands.length else {
+      operands.indices.dropRight(1).find(i => mayFoldZero(operands(i))).getOrElse(operands.length)
+    }
+    def afterFoldedZero(i: Int): Boolean = i > firstFoldingZero
     // An operand is rewritten only where its rewrite is kept, or tells whether it ends `e`, as `f`
     // folds a part whose columns all get a constant, which runs it on the driver.
     val rewrites = new Array[Expression](operands.length)
@@ -877,13 +891,22 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     // A COALESCE runs the operands before the one that ends it, unlike an OR or an AND, where
     // the operands before it are removed with it, so where one of them, as rewritten, can fail,
     // the ending one is not taken as ending it: the operands after it that can fail stay. One that
-    // can not fail as written can not as rewritten either, so it is not rewritten for this.
-    lazy val firstCanFail = e match {
-      case _: Coalesce => operands.indices.find { i =>
-        !ExprUtils.canEvaluateUnconditionally(operands(i)) &&
-          !ExprUtils.canEvaluateUnconditionally(rewritten(i))
-      }.getOrElse(operands.length)
-      case _ => operands.length
+    // can not fail as written can not as rewritten either, so it is not rewritten for this. The
+    // operands are visited from the last one, so the first one asked about has the largest index,
+    // and the operands before it are enough to tell this for the others too.
+    var firstCanFail: Option[Int] = None
+    def noneCanFailBefore(i: Int): Boolean = e match {
+      case _: Coalesce =>
+        val first = firstCanFail.getOrElse {
+          val found = (0 until i).find { j =>
+            !ExprUtils.canEvaluateUnconditionally(operands(j)) &&
+              !ExprUtils.canEvaluateUnconditionally(rewritten(j))
+          }.getOrElse(i)
+          firstCanFail = Some(found)
+          found
+        }
+        first >= i
+      case _ => true
     }
     val (newOperands, _) =
       operands.indices.foldRight((List.empty[Expression], false)) {
@@ -891,11 +914,13 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
           val child = operands(i)
           // An operand that ends an OR or an AND makes it a constant, so the operands before it
           // go with it, also one that may fold a zero; those of a COALESCE stay.
+          // Nothing ends an IN, so its operands are not rewritten to tell.
           val childMayEnd = e match {
             case _: Coalesce => mayEnd && !afterFoldedZero(i)
+            case _: In => false
             case _ => mayEnd
           }
-          if (!laterCanFail || (childMayEnd && !foldsZero(child) && firstCanFail >= i &&
+          if (!laterCanFail || (childMayEnd && !foldsZero(child) && noneCanFailBefore(i) &&
               (rewritten(i) ne child) && ends(e, rewritten(i)))) {
             (rewritten(i) :: laterOperands, !ExprUtils.canEvaluateUnconditionally(rewritten(i)))
           } else {
@@ -947,9 +972,10 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * that is not NULL if those up to it are constant, or NULL if all of them are NULL, and an
    * expression with children that is deterministic and that [[ExprUtils.isTotalOperator]] accepts
    * is what it folds to with its children constant, e.g. TRUE for `7 > 0 OR t > 'a'` and for
-   * `coalesce(7, length(t)) > 0`. Otherwise None. A TRUE operand of an OR or a FALSE one of an AND
-   * decides it also after another operand, e.g. TRUE for `10 / x > 1 OR 7 > 0`, which is TRUE on
-   * every row where the division does not fail.
+   * `coalesce(7, length(t)) > 0`, and a foldable expression is what it folds to, also one that is
+   * not total, e.g. TRUE for `10 / 2 > 1`. Otherwise None. A TRUE operand of an OR or a FALSE one
+   * of an AND decides it also after another operand, e.g. TRUE for `10 / x > 1 OR 7 > 0`, which
+   * is TRUE on every row where the division does not fail.
    */
   private def constantValue(e: Expression): Option[Literal] = e match {
     case l: Literal => Some(l)

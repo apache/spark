@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftOuter, LeftSin
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Expand, Filter, LocalRelation, LogicalPlan, WithCTE}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DoubleType, FloatType, IntegerType, LongType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, StructType}
 
 /**
  * Unit tests for constant propagation in expressions.
@@ -342,6 +342,10 @@ class ConstantPropagationSuite extends PlanTest {
         Coalesce(Seq(Literal(null, IntegerType), e, columnC)) > 3 || tenDividedBy(columnC) > 1.0
       checkOrdered(testRelation, overCoalesce(columnA) && columnA === 5,
         overCoalesce(Literal(5)) && columnA === 5)
+      // But not one over a COALESCE whose value is not known, as an operand before 5 is not.
+      val unknownFirst =
+        Coalesce(Seq(columnC, columnA)) > 3 || tenDividedBy(columnB) > 1.0
+      checkOrdered(testRelation, unknownFirst && columnA === 5, columnA === 5 && unknownFirst)
 
       // A COALESCE whose operands are all NULL is NULL, here with `a < 3`, which makes the inner
       // COALESCE FALSE and the OR NULL, so the IS NULL is TRUE.
@@ -479,6 +483,10 @@ class ConstantPropagationSuite extends PlanTest {
       checkOrdered(withX, (Length($"d".cast(StringType)) > 0 || tenDividedBy($"x") > 1.0) &&
         $"d" === 0.0 && $"id" === 7L, $"d" === 0.0 && $"id" === 7L)
       checkOrdered(withX, $"d".cast(StringType) === "abc" && $"d" === 0.0, Literal.FalseLiteral)
+      // Also one inside, e.g. in an operand of a COALESCE.
+      checkOrdered(withX, EqualNullSafe(Coalesce(Seq($"d".cast(StringType) === "abc",
+        $"x" > 1L)), Literal(true)) && $"d" === 0.0,
+        EqualNullSafe(Coalesce(Seq(Literal(false), $"x" > 1L)), Literal(true)) && $"d" === 0.0)
       // The operands of an OR in an OR are taken as one list, so `id > 0` ends it before an
       // operand that tells the zeros apart, however the operands are nested.
       Seq(
@@ -522,13 +530,26 @@ class ConstantPropagationSuite extends PlanTest {
       ).foreach(kept => checkOrdered(failableZero, kept, kept))
       checkOrdered(failableZero, endsInside && $"d" === 0.0 && $"id" === 7L,
         $"id" === 7L && endsInside && $"d" === 0.0)
-      // Also where the AND that ends is inside an OR, after an operand that folds the zero,
-      // whose column gets its constant outside of that AND.
+      // Also where `id > 0` would end an OR inside an AND that is an operand of an OR, after an
+      // operand that folds the zero, whose column gets its constant outside of that AND.
       val insideOr = dIsZero || ($"id" === 7L && ($"id" > 0L || tenDividedBy($"y") > 1.0))
       checkOrdered(failableZero, insideOr && $"d" === 0.0, insideOr && $"d" === 0.0)
       val insideOrLater = dIsZero || $"y" > 5.0 ||
         ($"id" === 7L && ($"id" > 0L || tenDividedBy($"y") > 1.0))
       checkOrdered(failableZero, insideOrLater && $"d" === 0.0, insideOrLater && $"d" === 0.0)
+      // Also where that AND has an equality over a column that can fail, whose constant goes in
+      // place, and under a NOT.
+      val inPlaceInOr =
+        dIsZero || ($"j" === 1 && $"id" === 7L && ($"id" > 0L || tenDividedBy($"y") > 1.0))
+      checkOrdered(failableZero.select($"id", $"y", $"d", $"d".cast(IntegerType).as("j")),
+        inPlaceInOr && $"d" === 0.0, (dIsZero || ($"id" === 7L && $"j" === 1 &&
+          ($"id" > 0L || tenDividedBy($"y") > 1.0))) && $"d" === 0.0)
+      val nonNullIds = LocalRelation($"s".string, AttributeReference("id", LongType,
+        nullable = false)(), $"x".long).select($"id", $"x".cast(DoubleType).as("y"),
+        $"s".cast(DoubleType).as("d"))
+      val underNot = dIsZero || Not($"id" === 7L && ($"id" > 0L || tenDividedBy($"y") > 1.0))
+      checkOrdered(nonNullIds, underNot && $"d" === 0.0, (dIsZero ||
+        (Not($"id" === 7L) || ($"id" <= 0L && tenDividedBy($"y") <= 1.0))) && $"d" === 0.0)
       // Also where an operand of it fails to fold with the constants, as `10 / d` does.
       val failsToFold = dIsZero || ($"id" < 3L && tenDividedBy($"d") > $"y")
       checkOrdered(failableZero, failsToFold && $"d" === 0.0 && $"id" === 7L,
@@ -584,8 +605,10 @@ class ConstantPropagationSuite extends PlanTest {
         $"id" === 7L && insideAfter($"d".cast(IntegerType) === 5))
       checkOrdered(failableZero, ($"d".cast(IntegerType) === 5 || $"id" > 0L ||
         tenDividedBy($"y") > 1.0) && $"id" === 7L, $"id" === 7L)
-      checkOrdered(projected, (If($"i" > 0, Literal("a"), Literal("b")) === "x" ||
-        ($"id" > 0L || tenDividedBy($"x") > 1.0)) && $"id" === 7L, $"id" === 7L)
+      val shortOfI = $"i".cast(ShortType) === Literal(1.toShort)
+      checkOrdered(projected,
+        (shortOfI || ($"x" > 0L && ($"id" > 0L || tenDividedBy($"x") > 1.0))) && $"id" === 7L,
+        $"id" === 7L && (shortOfI || $"x" > 0L))
       // Also where it has no constant at all, as another rule may make one later, e.g.
       // `OptimizeIn` makes `d IN (0.0)` an equality.
       val inZero =

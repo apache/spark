@@ -3494,6 +3494,12 @@ class DataFrameSuite extends SharedSparkSession
           "UNION ALL SELECT 0.0D, 7L, 1.0D, 'x', array(1.0D), 0, '0.0'")
           .coalesce(1).write.parquet(path.toString)
         val df = spark.read.parquet(path.toString)
+        def checkBoth(result: => DataFrame, expected: Seq[Row]): Unit =
+          Seq("true", "false").foreach { codegen =>
+            withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+              checkAnswer(result, expected)
+            }
+          }
         val isZero = $"d".cast("string") === "0.0"
         val first = when(isZero, lit(null)).otherwise(-1.0)
         val tenByY = lit(10) / $"y"
@@ -3508,8 +3514,8 @@ class DataFrameSuite extends SharedSparkSession
           $"x" > 5 || (isZero && ($"id" > 3 || tenByY > 1)),
           (isZero && ($"id" < 3 && tenByY > 1).isNotNull) || $"x" > 5
         ).foreach { condition =>
-          checkAnswer(df.where(condition && $"d" === 0.0 && $"id" === 7)
-            .select($"d".cast("string")), Row("0.0"))
+          checkBoth(df.where(condition && $"d" === 0.0 && $"id" === 7)
+            .select($"d".cast("string")), Seq(Row("0.0")))
         }
         // Also where `d` gets its constant elsewhere: from `d = 0.0` around the OR that the AND
         // with `id = 7` is in, once `CAST(0 AS DOUBLE)` is folded, or from a negative zero.
@@ -3519,17 +3525,18 @@ class DataFrameSuite extends SharedSparkSession
           endsAfter && $"d" === 0 && $"id" === 7,
           endsAfter && $"d" === -0.0 && $"id" === 7
         ).foreach { condition =>
-          checkAnswer(df.where(condition).select($"d".cast("string")), Row("0.0"))
+          checkBoth(df.where(condition).select($"d".cast("string")), Seq(Row("0.0")))
         }
         // Nor does it where nothing after it can fail.
         Seq(isZero || $"x" > 5, isZero).foreach { condition =>
-          checkAnswer(df.where(condition && $"d" === 0.0).select($"d".cast("string")), Row("0.0"))
+          checkBoth(df.where(condition && $"d" === 0.0).select($"d".cast("string")),
+            Seq(Row("0.0")))
         }
         // But one that fails with the other zero is folded with the constant, which does not raise
         // the error on the row with -0.0, as without this check.
         val tenByIf = lit(10) / when(isZero, 1).otherwise(0) > 1
         Seq(tenByIf || $"x" > 5, tenByIf).foreach { condition =>
-          checkAnswer(df.where(condition && $"d" === 0.0).select($"d".cast("string")),
+          checkBoth(df.where(condition && $"d" === 0.0).select($"d".cast("string")),
             Seq(Row("-0.0"), Row("0.0")))
         }
         // An operand over `d` or `y` does not stop one that ends the OR or the AND, and one with a
@@ -3546,14 +3553,14 @@ class DataFrameSuite extends SharedSparkSession
           (isZero && $"id" < 5 && i) || $"s" =!= "",
           $"d".cast("int") === 0 || i
         ).foreach { condition =>
-          checkAnswer(df.where(condition && $"d" === 0.0 && $"id" === 7)
+          checkBoth(df.where(condition && $"d" === 0.0 && $"id" === 7)
             .select($"d".cast("string")), Seq(Row("-0.0"), Row("0.0")))
         }
-        checkAnswer(df.where($"t".isin($"d".cast("string"),
+        checkBoth(df.where($"t".isin($"d".cast("string"),
             coalesce($"id".cast("string"), tenByY.cast("string"))) <=> true &&
             $"d" === 0.0 && $"id" === 7).select($"d".cast("string")),
           Seq(Row("-0.0"), Row("0.0")))
-        checkAnswer(df.where(($"arr".cast("string") === "[1.0]" ||
+        checkBoth(df.where(($"arr".cast("string") === "[1.0]" ||
             $"s".cast("int").between(1, 100)) && $"arr" === array(lit(1.0))).select($"id"),
           Seq(Row(7L), Row(7L)))
       }
