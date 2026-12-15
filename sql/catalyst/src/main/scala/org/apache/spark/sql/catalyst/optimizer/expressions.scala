@@ -260,12 +260,19 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       case o: Or =>
         // Ignore the EqualityPredicates from children since they are only propagated through And.
         // An operand after one that may fold a zero of a column that can fail, also with a constant
-        // that it gets elsewhere, does not end its operator either (see [[replaceOperands]]).
-        val (newLeft, _) = traverse(o.left, replaceChildren = true, nullIsFalse, columns, mayEnd)
-        val (newRight, _) = traverse(o.right, replaceChildren = true, nullIsFalse, columns,
-          mayEnd && !mayFoldZeroAnywhere(o.left, columns))
-        val newSelf = if (newLeft.isDefined || newRight.isDefined) {
-          Some(Or(left = newLeft.getOrElse(o.left), right = newRight.getOrElse((o.right))))
+        // that it gets elsewhere, does not end its operator either (see [[replaceOperands]]). The
+        // operands of an OR in this OR are taken as one list, so that each is checked once.
+        val operands = operandsOf(o)
+        var afterFoldedZero = false
+        val newOperands = operands.map { operand =>
+          val (newOperand, _) = traverse(operand, replaceChildren = true, nullIsFalse, columns,
+            mayEnd && !afterFoldedZero)
+          afterFoldedZero = afterFoldedZero || mayFoldZeroAnywhere(operand, columns)
+          newOperand
+        }
+        val newSelf = if (newOperands.exists(_.isDefined)) {
+          Some(withOperands(o, newOperands.zip(operands).map { case (n, c) => n.getOrElse(c) }
+            .iterator))
         } else {
           None
         }
@@ -884,7 +891,11 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
   /** The operands of `e`, with those of an OR in an OR, or of an AND in an AND, in its place. */
   private def operandsOf(e: Expression): Seq[Expression] = e match {
     case _: And | _: Or =>
-      e.children.flatMap(c => if (c.getClass == e.getClass) operandsOf(c) else Seq(c))
+      val operands = ArrayBuffer.empty[Expression]
+      def add(c: Expression): Unit =
+        if (c.getClass == e.getClass) c.children.foreach(add) else operands += c
+      e.children.foreach(add)
+      operands.toSeq
     case _ => e.children
   }
 
