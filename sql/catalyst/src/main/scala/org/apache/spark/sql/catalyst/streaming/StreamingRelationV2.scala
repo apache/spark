@@ -55,6 +55,12 @@ case class StreamingRelationV2(
   override def isStreaming: Boolean = true
   override def toString: String = sourceName
 
+  // Print the parts, so that a stream that does not normalize prints nothing for them.
+  override protected def stringArgs: Iterator[Any] = super.stringArgs.flatMap {
+    case read: StreamingRelationV2.CharVarcharRead => Iterator(read.normalization, read.policy)
+    case arg => Iterator(arg)
+  }
+
   import DataSourceV2Implicits._
 
   private def readNormalization = charVarcharRead.normalization
