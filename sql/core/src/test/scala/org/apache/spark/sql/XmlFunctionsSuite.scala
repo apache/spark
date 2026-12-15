@@ -662,7 +662,7 @@ class XmlFunctionsSuite extends SharedSparkSession {
 
     checkAnswer(
       df.select(from_xml($"value", schema, Map("columnNameOfCorruptRecord" -> "_unparsed").asJava)),
-      Row(Row(null, badRec, null)) :: Row(Row(1, null, null)) :: Nil)
+      Row(Row(null, badRec, null)) :: Row(Row(1, null, 12)) :: Nil)
   }
 
   test("SPARK-62960: from_xml with a repeated field name and a corrupt record column") {
@@ -675,6 +675,27 @@ class XmlFunctionsSuite extends SharedSparkSession {
         parse("kwh INT, kwh INT, status STRING, _corrupt_record STRING")
           .toDF("a", "b", "c", "d").select("a", "b", "c"),
         parse("kwh INT, kwh INT, status STRING"))
+    }
+  }
+
+  test("SPARK-62960: from_xml with a corrupt record column before a repeated field name") {
+    withSQLConf(SQLConf.COLUMN_NAME_OF_CORRUPT_RECORD.key -> "_corrupt_record") {
+      def parse(xml: String, schema: String): DataFrame =
+        Seq(xml).toDS().selectExpr(s"from_xml(value, '$schema') AS r").selectExpr("r.*")
+
+      checkAnswer(
+        parse("<ROW><id>1</id><kwh>10</kwh></ROW>",
+          "_corrupt_record STRING, id INT, kwh INT, kwh INT"),
+        Row(null, 1, null, 10))
+      checkAnswer(
+        parse("<ROW><status>ok</status><kwh>10</kwh></ROW>",
+          "_corrupt_record STRING, status STRING, kwh INT, kwh INT"),
+        Row(null, "ok", null, 10))
+      // An element named like the corrupt record column is not a field of the parsed record.
+      checkAnswer(
+        parse("<ROW><_corrupt_record>zz</_corrupt_record></ROW>",
+          "_corrupt_record STRING, kwh STRING, kwh STRING"),
+        Row(null, null, null))
     }
   }
 
