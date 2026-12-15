@@ -18,16 +18,24 @@
 package org.apache.spark.shuffle.streaming
 
 import java.io.IOException
-import java.net.{InetAddress, Socket}
+import java.net.{ConnectException, InetAddress, Socket}
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
+import java.security.PrivilegedExceptionAction
 import java.util.Properties
+import java.util.concurrent.TimeoutException
 import java.util.zip.CRC32C
+
+import scala.concurrent.Future
+import scala.jdk.CollectionConverters._
+import scala.reflect.ClassTag
 
 import io.netty.buffer.{ByteBuf, Unpooled}
 import io.netty.channel.{Channel, ChannelConfig, ChannelFuture}
 import io.netty.util.concurrent.GenericFutureListener
+import org.apache.hadoop.security.UserGroupInformation
 import org.mockito.ArgumentMatchers.any
-import org.mockito.Mockito.when
+import org.mockito.Mockito.{doReturn, spy, when}
 import org.scalatest.concurrent.Eventually.eventually
 import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.matchers.should.Matchers
@@ -37,6 +45,8 @@ import org.scalatestplus.mockito.MockitoSugar
 import org.apache.spark._
 import org.apache.spark.LocalSparkContext.withSpark
 import org.apache.spark.internal.config.{
+  AUTH_SECRET,
+  NETWORK_AUTH_ENABLED,
   SHUFFLE_MANAGER_INCREMENTAL,
   STREAMING_SHUFFLE_CHECKSUM_ENABLED,
   STREAMING_SHUFFLE_NETWORK_BUFFER_MAX_WAIT_TIME_MS,
@@ -44,8 +54,13 @@ import org.apache.spark.internal.config.{
   STREAMING_SHUFFLE_WRITER_CONNECTION_TIMEOUT_MS}
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
+import org.apache.spark.network.TransportContext
 import org.apache.spark.network.client.TransportClient
-import org.apache.spark.network.shuffle.streaming.{DataMessage, StreamingShuffleMessage, TerminationControlMessage}
+import org.apache.spark.network.netty.SparkTransportConf
+import org.apache.spark.network.server.NoOpRpcHandler
+import org.apache.spark.network.shuffle.streaming.{CreditControlMessage, DataMessage, StreamingShuffleMessage, TerminationAckMessage, TerminationControlMessage}
+import org.apache.spark.network.ssl.SslSampleConfigs
+import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcTimeout}
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager.QUERY_ID_PROPERTY_KEY
 import org.apache.spark.util.ErrorNotifier
 
@@ -121,6 +136,84 @@ class StreamingShuffleWriterSuite
         new StreamingShuffleWriter[Int, Int](handle, 0, context)
       }
       assert(e.getMessage.contains("memory budget"))
+    }
+  }
+
+  test("SPARK-62911: writer closes its transport context when its constructor fails") {
+    def reloaderThreads(): Int = Thread.getAllStackTraces.keySet.asScala
+      .count(_.getName == "Truststore reloader thread")
+    val conf = newConf()
+      .set("spark.ssl.rpc.enabled", "true")
+      .set("spark.ssl.rpc.keyStore", SslSampleConfigs.keyStorePath)
+      .set("spark.ssl.rpc.keyStorePassword", "password")
+      .set("spark.ssl.rpc.keyPassword", "password")
+      .set("spark.ssl.rpc.trustStore", SslSampleConfigs.trustStorePath)
+      .set("spark.ssl.rpc.trustStorePassword", "password")
+      .set("spark.ssl.rpc.trustStoreReloadingEnabled", "true")
+      .set("spark.streaming-shuffle-writer-0-0.io.mode", "invalid")
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
+      val numThreads = reloaderThreads()
+      val e = intercept[IllegalArgumentException] {
+        newWriter(sc, createTaskContext(sc.conf, 0))
+      }
+      assert(e.getMessage.contains("IOMode"))
+      reloaderThreads() should be(numThreads)
+    }
+  }
+
+  test("SPARK-62911: writer closes its server when it fails to register the server") {
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
+      // On an executor, the writer registers its server with the driver's tracker over RPC. This
+      // fake driver endpoint fails that RPC, which the writer sends after binding the server.
+      var port = -1
+      val tracker = new StreamingShuffleOutputTrackerWorker(sc.conf)
+      tracker.trackerEndpoint = new RpcEndpointRef(sc.conf) {
+        override def address: RpcAddress = null
+        override def name: String = StreamingShuffleOutputTracker.ENDPOINT_NAME
+        override def send(message: Any): Unit = {}
+        override def ask[T: ClassTag](message: Any, timeout: RpcTimeout): Future[T] = {
+          port = message.asInstanceOf[UpdateStreamingShuffleTaskLocation].location.port
+          Future.failed(new TimeoutException("Registration timed out"))
+        }
+      }
+      // A spy of the driver's SparkEnv that returns this tracker stands in for an executor's.
+      val env = SparkEnv.get
+      val executorEnv = spy(env)
+      doReturn(Some(tracker), Seq.empty: _*).when(executorEnv).streamingShuffleOutputTracker
+      val rdd = sc.parallelize(1 to 4).map(x => (x, x))
+      val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+      SparkEnv.set(executorEnv)
+      val e = try {
+        intercept[SparkException] {
+          new StreamingShuffleWriter[Int, Int](
+            new StreamingShuffleHandle(0, dep), 0, createTaskContext(sc.conf, 0))
+        }
+      } finally {
+        SparkEnv.set(env)
+      }
+      assert(e.getMessage.contains("Error communicating with StreamingShuffleOutputTracker"))
+      assert(port > 0)
+      intercept[ConnectException] {
+        new Socket(InetAddress.getLoopbackAddress, port).close()
+      }
+    }
+  }
+
+  test("SPARK-62911: writer cancels its shards' connection futures when its server fails " +
+    "to start") {
+    val conf = newConf().set("spark.streaming-shuffle-writer-0-0.io.mode", "invalid")
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
+      val rdd = sc.parallelize(1 to 4).map(x => (x, x))
+      val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+      val context = createTaskContext(sc.conf, 0)
+      // The constructor fails, so pass the handler to see the future the shard waits on.
+      val handler = new StreamingShuffleServerHandler(
+        (_: Int, _: Long) => (), 0, 1, context, new ErrorNotifier())
+      intercept[IllegalArgumentException] {
+        new StreamingShuffleWriter[Int, Int](
+          new StreamingShuffleHandle(0, dep), 0, context, Some(handler))
+      }
+      assert(handler.futureClients(0).isCompletedExceptionally)
     }
   }
 
@@ -283,6 +376,122 @@ class StreamingShuffleWriterSuite
         context.markTaskCompleted(None)
       }
     }
+  }
+
+  // Runs `f` with a new connection to the writer that runs no client bootstrap, as a client that
+  // does not know the authentication secret would.
+  private def withConnection(writer: StreamingShuffleWriter[Int, Int])(
+      f: TransportClient => Unit): Unit = {
+    val transportContext = new TransportContext(
+      SparkTransportConf.fromSparkConf(new SparkConf(), "test"), new NoOpRpcHandler())
+    val clientFactory = transportContext.createClientFactory()
+    try {
+      f(clientFactory.createClient(
+        InetAddress.getLoopbackAddress.getHostAddress, writer.server.getPort))
+    } finally {
+      clientFactory.close()
+      transportContext.close()
+    }
+  }
+
+  private def encode(message: StreamingShuffleMessage): ByteBuf = {
+    val buf = Unpooled.compositeBuffer().capacity(message.headerLength())
+    message.encode(buf)
+    buf
+  }
+
+  private def terminationAck(seqNum: Long): TerminationAckMessage = {
+    val ack = new TerminationAckMessage(0, 0)
+    ack.setSeqNum(seqNum)
+    ack
+  }
+
+  test("SPARK-62760: with spark.authenticate, a client without the secret can neither " +
+    "register as a reader nor fail the writer") {
+    val conf = newConf().set(NETWORK_AUTH_ENABLED, true).set(AUTH_SECRET, "secret")
+    // A local SparkContext stores its auth secret in the current user's credentials, which
+    // outlive this test, so run it as a test user.
+    val connectWithoutSecret: PrivilegedExceptionAction[Unit] = () =>
+      withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
+        val context = createTaskContext(sc.conf, 0)
+        try {
+          val writer = newWriter(sc, context)
+          withConnection(writer) { client =>
+            client.send(encode(new CreditControlMessage(0, 0, 1))).sync()
+            client.send(encode(terminationAck(12345L))).sync()
+            // The writer handles the messages of a connection in order, so once it fails this
+            // request, it has handled the messages above.
+            intercept[RuntimeException](client.sendRpcSync(ByteBuffer.allocate(1), 10000))
+          }
+          writer.transportServerHandler.futureClients(0).isDone shouldBe false
+          writer.errorNotifier.getError() shouldBe empty
+        } finally {
+          context.markTaskCompleted(None)
+        }
+      }
+    UserGroupInformation.createUserForTesting("authTest", Array()).doAs(connectWithoutSecret)
+  }
+
+  test("SPARK-62760: without spark.authenticate, a reader registers without a handshake") {
+    val conf = newConf().set(NETWORK_AUTH_ENABLED, false)
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val writer = newWriter(sc, context)
+        withConnection(writer) { client =>
+          client.send(encode(new CreditControlMessage(0, 0, 1))).sync()
+          eventually(Timeout(10.seconds)) {
+            writer.transportServerHandler.futureClients(0).isDone shouldBe true
+          }
+        }
+        writer.transportServerHandler.futureClients(0).isCompletedExceptionally shouldBe false
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  // Sends `payload` on a connection that is not the one registered as the reader of partition 0,
+  // and checks that the writer closes that connection without failing or acting for the reader.
+  private def checkRejectedFromAnotherConnection(payload: => ByteBuf): Unit = {
+    val conf = newConf().set(NETWORK_AUTH_ENABLED, false)
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val writer = newWriter(sc, context)
+        bindMockClient(writer, 0)(_ => ())
+        val reader = writer.transportServerHandler.futureClients(0).join()
+        withConnection(writer) { client =>
+          client.send(payload).sync()
+          eventually(Timeout(10.seconds)) {
+            client.isActive shouldBe false
+          }
+        }
+        writer.transportServerHandler.futureClients(0).join() should be theSameInstanceAs reader
+        writer.allAcksReceived.getCount shouldBe 1
+        writer.errorNotifier.getError() shouldBe empty
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("SPARK-62760: a connection that is not the reader's cannot ack termination for it") {
+    // The sequence number matches what the writer has sent to the reader so far.
+    checkRejectedFromAnotherConnection(encode(terminationAck(-1L)))
+  }
+
+  test("SPARK-62760: a connection cannot register as a reader that is already registered") {
+    checkRejectedFromAnotherConnection(encode(new CreditControlMessage(0, 0, 1)))
+  }
+
+  test("SPARK-62760: a registration with an out-of-range reader id does not fail the writer") {
+    checkRejectedFromAnotherConnection(encode(new CreditControlMessage(0, 1, 1)))
+  }
+
+  test("SPARK-62760: an undecodable message from a connection that is not a reader's " +
+    "does not fail the writer") {
+    checkRejectedFromAnotherConnection(Unpooled.copyInt(0))
   }
 
   test("writer fails when a reader does not connect before timeout") {

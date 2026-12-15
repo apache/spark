@@ -75,7 +75,10 @@ import org.apache.spark.annotation.Unstable
  * the FILE fields are fixed, so a key such as `URI` can only mean `uri`, and the JSON of file
  * references that other systems write does not always use their case. A FILE of any mode can be
  * written to a FILE EXTERNAL column of a table, as the file is external to the table that stores
- * it.
+ * it. A table that accepts any schema is an exception: Spark does not match an INSERT, a
+ * DataFrameWriter or DataFrameWriterV2 write, or a streaming write started with DataStreamWriter
+ * to such a table against the table's columns, so the write must carry FILE EXTERNAL, and one
+ * that carries a FILE of another mode fails with FILE_TYPE_UNKNOWN_WRITE.
  *
  * @param mode
  *   the mode for this FileType column
