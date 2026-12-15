@@ -542,8 +542,8 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   - moved to another column of an input;
   - was added to an input, including one whose watermark an earlier restart removed;
   - moved into or out of the join keys;
-  - was removed from a join key while the other input's watermark is on another join key, which
-    then orders both inputs.
+  - was removed from the join key that ordered both inputs while the other input's watermark is
+    on another join key, which then orders both inputs.
 
   This also holds for a query that reads no stored row by its timestamp, such as an inner join
   whose condition bounds no event time, although its restart would read the stored rows
@@ -551,9 +551,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   new checkpoint.
 
   These restarts still run: a change of the watermark delay; a renamed watermarked column;
-  removing the watermark from an input; and any watermark change of one input while the other
-  input has no watermark and no join key carries one. In the last two, the query reads every
-  stored row of a key of either input. A restart with
+  any other removal of the watermark from an input; and any watermark change of one input while
+  the other input has no watermark and no join key carries one. In the last two, the query reads
+  every stored row of a key of either input. A restart with
   `spark.sql.streaming.stateStore.stateSchemaCheck` set to `false` is not checked either. It
   records its order, and once it commits a micro-batch, the next restart is compared with that
   order, so any row stored under the earlier order is then read by the new order.
@@ -561,7 +561,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   A checkpoint written by an earlier version records no order, so the check reads the
   watermarks of the query's first run from its state schema, if it can read the schema where
   the checkpoint records it. A restart whose watermarks differ from those fails, and one that
-  restores them runs without a check against the rows that later runs stored. If any earlier
+  restores them runs without a check against the rows that later runs stored. The check does
+  not decide, and the restart runs as before, when it cannot read that schema, or when a join
+  key refers to a watermarked column as it was before `withWatermark`. If any earlier
   run of such a checkpoint changed the watermark, including a first attempt that never
   committed, start the query from a new checkpoint.
 

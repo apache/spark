@@ -593,8 +593,9 @@ case class StreamingSymmetricHashJoinExec(
    * and the query reads every stored row of a key of either input. The next run is compared with
    * that order, so a later restart that restores the watermark fails. A query that reads no
    * stored row by its timestamp for another reason, as an inner join whose condition bounds no
-   * event time, is still compared, as the record is written before this check runs and cannot
-   * depend on it: such a restart fails, although it would read its stored rows correctly.
+   * event time, is still compared, as the record is built from the query's own order before this
+   * check runs and cannot depend on it: such a restart fails, although it would read its stored
+   * rows correctly.
    */
   private def checkStateOrderUnchanged(previous: OperatorStateMetadata): Unit = {
     if (!new StateStoreConf(session.sessionState.conf).stateSchemaCheckEnabled) return
