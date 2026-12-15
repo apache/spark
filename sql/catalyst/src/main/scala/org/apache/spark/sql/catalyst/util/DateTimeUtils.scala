@@ -1515,6 +1515,23 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * As [[timeAddInterval]], but returns null where the result is out of the valid time range,
+   * for `try_add` and `try_subtract`.
+   */
+  def timeAddIntervalOrNull(
+      time: Long,
+      timePrecision: Int,
+      interval: Long,
+      intervalEndField: Byte,
+      targetPrecision: Int): java.lang.Long = {
+    try {
+      timeAddInterval(time, timePrecision, interval, intervalEndField, targetPrecision)
+    } catch {
+      case NonFatal(_) => null
+    }
+  }
+
+  /**
    * Start boundary of DayTimeInterval bucket index `k`, on the fixed grid anchored at
    * `originMicros`. Sub-day buckets use pure UTC arithmetic; multi-day buckets add the calendar-day
    * part in `zoneId`.

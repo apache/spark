@@ -10,3 +10,11 @@ select try_to_time(1);
 select try_to_time('12:00:00 abc');
 select try_to_time('10:11:12.', 'HH:mm:ss.SSSSSS');
 select try_to_time('24-00', 'HH-mm');
+
+-- An error raised by an argument of try_to_time surfaces, and only a failed parse gives NULL.
+select try_to_time(element_at(array('10:00:00'), 5));
+select try_to_time('10:00', element_at(array('HH:mm'), 5));
+select try_to_time(s), try_to_time(s, 'HH:mm'), try_to_time('10:00', s)
+from (select string(id) || 'x' as s from range(1));
+select try_to_time(element_at(array(s), 5)) from (select string(id) as s from range(1));
+select try_to_time('10:00', element_at(array(s), 5)) from (select string(id) as s from range(1));
