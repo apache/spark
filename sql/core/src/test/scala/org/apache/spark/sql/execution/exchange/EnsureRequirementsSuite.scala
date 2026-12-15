@@ -2184,15 +2184,17 @@ class EnsureRequirementsSuite extends SharedSparkSession {
         Seq(aL, bL, cL), Seq(aR, bR, cR), Inner, None, left, right)
       val planned = EnsureRequirements.apply(smj)
 
-      // Taking each side's first member pairs (aL, bL) with (aR, cR), which do not agree on their
-      // keys, so `checkKeyGroupCompatible` declines. `v2BucketingShuffleEnabled` is left off on
-      // purpose: a keyed spec cannot be a shuffle reference without it, so the decline costs both
-      // children a shuffle rather than a grouping node. Pairing finds (aL, bL) with (aR, bR),
-      // co-partitioned as they stand, so neither side moves.
+      // Taking each side's first member pairs (aL, bL) with (aR, cR), which meet only on `a`.
+      // With the subset permission the pair is planned, projected onto `a`, so it needs a grouping
+      // node on each side but no shuffle. `v2BucketingShuffleEnabled` is left off on purpose: a
+      // keyed spec cannot be a shuffle reference without it. Pairing finds (aL, bL) with
+      // (aR, bR), co-partitioned as they stand, so neither side moves, and only the second
+      // assertion below tells the two pairs apart.
       assert(planned.collect { case s: ShuffleExchangeExec => s }.isEmpty,
         "the paired members are co-partitioned, so neither side is shuffled")
       assert(groupPartitionsNodes(planned).isEmpty,
-        "and co-partitioned as they stand, so no grouping node is needed either")
+        "the fine pair is co-partitioned as they stand, so no grouping node is needed; the " +
+          "first-member pair would need one")
     }
   }
 
@@ -3526,20 +3528,12 @@ class EnsureRequirementsSuite extends SharedSparkSession {
   }
 
   test("SPARK-59289: a partitioning is never projected onto no position") {
-    // The co-partitioned path takes its projection positions from `KeyedShuffleSpec.keyPositions`,
-    // which maps an expression's single *reference* onto the clustering. `keysSatisfy` also
-    // accepts an expression that *is* a cluster key, through
-    // `KeyedPartitioning.positionsCoveringClusterKeys`. This is the shape where the two disagree:
-    // the join keys name `years(ts)`, so the spec is built, and then no position covers a cluster
-    // key.
-    //
     // The join key is `years(ts)` itself, so each side's partition expression is its own
-    // clustering key. The V2 co-partition key requirement looks at the expression's reference,
-    // `ts`, which is not a key, so it refuses this form and is turned off here. The projection
-    // guard is what keeps the spec from projecting onto no position, which would coalesce every
-    // partition into one; the pair is then taken as it stands. The first two assertions pin the
-    // projection guard (no grouping, no collapse); the last two pin the pairing (no shuffle, and
-    // the plan validates).
+    // clustering key, which `keyPositions` maps to nothing. The pair meets at that position through
+    // the identity form and is taken as it stands: no grouping, no collapse onto one partition, no
+    // shuffle. The V2 co-partition key requirement looks at the expression's reference, `ts`, which
+    // is not a key, so it refuses this form and is turned off here. The guard against projecting
+    // onto no position is pinned by the SPARK-62737 test of that name.
     val exprTs = AttributeReference("ts", IntegerType)()
     val transform = years(exprTs)
     val keys = Seq(InternalRow(1), InternalRow(2))
@@ -3557,6 +3551,38 @@ class EnsureRequirementsSuite extends SharedSparkSession {
         "the pair keeps its partitions instead of collapsing to one")
       assert(planned.collect { case s: ShuffleExchangeExec => s }.isEmpty,
         "a layout placed by its own key pairs as it stands")
+      assert(ValidateRequirements.validate(planned))
+    }
+  }
+
+  test("SPARK-62737: a shuffle target is never projected onto no position") {
+    // `bucket(4, b + c)` is a function of the cluster keys `b` and `c` together, so the left side
+    // satisfies the clustering as it stands, but `keyPositions` maps no position: it has two
+    // references. The shuffle step asks for its spec, and projecting it onto no position would
+    // coalesce every partition into one, a layout the co-partition key requirement (turned off
+    // here) would otherwise be the only thing to refuse. The guard keeps the spec unprojected,
+    // which cannot serve as a layout (`canCreatePartitioning`), so both sides are shuffled.
+    val b = AttributeReference("b", IntegerType)()
+    val c = AttributeReference("c", IntegerType)()
+    val x = AttributeReference("x", IntegerType)()
+    val y = AttributeReference("y", IntegerType)()
+    val left = new DummySparkPlanWithBatchScanChild(
+      outputPartitioning = KeyedPartitioning(Seq(bucket(4, Add(b, c))),
+        Seq(InternalRow(0), InternalRow(1), InternalRow(2))))
+    val right = DummySparkPlan()
+    val smj = SortMergeJoinExec(Seq(b, c), Seq(x, y), Inner, None, left, right)
+    withSQLConf(
+        SQLConf.V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "5") {
+      val planned = EnsureRequirements.apply(smj)
+      val shuffles = planned.collect { case s: ShuffleExchangeExec => s.outputPartitioning }
+      assert(shuffles.map(_.numPartitions) === Seq(5, 5),
+        s"both sides are shuffled rather than coalesced onto one partition, got $shuffles")
+      val projections = groupPartitionsNodes(planned).map(_.joinKeyPositions)
+      assert(projections.isEmpty, s"nothing is projected, got $projections")
       assert(ValidateRequirements.validate(planned))
     }
   }
@@ -3644,6 +3670,51 @@ class EnsureRequirementsSuite extends SharedSparkSession {
 
       assert(EnsureRequirements.apply(planned) == planned,
         "the rule must leave a plan it has already paired alone")
+    }
+  }
+
+  test("SPARK-62737: a pair is projected onto the positions its two sides meet at") {
+    val b = AttributeReference("b", IntegerType)()
+    val c = AttributeReference("c", IntegerType)()
+    val d = AttributeReference("d", IntegerType)()
+    val x = AttributeReference("x", IntegerType)()
+    val y = AttributeReference("y", IntegerType)()
+    val key = Add(b, c)
+    val bucketD = bucket(4, d)
+    val bucketY = bucket(4, y)
+    // The left reports `[b + c, bucket(4, d)]`, one identity-form and one reference-form
+    // position. Each right side meets it at a different set of positions, or in a different order,
+    // and the pair is projected onto exactly those: the left keeps its order, so a right side in
+    // another order is the one reordered.
+    val left = new DummySparkPlanWithBatchScanChild(
+      outputPartitioning = KeyedPartitioning(Seq(key, bucketD),
+        Seq(InternalRow(1, 0), InternalRow(2, 1))))
+    // Per right side, the projection each side's grouping node is given.
+    val rights = Seq(
+      ("reference form only", KeyedPartitioning(Seq(bucketY), Seq(InternalRow(0), InternalRow(1))),
+        Seq(Seq(1)), Nil),
+      ("identity form only", KeyedPartitioning(Seq(x), Seq(InternalRow(1), InternalRow(2))),
+        Seq(Seq(0)), Nil),
+      ("both, reordered", KeyedPartitioning(Seq(bucketY, x),
+        Seq(InternalRow(0, 1), InternalRow(1, 2))), Nil, Seq(Seq(1, 0))))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+      rights.foreach { case (name, rightPartitioning, leftPositions, rightPositions) =>
+        val right = new DummySparkPlanWithBatchScanChild(outputPartitioning = rightPartitioning)
+        val smj = SortMergeJoinExec(Seq(key, d), Seq(x, y), Inner, None, left, right)
+        val planned = EnsureRequirements.apply(smj)
+        val shuffles = planned.collect { case s: ShuffleExchangeExec => s.outputPartitioning }
+        assert(shuffles.isEmpty, s"$name: the two sides pair, got $shuffles")
+        def projections(child: SparkPlan): Seq[Seq[Int]] =
+          groupPartitionsNodes(child).flatMap(_.joinKeyPositions)
+        assert(projections(planned.children.head) === leftPositions, name)
+        assert(projections(planned.children(1)) === rightPositions, name)
+        assert(ValidateRequirements.validate(planned), name)
+      }
     }
   }
 

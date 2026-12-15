@@ -128,8 +128,10 @@ class ExpressionsSchemaSuite extends SharedSparkSession {
               // AvroDataToCatalyst or CatalystDataToAvro classes which are not available in this
               // test.
           case exampleRe(sql, _) =>
-            // parse_sql examples require the experimental feature flag.
-            withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> true.toString) {
+            // parse_sql and the INTERPOLATE functions need their feature flags.
+            withSQLConf(
+                SQLConf.PARSE_SQL_ENABLED.key -> true.toString,
+                SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> true.toString) {
               val df = spark.sql(sql)
               val escapedSql = sql.replaceAll("\\|", "&#124;")
               val schema = df.schema.catalogString.replaceAll("\\|", "&#124;")
