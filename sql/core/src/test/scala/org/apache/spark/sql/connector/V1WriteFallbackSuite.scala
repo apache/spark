@@ -27,7 +27,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode, SparkS
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Literal}
-import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, OverwriteByExpression, V2CommandOutputs}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, LocalRelation, LogicalPlan, OverwriteByExpression, V2CommandOutputs}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.{quoteIdentifier, DateTimeUtils}
@@ -37,6 +37,7 @@ import org.apache.spark.sql.connector.metric.{CustomMetric, CustomSumMetric, Cus
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, V1Scan}
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, LogicalWriteInfoImpl, RowLevelOperationBuilder, RowLevelOperationInfo, SupportsOverwrite, SupportsTruncate, V1Write, WriteBuilder}
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.DataSourceUtils
 import org.apache.spark.sql.execution.datasources.v2.{AppendDataExecV1, OverwriteByExpressionExecV1}
 import org.apache.spark.sql.functions.{current_timestamp, lit}
@@ -419,6 +420,35 @@ class V1WriteFallbackSessionCatalogSuite
         Row(id, DateTimeUtils.toJavaTimestamp(micros))
       }
       checkAnswer(sql("SELECT * FROM t"), expected)
+    }
+  }
+
+  test("V1 fallback writes read cached data that reads the current time") {
+    withTable("t") {
+      sql(s"CREATE TABLE t (id INT, ts TIMESTAMP) USING $v2Format PARTITIONED BY (id)")
+      val df = spark.range(1).select($"id".cast("int").as("id"), current_timestamp().as("ts"))
+      df.cache()
+      try {
+        val cachedTime = df.collect().head.getTimestamp(1)
+        // Runs `write`, whose own expressions read no current time, and checks that the fallback
+        // plans its input with the cached data, so that it writes the cached time.
+        def checkCachedWrite(write: => Unit): Unit = {
+          val qes = withQueryExecutionsCaptured(spark)(write)
+          assert(qes.exists(_.executedPlan match {
+            case _: AppendDataExecV1 | _: OverwriteByExpressionExecV1 => true
+            case _ => false
+          }), qes.map(_.executedPlan))
+          val inputs = qes.filterNot(_.analyzed.isInstanceOf[Command])
+          assert(inputs.length == 1, qes.map(_.analyzed))
+          assert(inputs.head.withCachedData.exists(_.isInstanceOf[InMemoryRelation]),
+            inputs.head.withCachedData)
+          checkAnswer(sql("SELECT * FROM t"), Row(0, cachedTime))
+        }
+        checkCachedWrite(df.writeTo("t").append())
+        checkCachedWrite(df.writeTo("t").overwrite($"id" === 0))
+      } finally {
+        df.unpersist(blocking = true)
+      }
     }
   }
 

@@ -55,14 +55,18 @@ import org.apache.spark.util.collection.BitSet
 // field so that it won't be transformed by the optimizer. `storeAnalyzedQuery` may also take
 // from the analyzed plan what the command needs later, as `AddCheckConstraint` decides there
 // whether to store a predicate. `NormalizePlan` calls it too, on plans in any phase.
-// A command that plans the stored query again when it runs returns it in `storedAnalyzedQuery`.
-// `ComputeCurrentTime` computes the current time in that query with the same instant as in the
-// rest of the command, so the two read the same current time, e.g. the condition and the input
-// query of INSERT ... REPLACE WHERE.
+// A command whose own expressions can read the current time, such as the condition of
+// INSERT ... REPLACE WHERE, and that plans the stored query again when it runs, returns that query
+// in `storedAnalyzedQuery`. When those expressions read the current time, `ComputeCurrentTime`
+// computes the current time in that query with the same instant, and otherwise it leaves the
+// query as analyzed, so that the query still matches cached data when it is planned.
 trait KeepAnalyzedQuery extends Command {
   def storeAnalyzedQuery(): Command
 
-  /** The input query that `storeAnalyzedQuery` stored, if the command plans it again. */
+  /**
+   * The input query that `storeAnalyzedQuery` stored, if the command's own expressions can read
+   * the current time and the command plans the query again.
+   */
   def storedAnalyzedQuery: Option[LogicalPlan] = None
 
   /** Returns a copy of this command whose `storedAnalyzedQuery` is `plan`. */
@@ -207,9 +211,6 @@ case class AppendData(
   override def withNewQuery(newQuery: LogicalPlan): AppendData = copy(query = newQuery)
   override def withNewTable(newTable: NamedRelation): AppendData = copy(table = newTable)
   override def storeAnalyzedQuery(): Command = copy(analyzedQuery = Some(query))
-  override def storedAnalyzedQuery: Option[LogicalPlan] = analyzedQuery
-  override def withStoredAnalyzedQuery(plan: LogicalPlan): Command =
-    copy(analyzedQuery = Some(plan))
   override protected def withNewChildInternal(newChild: LogicalPlan): AppendData =
     copy(query = newChild)
 }
@@ -260,9 +261,6 @@ case class InsertOnlyMerge(
   override def withNewQuery(newQuery: LogicalPlan): InsertOnlyMerge = copy(query = newQuery)
   override def withNewTable(newTable: NamedRelation): InsertOnlyMerge = copy(table = newTable)
   override def storeAnalyzedQuery(): Command = copy(analyzedQuery = Some(query))
-  override def storedAnalyzedQuery: Option[LogicalPlan] = analyzedQuery
-  override def withStoredAnalyzedQuery(plan: LogicalPlan): Command =
-    copy(analyzedQuery = Some(plan))
   override protected def withNewChildInternal(newChild: LogicalPlan): InsertOnlyMerge =
     copy(query = newChild)
 }
