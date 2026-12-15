@@ -68,7 +68,7 @@ class OrcFileFormat
       sparkSession: SparkSession,
       options: Map[String, String],
       files: Seq[FileStatus]): Option[StructType] = {
-    OrcUtils.inferSchema(sparkSession, files, options, supportsArchiveScan = true)
+    OrcUtils.inferSchema(sparkSession, files, options)
   }
 
   override def prepareWrite(

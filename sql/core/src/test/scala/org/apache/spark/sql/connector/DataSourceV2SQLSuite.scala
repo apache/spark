@@ -288,6 +288,29 @@ abstract class DataSourceV2SQLSuite
     }
   }
 
+  test("a pruned nested struct inside an array or a map is read by its position in the read " +
+    "schema") {
+    val t = "testcat.ns1.ns2.tbl"
+    withTable(t) {
+      // `s` is the second field of the element. With nested schema pruning on, the `explode(arr)`
+      // and subscript queries read `s` alone, so it comes first in the element they read. Nested
+      // pruning does not push through an explode of a map, so the `explode(m)` query reads the
+      // whole value.
+      sql(s"CREATE TABLE $t (arr ARRAY<STRUCT<a: INT, s: STRUCT<x: INT, y: INT>>>, " +
+        "m MAP<STRING, STRUCT<a: INT, s: STRUCT<x: INT, y: INT>>>)")
+      sql(s"INSERT INTO $t SELECT " +
+        "array(named_struct('a', 1, 's', named_struct('x', 2, 'y', 3))), " +
+        "map('k', named_struct('a', 4, 's', named_struct('x', 5, 'y', 6)))")
+      Seq("true", "false").foreach { pruning =>
+        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning) {
+          checkAnswer(sql(s"SELECT d.s.x FROM $t LATERAL VIEW explode(arr) e AS d"), Row(2))
+          checkAnswer(sql(s"SELECT v.s.y FROM $t LATERAL VIEW explode(m) e AS k, v"), Row(6))
+          checkAnswer(sql(s"SELECT arr[0].s.x, m['k'].s.y FROM $t"), Row(2, 6))
+        }
+      }
+    }
+  }
+
   private def checkExplain(query: String, relationPattern: Regex): Unit = {
     val explain = spark.sql(s"EXPLAIN EXTENDED $query").head().getString(0)
     val relations = explain.split("\n").filter(_.contains("RelationV2"))
