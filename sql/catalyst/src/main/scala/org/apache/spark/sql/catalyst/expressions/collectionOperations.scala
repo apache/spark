@@ -5901,7 +5901,7 @@ case class ArrayInsert(
   @transient override lazy val dataType: DataType = first.dataType.asNullable match {
     // Out-of-range positions add nulls. The element can come from the array or the inserted item.
     case a: ArrayType if third.resolved =>
-      val dt = CharVarcharUtils.StreamingCharPadding.forAlternatives(
+      val dt = CharPaddingMetadata.forAlternatives(
         a.elementType, elementType, third.dataType)
       if (dt eq a.elementType) a else a.copy(elementType = dt)
     case other => other

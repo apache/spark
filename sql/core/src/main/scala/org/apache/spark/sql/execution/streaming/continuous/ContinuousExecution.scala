@@ -85,7 +85,7 @@ class ContinuousExecution(
       StreamingV2ScanPushDown.columnsAndFiltersOfSources(sparkSessionForStream, analyzedPlan, None)
     val _logicalPlan = analyzedPlan.transform {
       case s @ StreamingRelationV2(ds, sourceName, table: SupportsRead, options, output,
-        catalog, identifier, _, _, _, _) =>
+        catalog, identifier, _, _, _) =>
         val dsStr = if (ds.nonEmpty) s"[${ds.get}]" else ""
         if (!table.supports(TableCapability.CONTINUOUS_READ)) {
           throw QueryExecutionErrors.continuousProcessingUnsupportedByDataSourceError(sourceName)

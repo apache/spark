@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Command, Command
 import org.apache.spark.sql.catalyst.rules.{PlanChangeLogger, Rule, RuleExecutor}
 import org.apache.spark.sql.catalyst.transactions.TransactionUtils
 import org.apache.spark.sql.catalyst.trees.TreePattern.CTE_REUSE
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils.StreamingCharPadding
+import org.apache.spark.sql.catalyst.util.CharPaddingMetadata
 import org.apache.spark.sql.catalyst.util.StringUtils.PlanStringConcat
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.classic.SparkSession
@@ -244,7 +244,7 @@ class QueryExecution(
 
   // A non-streaming foreachBatch Dataset can also carry a stream's CHAR read policy. Keep it on
   // the analyzed attributes, but not in Dataset.schema or in the schema of a returned Row.
-  private[sql] lazy val schemaForDataset: StructType = StreamingCharPadding.publicSchema(
+  private[sql] lazy val schemaForDataset: StructType = CharPaddingMetadata.publicSchema(
     analyzed.schema)
 
   private val lazyCommandExecuted = LazyTry {

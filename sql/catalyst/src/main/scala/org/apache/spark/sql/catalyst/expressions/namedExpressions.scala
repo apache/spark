@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, TreePattern}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types._
-import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, CharVarcharUtils, METADATA_COL_ATTR_KEY}
+import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, CharPaddingMetadata, CharVarcharUtils, METADATA_COL_ATTR_KEY}
 import org.apache.spark.sql.connector.catalog.MetadataColumn
 import org.apache.spark.sql.types._
 import org.apache.spark.util.collection.BitSet
@@ -477,7 +477,7 @@ case class OuterReference(e: NamedExpression)
     case Some(rawType) =>
       val raw = new MetadataBuilder()
         .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType).build()
-      val padding = CharVarcharUtils.StreamingCharPadding
+      val padding = CharPaddingMetadata
       padding.get(e.metadata).fold(raw)(padding.mark(raw, _))
     case None => Metadata.empty
   }

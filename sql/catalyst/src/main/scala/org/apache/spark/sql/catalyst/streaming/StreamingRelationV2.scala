@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.streaming
 import org.apache.spark.sql.catalyst.analysis.MultiInstanceRelation
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet}
 import org.apache.spark.sql.catalyst.plans.logical.{ExposesMetadataColumns, LeafNode, LeafNodeWithFailableOutput, LogicalPlan, Statistics}
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharReadPolicy, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{CharPaddingMetadata, CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharReadPolicy, CharVarcharUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier, SupportsMetadataColumns, Table, TableProvider}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits
 import org.apache.spark.sql.internal.SQLConf
@@ -33,6 +33,10 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
 // swap a V1 relation back in.
 /**
  * Used to link a [[Table]] into a streaming [[LogicalPlan]].
+ *
+ * Construct it with the companion `apply` or `create`, which capture `charVarcharRead` from the
+ * session that resolves the source. The constructor only takes a value captured that way, for
+ * example when copying an existing relation.
  */
 case class StreamingRelationV2(
     source: Option[TableProvider],
@@ -44,8 +48,7 @@ case class StreamingRelationV2(
     identifier: Option[Identifier],
     v1Relation: Option[LogicalPlan],
     sourceIdentifyingName: StreamingSourceIdentifyingName,
-    private val readNormalization: Option[CharVarcharReadNormalization],
-    private val readPolicy: Option[CharVarcharReadPolicy])
+    charVarcharRead: StreamingRelationV2.CharVarcharRead)
   extends LeafNodeWithFailableOutput with MultiInstanceRelation with ExposesMetadataColumns
   with HasStreamingSourceIdentifyingName {
   override lazy val resolved = v1Relation.forall(_.resolved)
@@ -53,6 +56,9 @@ case class StreamingRelationV2(
   override def toString: String = sourceName
 
   import DataSourceV2Implicits._
+
+  private def readNormalization = charVarcharRead.normalization
+  private def readPolicy = charVarcharRead.policy
 
   def charVarcharReadMode: Option[CharVarcharReadMode] = readNormalization.map(_.mode)
 
@@ -63,7 +69,8 @@ case class StreamingRelationV2(
   // the key. Without fallback only the effective normalization determines the results.
   override def doCanonicalize(): StreamingRelationV2 =
     super.doCanonicalize().asInstanceOf[StreamingRelationV2]
-      .copy(readPolicy = readPolicy.filter(_ => v1Relation.nonEmpty))
+      .copy(charVarcharRead =
+        charVarcharRead.copy(policy = readPolicy.filter(_ => v1Relation.nonEmpty)))
 
   override def failableOutputAttributes: AttributeSet =
     AttributeSet(readNormalization.toSeq.flatMap(_.failableColumns).map(c => output(c.ordinal)))
@@ -82,8 +89,9 @@ case class StreamingRelationV2(
     if (newMetadata.nonEmpty) {
       val newOutput = output ++ newMetadata
       preserveAnalysis(copy(output = newOutput,
-        readNormalization = CharVarcharReadNormalization.ofRelation(
-          readPolicy.flatMap(_.mode), newOutput, readPolicy.forall(_.trustNestedNotNull))))
+        charVarcharRead = charVarcharRead.copy(normalization =
+          CharVarcharReadNormalization.ofRelation(
+            readPolicy.flatMap(_.mode), newOutput, readPolicy.forall(_.trustNestedNotNull)))))
     } else {
       this
     }
@@ -111,6 +119,32 @@ case class StreamingRelationV2(
 }
 
 object StreamingRelationV2 {
+  /**
+   * The CHAR/VARCHAR read handling that a stream captures when its source is resolved, so that
+   * later analyses and the scans of each micro-batch or epoch read the same way regardless of
+   * the session settings at that time.
+   *
+   * @param normalization how the scan normalizes the relation's output, if it does
+   * @param policy the captured read policy, kept only when a V1 fallback or metadata columns can
+   *               still need it
+   */
+  case class CharVarcharRead private[streaming] (
+      private[sql] val normalization: Option[CharVarcharReadNormalization],
+      private[sql] val policy: Option[CharVarcharReadPolicy]) {
+    // Replace the generated public `copy` and `apply`, which a private constructor keeps.
+    private[streaming] def copy(
+        normalization: Option[CharVarcharReadNormalization] = normalization,
+        policy: Option[CharVarcharReadPolicy] = policy): CharVarcharRead =
+      new CharVarcharRead(normalization, policy)
+  }
+
+  private[streaming] object CharVarcharRead {
+    private[streaming] def apply(
+        normalization: Option[CharVarcharReadNormalization],
+        policy: Option[CharVarcharReadPolicy]): CharVarcharRead =
+      new CharVarcharRead(normalization, policy)
+  }
+
   /** Resolve the declared table columns (not the Scan's physical read schema). */
   def create(
       source: Option[TableProvider],
@@ -156,7 +190,8 @@ object StreamingRelationV2 {
     val retainedPolicy = policy.filter(_ =>
       v1Relation.nonEmpty || table.isInstanceOf[SupportsMetadataColumns])
     new StreamingRelationV2(source, sourceName, table, extraOptions, analyzedOutput,
-      catalog, identifier, v1Relation, sourceIdentifyingName, normalization, retainedPolicy)
+      catalog, identifier, v1Relation, sourceIdentifyingName,
+      CharVarcharRead(normalization, retainedPolicy))
   }
 
   private def readOutput(
@@ -170,7 +205,7 @@ object StreamingRelationV2 {
         val read = CharVarcharUtils.charVarcharField(field, p.firstClassTypes)
         if (CharVarcharUtils.getRawType(read.metadata)
             .exists(_.existsRecursively(_.isInstanceOf[CharType]))) {
-          val padding = CharVarcharUtils.StreamingCharPadding
+          val padding = CharPaddingMetadata
           attr.withDataType(read.dataType).withMetadata(
             padding.mark(read.metadata, if (p.mode.isDefined) padding.Padded else padding.Raw))
         } else if (read eq field) {

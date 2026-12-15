@@ -521,7 +521,7 @@ object Union {
     val parsedTypes = mutable.HashMap.empty[String, Option[DataType]]
     childOutputs.transpose.map { attrs =>
       val firstAttr = attrs.head
-      val padding = CharVarcharUtils.StreamingCharPadding
+      val padding = CharPaddingMetadata
       val nullable = attrs.exists(_.nullable)
       val metadata = attrs.iterator.map(_.metadata).reduce(padding.merge)
       var changedField = false
@@ -576,7 +576,7 @@ object Union {
       }
       // The cast keeps the values, so it also keeps their streaming read policy.
       val md = builder.build()
-      Some(StreamingCharPadding.get(attr.metadata).fold(md)(StreamingCharPadding.mark(md, _)))
+      Some(CharPaddingMetadata.get(attr.metadata).fold(md)(CharPaddingMetadata.mark(md, _)))
     } else {
       None
     }
@@ -647,9 +647,9 @@ object Union {
     }
     // Replacing the declared type clears its streaming read policy, which this merge keeps.
     val built = builder.build()
-    val metadata = StreamingCharPadding.get(merged.metadata)
+    val metadata = CharPaddingMetadata.get(merged.metadata)
       .filter(_ => built.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY))
-      .fold(built)(StreamingCharPadding.mark(built, _))
+      .fold(built)(CharPaddingMetadata.mark(built, _))
     if (metadata == merged.metadata) merged else merged.withMetadata(metadata)
   }
 

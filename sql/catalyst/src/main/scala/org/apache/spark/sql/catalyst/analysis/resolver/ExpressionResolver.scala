@@ -1291,7 +1291,7 @@ class ExpressionResolver(
         attributeReference.containsTag(AttributeReferenceTreeBits.capturedChar)) {
       existingAttributeWithId
         .orElse(scopes.current.getHiddenAttributeById(resultAttribute.exprId))
-        .fold(resultAttribute)(CharVarcharUtils.StreamingCharPadding.bind(resultAttribute, _))
+        .fold(resultAttribute)(CharPaddingMetadata.bind(resultAttribute, _))
     } else {
       resultAttribute
     }
