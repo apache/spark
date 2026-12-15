@@ -311,6 +311,74 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     assert(explain2.contains("SUBQUERY_IN_CALL"), explain2)
   }
 
+  test("legacy config: a subquery argument that the optimizer folds invokes the procedure") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    withSQLConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS.key -> "true") {
+      checkAnswer(sql("CALL cat.ns.sum((SELECT 5), 1)"), Row(6) :: Nil)
+      checkAnswer(sql("CALL cat.ns.sum(nullif((SELECT 5), 3), 1)"), Row(6) :: Nil)
+      checkAnswer(sql("CALL cat.ns.sum(in2 => (SELECT 5), in1 => 1)"), Row(6) :: Nil)
+      checkAnswer(sql("CALL cat.ns.sum(CAST(EXISTS (SELECT 1) AS INT), 2)"), Row(3) :: Nil)
+      checkAnswer(sql("EXECUTE IMMEDIATE 'CALL cat.ns.sum((SELECT 5), 1)'"), Row(6) :: Nil)
+    }
+  }
+
+  test("legacy config: other subquery arguments still fail") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundNonExecutableSum)
+    withSQLConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS.key -> "true") {
+      withTempView("src") {
+        spark.range(1, 3).createOrReplaceTempView("src")
+        // The optimizer cannot fold a subquery over a table.
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("CALL cat.ns.sum((SELECT CAST(max(id) AS INT) FROM src), 1)")
+          },
+          condition = "NON_FOLDABLE_ARGUMENT",
+          parameters = Map(
+            "funcName" -> toSQLId("sum"),
+            "paramName" -> toSQLId("in1"),
+            "paramType" -> toSQLType("INT")))
+      }
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("CALL cat.ns.sum(1, CAST(1 IN (SELECT 1) AS INT))")
+        },
+        condition = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_IN_EXISTS_SUBQUERY",
+        parameters = Map("treeNode" -> "(?s)Call cat.ns.sum.*"),
+        matchPVals = true,
+        queryContext = Array(ExpectedContext(fragment = "IN (SELECT 1)", start = 26, stop = 38)))
+      // `InvokeProcedures` checks the subqueries before invoking the procedure, which
+      // `NonExecutableSum` would fail.
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("CALL cat.ns.sum((SELECT 1, 2), 3)")
+        },
+        condition =
+          "INVALID_SUBQUERY_EXPRESSION.SCALAR_SUBQUERY_RETURN_MORE_THAN_ONE_OUTPUT_COLUMN",
+        parameters = Map("number" -> "2"),
+        context = ExpectedContext(fragment = "(SELECT 1, 2)", start = 16, stop = 28))
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("CALL cat.ns.sum((SELECT 1 WHERE true OR max(1) > 0), 2)")
+        },
+        condition = "INVALID_WHERE_CONDITION",
+        parameters = Map(
+          "condition" -> "\"(true OR (max(1) > 0))\"",
+          "expressionList" -> "max(1)"),
+        context = ExpectedContext(
+          fragment = "SELECT 1 WHERE true OR max(1) > 0", start = 17, stop = 49))
+    }
+  }
+
+  test("legacy config: EXPLAIN accepts a subquery argument") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundNonExecutableSum)
+    withSQLConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS.key -> "true") {
+      val explain =
+        sql("EXPLAIN CALL cat.ns.sum((SELECT 5), 1)").collect().map(_.getString(0)).mkString("\n")
+      assert(!explain.contains("SUBQUERY_IN_CALL"), explain)
+      assert(explain.contains("Call"), explain)
+    }
+  }
+
   test("type coercion") {
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundLongSum)
     checkAnswer(sql("CALL cat.ns.sum(1, 2)"), Row(3) :: Nil)

@@ -1107,8 +1107,10 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             // folding a one-row scalar subquery into a literal. `InvokeProcedures` leaves such a
             // `Call` for this check, so it fails before the procedure runs and also when it would
             // not run, as for `EXPLAIN CALL`. The checks of the subquery itself run before it.
+            // The legacy config keeps accepting such an argument.
             c.procedure match {
-              case ResolvedBoundProcedure(_, _, procedure) =>
+              case ResolvedBoundProcedure(_, _, procedure)
+                  if !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) =>
                 c.args.iterator
                   .filter(_.containsPattern(PLAN_EXPRESSION))
                   .flatMap(_.collectFirst { case s: SubqueryExpression => s })
@@ -1117,7 +1119,8 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
                     throw QueryCompilationErrors.subqueryInCallError(
                       procedure.name, subquery.origin)
                   }
-              case _ => // Unreachable: the unbound case above has failed the analysis already.
+              // The legacy config is set. An unbound procedure has failed the analysis above.
+              case _ =>
             }
 
           case _ => // Falls back to the following checks
