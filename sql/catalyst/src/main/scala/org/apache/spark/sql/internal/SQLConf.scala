@@ -2843,6 +2843,7 @@ object SQLConf {
 
   val JOIN_EXTERNAL_LOOKUP_ENABLED =
     buildConf("spark.sql.join.externalLookup.enabled")
+      .internal()
       // The hint resolves to a marker only when this is true, so it changes how the body of a
       // view resolves, and a view follows the session of its caller, as for the cache options.
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
