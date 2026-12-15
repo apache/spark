@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.CTE
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.metricview.logical.ResolvedMetricView
 import org.apache.spark.util.Utils
 
 object ValidateSubqueryExpression
@@ -542,6 +543,10 @@ object ValidateSubqueryExpression
         case p: Project =>
           failOnInvalidOuterReference(p)
           checkPlan(p.child, aggregated, canContainOuter)
+
+        case m: ResolvedMetricView =>
+          failOnInvalidOuterReference(m)
+          checkPlan(m.child, aggregated, canContainOuter)
 
         case s: Sort =>
           failOnInvalidOuterReference(s)
