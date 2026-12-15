@@ -97,6 +97,26 @@ trait MsckRepairTableSuiteBase extends command.MsckRepairTableSuiteBase {
       checkCachedRelation(t, Seq(Row(0, 0), Row(0, 1)))
     }
   }
+
+  test("SPARK-62953: refresh cache when SYNC PARTITIONS fails after dropping partitions") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (col INT, part INT) $defaultUsing PARTITIONED BY (part)")
+      sql(s"INSERT INTO $t PARTITION (part=0) SELECT 0")
+      sql(s"INSERT INTO $t PARTITION (part=1) SELECT 1")
+      cacheRelation(t)
+      copyPartition(t, "part=0", "part=")
+      deletePartitionDir(t, "part=1")
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"MSCK REPAIR TABLE $t SYNC PARTITIONS")
+        },
+        condition = "INVALID_PARTITION_SPEC",
+        parameters = Map(
+          "details" -> "The spec ([part=]) contains an empty partition column value"))
+      checkPartitions(t, Map("part" -> "0"))
+      checkCachedRelation(t, Seq(Row(0, 0)))
+    }
+  }
 }
 
 /**
