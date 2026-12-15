@@ -10021,6 +10021,24 @@ object SQLConf {
     .booleanConf
     .createWithDefault(false)
 
+  val MATH_USE_STRICT_MATH =
+    buildConf("spark.sql.math.useStrictMath")
+      .internal()
+      .doc("When true, the math functions that compute through java.lang.StrictMath (sin, cos, " +
+        "tan, cot, sec, csc, tanh, cbrt, exp, expm1, log, ln, log2, log10, log1p, asinh, " +
+        "acosh, atanh, pow and the two-argument log) return the same bits on every platform for " +
+        "a given JDK. " +
+        "When false, they use java.lang.Math, which is faster because the JVM can replace it " +
+        "with platform-specific intrinsics, but its results can differ in the last bit between " +
+        "CPU architectures and JDK versions. The choice is about reproducibility versus speed, " +
+        "not accuracy: both implementations are within about 1 ulp of the exact result. A " +
+        "function reads this config when its expression is created, so the interpreted " +
+        "function and the generated code agree.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
   val LEGACY_UNIFORM_INTEGRAL_TRUNCATE =
     buildConf("spark.sql.legacy.uniformIntegralTruncate")
       .internal()
