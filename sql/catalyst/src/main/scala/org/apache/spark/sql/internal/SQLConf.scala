@@ -10071,7 +10071,7 @@ object SQLConf {
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
-      .createWithDefault(Utils.isTesting)
+      .createWithDefault(true)
 
   val COLLECT_LIMIT_ORDERED_GATHER_MAX_BATCH_PARTITIONS =
     buildConf("spark.sql.execution.collectLimit.orderedGather.maxBatchPartitions")
