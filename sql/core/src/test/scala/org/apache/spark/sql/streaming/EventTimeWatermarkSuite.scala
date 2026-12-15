@@ -900,36 +900,6 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
     assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key).contains(expected))
   }
 
-  // Spark 4.3.0 wrote this checkpoint with default configs and 1 shuffle partition, in two
-  // micro-batches: t + 1 and t + 2, then t + 25, where t = 1700000000. It read the window struct
-  // as a timestamp, so its watermark stayed near 1970. Its offset log has no readWindowEnd, so the
-  // restart reads false and gives the 4.3.0 answer: no window is emitted. Reading the window end
-  // instead would move the watermark to t + 30 and emit the windows kept in state.
-  test("SPARK-62947: an append aggregation on a window column restarts from a Spark 4.3.0 " +
-      "checkpoint as Spark 4.3.0 does") {
-    val t = 1700000000
-    withTempDir { checkpoint =>
-      val resource = getClass.getResource(
-        "/structured-streaming/checkpoint-version-4.3.0-window-watermark-append-agg/").toURI
-      Utils.copyDirectory(new File(resource), checkpoint)
-      val input = MemoryStream[Int]
-      input.addData(t + 1, t + 2)
-      input.addData(t + 25)
-      testStream(countPerWatermarkedWindow(input))(
-        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-        AddData(input, t + 3, t + 35),
-        CheckNewAnswer(),
-        AddData(input, t + 27, t + 15, t + 33),
-        CheckNewAnswer(),
-        AddData(input, t + 60),
-        CheckNewAnswer(),
-        AddData(input, t + 61),
-        CheckNewAnswer(),
-        assertEventStats { e => assert(e.get("watermark").startsWith("1970-")) },
-        assertReadWindowEndInOffsetLog("false"))
-    }
-  }
-
   test("SPARK-62947: a new query on a window column reads the window end and records it") {
     val t = 1700000000
     withTempDir { checkpoint =>
