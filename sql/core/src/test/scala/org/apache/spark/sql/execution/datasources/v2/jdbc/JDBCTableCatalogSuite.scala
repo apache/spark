@@ -914,8 +914,9 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
                 case r: DataSourceV2ScanRelation => r.output
               }.get
               assert(output.map(_.dataType) === reader)
-              // With the flag off, it is the check projection that exposes the declared types.
-              assert(fresh.schema.map(_.dataType) === declared)
+              // With the flag off, the check projection keeps the relation's types, which the
+              // plan above it was resolved against.
+              assert(fresh.schema.map(_.dataType) === reader)
               checkAnswer(fresh, Row("a  ", "b"))
             }
           }
