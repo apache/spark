@@ -1810,10 +1810,18 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       input: Variant,
       expectedValue: Array[Byte],
       expectedMetadata: Array[Byte] = emptyMetadata): Unit = {
+    val inputVal = new VariantVal(input.getValue.clone(), input.getMetadata.clone())
+    val expected = new VariantVal(expectedValue, expectedMetadata)
     checkEvaluation(
       CanonicalizeVariant(BoundReference(0, VariantType, nullable = true)),
-      new VariantVal(expectedValue, expectedMetadata),
-      InternalRow(new VariantVal(input.getValue, input.getMetadata)))
+      expected,
+      InternalRow(inputVal))
+    // The input comes back as the same instance exactly when it is already canonical, and its
+    // bytes are never changed.
+    val result = VariantExpressionEvalUtils.canonicalizeVariant(inputVal)
+    assert((result eq inputVal) == (inputVal == expected))
+    assert(VariantExpressionEvalUtils.canonicalizeVariant(expected) eq expected)
+    assert(inputVal == new VariantVal(input.getValue, input.getMetadata))
   }
 
   private def checkCanonicalKeyless(inputValue: Array[Byte], expectedValue: Array[Byte]): Unit =
@@ -2045,7 +2053,8 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   test("canonicalize_variant decimal normalization") {
     // Trailing zeros are stripped, integral values that fit a long become integers and the rest
-    // take the smallest decimal type. Each case is fed in every decimal width that holds it.
+    // take the smallest decimal type. Each case is fed in every decimal width that holds it, and
+    // again with an unused key, which forces a rebuild also when the input is already canonical.
     val cases = Seq(
       ("0", 30, integer(0)),
       ("100", 2, integer(1)),
@@ -2078,7 +2087,9 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
         case (typeInfo, width, maxPrecision) =>
           if (unscaled.stripPrefix("-").length <= maxPrecision && scale <= maxPrecision) {
             withClue(s"decimal=$unscaled scale=$scale width=$width: ") {
-              checkCanonicalKeyless(decimal(unscaled, scale, typeInfo, width), expected)
+              val input = decimal(unscaled, scale, typeInfo, width)
+              checkCanonicalKeyless(input, expected)
+              checkCanonical(new Variant(input, dictionary("unused")), expected)
             }
           }
       }
@@ -2088,6 +2099,8 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("canonicalize_variant float and double normalization") {
     // Raw bits to canonical bits: -0.0 becomes 0.0 and every NaN payload the canonical NaN, while
     // infinities, subnormals and finite values keep their bits. A float never becomes a double.
+    // Each case is fed again with an unused key, which forces a rebuild also when the input is
+    // already canonical.
     val floatCases = Seq(
       (0x00000000L, 0x00000000L), (0x80000000L, 0x00000000L),
       (0x7fc00000L, 0x7fc00000L), (0x7f800001L, 0x7fc00000L),
@@ -2097,7 +2110,10 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       (0x7f7fffffL, 0x7f7fffffL), (0x3f800000L, 0x3f800000L),
       (0xbf800000L, 0xbf800000L))
     floatCases.foreach { case (rawBits, expectedBits) =>
-      checkCanonicalKeyless(floating(rawBits, FLOAT, 4), floating(expectedBits, FLOAT, 4))
+      val input = floating(rawBits, FLOAT, 4)
+      val expected = floating(expectedBits, FLOAT, 4)
+      checkCanonicalKeyless(input, expected)
+      checkCanonical(new Variant(input, dictionary("unused")), expected)
     }
     val doubleCases = Seq(
       (0x0000000000000000L, 0x0000000000000000L),
@@ -2114,7 +2130,10 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       (0x3ff0000000000000L, 0x3ff0000000000000L),
       (0xbff0000000000000L, 0xbff0000000000000L))
     doubleCases.foreach { case (rawBits, expectedBits) =>
-      checkCanonicalKeyless(floating(rawBits, DOUBLE, 8), floating(expectedBits, DOUBLE, 8))
+      val input = floating(rawBits, DOUBLE, 8)
+      val expected = floating(expectedBits, DOUBLE, 8)
+      checkCanonicalKeyless(input, expected)
+      checkCanonical(new Variant(input, dictionary("unused")), expected)
     }
   }
 
@@ -2416,12 +2435,18 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val unknown = bytes(primitiveHeader(17))
     val truncatedInt8 = bytes(primitiveHeader(INT8), 0)
     val unknownType = Map("id" -> "17")
-    // The first defect in element order wins.
+    // The metadata is canonical, so the array is checked in element order and its first defect
+    // is reported.
     checkCanonicalError(array(Seq(unknown, truncatedInt8)), emptyMetadata,
       "UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT", unknownType)
-    // An unknown type is reported before a later field id that the dictionary lacks.
+    // For the same reason the unknown type is reported before the later field id that the
+    // dictionary lacks.
     checkCanonicalError(array(Seq(unknown, obj(Seq(0 -> nullValue)))), emptyMetadata,
       "UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT", unknownType)
+    // A non-minimal metadata width forces a rebuild, which checks the field ids of every object
+    // before it decodes a scalar, so the missing field id is reported instead.
+    checkCanonicalError(array(Seq(unknown, obj(Seq(0 -> nullValue)))), metadata(Seq.empty, 2),
+      "MALFORMED_VARIANT")
     // A duplicate key in the first element is reported before the truncated second element.
     checkCanonicalError(
       array(Seq(obj(Seq(0 -> integer(1), 0 -> integer(2))), truncatedInt8)), dictionary("a"),
