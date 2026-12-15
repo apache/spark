@@ -1316,11 +1316,11 @@ case class ArrayAggregate(
       // lose its common declaration permanently; the accumulator shape is fixed.
       val initial = accForFinishVar.dataType
       var acc = initial
-      var next = CharVarcharUtils.StreamingCharPadding.forAlternatives(acc, acc, merge.dataType)
+      var next = CharPaddingMetadata.forAlternatives(acc, acc, merge.dataType)
       while (next ne acc) {
         acc = next
         val merged = bodyType(merge, accForMergeVar, acc)
-        next = CharVarcharUtils.StreamingCharPadding.forAlternatives(acc, acc, merged)
+        next = CharPaddingMetadata.forAlternatives(acc, acc, merged)
       }
       if (acc eq initial) finish.dataType else bodyType(finish, accForFinishVar, acc)
     }

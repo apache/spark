@@ -144,7 +144,10 @@ class HigherOrderFunctionResolver(
     }
 
     val higherOrderFunctionWithResolvedChildren =
-      boundHigherOrderFunction.withNewChildren(resolvedArguments ++ resolvedFunctions)
+      ResolvesExpressionChildren.withNewChildrenKeepingRuntimeMetadata(
+        boundHigherOrderFunction,
+        resolvedArguments ++ resolvedFunctions
+      )
 
     val resolvedHigherOrderFunction = coerceExpressionTypes(
       expression = higherOrderFunctionWithResolvedChildren,

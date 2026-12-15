@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, GapFillMethod, InputParameter}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{GAP_FILL_ROWS, GENERATOR, TreePattern}
 import org.apache.spark.sql.catalyst.util.{ArrayData, CollationFactory, MapData}
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils.StreamingCharPadding
+import org.apache.spark.sql.catalyst.util.CharPaddingMetadata
 import org.apache.spark.sql.catalyst.util.SQLKeywordUtils._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
@@ -265,7 +265,7 @@ case class Stack(children: Seq[Expression]) extends Generator {
           case _: StructType | _: ArrayType | _: MapType =>
             (index + 1 + numFields until children.length by numFields).foldLeft(firstType) {
               (out, i) => if (children(i).resolved) {
-                StreamingCharPadding.forAlternatives(out, out, children(i).dataType)
+                CharPaddingMetadata.forAlternatives(out, out, children(i).dataType)
               } else out
             }
           case _ => firstType

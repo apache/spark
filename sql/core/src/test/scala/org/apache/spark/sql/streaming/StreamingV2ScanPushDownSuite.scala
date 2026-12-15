@@ -31,7 +31,7 @@ import org.scalatest.BeforeAndAfter
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, Encoder, Encoders, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, ProjectingInternalRow, StructFilters}
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, ArrayContains, Attribute, AttributeReference, AttributeSet, BoundReference, Cast, Divide, EqualTo, EvalMode, Expression, GetArrayItem, GetStructField, GreaterThan, In, IsNotNull, LeafExpression, LessThan, Literal, NamedLambdaVariable, Or, OuterReference, Pow, Predicate => CatalystPredicate, Rand, RLike, ScalarSubquery, ScalaUDF, TypeOf}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, ArrayContains, Attribute, AttributeReference, AttributeSet, BoundReference, Cast, Divide, EqualTo, EvalMode, Expression, GetArrayItem, GetStructField, GreaterThan, In, IsNotNull, LambdaFunction, LeafExpression, LessThan, Literal, NamedLambdaVariable, Or, OuterReference, Pow, Predicate => CatalystPredicate, Rand, RLike, ScalarSubquery, ScalaUDF, TypeOf}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, InferFiltersFromConstraints, InferFiltersFromGenerate, PruneFilters}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LocalRelation, LogicalPlan, Project, Union, WithCTE}
@@ -39,9 +39,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.trees.TreePattern.CAPTURED_CHAR_ATTRIBUTE
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.ArrayData
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils.StreamingCharPadding
+import org.apache.spark.sql.catalyst.util.{ArrayData, CharPaddingMetadata, CharVarcharUtils}
 import org.apache.spark.sql.classic.{Dataset, ExpressionUtils, SparkSession}
 import org.apache.spark.sql.connector.catalog.{BufferedRows, Identifier, InMemoryBaseTable, InMemoryTableCatalog, MetadataColumn, SupportsMetadataColumns, SupportsRead, Table, TableCapability}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
@@ -2043,7 +2041,7 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
   test("SPARK-62533: the single-pass resolver binds a Dataset column to its union's policy") {
     // The single-pass resolver does not resolve streaming relations, but a foreachBatch Dataset
     // can carry a stream's CHAR read policy.
-    val padding = StreamingCharPadding
+    val padding = CharPaddingMetadata
     val declared = new MetadataBuilder()
       .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "char(3)").build()
     def input(policy: padding.Value): Dataset[Row] = Dataset.ofRows(spark, LocalRelation(
@@ -2082,6 +2080,12 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
               op.expressions.flatMap(_.references).filter(_.exprId == kId)
           }.flatten
           assert(keys.nonEmpty && mixed(keys), (singlePass, cubed.treeString))
+          // The body is already resolved, so only its read policy changes.
+          val inLambda = u.select(transform(array(lit("a  ")), _ => c)).queryExecution.analyzed
+          val captured = inLambda.expressions.flatMap(_.collect {
+            case f: LambdaFunction => f.function.references.filter(_.exprId == kId)
+          }).flatten
+          assert(captured.nonEmpty && mixed(captured), (singlePass, inLambda.treeString))
         }
         for (c <- Seq(ua("a"), pa("a"))) {
           val plan = ua.select(transform(c, x => x("k") === "a  ")).queryExecution.analyzed
@@ -2131,7 +2135,7 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
         val outer = OuterReference(captured)
         val scope = Project(Seq(captured, Alias(outer, "outside")()), u.queryExecution.analyzed)
         val rebound = spark.sessionState.analyzer.execute(scope).output
-        val padding = StreamingCharPadding
+        val padding = CharPaddingMetadata
         assert(padding.get(rebound.head.metadata).contains(padding.Mixed))
         assert(padding.get(rebound.last.metadata).contains(padding.Padded))
         withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "false") {

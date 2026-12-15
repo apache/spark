@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.plans.ReferenceAllColumns
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.{Rule, RuleExecutor}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharPaddingMetadata, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -778,7 +778,7 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
   }
 
   test("SPARK-62533: common nested types merge CHAR policies without changing batch metadata") {
-    val padding = CharVarcharUtils.StreamingCharPadding
+    val padding = CharPaddingMetadata
     val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
     val md = new MetadataBuilder().putString(key, "char(3)").putString("comment", "c").build()
     def field(metadata: Metadata, nullable: Boolean): StructType =

@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{EstimationUt
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadPolicy, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{CharPaddingMetadata, CharVarcharReadMode, CharVarcharReadPolicy, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.catalyst.util.INTERNAL_METADATA_KEYS
 import org.apache.spark.sql.connector.catalog.{Column, MetadataColumn, SupportsMetadataColumns, Table, TableCapability}
@@ -1248,7 +1248,7 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     assert(reads.map(_.canonicalized).distinct.size === 3)
     // The policy belongs only to CHAR attributes in the analyzed query. The schema a table
     // stores contains the raw type but not the query's runtime policy.
-    val padding = CharVarcharUtils.StreamingCharPadding
+    val padding = CharPaddingMetadata
     reads.foreach { r =>
       assert(padding.get(r.output.head.metadata).isEmpty)
       val charMetadata = r.output.last.metadata
@@ -1299,7 +1299,7 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("SPARK-62533: a union keeps the CHAR read policy when it widens a declared VARCHAR") {
-    val padding = CharVarcharUtils.StreamingCharPadding
+    val padding = CharPaddingMetadata
     def attr(length: Option[Int], policy: padding.Value): Attribute = {
       val dt = StructType(Seq(StructField("c", StringType), StructField("v", StringType)))
       val metadata = length.fold(Metadata.empty) { n =>
@@ -1340,7 +1340,7 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("SPARK-62533: a union merges nested CHAR policies, not other metadata") {
-    val padding = CharVarcharUtils.StreamingCharPadding
+    val padding = CharPaddingMetadata
     val dt = CharType(3, "UTF8_LCASE")
     def output(name: String, nullable: Boolean, policy: padding.Value): Seq[Attribute] = {
       val metadata = new MetadataBuilder()
@@ -1362,7 +1362,7 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("SPARK-62533: a heterogeneous partial union never acquires a CHAR read policy") {
-    val padding = CharVarcharUtils.StreamingCharPadding
+    val padding = CharPaddingMetadata
     val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
     val c = new MetadataBuilder().putString(key, "char(3)").putString("comment", "left").build()
     val raw = padding.mark(c, padding.Raw)

@@ -349,7 +349,7 @@ class MicroBatchExecution(
         })
 
       case s @ StreamingRelationV2(src, srcName, table: SupportsRead, options, output,
-        catalog, identifier, v1, sourceIdentifyingName, _, readPolicy) =>
+        catalog, identifier, v1, sourceIdentifyingName, charVarcharRead) =>
         val dsStr = if (src.nonEmpty) s"[${src.get}]" else ""
         val v2Disabled = disabledSources.contains(src.getOrElse(None).getClass.getCanonicalName)
         if (!v2Disabled && table.supports(TableCapability.MICRO_BATCH_READ)) {
@@ -401,7 +401,7 @@ class MicroBatchExecution(
             // We don't have a catalog table but may have a table identifier. Given this is about
             // v1 fallback path, we just give up and set the catalog table as None.
             s.withAnalyzedOutput(StreamingExecutionRelation(source, output, None,
-              sourceIdentifyingName, readPolicy)(sparkSession))
+              sourceIdentifyingName, charVarcharRead.policy)(sparkSession))
           })
         }
     }
