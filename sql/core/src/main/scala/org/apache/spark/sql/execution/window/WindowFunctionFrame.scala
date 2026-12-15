@@ -939,10 +939,11 @@ final class InterpolateWindowFunctionFrame(
 /**
  * The frame of [[GapFillNeighbors]], the window function of GAP FILL. It computes the struct of
  * each row of a partition in one pass in the window order, where the rows without a time come
- * first. An iterator one row ahead gives the time of the next row, so each row is read a fixed
- * number of times, also when the buffer has spilled. Only rows with a time give values. The value
- * fields of a row next to which GAP FILL adds no row are NULL, because [[GapFillRows]] does not
- * read them.
+ * first. It computes `next_time`, `first` and the `last_k` field of each FFILL column, which is
+ * all that FFILL reads. It computes no other field, because the planner rejects BFILL and LINEAR.
+ * An iterator one row ahead gives the time of the next row, so each row is read a fixed number of
+ * times, also when the buffer has spilled. Only rows with a time give values. The value fields of
+ * a row next to which GAP FILL adds no row are NULL, because [[GapFillRows]] does not read them.
  *
  * @param target to write results to.
  * @param ordinal the position in `target` of the result of the first function.
@@ -966,10 +967,12 @@ final class GapFillNeighborsWindowFunctionFrame(
   private[this] val timeType = function.timeColumn.dataType
   private[this] val timeIsDate = timeType == DateType
   private[this] val result = new GenericInternalRow(function.dataType.length)
-  // The first struct field of each value column.
-  private[this] val valueFields = GapFillNeighbors.firstValueFields(function.fillMethods)
+  // The first field of each value column in the result struct.
+  private[this] val resultFields = GapFillNeighbors.firstValueFields(function.fillMethods)
 
-  // The time and every value of a row, and the time of the row ahead.
+  // The time and every value of a row, in the layout of a row that GapFillRows makes: the time at
+  // GapFillRows.TIME_FIELD and each value at GapFillRows.valueField. The time of the row ahead is
+  // also at GapFillRows.TIME_FIELD.
   private[this] val rowInputs =
     newMutableProjection(function.timeColumn +: function.valueColumns, inputSchema)
   private[this] val aheadTime = newMutableProjection(Seq(function.timeColumn), inputSchema)
@@ -999,32 +1002,36 @@ final class GapFillNeighborsWindowFunctionFrame(
   override def write(index: Int, current: InternalRow): Unit = {
     val inputs = rowInputs(current)
     val nextTime = if (ahead.hasNext) aheadTime(ahead.next()) else null
-    val isLast = nextTime == null || nextTime.isNullAt(0)
-    val next = if (isLast) 0L else time(nextTime, 0)
+    val isLast = nextTime == null || nextTime.isNullAt(GapFillRows.TIME_FIELD)
+    val next = if (isLast) 0L else time(nextTime, GapFillRows.TIME_FIELD)
     if (isLast) {
       result.setNullAt(GapFillNeighbors.NEXT_TIME_FIELD)
     } else {
-      result.update(GapFillNeighbors.NEXT_TIME_FIELD, nextTime.get(0, timeType))
+      result.update(
+        GapFillNeighbors.NEXT_TIME_FIELD, nextTime.get(GapFillRows.TIME_FIELD, timeType))
     }
     val first = previousTimeIsNull
     result.setBoolean(GapFillNeighbors.FIRST_FIELD, first)
-    previousTimeIsNull = inputs.isNullAt(0)
-    val adds = !inputs.isNullAt(0) && {
+    previousTimeIsNull = inputs.isNullAt(GapFillRows.TIME_FIELD)
+    val adds = !inputs.isNullAt(GapFillRows.TIME_FIELD) && {
       var column = 0
       while (column < numColumns) {
-        if (!inputs.isNullAt(column + 1)) {
-          last(column) = InternalRow.copyValue(inputs.get(column + 1, types(column)))
+        val field = GapFillRows.valueField(column)
+        if (!inputs.isNullAt(field)) {
+          last(column) = InternalRow.copyValue(inputs.get(field, types(column)))
         }
         column += 1
       }
-      bins.addsRows(time(inputs, 0), first, next, isLast)
+      bins.addsRows(time(inputs, GapFillRows.TIME_FIELD), first, next, isLast)
     }
+    // TODO(SPARK-62458): compute the fields of BFILL and LINEAR. This loop writes the last value
+    // into the first field of each column, which is right only for FFILL.
     var column = 0
     while (column < numColumns) {
       if (adds) {
-        result.update(valueFields(column), last(column))
+        result.update(resultFields(column), last(column))
       } else {
-        result.setNullAt(valueFields(column))
+        result.setNullAt(resultFields(column))
       }
       column += 1
     }

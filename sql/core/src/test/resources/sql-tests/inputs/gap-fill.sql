@@ -22,7 +22,7 @@ GAP FILL (
   IS_GENERATED AS is_gen)
 ORDER BY device_id, ts;
 
--- Two partition columns.
+-- PARTITION BY can name two columns, and each pair of their values is one series.
 SELECT region, device_id, ts, battery_pct, is_gen
 FROM VALUES
   ('eu', 'p1', TIMESTAMP_NTZ '2026-01-01 00:00:00', 90),
@@ -51,6 +51,19 @@ GAP FILL (
   BIN WIDTH INTERVAL 15 MINUTES
   RANGE BETWEEN TIMESTAMP_NTZ '2026-01-01 00:00:00' AND TIMESTAMP_NTZ '2026-01-01 01:00:00'
   FILL (ffill_pct FFILL, linear_pct LINEAR))
+ORDER BY ts;
+
+-- The same with FFILL only. The added rows get NULL in linear_pct.
+SELECT ts, ffill_pct, linear_pct
+FROM VALUES
+  (TIMESTAMP_NTZ '2026-01-01 00:15:00', 60, 60),
+  (TIMESTAMP_NTZ '2026-01-01 00:30:00', 55, 55)
+  AS T(ts, ffill_pct, linear_pct)
+GAP FILL (
+  ORDER BY ts
+  BIN WIDTH INTERVAL 15 MINUTES
+  RANGE BETWEEN TIMESTAMP_NTZ '2026-01-01 00:00:00' AND TIMESTAMP_NTZ '2026-01-01 01:00:00'
+  FILL (ffill_pct FFILL))
 ORDER BY ts;
 
 -- The first gap is filled. The second gap is longer than MAX GAP, so no rows are added in it.
@@ -151,7 +164,7 @@ GAP FILL (
   BIN WIDTH INTERVAL 15 MINUTES
   RANGE BETWEEN TIMESTAMP_NTZ '2026-01-01 00:00:00' AND TIMESTAMP_NTZ '2026-01-01 01:00:00');
 
--- A TIMESTAMP_NTZ(9) column filled by FFILL, in the pipe form.
+-- FFILL fills a TIMESTAMP_NTZ(9) column, here in the pipe form.
 FROM VALUES
   (TIMESTAMP_NTZ '2026-01-01 00:00:00', '2026-01-01 00:00:00.123456789'),
   (TIMESTAMP_NTZ '2026-01-01 00:30:00', '2026-01-01 00:30:00.987654321')
@@ -225,7 +238,7 @@ GAP FILL (
   IS_GENERATED)
 ORDER BY d;
 
--- An added row outside the years 1 to 9999.
+-- An added row outside the years 1 to 9999 fails the query.
 SELECT *
 FROM VALUES
   (TIMESTAMP_NTZ '9999-12-31 00:00:00'),

@@ -88,6 +88,27 @@ org.apache.spark.SparkUnsupportedOperationException
 
 
 -- !query
+SELECT ts, ffill_pct, linear_pct
+FROM VALUES
+  (TIMESTAMP_NTZ '2026-01-01 00:15:00', 60, 60),
+  (TIMESTAMP_NTZ '2026-01-01 00:30:00', 55, 55)
+  AS T(ts, ffill_pct, linear_pct)
+GAP FILL (
+  ORDER BY ts
+  BIN WIDTH INTERVAL 15 MINUTES
+  RANGE BETWEEN TIMESTAMP_NTZ '2026-01-01 00:00:00' AND TIMESTAMP_NTZ '2026-01-01 01:00:00'
+  FILL (ffill_pct FFILL))
+ORDER BY ts
+-- !query schema
+struct<ts:timestamp_ntz,ffill_pct:int,linear_pct:int>
+-- !query output
+2026-01-01 00:00:00	NULL	NULL
+2026-01-01 00:15:00	60	60
+2026-01-01 00:30:00	55	55
+2026-01-01 00:45:00	55	NULL
+
+
+-- !query
 SELECT ts, battery_pct
 FROM VALUES
   ('p4', TIMESTAMP_NTZ '2026-01-01 00:00:00', 90),
@@ -396,5 +417,12 @@ org.apache.spark.SparkRuntimeException
   "messageParameters" : {
     "limit" : "2147483632",
     "numRows" : "315537811199"
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 73,
+    "stopIndex" : 219,
+    "fragment" : "GAP FILL (\n  ORDER BY ts\n  BIN WIDTH INTERVAL 1 SECOND\n  RANGE BETWEEN TIMESTAMP_NTZ '0001-01-01 00:00:00' AND TIMESTAMP_NTZ '9999-12-31 00:00:00')"
+  } ]
 }

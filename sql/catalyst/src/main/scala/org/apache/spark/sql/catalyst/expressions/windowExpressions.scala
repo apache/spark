@@ -1261,17 +1261,8 @@ case class GapFillNeighbors(
   override def dataType: StructType = {
     val timeType = timeColumn.dataType
     val fields = valueColumns.zip(fillMethods).zipWithIndex.flatMap {
-      case ((column, GapFillMethod.ForwardFill), k) =>
-        Seq(StructField(s"last_$k", column.dataType))
-      case ((column, GapFillMethod.BackwardFill), k) =>
-        Seq(StructField(s"next_$k", column.dataType))
-      case ((column, GapFillMethod.Linear), k) => Seq(
-        StructField(s"last_$k", column.dataType),
-        StructField(s"last_time_$k", timeType),
-        StructField(s"next_$k", column.dataType),
-        StructField(s"next_time_$k", timeType))
-      // A NULL or CONSTANT column reads no value around its row, so it has no field.
-      case ((_, GapFillMethod.Null | _: GapFillMethod.Constant), _) => Seq.empty
+      case ((column, method), columnIndex) =>
+        GapFillNeighbors.valueFields(method, columnIndex, column.dataType, timeType)
     }
     // The positions of these fields are named in the companion object.
     StructType(StructField("next_time", timeType) +:
@@ -1310,18 +1301,37 @@ object GapFillNeighbors {
   val FIRST_FIELD: Int = 1
 
   /**
-   * The first field of each value column in the [[GapFillNeighbors]] struct, in the order of
-   * `fillMethods`: `last_k` for FFILL and LINEAR, and `next_k` for BFILL. The value fields come
-   * after `next_time` and `first`. A NULL or CONSTANT column has no field, so its entry is the
-   * field of the column after it.
+   * Returns the fields in the [[GapFillNeighbors]] struct of the value column at `columnIndex`,
+   * which `method` fills and which has the type `valueType`, with times of type `timeType`. The
+   * field names end in `columnIndex`. A NULL or CONSTANT column reads no value around its row, so
+   * it has no field.
+   */
+  private def valueFields(
+      method: GapFillMethod,
+      columnIndex: Int,
+      valueType: DataType,
+      timeType: DataType): Seq[StructField] = method match {
+    case GapFillMethod.ForwardFill => Seq(StructField(s"last_$columnIndex", valueType))
+    case GapFillMethod.BackwardFill => Seq(StructField(s"next_$columnIndex", valueType))
+    case GapFillMethod.Linear => Seq(
+      StructField(s"last_$columnIndex", valueType),
+      StructField(s"last_time_$columnIndex", timeType),
+      StructField(s"next_$columnIndex", valueType),
+      StructField(s"next_time_$columnIndex", timeType))
+    case GapFillMethod.Null | _: GapFillMethod.Constant => Seq.empty
+  }
+
+  /**
+   * Returns the first field of each value column in the [[GapFillNeighbors]] struct, in the order
+   * of `fillMethods`: `last_k` for FFILL and LINEAR, and `next_k` for BFILL. The value fields
+   * come after `next_time` and `first`. A NULL or CONSTANT column has no field, so its entry is
+   * the field of the column after it.
    */
   def firstValueFields(fillMethods: Seq[GapFillMethod]): Array[Int] =
     fillMethods.scanLeft(FIRST_FIELD + 1)((field, method) => field + numFields(method)).toArray
 
-  /** The number of fields of a value column in the [[GapFillNeighbors]] struct. */
-  def numFields(method: GapFillMethod): Int = method match {
-    case GapFillMethod.ForwardFill | GapFillMethod.BackwardFill => 1
-    case GapFillMethod.Linear => 4
-    case GapFillMethod.Null | _: GapFillMethod.Constant => 0
-  }
+  // Returns the number of fields of a value column that `method` fills. The number does not
+  // depend on the types, so any types give it.
+  private def numFields(method: GapFillMethod): Int =
+    valueFields(method, 0, NullType, NullType).length
 }

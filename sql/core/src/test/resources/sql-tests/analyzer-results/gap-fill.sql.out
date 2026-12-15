@@ -78,6 +78,28 @@ Sort [ts#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT ts, ffill_pct, linear_pct
+FROM VALUES
+  (TIMESTAMP_NTZ '2026-01-01 00:15:00', 60, 60),
+  (TIMESTAMP_NTZ '2026-01-01 00:30:00', 55, 55)
+  AS T(ts, ffill_pct, linear_pct)
+GAP FILL (
+  ORDER BY ts
+  BIN WIDTH INTERVAL 15 MINUTES
+  RANGE BETWEEN TIMESTAMP_NTZ '2026-01-01 00:00:00' AND TIMESTAMP_NTZ '2026-01-01 01:00:00'
+  FILL (ffill_pct FFILL))
+ORDER BY ts
+-- !query analysis
+Sort [ts#x ASC NULLS FIRST], true
++- Project [ts#x, ffill_pct#x, linear_pct#x]
+   +- Project [ts#x, ffill_pct#x, linear_pct#x]
+      +- Generate gapfillrows(neighbors=neighbors#x, orderBy=ts#x, binWidth=INTERVAL '0 00:15:00' DAY TO SECOND, alignTo=1970-01-01 00:00:00, range=[2026-01-01 00:00:00, 2026-01-01 01:00:00), fill=[ffill_pct#x FFILL]), [0, 1, 2, 3], false, [ts#x, ffill_pct#x, linear_pct#x]
+         +- Window [gapfillneighbors(orderBy=ts#x, binWidth=INTERVAL '0 00:15:00' DAY TO SECOND, alignTo=1970-01-01 00:00:00, range=[2026-01-01 00:00:00, 2026-01-01 01:00:00), fill=[ffill_pct#x FFILL]) windowspecdefinition(ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS neighbors#x], [ts#x ASC NULLS FIRST]
+            +- SubqueryAlias T
+               +- LocalRelation [ts#x, ffill_pct#x, linear_pct#x]
+
+
+-- !query
 SELECT ts, battery_pct
 FROM VALUES
   ('p4', TIMESTAMP_NTZ '2026-01-01 00:00:00', 90),

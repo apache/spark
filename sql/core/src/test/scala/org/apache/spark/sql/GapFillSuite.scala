@@ -329,10 +329,9 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           "ALIGN TO TIMESTAMP_NTZ '2026-01-01 00:10:00' - INTERVAL 5 MINUTES " +
           "RANGE BETWEEN TIMESTAMP_NTZ '2026-01-02 00:00:00' - INTERVAL 1 DAY " +
           "AND to_timestamp_ntz('2026-01-01 01:00:00') FILL (v CONSTANT nvl(NULL, 1)))")
-      def ntz(s: String): Literal = Literal(LocalDateTime.parse(s))
-      assert(generator.alignTo == ntz("2026-01-01T00:05:00"))
-      assert(generator.rangeStart.contains(ntz("2026-01-01T00:00:00")))
-      assert(generator.rangeEnd.contains(ntz("2026-01-01T01:00:00")))
+      assert(generator.alignTo == Literal(ntz("2026-01-01 00:05:00")))
+      assert(generator.rangeStart.contains(Literal(ntz("2026-01-01 00:00:00"))))
+      assert(generator.rangeEnd.contains(Literal(ntz("2026-01-01 01:00:00"))))
       assert(generator.fillMethods == Seq(GapFillMethod.Null, GapFillMethod.Constant(Literal(1))))
       sql("SELECT * FROM (SELECT CAST(ts AS DATE) AS d FROM readings) GAP FILL (ORDER BY d " +
         "BIN WIDTH INTERVAL 1 DAY RANGE BETWEEN to_date('2026-01-01') AND DATE '2026-01-03')")
@@ -1073,14 +1072,13 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
 
   test("an empty input gives an empty result, also with RANGE BETWEEN") {
     withReadings {
-      Seq("", "PARTITION BY p").foreach { partitionBy =>
-        checkAnswer(
-          sql(s"SELECT * FROM (SELECT * FROM readings WHERE v > 100) GAP FILL ($partitionBy " +
-            "ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
-            "RANGE BETWEEN TIMESTAMP_NTZ '2026-01-01 00:00:00' " +
-            "AND TIMESTAMP_NTZ '2026-01-01 01:00:00')"),
-          Seq.empty)
-      }
+      // gap-fill.sql has this case without PARTITION BY.
+      checkAnswer(
+        sql("SELECT * FROM (SELECT * FROM readings WHERE v > 100) GAP FILL (PARTITION BY p " +
+          "ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
+          "RANGE BETWEEN TIMESTAMP_NTZ '2026-01-01 00:00:00' " +
+          "AND TIMESTAMP_NTZ '2026-01-01 01:00:00')"),
+        Seq.empty)
     }
   }
 
@@ -1217,14 +1215,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         sql(s"SELECT CAST(ts AS STRING), is_generated, bin_start = time_bucket($clause, ts) " +
           s"FROM VALUES ${rows.map(time => s"(TIMESTAMP '$time')").mkString(", ")} AS t(ts) " +
           s"GAP FILL (ORDER BY ts BIN WIDTH $clause BIN_START IS_GENERATED)")
-      // A day bin is 23 hours long when the clocks move forward and 25 hours when they move back.
-      checkAnswer(
-        query(Seq("2026-03-07 00:00:00", "2026-03-10 00:00:00"), "INTERVAL 1 DAY"),
-        Seq(
-          Row("2026-03-07 00:00:00", false, true),
-          Row("2026-03-08 00:00:00", true, true),
-          Row("2026-03-09 00:00:00", true, true),
-          Row("2026-03-10 00:00:00", false, true)))
+      // A day bin is 25 hours long when the clocks move back. gap-fill.sql has the day bin of 23
+      // hours when they move forward.
       checkAnswer(
         query(Seq("2026-10-31 00:00:00", "2026-11-03 00:00:00"), "INTERVAL 1 DAY"),
         Seq(
@@ -1553,26 +1545,32 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
 
   test("a row that would add too many rows fails before any added row is made") {
     withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
-      def checkTooManyRows(query: String, numRows: Long): Unit = checkError(
-        exception = intercept[SparkRuntimeException](sql(query).collect()),
-        condition = "GAP_FILL_TOO_MANY_ROWS",
-        sqlState = "54000",
-        parameters = Map("numRows" -> numRows.toString, "limit" -> "2147483632"))
+      // The error points at the GAP FILL clause, which ends at the last closing parenthesis.
+      def checkTooManyRows(query: String, numRows: Long): Unit = {
+        val start = query.indexOf("GAP FILL")
+        val stop = query.lastIndexOf(')')
+        checkError(
+          exception = intercept[SparkRuntimeException](sql(query).collect()),
+          condition = "GAP_FILL_TOO_MANY_ROWS",
+          sqlState = "54000",
+          parameters = Map("numRows" -> numRows.toString, "limit" -> "2147483632"),
+          context = ExpectedContext(query.substring(start, stop + 1), start, stop))
+      }
       // One more bin than the limit, after the first row.
-      checkTooManyRows(microsecondGap(GapFillBins.MAX_ADDED_ROWS + 1), 2147483633L)
-      // The message shows the number of rows and the limit, and how to add fewer rows.
-      assert(intercept[SparkRuntimeException](
-        sql(microsecondGap(GapFillBins.MAX_ADDED_ROWS + 1)).collect()).getMessage.startsWith(
+      val tooLong = microsecondGap(GapFillBins.MAX_ADDED_ROWS + 1)
+      checkTooManyRows(tooLong, 2147483633L)
+      // The first row comes before the rows that it adds, so LIMIT 1 would take only that row if
+      // the added rows were checked one at a time. They are checked first, so the query fails.
+      checkTooManyRows(s"$tooLong LIMIT 1", 2147483633L)
+      // The message shows the number of rows and the limit, how to add fewer rows, and where the
+      // clause is.
+      val position = tooLong.indexOf("GAP FILL") + 1
+      assert(intercept[SparkRuntimeException](sql(tooLong).collect()).getMessage.startsWith(
         "[GAP_FILL_TOO_MANY_ROWS] GAP FILL would add 2147483633 rows for one input row, more " +
           "than the limit of 2147483632. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or " +
-          "MAX GAP. SQLSTATE: 54000"))
-      // The whole range in 1 second bins, before and after one row. The bin of the row is not
-      // added.
-      checkTooManyRows("SELECT * FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00') AS t(ts) " +
-        "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 SECOND RANGE BETWEEN " +
-        "TIMESTAMP_NTZ '0001-01-01 00:00:00' AND TIMESTAMP_NTZ '9999-12-31 00:00:00')",
-        315537811199L)
-      // The rows before and after one row count together.
+          s"MAX GAP. SQLSTATE: 54000\n== SQL (line 1, position $position) ==\n"))
+      // The rows before and after one row count together. gap-fill.sql has the whole range in 1
+      // second bins around one row.
       checkTooManyRows("SELECT * FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00') AS t(ts) " +
         "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 MICROSECOND RANGE BETWEEN " +
         "TIMESTAMP_NTZ '2026-01-01 00:00:00' - INTERVAL 1500 SECONDS AND " +
@@ -1601,8 +1599,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       val lastDay = "TIMESTAMP_NTZ '9999-12-31 00:00:00'"
       val afterLastDay = s"$lastDay + INTERVAL 2 DAYS"
       val dayBins = "GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 1 DAY)"
-      // An added row at 10000-01-01. The error does not depend on the columns that are read.
-      checkOverflow(sql(s"SELECT * FROM (${input(lastDay, afterLastDay)}) $dayBins"))
+      // An added row at 10000-01-01, also when no column is read. gap-fill.sql has the same
+      // added row with every column read.
       checkOverflow(sql(s"SELECT count(*) FROM (${input(lastDay, afterLastDay)}) $dayBins"))
       // An added row before the year 1.
       checkOverflow(sql(s"SELECT p FROM (${input(
@@ -1627,6 +1625,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   }
 
   test("BFILL and LINEAR are not supported yet") {
+    // TODO(SPARK-62458): test the rows of BFILL and LINEAR once they can execute.
     withReadings {
       Seq("BFILL", "LINEAR").foreach { method =>
         val query = "SELECT * FROM readings GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
@@ -1701,7 +1700,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           Row(Date.valueOf("2026-01-04"), true)))
       // A gap of 2^32 days is too long for a long in microseconds.
       def edges(clause: String): DataFrame = sql("SELECT v, is_generated FROM VALUES " +
-        "(date_from_unix_date(CAST(-2147483648 AS INT)), 1), " +
+        "(date_from_unix_date(-2147483648), 1), " +
         "(date_from_unix_date(2147483647), 2) AS t(d, v) GAP FILL (ORDER BY d " +
         "BIN WIDTH INTERVAL 1 DAY RANGE BETWEEN DATE '2026-01-01' AND DATE '2026-01-05' " +
         s"$clause IS_GENERATED)")
@@ -1855,24 +1854,15 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       s"SELECT * FROM ($dates) GAP FILL (ORDER BY dt BIN WIDTH INTERVAL 1 DAY " +
         "RANGE BETWEEN DATE '2025-12-30' AND DATE '2026-01-08' MAX GAP INTERVAL 3 DAYS " +
         "FILL (v CONSTANT -1, s FFILL) BIN_START IS_GENERATED)",
-      // The optimizer turns the time into a constant, which the generated code reads as a literal.
-      "SELECT * FROM (SELECT p, TIMESTAMP_NTZ '2026-01-01 00:07:00' AS ts, v FROM " +
-        "VALUES ('a', 1), ('b', NULL) AS t(p, v)) GAP FILL (PARTITION BY p ORDER BY ts " +
-        "BIN WIDTH INTERVAL 15 MINUTES RANGE BETWEEN TIMESTAMP_NTZ '2026-01-01 00:00:00' " +
-        "AND TIMESTAMP_NTZ '2026-01-01 00:45:00' FILL (v FFILL) IS_GENERATED)",
       // An aggregate in the same stage takes every row, so the loop over the rows of an input
       // row never stops in the middle.
       s"SELECT p, count(*), count(i), sum(i), max(s), sum(d), sum(x), count(c), count(n) " +
         s"FROM ($input) GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 5 MINUTES " +
         s"$fill) GROUP BY p ORDER BY p")
-    val overflows = Seq(
-      // An added row at 10000-01-01.
-      "SELECT * FROM VALUES ('p', TIMESTAMP_NTZ '9999-12-31 00:00:00'), " +
-        "('p', TIMESTAMP_NTZ '9999-12-31 00:00:00' + INTERVAL 2 DAYS) AS t(p, ts) " +
-        "GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 1 DAY)",
-      // A time whose bin start does not fit in a long.
-      "SELECT * FROM VALUES ('p', timestamp_micros(-9223372036854775807)) AS t(p, ts) " +
-        "GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)")
+    // A time whose bin start does not fit in a long. gap-fill.sql has an added row after the
+    // year 9999 in each mode.
+    val overflow = "SELECT * FROM VALUES ('p', timestamp_micros(-9223372036854775807)) " +
+      "AS t(p, ts) GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)"
     withSQLConf(
         SQLConf.GAP_FILL_ENABLED.key -> "true",
         SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles",
@@ -1909,15 +1899,13 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           assert(generatedRows == 5, mode)
         }
       }
-      overflows.foreach { query =>
-        codegenModes.foreach { mode =>
-          withSQLConf(mode: _*) {
-            checkError(
-              exception = intercept[SparkArithmeticException](sql(query).collect()),
-              condition = "DATETIME_OVERFLOW",
-              sqlState = "22008",
-              parameters = Map("operation" -> "compute GAP FILL bin starts"))
-          }
+      codegenModes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          checkError(
+            exception = intercept[SparkArithmeticException](sql(overflow).collect()),
+            condition = "DATETIME_OVERFLOW",
+            sqlState = "22008",
+            parameters = Map("operation" -> "compute GAP FILL bin starts"))
         }
       }
     }
@@ -2187,22 +2175,28 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
       // Every row has the same time, so the window order is a constant. Only one row of a time
       // has a value, so the FFILL value is fixed.
-      val df = sql("SELECT * FROM (SELECT p, TIMESTAMP_NTZ '2026-01-01 00:07:00' AS ts, v FROM " +
+      val query = "SELECT * FROM (SELECT p, TIMESTAMP_NTZ '2026-01-01 00:07:00' AS ts, v FROM " +
         "VALUES ('a', 1), ('a', NULL), ('b', NULL) AS t(p, v)) GAP FILL (PARTITION BY p " +
         "ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES RANGE BETWEEN " +
         "TIMESTAMP_NTZ '2026-01-01 00:00:00' AND TIMESTAMP_NTZ '2026-01-01 00:45:00' " +
-        "FILL (v FFILL) IS_GENERATED)")
-      checkAnswer(df, Seq(
-        Row("a", ntz("2026-01-01 00:00:00"), null, true),
-        Row("a", ntz("2026-01-01 00:07:00"), 1, false),
-        Row("a", ntz("2026-01-01 00:07:00"), null, false),
-        Row("a", ntz("2026-01-01 00:15:00"), 1, true),
-        Row("a", ntz("2026-01-01 00:30:00"), 1, true),
-        Row("b", ntz("2026-01-01 00:00:00"), null, true),
-        Row("b", ntz("2026-01-01 00:07:00"), null, false),
-        Row("b", ntz("2026-01-01 00:15:00"), null, true),
-        Row("b", ntz("2026-01-01 00:30:00"), null, true)))
+        "FILL (v FFILL) IS_GENERATED)"
+      // The generated code reads the constant time as a literal.
+      codegenModes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          checkAnswer(sql(query), Seq(
+            Row("a", ntz("2026-01-01 00:00:00"), null, true),
+            Row("a", ntz("2026-01-01 00:07:00"), 1, false),
+            Row("a", ntz("2026-01-01 00:07:00"), null, false),
+            Row("a", ntz("2026-01-01 00:15:00"), 1, true),
+            Row("a", ntz("2026-01-01 00:30:00"), 1, true),
+            Row("b", ntz("2026-01-01 00:00:00"), null, true),
+            Row("b", ntz("2026-01-01 00:07:00"), null, false),
+            Row("b", ntz("2026-01-01 00:15:00"), null, true),
+            Row("b", ntz("2026-01-01 00:30:00"), null, true)))
+        }
+      }
       // The optimizer puts the constant into both expressions.
+      val df = sql(query)
       val Seq(window) = windowsOf(df.queryExecution.optimizedPlan)
       assert(window.windowExpressions.head.collectFirst {
         case f: GapFillNeighbors => f.timeColumn.foldable

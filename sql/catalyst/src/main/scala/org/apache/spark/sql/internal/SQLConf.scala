@@ -7367,7 +7367,8 @@ object SQLConf {
   val GAP_FILL_ENABLED =
     buildConf("spark.sql.gapFillRelationOperator.enabled")
       .doc("Gate for the GAP FILL relation operator, which is under development. When false, " +
-        "GAP FILL queries are rejected during analysis.")
+        "GAP FILL queries are rejected during analysis. When true, a GAP FILL with a BFILL or " +
+        "LINEAR column is still rejected when it is planned.")
       .internal()
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)

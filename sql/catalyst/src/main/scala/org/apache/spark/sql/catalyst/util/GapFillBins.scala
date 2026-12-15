@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.util
 
 import java.time.{LocalDate, LocalDateTime, ZoneId, ZoneOffset}
 
-import org.apache.spark.SparkException
+import org.apache.spark.{QueryContext, SparkException}
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -60,9 +60,9 @@ class GapFillBins(
 
   // The rows before and after the row that [[checkAddedRows]] checked last: for each run, the
   // number and the start of its first bin and its end.
-  private val runIndex = new Array[Long](2)
-  private val runStart = new Array[Long](2)
-  private val runUntil = new Array[Long](2)
+  private val runIndex = new Array[Long](NUM_RUNS)
+  private val runStart = new Array[Long](NUM_RUNS)
+  private val runUntil = new Array[Long](NUM_RUNS)
 
   // A DATE bin width is a whole number of days.
   private val width = if (isDate) binWidth / MICROS_PER_DAY else binWidth
@@ -71,7 +71,7 @@ class GapFillBins(
   private val rangeStart = range.map(_._1).getOrElse(Long.MinValue)
   private val rangeEnd = range.map(_._2).getOrElse(Long.MaxValue)
 
-  /** The number and the start of the bin that holds `time`. */
+  /** Returns the number and the start of the bin that holds `time`. */
   def binOf(time: Long): (Long, Long) = {
     try {
       if (isDate) {
@@ -87,9 +87,9 @@ class GapFillBins(
 
   /**
    * Checks that a bin start that GAP FILL outputs is between the years 1 and 9999, which is the
-   * valid range of DATE, TIMESTAMP and TIMESTAMP_NTZ values.
+   * valid range of DATE, TIMESTAMP and TIMESTAMP_NTZ values, and returns it.
    */
-  def checked(binStart: Long): Long = {
+  def checkBinStartYear(binStart: Long): Long = {
     if (binStart < minBinStart || binStart > maxBinStart) {
       throw QueryExecutionErrors.gapFillOverflowError()
     }
@@ -113,21 +113,31 @@ class GapFillBins(
    * Checks the rows that GAP FILL adds next to a row at `time` before any of them is written: the
    * rows before it when `first` is true, as `setLeading` finds, and the rows after it, as
    * `setAfter` finds. The first and the last bin start of each run must be between the years 1
-   * and 9999. Then the bins of both runs, counted by their numbers, can be at most
-   * [[MAX_ADDED_ROWS]]. [[setRun]] then sets the rows of a run.
+   * and 9999. Each next bin start of a run is larger than the one before, and none comes after
+   * the last one, so all of them are in these years and [[next]] does not check them again. Then
+   * the bins of both runs, counted by their numbers, can be at most [[MAX_ADDED_ROWS]], or
+   * GAP_FILL_TOO_MANY_ROWS is raised with `context`. [[setRun]] then sets the rows of a run.
    */
-  def checkAddedRows(time: Long, first: Boolean, next: Long, isLast: Boolean): Unit = {
+  def checkAddedRows(
+      time: Long,
+      first: Boolean,
+      next: Long,
+      isLast: Boolean,
+      context: QueryContext): Unit = {
     val (leadingFrom, leadingTo) = if (first) leadingRun(time) else NO_RUN
-    val leading = findRun(0, leadingFrom, leadingTo)
+    val leading = findRun(LEADING_RUN, leadingFrom, leadingTo)
     val (afterFrom, afterTo) = afterRun(time, next, isLast)
-    val after = findRun(1, afterFrom, afterTo)
+    val after = findRun(AFTER_RUN, afterFrom, afterTo)
     setEmpty()
     if (leading + after > MAX_ADDED_ROWS) {
-      throw QueryExecutionErrors.gapFillTooManyRowsError(leading + after)
+      throw QueryExecutionErrors.gapFillTooManyRowsError(leading + after, context)
     }
   }
 
-  /** Sets the rows before (`run` 0) or after (`run` 1) the row of [[checkAddedRows]]. */
+  /**
+   * Sets the rows before ([[LEADING_RUN]]) or after ([[AFTER_RUN]]) the row of
+   * [[checkAddedRows]].
+   */
   def setRun(run: Int): Unit = {
     index = runIndex(run)
     start = runStart(run)
@@ -135,8 +145,8 @@ class GapFillBins(
   }
 
   /**
-   * Whether GAP FILL adds a row next to a row at `time`, as `setLeading` and `setAfter` find.
-   * It does not raise an error. When a bin start overflows, it says that rows are added.
+   * Returns whether GAP FILL adds a row next to a row at `time`, as `setLeading` and `setAfter`
+   * find. It does not raise an error. When a bin start overflows, it says that rows are added.
    */
   def addsRows(time: Long, first: Boolean, next: Long, isLast: Boolean): Boolean = {
     try {
@@ -153,14 +163,14 @@ class GapFillBins(
 
   def hasNext: Boolean = start < until
 
-  /** The next bin start. The caller checks [[hasNext]] first. */
+  /** Returns the next bin start. The caller checks [[hasNext]] first. */
   def next(): Long = {
     val bin = start
     nextBinStart()
     bin
   }
 
-  // The start and the end of the rows added before a row at `time`.
+  // Returns the start and the end of the rows added before a row at `time`.
   private def leadingRun(time: Long): (Long, Long) = range match {
     // No row comes before the range start, so the gap starts there.
     case Some((start, end)) => if (tooLong(start, time)) NO_RUN else (start, math.min(time, end))
@@ -168,7 +178,7 @@ class GapFillBins(
     case None => (binOf(time)._2, time)
   }
 
-  // The start and the end of the rows added after a row at `time`.
+  // Returns the start and the end of the rows added after a row at `time`.
   private def afterRun(time: Long, next: Long, isLast: Boolean): (Long, Long) = {
     if (!isLast) {
       if (next <= time || tooLong(time, next)) {
@@ -187,7 +197,8 @@ class GapFillBins(
   }
 
   // Finds the rows in [from, to) as `set` does and keeps them as run `run`. It checks the first
-  // and the last bin start, and returns the number of bins.
+  // bin start and the start of the bin that holds `to - 1`, which is the last bin start before
+  // `to`, and returns the number of bins.
   private def findRun(run: Int, from: Long, to: Long): Long = {
     set(from, to)
     runIndex(run) = index
@@ -196,9 +207,9 @@ class GapFillBins(
     if (!hasNext) {
       0L
     } else {
-      checked(start)
+      checkBinStartYear(start)
       val (lastIndex, lastStart) = binOf(to - 1)
-      checked(lastStart)
+      checkBinStartYear(lastStart)
       lastIndex - index + 1
     }
   }
@@ -217,7 +228,7 @@ class GapFillBins(
     }
   }
 
-  // The bin starts in [from, to).
+  // Sets the bin starts in [from, to) as the rows to go through.
   private def set(from: Long, to: Long): Unit = {
     if (from >= to) {
       setEmpty()
@@ -232,8 +243,8 @@ class GapFillBins(
     }
   }
 
-  // The start of bin number `index`. It throws an ArithmeticException when it does not fit in a
-  // long.
+  // Returns the start of bin number `index`. It throws an ArithmeticException when the start
+  // does not fit in a long.
   private def binStart(index: Long): Long = {
     if (isDate) {
       Math.addExact(origin, Math.multiplyExact(index, width))
@@ -258,7 +269,7 @@ class GapFillBins(
 }
 
 object GapFillBins {
-  /** The grid of the clause values of a GAP FILL expression, which are constants. */
+  /** Returns the grid of the clause values of a GAP FILL expression, which are constants. */
   def apply(
       binWidth: Expression,
       alignTo: Expression,
@@ -283,14 +294,24 @@ object GapFillBins {
   }
 
   // The bin starts that GAP FILL can output, as UTC instants for TIMESTAMP.
-  val MIN_BIN_START: Long = DateTimeUtils.localDateTimeToMicros(LocalDateTime.of(1, 1, 1, 0, 0))
-  val MAX_BIN_START: Long =
+  private val MIN_BIN_START: Long =
+    DateTimeUtils.localDateTimeToMicros(LocalDateTime.of(1, 1, 1, 0, 0))
+  private val MAX_BIN_START: Long =
     DateTimeUtils.localDateTimeToMicros(LocalDateTime.of(9999, 12, 31, 23, 59, 59, 999999000))
-  val MIN_BIN_START_DAYS: Long = LocalDate.of(1, 1, 1).toEpochDay
-  val MAX_BIN_START_DAYS: Long = LocalDate.of(9999, 12, 31).toEpochDay
+  private val MIN_BIN_START_DAYS: Long = LocalDate.of(1, 1, 1).toEpochDay
+  private val MAX_BIN_START_DAYS: Long = LocalDate.of(9999, 12, 31).toEpochDay
 
   /** The most rows that GAP FILL adds next to one row, the array size limit of `sequence`. */
   val MAX_ADDED_ROWS: Long = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
+
+  /** The run of [[GapFillBins.checkAddedRows]] with the rows added before its row. */
+  val LEADING_RUN: Int = 0
+
+  /** The run of [[GapFillBins.checkAddedRows]] with the rows added after its row. */
+  val AFTER_RUN: Int = 1
+
+  // The number of runs that [[GapFillBins.checkAddedRows]] keeps.
+  private val NUM_RUNS = 2
 
   // A run that adds no row, because its start equals its end.
   private val NO_RUN = (0L, 0L)

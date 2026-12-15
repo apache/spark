@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.expressions
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.CollectionHasAsScala
 
-import org.apache.spark.{SparkException, TaskContext}
+import org.apache.spark.{QueryContext, SparkException, TaskContext}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, GeneratorBuilder, MultiAlias}
@@ -95,9 +95,9 @@ trait Generator extends Expression {
   def supportCodegen: Boolean = !isInstanceOf[CodegenFallback]
 
   /**
-   * Whether one input row can make more rows than fit in memory at once. Then the generated code
-   * of a Generate starts its own stage and makes the rows of one input row one at a time, as the
-   * iterator of `eval` does, instead of all at once.
+   * Returns true when one input row can make more rows than fit in memory at once. Then the
+   * generated code of a Generate starts its own stage and makes the rows of one input row one at
+   * a time, as the iterator of `eval` does, instead of all at once.
    */
   def mayMakeManyRows: Boolean = false
 }
@@ -373,10 +373,10 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
  * The interpreted path and the generated code use the same [[GapFillRowsIterator]]. The generated
  * code only evaluates the children on the input row and hands their values to the iterator.
  *
- * It raises GAP_FILL_TOO_MANY_ROWS when one input row would add more than
- * [[GapFillBins.MAX_ADDED_ROWS]] rows, before any added row is made, and DATETIME_OVERFLOW when a
- * bin start does not fit in a long or a bin start that it outputs is not between the years 1 and
- * 9999.
+ * It raises GAP_FILL_TOO_MANY_ROWS, with the GAP FILL clause as its query context, when one input
+ * row would add more than [[GapFillBins.MAX_ADDED_ROWS]] rows, before any added row is made. It
+ * raises DATETIME_OVERFLOW when a bin start does not fit in a long or a bin start that it outputs
+ * is not between the years 1 and 9999.
  */
 case class GapFillRows(
     neighbors: Expression,
@@ -390,7 +390,7 @@ case class GapFillRows(
     maxGap: Option[Expression],
     outputBinStart: Boolean,
     outputIsGenerated: Boolean,
-    timeZoneId: Option[String]) extends Generator {
+    timeZoneId: Option[String]) extends Generator with SupportQueryContext {
 
   protected override val nodePatterns: Seq[TreePattern] = Seq(GENERATOR, GAP_FILL_ROWS)
 
@@ -417,7 +417,10 @@ case class GapFillRows(
   // A long gap with a small bin width adds very many rows after one input row.
   override def mayMakeManyRows: Boolean = true
 
-  /** A new iterator, for the rows of every input row of one task. */
+  // The analyzer makes this generator with the origin of the GAP FILL clause.
+  override def initQueryContext(): Option[QueryContext] = Some(origin.context)
+
+  /** Returns a new iterator, which makes the rows of every input row of one task. */
   def newIterator(): GapFillRowsIterator = new GapFillRowsIterator(this)
 
   @transient private lazy val rows = newIterator()
@@ -495,14 +498,15 @@ object GapFillRows {
   val TIME_FIELD: Int = 0
 
   /**
-   * The field of value column `column` in a row that [[GapFillRows]] makes. The value columns come
-   * right after the time column, and BIN_START and IS_GENERATED come after the value columns.
+   * Returns the field of value column `column` in a row that [[GapFillRows]] makes. The value
+   * columns come right after the time column, and BIN_START and IS_GENERATED come after the value
+   * columns.
    */
   def valueField(column: Int): Int = column + 1
 
   /**
-   * The arguments of a GAP FILL clause in a readable form for EXPLAIN, with the times in the time
-   * zone of the grid.
+   * Returns the arguments of a GAP FILL clause in a readable form for EXPLAIN, with the times in
+   * the time zone of the grid.
    */
   def clauseArgs(
       timeColumn: Expression,
@@ -535,11 +539,14 @@ object GapFillRows {
     def time(expression: Expression): String = value(expression, formatTime)
     def length(expression: Expression): String =
       value(expression, micros => interval(micros.asInstanceOf[Long]))
-    val fills = valueColumns.zip(fillMethods).collect {
-      case (column, GapFillMethod.Linear) => s"$column LINEAR"
-      case (column, GapFillMethod.ForwardFill) => s"$column FFILL"
-      case (column, GapFillMethod.BackwardFill) => s"$column BFILL"
-      case (column, GapFillMethod.Constant(constant)) => s"$column CONSTANT ${constant.sql}"
+    val fills = valueColumns.zip(fillMethods).flatMap {
+      case (column, GapFillMethod.Linear) => Some(s"$column LINEAR")
+      case (column, GapFillMethod.ForwardFill) => Some(s"$column FFILL")
+      case (column, GapFillMethod.BackwardFill) => Some(s"$column BFILL")
+      case (column, GapFillMethod.Constant(constant)) => Some(s"$column CONSTANT ${constant.sql}")
+      // A NULL column is not shown, because NULL is also the fill of every column that FILL does
+      // not name.
+      case (_, GapFillMethod.Null) => None
     }
     Seq(
       s"orderBy=$timeColumn",
@@ -560,14 +567,17 @@ object GapFillRows {
  */
 class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] {
   import generator._
+  import GapFillRowsIterator._
 
   private val bins = GapFillBins(binWidth, alignTo, rangeStart, rangeEnd, maxGap, timeZoneId)
+  private val errorContext = generator.getContextOrNull()
   private val numValues = valueColumns.length
   private val methods = fillMethods.toArray
   private val values = valueColumns.toArray
   private val constants: Array[Any] = methods.map {
     case GapFillMethod.Constant(value) => value.eval()
-    case _ => null
+    case GapFillMethod.Null | GapFillMethod.ForwardFill | GapFillMethod.BackwardFill |
+        GapFillMethod.Linear => null
   }
   // The first struct field of `neighbors` of each column.
   private val fields: Array[Int] = GapFillNeighbors.firstValueFields(fillMethods)
@@ -584,9 +594,8 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
 
   private var neighborsRow: InternalRow = _
   private var time = 0L
-  // The stage is 0 while the rows before the input row are made, 1 when the input row comes next,
-  // 2 once the input row is returned, and 3 while the rows after it are made.
-  private var stage = 0
+  // The stage of the rows of the current input row, one of the stages of the companion object.
+  private var stage = LEADING_ROWS
   private var timeIsNull = false
   // A long gap adds rows for a long time from one input row, so the iterator checks for a task
   // kill every KILL_CHECK_INTERVAL added rows, across input rows, as BIN BY does.
@@ -615,7 +624,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   def start(timeIsNull: Boolean, inputTime: Long, inputNeighbors: InternalRow): this.type = {
     this.timeIsNull = timeIsNull
     bins.setEmpty()
-    stage = 1
+    stage = INPUT_ROW_NEXT
     if (timeIsNull) {
       row.setNullAt(TIME_FIELD)
       if (outputBinStart) row.setNullAt(binStartIndex)
@@ -625,7 +634,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
       // The bin of every time is computed, so a time whose bin does not fit in a long raises as
       // TIME_BUCKET does, also when no bin start is output.
       val binStart = bins.binOf(time)._2
-      if (outputBinStart) row.update(binStartIndex, timeValue(bins.checked(binStart)))
+      if (outputBinStart) row.update(binStartIndex, timeValue(bins.checkBinStartYear(binStart)))
       neighborsRow = inputNeighbors
       // The added rows are checked before any of them is written, so a row that would add too
       // many rows fails at once.
@@ -635,11 +644,11 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
         neighborsRow.getLong(NEXT_TIME_FIELD)
       }
       val first = neighborsRow.getBoolean(FIRST_FIELD)
-      bins.checkAddedRows(time, first, next, neighborsRow.isNullAt(NEXT_TIME_FIELD))
+      bins.checkAddedRows(time, first, next, neighborsRow.isNullAt(NEXT_TIME_FIELD), errorContext)
       if (first) {
-        bins.setRun(0)
+        bins.setRun(GapFillBins.LEADING_RUN)
         setAddedValues(afterInput = false)
-        stage = 0
+        stage = LEADING_ROWS
       }
     }
     if (outputIsGenerated) row.setBoolean(isGeneratedIndex, false)
@@ -647,34 +656,35 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   }
 
   override def hasNext: Boolean = {
-    if (stage == 0 && !bins.hasNext) {
-      stage = 1
+    if (stage == LEADING_ROWS && !bins.hasNext) {
+      stage = INPUT_ROW_NEXT
     }
-    if (stage == 2) {
-      stage = 3
+    if (stage == INPUT_ROW_DONE) {
+      stage = AFTER_ROWS
       if (!timeIsNull) {
-        bins.setRun(1)
+        bins.setRun(GapFillBins.AFTER_RUN)
         setAddedValues(afterInput = true)
       }
     }
-    stage == 1 || bins.hasNext
+    stage == INPUT_ROW_NEXT || bins.hasNext
   }
 
   override def next(): InternalRow = {
     if (!hasNext) {
       throw new NoSuchElementException("No GAP FILL row is left")
     }
-    if (stage == 1) {
-      stage = 2
+    if (stage == INPUT_ROW_NEXT) {
+      stage = INPUT_ROW_DONE
       row
     } else {
       addedSinceKillCheck += 1
-      if (addedSinceKillCheck == GapFillRowsIterator.KILL_CHECK_INTERVAL) {
+      if (addedSinceKillCheck == KILL_CHECK_INTERVAL) {
         addedSinceKillCheck = 0
         val context = TaskContext.get()
         if (context != null) context.killTaskIfInterrupted()
       }
-      val bin = timeValue(bins.checked(bins.next()))
+      // checkAddedRows checked that every bin start of the run is between the years 1 and 9999.
+      val bin = timeValue(bins.next())
       added.update(TIME_FIELD, bin)
       if (outputBinStart) added.update(binStartIndex, bin)
       added
@@ -683,8 +693,10 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
 
   private def timeValue(time: Long): Any = if (timeIsDate) time.toInt else time
 
-  // The values that are the same in every added row on one side of the input row. A row before
-  // the input row has no FFILL value.
+  /**
+   * Sets the values that are the same in every added row on one side of the input row. A row
+   * before the input row has no FFILL value.
+   */
   private def setAddedValues(afterInput: Boolean): Unit = {
     var i = 0
     while (i < numValues) {
@@ -694,7 +706,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
         case GapFillMethod.ForwardFill | GapFillMethod.Null => added.setNullAt(valueField(i))
         case _: GapFillMethod.Constant => added.update(valueField(i), constants(i))
         case GapFillMethod.BackwardFill | GapFillMethod.Linear =>
-          // The planner rejects BFILL and LINEAR, because they cannot execute yet.
+          // TODO(SPARK-62458): add the rows of BFILL and LINEAR, which the planner rejects.
           throw SparkException.internalError(s"GAP FILL cannot add the rows of ${methods(i)}.")
       }
       i += 1
@@ -704,8 +716,22 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
 }
 
 object GapFillRowsIterator {
+  // The stages of the rows of one input row, in the order in which they come.
+
+  /** The rows added before the input row are being made. */
+  private val LEADING_ROWS = 0
+
+  /** The input row comes next. */
+  private val INPUT_ROW_NEXT = 1
+
+  /** The input row is returned, and the rows added after it are not set yet. */
+  private val INPUT_ROW_DONE = 2
+
+  /** The rows added after the input row are being made. */
+  private val AFTER_ROWS = 3
+
   /** The number of added rows between two checks for a task kill. */
-  val KILL_CHECK_INTERVAL: Int = 1024
+  private val KILL_CHECK_INTERVAL = 1024
 }
 
 /**

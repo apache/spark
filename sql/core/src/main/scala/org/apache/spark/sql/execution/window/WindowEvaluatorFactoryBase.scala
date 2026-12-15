@@ -199,7 +199,7 @@ trait WindowEvaluatorFactoryBase {
         // by row. Therefore, we put these functions in different window frames.
         case f: OffsetWindowFunction if f.ignoreNulls =>
           (tpe, fr.frameType, fr.lower, fr.upper, f.children.map(_.canonicalized))
-        // Each GAP FILL call has its own frame.
+        // GAP FILL calls that are not equal get their own frames, and equal calls share one.
         case f: GapFillNeighbors => (tpe, fr.frameType, fr.lower, fr.upper, Seq(f.canonicalized))
         case _ => (tpe, fr.frameType, fr.lower, fr.upper, Nil)
       }
@@ -323,7 +323,8 @@ trait WindowEvaluatorFactoryBase {
                 (expressions, schema) =>
                   MutableProjection.create(expressions, schema))
 
-          // One pass over each partition for the GAP FILL window function.
+          // One frame for the equal GAP FILL calls of the window, which makes one pass over each
+          // partition.
           case ("GAP_FILL", _, _, _, _) =>
             target: InternalRow =>
               new GapFillNeighborsWindowFunctionFrame(
