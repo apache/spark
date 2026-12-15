@@ -1622,6 +1622,32 @@ class AdaptiveQueryExecSuite
     }
   }
 
+  test("Exchange reuse across table cache query stages") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("cached") {
+        sql("CACHE TABLE cached AS SELECT id % 3 AS k, id % 2 AS v FROM range(0, 6, 1, 2)")
+        val (_, plan) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k")
+        assert(findReusedExchange(plan).size == 1, plan)
+        assert(collect(plan) { case s: TableCacheQueryStageExec => s }.size == 1)
+
+        // Scans of different columns of the same type must not share a shuffle.
+        val (_, differentScans) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, r.v FROM cached l JOIN cached r ON l.k = r.v")
+        assert(findReusedExchange(differentScans).isEmpty, differentScans)
+
+        // Scans of the same columns with different predicates must not share a shuffle.
+        val (_, differentFilters) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, l.v, r.k, r.v FROM cached l JOIN cached r ON l.k = r.k " +
+            "WHERE l.v = 0 AND r.v = 1")
+        assert(findReusedExchange(differentFilters).isEmpty, differentFilters)
+      }
+    }
+  }
+
   test("Exchange reuse with subqueries") {
     withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
