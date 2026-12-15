@@ -617,7 +617,8 @@ private[spark] object Config extends Logging {
 
   val KUBERNETES_ALLOCATION_BATCH_DELAY =
     ConfigBuilder("spark.kubernetes.allocation.batch.delay")
-      .doc("Time to wait between each round of executor allocation.")
+      .doc("Time to wait between each round of executor allocation. Must be greater than 100ms; " +
+        "a value without a time unit is read as milliseconds.")
       .version("2.3.0")
       .timeConf(TimeUnit.MILLISECONDS)
       .checkValue(value => value > 100, "Allocation batch delay must be greater than 0.1s.")

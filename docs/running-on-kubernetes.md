@@ -1047,9 +1047,9 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.allocation.batch.delay</code></td>
   <td><code>1s</code></td>
   <td>
-    Time to wait between each round of executor pod allocation. Specifying values less than 1 second may lead to
-    excessive CPU usage on the spark driver. The value must be greater than <code>100ms</code>; a value without a
-    time unit is read as milliseconds.
+    Time to wait between each round of executor pod allocation. Must be greater than <code>100ms</code>. Use a time
+    unit such as <code>ms</code>, <code>s</code> or <code>m</code>; a value without a unit is read as milliseconds.
+    Specifying values less than 1 second may lead to excessive CPU usage on the spark driver.
   </td>
   <td>2.3.0</td>
 </tr>
