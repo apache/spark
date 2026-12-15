@@ -4515,25 +4515,58 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62615: a projection drops a covering position that is not a function of the keys") {
+    // The first join lays `plainXY` out on `[bucket(4, x + y), bucket(4, b)]`. The window clusters
+    // on `x` and `b`: `bucket(4, x + y)` covers `x` but reads `y`, so it is dropped, while
+    // `bucket(4, b)` is a function of both keys and groups the window instead of shuffling.
+    createTable("bucketPair", Array(Column.create("id1", LongType),
+      Column.create("id2", LongType)), Array(bucket(4, "id1"), bucket(4, "id2")))
+    sql("INSERT INTO testcat.ns.bucketPair VALUES (1, 1), (2, 1), (2, 2), (3, 2)")
+    createTable("plainXY", Array(Column.create("x", LongType), Column.create("y", LongType),
+      Column.create("b", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plainXY VALUES (0, 1, 1), (0, 2, 1), (1, 1, 2), (1, 2, 2)")
+    val expected = Seq(Row(0L, 1L, 1L, 2L), Row(0L, 2L, 1L, 2L),
+      Row(1L, 1L, 2L, 2L), Row(1L, 2L, 2L, 2L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val df = sql(
+        """SELECT p.x, p.y, p.b, count(*) OVER (PARTITION BY p.x, p.b) AS cnt
+          |FROM testcat.ns.bucketPair k
+          |JOIN testcat.ns.plainXY p ON k.id1 = p.x + p.y AND k.id2 = p.b""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+        s"the window must group onto b instead of shuffling:\n" +
+          s"${df.queryExecution.executedPlan}")
+      assert(collectAllGroupPartitions(df.queryExecution.executedPlan).exists(
+        _.joinKeyPositions.contains(Seq(1))),
+        "the window must group the join output onto position 1, dropping position 0")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
   test("SPARK-62615: a projection keeps a single-reference key expression") {
     // The first join lays `plainBE` out on `[b + 1, e]`. The second join keys on `b + 1` against
     // `z`: the position that is the key itself is kept and the other one is dropped, so the join
-    // groups onto `b + 1` under the subset flag. With the flag off it shuffles.
+    // groups onto `b + 1` under the subset flag. Two partitions share `b + 1 = 1`, so the
+    // projection merges them. With the flag off it shuffles.
     createTable("identPair", Array(Column.create("id", LongType),
       Column.create("d", LongType)), Array(identity("id"), identity("d")))
-    sql("INSERT INTO testcat.ns.identPair VALUES (1, 10), (2, 20)")
+    sql("INSERT INTO testcat.ns.identPair VALUES (1, 10), (1, 20), (2, 20)")
     createTable("plainBE", Array(Column.create("b", LongType),
       Column.create("e", LongType)), Array.empty)
-    sql("INSERT INTO testcat.ns.plainBE VALUES (0, 10), (1, 20)")
+    sql("INSERT INTO testcat.ns.plainBE VALUES (0, 10), (0, 20), (1, 20)")
     createTable("identZ", Array(Column.create("z", LongType)), Array(identity("z")))
     sql("INSERT INTO testcat.ns.identZ VALUES (1), (2)")
-    val expected = Seq(Row(1L, 0L, 10L, 1L), Row(2L, 1L, 20L, 2L))
+    val expected = Seq(Row(1L, 0L, 10L, 1L), Row(1L, 0L, 20L, 1L), Row(2L, 1L, 20L, 2L))
     Seq(true, false).foreach { adaptive =>
       Seq(true, false).foreach { subset =>
         withSQLConf(
             SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
             SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
             SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> subset.toString,
+            // SPARK-62614 does not count a partition expression that is itself the key yet.
+            // Remove this override when that ticket lands.
             SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
           val df = sql(
             """SELECT i.id, p.b, p.e, z.z FROM testcat.ns.identPair i
@@ -4569,6 +4602,8 @@ class KeyGroupedPartitioningSuite
             SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
             SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
             SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> subset.toString,
+            // SPARK-62614 does not count a partition expression that is itself the key yet.
+            // Remove this override when that ticket lands.
             SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
           val df = sql(
             """SELECT k.id1, k.id2, p.x, p.y, p.b, q.id FROM testcat.ns.identPair2 k
@@ -4579,6 +4614,39 @@ class KeyGroupedPartitioningSuite
           assert(shuffles === (if (subset) 1 else 2),
             s"subset=$subset must leave ${if (subset) 1 else 2} shuffles:\n" +
               s"${df.queryExecution.executedPlan}")
+          assert(satisfiesRequirements(df.queryExecution.executedPlan))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62615: a projection keeps a position over several cluster keys") {
+    // The join lays `plainXY` out on `[x + y, b]`. The window partitions by `x` and `y`, so
+    // `x + y` is a function of both cluster keys and is kept, while `b` is dropped. The rows of
+    // `(1, 1)` come from two partitions, `(2, 1)` and `(2, 2)`, which the projection merges.
+    createTable("identPair2", Array(Column.create("id1", LongType),
+      Column.create("id2", LongType)), Array(identity("id1"), identity("id2")))
+    sql("INSERT INTO testcat.ns.identPair2 VALUES (1, 1), (2, 1), (2, 2), (3, 2)")
+    createTable("plainXY", Array(Column.create("x", LongType), Column.create("y", LongType),
+      Column.create("b", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plainXY VALUES " +
+      "(0, 1, 1), (0, 2, 1), (1, 1, 1), (1, 1, 2), (2, 0, 2), (2, 1, 2)")
+    val expected = Seq(Row(0L, 1L, 1), Row(0L, 2L, 1), Row(1L, 1L, 1), Row(1L, 1L, 2),
+      Row(2L, 0L, 1), Row(2L, 1L, 1))
+    Seq(true, false).foreach { adaptive =>
+      Seq(true, false).foreach { subset =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> subset.toString,
+            SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+          val df = sql(
+            """SELECT p.x, p.y, row_number() OVER (PARTITION BY p.x, p.y ORDER BY k.id2)
+              |FROM testcat.ns.identPair2 k
+              |JOIN testcat.ns.plainXY p ON k.id1 = p.x + p.y AND k.id2 = p.b""".stripMargin)
+          checkAnswer(df, expected)
+          assert(collectAllShuffles(df.queryExecution.executedPlan).size ===
+            (if (subset) 1 else 2))
           assert(satisfiesRequirements(df.queryExecution.executedPlan))
         }
       }

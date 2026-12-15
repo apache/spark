@@ -132,8 +132,9 @@ case class ClusteredDistribution(
    *
    * This is the whole test for the five `satisfies0` implementations that ask it, so those read it
    * rather than branching on the flag. It is not the whole of what the flag governs:
-   * `KeyedPartitioning` reads it in `keysSatisfy` and again in `projectablePositions`, where the
-   * other branch is about projecting keys down to the cluster keys rather than about naming them.
+   * `KeyedPartitioning` reads it in `keysSatisfy` and again in `subsetProjectablePositions`,
+   * where the other branch is about projecting keys down to the cluster keys rather than about
+   * naming them.
    * Do not fold those into this.
    */
   def matchesClusterKeys(expressions: Seq[Expression]): Boolean =
@@ -940,7 +941,7 @@ case class KeyedPartitioning(
    *
    * Not a constructor field, so it stays out of the product and leaves equality, `hashCode` and
    * canonicalization alone. The map is built on first use, and on the default configuration nothing
-   * asks a narrowing question at all, since `projectablePositions` requires
+   * asks a narrowing question at all, since `subsetProjectablePositions` requires
    * `spark.sql.sources.v2.bucketing.allowJoinKeysSubsetOfPartitionKeys`.
    *
    * [[TransientBestEffortLazyVal]] because a Scala 2 `lazy val` locks the instance to initialize
@@ -1057,7 +1058,8 @@ case class KeyedPartitioning(
    *    `years(ts)` rather than `ts`;
    *  - the argument of its transform is a cluster key, as a `bucket(4, b + c)` covers `b + c`.
    *
-   * `EnsureRequirements.resolveKeyedPartitioning` and `keysSatisfy` both read this, so the
+   * `EnsureRequirements.resolveKeyedPartitioning`, `reportedSpecOf` and `keysSatisfy` read
+   * `projectablePositions`, which filters these through `isFunctionOfClusterKeys`, so the
    * predicate deciding whether a projection is needed and the one choosing the positions to
    * project onto cannot drift apart.
    *
@@ -1130,8 +1132,8 @@ case class KeyedPartitioning(
    * clustering naming `b` alone carries a cluster key, yet two rows sharing `b` land in different
    * buckets when their `c` differs, so it is not a function of the cluster keys.
    *
-   * `projectablePositions` keeps a position only when this holds for its expression, so keeping a
-   * position cannot split the rows that share a cluster key; dropping a position cannot either.
+   * `projectablePositions` keeps a position only when this holds for its expression, so keeping
+   * a position cannot split the rows that share a cluster key; dropping a position cannot either.
    */
   private def isFunctionOfClusterKeys(
       e: Expression,
@@ -1141,9 +1143,24 @@ case class KeyedPartitioning(
       transformArgument(e, required).isDefined
 
   /**
-   * The positions a subset projection may keep, or `None` when the subset permission does not
-   * apply, a kept position is not a function of the cluster keys, or no position covers a
-   * cluster key.
+   * The positions of `positionsCoveringClusterKeys` whose expression is a function of the cluster
+   * keys alone. A covering position can still read a non-key column, e.g. `bucket(4, x + y)` under
+   * a clustering on `x` and `b`: keeping it would split rows sharing `x` and `b`, so a projection
+   * drops it. The result can be empty.
+   *
+   * Shared by `subsetProjectablePositions`, `EnsureRequirements.resolveKeyedPartitioning` and
+   * `reportedSpecOf`, so the planner, its `GroupPartitionsExec` and a reported spec project onto
+   * the same positions.
+   */
+  private[sql] def projectablePositions(
+      required: ClusteredDistribution): BitSet = {
+    val positions = positionsCoveringClusterKeys(required)
+    positions.filter(i => isFunctionOfClusterKeys(expressions(i), required))
+  }
+
+  /**
+   * The positions a subset projection may keep under the current configuration, or `None` when
+   * the subset permission does not apply or `projectablePositions` is empty.
    *
    * Only `spark.sql.sources.v2.bucketing.allowJoinKeysSubsetOfPartitionKeys` permits it, and a
    * marked layout cannot survive it, since the projection coarsens the declared set the out-of-set
@@ -1155,16 +1172,11 @@ case class KeyedPartitioning(
    * Read by `keysSatisfy` and `keysCanSatisfy`, which is the point. They ask different things once
    * the projection is permitted, so the permission has to be one rule rather than two spellings.
    */
-  private def projectablePositions(required: ClusteredDistribution): Option[BitSet] = {
+  private def subsetProjectablePositions(required: ClusteredDistribution): Option[BitSet] = {
     if (!required.requireAllClusterKeys && !mayContainUnknownPartitionKeys &&
         SQLConf.get.v2BucketingAllowKeysSubsetOfPartitionKeys) {
-      val positions = positionsCoveringClusterKeys(required)
-      if (positions.nonEmpty &&
-          positions.forall(i => isFunctionOfClusterKeys(expressions(i), required))) {
-        Some(positions)
-      } else {
-        None
-      }
+      val positions = projectablePositions(required)
+      Option.when(positions.nonEmpty)(positions)
     } else {
       None
     }
@@ -1198,7 +1210,7 @@ case class KeyedPartitioning(
           c.areAllClusterKeysMatched(expressions)
         } else {
           expressions.forall(isFunctionOfClusterKeys(_, c)) ||
-            projectablePositions(c).exists(numPartitionsProjectedOn(_) == numPartitions)
+            subsetProjectablePositions(c).exists(numPartitionsProjectedOn(_) == numPartitions)
         }
 
       case o @ OrderedDistribution(_) if SQLConf.get.v2BucketingAllowSorting =>
@@ -1221,11 +1233,12 @@ case class KeyedPartitioning(
    * Either way of co-locating the cluster keys, with or without a projection.
    *
    * The projection is asked first because it is structural, while `keysSatisfy` may read the
-   * partition keys to decide whether a projection would merge anything. `projectablePositions`
-   * holds both the permission and the positions it may keep.
+   * partition keys to decide whether a projection would merge anything.
+   * `subsetProjectablePositions` holds both the permission and the positions it may keep.
    */
   private def keysCanSatisfy(required: Distribution): Boolean = required match {
-    case c: ClusteredDistribution => projectablePositions(c).isDefined || keysSatisfy(required)
+    case c: ClusteredDistribution =>
+      subsetProjectablePositions(c).isDefined || keysSatisfy(required)
     case _ => keysSatisfy(required)
   }
 
@@ -1817,15 +1830,17 @@ object PartitioningCollection {
    *
    * A projection here is a relabelling of the member's partitions, and this leans on the caller for
    * that: only `keysSatisfy`'s projecting half admits such a member, and it holds the projection to
-   * one that merges no partition. The projecting half excludes a marked member, so a marked one is
-   * admitted only with its keys covering the clustering structurally, and the position count below
-   * comes out full for it: it leaves here unprojected, which its claim needs, since it routes the
-   * rows of an undeclared key by a hash over these keys in this order and dropping one breaks it.
+   * one that merges no partition. A position whose expression is not a function of the cluster
+   * keys is left out (`projectablePositions`). The projecting half excludes a marked member, so a
+   * marked one is admitted only with its keys covering the clustering structurally, and the
+   * position count below comes out full for it: it leaves here unprojected, which its claim needs,
+   * since it routes the rows of an undeclared key by a hash over these keys in this order and
+   * dropping one breaks it.
    */
   private def reportedSpecOf(
       k: KeyedPartitioning,
       distribution: ClusteredDistribution): KeyedShuffleSpec = {
-    val positions = k.positionsCoveringClusterKeys(distribution).toSeq
+    val positions = k.projectablePositions(distribution).toSeq
     if (positions.size == k.expressions.length) {
       KeyedShuffleSpec(k, distribution)
     } else {

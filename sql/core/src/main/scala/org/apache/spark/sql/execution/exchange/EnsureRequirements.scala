@@ -1384,15 +1384,14 @@ case class EnsureRequirements(
     val admitted = keyedPartitionings.flatMap { k =>
       val satisfies = k.satisfies(distribution)
       if (satisfies || k.keysMaySatisfy(distribution)) {
-        // Every position survives when the distribution names no cluster keys, since then
-        // nothing needs projecting. Keeping a position is sound because a kept expression is a
-        // function of the cluster keys: a member admitted through the projection keeps only
-        // positions whose expression `isFunctionOfClusterKeys` accepts, and one admitted without
-        // a projection, through `satisfies` or `keysMaySatisfy`, has every partition expression a
-        // function of the keys. Coalescing on the projected keys then cannot put rows that share
-        // a cluster key on different partitions.
+        // Every position survives when the distribution names no cluster keys, since then nothing
+        // needs projecting. For a clustering, only `projectablePositions` survive: a covering
+        // position that also reads a non-key column, e.g. `bucket(4, x + y)` under a clustering on
+        // `x` and `b`, is dropped. A member admitted without a projection has every expression a
+        // function of the keys, so all its covering positions survive. Coalescing on the projected
+        // keys then cannot put rows sharing a cluster key on different partitions.
         val positions = distribution match {
-          case c: ClusteredDistribution => k.positionsCoveringClusterKeys(c)
+          case c: ClusteredDistribution => k.projectablePositions(c)
           case _ => k.expressions.indices.to(BitSet)
         }
         // A member covering no position is skipped rather than projected onto nothing, which would
