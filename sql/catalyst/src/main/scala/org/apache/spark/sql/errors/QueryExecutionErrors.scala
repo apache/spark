@@ -3977,12 +3977,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       summary = "")
   }
 
-  def gapFillOverflowError(): SparkArithmeticException = {
+  def gapFillOverflowError(context: QueryContext): SparkArithmeticException = {
     new SparkArithmeticException(
       errorClass = "DATETIME_OVERFLOW",
       messageParameters = Map("operation" -> "compute GAP FILL bin starts"),
-      context = Array.empty,
-      summary = "")
+      context = getQueryContext(context),
+      summary = getSummary(context))
   }
 
   def gapFillTooManyRowsError(numRows: Long, context: QueryContext): SparkRuntimeException = {

@@ -394,7 +394,14 @@ org.apache.spark.SparkArithmeticException
   "sqlState" : "22008",
   "messageParameters" : {
     "operation" : "compute GAP FILL bin starts"
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 132,
+    "stopIndex" : 183,
+    "fragment" : "GAP FILL (\n  ORDER BY ts\n  BIN WIDTH INTERVAL 1 DAY)"
+  } ]
 }
 
 

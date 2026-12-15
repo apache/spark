@@ -960,12 +960,13 @@ final class GapFillNeighborsWindowFunctionFrame(
   extends WindowFunctionFrame {
 
   private[this] val function = functions.head
-  private[this] val bins = GapFillBins(function.binWidth, function.alignTo, function.rangeStart,
-    function.rangeEnd, function.maxGap, function.timeZoneId)
+  private[this] val timeType = function.timeColumn.dataType
+  private[this] val bins = GapFillBins(timeType, function.binWidth, function.alignTo,
+    function.rangeStart, function.rangeEnd, function.maxGap, function.timeZoneId,
+    function.getContextOrNull())
   private[this] val numColumns = function.valueColumns.length
   private[this] val types = function.valueColumns.map(_.dataType).toArray
-  private[this] val timeType = function.timeColumn.dataType
-  private[this] val timeIsDate = timeType == DateType
+  private[this] val timeIsDate = bins.isDate
   private[this] val result = new GenericInternalRow(function.dataType.length)
   // The first field of each value column in the result struct.
   private[this] val resultFields = GapFillNeighbors.firstValueFields(function.fillMethods)

@@ -373,10 +373,10 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
  * The interpreted path and the generated code use the same [[GapFillRowsIterator]]. The generated
  * code only evaluates the children on the input row and hands their values to the iterator.
  *
- * It raises GAP_FILL_TOO_MANY_ROWS, with the GAP FILL clause as its query context, when one input
- * row would add more than [[GapFillBins.MAX_ADDED_ROWS]] rows, before any added row is made. It
- * raises DATETIME_OVERFLOW when a bin start does not fit in a long or a bin start that it outputs
- * is not between the years 1 and 9999.
+ * It raises two errors, both with the GAP FILL clause as their query context. It raises
+ * GAP_FILL_TOO_MANY_ROWS when one input row would add more than [[GapFillBins.MAX_ADDED_ROWS]]
+ * rows, before any added row is made. It raises DATETIME_OVERFLOW when a bin start does not fit
+ * in a long or a bin start that it outputs is not between the years 1 and 9999.
  */
 case class GapFillRows(
     neighbors: Expression,
@@ -569,8 +569,8 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   import generator._
   import GapFillRowsIterator._
 
-  private val bins = GapFillBins(binWidth, alignTo, rangeStart, rangeEnd, maxGap, timeZoneId)
-  private val errorContext = generator.getContextOrNull()
+  private val bins = GapFillBins(timeColumn.dataType, binWidth, alignTo, rangeStart, rangeEnd,
+    maxGap, timeZoneId, generator.getContextOrNull())
   private val numValues = valueColumns.length
   private val methods = fillMethods.toArray
   private val values = valueColumns.toArray
@@ -583,7 +583,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   private val fields: Array[Int] = GapFillNeighbors.firstValueFields(fillMethods)
   private val fieldTypes = neighbors.dataType.asInstanceOf[StructType].fields.map(_.dataType)
   // A DATE time is a number of days.
-  private val timeIsDate = timeColumn.dataType == DateType
+  private val timeIsDate = bins.isDate
   private val binStartIndex = valueField(numValues)
   private val isGeneratedIndex = if (outputBinStart) binStartIndex + 1 else binStartIndex
   /** The input row. */
@@ -644,7 +644,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
         neighborsRow.getLong(NEXT_TIME_FIELD)
       }
       val first = neighborsRow.getBoolean(FIRST_FIELD)
-      bins.checkAddedRows(time, first, next, neighborsRow.isNullAt(NEXT_TIME_FIELD), errorContext)
+      bins.checkAddedRows(time, first, next, neighborsRow.isNullAt(NEXT_TIME_FIELD))
       if (first) {
         bins.setRun(GapFillBins.LEADING_RUN)
         setAddedValues(afterInput = false)

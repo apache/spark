@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.util.Locale
 
-import org.apache.spark.SparkException
+import org.apache.spark.{QueryContext, SparkException}
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, UnresolvedException}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
@@ -1252,11 +1252,16 @@ case class GapFillNeighbors(
     rangeStart: Option[Expression],
     rangeEnd: Option[Expression],
     maxGap: Option[Expression],
-    timeZoneId: Option[String]) extends WindowFunction with Unevaluable {
+    timeZoneId: Option[String]) extends WindowFunction with Unevaluable with SupportQueryContext {
 
   override def children: Seq[Expression] =
     (timeColumn +: valueColumns) ++
       (binWidth +: alignTo +: (rangeStart ++ rangeEnd ++ maxGap).toSeq)
+
+  // The analyzer makes this function with the origin of the GAP FILL clause. Its frame gives this
+  // context to its grid, as [[GapFillRows]] does, so every grid has the clause as the query context
+  // of its errors.
+  override def initQueryContext(): Option[QueryContext] = Some(origin.context)
 
   override def dataType: StructType = {
     val timeType = timeColumn.dataType

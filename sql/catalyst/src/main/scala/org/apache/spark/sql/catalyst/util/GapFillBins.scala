@@ -23,7 +23,7 @@ import org.apache.spark.{QueryContext, SparkException}
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.DateType
+import org.apache.spark.sql.types.{DataType, DateType, TimestampNTZType, TimestampType}
 import org.apache.spark.unsafe.array.ByteArrayMethods
 
 /**
@@ -35,21 +35,25 @@ import org.apache.spark.unsafe.array.ByteArrayMethods
  *
  * [[checkAddedRows]] checks the added rows of one row before any of them is written. Then
  * [[setRun]] picks the rows before or after that row, and [[hasNext]] and [[next]] go through
- * their bin starts in increasing order.
+ * their bin starts in increasing order. Every error that it raises has `context` as its query
+ * context.
  *
  * @param isDate whether the time column is a DATE.
  * @param binWidth the bin width in microseconds.
  * @param origin the ALIGN TO value.
  * @param range the start and the end of RANGE BETWEEN.
  * @param maxGap the MAX GAP in microseconds.
+ * @param zone the time zone of the grid.
+ * @param context the query context of its errors, which is the GAP FILL clause.
  */
 class GapFillBins(
-    isDate: Boolean,
+    val isDate: Boolean,
     binWidth: Long,
     origin: Long,
     range: Option[(Long, Long)],
     maxGap: Option[Long],
-    zone: ZoneId) {
+    zone: ZoneId,
+    context: QueryContext) {
   import GapFillBins._
 
   // The next bin start, its number, and the end of the added rows. No row is left when the next
@@ -81,7 +85,7 @@ class GapFillBins(
         DateTimeUtils.timeBucketFromTimestampDTInterval(binWidth, time, origin, zone)
       }
     } catch {
-      case _: ArithmeticException => throw QueryExecutionErrors.gapFillOverflowError()
+      case _: ArithmeticException => throw QueryExecutionErrors.gapFillOverflowError(context)
     }
   }
 
@@ -91,7 +95,7 @@ class GapFillBins(
    */
   def checkBinStartYear(binStart: Long): Long = {
     if (binStart < minBinStart || binStart > maxBinStart) {
-      throw QueryExecutionErrors.gapFillOverflowError()
+      throw QueryExecutionErrors.gapFillOverflowError(context)
     }
     binStart
   }
@@ -116,14 +120,9 @@ class GapFillBins(
    * and 9999. Each next bin start of a run is larger than the one before, and none comes after
    * the last one, so all of them are in these years and [[next]] does not check them again. Then
    * the bins of both runs, counted by their numbers, can be at most [[MAX_ADDED_ROWS]], or
-   * GAP_FILL_TOO_MANY_ROWS is raised with `context`. [[setRun]] then sets the rows of a run.
+   * GAP_FILL_TOO_MANY_ROWS is raised. [[setRun]] then sets the rows of a run.
    */
-  def checkAddedRows(
-      time: Long,
-      first: Boolean,
-      next: Long,
-      isLast: Boolean,
-      context: QueryContext): Unit = {
+  def checkAddedRows(time: Long, first: Boolean, next: Long, isLast: Boolean): Unit = {
     val (leadingFrom, leadingTo) = if (first) leadingRun(time) else NO_RUN
     val leading = findRun(LEADING_RUN, leadingFrom, leadingTo)
     val (afterFrom, afterTo) = afterRun(time, next, isLast)
@@ -269,14 +268,33 @@ class GapFillBins(
 }
 
 object GapFillBins {
-  /** Returns the grid of the clause values of a GAP FILL expression, which are constants. */
+  /**
+   * Returns the grid of the clause values of a GAP FILL expression, which are constants.
+   * `timeType` is the type of the time column. The analyzer sets `timeZoneId` to the session time
+   * zone for a TIMESTAMP time column and leaves it empty for the other types. `context` is the
+   * query context of the errors of the grid.
+   */
   def apply(
+      timeType: DataType,
       binWidth: Expression,
       alignTo: Expression,
       rangeStart: Option[Expression],
       rangeEnd: Option[Expression],
       maxGap: Option[Expression],
-      timeZoneId: Option[String]): GapFillBins = {
+      timeZoneId: Option[String],
+      context: QueryContext): GapFillBins = {
+    // A TIMESTAMP_NTZ time has no time zone, so its grid is in UTC, which is exact time. A DATE
+    // grid is whole days, which no time zone changes.
+    val zone = (timeType, timeZoneId) match {
+      case (TimestampType, Some(sessionZone)) => DateTimeUtils.getZoneId(sessionZone)
+      case (TimestampType, None) => throw SparkException.internalError(
+        "A GAP FILL time of type TIMESTAMP needs the session time zone.")
+      case (TimestampNTZType | DateType, None) => ZoneOffset.UTC
+      case (TimestampNTZType | DateType, Some(zoneId)) => throw SparkException.internalError(
+        s"A GAP FILL time of type ${timeType.sql} has no time zone, but got $zoneId.")
+      case (other, _) =>
+        throw SparkException.internalError(s"GAP FILL has no time of type ${other.sql}.")
+    }
     // A DATE value is a number of days.
     def value(expression: Expression): Long = expression.eval() match {
       case days: Int => days.toLong
@@ -285,12 +303,13 @@ object GapFillBins {
         s"A GAP FILL clause value must be a number of days or microseconds, but got $other.")
     }
     new GapFillBins(
-      alignTo.dataType == DateType,
+      timeType == DateType,
       value(binWidth),
       value(alignTo),
       for (start <- rangeStart; end <- rangeEnd) yield (value(start), value(end)),
       maxGap.map(value),
-      timeZoneId.map(DateTimeUtils.getZoneId).getOrElse(ZoneOffset.UTC))
+      zone,
+      context)
   }
 
   // The bin starts that GAP FILL can output, as UTC instants for TIMESTAMP.
