@@ -2628,18 +2628,29 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
             case "UDF" => "SELECT parse_merge_key(code) AS pk, owner FROM raw"
             case "filter" => "SELECT 2L AS pk, owner FROM raw WHERE CAST(code AS BIGINT) > 0"
           }
+          val merge =
+            s"""MERGE INTO $tableNameAsString t
+               |USING ($source) s ON t.pk = s.pk
+               |WHEN NOT MATCHED
+               | AND IF(s.owner IS NULL, 1 DIV 0 = 1, s.owner = lower(current_user())) THEN
+               | INSERT (pk, salary, dep) VALUES (s.pk, 0L, 'hr')
+               |""".stripMargin
           val Seq(qe) = withQueryExecutionsCaptured(spark) {
-            sql(
-              s"""MERGE INTO $tableNameAsString t
-                 |USING ($source) s ON t.pk = s.pk
-                 |WHEN NOT MATCHED
-                 | AND IF(s.owner IS NULL, 1 DIV 0 = 1, s.owner = lower(current_user())) THEN
-                 | INSERT (pk, salary, dep) VALUES (s.pk, 0L, 'hr')
-                 |""".stripMargin)
+            if (kind == "filter") {
+              // Spark 4.4 evaluates the source filter's cast before the owner condition.
+              val error = intercept[SparkNumberFormatException] { sql(merge) }
+              assert(error.getCondition == "CAST_INVALID_INPUT")
+            } else {
+              sql(merge)
+            }
           }
           assert(qe.analyzed.collect { case m: MergeRows => m }.isEmpty)
-          checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
-            Seq(Row(1L, 100L, "hr"), Row(2L, 0L, "hr")))
+          val Seq(join) = qe.analyzed.collect { case j: Join if j.joinType == LeftAnti => j }
+          assert(join.left.isInstanceOf[Filter])
+          val expected = if (kind == "filter") Seq(Row(1L, 100L, "hr")) else {
+            Seq(Row(1L, 100L, "hr"), Row(2L, 0L, "hr"))
+          }
+          checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
         }
       }
     }
