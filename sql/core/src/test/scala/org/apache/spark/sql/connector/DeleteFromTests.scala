@@ -18,6 +18,7 @@
 package org.apache.spark.sql.connector
 
 import org.apache.spark.sql._
+import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.internal.SQLConf.{LEGACY_CHAR_VARCHAR_AS_STRING, V2_SESSION_CATALOG_IMPLEMENTATION}
 import org.apache.spark.sql.sources.SimpleScanSource
 
@@ -128,6 +129,26 @@ trait DeleteFromTests extends DatasourceV2SQLBase {
     }
   }
 
+  test("SPARK-62851: DeleteFrom with v2 filtering: fail if condition has a Python UDF") {
+    assume(shouldTestPythonUDFs)
+    val t = s"${catalogAndNamespace}tbl"
+    withTable(t) {
+      withUserDefinedFunction("pyudf" -> true) {
+        registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+        sql(s"CREATE TABLE $t (id bigint, data string, p int) USING foo PARTITIONED BY (id, p)")
+        sql(s"INSERT INTO $t VALUES (2L, 'a', 2), (2L, 'b', 3), (3L, 'c', 3)")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"DELETE FROM $t WHERE pyudf(id) = 2")
+          },
+          condition = "_LEGACY_ERROR_TEMP_1109",
+          parameters = Map("f" -> ".*pyudf.*"),
+          matchPVals = true)
+        assert(spark.table(t).count() === 3)
+      }
+    }
+  }
+
   test("DeleteFrom: DELETE is only supported with v2 tables") {
     // use the default v2 session catalog.
     spark.conf.set(V2_SESSION_CATALOG_IMPLEMENTATION, "builtin")
@@ -145,6 +166,28 @@ trait DeleteFromTests extends DatasourceV2SQLBase {
         sqlState = "0A000",
         parameters = Map("tableName" -> "`spark_catalog`.`default`.`tbl`",
           "operation" -> "DELETE"))
+    }
+  }
+
+  test("SPARK-62851: DeleteFrom: DELETE with a Python UDF is only supported with v2 tables") {
+    assume(shouldTestPythonUDFs)
+    // use the default v2 session catalog.
+    spark.conf.set(V2_SESSION_CATALOG_IMPLEMENTATION, "builtin")
+    val v1Table = "tbl"
+    withTable(v1Table) {
+      withUserDefinedFunction("pyudf" -> true) {
+        registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+        sql(s"CREATE TABLE $v1Table" +
+          s" USING ${classOf[SimpleScanSource].getName} OPTIONS (from=0,to=1)")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"DELETE FROM $v1Table WHERE pyudf(i) = 2")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          sqlState = "0A000",
+          parameters = Map("tableName" -> "`spark_catalog`.`default`.`tbl`",
+            "operation" -> "DELETE"))
+      }
     }
   }
 

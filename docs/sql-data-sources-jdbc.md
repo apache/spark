@@ -1,7 +1,6 @@
 ---
 layout: global
 title: JDBC To Other Databases
-displayTitle: JDBC To Other Databases
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -402,7 +401,7 @@ logging into the data sources.
     <td><code>hint</code></td>
     <td>(none)</td>
     <td>
-      This option is used to specify the hint for reading. The supported hint format is a variant of C-style comments: it needs to start with `/*+ ` and end with ` */`. Currently, this option is only supported in MySQLDialect, OracleDialect and DatabricksDialect.
+      This option is used to specify the hint for reading. The supported hint format is a variant of C-style comments: it needs to start with <code>/*+ </code> and end with <code> */</code>. Currently, this option is only supported in MySQLDialect, OracleDialect and DatabricksDialect.
     </td>
     <td>read</td>
   </tr>

@@ -227,3 +227,24 @@ class ModuleDefinitionsTests(unittest.TestCase):
 
     def test_sql_changes_do_not_select_rust_sdk_tests(self):
         self.assertNotIn(modules.rust_sdk, determine_modules_to_test([modules.sql]))
+
+    def test_udf_worker_changes_select_core_catalyst_sql_and_root(self):
+        changed_modules = determine_modules_for_files(
+            ["udf/worker/grpc/src/main/scala/GrpcWorkerSession.scala"]
+        )
+        self.assertIn(modules.udf_worker, changed_modules)
+        self.assertIn(modules.udf_worker, modules.core.dependencies)
+        self.assertIn(modules.udf_worker, modules.catalyst.dependencies)
+        self.assertIn(modules.udf_worker, modules.sql.dependencies)
+        self.assertEqual(determine_modules_to_test(changed_modules), [modules.root])
+        all_modules_to_test = determine_modules_to_test(changed_modules, deduplicated=False)
+        self.assertIn(modules.udf_worker, all_modules_to_test)
+        self.assertIn(modules.core, all_modules_to_test)
+        self.assertIn(modules.catalyst, all_modules_to_test)
+        self.assertIn(modules.sql, all_modules_to_test)
+
+    def test_udf_worker_runs_core_and_grpc_tests(self):
+        self.assertEqual(
+            set(modules.udf_worker.sbt_test_goals),
+            {"udf-worker-core/test", "udf-worker-grpc/test"},
+        )

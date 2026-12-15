@@ -17,16 +17,18 @@
 
 package org.apache.spark.sql.execution
 
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.{NoSuchViewException, ViewAlreadyExistsException}
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTableCatalog, Relation, RelationCatalog, TableCatalog, TableDependency, TableSummary, View}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, Constants, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.Metadata
+import org.apache.spark.sql.types.{Metadata, StringType}
 import org.apache.spark.tags.DataSourceV2Test
 
 /**
@@ -485,6 +487,73 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
     }
   }
 
+  test("v2 metric view source cannot reference a temporary function") {
+    withTestCatalogTables {
+      withUserDefinedFunction("norm" -> true) {
+        spark.udf.register("norm", (s: String) => s.toLowerCase(Locale.ROOT))
+        Seq(
+          MetricView("0.1", AssetSource(fullSourceTableName),
+            Some("norm(region) = 'region_1'"), metricViewColumns),
+          MetricView("0.1", AssetSource(fullSourceTableName),
+            Some(s"region IN (SELECT norm(region) FROM $fullSourceTableName)"),
+            metricViewColumns),
+          MetricView("0.1",
+            SQLSource(s"SELECT * FROM $fullSourceTableName WHERE norm(region) = 'region_1'"),
+            None, metricViewColumns)
+        ).foreach { metricView =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              createMetricView(fullMetricViewName, metricView)
+            },
+            condition = "INVALID_TEMP_OBJ_REFERENCE",
+            parameters = Map(
+              "obj" -> "VIEW",
+              "objName" -> s"`$testCatalogName`.`$testNamespace`.`$metricViewName`",
+              "tempObj" -> "FUNCTION",
+              "tempObjName" -> "`norm`"))
+        }
+      }
+    }
+  }
+
+  test("CREATE OR REPLACE VIEW compares full v2 names of metric views it reads") {
+    // `testcat.a.b.v` and `testcat.b.v` share their last namespace segment and name.
+    val deepName = s"$testCatalogName.a.b.v"
+    val shallowName = s"$testCatalogName.b.v"
+    withTestCatalogTables {
+      sql(s"CREATE NAMESPACE $testCatalogName.a")
+      sql(s"CREATE NAMESPACE $testCatalogName.a.b")
+      sql(s"CREATE NAMESPACE $testCatalogName.b")
+      try {
+        createMetricView(deepName,
+          MetricView("0.1", AssetSource(fullSourceTableName), None, metricViewColumns))
+        sql(s"CREATE VIEW $shallowName AS SELECT 1 AS count_sum")
+
+        // A different view with a similar name is not a cycle.
+        sql(s"CREATE OR REPLACE VIEW $shallowName AS " +
+          s"SELECT measure(count_sum) AS count_sum FROM $deepName")
+        checkAnswer(sql(s"SELECT * FROM $shallowName"), Row(3))
+
+        // A view reading itself through `measure()` is.
+        val deepIdent = s"`$testCatalogName`.`a`.`b`.`v`"
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"CREATE OR REPLACE VIEW $deepName AS " +
+              s"SELECT measure(count_sum) AS count_sum FROM $deepName")
+          },
+          condition = "RECURSIVE_VIEW",
+          parameters = Map(
+            "viewIdent" -> deepIdent,
+            "newPath" -> s"$deepIdent -> $deepIdent"))
+      } finally {
+        scala.util.Try(sql(s"DROP VIEW IF EXISTS $shallowName"))
+        scala.util.Try(sql(s"DROP VIEW IF EXISTS $deepName"))
+        sql(s"DROP NAMESPACE IF EXISTS $testCatalogName.b CASCADE")
+        sql(s"DROP NAMESPACE IF EXISTS $testCatalogName.a CASCADE")
+      }
+    }
+  }
+
   // ============================================================
   // Section 2: Dependency extraction
   // ============================================================
@@ -642,6 +711,27 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
   // ============================================================
 
 
+  test("v2 metric view resolves its source in the namespace it was created in") {
+    withTestCatalogTables {
+      try {
+        sql(s"USE $testCatalogName.$testNamespace")
+        createMetricView(fullMetricViewName,
+          MetricView("0.1", AssetSource(sourceTableName), where = None, select = metricViewColumns))
+        sql(s"CREATE TABLE $testCatalogName.other.$sourceTableName USING foo AS " +
+          "SELECT 'region_9' AS region, 1000 AS count, 1.0 AS price")
+        val expected = sql(s"SELECT sum(count) FROM $fullSourceTableName")
+        // Another namespace with the same table name, and another catalog.
+        Seq(s"$testCatalogName.other", "spark_catalog.default").foreach { namespace =>
+          sql(s"USE $namespace")
+          checkAnswer(sql(s"SELECT measure(count_sum) FROM $fullMetricViewName"), expected)
+        }
+      } finally {
+        sql("USE spark_catalog.default")
+        scala.util.Try(sql(s"DROP TABLE IF EXISTS $testCatalogName.other.$sourceTableName"))
+      }
+    }
+  }
+
   test("SELECT measure(...) from a v2 metric view returns aggregated rows") {
     withTestCatalogTables {
       val mv = MetricView(
@@ -662,6 +752,36 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
           "GROUP BY region ORDER BY region"),
         sql(s"SELECT region, sum(count) FROM $fullSourceTableName " +
           "GROUP BY region ORDER BY region"))
+    }
+  }
+
+  test("SPARK-62436: v2 metric view over a CHAR column reads with and without the legacy config") {
+    val src = "spark_catalog.default.mv_char_src"
+    withTestCatalogTables {
+      withSQLConf(
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_AS_VARCHAR.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> "false",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        withTable(src) {
+          sql(s"CREATE TABLE $src (region CHAR(10), count INT) USING parquet")
+          sql(s"INSERT INTO $src VALUES ('region_1', 1), ('region_2', 2)")
+          createMetricView(fullMetricViewName,
+            MetricView("0.1", AssetSource(src), where = None, select = metricViewColumns))
+          // The output of a metric view comes from its rewritten body, not from the stored
+          // schema that the View case re-types, so it is the same either way.
+          Seq("false", "true").foreach { legacy =>
+            withSQLConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> legacy) {
+              val df = sql(s"SELECT region, measure(count_sum) FROM $fullMetricViewName " +
+                "GROUP BY region ORDER BY region")
+              assert(df.schema(0).dataType === StringType, legacy)
+              checkAnswer(df, Seq(Row("region_1  ", 1L), Row("region_2  ", 2L)))
+            }
+          }
+        }
+      }
     }
   }
 

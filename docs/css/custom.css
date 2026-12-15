@@ -1,5 +1,7 @@
 :root {
-  --navbar-height: 80px;
+  --global-navbar-height: 54px;
+  --docs-navbar-height: 42px;
+  --navbar-height: calc(var(--global-navbar-height) + var(--docs-navbar-height));
 }
 
 body {
@@ -27,19 +29,17 @@ a:focus {
 
 .navbar {
   border-radius: 0;
-  z-index: 9999;
   transition: none !important;
-  height: var(--navbar-height);
 }
 
 /*
 Any element with an id attribute can be scrolled to via the URL hash fragment.
-But since the navbar is fixed at the top, elements will, by default, get hidden
-by the navbar. To prevent this, we make sure that there's a margin above these
+But since the navbars are fixed at the top, elements will, by default, get hidden
+behind them. To prevent this, we make sure that there's a margin above these
 links.
 */
 *[id] {
-  scroll-margin-top: var(--navbar-height);
+  scroll-margin-top: calc(var(--navbar-height) + 12px);
 }
 
 .navbar .nav-item:hover .dropdown-menu,
@@ -52,7 +52,243 @@ links.
   transform: none !important;
 }
 
-@media all and (min-width: 992px) {
+/* Global Spark website navbar (a) - keep in sync with apache/spark-website css/custom.css */
+.spark-global-bar {
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--global-navbar-height);
+  padding: 0 24px;
+  background: #1d6890;
+  z-index: 10010;
+}
+
+.spark-global-bar .navbar-brand {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.spark-global-bar .navbar-brand img {
+  display: block;
+  width: auto;
+  height: 44px;
+}
+
+.spark-global-bar .navbar-collapse {
+  justify-content: space-between;
+}
+
+.spark-global-bar .global-nav-primary {
+  margin-right: auto;
+}
+
+.spark-global-bar .global-nav-secondary {
+  margin-left: auto;
+}
+
+.spark-global-bar .navbar-nav {
+  font-style: normal;
+  font-weight: 500;
+  font-size: 14.5px;
+  line-height: 20px;
+}
+
+.spark-global-bar .navbar-nav a {
+  text-decoration: none !important;
+}
+
+.spark-global-bar .navbar-nav .nav-link,
+.spark-global-bar .navbar-nav .show > .nav-link {
+  color: rgba(255, 255, 255, 0.94);
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  position: relative;
+  white-space: nowrap;
+}
+
+.spark-global-bar .navbar-nav .nav-link:hover,
+.spark-global-bar .navbar-nav .nav-link:focus,
+.spark-global-bar .navbar-nav .nav-item:hover > .nav-link {
+  color: #ffffff;
+  background-color: rgba(0, 0, 0, 0.14);
+  border-color: transparent;
+  text-decoration: none;
+}
+
+.spark-global-bar .navbar-nav .nav-link.is-active {
+  color: #ffffff;
+  font-weight: 700;
+}
+
+/* Use ::before rather than ::after so we don't collide with Bootstrap's .dropdown-toggle::after caret. */
+.spark-global-bar .navbar-nav .nav-link.is-active::before {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 3px;
+  background: #f28e2b;
+  border-radius: 2px 2px 0 0;
+}
+
+.spark-global-bar .dropdown-menu {
+  font-size: 14px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  box-shadow: 0 8px 24px rgba(15, 35, 52, 0.16);
+}
+
+.spark-global-bar .dropdown-menu-end {
+  left: auto;
+  right: 0;
+}
+
+.spark-global-bar .dropdown-item:hover,
+.spark-global-bar .dropdown-item:focus {
+  background-color: #f1f5f9;
+  color: #1d6890;
+}
+
+/* Docs contextual sub-bar (b) */
+.spark-docs-bar {
+  top: var(--global-navbar-height);
+  left: 0;
+  right: 0;
+  height: var(--docs-navbar-height);
+  padding: 0 24px;
+  background: #ffffff;
+  border-bottom: 1px solid #d5e0e8;
+  box-shadow: 0 2px 5px rgba(15, 35, 52, 0.06);
+  z-index: 10000;
+}
+
+.spark-docs-bar .docs-bar-context {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 10px;
+  flex-shrink: 0;
+}
+
+.spark-docs-bar .docs-bar-title {
+  color: #1d6890;
+  font-weight: 700;
+  font-size: 14px;
+  letter-spacing: -0.01em;
+  text-decoration: none !important;
+  white-space: nowrap;
+}
+
+.spark-docs-bar .docs-bar-title:hover {
+  color: #155374;
+}
+
+.spark-docs-bar .docs-version-dropdown {
+  position: relative;
+}
+
+.spark-docs-bar .docs-version-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  background: #eaf2f7;
+  color: #155374 !important;
+  border: 1px solid #c9dce8;
+  text-decoration: none !important;
+  white-space: nowrap;
+}
+
+.spark-docs-bar .docs-version-pill:hover,
+.spark-docs-bar .docs-version-pill:focus {
+  background: #dceaf3;
+  color: #10425c !important;
+}
+
+.spark-docs-bar .docs-bar-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: #d8e2ea;
+  flex-shrink: 0;
+}
+
+.spark-docs-bar .navbar-collapse {
+  justify-content: space-between;
+}
+
+.spark-docs-bar .docs-nav-primary {
+  margin-right: auto;
+  font-style: normal;
+  font-weight: 500;
+  font-size: 13.5px;
+  line-height: 20px;
+}
+
+.spark-docs-bar .navbar-nav a {
+  text-decoration: none !important;
+}
+
+.spark-docs-bar .navbar-nav .nav-link,
+.spark-docs-bar .navbar-nav .show > .nav-link {
+  color: #334e63;
+  padding: 5px 10px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.spark-docs-bar .navbar-nav .nav-link:hover,
+.spark-docs-bar .navbar-nav .nav-link:focus,
+.spark-docs-bar .navbar-nav .nav-item:hover > .nav-link {
+  background: #eef4f8;
+  color: #134d6d;
+  text-decoration: none;
+}
+
+.spark-docs-bar .dropdown-menu {
+  font-size: 13.5px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  box-shadow: 0 8px 24px rgba(15, 35, 52, 0.16);
+}
+
+.spark-docs-bar .dropdown-item:hover,
+.spark-docs-bar .dropdown-item:focus {
+  background-color: #f1f5f9;
+  color: #1d6890;
+}
+
+.spark-docs-bar .docs-search {
+  display: flex;
+  align-items: center;
+  margin-left: 12px;
+  flex-shrink: 0;
+}
+
+/* Pre-initialization dimensions so the search box doesn't jump before DocSearch mounts. */
+.spark-docs-bar #docsearch-input {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 220px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 5px;
+  font-size: 13px;
+  font-family: "DM Sans", sans-serif;
+  background-color: #f6f9fb;
+  border: 1px solid #cedbe4;
+  color: #1f3344;
+  outline: none;
+}
+
+@media (hover: hover) and (min-width: 992px) {
   .navbar .nav-item .dropdown-menu {
     display: block;
     opacity: 0;
@@ -71,40 +307,90 @@ links.
     top: 180%;
   }
 
-  .navbar .nav-item:hover .dropdown-menu {
+  .navbar .nav-item:hover > .dropdown-menu,
+  .navbar .nav-item > .dropdown-menu.show {
     opacity: 1;
     visibility: visible;
     top: 100%;
-    font-size: calc(0.51rem + 0.55vw);
   }
 }
 
-.navbar-nav {
-  font-style: normal;
-  font-weight: 500;
-  font-size: calc(0.51rem + 0.55vw);
-  line-height: 20px;
+@media all and (min-width: 992px) and (max-width: 1199.98px) {
+  .spark-global-bar {
+    padding: 0 14px;
+  }
+
+  .spark-global-bar .navbar-brand {
+    margin-right: 10px;
+  }
+
+  .spark-global-bar .navbar-brand img {
+    height: 36px;
+  }
+
+  .spark-global-bar .navbar-nav {
+    font-size: 13px;
+  }
+
+  .spark-global-bar .navbar-nav .nav-link,
+  .spark-global-bar .navbar-nav .show > .nav-link {
+    padding: 6px 6px;
+  }
+
+  .spark-global-bar .navbar-nav .nav-link.is-active::before {
+    left: 6px;
+    right: 6px;
+  }
 }
 
-.navbar-nav a {
-  text-decoration: none !important;
-}
+@media all and (max-width: 991.98px) {
+  .spark-global-bar {
+    padding: 0 16px;
+  }
 
-.navbar-dark .navbar-nav .nav-link.active,
-.navbar-dark .navbar-nav .show>.nav-link,
-.navbar-dark .navbar-nav .nav-link {
-  color: #ffffff;
-  border: 1px solid transparent;
-}
+  .spark-global-bar .navbar-collapse {
+    position: absolute;
+    top: var(--global-navbar-height);
+    left: 0;
+    right: 0;
+    padding: 10px 16px 14px;
+    background: #1d6890;
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.2);
+    max-height: calc(100vh - var(--global-navbar-height));
+    max-height: calc(100dvh - var(--global-navbar-height));
+    overflow-y: auto;
+  }
 
-.navbar-dark .navbar-nav .nav-link:focus,
-.navbar-dark .navbar-nav .nav-link:active,
-.navbar-dark .navbar-nav .nav-link:focus,
-.navbar-dark .navbar-nav .nav-link:hover {
-  color: #ffffff;
-  background-color: #1b618e;
-  border: 1px solid transparent;
-  text-decoration: none;
+  .spark-docs-bar {
+    padding: 0 16px;
+  }
+
+  .spark-docs-bar .docs-bar-sep {
+    display: none;
+  }
+
+  .spark-docs-bar .navbar-collapse {
+    position: absolute;
+    top: var(--docs-navbar-height);
+    left: 0;
+    right: 0;
+    padding: 10px 16px 14px;
+    background: #ffffff;
+    border-bottom: 1px solid #d5e0e8;
+    box-shadow: 0 8px 20px rgba(15, 35, 52, 0.12);
+    max-height: calc(100vh - var(--navbar-height));
+    max-height: calc(100dvh - var(--navbar-height));
+    overflow-y: auto;
+  }
+
+  .spark-docs-bar .docs-search {
+    margin: 8px 0 0;
+  }
+
+  .spark-docs-bar #docsearch-input {
+    width: 100%;
+  }
 }
 
 section {
@@ -115,6 +401,12 @@ section {
   color: #fff;
   border: none;
   border-color: transparent;
+}
+
+.spark-docs-bar .navbar-toggler {
+  padding: 2px 6px;
+  border-color: #cbd7e0;
+  font-size: 0.9rem;
 }
 
 .hero-banner .container .row h1 {
@@ -206,7 +498,7 @@ section {
 }
 
 .spark-run-now .nav-link:focus,
-.nav-link:hover {
+.spark-run-now .nav-link:hover {
   color: #ffffff;
   border: 1px solid transparent;
 }
@@ -430,12 +722,6 @@ section {
     background: none;
   }
 
-  .navbar-dark .navbar-nav .nav-link.active,
-  .navbar-dark .navbar-nav .show>.nav-link,
-  .navbar-dark .navbar-nav .nav-link {
-    padding-left: 1rem;
-  }
-
   .hero-banner h1 {
     line-height: 65px;
   }
@@ -453,6 +739,10 @@ a:hover {
 }
 
 @media print {
+  body {
+    padding-top: 0 !important;
+  }
+
   * {
     color: #000 !important;
     text-shadow: none !important;
@@ -488,6 +778,10 @@ a:hover {
     orphans: 3;
     widows: 3;
     page-break-after: avoid;
+  }
+
+  .navbar {
+    display: none;
   }
 }
 
@@ -607,20 +901,8 @@ h3 {
 }
 
 @media screen and (max-width: 990px) {
-  .navbar-nav {
-    font-size: 16px;
-  }
-
   .features .details {
     margin-right: 0 !important;
-  }
-}
-
-@media screen and (min-width: 1441px) {
-
-  .navbar-nav,
-  .navbar .nav-item:hover .dropdown-menu {
-    font-size: 16px;
   }
 }
 
@@ -844,8 +1126,10 @@ blockquote {
   border-left-width: 0px;
   border-bottom-width: 0px;
   margin-top: 0px;
+  top: calc(var(--navbar-height) + 12px);
   width: 220px;
-  height: 80%;
+  height: calc(100vh - var(--navbar-height) - 24px);
+  height: calc(100dvh - var(--navbar-height) - 24px);
   float: left;
   position: fixed;
   overflow-y: scroll;
@@ -875,11 +1159,13 @@ label {
 
 label[for="nav-trigger"] {
   position: fixed;
+  top: var(--navbar-height);
   margin-left: 0px;
   padding-top: 100px;
   padding-left: 5px;
   width: 10px;
-  height: 80%;
+  height: calc(100vh - var(--navbar-height));
+  height: calc(100dvh - var(--navbar-height));
   cursor: pointer;
   background-size: contain;
   background-color: #e2e2e2;

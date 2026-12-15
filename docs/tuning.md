@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Tuning Spark
 title: Tuning
 description: Tuning and performance optimization guide for Spark SPARK_VERSION_SHORT
 license: |

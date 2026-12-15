@@ -511,6 +511,13 @@ class MyDummyPythonUDF extends UserDefinedPythonFunction(
   pythonEvalType = PythonEvalType.SQL_BATCHED_UDF,
   udfDeterministic = true)
 
+class MyDummyArrowOptimizedPythonUDF extends UserDefinedPythonFunction(
+  name = "dummyArrowOptimizedUDF",
+  func = new DummyUDF,
+  dataType = BooleanType,
+  pythonEvalType = PythonEvalType.SQL_ARROW_BATCHED_UDF,
+  udfDeterministic = true)
+
 class MyDummyNondeterministicPythonUDF extends UserDefinedPythonFunction(
   name = "dummyNondeterministicUDF",
   func = new DummyUDF,

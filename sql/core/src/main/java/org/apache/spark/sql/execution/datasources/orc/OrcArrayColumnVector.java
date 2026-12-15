@@ -46,6 +46,7 @@ public class OrcArrayColumnVector extends OrcColumnVector {
 
   @Override
   public ColumnarArray getArray(int rowId) {
+    if (isNullAt(rowId)) return null;
     int offsets = (int) ((ListColumnVector) baseData).offsets[rowId];
     int lengths = (int) ((ListColumnVector) baseData).lengths[rowId];
     return new ColumnarArray(data, offsets, lengths);

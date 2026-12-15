@@ -359,6 +359,183 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
+  def gapFillColumnsNotInInputError(clause: String, column: Attribute): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_COLUMNS_NOT_IN_INPUT",
+      messageParameters = Map(
+        "columnName" -> toSQLId(column.qualifier :+ column.name),
+        "clause" -> clause))
+  }
+
+  def gapFillRequiresTopLevelColumnError(column: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_REQUIRES_TOP_LEVEL_COLUMN",
+      messageParameters = Map("columnName" -> toSQLExpr(column)))
+  }
+
+  def gapFillTimeTypeMismatchError(columnName: String, columnType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_TIME_TYPE_MISMATCH",
+      messageParameters = Map(
+        "columnName" -> toSQLId(Seq(columnName)),
+        "columnType" -> toSQLType(columnType)))
+  }
+
+  def gapFillInvalidPartitionColumnError(columnName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_INVALID_PARTITION_COLUMN",
+      messageParameters = Map("columnName" -> toSQLId(Seq(columnName))))
+  }
+
+  def gapFillInvalidFillColumnError(columnName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_INVALID_FILL_COLUMN",
+      messageParameters = Map("columnName" -> toSQLId(Seq(columnName))))
+  }
+
+  def gapFillDuplicateFillColumnError(columnName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_DUPLICATE_FILL_COLUMN",
+      messageParameters = Map("columnName" -> toSQLId(Seq(columnName))))
+  }
+
+  def gapFillInvalidIntervalTypeError(clause: String, expr: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_INVALID_INTERVAL_TYPE",
+      messageParameters = Map("clause" -> clause, "inputType" -> toSQLType(expr.dataType)))
+  }
+
+  def gapFillArgumentTypeMismatchError(
+      clause: String,
+      argType: DataType,
+      timeType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_ARGUMENT_TYPE_MISMATCH",
+      messageParameters = Map(
+        "clause" -> clause,
+        "argType" -> toSQLType(argType),
+        "timeType" -> toSQLType(timeType)))
+  }
+
+  def gapFillValueOutOfRangeError(
+      clause: String,
+      expr: Expression,
+      micros: Long,
+      maxMicros: Long): Throwable = {
+    val intervalType = DayTimeIntervalType()
+    new AnalysisException(
+      errorClass = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
+      messageParameters = Map(
+        "sqlExpr" -> toSQLExpr(expr),
+        "exprName" -> toSQLId(clause),
+        "valueRange" ->
+          s"(${toSQLValue(0L, intervalType)}, ${toSQLValue(maxMicros, intervalType)}]",
+        "currentValue" -> toSQLValue(micros, expr.dataType)))
+  }
+
+  def gapFillInvalidDateBinWidthError(micros: Long, dataType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_INVALID_DATE_BIN_WIDTH",
+      messageParameters = Map("binWidth" -> toSQLValue(micros, dataType)))
+  }
+
+  def gapFillConstantTypeMismatchError(
+      valueType: DataType,
+      columnName: String,
+      columnType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_CONSTANT_TYPE_MISMATCH",
+      messageParameters = Map(
+        "valueType" -> toSQLType(valueType),
+        "columnType" -> toSQLType(columnType),
+        "columnName" -> toSQLId(Seq(columnName))))
+  }
+
+  def gapFillInvalidRangeError(rangeStart: Any, rangeEnd: Any, timeType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_INVALID_RANGE",
+      messageParameters = Map(
+        "rangeStart" -> toSQLValue(rangeStart, timeType),
+        "rangeEnd" -> toSQLValue(rangeEnd, timeType)))
+  }
+
+  def gapFillLinearTypeMismatchError(columnName: String, columnType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_LINEAR_TYPE_MISMATCH",
+      messageParameters = Map(
+        "columnName" -> toSQLId(Seq(columnName)),
+        "columnType" -> toSQLType(columnType)))
+  }
+
+  def gapFillPartitionKeyTypeNotSupportedError(
+      columnName: String,
+      columnType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.GAP_FILL_PARTITION_KEY_TYPE",
+      messageParameters = Map(
+        "columnName" -> toSQLId(Seq(columnName)),
+        "columnType" -> toSQLType(columnType)))
+  }
+
+  def gapFillTimestampNanosNotSupportedError(
+      columnName: String,
+      columnType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.GAP_FILL_TIMESTAMP_NANOS",
+      messageParameters = Map(
+        "columnName" -> toSQLId(Seq(columnName)),
+        "columnType" -> toSQLType(columnType)))
+  }
+
+  def interpolateFunctionNotSupportedError(funcName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
+      messageParameters = Map("funcName" -> toSQLId(funcName)))
+  }
+
+  def windowFunctionRequiresSingleOrderByError(
+      funcName: String,
+      count: Int,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY",
+      messageParameters = Map("funcName" -> toSQLId(funcName), "count" -> count.toString),
+      origin = origin)
+  }
+
+  def interpolateOrderByTypeMismatchError(
+      funcName: String,
+      orderBy: Expression,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "INTERPOLATE_ORDER_BY_TYPE_MISMATCH",
+      messageParameters = Map(
+        "funcName" -> toSQLId(funcName),
+        "orderBy" -> toSQLExpr(orderBy),
+        "orderByType" -> toSQLType(orderBy.dataType)),
+      origin = origin)
+  }
+
+  def interpolateTimestampNanosNotSupportedError(
+      funcName: String,
+      orderBy: Expression,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.INTERPOLATE_TIMESTAMP_NANOS",
+      messageParameters = Map(
+        "funcName" -> toSQLId(funcName),
+        "orderBy" -> toSQLExpr(orderBy),
+        "orderByType" -> toSQLType(orderBy.dataType)),
+      origin = origin)
+  }
+
+  def interpolateStreamingNotSupportedError(funcName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "INTERPOLATE_STREAMING_NOT_SUPPORTED",
+      messageParameters = Map("funcName" -> toSQLId(funcName)),
+      origin = origin)
+  }
+
   def restrictedModeFeatureError(feature: String): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_FEATURE.SQL_RESTRICTED_MODE",
@@ -419,12 +596,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
-  def binByNonFoldableInputError(inputName: String, expr: Expression): Throwable = {
+  def nonFoldableClauseInputError(clause: String, expr: Expression): Throwable = {
     new AnalysisException(
       errorClass = "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
       messageParameters = Map(
         "sqlExpr" -> toSQLExpr(expr),
-        "inputName" -> toSQLId(inputName),
+        "inputName" -> toSQLId(clause),
         "inputType" -> toSQLType(expr.dataType),
         "inputExpr" -> toSQLExpr(expr)))
   }
@@ -1036,10 +1213,11 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = aggregateExpr.origin)
   }
 
-  def cannotSpecifyWindowFrameError(prettyName: String): Throwable = {
+  def cannotSpecifyWindowFrameError(funcName: String, origin: Origin): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1035",
-      messageParameters = Map("prettyName" -> prettyName))
+      errorClass = "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+      messageParameters = Map("funcName" -> toSQLId(funcName)),
+      origin = origin)
   }
 
   def windowFrameNotMatchRequiredFrameError(
@@ -1161,6 +1339,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("functionName" -> toSQLId(functionName)))
   }
 
+  /**
+   * The documentation root used by the `WRONG_NUM_ARGS.WITHOUT_SUGGESTION` error to point users
+   * at the SQL built-in functions reference (`<docroot>/sql-ref-functions.html`).
+   */
+  def sqlFunctionsDocumentationRoot: String = "https://spark.apache.org/docs/latest"
+
   def wrongNumArgsError(
       name: String,
       validParametersCount: Seq[Any],
@@ -1182,7 +1366,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
           "functionName" -> toSQLId(name),
           "expectedNum" -> expectedNumberOfParameters,
           "actualNum" -> actualNumber.toString,
-          "docroot" -> SPARK_DOC_ROOT))
+          "docroot" -> sqlFunctionsDocumentationRoot))
     } else {
       new AnalysisException(
         errorClass = "WRONG_NUM_ARGS.WITH_SUGGESTION",
@@ -1514,7 +1698,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def tableNotSpecifyDatabaseError(identifier: TableIdentifier): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1080",
+      errorClass = "TABLE_DATABASE_NOT_SPECIFIED",
       messageParameters = Map("identifier" -> identifier.toString))
   }
 
@@ -2020,6 +2204,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map(
         "outputMode" -> outputMode.toString().toLowerCase(Locale.ROOT),
         "operation" -> operation))
+  }
+
+  def streamStreamJoinRepeatedTimeColumnError(
+      joinType: JoinType, comparison: Expression, column: Attribute): AnalysisException = {
+    new AnalysisException(
+      errorClass = "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN",
+      messageParameters = Map(
+        "joinType" -> joinType.toString,
+        "comparison" -> toSQLExpr(comparison),
+        "column" -> toSQLId(Seq(column.name))))
   }
 
   def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable = {
@@ -2582,6 +2776,15 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "name" -> toSQLId(name),
         "referenceNames" ->
           ambiguousReferences.map(ar => toSQLId(ar.qualifiedName)).sorted.mkString("[", ", ", "]")))
+  }
+
+  /** A one-part variable name that names two supplied locals, as in `a.p` and `b.p` for `p`. */
+  def ambiguousSuppliedLocalError(name: Seq[String], candidates: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "AMBIGUOUS_REFERENCE",
+      messageParameters = Map(
+        "name" -> toSQLId(name),
+        "referenceNames" -> candidates.map(toSQLId(_)).sorted.mkString("[", ", ", "]")))
   }
 
   def cannotUseIntervalTypeInTableSchemaError(): Throwable = {
@@ -4332,6 +4535,14 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map(
         "condName" -> condName,
         "cond" -> toSQLExpr(cond)))
+  }
+
+  def aggregationNotAllowedInMergeValue(actionName: String, aggExpr: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+      messageParameters = Map(
+        "actionName" -> actionName,
+        "aggExpr" -> toSQLExpr(aggExpr)))
   }
 
   def defaultReferencesNotAllowedInDataSource(
