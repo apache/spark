@@ -292,7 +292,10 @@ abstract class DataSourceV2SQLSuite
     "schema") {
     val t = "testcat.ns1.ns2.tbl"
     withTable(t) {
-      // `s` is the second field of the element, and nested schema pruning reads it alone.
+      // `s` is the second field of the element. With nested schema pruning on, the `explode(arr)`
+      // and subscript queries read `s` alone, so it comes first in the element they read. Nested
+      // pruning does not push through an explode of a map, so the `explode(m)` query reads the
+      // whole value.
       sql(s"CREATE TABLE $t (arr ARRAY<STRUCT<a: INT, s: STRUCT<x: INT, y: INT>>>, " +
         "m MAP<STRING, STRUCT<a: INT, s: STRUCT<x: INT, y: INT>>>)")
       sql(s"INSERT INTO $t SELECT " +
