@@ -19,11 +19,12 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Alias, Literal, Rand}
+import org.apache.spark.sql.catalyst.expressions.{Alias, CurrentBatchTimestamp, Literal, Rand}
 import org.apache.spark.sql.catalyst.plans.{LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.TimestampType
 
 class RemoveNoopUnionSuite extends PlanTest {
 
@@ -116,5 +117,11 @@ class RemoveNoopUnionSuite extends PlanTest {
       val deduplicate = Deduplicate(union.output, union)
       comparePlans(Optimize.execute(deduplicate), Deduplicate(union.output, child))
     }
+    // The current time, as a micro-batch reads it, is the same in every copy.
+    val withTime = Project(Seq(left.output.head,
+      Alias(CurrentBatchTimestamp(0L, TimestampType, Some("UTC")), "now")()), joined)
+    val union = Union(withTime :: withTime :: Nil)
+    val deduplicate = Deduplicate(union.output, union)
+    comparePlans(Optimize.execute(deduplicate), deduplicate)
   }
 }

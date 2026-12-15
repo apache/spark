@@ -948,13 +948,15 @@ object RemoveNoopUnion extends Rule[LogicalPlan] {
     // children can be equal in a micro-batch in which their sources have no data, and removing
     // one would change the stateful operators from one micro-batch to the next (SPARK-62903).
     // Such a child is kept only when its copies give the same rows, so that keeping an equal
-    // child gives the same rows as removing it: with no non-deterministic expression, sampling
-    // or limit. A checkpoint written before keeps the earlier rule.
+    // child gives the same rows as removing it: with no non-deterministic expression other than
+    // the current time, and no sampling or limit. This rule runs before any rule that removes
+    // operators over a source without data, so it decides the same in every micro-batch. A
+    // checkpoint written before keeps the earlier rule.
     val keepsStatefulChildren = u.isStreaming &&
       conf.getConf(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION)
-    def givesSameRowsInEveryCopy(c: LogicalPlan): Boolean = c.deterministic && !c.exists {
+    def givesSameRowsInEveryCopy(c: LogicalPlan): Boolean = !c.exists {
       case _: Sample | _: GlobalLimit | _: LocalLimit => true
-      case _ => false
+      case p => !p.expressions.forall(PushDownLeftSemiAntiJoin.sameInEveryCopy)
     }
 
     u.children.foreach { c =>

@@ -22,7 +22,7 @@ import java.nio.file.Files
 
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.{Column, DataFrame, Row}
 import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2ScanRelation
 import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqLog
 import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreWriter
@@ -297,6 +297,42 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
       lateByT1) ++ flush
     val rows = checkOneJoin(query, batches)
     assert(rows.toSet.subsetOf(batchAnswer(query, batches).toSet))
+  }
+
+  test("the current time on the right input keeps the split, also when it has no data") {
+    // A micro-batch reads current_timestamp() and current_date() as its batch timestamp, the same
+    // in every copy of the right input. The right inputs filter by it or compute a column from
+    // it, above or below r's watermark. r has no data in the second micro-batch, in which the
+    // optimizer removes the operators below the watermark, and the query restarts after the
+    // third, with no-data micro-batches on and off.
+    def below(condition: Column): Inputs => DataFrame = in => in("raw-r").filter(condition)
+      .select($"k".as("rk"), timestamp_seconds($"s1").as("rt")).withWatermark("rt", "0 seconds")
+    val rights = Seq[(Inputs => DataFrame, String)](
+      (in => in("r").filter($"rt" < current_timestamp()), "k = rk AND rt < t2"),
+      (in => in("r").withColumn("proc", current_timestamp()), "k = rk AND rt < t2 AND proc > t2"),
+      (in => in("r"), "k = rk AND rt < t2"),
+      (below(timestamp_seconds($"s1") < current_timestamp()), "k = rk AND rt < t2"),
+      (below(to_date(timestamp_seconds($"s1")) < current_date()), "k = rk AND rt < t2"))
+    val batches = Seq(warmup.head, warmup(1).copy(r = Nil), lateByT1) ++ flush
+    for ((right, condition) <- rights; noData <- Seq("true", "false")) {
+      val query = (in: Inputs) => in("a").union(in("b"))
+        .join(right(in), expr(condition), "left_semi")
+        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+      withTempDir { dir =>
+        val streams = Streams()
+        val runs = Seq(batches.take(3), batches.drop(3)).map { part =>
+          var result: Run = null
+          withBaseConfs(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> noData) {
+            result = run(query, streams, part, Some(dir.getCanonicalPath))
+          }
+          result
+        }
+        val joins = runs.flatMap(_.joinsPerBatch)
+        assert(joins.forall(_ == 2), (condition, noData, joins))
+        assert(visible(runs.flatMap(_.rows)) === batchAnswer(query, batches), (condition, noData))
+        assert(visible(runs.flatMap(_.rows)).contains("[1,150,400]"))
+      }
+    }
   }
 
   test("keeps one join across a restart") {

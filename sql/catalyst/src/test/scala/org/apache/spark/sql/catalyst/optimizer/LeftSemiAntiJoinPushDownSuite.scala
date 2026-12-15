@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{IntegerType, TimestampType}
 
 class LeftSemiAntiJoinPushDownSuite extends PlanTest {
 
@@ -346,7 +346,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     }
   }
 
-  test("SPARK-62903: Union: the split needs a right input whose copies give the same rows") {
+  test("SPARK-62903: Union: the split follows the query's decision on copies of the right input") {
     val left1 = LocalRelation(Seq($"a".int), isStreaming = true)
     val left2 = LocalRelation(Seq($"x".int), isStreaming = true)
     val streamingRight = LocalRelation(Seq($"d".int), isStreaming = true)
@@ -358,6 +358,9 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     }
     val sameRows = Seq(
       streamingRight.where($"d" > 0).select(($"d" + 1).as("d1")),
+      // The current time, as a micro-batch reads it, is the same in every copy.
+      streamingRight.select($"d",
+        CurrentBatchTimestamp(0L, TimestampType, Some("UTC")).as("now")),
       streamingRight.union(LocalRelation(Seq($"e".int), isStreaming = true)),
       streamingRight.repartition(2))
     val differentRows = Seq(
@@ -372,15 +375,17 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         StatsTestPlan(Seq($"e".int), 1, AttributeMap(Seq.empty[(Attribute, ColumnStat)]))))
     sameRows.foreach { right =>
       assert(PushDownLeftSemiAntiJoin.copiesGiveSameRows(right.analyze), right)
-      assert(!staysAboveUnion(Optimize.execute(query(right))), right)
     }
     differentRows.foreach { right =>
       assert(!PushDownLeftSemiAntiJoin.copiesGiveSameRows(right.analyze), right)
-      assert(staysAboveUnion(Optimize.execute(query(right))), right)
-      // A checkpoint written before SPARK-62478 keeps the split of Spark 4.3.
-      withSQLConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true",
+    }
+    // The optimizer follows only the conf that the query records when it first starts, so that
+    // no micro-batch decides differently: false when a right input fails the check.
+    (sameRows ++ differentRows).foreach { right =>
+      assert(!staysAboveUnion(Optimize.execute(query(right))), right)
+      withSQLConf(
           SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key -> "false") {
-        assert(!staysAboveUnion(Optimize.execute(query(right))), right)
+        assert(staysAboveUnion(Optimize.execute(query(right))), right)
       }
     }
     assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(

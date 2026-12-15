@@ -88,17 +88,19 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // Union child, and each owns state keyed by its operator id, so a checkpoint only fits the
     // plan with the number of joins it was written with. Each of those joins reads its own copy
     // of the right input. A new query pushes a left semi join down, so that each join judges its
-    // Union child's rows by that child's own watermark, as Spark 4.3 does (SPARK-62903), but only
-    // when every copy of the right input gives the same rows. The decision depends only on the
-    // plan, so it is the same in every micro-batch. A checkpoint written before keeps the plan
-    // that its restored confs give.
+    // Union child's rows by that child's own watermark, as Spark 4.3 does (SPARK-62903). The
+    // streaming query decides once, when it first starts, whether every copy of the right input
+    // gives the same rows (see [[hasStatefulLeftSemiJoinWithUnsafeRightCopies]]), and the
+    // checkpoint records the decision in the conf. This rule follows the conf only: the plan of
+    // a micro-batch holds the batch timestamp, the batch of each source and, for a source without
+    // data, an empty relation in place of the operators above it, so a decision made here could
+    // differ between micro-batches and change the number of joins.
     case join @ Join(union: Union, rightOp, LeftSemiOrAnti(joinType), joinCond, hint)
         if canPushThroughCondition(union.children, joinCond, rightOp) &&
           (!join.isStateful ||
             conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION) ||
             (joinType == LeftSemi &&
-              conf.getConf(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION) &&
-              copiesGiveSameRows(rightOp))) =>
+              conf.getConf(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION))) =>
       if (joinCond.isEmpty) {
         // Push down the Join below Union
         val newGrandChildren = union.children.map { Join(_, rightOp, joinType, joinCond, hint) }
@@ -135,6 +137,7 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    * own state), limits, sampling, joins, object and Python operators that run user code, and
    * operators over a table that each copy would read on its own. So do non-deterministic
    * expressions anywhere in `plan`, and a CTE reference that the optimizer does not inline.
+   * The current time and date are the same in every copy, see [[sameInEveryCopy]].
    */
   def copiesGiveSameRows(plan: LogicalPlan): Boolean = !plan.exists {
     case _: CTERelationRef => true
@@ -142,9 +145,18 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     case p @ (_: Project | _: Filter | _: EventTimeWatermark | _: Union | _: Expand |
         _: Generate | _: RepartitionOperation | _: RebalancePartitions | _: SubqueryAlias |
         _: View | _: ResolvedHint) =>
-      !p.expressions.forall(_.deterministic)
+      !p.expressions.forall(sameInEveryCopy)
     case _ => true
   }
+
+  /**
+   * Whether `e` gives the same value in every copy of a plan within a micro-batch: it is
+   * deterministic, apart from the current time and date, which a streaming query reads as the
+   * timestamp of the micro-batch (`CurrentBatchTimestamp`).
+   */
+  def sameInEveryCopy(e: Expression): Boolean = e.transform {
+    case t: CurrentBatchTimestamp => Literal.create(null, t.dataType)
+  }.deterministic
 
   /**
    * Whether `plan` has a stream-stream left semi join whose right input fails
