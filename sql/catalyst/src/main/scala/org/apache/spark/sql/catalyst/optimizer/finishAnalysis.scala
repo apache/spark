@@ -152,14 +152,34 @@ object EvalGapFillCurrentTimeValues extends Rule[LogicalPlan] {
 
 /**
  * Computes the current date and time to make sure we return the same result in a single query.
+ * This includes the analyzed input query that a command stores to plan again when it runs, see
+ * [[KeepAnalyzedQuery]].
  */
 object ComputeCurrentTime extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = {
     val snapshot = new TimeSnapshot(Instant.now())
-    plan.transformDownWithSubqueriesAndPruning(transformCondition) {
-      case subQuery =>
-        subQuery.transformAllExpressionsWithPruning(transformCondition)(
-          expressionTransform(snapshot))
+    def rewrite(p: LogicalPlan): LogicalPlan = {
+      p.transformDownWithSubqueriesAndPruning(transformCondition) {
+        case subQuery =>
+          subQuery.transformAllExpressionsWithPruning(transformCondition)(
+            expressionTransform(snapshot))
+      }
+    }
+    // A write through the V1 fallback plans the stored query again. It must read the current time
+    // of this plan, as the condition of an INSERT ... REPLACE WHERE does, not the time of that
+    // later planning.
+    rewrite(plan).transformDownWithPruning(_.containsPattern(COMMAND)) {
+      case c: KeepAnalyzedQuery if c.storedAnalyzedQuery.isDefined =>
+        val query = c.storedAnalyzedQuery.get
+        val rewritten = rewrite(query)
+        if (rewritten eq query) {
+          c
+        } else {
+          // The rewrite only replaces functions with literals, so the query is still analyzed,
+          // and is not analyzed again when it is planned.
+          if (query.analyzed) rewritten.setAnalyzed()
+          c.withStoredAnalyzedQuery(rewritten)
+        }
     }
   }
 

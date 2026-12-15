@@ -26,11 +26,11 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode, SparkSession, SQLContext}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
-import org.apache.spark.sql.catalyst.expressions.Attribute
-import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, V2CommandOutputs}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Literal}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, OverwriteByExpression, V2CommandOutputs}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.catalyst.util.quoteIdentifier
+import org.apache.spark.sql.catalyst.util.{quoteIdentifier, DateTimeUtils}
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTable, SupportsRead, SupportsRowLevelOperations, SupportsWrite, Table, TableCapability}
 import org.apache.spark.sql.connector.expressions.{FieldReference, IdentityTransform, Transform}
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomSumMetric, CustomTaskMetric}
@@ -39,11 +39,11 @@ import org.apache.spark.sql.connector.write.{LogicalWriteInfo, LogicalWriteInfoI
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.DataSourceUtils
 import org.apache.spark.sql.execution.datasources.v2.{AppendDataExecV1, OverwriteByExpressionExecV1}
-import org.apache.spark.sql.functions.lit
+import org.apache.spark.sql.functions.{current_timestamp, lit}
 import org.apache.spark.sql.internal.SQLConf.{ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER, LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT, OPTIMIZER_MAX_ITERATIONS, V2_SESSION_CATALOG_IMPLEMENTATION}
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.util.ArrayImplicits._
@@ -384,6 +384,41 @@ class V1WriteFallbackSessionCatalogSuite
             |WHEN NOT MATCHED THEN INSERT *""".stripMargin,
           Row(2, "b"), Row(3, "c"))
       }
+    }
+  }
+
+  /**
+   * Runs `write`, an overwrite whose condition reads the current time, and returns the current
+   * time that the optimizer computed in the condition, in microseconds.
+   */
+  private def overwriteConditionTime(write: => Unit): Long = {
+    val times = withQueryExecutionsCaptured(spark)(write).flatMap { qe =>
+      qe.optimizedPlan.collect {
+        case o: OverwriteByExpression =>
+          o.deleteExpr.collect { case Literal(micros: Long, TimestampType) => micros }
+      }.flatten
+    }
+    assert(times.length == 1, times)
+    times.head
+  }
+
+  test("overwrite by expression reads one current time in the condition and the query") {
+    withTable("t") {
+      sql(s"CREATE TABLE t (id INT, ts TIMESTAMP) USING $v2Format PARTITIONED BY (ts)")
+      val time1 = overwriteConditionTime {
+        sql("INSERT INTO t REPLACE WHERE ts = current_timestamp() SELECT 1, current_timestamp()")
+      }
+      val time2 = overwriteConditionTime {
+        sql("INSERT INTO t REPLACE WHERE ts = now() SELECT 2, (SELECT current_timestamp())")
+      }
+      val time3 = overwriteConditionTime {
+        spark.range(1).select(lit(3).as("id"), current_timestamp().as("ts"))
+          .writeTo("t").overwrite($"ts" === current_timestamp())
+      }
+      val expected = Seq(1 -> time1, 2 -> time2, 3 -> time3).map { case (id, micros) =>
+        Row(id, DateTimeUtils.toJavaTimestamp(micros))
+      }
+      checkAnswer(sql("SELECT * FROM t"), expected)
     }
   }
 

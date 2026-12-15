@@ -23,10 +23,11 @@ import java.time.{Instant, LocalDateTime, ZoneId}
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters.MapHasAsScala
 
+import org.apache.spark.sql.catalyst.analysis.TestRelation
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Cast, CurrentDate, CurrentTime, CurrentTimestamp, CurrentTimestampNanos, CurrentTimeZone, Expression, InSubquery, ListQuery, Literal, LocalTimestamp, LocalTimestampNanos, Now, ScalarSubquery}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Cast, CurrentDate, CurrentTime, CurrentTimestamp, CurrentTimestampNanos, CurrentTimeZone, EqualTo, Expression, InSubquery, ListQuery, Literal, LocalTimestamp, LocalTimestampNanos, Now, ScalarSubquery}
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, OverwriteByExpression, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -273,6 +274,33 @@ class ComputeCurrentTimeSuite extends PlanTest {
     val lits = literals[Long](plan)
     assert(lits.size == 3) // transformDownWithSubqueries covers the inner timestamp twice
     assert(lits.toSet.size == 1)
+  }
+
+  test("the stored analyzed query of a command reads the same current time") {
+    val table = TestRelation(Seq(AttributeReference("ts", TimestampType)()))
+    def overwrite(query: LogicalPlan): OverwriteByExpression = {
+      query.setAnalyzed()
+      val condition = EqualTo(table.output.head, CurrentTimestamp())
+      OverwriteByExpression.byName(table, query, condition).storeAnalyzedQuery()
+        .asInstanceOf[OverwriteByExpression]
+    }
+
+    val subquery = ScalarSubquery(Project(Seq(Alias(Now(), "now")()), LocalRelation()))
+    val query = Project(
+      Seq(Alias(CurrentTimestamp(), "ts")(), Alias(subquery, "s")()), LocalRelation())
+    val plan = Optimize.execute(overwrite(query)).asInstanceOf[OverwriteByExpression]
+    val stored = plan.analyzedQuery.get
+    assert(stored.analyzed)
+    assert(!stored.containsPattern(TreePattern.CURRENT_LIKE))
+    assert(!stored.subqueries.exists(_.containsPattern(TreePattern.CURRENT_LIKE)))
+    // The condition, the query child and the stored query, with its subquery, read one time.
+    val lits = literals[Long](plan) ++ literals[Long](stored)
+    assert(lits.nonEmpty && lits.toSet.size == 1)
+
+    // A stored query without the current time is kept as it is.
+    val noTime = LocalRelation(AttributeReference("ts", TimestampType)())
+    val plan2 = Optimize.execute(overwrite(noTime)).asInstanceOf[OverwriteByExpression]
+    assert(plan2.analyzedQuery.get eq noTime)
   }
 
   test("analyzer should use consistent timestamps for different timezones") {
