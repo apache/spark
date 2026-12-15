@@ -43,7 +43,6 @@ ignored_file_patterns = (
     # is_detail_file in dev/lint/agent_docs/agent_docs_lint.py.
     ".agents/*.md",
     "AGENTS.md",
-    "AGENTS.override.md",
     "CLAUDE.md",
     "CONTRIBUTING.md",
     "PULL_REQUEST_TEMPLATE",
