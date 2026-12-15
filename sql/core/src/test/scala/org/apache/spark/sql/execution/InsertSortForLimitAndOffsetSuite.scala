@@ -25,6 +25,7 @@ import org.apache.spark.shuffle.ShuffleReadMetricsReporter
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.{DataFrame, Dataset, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils._
+import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.functions.{array, explode, explode_outer, posexplode, rand}
@@ -269,11 +270,43 @@ class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62945: middle LIMIT/OFFSET over a cached sort that is range partitioned by a " +
+      "prefix of its ordering preserves data ordering") {
+    withCachedSortConfs {
+      // Range partitioned by `a` and sorted by `a, b DESC`, so all the rows of one `a` are in one
+      // partition. Sorting by `a` alone after the shuffle can reorder the rows tied on `a`: the
+      // null keys arrive last, and the sort moves each of them ahead of the rows it already has.
+      val nulls = 6.to(1, -1).map(b => Row(null, b))
+      val ones = 4.to(1, -1).map(b => Row(1, b))
+      val cached = (1.to(6).map(b => (Option.empty[Int], b)) ++ 1.to(4).map(b => (Some(1), b)))
+        .toDF("a", "b").repartitionByRange(2, $"a").orderBy($"a", $"b".desc).cache()
+      try {
+        assert(cached.rdd.mapPartitions(rows => Iterator(rows.size)).collect().count(_ > 0) == 2)
+        val scan = collectFirst(cached.queryExecution.executedPlan) {
+          case s: InMemoryTableScanExec => s
+        }.get
+        assert(scan.outputPartitioning.asInstanceOf[RangePartitioning].ordering.length == 1)
+        assert(scan.outputOrdering.length == 2)
+        Seq(
+          cached.limit(8) -> (nulls ++ ones).take(8),
+          cached.offset(7) -> (nulls ++ ones).drop(7),
+          cached.select($"b").limit(8) -> (nulls ++ ones).take(8).map(r => Row(r(1)))
+        ).foreach { case (df, expected) =>
+          checkAnswer(df.union(df), expected ++ expected)
+          verifySortAdded(df)
+        }
+      } finally {
+        cached.unpersist(blocking = true)
+      }
+    }
+  }
+
   test("SPARK-62945: middle LIMIT/OFFSET over a cached ORDER BY query preserves data ordering") {
     withCachedSortConfs {
-      withTempView("src", "sorted") {
+      withTempView("src", "sorted", "sorted_c2") {
         1.to(10).map(v => v -> -v).toDF("c1", "c2").createOrReplaceTempView("src")
         sql("CACHE TABLE sorted AS SELECT * FROM src ORDER BY c1 DESC")
+        sql("CACHE TABLE sorted_c2 AS SELECT c2 FROM src ORDER BY c1 DESC")
         val sortedQuery = "SELECT * FROM src ORDER BY c1 DESC"
         val first3 = Seq(Row(10, -10), Row(9, -9), Row(8, -8))
         val offset2 = Seq(Row(8, -8), Row(7, -7), Row(6, -6))
@@ -287,7 +320,12 @@ class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
           "SELECT c2 FROM sorted LIMIT 3" -> first3.map(r => Row(r(1))),
           "SELECT c2 FROM sorted LIMIT 3 OFFSET 2" -> offset2.map(r => Row(r(1))),
           s"SELECT c2 FROM ($sortedQuery) LIMIT 3" -> first3.map(r => Row(r(1))),
-          s"SELECT c2 FROM ($sortedQuery) LIMIT 3 OFFSET 2" -> offset2.map(r => Row(r(1)))
+          s"SELECT c2 FROM ($sortedQuery) LIMIT 3 OFFSET 2" -> offset2.map(r => Row(r(1))),
+          // This cache does not have the sort key.
+          "SELECT * FROM sorted_c2 LIMIT 3" -> first3.map(r => Row(r(1))),
+          "SELECT * FROM sorted_c2 LIMIT 3 OFFSET 2" -> offset2.map(r => Row(r(1))),
+          "SELECT * FROM (SELECT c2 FROM src ORDER BY c1 DESC) LIMIT 3" ->
+            first3.map(r => Row(r(1)))
         ).foreach { case (query, expected) =>
           assertReadsCacheInPartitions(sql(query))
           withTable("t") {

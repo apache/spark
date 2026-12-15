@@ -17,12 +17,14 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, MonotonicallyIncreasingID,
+  SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{Project, Sort}
 import org.apache.spark.sql.catalyst.plans.physical.{PartitioningCollection, RangePartitioning,
   SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, ResultQueryStageExec,
+  TableCacheQueryStageExec}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.python.{EvalPythonExec, EvalPythonUDTFExec}
@@ -75,25 +77,9 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
   private def extractOrderingAndPropagateOrderingColumns(
       plan: SparkPlan): Option[(Seq[SortOrder], SparkPlan)] = plan match {
     case p: SortExec if p.global => Some(p.sortOrder, p)
-    case p @ GloballySorted(ordering) => Some(ordering, p)
-    case s: InMemoryTableScanExec =>
-      // The scan of a cached global sort. Make it read the ordering columns, which the sort after
-      // the shuffle needs, also when the query does not select them.
-      cachedGlobalOrdering(s).map { ordering =>
-        val orderingCols = ordering.flatMap(_.references)
-        if (orderingCols.forall(s.outputSet.contains)) {
-          (ordering, s)
-        } else {
-          val newScan = s.copy(attributes = s.relation.output.filter(a =>
-            s.outputSet.contains(a) || orderingCols.contains(a)))
-          newScan.copyTagsFrom(s)
-          // The scan no longer computes the projection it was planned from, but a subset of the
-          // columns of the cache, so link it to the cache. AQE replaces the logical node a query
-          // stage links to, and the new scan does not output what the projection outputs.
-          newScan.setLogicalLink(s.relation)
-          (ordering, newScan)
-        }
-      }
+    case s: InMemoryTableScanExec if isCachedGlobalSort(s) => Some(withRowPosition(s))
+    case s @ TableCacheQueryStageExec(_, scan: InMemoryTableScanExec) if isCachedGlobalSort(scan) =>
+      Some(withRowPosition(s))
     case p: UnaryExecNode if
         p.isInstanceOf[LocalLimitExec] ||
           p.isInstanceOf[WholeStageCodegenExec] ||
@@ -181,38 +167,53 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
           }
         case _ => None
       }
+    case p if isGloballySorted(p) => Some(withRowPosition(p))
     case _ => None
   }
 
   /**
-   * Matches a plan that is globally sorted without a global [[SortExec]] in it, such as the scan
-   * of a cached global sort: it is range partitioned over several partitions by an ordering, and
-   * sorted within each partition by the same ordering. The ordering columns must be in its output
-   * and deterministic, as the sort after the shuffle evaluates them again.
+   * Whether the rows of a plan are in a total order when read partition by partition, without a
+   * global [[SortExec]] in it: it is range partitioned over several partitions by an ordering, and
+   * sorted within each partition by an ordering that starts with it. For example the scan of a
+   * cached global sort, which keeps reporting the partitioning and ordering of the sort.
    */
-  private object GloballySorted {
-    def unapply(plan: SparkPlan): Option[Seq[SortOrder]] =
-      PartitioningCollection.flatten(plan.outputPartitioning).collectFirst {
-        case RangePartitioning(ordering, numPartitions) if numPartitions > 1 &&
-            ordering.forall(o => o.deterministic && o.references.subsetOf(plan.outputSet)) &&
-            SortOrder.orderingSatisfies(plan.outputOrdering, ordering) =>
-          ordering
-      }
+  private def isGloballySorted(plan: SparkPlan): Boolean =
+    PartitioningCollection.flatten(plan.outputPartitioning).exists {
+      case RangePartitioning(ordering, numPartitions) =>
+        numPartitions > 1 && SortOrder.orderingSatisfies(plan.outputOrdering, ordering)
+      case _ => false
+    }
+
+  /**
+   * Whether a scan reads a cached global sort, also one whose query drops the ordering columns,
+   * such as `SELECT b FROM t ORDER BY a`. For an adaptive cached plan, check its current plan,
+   * which has the exchanges also before the cache is built.
+   */
+  private def isCachedGlobalSort(scan: InMemoryTableScanExec): Boolean = {
+    def readsGlobalSort(plan: SparkPlan): Boolean = plan match {
+      case s: SortExec if s.global => true
+      case p if isGloballySorted(p) => true
+      // These keep the rows of each partition in order, and the partitions.
+      case p @ (_: ProjectExec | _: FilterExec | _: WholeStageCodegenExec | _: InputAdapter |
+          _: ColumnarToRowExec) => readsGlobalSort(p.children.head)
+      case r: ResultQueryStageExec => readsGlobalSort(r.plan)
+      case _ => false
+    }
+    readsGlobalSort(scan.relation.cachedPlan match {
+      case adaptive: AdaptiveSparkPlanExec => adaptive.executedPlan
+      case other => other
+    })
   }
 
   /**
-   * The ordering of a cached global sort, over the columns of the cache. For an adaptive cached
-   * plan, the scan of the cache reports its ordering only once the cache is built, so take it from
-   * the current plan of the cache, which has the exchanges already before it is built.
+   * Adds to a globally sorted plan the position of each row in its total order, and returns the
+   * ordering by it. Reading the plan partition by partition gives the total order, so the position
+   * is the partition index and the row index in the partition, as `MonotonicallyIncreasingID`
+   * computes it. Sorting by the ordering columns of the plan instead would need them in its output,
+   * and could reorder the rows tied on the columns that are.
    */
-  private def cachedGlobalOrdering(scan: InMemoryTableScanExec): Option[Seq[SortOrder]] = {
-    val cachedPlan = scan.relation.cachedPlan match {
-      case adaptive: AdaptiveSparkPlanExec => adaptive.executedPlan
-      case other => other
-    }
-    val attrMap = AttributeMap(cachedPlan.output.zip(scan.relation.output))
-    GloballySorted.unapply(cachedPlan).map(_.map(_.transform {
-      case a: Attribute => attrMap.getOrElse(a, a)
-    }.asInstanceOf[SortOrder]))
+  private def withRowPosition(plan: SparkPlan): (Seq[SortOrder], SparkPlan) = {
+    val position = Alias(MonotonicallyIncreasingID(), "row_position")()
+    (Seq(SortOrder(position.toAttribute, Ascending)), ProjectExec(plan.output :+ position, plan))
   }
 }
