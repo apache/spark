@@ -346,6 +346,49 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     }
   }
 
+  test("SPARK-62903: Union: the split needs a right input whose copies give the same rows") {
+    val left1 = LocalRelation(Seq($"a".int), isStreaming = true)
+    val left2 = LocalRelation(Seq($"x".int), isStreaming = true)
+    val streamingRight = LocalRelation(Seq($"d".int), isStreaming = true)
+    def query(right: LogicalPlan): LogicalPlan = Union(Seq(left1, left2))
+      .join(right, joinType = LeftSemi, condition = Some($"a" === right.output.head)).analyze
+    def staysAboveUnion(plan: LogicalPlan): Boolean = plan.exists {
+      case Join(_: Union, _, LeftSemi, _, _) => true
+      case _ => false
+    }
+    val sameRows = Seq(
+      streamingRight.where($"d" > 0).select(($"d" + 1).as("d1")),
+      streamingRight.union(LocalRelation(Seq($"e".int), isStreaming = true)),
+      streamingRight.repartition(2))
+    val differentRows = Seq(
+      streamingRight.limit(1),
+      streamingRight.where(Rand(Literal(1L)) > 0.5),
+      streamingRight.select($"d", (Rand(Literal(1L)) > 0.5).as("p")),
+      streamingRight.sample(0.0, 0.5, withReplacement = false, 1L),
+      streamingRight.deduplicate(streamingRight.output.head),
+      streamingRight.join(testRelation1,
+        condition = Some(streamingRight.output.head === testRelation1.output.head)),
+      streamingRight.union(
+        StatsTestPlan(Seq($"e".int), 1, AttributeMap(Seq.empty[(Attribute, ColumnStat)]))))
+    sameRows.foreach { right =>
+      assert(PushDownLeftSemiAntiJoin.copiesGiveSameRows(right.analyze), right)
+      assert(!staysAboveUnion(Optimize.execute(query(right))), right)
+    }
+    differentRows.foreach { right =>
+      assert(!PushDownLeftSemiAntiJoin.copiesGiveSameRows(right.analyze), right)
+      assert(staysAboveUnion(Optimize.execute(query(right))), right)
+      // A checkpoint written before SPARK-62478 keeps the split of Spark 4.3.
+      withSQLConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true",
+          SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key -> "false") {
+        assert(!staysAboveUnion(Optimize.execute(query(right))), right)
+      }
+    }
+    assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(
+      query(streamingRight.limit(1))))
+    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(
+      query(streamingRight)))
+  }
+
   test("Unary: LeftSemi join pushdown") {
     val originalQuery = testRelation
       .select(star())

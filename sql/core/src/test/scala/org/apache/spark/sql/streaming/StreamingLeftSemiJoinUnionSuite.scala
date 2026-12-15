@@ -24,6 +24,8 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2ScanRelation
+import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqLog
+import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreWriter
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamExecution, StreamingExecutionRelation, StreamingQueryWrapper}
 import org.apache.spark.sql.execution.streaming.sources.MemorySink
@@ -57,8 +59,8 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
   private case class Batch(
       a: Seq[Row3] = Nil, b: Seq[Row3] = Nil, c: Seq[Row3] = Nil, r: Seq[Row3] = Nil)
 
-  // The inputs of a query, by name: "a" on t1, "b" on t2, "c" and "b-" without a watermark, and
-  // "r" on rt.
+  // The inputs of a query, by name: "a" on t1, "b" on t2, "c", "a-" and "b-" without a watermark,
+  // "r" on rt, and "raw-r" as its source gives it.
   private type Inputs = String => DataFrame
 
   private def inputs(a: DataFrame, b: DataFrame, c: DataFrame, r: DataFrame): Inputs = {
@@ -67,9 +69,11 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     Map(
       "a" -> side(a).withWatermark("t1", "0 seconds"),
       "b" -> side(b).withWatermark("t2", "0 seconds"),
+      "a-" -> side(a),
       "b-" -> side(b),
       "c" -> side(c),
-      "r" -> side(r).select($"k".as("rk"), $"t1".as("rt")).withWatermark("rt", "0 seconds"))
+      "r" -> side(r).select($"k".as("rk"), $"t1".as("rt")).withWatermark("rt", "0 seconds"),
+      "raw-r" -> r.toDF("k", "s1", "s2"))
   }
 
   private val warmup = Seq(
@@ -85,10 +89,13 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
   private val lateByT1 = Batch(b = Seq((1, 150L, 400L)), r = Seq((1, 350L, 0L)))
   private val allBatches = warmup ++ Seq(lateByT1) ++ flush
 
-  private case class Run(rows: Seq[Row], joinsPerBatch: Seq[Int])
+  private case class Run(rows: Seq[Row], joinsPerBatch: Seq[Int], statefulPerBatch: Seq[Int])
 
   private def streamingJoins(q: StreamExecution): Int =
     q.lastExecution.executedPlan.collect { case j: StreamingSymmetricHashJoinExec => j }.size
+
+  private def statefulOperators(q: StreamExecution): Int =
+    q.lastExecution.executedPlan.collect { case s: StateStoreWriter => s }.size
 
   private def run(
       query: Inputs => DataFrame,
@@ -96,6 +103,7 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
       batches: Seq[Batch],
       checkpoint: Option[String]): Run = {
     val joins = ArrayBuffer[Int]()
+    val stateful = ArrayBuffer[Int]()
     var rows = Seq.empty[Row]
     val actions = checkpoint.map(c => StartStream(checkpointLocation = c)).toSeq ++
       batches.flatMap { batch =>
@@ -103,13 +111,16 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
           streams.r -> batch.r)
           .collect { case (stream, data) if data.nonEmpty => AddDataMemory(stream, data) }
         Seq(StreamProgressLockedActions(added), ProcessAllAvailable(),
-          Execute(q => joins += streamingJoins(q)))
+          Execute { q =>
+            joins += streamingJoins(q)
+            stateful += statefulOperators(q)
+          })
       } ++
       Seq(Execute { q => rows = q.sink.asInstanceOf[MemorySink].allData.toSeq }) ++
       checkpoint.map(_ => StopStream).toSeq
     testStream(query(inputs(streams.a.toDF(), streams.b.toDF(), streams.c.toDF(),
       streams.r.toDF())))(actions: _*)
-    Run(rows, joins.toSeq)
+    Run(rows, joins.toSeq, stateful.toSeq)
   }
 
   // The rows of the keys that the final micro-batches add, which match nothing, are left out.
@@ -231,11 +242,125 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
-  test("a deduplicated right input") {
+  // Runs a new query, with one join in every micro-batch, and returns its visible rows.
+  private def checkOneJoin(query: Inputs => DataFrame, batches: Seq[Batch]): Seq[String] = {
+    val result = newQuery(query, batches)
+    assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
+    visible(result.rows)
+  }
+
+  test("one join when the copies of the right input can give different rows") {
+    // A stateful right input: each copy would own its own state. As on master, b's row is
+    // dropped as late by t1, and no row is wrong.
+    val dedup = (in: Inputs) => in("a").union(in("b"))
+      .join(in("r").dropDuplicates("rk", "rt"), expr("k = rk AND rt < t2"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    val dedupRows = checkOneJoin(dedup, allBatches)
+    assert(!dedupRows.contains("[1,150,400]"))
+    assert(dedupRows.toSet.subsetOf(batchAnswer(dedup, allBatches).toSet))
+
+    // A limit on the right input: each copy would keep its own first row.
+    val limitBatches = Seq(
+      Batch(a = Seq((1, 100L, 100L)), b = Seq((1, 100L, 100L)), r = Seq((1, 100L, 0L))),
+      Batch(a = Seq((2, 110L, 110L)), b = Seq((2, 110L, 110L)), r = Seq((2, 110L, 0L))))
+    val limit = (in: Inputs) => in("a").union(in("b"))
+      .join(in("r").limit(1), expr("k = rk AND t1 = rt"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    assert(checkOneJoin(limit, limitBatches) === batchAnswer(limit, limitBatches))
+    assert(batchAnswer(limit, limitBatches) === Seq("[1,100,100]", "[1,100,100]"))
+
+    // A random sample of the right input: each copy would keep its own sample, and a key could
+    // then match a's row but not b's. In the batch answer, and with one join, every key matches
+    // the rows of both inputs or of neither.
+    val keys = Seq(Batch(a = (1 to 100).map(k => (k, 300L, 300L)),
+      b = (1 to 100).map(k => (k, 300L, 300L)), r = (1 to 100).map(k => (k, 300L, 0L))))
+    val sampled = (in: Inputs) => in("a").withColumn("src", lit("a"))
+      .union(in("b").withColumn("src", lit("b")))
+      .join(in("r").filter(rand() > 0.5), expr("k = rk AND t1 = rt"), "left_semi")
+      .select($"k", $"src")
+    def matchedByOneInput(rows: Seq[String]): Int =
+      rows.groupBy(_.takeWhile(_ != ',')).count(_._2.size == 1)
+    assert(matchedByOneInput(checkOneJoin(sampled, keys)) === 0)
+    assert(matchedByOneInput(batchAnswer(sampled, keys)) === 0)
+  }
+
+  test("one join in every micro-batch, also when the right input has no data") {
+    // The non-deterministic column sits below r's watermark. In a micro-batch in which r has no
+    // data, the optimizer removes it before it plans the join, so the query decides the split
+    // once, from its analyzed plan.
+    val query = (in: Inputs) => in("a").union(in("b"))
+      .join(in("raw-r").select($"k".as("rk"), timestamp_seconds($"s1").as("rt"),
+          rand().as("x")).withWatermark("rt", "0 seconds"),
+        expr("k = rk AND rt < t2"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    val batches = Seq(warmup.head, warmup(1).copy(r = Nil), Batch(b = Seq((9, 0L, 220L))),
+      lateByT1) ++ flush
+    val rows = checkOneJoin(query, batches)
+    assert(rows.toSet.subsetOf(batchAnswer(query, batches).toSet))
+  }
+
+  test("keeps one join across a restart") {
     val query = (in: Inputs) => in("a").union(in("b"))
       .join(in("r").dropDuplicates("rk", "rt"), expr("k = rk AND rt < t2"), "left_semi")
       .select($"k", $"t1".cast("long"), $"t2".cast("long"))
-    checkSplit(query, allBatches, joins = 2)
+    withTempDir { dir =>
+      val streams = Streams()
+      Seq(warmup, Seq(lateByT1) ++ flush).foreach { batches =>
+        withBaseConfs() {
+          val result = run(query, streams, batches, Some(dir.getCanonicalPath))
+          assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
+        }
+      }
+      val offsetLog = new OffsetSeqLog(spark, new File(dir, "offsets").getCanonicalPath)
+      val key = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key
+      assert(offsetLog.getLatest().get._2.metadataOpt.get.conf.get(key) === Some("false"))
+    }
+  }
+
+  test("a union of a join with itself under a dedup, with a random column") {
+    // Each copy of the join would draw its own random column, so the Union keeps one copy, as
+    // on master: one join and one row for each key, as in the batch answer.
+    val batches = Seq(Batch(a = (1 to 100).map(k => (k, 300L, 300L)),
+      r = (1 to 100).map(k => (k, 250L, 0L)))) ++ flush.map(_.copy(b = Nil))
+    val query = (in: Inputs) => {
+      val joined = in("a").join(in("r"), expr("k = rk AND rt < t1"), "inner")
+        .select($"k", (rand() > 0.5).as("flag"))
+      joined.union(joined).dropDuplicates("k", "flag")
+    }
+    val result = newQuery(query, batches)
+    assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
+    def keys(rows: Seq[String]): Seq[String] = rows.map(_.takeWhile(_ != ','))
+    val streamed = keys(visible(result.rows))
+    assert(streamed.distinct.size === streamed.size)
+    assert(streamed.sorted === keys(batchAnswer(query, batches)).sorted)
+  }
+
+  test("keeps every stateful Union child when inputs have no data") {
+    // b and c declare no watermark, and have no data in the second and third micro-batches,
+    // so their stateful children of the Union are equal plans there.
+    val batches = Seq(
+      Batch(a = Seq((1, 100L, 100L)), b = Seq((2, 100L, 100L)), c = Seq((3, 100L, 100L)),
+        r = Seq((1, 100L, 0L), (2, 100L, 0L), (3, 100L, 0L))),
+      Batch(a = Seq((4, 110L, 110L)), r = Seq((4, 110L, 0L))),
+      Batch(a = Seq((5, 120L, 120L)), r = Seq((5, 120L, 0L))),
+      Batch(a = Seq((7, 130L, 130L)), b = Seq((6, 130L, 130L)), c = Seq((6, 130L, 130L)),
+        r = Seq((6, 130L, 0L), (7, 130L, 0L)))) ++ flushWithC
+    // Inner joins of each input with one shared right input, unioned under a dedup.
+    val joins = (in: Inputs) => {
+      val r = in("r")
+      def joined(n: String) = in(n).join(r, expr("k = rk AND t1 = rt"), "inner")
+        .select($"k", $"t1".cast("long"), $"rk", $"rt".cast("long"))
+      joined("a").union(joined("b-")).union(joined("c")).dropDuplicates("k")
+    }
+    checkSplit(joins, batches, joins = 3)
+    // Deduplicated inputs without a join, unioned under a dedup.
+    val dedups = (in: Inputs) => in("a-").dropDuplicates("k", "t1")
+      .union(in("b-").dropDuplicates("k", "t1")).union(in("c")).dropDuplicates("k")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    val withoutR = batches.map(_.copy(r = Nil))
+    val result = newQuery(dedups, withoutR)
+    assert(result.statefulPerBatch.forall(_ == 3), result.statefulPerBatch)
+    assert(visible(result.rows) === batchAnswer(dedups, withoutR))
   }
 
   test("keeps its joins in a micro-batch in which an input has no data") {

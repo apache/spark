@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
+import org.apache.spark.sql.catalyst.expressions.{Alias, Literal, Rand}
 import org.apache.spark.sql.catalyst.plans.{LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -98,6 +99,22 @@ class RemoveNoopUnionSuite extends PlanTest {
     withSQLConf(
         SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key -> "false") {
       comparePlans(Optimize.execute(deduplicate), Deduplicate(union.output, joinWith(left1)))
+    }
+  }
+
+  test("SPARK-62903: merge equal stateful children whose copies can give different rows") {
+    // Keeping both would give rows that removing one does not, so the Union keeps one copy.
+    val left = LocalRelation(Seq($"a".int, $"b".int), Nil, isStreaming = true)
+    val right = LocalRelation(Seq($"c".int), Nil, isStreaming = true)
+    val joined =
+      Join(left, right, LeftSemi, Some(left.output.head === right.output.head), JoinHint.NONE)
+    Seq(
+      Project(Seq(left.output.head, Alias(Rand(Literal(1L)) > 0.5, "flag")()), joined),
+      Sample(0.0, 0.5, withReplacement = false, Some(1L), joined),
+      Limit(Literal(1), joined)).foreach { child =>
+      val union = Union(child :: child :: Nil)
+      val deduplicate = Deduplicate(union.output, union)
+      comparePlans(Optimize.execute(deduplicate), Deduplicate(union.output, child))
     }
   }
 }

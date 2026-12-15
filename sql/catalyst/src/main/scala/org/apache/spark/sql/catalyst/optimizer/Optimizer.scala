@@ -944,16 +944,21 @@ object RemoveNoopUnion extends Rule[LogicalPlan] {
   private def simplifyUnion(u: Union): LogicalPlan = {
     val uniqueChildren = mutable.ArrayBuffer.empty[LogicalPlan]
     val uniqueChildrenKey = mutable.HashSet.empty[LogicalPlan]
-    // A child of a streaming Union that holds a stateful operator, such as one of the joins that
-    // PushDownLeftSemiAntiJoin plans per Union child, owns its own state. Two such children can
-    // be equal in a micro-batch in which their sources have no data, and removing one would
-    // change the stateful operators from one micro-batch to the next (SPARK-62903). A checkpoint
-    // written before keeps the earlier rule.
+    // A child of a streaming Union that holds a stateful operator owns its own state. Two such
+    // children can be equal in a micro-batch in which their sources have no data, and removing
+    // one would change the stateful operators from one micro-batch to the next (SPARK-62903).
+    // Such a child is kept only when its copies give the same rows, so that keeping an equal
+    // child gives the same rows as removing it: with no non-deterministic expression, sampling
+    // or limit. A checkpoint written before keeps the earlier rule.
     val keepsStatefulChildren = u.isStreaming &&
       conf.getConf(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION)
+    def givesSameRowsInEveryCopy(c: LogicalPlan): Boolean = c.deterministic && !c.exists {
+      case _: Sample | _: GlobalLimit | _: LocalLimit => true
+      case _ => false
+    }
 
     u.children.foreach { c =>
-      if (keepsStatefulChildren && c.exists(_.isStateful)) {
+      if (keepsStatefulChildren && c.exists(_.isStateful) && givesSameRowsInEveryCopy(c)) {
         uniqueChildren += c
       } else {
         val key = removeAliasOnlyProject(c).canonicalized

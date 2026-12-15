@@ -95,21 +95,43 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
     the single join for such a query, start it from a new checkpoint location.
 
-- Since Spark 4.5, a stream-stream left semi join whose left input is a streaming union is
-  planned as one join per union input in every micro-batch, as in earlier versions, so each join
-  drops late rows of its union input, and evicts its state, by that input's own watermark (see
-  [SPARK-62903](https://issues.apache.org/jira/browse/SPARK-62903)). An input without data in a
-  micro-batch no longer removes its join, so the number of joins does not change between
-  micro-batches. The joins read the same source data, and the query keeps one offset-log entry
-  per source. Queries restarted from existing checkpoints keep the number of joins they were
-  written with.
+- Since Spark 4.5, a new streaming query plans a stream-stream left semi join whose left input
+  is a streaming union as one join per union input in every micro-batch, as Spark 4.3 does, so
+  each join drops late rows of its union input, and evicts its state, by that input's own
+  watermark (see [SPARK-62903](https://issues.apache.org/jira/browse/SPARK-62903)). The joins
+  read the same source data, and the query keeps one offset-log entry per source.
+  - Each join reads its own copy of the right input, so the query plans one join per union input
+    only when every copy gives the same rows. The right input can then hold only projections,
+    filters, watermarks, unions, repartitions and generators with deterministic expressions,
+    over streaming sources. A right input with a stateful operator, such as a deduplication or
+    an aggregation, a limit, sampling, a join, an operator that runs user code, such as `map` or
+    `mapInPandas`, a non-deterministic expression, such as `rand()`, or a batch table is not
+    copied. Then every stream-stream left semi join of the query stays one join over the union.
+  - Each join judges its union input by that input's own watermark, so some new queries that ran
+    as one join now fail when they start. A stateful operator after the join that reads a column
+    that only some union inputs watermark fails with
+    `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`. A join condition that bounds a union column
+    by a column of the right input without a watermark fails with
+    `STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE`. As one join, such a query could drop rows
+    of a union input that are on time by that input's own watermark, without an error.
+  - In a new query, a streaming union no longer merges two of its inputs that hold stateful
+    operators, such as joins or deduplications, when they are equal plans in a micro-batch in
+    which their sources have no data, unless their rows can differ, for example with `rand()`.
+    Earlier, the number of stateful operators then changed between micro-batches, and the query
+    could fail, for example with `CANNOT_LOAD_STATE_STORE`. This applies to every streaming
+    union, for example to stream-stream joins of each input with one shared right input, unioned
+    under `dropDuplicates`, but not to a query whose left semi joins stay one join, as above.
+  - Queries restarted from existing checkpoints keep the plan rules of the Spark version that
+    wrote them, including the cases in which that version fails.
 
 - Since Spark 4.5, a new streaming query whose only stateful operator is a stream-stream join
   can retain watermarked timestamp columns even when they are not selected. This applies when
   the optimizer sees no unexpanded CTEs, the join condition contains only equality keys after
   predicate pushdown, and each input has at most one watermarked column, which must be a
   timestamp. Eligible joins use the timestamps to filter late input rows and store them in join
-  state. Checkpoints from earlier Spark versions keep their previous behavior.
+  state. A left semi join that is planned as one join per union input has more than one stateful
+  operator, so it is not eligible. Checkpoints from earlier Spark versions keep their previous
+  behavior.
   On restart, editing the join condition or a filter that compares the two inputs can change
   whether the join qualifies and which columns it stores. An incompatible schema can fail
   with `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` or

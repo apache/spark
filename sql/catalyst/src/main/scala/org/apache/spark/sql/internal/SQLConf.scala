@@ -7864,10 +7864,13 @@ object SQLConf {
       .doc("Allow PushDownLeftSemiAntiJoin to push a stream-stream left semi join below a " +
         "streaming Union, which plans one stateful join per Union child, as Spark 4.3 does. " +
         "Each join then drops late rows of its Union child, and evicts its state, by that " +
-        "child's own watermark. RemoveNoopUnion then keeps every child of a streaming Union " +
-        "that holds a stateful operator, so that an input without data in a micro-batch does " +
-        "not remove one of the joins. A streaming query restarted from a checkpoint written " +
-        "before this flag existed reads it as false and keeps the plan that " +
+        "child's own watermark. A new query records false when the right input of such a " +
+        "join can give different rows in each copy that the joins would read, and keeps one " +
+        "join. RemoveNoopUnion then keeps every child of a streaming Union that holds a " +
+        "stateful operator and gives the same rows in every copy, so that an input without " +
+        "data in a micro-batch does not remove one of the joins. A streaming query restarted " +
+        "from a checkpoint written before this flag existed reads it as false and keeps the " +
+        "plan that " +
         s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key} gives it.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)

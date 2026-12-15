@@ -32,6 +32,7 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ResolveDeduplicate, V2Reference}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
+import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownLeftSemiAntiJoin}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
@@ -248,6 +249,7 @@ class MicroBatchExecution(
     // query the offset log has no entry yet, so the session value is used and pinned at batch 0.
     val streamConf = sparkSessionForStream.sessionState.conf
     applyJoinStateConfigGuardrails(streamConf)
+    applyLeftSemiJoinSplitGuardrail(streamConf)
     val orderDeterministically = initialLatestOffsetSeq.flatMap { case (_, offsetSeq) =>
       offsetSeq.metadataOpt.flatMap { metadata =>
         OffsetSeqMetadata.readValueOpt(metadata, SQLConf.DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER)
@@ -572,6 +574,28 @@ class MicroBatchExecution(
           streamConf.setConf(SQLConf.STATE_STORE_ROCKSDB_MERGE_OPERATOR_VERSION, 2)
         }
       }
+    }
+  }
+
+  /**
+   * A new query splits a stream-stream left semi join over a streaming Union per Union child only
+   * when every copy of the join's right input gives the same rows (SPARK-62903). The query
+   * decides it once, from its analyzed plan, before the offset log records
+   * `canPushStatefulLeftSemiJoinThroughStreamingUnion`: in a micro-batch in which a source has no
+   * data, the optimizer can remove operators of the right input before it splits the join, so a
+   * decision made in each micro-batch could change the number of joins. A query with such a join
+   * keeps every stream-stream left semi join above a streaming Union, as before Spark 4.5. On
+   * restart the checkpoint's value applies.
+   */
+  private def applyLeftSemiJoinSplitGuardrail(streamConf: SQLConf): Unit = {
+    val split = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
+    if (initialLatestOffsetSeq.isEmpty && streamConf.getConf(split) &&
+        PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(
+          InlineCTE(alwaysInline = true).apply(analyzedPlan))) {
+      logInfo(log"Setting ${MDC(CONFIG, split.key)} to false because the right input of a " +
+        log"stream-stream left semi join can give different rows in each copy that a split " +
+        log"join would read.")
+      streamConf.setConf(split, false)
     }
   }
 

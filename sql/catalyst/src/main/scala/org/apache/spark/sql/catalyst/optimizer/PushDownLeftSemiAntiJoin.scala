@@ -86,16 +86,19 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
 
     // LeftSemi/LeftAnti over Union. Pushing a stream-stream join down plans one stateful join per
     // Union child, and each owns state keyed by its operator id, so a checkpoint only fits the
-    // plan with the number of joins it was written with. A new query pushes a left semi join
-    // down, so that each join judges its Union child's rows by that child's own watermark, as
-    // Spark 4.3 does (SPARK-62903). The decision depends only on the plan, so it is the same in
-    // every micro-batch. A checkpoint written before keeps the plan that its restored confs give.
+    // plan with the number of joins it was written with. Each of those joins reads its own copy
+    // of the right input. A new query pushes a left semi join down, so that each join judges its
+    // Union child's rows by that child's own watermark, as Spark 4.3 does (SPARK-62903), but only
+    // when every copy of the right input gives the same rows. The decision depends only on the
+    // plan, so it is the same in every micro-batch. A checkpoint written before keeps the plan
+    // that its restored confs give.
     case join @ Join(union: Union, rightOp, LeftSemiOrAnti(joinType), joinCond, hint)
         if canPushThroughCondition(union.children, joinCond, rightOp) &&
           (!join.isStateful ||
             conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION) ||
             (joinType == LeftSemi &&
-              conf.getConf(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION))) =>
+              conf.getConf(SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION) &&
+              copiesGiveSameRows(rightOp))) =>
       if (joinCond.isEmpty) {
         // Push down the Join below Union
         val newGrandChildren = union.children.map { Join(_, rightOp, joinType, joinCond, hint) }
@@ -118,6 +121,39 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
         if PushPredicateThroughNonJoin.canPushThrough(u) && u.expressions.forall(_.deterministic) =>
       val validAttrs = u.child.outputSet ++ rightOp.outputSet
       pushDownJoin(join, _.references.subsetOf(validAttrs), _.reduce(And))
+  }
+
+  /**
+   * Whether every copy of `plan` gives the same rows, so that each join of a stream-stream left
+   * semi join split per Union child can read its own copy of `plan` as the right input. This
+   * holds only for operators that compute each output row from one input row with deterministic
+   * expressions, over sources that each copy reads at the same offsets:
+   *  - projections, filters, watermarks, Unions, `Expand`, `Generate`, repartitions, and the
+   *    aliases, views and hints that analysis leaves;
+   *  - streaming sources and in-memory relations.
+   * Every other operator fails the check, among them stateful operators (each copy would own its
+   * own state), limits, sampling, joins, object and Python operators that run user code, and
+   * operators over a table that each copy would read on its own. So do non-deterministic
+   * expressions anywhere in `plan`, and a CTE reference that the optimizer does not inline.
+   */
+  def copiesGiveSameRows(plan: LogicalPlan): Boolean = !plan.exists {
+    case _: CTERelationRef => true
+    case l: LeafNode => !l.isStreaming && !l.isInstanceOf[LocalRelation]
+    case p @ (_: Project | _: Filter | _: EventTimeWatermark | _: Union | _: Expand |
+        _: Generate | _: RepartitionOperation | _: RebalancePartitions | _: SubqueryAlias |
+        _: View | _: ResolvedHint) =>
+      !p.expressions.forall(_.deterministic)
+    case _ => true
+  }
+
+  /**
+   * Whether `plan` has a stream-stream left semi join whose right input fails
+   * [[copiesGiveSameRows]]. `plan` is the analyzed plan of a new streaming query, with its CTEs
+   * inlined. Such a query keeps every stream-stream left semi join above a streaming Union.
+   */
+  def hasStatefulLeftSemiJoinWithUnsafeRightCopies(plan: LogicalPlan): Boolean = plan.exists {
+    case j: Join => j.joinType == LeftSemi && j.isStateful && !copiesGiveSameRows(j.right)
+    case _ => false
   }
 
   /**
