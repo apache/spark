@@ -103,7 +103,6 @@ ESTIMATES = {
     "build_python_pypy3.10.yml": Estimate(1, 2),  # 10 runs: 0.7-2.8h, 1-2 runners
     "build_rockdb_as_ui_backend.yml": Estimate(2, 7),  # 10 runs: 1.9-3.4h, 5-8 runners
     "build_scala213.yml": Estimate(2, 6),  # 10 runs: 1.7-6.5h, 2-7 runners
-    "build_sparkr_window.yml": Estimate(1.5, 1),  # 10 runs: 1.0-1.4h, 1-1 runners
     "build_uds.yml": Estimate(2, 8),  # 10 runs: 2.0-2.6h, 7-9 runners
     "publish_snapshot.yml": Estimate(1.5, 5),  # 10 runs: 1.0-1.5h, 4-6 runners
     "release.yml": Estimate(2, 1),  # 10 runs: 1.4-2.5h, 1-1 runners
