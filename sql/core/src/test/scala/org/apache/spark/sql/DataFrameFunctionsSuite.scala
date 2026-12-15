@@ -4554,7 +4554,7 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         checkAnswer(cachedQuery, expected)
       }
 
-      // Disabling whole-stage codegen gives the same results through interpreted eval.
+      // With whole-stage codegen disabled and NO_CODEGEN, interpreted eval gives the same results.
       withSQLConf(
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
         SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN") {
