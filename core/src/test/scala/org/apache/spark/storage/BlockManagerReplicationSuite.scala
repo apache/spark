@@ -492,6 +492,9 @@ trait BlockManagerReplicationBehavior extends SparkFunSuite
         }
       }
       master.removeBlock(blockId)
+      eventually(timeout(10.seconds), interval(10.milliseconds)) {
+        assert(master.getLocations(blockId).isEmpty)
+      }
     }
   }
 }
