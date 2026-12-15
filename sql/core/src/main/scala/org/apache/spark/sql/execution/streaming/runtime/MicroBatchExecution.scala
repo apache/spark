@@ -17,8 +17,7 @@
 
 package org.apache.spark.sql.execution.streaming.runtime
 
-import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.collection.mutable.{Map => MutableMap}
 import scala.collection.mutable
@@ -405,7 +404,6 @@ class MicroBatchExecution(
       case r: StreamingDataSourceV2ScanRelation => (r.stream, r.relation.sourceIdentifyingName)
     }
     sources = sourcesWithNames.map(_._1)
-    if (pythonRealTimeStopRequested.get()) beginPythonRealTimeSourceStop()
 
     if (enforceNamed) {
       // When enforcement is enabled, all sources should be named after validation in analysis.
@@ -570,20 +568,7 @@ class MicroBatchExecution(
     }
   }
 
-  private val pythonRealTimeStopRequested = new AtomicBoolean(false)
-
-  protected def beginPythonRealTimeSourceStop(): Unit = {
-    pythonRealTimeStopRequested.set(true)
-    if (trigger.isInstanceOf[RealTimeTrigger]) {
-      sources.distinct.foreach {
-        case source: PythonMicroBatchStreamWithRealTimeMode => source.beginDriverStop()
-        case _ =>
-      }
-    }
-  }
-
   override protected def stopSources(): Unit = {
-    beginPythonRealTimeSourceStop()
     try {
       super.stopSources()
     } finally {
@@ -611,23 +596,10 @@ class MicroBatchExecution(
     // Set the state to TERMINATED so that the batching thread knows that it was interrupted
     // intentionally
     state.set(TERMINATED)
-    beginPythonRealTimeSourceStop()
     if (queryExecutionThread.isAlive) {
       sparkSession.sparkContext.cancelJobGroup(runId.toString,
         s"Query $prettyIdString was stopped")
-      try {
-        interruptAndAwaitExecutionThreadTermination()
-      } catch {
-        case timeout: TimeoutException =>
-          if (trigger.isInstanceOf[RealTimeTrigger]) {
-            sources.distinct.foreach {
-              case source: PythonMicroBatchStreamWithRealTimeMode =>
-                source.abortActiveDriverExchange()
-              case _ =>
-            }
-          }
-          throw timeout
-      }
+      interruptAndAwaitExecutionThreadTermination()
       // microBatchThread may spawn new jobs, so we need to cancel again to prevent a leak
       sparkSession.sparkContext.cancelJobGroup(runId.toString,
         s"Query $prettyIdString was stopped")

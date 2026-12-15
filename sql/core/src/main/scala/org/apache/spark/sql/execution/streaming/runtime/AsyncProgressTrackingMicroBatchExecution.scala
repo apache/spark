@@ -30,7 +30,6 @@ import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.python.PythonMicroBatchStreamWithRealTimeMode
-import org.apache.spark.sql.execution.python.streaming.PythonRealTimeDriverExchangeAbortedException
 import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, OneTimeTrigger, ProcessingTimeTrigger, RealTimeTrigger, StreamingErrors}
 import org.apache.spark.sql.execution.streaming.checkpointing.{AsyncCommitLog, AsyncOffsetSeqLog, CommitMetadataBase, OffsetSeqBase, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreWriter
@@ -170,7 +169,6 @@ class AsyncProgressTrackingMicroBatchExecution(
       errorNotifier.markError(th)
     }
 
-    beginPythonRealTimeSourceStop()
     // Immediately stop further processing.
     sparkSession.sparkContext.cancelJobGroup(runId.toString)
     // Cannot use stop() because of deadlock:
@@ -369,9 +367,7 @@ class AsyncProgressTrackingMicroBatchExecution(
         throw getAsyncOperationFailure(
           thrownError = e,
           isInterruption = StreamExecution.isInterruptionException(
-            e, sparkSession.sparkContext) ||
-            (hasPythonRealTimeSource &&
-              e.isInstanceOf[PythonRealTimeDriverExchangeAbortedException]),
+            e, sparkSession.sparkContext),
           interruptingError = Option(interruptingAsyncError.get()),
           notifierError = errorNotifier.getError()).getOrElse(e)
     }

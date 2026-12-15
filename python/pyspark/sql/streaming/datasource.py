@@ -128,14 +128,8 @@ class SupportsRealTimeMode(ABC):
 
     .. versionadded:: 4.5.0
 
-    Driver callbacks finish their complete request and response before a normal stop. During stop,
-    each active driver exchange has a ten-second grace before Spark closes its channel and requests
-    worker termination. A shorter
-    positive ``spark.sql.streaming.stopTimeout`` aborts an active exchange when that timeout
-    expires.
-    This grace does not bound total query shutdown or waiting on other components. A callback whose
-    acknowledgement is interrupted has an unknown outcome; its channel cannot be reused for pending
-    commits.
+    Driver callbacks can be interrupted during query stop or failure. A callback whose
+    acknowledgement is interrupted has an unknown outcome.
 
     Each executor task creates its own reader by calling ``streamReader(schema)``.
     Operator and sink support follows the general Real-Time Mode compatibility checks.

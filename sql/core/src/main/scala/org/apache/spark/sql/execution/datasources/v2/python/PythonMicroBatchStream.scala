@@ -198,10 +198,6 @@ class PythonMicroBatchStreamWithTriggerAvailableNow(
 private[sql] trait PythonMicroBatchStreamWithRealTimeMode extends SupportsRealTimeMode {
   self: PythonMicroBatchStreamBase =>
 
-  def beginDriverStop(): Unit = runner.beginRealTimeStop()
-
-  def abortActiveDriverExchange(): Unit = runner.abortActiveRealTimeExchange()
-
   private var plannedStart: Offset = _
   override def prepareForRealTimeMode(): Unit = runner.prepareForRealTimeMode()
 

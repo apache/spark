@@ -18,18 +18,16 @@
 
 package org.apache.spark.sql.execution.python.streaming
 
-import java.io.{BufferedInputStream, BufferedOutputStream, DataInputStream, DataOutputStream, InterruptedIOException}
+import java.io.{BufferedInputStream, BufferedOutputStream, DataInputStream, DataOutputStream}
 import java.nio.channels.Channels
-import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
-import scala.util.control.NonFatal
 
 import org.apache.arrow.vector.ipc.ArrowStreamReader
 
-import org.apache.spark.{SparkEnv, SparkException}
+import org.apache.spark.SparkEnv
 import org.apache.spark.api.python.{PythonFunction, PythonWorker, PythonWorkerFactory, PythonWorkerUtils, SpecialLengths}
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.internal.LogKeys.PYTHON_EXEC
@@ -44,12 +42,6 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnVector}
-import org.apache.spark.util.UninterruptibleThread
-
-private[sql] class PythonRealTimeDriverExchangeAbortedException(cause: Throwable)
-  extends IllegalStateException(
-    "The aborted Python real-time driver result is unacknowledged; " +
-      "this channel cannot be reused", cause)
 
 object PythonStreamingSourceRunner {
   // When the python process for python_streaming_source_runner receives one of the
@@ -198,117 +190,17 @@ class PythonStreamingSourceRunner(
     SupportedFeatures(admissionControl, availableNow, realTimeMode)
   }
 
-  private class RealTimeExchange {
-    val completed = new CountDownLatch(1)
-    val graceStarted = new AtomicBoolean(false)
-  }
-
-  private val abortedExchange = new RealTimeExchange
-  private val activeRealTimeExchange = new AtomicReference[RealTimeExchange]()
-  private val realTimeStopRequested = new AtomicBoolean(false)
-
-  protected def realTimeDriverStopGraceMs: Long = WORKER_STOP_TIMEOUT_MS
-
-  private def armRealTimeStopGrace(exchange: RealTimeExchange): Unit = {
-    if ((exchange ne abortedExchange) && exchange.graceStarted.compareAndSet(false, true)) {
-      val monitor = new Thread("python-real-time-driver-stop") {
-        setDaemon(true)
-
-        override def run(): Unit = {
-          try {
-            if (!exchange.completed.await(realTimeDriverStopGraceMs, TimeUnit.MILLISECONDS)) {
-              abortRealTimeExchange(exchange)
-            }
-          } catch {
-            case NonFatal(error) =>
-              logWarning("Failed to stop a Python real-time driver exchange", error)
-          }
-        }
-      }
-      monitor.start()
-    }
-  }
-
-  def beginRealTimeStop(): Unit = {
-    realTimeStopRequested.set(true)
-    Option(activeRealTimeExchange.get()).foreach(armRealTimeStopGrace)
-  }
-
-  private def abortedRealTimeExchange(isCommit: Boolean, error: Throwable): Throwable = {
-    if (isCommit) new PythonRealTimeDriverExchangeAbortedException(error)
-    else {
-      val interrupted = new InterruptedIOException(
-        "The aborted Python real-time driver result is unacknowledged; " +
-          "this channel cannot be reused")
-      interrupted.initCause(error)
-      interrupted
-    }
-  }
-
-  private def withRealTimeExchange[T](isCommit: Boolean = false)(body: => T): T = {
-    val exchange = new RealTimeExchange
-    if (!activeRealTimeExchange.compareAndSet(null, exchange)) {
-      if (activeRealTimeExchange.get() eq abortedExchange) {
-        throw abortedRealTimeExchange(isCommit, null)
-      }
-      throw new IllegalStateException("A Python real-time driver exchange is already active")
-    }
-    if (realTimeStopRequested.get()) armRealTimeStopGrace(exchange)
-    try {
-      val result = Thread.currentThread() match {
-        case thread: UninterruptibleThread => thread.runUninterruptibly(body)
-        case _ => body
-      }
-      activeRealTimeExchange.compareAndSet(exchange, null)
-      result
-    } catch {
-      case error: SparkException
-          if error.getCondition == "PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR" =>
-        activeRealTimeExchange.compareAndSet(exchange, abortedExchange)
-        stop()
-        throw error
-      case NonFatal(error) =>
-        if (activeRealTimeExchange.compareAndSet(exchange, abortedExchange)) {
-          stop()
-          throw error
-        }
-        if (activeRealTimeExchange.get() eq abortedExchange) {
-          throw abortedRealTimeExchange(isCommit, error)
-        }
-        throw error
-    } finally {
-      exchange.completed.countDown()
-    }
-  }
-
-  private def withDriverExchange[T](isCommit: Boolean = false)(body: => T): T = {
-    if (realTimeMode) withRealTimeExchange(isCommit)(body) else body
-  }
-
-  private def abortRealTimeExchange(exchange: RealTimeExchange): Unit = {
-    if ((exchange ne abortedExchange) &&
-        activeRealTimeExchange.compareAndSet(exchange, abortedExchange)) {
-      logWarning("Aborting the active Python real-time driver exchange after its stop grace. " +
-        "Its result may be unacknowledged; pending callbacks cannot reuse this channel.")
-      stop()
-    }
-  }
-
-  def abortActiveRealTimeExchange(): Unit = {
-    Option(activeRealTimeExchange.get()).foreach(abortRealTimeExchange)
-  }
-
   private var realTimeMode = false
   def isRealTimeMode: Boolean = realTimeMode
 
-  def prepareForRealTimeMode(): Unit = withRealTimeExchange() {
+  def prepareForRealTimeMode(): Unit = {
     dataOut.writeInt(PREPARE_FOR_REAL_TIME_MODE_FUNC_ID)
     dataOut.flush()
     require(readStatus(dataIn, "prepare real-time mode") == 0)
     realTimeMode = true
   }
 
-  def planRealTimePartitions(start: String): Array[Array[Byte]] = withRealTimeExchange() {
+  def planRealTimePartitions(start: String): Array[Array[Byte]] = {
     dataOut.writeInt(PLAN_REAL_TIME_PARTITIONS_FUNC_ID)
     PythonWorkerUtils.writeUTF(start, dataOut)
     dataOut.flush()
@@ -319,14 +211,14 @@ class PythonStreamingSourceRunner(
     }
   }
 
-  def mergeOffsets(offsets: Array[String]): String = withRealTimeExchange() {
+  def mergeOffsets(offsets: Array[String]): String = {
     dataOut.writeInt(MERGE_OFFSETS_FUNC_ID)
     PythonWorkerUtils.writeUTF(offsets.mkString("[", ",", "]"), dataOut)
     dataOut.flush()
     PythonWorkerUtils.readUTF(readStatus(dataIn, "merge offsets"), dataIn)
   }
 
-  def getDefaultReadLimit(): String = withDriverExchange() {
+  def getDefaultReadLimit(): String = {
     dataOut.writeInt(GET_DEFAULT_READ_LIMIT_FUNC_ID)
     dataOut.flush()
 
@@ -340,7 +232,7 @@ class PythonStreamingSourceRunner(
     PythonWorkerUtils.readUTF(len, dataIn)
   }
 
-  def reportLatestOffset(): String = withDriverExchange() {
+  def reportLatestOffset(): String = {
     dataOut.writeInt(REPORT_LATEST_OFFSET_FUNC_ID)
     dataOut.flush()
 
@@ -372,7 +264,7 @@ class PythonStreamingSourceRunner(
   /**
    * Invokes latestOffset() function of the stream reader and receive the return value.
    */
-  def latestOffset(): String = withDriverExchange() {
+  def latestOffset(): String = {
     dataOut.writeInt(LATEST_OFFSET_FUNC_ID)
     dataOut.flush()
     val len = dataIn.readInt()
@@ -384,7 +276,7 @@ class PythonStreamingSourceRunner(
     PythonWorkerUtils.readUTF(len, dataIn)
   }
 
-  def latestOffset(startOffset: Offset, limit: ReadLimit): String = withDriverExchange() {
+  def latestOffset(startOffset: Offset, limit: ReadLimit): String = {
     dataOut.writeInt(LATEST_OFFSET_ADMISSION_CONTROL_FUNC_ID)
     PythonWorkerUtils.writeUTF(startOffset.json, dataOut)
     limit match {
@@ -414,7 +306,7 @@ class PythonStreamingSourceRunner(
   /**
    * Invokes initialOffset() function of the stream reader and receive the return value.
    */
-  def initialOffset(): String = withDriverExchange() {
+  def initialOffset(): String = {
     dataOut.writeInt(INITIAL_OFFSET_FUNC_ID)
     dataOut.flush()
     val len = dataIn.readInt()
@@ -466,7 +358,7 @@ class PythonStreamingSourceRunner(
   /**
    * Invokes commit(end) function of the stream reader and receive the return value.
    */
-  def commit(end: String): Unit = withDriverExchange(isCommit = true) {
+  def commit(end: String): Unit = {
     dataOut.writeInt(COMMIT_FUNC_ID)
     PythonWorkerUtils.writeUTF(end, dataOut)
     dataOut.flush()

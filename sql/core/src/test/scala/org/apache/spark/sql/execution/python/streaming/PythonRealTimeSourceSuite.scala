@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.python.streaming
 
 import java.io.File
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
@@ -1120,12 +1120,12 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
 
   private val driverStopCases = for {
     stage <- Seq("response", "header", "body", "ack")
-    mode <- Seq("complete", "timeout")
+    mode <- Seq("complete", "interrupt")
   } yield (stage, mode)
 
-  (driverStopCases ++ Seq(("response", "grace"), ("ack", "grace"),
-      ("response", "async-error"))).foreach { case (stage, stopMode) =>
-    test(s"driver exchange retains framing until completion or timeout - $stage $stopMode") {
+  // Fail the first checkpoint while a later driver call is active, before commits are eligible.
+  (driverStopCases :+ (("response", "async-error"))).foreach { case (stage, stopMode) =>
+    test(s"driver exchange completes or is interrupted - $stage $stopMode") {
       val forceStop = stopMode != "complete"
       // Split actual socket writes to pause at deterministic protocol boundaries.
       val callbacks = s"""
@@ -1175,7 +1175,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         .replace(s"class $sourceName(DataSource):", callbacks).replace(
           "def planInputPartitions(self, start):",
           s"""def planInputPartitions(self, start):
-             |        if ("$stage" != "ack" and start["0"] >= 6 and
+             |        if ("$stage" != "ack" and
+             |                start["0"] >= (3 if "$stopMode" == "async-error" else 6) and
              |                self.options.get("gated", "true") == "true"):
              |            if "$stage" == "response":
              |                self.pause()
@@ -1190,14 +1191,14 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
              |                serializer._write_with_length = write""".stripMargin)
       registerSource(gated)
       withSQLConf(
-        SQLConf.STREAMING_STOP_TIMEOUT.key -> (if (stopMode == "timeout") "2s" else "0ms"),
+        SQLConf.STREAMING_STOP_TIMEOUT.key -> "0ms",
         SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
         SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
         SQLConf.STREAMING_CHECKPOINT_FILE_MANAGER_CLASS.parent.key ->
           classOf[FailureInjectionCheckpointFileManager].getName,
-        // The ACK must start during normal execution while its Python worker is live.
+        // Commit ACKs must start during normal execution while the Python worker is live.
         SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
-          (stage != "ack").toString) {
+          (stopMode == "async-error").toString) {
         withTempDir { directory =>
           val entered = new File(directory, "entered")
           val release = new File(directory, "release")
@@ -1205,7 +1206,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           val checkpoint = new File(directory, "checkpoint")
           val injection = FailureInjectionFileSystem.registerTempPath(checkpoint.getPath)
           val semaphore = FailureInjectionFileSystem.createAtomicDelaySemaphore
-          if (stage != "ack") injection.delayCreateAtomicRegex = Seq(".*/offsets/1")
+          if (stopMode == "async-error") injection.delayCreateAtomicRegex = Seq(".*/offsets/0")
           val event = new AtomicReference[StreamingQueryListener.QueryTerminatedEvent]()
           val listener = new StreamingQueryListener {
             override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = {}
@@ -1217,157 +1218,144 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             }
           }
           spark.streams.addListener(listener)
-          def start(gate: Boolean): StreamingQuery = spark.readStream.format(sourceName)
-            .option("gatePath", entered.getCanonicalPath).option("end", "9")
-            .option("idleafter", "true").option("gated", gate)
-            .option("releasePath", release.getCanonicalPath)
-            .option("commitPath", callbackPath.getCanonicalPath).load()
-            .writeStream.outputMode("update").option("mode", "atLeastOnce")
-            .option("checkpointLocation", checkpoint.getCanonicalPath)
-            .foreach(new ForeachWriter[Row] {
-              override def open(partitionId: Long, epochId: Long): Boolean = true
-              override def process(row: Row): Unit = {}
-              override def close(errorOrNull: Throwable): Unit = {}
-            }).trigger(RealTimeTrigger("1 second")).start()
-          val query = start(gate = true)
-          val execution = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
-          val uncaught = new AtomicReference[Throwable]()
-          execution.queryExecutionThread.setUncaughtExceptionHandler(
-            (_: Thread, error: Throwable) => uncaught.set(error))
-          val stopError = new AtomicReference[Throwable]()
-          val stopElapsedNs = new AtomicLong()
-          val stopStartedNs = new AtomicLong()
-          val stopper = new Thread(() => {
-            val started = System.nanoTime()
-            stopStartedNs.set(started)
-            try query.stop() catch { case error: Throwable => stopError.set(error) }
-            finally stopElapsedNs.set(System.nanoTime() - started)
-          })
+          val previousClock = LowLatencyClock.getClock
           try {
-            val firstWait = entered
-            eventually(timeout(30.seconds)) { assert(firstWait.length() > 0) }
-            if (stage == "ack") {
-              assert(callbackPath.exists())
-              eventually(timeout(30.seconds)) {
-                val frames = execution.queryExecutionThread.getStackTrace.map(_.getMethodName)
-                assert(frames.contains("commit") && frames.contains("readInt"))
+            LowLatencyClock.setClock(new ManualClock(0))
+            PythonRealTimeSinkGate.firstRow = new CountDownLatch(1)
+            PythonRealTimeSinkGate.release = new CountDownLatch(1)
+            def start(gate: Boolean): StreamingQuery = spark.readStream.format(sourceName)
+              .option("gatePath", entered.getCanonicalPath).option("end", "9")
+              .option("idleafter", "true").option("gated", gate)
+              .option("releasePath", release.getCanonicalPath)
+              .option("commitPath", callbackPath.getCanonicalPath).load()
+              .writeStream.outputMode("update").option("mode", "atLeastOnce")
+              .option("checkpointLocation", checkpoint.getCanonicalPath)
+              .foreach(new ForeachWriter[Row] {
+                override def open(partitionId: Long, epochId: Long): Boolean = true
+                override def process(row: Row): Unit = {
+                  if (row.getInt(0) % 3 == 0) {
+                    LowLatencyClock.getClock.asInstanceOf[ManualClock].advance(1000)
+                  }
+                  if (gate && !forceStop && row.getInt(0) == 7) {
+                    PythonRealTimeSinkGate.firstRow.countDown()
+                    PythonRealTimeSinkGate.release.await()
+                  }
+                }
+                override def close(errorOrNull: Throwable): Unit = {}
+              }).trigger(RealTimeTrigger("1 second")).start()
+            val query = start(gate = true)
+            val execution = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
+            val uncaught = new AtomicReference[Throwable]()
+            execution.queryExecutionThread.setUncaughtExceptionHandler(
+              (_: Thread, error: Throwable) => uncaught.set(error))
+            val stopError = new AtomicReference[Throwable]()
+            val stopper = new Thread(() => {
+              try query.stop() catch { case error: Throwable => stopError.set(error) }
+            })
+            try {
+              val firstWait = entered
+              eventually(timeout(30.seconds)) { assert(firstWait.length() > 0) }
+              def callbacks: Vector[String] = {
+                if (!callbackPath.exists()) return Vector.empty
+                val input = scala.io.Source.fromFile(callbackPath)
+                try input.getLines().toVector finally input.close()
               }
               val input = scala.io.Source.fromFile(firstWait)
               val pid = try input.mkString.toLong finally input.close()
-              assert(ProcessHandle.of(pid).isPresent && ProcessHandle.of(pid).get().isAlive)
-              stopper.start()
-              if (!forceStop) {
-                eventually(timeout(10.seconds)) {
-                  assert(stopper.getStackTrace.exists {
-                    _.getMethodName == "interruptAndAwaitExecutionThreadTermination"
-                  })
-                }
-                release.createNewFile()
+              val completedCallbacks = Vector(s"$pid:3", s"$pid:6")
+              val heldCallbacks = if (stopMode == "async-error") {
+                Vector.empty[String]
+              } else if (stage == "ack") {
+                Vector(s"$pid:3")
+              } else {
+                completedCallbacks
               }
-            } else {
-              assert(semaphore.hasQueuedThreads)
-              assert(!callbackPath.exists())
+              assert(callbacks == heldCallbacks)
+              if (stage == "ack") {
+                assert(callbackPath.exists())
+                eventually(timeout(30.seconds)) {
+                  val frames = execution.queryExecutionThread.getStackTrace.map(_.getMethodName)
+                  assert(frames.contains("commit") && frames.contains("readInt"))
+                }
+                assert(ProcessHandle.of(pid).isPresent && ProcessHandle.of(pid).get().isAlive)
+              } else {
+                if (stopMode == "async-error") assert(semaphore.hasQueuedThreads)
+                if (stopMode == "async-error") assert(!callbackPath.exists())
+                eventually(timeout(30.seconds)) {
+                  val frames = execution.queryExecutionThread.getStackTrace.map(_.getMethodName)
+                  assert(frames.contains("planRealTimePartitions"))
+                  assert(frames.contains(if (stage == "body") "readBytes" else "readStatus"))
+                }
+                if (stopMode == "async-error") {
+                  injection.failureCreateAtomicRegex = Seq(".*/offsets/0")
+                  injection.delayCreateAtomicRegex = Seq.empty
+                  semaphore.release()
+                }
+              }
+              if (!forceStop) {
+                release.createNewFile()
+                assert(PythonRealTimeSinkGate.firstRow.await(30, TimeUnit.SECONDS),
+                  "held plan did not deliver row 7 before stop")
+                assert(callbacks == completedCallbacks)
+              }
+              if (stopMode != "async-error") stopper.start()
+              stopper.join(10000)
+              assert(!stopper.isAlive)
+              assert(stopError.get() == null)
+              if (stopMode == "async-error") {
+                eventually(timeout(30.seconds)) {
+                  assert(query.exception.exists(_.cause.getMessage.contains(
+                    "STREAMING_ASYNC_OPERATION_FAILED")))
+                }
+              }
               eventually(timeout(30.seconds)) {
-                val frames = execution.queryExecutionThread.getStackTrace.map(_.getMethodName)
-                assert(frames.contains("planRealTimePartitions"))
-                assert(frames.contains(if (stage == "body") "readBytes" else "readStatus"))
+                assert(!execution.queryExecutionThread.isAlive)
+                assert(spark.streams.get(query.id) == null, s"uncaught=${uncaught.get()}")
+                assert(event.get() != null && event.get().runId == query.runId)
+              }
+              assert(uncaught.get() == null)
+              eventually(timeout(30.seconds)) {
+                assert(!ProcessHandle.of(pid).isPresent || !ProcessHandle.of(pid).get().isAlive)
               }
               if (stopMode == "async-error") {
-                injection.failureCreateAtomicRegex = Seq(".*/commits/1")
-                injection.delayCreateAtomicRegex = Seq.empty
-                semaphore.release()
+                assert(query.exception.exists(_.cause.getMessage.contains(
+                  "STREAMING_ASYNC_OPERATION_FAILED")))
+                assert(event.get().errorClassOnException.contains(
+                  "STREAMING_ASYNC_OPERATION_FAILED"))
+                assert(event.get().exception.exists(_.contains("Fake File System")))
               } else {
-                stopper.start()
+                assert(query.exception.isEmpty, query.exception.toString)
+                assert(event.get().exception.isEmpty)
               }
               if (!forceStop) {
-                release.createNewFile()
+                assert(callbacks == completedCallbacks)
+              } else {
+                assert(callbacks == heldCallbacks)
+              }
+              injection.failureCreateAtomicRegex = Seq.empty
+              val restarted = start(gate = false)
+              try {
                 eventually(timeout(30.seconds)) {
-                  assert(execution.queryExecutionThread.getStackTrace.exists { frame =>
-                    frame.getClassName ==
-                      classOf[AsyncProgressTrackingMicroBatchExecution].getName &&
-                      frame.getMethodName == "cleanup"
-                  })
+                  assert(restarted.exception.isEmpty, restarted.exception.toString)
+                  assert(restarted.lastProgress != null)
                 }
-                injection.delayCreateAtomicRegex = Seq.empty
-                semaphore.release()
-              }
-              if (stopMode == "grace") {
-                val input = scala.io.Source.fromFile(firstWait)
-                val pid = try input.mkString.toLong finally input.close()
-                eventually(timeout(20.seconds)) {
-                  assert(!ProcessHandle.of(pid).isPresent || !ProcessHandle.of(pid).get().isAlive)
-                }
-                assert(System.nanoTime() - stopStartedNs.get() >= 10.seconds.toNanos)
-                injection.delayCreateAtomicRegex = Seq.empty
-                semaphore.release()
-              }
-            }
-            stopper.join(if (stopMode == "grace") 30000 else 10000)
-            assert(!stopper.isAlive)
-            if (stopMode == "grace") {
-              assert(stopElapsedNs.get() >= 10.seconds.toNanos)
-            }
-            if (stopMode == "timeout") {
-              assert(stopError.get().isInstanceOf[java.util.concurrent.TimeoutException])
-              assert(stopElapsedNs.get() >= 2.seconds.toNanos)
-              assert(stopError.get().getMessage.contains(SQLConf.STREAMING_STOP_TIMEOUT.key))
-            } else {
-              assert(stopError.get() == null)
-            }
-            if (stopMode == "timeout" && stage != "ack") {
+              } finally restarted.stop()
+              assert(restarted.exception.isEmpty, restarted.exception.toString)
+              assert(spark.streams.get(restarted.id) == null)
+            } finally {
               injection.delayCreateAtomicRegex = Seq.empty
+              injection.failureCreateAtomicRegex = Seq.empty
               semaphore.release()
+              release.createNewFile()
+              PythonRealTimeSinkGate.release.countDown()
+              stopper.join(10000)
+              if (execution.queryExecutionThread.isAlive) query.stop()
+              semaphore.drainPermits()
+              spark.streams.removeListener(listener)
+              FailureInjectionFileSystem.removePathFromTempToInjectionState(checkpoint.getPath)
             }
-            eventually(timeout(30.seconds)) {
-              assert(!execution.queryExecutionThread.isAlive)
-              assert(spark.streams.get(query.id) == null)
-              assert(event.get() != null && event.get().runId == query.runId)
-            }
-            assert(uncaught.get() == null)
-            val input = scala.io.Source.fromFile(firstWait)
-            val pid = try input.mkString.toLong finally input.close()
-            eventually(timeout(30.seconds)) {
-              assert(!ProcessHandle.of(pid).isPresent || !ProcessHandle.of(pid).get().isAlive)
-            }
-            if (!forceStop) {
-              assert(query.exception.isEmpty, query.exception.toString)
-              assert(event.get().exception.isEmpty)
-            } else if (stopMode == "async-error") {
-              assert(query.exception.exists(_.cause.getMessage.contains(
-                "STREAMING_ASYNC_OPERATION_FAILED")))
-              assert(event.get().errorClassOnException.contains("STREAMING_ASYNC_OPERATION_FAILED"))
-              assert(event.get().exception.exists(_.contains("Fake File System")))
-              assert(event.get().exception.exists(_.contains("unacknowledged")))
-            } else {
-              assert(query.exception.exists(_.getMessage.contains("unacknowledged")))
-              assert(event.get().exception.exists(_.contains("unacknowledged")))
-            }
-            if (!forceStop || stage == "ack") {
-              val input = scala.io.Source.fromFile(callbackPath)
-              try assert(input.getLines().toVector == Vector(s"$pid:3")) finally input.close()
-            } else {
-              assert(!callbackPath.exists())
-            }
-            injection.failureCreateAtomicRegex = Seq.empty
-            val restarted = start(gate = false)
-            try {
-              eventually(timeout(30.seconds)) {
-                assert(restarted.exception.isEmpty, restarted.exception.toString)
-                assert(restarted.lastProgress != null)
-              }
-            } finally restarted.stop()
-            assert(restarted.exception.isEmpty, restarted.exception.toString)
-            assert(spark.streams.get(restarted.id) == null)
           } finally {
-            injection.delayCreateAtomicRegex = Seq.empty
-            injection.failureCreateAtomicRegex = Seq.empty
-            semaphore.release()
-            release.createNewFile()
-            stopper.join(10000)
-            if (execution.queryExecutionThread.isAlive) query.stop()
-            semaphore.drainPermits()
-            spark.streams.removeListener(listener)
-            FailureInjectionFileSystem.removePathFromTempToInjectionState(checkpoint.getPath)
+            LowLatencyClock.setClock(previousClock)
           }
         }
       }
@@ -1431,11 +1419,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           execution.queryExecutionThread.setUncaughtExceptionHandler(
             (_: Thread, error: Throwable) => uncaught.set(error))
           val stopError = new AtomicReference[Throwable]()
-          val elapsed = new AtomicLong()
           val stopper = new Thread(() => {
-            val started = System.nanoTime()
             try query.stop() catch { case error: Throwable => stopError.set(error) }
-            finally elapsed.set(System.nanoTime() - started)
           })
           try {
             eventually(timeout(30.seconds)) {
@@ -1452,14 +1437,9 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             val idle = readPid(peerPid)
             assert(active != idle)
             stopper.start()
-            eventually(timeout(2.seconds)) {
-              assert(stopper.getState == Thread.State.TIMED_WAITING)
-            }
-            assert(ProcessHandle.of(idle).isPresent && ProcessHandle.of(idle).get().isAlive)
             stopper.join(10000)
             assert(!stopper.isAlive)
-            assert(stopError.get().isInstanceOf[java.util.concurrent.TimeoutException])
-            assert(elapsed.get() >= 2.seconds.toNanos)
+            assert(stopError.get() == null)
             eventually(timeout(30.seconds)) {
               assert(!execution.queryExecutionThread.isAlive)
               assert(spark.streams.get(query.id) == null)
@@ -1525,7 +1505,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  test("driver exchanges preserve an interrupt set before their request") {
+  test("a preinterrupted driver request closes its channel before a later commit") {
     val source = registerSource()
     val ds = new PythonDataSourceV2
     ds.setShortName(sourceName)
@@ -1534,17 +1514,18 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     val runner = new PythonStreamingSourceRunner(source.createPythonFunction(
       ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource), schema)
     val failure = new AtomicReference[Throwable]()
-    val restored = new AtomicBoolean(false)
     val thread = new UninterruptibleThread("python-rtm-preinterrupted-driver-test") {
       override def run(): Unit = {
         try {
           Thread.currentThread().interrupt()
-          val pairs = runner.planRealTimePartitions("""{"0":0}""")
-          restored.set(Thread.currentThread().isInterrupted)
-          assert(pairs.length == 1)
+          intercept[java.nio.channels.ClosedByInterruptException] {
+            runner.planRealTimePartitions("""{"0":0}""")
+          }
+          assert(Thread.currentThread().isInterrupted)
           Thread.interrupted()
-          assert(parse(runner.mergeOffsets(Array("""{"partition":0,"offset":3}"""))) ==
-            parse("""{"0":3}"""))
+          intercept[java.nio.channels.ClosedChannelException] {
+            runner.commit("""{"0":0}""")
+          }
         } catch {
           case error: Throwable => failure.set(error)
         }
@@ -1556,14 +1537,14 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       thread.start()
       thread.join(10000)
       assert(!thread.isAlive)
-      assert(restored.get())
       Option(failure.get()).foreach(error => throw error)
     } finally runner.stop()
   }
 
-  test("an exchange begun after stop receives its own bounded grace") {
+  test("an interrupted partial driver response rejects a later commit") {
     withTempDir { directory =>
       val marker = new File(directory, "driver")
+      val partial = new File(directory, "partial")
       val source = registerSource(sourceScript.replace("import time", "import time\nimport os")
         .replace("self.options = options",
           """self.options = options
@@ -1571,17 +1552,22 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             |            output.write(str(os.getpid()))""".stripMargin)
         .replace("def planInputPartitions(self, start):",
           """def planInputPartitions(self, start):
+            |        import inspect
+            |        stream = inspect.currentframe().f_back.f_locals["outfile"]
+            |        stream.write(b"\x00\x00")
+            |        stream.flush()
+            |        with open(self.options["partial"], "w") as output:
+            |            output.write("half header")
             |        time.sleep(600)""".stripMargin))
       val ds = new PythonDataSourceV2
       ds.setShortName(sourceName)
       val schema = StructType.fromDDL("id INT")
-      val options = new CaseInsensitiveStringMap(Map("marker" -> marker.getCanonicalPath).asJava)
+      val options = new CaseInsensitiveStringMap(Map(
+        "marker" -> marker.getCanonicalPath, "partial" -> partial.getCanonicalPath).asJava)
       val runner = new PythonStreamingSourceRunner(source.createPythonFunction(
-        ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource), schema) {
-        override protected def realTimeDriverStopGraceMs: Long = 200L
-      }
+        ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource), schema)
       val failure = new AtomicReference[Throwable]()
-      val thread = new UninterruptibleThread("python-rtm-late-driver-exchange-test") {
+      val thread = new UninterruptibleThread("python-rtm-partial-driver-response-test") {
         override def run(): Unit = {
           try runner.planRealTimePartitions("""{"0":0}""")
           catch { case error: Throwable => failure.set(error) }
@@ -1590,21 +1576,29 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       try {
         runner.init()
         runner.prepareForRealTimeMode()
-        runner.beginRealTimeStop()
         thread.start()
+        eventually(timeout(10.seconds)) {
+          assert(partial.length() > 0)
+          assert(thread.getStackTrace.exists(_.getMethodName == "readInt"))
+        }
+        thread.interrupt()
         thread.join(10000)
         assert(!thread.isAlive)
-        assert(failure.get().isInstanceOf[java.io.InterruptedIOException])
-        val poisoned = intercept[PythonRealTimeDriverExchangeAbortedException] {
+        assert(failure.get().isInstanceOf[java.nio.channels.ClosedByInterruptException])
+        intercept[java.nio.channels.ClosedChannelException] {
           runner.commit("""{"0":0}""")
         }
-        assert(poisoned.getMessage.contains("unacknowledged"))
+        runner.stop()
         val input = scala.io.Source.fromFile(marker)
         val pid = try input.mkString.toLong finally input.close()
         eventually(timeout(30.seconds)) {
           assert(!ProcessHandle.of(pid).isPresent || !ProcessHandle.of(pid).get().isAlive)
         }
-      } finally runner.stop()
+      } finally {
+        thread.interrupt()
+        runner.stop()
+        thread.join(10000)
+      }
     }
   }
 
