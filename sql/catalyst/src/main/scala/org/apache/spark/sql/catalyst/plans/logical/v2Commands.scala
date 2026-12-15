@@ -1255,11 +1255,7 @@ object DescribeColumn {
    * `Alias(GetMapValue(m, Literal("x")), "x")`. Reading them from the extractions keeps field
    * names that contain dots intact.
    */
-  def nestedColumnNameParts(
-      column: org.apache.spark.sql.catalyst.expressions.Expression): Seq[String] = {
-    import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, GetArrayStructFields, GetMapValue, GetStructField, Literal}
-    import org.apache.spark.sql.catalyst.util.toPrettySQL
-    import org.apache.spark.sql.types.StringType
+  def nestedColumnNameParts(column: Expression): Seq[String] = {
     def nameParts(e: Expression): Option[Seq[String]] = e match {
       case Alias(child, _) => nameParts(child)
       case a: Attribute => Some(Seq(a.name))
