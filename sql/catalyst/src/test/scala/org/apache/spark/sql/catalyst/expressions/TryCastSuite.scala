@@ -76,18 +76,27 @@ class TryCastSuite extends CastWithAnsiOnSuite {
     assert(!longKeys.nullable)
     // BIGINT to DOUBLE is an up-cast, but it can merge keys, so the cast can return NULL.
     assert(cast(longKeys, MapType(DoubleType, IntegerType, false)).nullable)
-    assert(cast(Literal.create(Seq(Map(1L -> 1)), ArrayType(MapType(LongType, IntegerType), false)),
-      ArrayType(MapType(DoubleType, IntegerType), true)).nullable)
+    // A nested map that fails becomes NULL in its own nullable slot, not the enclosing value.
+    val arrayOfLongKeys =
+      Literal.create(Seq(Map(1L -> 1)), ArrayType(MapType(LongType, IntegerType), false))
+    assert(!cast(arrayOfLongKeys, ArrayType(MapType(DoubleType, IntegerType), true)).nullable)
     // One-to-one key casts and value-only casts can not fail.
     assert(!cast(longKeys, MapType(LongType, LongType, false)).nullable)
     assert(!cast(Literal.create(Map(1 -> 1), MapType(IntegerType, IntegerType, false)),
       MapType(LongType, IntegerType, false)).nullable)
-    // Interpreted TRY_CAST returns NULL for the failing element, field or map value, so such a
-    // cast can not fill a slot that is not nullable.
+    // TRY_CAST returns NULL for the failing element, field or map value, so such a cast can not
+    // fill a slot that is not nullable, but the slots that hold it can be.
     val mapOfLongKeys = MapType(LongType, IntegerType, false)
     val mapOfDoubleKeys = MapType(DoubleType, IntegerType, false)
     assert(!Cast.canTryCast(ArrayType(mapOfLongKeys, false), ArrayType(mapOfDoubleKeys, false)))
     assert(Cast.canTryCast(ArrayType(mapOfLongKeys, false), ArrayType(mapOfDoubleKeys, true)))
+    assert(Cast.canTryCast(
+      new StructType().add("s", new StructType().add("m", mapOfLongKeys, nullable = false),
+        nullable = false),
+      new StructType().add("s", new StructType().add("m", mapOfDoubleKeys), nullable = false)))
+    assert(Cast.canTryCast(
+      ArrayType(ArrayType(mapOfLongKeys, false), false),
+      ArrayType(ArrayType(mapOfDoubleKeys, true), false)))
     assert(!Cast.canTryCast(
       new StructType().add("m", mapOfLongKeys, nullable = false),
       new StructType().add("m", mapOfDoubleKeys, nullable = false)))
@@ -124,7 +133,8 @@ class TryCastSuite extends CastWithAnsiOnSuite {
     assert(!cast(input, ArrayType(ArrayType(mapOfDoubleKeys, false), true)).resolved)
     val toType = ArrayType(ArrayType(mapOfDoubleKeys, true), true)
     val tryCast = cast(input, toType)
-    assert(tryCast.resolved && tryCast.nullable)
+    // The failing map becomes NULL in its nullable inner slot, so the arrays stay non-null.
+    assert(tryCast.resolved && !tryCast.nullable)
     withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
       // TRY_CAST returns NULL for the map that fails, also below the outermost slot.
       checkEvaluation(tryCast, Seq(Seq(null)))

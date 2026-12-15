@@ -508,6 +508,21 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
     }
   }
 
+  test("TRY_CAST of a NOT NULL struct holding a nullable map whose key cast merges keys") {
+    // The map that fails becomes NULL in its nullable field; the struct around it stays.
+    val tryCast = "TRY_CAST(named_struct('s', named_struct('m', " +
+      "map(id + 9007199254740992L, 1, 9007199254740993L, 2))) " +
+      "AS STRUCT<s: STRUCT<m: MAP<DOUBLE, INT>> NOT NULL>)"
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        val df = spark.range(1).selectExpr(s"$tryCast AS c")
+        assert(!df.schema.head.nullable)
+        checkAnswer(df, Row(Row(Row(null))))
+        checkAnswer(df.selectExpr("c.s IS NULL", "c.s.m IS NULL"), Row(false, true))
+      }
+    }
+  }
+
   test("store assignment of a map whose key cast merges distinct keys") {
     // INSERT casts the keys and values and rebuilds the map with MapFromArrays, which applies
     // spark.sql.mapKeyDedupPolicy, also with the legacy config.

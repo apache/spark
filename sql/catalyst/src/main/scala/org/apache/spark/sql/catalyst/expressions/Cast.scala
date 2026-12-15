@@ -224,7 +224,8 @@ object Cast extends QueryErrorsBase {
 
   // Whether TRY_CAST can put NULL in an array element, map value or struct field that is not
   // nullable, at any depth, where `forceNullable` does not say so, as the other modes fail
-  // instead of returning NULL:
+  // instead of returning NULL. TRY_CAST catches the errors of each nested cast, so a slot becomes
+  // NULL only for a failure of its own cast:
   // - a struct without a uri casts to a NULL FILE. A map key cannot be a FILE in any mode, see
   //   `castsToFile`.
   // - a map cast that fails on a duplicate map key returns NULL, see `mayFailOnDuplicateMapKey`.
@@ -871,24 +872,18 @@ object Cast extends QueryErrorsBase {
     mapKeyCastMayMergeKeys(fromKey, toKey) && ArrayBasedMapBuilder.supportsKeyType(toKey)
 
   /**
-   * Returns whether a cast can fail on a duplicate map key: it casts a map, at any nesting level,
-   * whose keys need deduplication, see `mapKeyCastNeedsDeduplication`. TRY_CAST returns NULL for
-   * such a failure, also when the cast is otherwise an up-cast, e.g. MAP<BIGINT, INT> to
-   * MAP<DOUBLE, INT>. This does not read the configs that make the cast keep duplicate keys or the
-   * last entry, as they are read when the cast runs, after nullability is fixed at analysis.
+   * Returns whether a cast of `from` to `to` is itself a map cast that can fail on a duplicate map
+   * key, as its keys need deduplication, see `mapKeyCastNeedsDeduplication`. TRY_CAST returns NULL
+   * for such a failure, also when the cast is otherwise an up-cast, e.g. MAP<BIGINT, INT> to
+   * MAP<DOUBLE, INT>. A nested map that fails becomes NULL in its own array element, map value or
+   * struct field, as TRY_CAST catches the errors of each nested cast, so this does not look inside
+   * `from`. This does not read the configs that make the cast keep duplicate keys or the last
+   * entry, as they are read when the cast runs, after nullability is fixed at analysis.
    */
   private[sql] def mayFailOnDuplicateMapKey(from: DataType, to: DataType): Boolean =
     (from, to) match {
-      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
-        mapKeyCastNeedsDeduplication(fromKey, toKey) ||
-          mayFailOnDuplicateMapKey(fromValue, toValue)
-      case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
-        mayFailOnDuplicateMapKey(fromElement, toElement)
-      case (StructType(fromFields), StructType(toFields)) =>
-        fromFields.zip(toFields).exists {
-          case (fromField, toField) =>
-            mayFailOnDuplicateMapKey(fromField.dataType, toField.dataType)
-        }
+      case (MapType(fromKey, _, _), MapType(toKey, _, _)) =>
+        mapKeyCastNeedsDeduplication(fromKey, toKey)
       case _ => false
     }
 
