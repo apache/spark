@@ -313,6 +313,14 @@ class Retrying:
         warnings.warn("[RETRIES_EXCEEDED] The maximum number of retries has been exceeded.")
         raise exception
 
+    def no_progress_backoff(self) -> "NoProgressBackoff":
+        """A backoff, by these policies, of a kind of retry that makes no progress."""
+        return NoProgressBackoff([state.policy for state in self._policies])
+
+    def sleep(self, seconds: float) -> None:
+        """Sleeps as before a retry: Ctrl-C ends the sleep, as it ends that of a retry."""
+        self._sleep(seconds)
+
     def __iter__(self) -> Generator[AttemptManager, None, None]:
         """
         Generator function to wrap the exception producing code block.
@@ -406,6 +414,62 @@ class DefaultPolicy(RetryPolicy):
         # other RPCs on deadline: those are non-idempotent or the deadline signals a genuine
         # timeout that retrying won't fix. Keep this in sync with RetryPolicy.scala.
         return False
+
+
+class NoProgressBackoff:
+    """
+    The backoff of a kind of retry that makes no progress, such as the reattach after a stream
+    that the server ended before ResultComplete with no response.
+
+    The first retry since the last progress is made at once, as after progress. Each one after
+    it waits the next backoff of the policy, with its growth and jitter but without its bound on
+    the attempts, less the time since the failed request was sent. So a server that fails at
+    once is retried at the pace of the backoff, while the time that one holds a request open
+    counts towards the wait. A request held open for at least the next backoff is retried at
+    once and leaves the backoff as it is: a server that holds each request open, as the server
+    holds a stream with no results for its `senderMaxStreamDuration`, is retried as soon as it
+    ends one, however long that duration is. A policy with no cap on its backoff, whose own
+    waits do not grow, gets the default policy's cap here, so that its waits grow by its
+    multiplier up to that cap.
+
+    The policy is the first `DefaultPolicy` of `policies`, else the first of them, else the
+    default policy. A new backoff starts after progress.
+    """
+
+    def __init__(self, policies: List[RetryPolicy]) -> None:
+        policy = next((p for p in policies if isinstance(p, DefaultPolicy)), None)
+        if policy is None:
+            policy = policies[0] if policies else DefaultPolicy()
+        max_backoff = policy.max_backoff
+        if max_backoff is None:
+            max_backoff = DefaultPolicy().max_backoff
+        self._policy = RetryPolicy(
+            max_retries=None,
+            initial_backoff=policy.initial_backoff,
+            max_backoff=max_backoff,
+            backoff_multiplier=policy.backoff_multiplier,
+            jitter=policy.jitter,
+            min_jitter_threshold=policy.min_jitter_threshold,
+        )
+        self._state: Optional[RetryPolicyState] = None
+
+    def next_wait(self, since_request: float) -> float:
+        """
+        The time, in seconds, to wait before the next retry, whose failed request was sent
+        `since_request` seconds ago.
+        """
+        if self._state is None:
+            self._state = self._policy.to_state()
+            return 0.0
+        if since_request * 1000 >= self._state._next_wait:
+            # Held open for the whole backoff: no wait is left, and the backoff does not grow,
+            # else a server whose streams last less than the cap would be waited on longer and
+            # longer, by up to the cap less that duration.
+            return 0.0
+        wait_ms = self._state.next_attempt()
+        # With no bound on the attempts, there is always a next one.
+        assert wait_ms is not None
+        return max(0.0, wait_ms / 1000 - since_request)
 
 
 def extract_retry_info(exception: BaseException) -> Optional[error_details_pb2.RetryInfo]:
