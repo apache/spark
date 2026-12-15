@@ -132,9 +132,17 @@ private[sql] object RowLevelAssignmentResolution {
           reordered.map(f => ArrayTransform(array, LambdaFunction(f, Seq(variable))))
             .getOrElse(array)
         }
-        Some(MapFromArrays(
-          transform(MapKeys(value), key, reorderedKey),
-          transform(MapValues(value), mapValue, reorderedValue)))
+        def rebuildMap(map: Expression): Expression = MapFromArrays(
+          transform(MapKeys(map), key, reorderedKey),
+          transform(MapValues(map), mapValue, reorderedValue))
+        if (readsCheaply(value)) {
+          Some(rebuildMap(value))
+        } else {
+          // A computed map is evaluated once and its keys and values are read from the result,
+          // rather than evaluating it again for the keys and for the values.
+          val commonDef = CommonExpressionDef(value)
+          Some(With(rebuildMap(new CommonExpressionRef(commonDef)), Seq(commonDef)))
+        }
       }
 
     case _ =>

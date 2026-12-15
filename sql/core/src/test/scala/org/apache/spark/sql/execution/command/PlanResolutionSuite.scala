@@ -24,7 +24,7 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{mock, when}
 import org.mockito.invocation.InvocationOnMock
 
-import org.apache.spark.SparkUnsupportedOperationException
+import org.apache.spark.{SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{AnalysisException, Row, SaveMode}
 import org.apache.spark.sql.catalyst.{AliasIdentifier, CatalystTypeConverters, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AnalysisTest, Analyzer, AsOfVersion, CreateTableHelper, DescribeCommandHelper, EmptyFunctionRegistry, KeepLegacyOutputs, NoSuchTableException, RelationCache, RelationResolution, ResolvedFieldName, ResolvedFieldPosition, ResolvedIdentifier, ResolvedNamespace, ResolvedTable, ResolvedTempView, ResolveSessionCatalog, RowLevelAssignmentResolution, ShowCommandHelper, TimeTravelSpec, UnresolvedAttribute, UnresolvedFieldPosition, UnresolvedInlineTable, UnresolvedNamespace, UnresolvedPartitionSpec, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTable}
@@ -1862,6 +1862,10 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       // The field names of the column in another order: matched by name.
       assert(assignedAddr("named_struct('zip', 98101, 'city', 'SEA')") == Row("SEA", "98101"))
       assert(assignedAddr("named_struct('ZIP', '98101', 'City', 'SEA')") == Row("SEA", "98101"))
+      // The dotless i and i have different lower cases but the same upper case, I, so
+      // `String.equalsIgnoreCase` matches them.
+      assert(assignedAddr("named_struct('z\u0131p', '98101', 'c\u0131ty', 'SEA')") ==
+        Row("SEA", "98101"))
       assert(assignedAddr("CAST(NULL AS STRUCT<zip: STRING, city: STRING>)") == null)
       // The field names of the column in its order.
       assert(assignedAddr("named_struct('city', 'SEA', 'zip', '98101')") == Row("SEA", "98101"))
@@ -1998,10 +2002,29 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     }
   }
 
-  // Resolves the assignment of the value to a column of the given type and evaluates the value.
-  private def evalResolvedAssignment(keyType: DataType, value: Expression): Any = {
+  test("SPARK-62961: UPDATE on a table without row-level operations evaluates a map value " +
+      "whose struct values it matches by name once") {
+    withStructTable {
+      sql("INSERT INTO t VALUES (1, NULL, NULL, NULL), (0, NULL, NULL, NULL)")
+      val update = analyzeWithSession(
+        """UPDATE t SET places = CASE WHEN id > 0
+          |  THEN map('hq', named_struct('lon', CAST(id AS DOUBLE), 'lat', 47.6D)) END
+          |""".stripMargin).asInstanceOf[UpdateTable]
+      val places = update.assignments.head.value
+      // A computed map is evaluated once, rather than once for its keys and once for its values.
+      assert(places.collect { case c: CaseWhen => c }.size == 1, places.treeString)
+      checkUpdatedRows(update, Seq(Row(Map("hq" -> Row(47.6, 1.0))), Row(null)))
+    }
+  }
+
+  // Resolves the assignment of the value to a column of the given type and nullability, and
+  // evaluates the value.
+  private def evalResolvedAssignment(
+      keyType: DataType,
+      value: Expression,
+      keyNullable: Boolean = true): Any = {
     val resolved = RowLevelAssignmentResolution.resolveAssignment(
-      Assignment(AttributeReference("col", keyType)(), value)).value
+      Assignment(AttributeReference("col", keyType, keyNullable)(), value)).value
     assert(resolved.resolved, resolved.treeString)
     CatalystTypeConverters.convertToScala(resolved.eval(), resolved.dataType)
   }
@@ -2019,6 +2042,19 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
         val value = If(Literal(condition), notNullBA, Literal(null, notNullBA.dataType))
         assert(evalResolvedAssignment(notNullAB, value) == expected)
       }
+    }
+  }
+
+  test("SPARK-62961: matching struct fields by name keeps the NOT NULL check of the column") {
+    withStructAssignmentByName {
+      // A value that may be NULL, with NOT NULL fields, into a NOT NULL struct of NOT NULL fields.
+      def value(condition: Boolean): Expression =
+        If(Literal(condition), notNullBA, Literal(null, notNullBA.dataType))
+      assert(evalResolvedAssignment(notNullAB, value(true), keyNullable = false) == Row(2, 1))
+      val e = intercept[SparkRuntimeException] {
+        evalResolvedAssignment(notNullAB, value(false), keyNullable = false)
+      }
+      assert(e.getCondition == "NOT_NULL_ASSERT_VIOLATION", e.getMessage)
     }
   }
 
