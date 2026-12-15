@@ -1578,6 +1578,110 @@ NULL
 
 
 -- !query
+SELECT try_add(date_from_unix_date(2147483647), interval 1 second)
+-- !query schema
+struct<try_add(date_from_unix_date(2147483647), INTERVAL '01' SECOND):timestamp>
+-- !query output
+NULL
+
+
+-- !query
+SELECT try_add(interval 1 second, date_from_unix_date(2147483647))
+-- !query schema
+struct<try_add(INTERVAL '01' SECOND, date_from_unix_date(2147483647)):timestamp>
+-- !query output
+NULL
+
+
+-- !query
+SELECT try_subtract(date_from_unix_date(2147483647), interval 1 second)
+-- !query schema
+struct<try_subtract(date_from_unix_date(2147483647), INTERVAL '01' SECOND):timestamp>
+-- !query output
+NULL
+
+
+-- !query
+SELECT try_subtract(date_from_unix_date(2147483647), timestamp'2024-01-10 00:00:00')
+-- !query schema
+struct<try_subtract(date_from_unix_date(2147483647), TIMESTAMP '2024-01-10 00:00:00'):interval day to second>
+-- !query output
+NULL
+
+
+-- !query
+SELECT try_subtract(timestamp'2024-01-10 00:00:00', date_from_unix_date(2147483647))
+-- !query schema
+struct<try_subtract(TIMESTAMP '2024-01-10 00:00:00', date_from_unix_date(2147483647)):interval day to second>
+-- !query output
+NULL
+
+
+-- !query
+SELECT try_add(date_from_unix_date(2147483647 - i), interval 1 second),
+  try_add(interval 1 second, date_from_unix_date(2147483647 - i)),
+  try_subtract(date_from_unix_date(2147483647 - i), interval 1 second),
+  try_subtract(date_from_unix_date(2147483647 - i), timestamp'2024-01-10 00:00:00'),
+  try_subtract(timestamp'2024-01-10 00:00:00', date_from_unix_date(2147483647 - i))
+FROM try_args
+-- !query schema
+struct<try_add(date_from_unix_date((2147483647 - i)), INTERVAL '01' SECOND):timestamp,try_add(INTERVAL '01' SECOND, date_from_unix_date((2147483647 - i))):timestamp,try_subtract(date_from_unix_date((2147483647 - i)), INTERVAL '01' SECOND):timestamp,try_subtract(date_from_unix_date((2147483647 - i)), TIMESTAMP '2024-01-10 00:00:00'):interval day to second,try_subtract(TIMESTAMP '2024-01-10 00:00:00', date_from_unix_date((2147483647 - i))):interval day to second>
+-- !query output
+NULL	NULL	NULL	NULL	NULL
+
+
+-- !query
+SELECT try_add(date_from_unix_date(CAST(s AS INT)), interval 1 second) FROM try_args
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkNumberFormatException
+{
+  "errorClass" : "CAST_INVALID_INPUT",
+  "sqlState" : "22018",
+  "messageParameters" : {
+    "ansiConfig" : "\"spark.sql.ansi.enabled\"",
+    "expression" : "'0x'",
+    "sourceType" : "\"STRING\"",
+    "targetType" : "\"INT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 36,
+    "stopIndex" : 49,
+    "fragment" : "CAST(s AS INT)"
+  } ]
+}
+
+
+-- !query
+SELECT try_subtract(date_from_unix_date(CAST(s AS INT)), timestamp'2024-01-10 00:00:00')
+FROM try_args
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkNumberFormatException
+{
+  "errorClass" : "CAST_INVALID_INPUT",
+  "sqlState" : "22018",
+  "messageParameters" : {
+    "ansiConfig" : "\"spark.sql.ansi.enabled\"",
+    "expression" : "'0x'",
+    "sourceType" : "\"STRING\"",
+    "targetType" : "\"INT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 41,
+    "stopIndex" : 54,
+    "fragment" : "CAST(s AS INT)"
+  } ]
+}
+
+
+-- !query
 SELECT try_subtract(interval 1 year, make_ym_interval(CAST('x' AS INT), 0))
 -- !query schema
 struct<>

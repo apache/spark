@@ -902,7 +902,10 @@ abstract class TypeCoercionHelper {
    * children to expected types.
    */
   object DateTimeOperationsTypeCoercion {
-    def apply(expression: Expression): Expression = expression match {
+    def apply(expression: Expression): Expression =
+      TryModeCasts(expression, coerceDateTimeOperands(expression))
+
+    private def coerceDateTimeOperands(expression: Expression): Expression = expression match {
       case d @ DateAdd(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _, _) =>
         d.copy(startDate = Cast(d.startDate, DateType))
       case d @ DateAdd(StringTypeExpression(), _, _) =>
@@ -938,7 +941,10 @@ abstract class TypeCoercionHelper {
    * children to expected types.
    */
   object AnsiDateTimeOperationsTypeCoercion {
-    def apply(expression: Expression): Expression = expression match {
+    def apply(expression: Expression): Expression =
+      TryModeCasts(expression, coerceDateTimeOperands(expression))
+
+    private def coerceDateTimeOperands(expression: Expression): Expression = expression match {
       case d @ DateAdd(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _, _) =>
         d.copy(startDate = Cast(d.startDate, DateType))
       case d @ DateSub(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _, _) =>

@@ -1076,6 +1076,9 @@ case class Cast(
   } else {
     (child.dataType, dataType) match {
       case (_: StringType, BinaryType) => child.nullable
+      // An up-cast, but a date far from the epoch overflows the microseconds of a timestamp, and
+      // the TRY cast returns NULL for it.
+      case (DateType, TimestampType | TimestampNTZType | _: AnyTimestampNanoType) => true
       case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType)
     }
   }

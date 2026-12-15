@@ -177,6 +177,21 @@ SELECT try_add(date'2024-01-10', make_ym_interval(0, 2147483647 - i)) FROM try_a
 SELECT try_subtract(date'2024-01-10', make_ym_interval(0, i - 2147483647)) FROM try_args;
 SELECT try_subtract(date'2024-01-10', INTERVAL '-178956970-8' YEAR TO MONTH + make_ym_interval(i))
 FROM try_args;
+-- the cast of a date far from the epoch to a timestamp overflows as a part of the operation
+SELECT try_add(date_from_unix_date(2147483647), interval 1 second);
+SELECT try_add(interval 1 second, date_from_unix_date(2147483647));
+SELECT try_subtract(date_from_unix_date(2147483647), interval 1 second);
+SELECT try_subtract(date_from_unix_date(2147483647), timestamp'2024-01-10 00:00:00');
+SELECT try_subtract(timestamp'2024-01-10 00:00:00', date_from_unix_date(2147483647));
+SELECT try_add(date_from_unix_date(2147483647 - i), interval 1 second),
+  try_add(interval 1 second, date_from_unix_date(2147483647 - i)),
+  try_subtract(date_from_unix_date(2147483647 - i), interval 1 second),
+  try_subtract(date_from_unix_date(2147483647 - i), timestamp'2024-01-10 00:00:00'),
+  try_subtract(timestamp'2024-01-10 00:00:00', date_from_unix_date(2147483647 - i))
+FROM try_args;
+SELECT try_add(date_from_unix_date(CAST(s AS INT)), interval 1 second) FROM try_args;
+SELECT try_subtract(date_from_unix_date(CAST(s AS INT)), timestamp'2024-01-10 00:00:00')
+FROM try_args;
 -- interval arithmetic
 SELECT try_subtract(interval 1 year, make_ym_interval(CAST('x' AS INT), 0));
 SELECT try_divide(interval 2 month, 1 / 0);

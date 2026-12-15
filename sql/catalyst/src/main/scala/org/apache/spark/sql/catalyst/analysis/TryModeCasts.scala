@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   NullOnErrorBinaryExpression
 }
+import org.apache.spark.sql.types.DatetimeType
 
 /**
  * Turns the implicit casts that type coercion adds to the operands of an expression in the TRY
@@ -37,14 +38,25 @@ object TryModeCasts {
     if ((original ne coerced) && isTryMode(coerced)) {
       val originalChildren = original.children
       coerced.mapChildren {
-        case c: Cast if c.evalMode == EvalMode.ANSI && !originalChildren.exists(_ eq c) &&
-            !Cast.isTotalCast(c.child.dataType, c.dataType, EvalMode.ANSI) =>
+        case c: Cast if !originalChildren.exists(_ eq c) && canFail(c) =>
           c.copy(evalMode = EvalMode.TRY)
         case other => other
       }
     } else {
       coerced
     }
+  }
+
+  private def canFail(c: Cast): Boolean = {
+    val (from, to) = (c.child.dataType, c.dataType)
+    !Cast.isTotalCast(from, to, c.evalMode) && (c.evalMode match {
+      case EvalMode.ANSI => true
+      // A LEGACY cast between datetime types is the ANSI one, which overflows e.g. for a date far
+      // from the epoch cast to a timestamp. The other LEGACY casts, e.g. from a string, differ
+      // from the TRY ones, and return NULL instead of failing where they cannot convert a value.
+      case EvalMode.LEGACY => from.isInstanceOf[DatetimeType] && to.isInstanceOf[DatetimeType]
+      case EvalMode.TRY => false
+    })
   }
 
   private def isTryMode(e: Expression): Boolean = e match {

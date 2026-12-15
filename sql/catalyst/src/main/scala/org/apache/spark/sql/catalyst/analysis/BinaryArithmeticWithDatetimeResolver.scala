@@ -72,11 +72,11 @@ object BinaryArithmeticWithDatetimeResolver {
         case (DateType, DayTimeIntervalType(DAY, DAY)) =>
           DateAdd(l, ExtractANSIIntervalDays(r), nullOnError)
         case (DateType, _: DayTimeIntervalType) =>
-          TimestampAddInterval(Cast(l, TimestampType), r, nullOnError = nullOnError)
+          TimestampAddInterval(dateToTimestamp(l, context.evalMode), r, nullOnError = nullOnError)
         case (DayTimeIntervalType(DAY, DAY), DateType) =>
           DateAdd(r, ExtractANSIIntervalDays(l), nullOnError)
         case (_: DayTimeIntervalType, DateType) =>
-          TimestampAddInterval(Cast(r, TimestampType), l, nullOnError = nullOnError)
+          TimestampAddInterval(dateToTimestamp(r, context.evalMode), l, nullOnError = nullOnError)
         case (DateType, _: YearMonthIntervalType) => DateAddYMInterval(l, r, nullOnError)
         case (_: YearMonthIntervalType, DateType) => DateAddYMInterval(r, l, nullOnError)
         case (TimestampType | TimestampNTZType, _: YearMonthIntervalType) =>
@@ -121,7 +121,7 @@ object BinaryArithmeticWithDatetimeResolver {
           DateAdd(l, negate(ExtractANSIIntervalDays(r), context.evalMode), nullOnError)
         case (DateType, _: DayTimeIntervalType) =>
           DatetimeSub(l, r,
-            TimestampAddInterval(Cast(l, TimestampType), negate(r, context.evalMode),
+            TimestampAddInterval(dateToTimestamp(l, context.evalMode), negate(r, context.evalMode),
               nullOnError = nullOnError))
         case (DateType, _: YearMonthIntervalType) =>
           DatetimeSub(l, r, DateAddYMInterval(l, negate(r, context.evalMode), nullOnError))
@@ -197,6 +197,11 @@ object BinaryArithmeticWithDatetimeResolver {
   private def isTry(evalMode: EvalMode.Value): Boolean = evalMode == EvalMode.TRY
 
   private def failOnError(evalMode: EvalMode.Value): Boolean = evalMode != EvalMode.LEGACY
+
+  // The cast of the date to a timestamp is a part of the operation too. It overflows for a date
+  // far from the epoch, so it does not raise either in the TRY eval mode.
+  private def dateToTimestamp(e: Expression, evalMode: EvalMode.Value): Expression =
+    if (isTry(evalMode)) Cast(e, TimestampType, evalMode = EvalMode.TRY) else Cast(e, TimestampType)
 
   // The negation of the subtrahend is a part of the subtraction, so it does not raise either in
   // the TRY eval mode.
