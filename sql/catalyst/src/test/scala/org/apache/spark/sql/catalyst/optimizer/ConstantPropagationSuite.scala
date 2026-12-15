@@ -551,10 +551,18 @@ class ConstantPropagationSuite extends PlanTest {
         checkOrdered(failableZero, kept && $"d" === 0.0 && $"id" === 7L,
           $"id" === 7L && kept && $"d" === 0.0)
       }
-      // But an operand over it that can not tell the zeros apart, or over a column of another type
-      // that can fail, does not stop one after it.
-      checkOrdered(failableZero, ($"d" > 5.0 || ($"id" > 0L || tenDividedBy($"y") > 1.0)) &&
-        $"id" === 7L, $"id" === 7L)
+      // But an operand over it that is total, or over a column of another type that can fail,
+      // does not stop one inside an operand after it; one that is not total does, e.g. a cast to
+      // an INT, which can fail in ANSI mode, although it gives the same with either zero. An
+      // operand that ends the OR itself ends it whatever the operands before it are.
+      def insideAfter(first: Expression): Expression =
+        first || ($"y" > 0.0 && ($"id" > 0L || tenDividedBy($"y") > 1.0))
+      checkOrdered(failableZero, insideAfter($"d" > 5.0) && $"id" === 7L,
+        $"id" === 7L && ($"d" > 5.0 || $"y" > 0.0))
+      checkOrdered(failableZero, insideAfter($"d".cast(IntegerType) === 5) && $"id" === 7L,
+        $"id" === 7L && insideAfter($"d".cast(IntegerType) === 5))
+      checkOrdered(failableZero, ($"d".cast(IntegerType) === 5 || $"id" > 0L ||
+        tenDividedBy($"y") > 1.0) && $"id" === 7L, $"id" === 7L)
       checkOrdered(projected, (If($"i" > 0, Literal("a"), Literal("b")) === "x" ||
         ($"id" > 0L || tenDividedBy($"x") > 1.0)) && $"id" === 7L, $"id" === 7L)
       // Also where it has no constant at all, as another rule may make one later, e.g.

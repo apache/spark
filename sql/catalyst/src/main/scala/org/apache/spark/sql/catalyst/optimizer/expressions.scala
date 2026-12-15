@@ -751,8 +751,9 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     // That of one that can fail does, where the expression folds whole, as keeping it would
     // compute the column on rows that the folded expression does not, unless the expression also
     // reads such a zero of a column that can not fail and does not fold alike. So an operand that
-    // may fold so is not taken as one that ends its operator, nor one after it, also where the
-    // column has no constant here (see [[replaceOperands]]).
+    // may fold so is not taken as one that ends its operator, nor, but in an OR or an AND, one
+    // after it, nor one inside one after it, also where the column has no constant here (see
+    // [[replaceOperands]]).
     val keptZeros = AttributeSet(signedZeros.filterNot(columns.reads))
     val foldedZeros = AttributeSet(signedZeros.filter(columns.reads))
     def mayFoldZero(e: Expression): Boolean = tellsApart(e, foldedZeros) || tellsApart(e,
@@ -842,10 +843,14 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * took operands as ending `e`, which it also is once the operands after it that can fail are
    * removed, e.g. once `id < 3` ends the AND in
    * `(CAST(d AS STRING) = '0.0' OR (id < 3 AND 10 / y > 1)) AND d = 0.0 AND id = 7`. So no operand
-   * after one that may do so (`mayFoldZero`), nor one inside those (`mayEnd`), is taken as one
-   * that ends its operator either, also where the column has no constant here, as it may get one
-   * that holds such a zero elsewhere, e.g. from an equality around the OR that `e` is in, or one
-   * that another rule makes an equality with a literal later, e.g. `i IN (0.0)`.
+   * inside an operand after one that may do so (`mayFoldZero`), i.e. that reads such a column under
+   * an operator that is not total, other than binary arithmetic (see [[tellsApart]]), is taken as
+   * one that ends its operator (`mayEnd`), nor, in a COALESCE, which still runs the operands before
+   * the one that ends it, an operand after such a one, also where the column has no constant here,
+   * as it may get one that holds such a zero elsewhere, e.g. from an equality around the OR that
+   * `e` is in, or one that another rule makes an equality with a literal later, e.g. `i IN (0.0)`.
+   * An operand that ends an OR or an AND removes the operands before it with it, so it ends it
+   * also after such a one.
    */
   private def replaceOperands(
       e: Expression,
