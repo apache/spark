@@ -37,7 +37,7 @@ import org.apache.spark.sql.connector.catalog.{DefaultCatalogManager, Identifier
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, DateType, IntegerType, ObjectType, StringType, StructType, TimestampNTZType, TimestampType, TimeType}
+import org.apache.spark.sql.types.{BinaryType, DataType, DateType, IntegerType, ObjectType, StringType, StructType, TimestampNTZType, TimestampType, TimeType}
 
 class RewriteWithExpressionSuite extends PlanTest {
 
@@ -864,6 +864,44 @@ class RewriteWithExpressionSuite extends PlanTest {
     Seq(applied, staticMagic, magic).foreach { udf =>
       val keptUdf = select(transform(arr, With(udf) { case Seq(ref) => ref * ref }))
       comparePlans(Optimizer.execute(keptUdf), keptUdf)
+    }
+
+    // `aes_encrypt` keeps its `With` only when it may generate a random IV (CBC/GCM with an empty
+    // or non-constant IV, or a non-constant mode). ECB and explicit non-empty IVs inline.
+    def aesEncryptCall(mode: Expression, iv: Expression): Expression = {
+      val emptyBin = Cast(Literal(""), BinaryType)
+      val key = Cast(Literal("abcdefghijklmnop"), BinaryType)
+      StaticInvoke(classOf[ExpressionImplUtils], BinaryType, "aesEncrypt",
+        Seq(a.cast(StringType).cast(BinaryType), key, mode, Literal("DEFAULT"), iv, emptyBin),
+        Seq(BinaryType, BinaryType, StringType, StringType, BinaryType, BinaryType))
+    }
+    val emptyIv = Cast(Literal(""), BinaryType)
+    val dynamicIv = a.cast(StringType).cast(BinaryType)
+    val unhexIv = Unhex(Literal("000000000000000000000000"))
+    val literalIv = Literal(Array.fill[Byte](12)(1))
+    val castIv = Cast(Literal("0123456789abcdef"), BinaryType)
+    Seq(
+      aesEncryptCall(Literal("GCM"), emptyIv),
+      aesEncryptCall(Literal("CBC"), emptyIv),
+      aesEncryptCall(a.cast(StringType), emptyIv),
+      aesEncryptCall(Literal("GCM"), dynamicIv)
+    ).foreach { randomIvAes =>
+      val keptAes = select(transform(arr, With(randomIvAes) { case Seq(ref) => ref === ref }))
+      comparePlans(Optimizer.execute(keptAes), keptAes)
+    }
+    Seq(
+      aesEncryptCall(Literal("ECB"), emptyIv),
+      aesEncryptCall(Literal("ecb"), emptyIv),
+      aesEncryptCall(Literal("GCM"), unhexIv),
+      aesEncryptCall(Literal("GCM"), literalIv),
+      aesEncryptCall(Literal("CBC"), castIv),
+      aesEncryptCall(Literal(null, StringType), emptyIv),
+      aesEncryptCall(Literal("GCM"), Literal(null, BinaryType))
+    ).foreach { deterministicAes =>
+      comparePlans(
+        Optimizer.execute(select(transform(arr,
+          With(deterministicAes) { case Seq(ref) => ref === ref }))),
+        select(transform(arr, deterministicAes === deterministicAes)))
     }
 
     // A `With` in a conditional branch of an always-evaluated argument is left for the main

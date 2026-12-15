@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.optimizer
 
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
@@ -28,6 +29,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, CURRENT_LIKE, WITH_EXPRESSION}
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
 
 /**
@@ -387,18 +389,53 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
    * through its magic method, is not `expensive`. A kept definition is `Unevaluable`, which stops
    * `EliminateOuterJoin`, `canEvaluateWithinJoin` and `ConvertToLocalRelation` from rewriting plans
    * that hold one. A substituted one is evaluated at each reference reached, and the copies
-   * compound where `With`s nest. Keep AES encryption memoized because it can generate a random
-   * IV despite being marked deterministic.
+   * compound where `With`s nest. Keep AES encryption memoized when it may generate a random IV
+   * despite being marked deterministic.
    */
   private def isCheapToDuplicate(e: Expression): Boolean =
     e.deterministic && !e.expensive && !e.exists {
       case _: UserDefinedExpression => true
-      case i: StaticInvoke =>
-        i.scalarFunction.isDefined ||
-          (i.staticObject == classOf[ExpressionImplUtils] && i.functionName == "aesEncrypt")
+      case i: StaticInvoke => i.scalarFunction.isDefined || aesEncryptMayGenerateIv(i)
       case Invoke(Literal(_: ScalarFunction[_], _), _, _, _, _, _, _, _) => true
       case _ => false
     }
+
+  /**
+   * `ExpressionImplUtils.aesEncrypt` generates a random IV in CBC and GCM modes when the IV
+   * argument is empty, even though `StaticInvoke` marks it deterministic. ECB never uses an IV,
+   * and a non-empty IV skips generation; a null mode or IV short-circuits to null when
+   * `propagateNull` is set.
+   */
+  private def aesEncryptMayGenerateIv(i: StaticInvoke): Boolean = {
+    if (i.staticObject != classOf[ExpressionImplUtils] || i.functionName != "aesEncrypt") {
+      return false
+    }
+    if (i.arguments.length != 6) return true
+    val isEcbOrNullMode = evalSafeConstant(i.arguments(2)).exists {
+      case null => i.propagateNull
+      case mode: UTF8String => mode.toString.equalsIgnoreCase("ECB")
+      case _ => false
+    }
+    if (isEcbOrNullMode) return false
+    val hasExplicitIvOrNull = evalSafeConstant(i.arguments(4)).exists {
+      case null => i.propagateNull
+      case iv: Array[Byte] => iv.nonEmpty
+      case _ => false
+    }
+    !hasExplicitIvOrNull
+  }
+
+  private def evalSafeConstant(e: Expression): Option[Any] = {
+    if (e.foldable && !e.expensive && isSafeToDuplicate(e, Set.empty)) {
+      try {
+        Some(e.eval(EmptyRow))
+      } catch {
+        case NonFatal(_) => None
+      }
+    } else {
+      None
+    }
+  }
 
   /** `w` with the definitions `toInline` selects substituted at their references. */
   private def inlineDefs(w: With)(toInline: CommonExpressionDef => Boolean): Expression = {

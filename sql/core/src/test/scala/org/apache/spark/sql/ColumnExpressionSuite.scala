@@ -34,6 +34,8 @@ import org.apache.spark.sql.UpdateFieldsBenchmark._
 import org.apache.spark.sql.catalyst.expressions.{GetStructField, InSet, Literal, NamedExpression,
   UpdateFields, With, WithField}
 import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
+import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.logical.Join
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{outstandingTimezonesIds, outstandingZoneIds}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
@@ -1170,6 +1172,29 @@ class ColumnExpressionSuite extends SharedSparkSession {
             s"""SELECT size(filter(transform(sequence(1, 200), x -> nullif($bit, 0)), v -> v = 0))
                |FROM range(3)""".stripMargin),
           Seq.fill(3)(Row(0)))
+        // Deterministic AES encryption (ECB or an explicit non-empty IV) inlines its `With`,
+        // allowing `EliminateOuterJoin` to turn the left join into an inner join.
+        withTempView("a", "b") {
+          spark.sql("SELECT id AS k, array(CAST(id AS INT), 5) AS arr FROM range(3)")
+            .createOrReplaceTempView("a")
+          spark.sql(
+            "SELECT id AS k, array(CAST(id AS INT), 32) AS arr, CAST(id AS INT) AS y FROM range(2)")
+            .createOrReplaceTempView("b")
+          Seq(
+            "length(aes_encrypt(cast(b.y AS STRING), 'abcdefghijklmnop', 'ECB'))",
+            "length(aes_decrypt(aes_encrypt(cast(b.y AS STRING), 'abcdefghijklmnop', 'ECB'), " +
+              "'abcdefghijklmnop', 'ECB'))",
+            "length(aes_encrypt(cast(b.y AS STRING), 'abcdefghijklmnop', 'GCM', 'DEFAULT', " +
+              "unhex('000000000000000000000000')))"
+          ).foreach { aesExpr =>
+            val df = spark.sql(
+              s"""SELECT a.k FROM a LEFT JOIN b ON a.k = b.k
+                 |WHERE exists(b.arr, x -> x > nullif($aesExpr, 0))""".stripMargin)
+            val joins = df.queryExecution.optimizedPlan.collect { case j: Join => j.joinType }
+            assert(joins == Seq(Inner), s"expected Inner join for $aesExpr, got $joins")
+            checkAnswer(df, Seq(Row(0), Row(1)))
+          }
+        }
         withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
           val df = Seq((Seq.empty[Int], 4, 0), (Seq(1, 2), 4, 2)).toDF("arr", "a", "b")
           checkAnswer(
@@ -1339,11 +1364,12 @@ class ColumnExpressionSuite extends SharedSparkSession {
         assert(udfJobs <= plainJobs + 4, s"$udfJobs jobs with the UDF, $plainJobs for x + 1")
       }
 
-      // An eligible projection over an existing local relation folds even above the row limit.
       val anchor = "SELECT * FROM VALUES (1, array(1, 2)), (1, array(2, 3)), (1, array(3, 4))"
       val limit = SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key
       val (anchorPlainJobs, anchorPlainRows) = jobsAndRows("x + 1", anchor)
       assert(anchorPlainRows.length == 15)
+      // A nonconditional projection with a UDF folds on the driver, including in an IF predicate
+      // above the row limit.
       withUserDefinedFunction("plain_inc" -> true) {
         spark.udf.register("plain_inc", (i: Int) => i + 1)
         val udfStep = "nullif(plain_inc(x), 0)"
@@ -1364,6 +1390,8 @@ class ColumnExpressionSuite extends SharedSparkSession {
         assert(predicateJobs == anchorPlainJobs,
           s"$predicateJobs jobs with a UDF in the predicate, $anchorPlainJobs for x + 1")
       }
+      // An eligible projection over an existing local relation folds even above the row limit
+      // or at limit 0.
       val (aboveJobs, aboveRows) = withSQLConf(limit -> "2") {
         jobsAndRows(step, anchor)
       }

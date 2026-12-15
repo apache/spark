@@ -125,7 +125,8 @@ case class UnionLoopExec(
   private def requiresTaskContext(e: Expression): Boolean =
     !e.deterministic || StoredExpressionFunctions.findUserDefinedFunctionCall(e).isDefined
 
-  // A With in a conditional branch blocks driver folding even without the lambda rewrite.
+  // Keep task execution for UDFs and nondeterministic expressions when a With in a conditional
+  // branch already blocks driver folding without the lambda rewrite.
   private def preserveTaskExecution(projectList: Seq[NamedExpression]): Boolean =
     projectList.exists(requiresTaskContext) && projectList.exists(hasWithInConditionalBranch)
 
