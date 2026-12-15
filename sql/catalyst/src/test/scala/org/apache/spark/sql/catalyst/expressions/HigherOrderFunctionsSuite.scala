@@ -363,6 +363,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
       create_map(Seq(create_row(3, 4)), Seq(20)))
 
     // UTF-8 keys, including an empty key.
+    // scalastyle:off nonascii
     val stringMap = Literal.create(
       create_map(
         Seq("中文", "🙂", "", "abc"),
@@ -370,6 +371,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
       MapType(StringType, IntegerType, valueContainsNull = false))
     checkEvaluation(mapFilter(stringMap, (_, v) => v =!= Literal(2)),
       create_map(Seq("中文", "", "abc"), Seq(1, 3, 4)))
+    // scalastyle:on nonascii
 
     // Floating-point keys are copied as-is: -0.0 and NaN keep their bits and are not normalized.
     def doubleKeyBits(map: MapData): Seq[Long] = {
@@ -384,7 +386,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     val doubleKeyMap = Literal.create(
       create_map(Seq(0.0, -0.0, Double.NaN, 1.0), Seq(1, 2, 3, 4)),
       MapType(DoubleType, IntegerType, valueContainsNull = false))
-    def doubleExpr = mapFilter(doubleKeyMap, (_, v) => v =!= Literal(4))
+    def doubleExpr: Expression = mapFilter(doubleKeyMap, (_, v) => v =!= Literal(4))
     checkEvaluation(doubleExpr, create_map(Seq(0.0, -0.0, Double.NaN), Seq(1, 2, 3)))
     val expectedDoubleBits = Seq(0.0, -0.0, Double.NaN)
       .map(d => java.lang.Double.doubleToRawLongBits(d))
@@ -398,7 +400,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     val floatKeyMap = Literal.create(
       create_map(Seq(0.0f, -0.0f, Float.NaN, 1.0f), Seq(1, 2, 3, 4)),
       MapType(FloatType, IntegerType, valueContainsNull = false))
-    def floatExpr = mapFilter(floatKeyMap, (_, v) => v =!= Literal(4))
+    def floatExpr: Expression = mapFilter(floatKeyMap, (_, v) => v =!= Literal(4))
     checkEvaluation(floatExpr, create_map(Seq(0.0f, -0.0f, Float.NaN), Seq(1, 2, 3)))
     val expectedFloatBits = Seq(0.0f, -0.0f, Float.NaN)
       .map(f => java.lang.Float.floatToRawIntBits(f))
