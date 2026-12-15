@@ -19,8 +19,12 @@ package org.apache.spark.sql.execution.command.v1
 
 import java.io.File
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils.DEFAULT_PARTITION_NAME
 import org.apache.spark.sql.execution.command
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.util.Utils
 
 /**
@@ -73,4 +77,36 @@ trait MsckRepairTableSuiteBase extends command.MsckRepairTableSuiteBase {
  * The class contains tests for the `MSCK REPAIR TABLE` command to check
  * V1 In-Memory table catalog.
  */
-class MsckRepairTableSuite extends MsckRepairTableSuiteBase with CommandSuiteBase
+class MsckRepairTableSuite extends MsckRepairTableSuiteBase with CommandSuiteBase {
+  test("SPARK-62815: reject a NULL partition directory for a NOT NULL partition column") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (c INT, p INT NOT NULL) $defaultUsing PARTITIONED BY (p)")
+      sql(s"INSERT INTO $t PARTITION (p = 0) SELECT 0")
+      copyPartition(t, "p=0", s"p=$DEFAULT_PARTITION_NAME")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql(s"MSCK REPAIR TABLE $t")
+          },
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> "\np\n"))
+      }
+      checkPartitions(t, Map("p" -> "0"))
+    }
+  }
+
+  test("SPARK-62815: accept an already registered NULL partition of a NOT NULL partition column") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (c INT, p INT NOT NULL) $defaultUsing PARTITIONED BY (p)")
+      sql(s"INSERT INTO $t PARTITION (p = 0) SELECT 0")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+        sql(s"ALTER TABLE $t ADD PARTITION (p = NULL)")
+      }
+      copyPartition(t, "p=0", "p=1")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        sql(s"MSCK REPAIR TABLE $t")
+      }
+      checkPartitions(t, Map("p" -> "0"), Map("p" -> "1"), Map("p" -> DEFAULT_PARTITION_NAME))
+    }
+  }
+}

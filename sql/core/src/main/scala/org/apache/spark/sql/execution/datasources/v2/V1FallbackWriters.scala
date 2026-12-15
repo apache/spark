@@ -33,10 +33,23 @@ import org.apache.spark.sql.sources.InsertableRelation
  * Rows in the output data set are appended.
  */
 case class AppendDataExecV1(
+    override val output: Seq[Attribute],
     table: SupportsWrite,
     plan: LogicalPlan,
     refreshCache: () => Unit,
-    write: V1Write) extends V1FallbackWriters
+    write: V1Write,
+    isInsertOnlyMerge: Boolean = false) extends V1FallbackWriters {
+
+  override protected def outputRows(numInsertedRows: Long): Seq[InternalRow] = {
+    if (isInsertOnlyMerge) {
+      assert(output.size == 4)
+      Seq(InternalRow(numInsertedRows, 0L, 0L, numInsertedRows))
+    } else {
+      assert(output.size == 2)
+      Seq(InternalRow(numInsertedRows, numInsertedRows))
+    }
+  }
+}
 
 /**
  * Physical plan node for overwrite into a v2 table with V1 write interfaces. Note that when this
@@ -50,10 +63,17 @@ case class AppendDataExecV1(
  * AlwaysTrue to delete all rows.
  */
 case class OverwriteByExpressionExecV1(
+    override val output: Seq[Attribute],
     table: SupportsWrite,
     plan: LogicalPlan,
     refreshCache: () => Unit,
-    write: V1Write) extends V1FallbackWriters
+    write: V1Write) extends V1FallbackWriters {
+
+  override protected def outputRows(numInsertedRows: Long): Seq[InternalRow] = {
+    assert(output.size == 2)
+    Seq(InternalRow(numInsertedRows, numInsertedRows))
+  }
+}
 
 /** Some helper interfaces that use V2 write semantics through the V1 writer interface. */
 sealed trait V1FallbackWriters
@@ -70,14 +90,31 @@ sealed trait V1FallbackWriters
   def refreshCache: () => Unit
   def write: V1Write
 
+  protected def outputRows(numInsertedRows: Long): Seq[InternalRow]
+
   override def run(): Seq[InternalRow] = {
     try {
       writeWithV1(write.toInsertableRelation)
       refreshCache()
-
-      Nil
     } finally {
       postDriverMetrics(write.reportDriverMetrics())
+    }
+
+    if (output.isEmpty) {
+      Seq.empty
+    } else {
+      // A connector that rewrites existing rows may count them in numOutputRows and report them as
+      // numCopiedRows, so subtract numCopiedRows when available. V1 fallback writers need not
+      // report either metric; use -1 if numOutputRows is not a supported metric or is less than
+      // numCopiedRows.
+      val outputRowsMetric = metrics.get("numOutputRows")
+      val copiedRowsMetric = metrics.get("numCopiedRows")
+      val numInsertedRows = (outputRowsMetric, copiedRowsMetric) match {
+        case (Some(out), Some(copied)) if out.value >= copied.value => out.value - copied.value
+        case (Some(out), None) => out.value
+        case _ => -1L
+      }
+      outputRows(numInsertedRows)
     }
   }
 }
