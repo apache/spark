@@ -281,14 +281,14 @@ object Cast extends QueryErrorsBase {
   private def canTryCastInternal(from: DataType, to: DataType): Boolean = (from, to) match {
     case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
       canCast(fromType, toType) &&
-        resolvableNullability(fn || forceNullable(fromType, toType), tn)
+        resolvableNullability(fn || tryCastForceNullable(fromType, toType), tn)
 
     case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
       !castsToFile(fromKey, toKey) &&
         canCast(fromKey, toKey) &&
         (!forceNullable(fromKey, toKey)) &&
         canCast(fromValue, toValue) &&
-        resolvableNullability(fn || forceNullable(fromValue, toValue), tn)
+        resolvableNullability(fn || tryCastForceNullable(fromValue, toValue), tn)
 
     case (StructType(fromFields), StructType(toFields)) =>
       fromFields.length == toFields.length &&
@@ -296,13 +296,18 @@ object Cast extends QueryErrorsBase {
           case (fromField, toField) =>
             canCast(fromField.dataType, toField.dataType) &&
               resolvableNullability(
-                fromField.nullable || forceNullable(fromField.dataType, toField.dataType),
+                fromField.nullable || tryCastForceNullable(fromField.dataType, toField.dataType),
                 toField.nullable)
         }
 
     case _ =>
       Cast.canAnsiCast(from, to)
   }
+
+  // Whether TRY_CAST can return NULL for a non-null array element, map value or struct field:
+  // interpreted TRY_CAST returns NULL for the one that fails, e.g. on a duplicate map key.
+  private def tryCastForceNullable(from: DataType, to: DataType): Boolean =
+    forceNullable(from, to) || mayFailOnDuplicateMapKey(from, to)
 
   /**
    * A tag to identify if a CAST added by the table insertion resolver.
@@ -853,6 +858,25 @@ object Cast extends QueryErrorsBase {
     case _ => true
   }
 
+  /**
+   * Returns whether a cast can fail on a duplicate map key: it casts a map, at any nesting level,
+   * whose key cast can merge distinct keys. TRY_CAST returns NULL for such a failure, also when
+   * the cast is otherwise an up-cast, e.g. MAP<BIGINT, INT> to MAP<DOUBLE, INT>. This does not
+   * read the configs that make the cast keep duplicate keys or the last entry, as nullability
+   * must not depend on them.
+   */
+  def mayFailOnDuplicateMapKey(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+      mapKeyCastMayMergeKeys(fromKey, toKey) || mayFailOnDuplicateMapKey(fromValue, toValue)
+    case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
+      mayFailOnDuplicateMapKey(fromElement, toElement)
+    case (StructType(fromFields), StructType(toFields)) =>
+      fromFields.zip(toFields).exists {
+        case (fromField, toField) => mayFailOnDuplicateMapKey(fromField.dataType, toField.dataType)
+      }
+    case _ => false
+  }
+
   // A cast from VARIANT returns NULL for a struct field whose key is missing, and for an array
   // element or map value whose JSON value is null, unless that element or value is itself a
   // VARIANT, which holds a variant null instead. So, as `resolvableNullability` does for a
@@ -1102,7 +1126,8 @@ case class Cast(
   } else {
     (child.dataType, dataType) match {
       case (_: StringType, BinaryType) => child.nullable
-      case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType)
+      case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType) ||
+        Cast.mayFailOnDuplicateMapKey(child.dataType, dataType)
     }
   }
 

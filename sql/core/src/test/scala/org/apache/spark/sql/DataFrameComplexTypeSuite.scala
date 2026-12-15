@@ -475,6 +475,25 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
     }
   }
 
+  test("TRY_CAST of a map whose key cast merges distinct keys is nullable") {
+    // BIGINT to DOUBLE is an up-cast, but it rounds 2^53 + 1 to 2^53.
+    val tryCast =
+      "TRY_CAST(map(id + 9007199254740992L, 1, 9007199254740993L, 2) AS MAP<DOUBLE, INT>)"
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        val df = spark.range(1).selectExpr(tryCast)
+        assert(df.schema.head.nullable)
+        checkAnswer(df, Row(null))
+        checkAnswer(spark.range(1).selectExpr(s"count($tryCast)"), Row(0L))
+        checkAnswer(spark.range(1).selectExpr(s"$tryCast IS NULL"), Row(true))
+      }
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+        checkAnswer(spark.range(1).selectExpr(tryCast), Row(Map(9007199254740992.0D -> 2)))
+        checkAnswer(spark.range(1).selectExpr(s"count($tryCast)"), Row(1L))
+      }
+    }
+  }
+
   test("map casts whose key cast merges distinct keys keep every entry in legacy mode") {
     withEachCodegenMode {
       withSQLConf(

@@ -561,8 +561,8 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("cast from map whose key cast merges distinct keys") {
-    // TIMESTAMP to DATE turns two times of a day into that day, and DOUBLE to FLOAT rounds
-    // 1.00000001 and 1.00000002 to 1.0.
+    // TIMESTAMP to DATE turns two times of a day into that day, DOUBLE to FLOAT rounds
+    // 1.00000001 and 1.00000002 to 1.0, and BIGINT to DOUBLE rounds 2^53 + 1 to 2^53.
     val day = LocalDate.of(2024, 1, 1)
     def timestamps: Literal = Literal.create(
       Map(Instant.parse("2024-01-01T08:00:00Z") -> 1.5D,
@@ -572,7 +572,10 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     val lossyCasts = Seq(
       (timestamps, dateMap, localDateToDays(day).toString, Map(day -> 2.5D)),
       (Literal.create(Map(1.00000001D -> 1, 1.00000002D -> 2), MapType(DoubleType, IntegerType)),
-        MapType(FloatType, IntegerType), "1.0", Map(1.0F -> 2))
+        MapType(FloatType, IntegerType), "1.0", Map(1.0F -> 2)),
+      (Literal.create(Map((1L << 53) -> 1, ((1L << 53) + 1) -> 2), MapType(LongType, IntegerType)),
+        MapType(DoubleType, IntegerType), (1L << 53).toDouble.toString,
+        Map((1L << 53).toDouble -> 2))
     ) ++ (if (evalMode != EvalMode.TRY) {
       // Interpreted TRY_CAST returns NULL for the failing array element or struct field only.
       Seq(
