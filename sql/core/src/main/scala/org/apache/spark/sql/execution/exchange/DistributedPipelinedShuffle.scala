@@ -44,7 +44,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
 
 /** Plan a single-source, full-input pipelined group after exchange reuse. */
-private[sql] class DistributedPipelinedShuffle(inTransaction: Boolean)
+private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = false)
   extends Rule[SparkPlan] with AdaptiveSparkPlanHelper {
   import DistributedPipelinedShuffle._
 
@@ -69,7 +69,7 @@ private[sql] class DistributedPipelinedShuffle(inTransaction: Boolean)
   }
 
   private def logSkip(reason: String): Unit = {
-    logInfo(log"Skipping distributed pipelined shuffle: ${MDC(REASON, reason)}.")
+    logDebug(s"Skipping distributed pipelined shuffle: $reason.")
   }
 
   override def apply(plan: SparkPlan): SparkPlan = {
@@ -150,10 +150,8 @@ private[sql] class DistributedPipelinedShuffle(inTransaction: Boolean)
   }
 }
 
-private[sql] object DistributedPipelinedShuffle extends DistributedPipelinedShuffle(false) {
+private[sql] object DistributedPipelinedShuffle {
   val candidate = TreeNodeTag[Int]("batchPipelinedShuffleCandidate")
-
-  private[sql] val inTransaction: Rule[SparkPlan] = new DistributedPipelinedShuffle(true)
 
   private val aqeWarned = new AtomicBoolean(false)
 
@@ -285,10 +283,9 @@ private[sql] case class PipelinedShuffleResultExec(regularPlan: SparkPlan, excha
   private def logOrdinaryExecution(reason: String): Unit = {
     Option(sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)) match {
       case Some(id) =>
-        logInfo(log"Using ordinary shuffle for SQL execution ${MDC(EXECUTION_ID, id)}: " +
-          log"${MDC(REASON, reason)}.")
+        logDebug(s"Using ordinary shuffle for SQL execution $id: $reason.")
       case None =>
-        logInfo(log"Using ordinary shuffle: ${MDC(REASON, reason)}.")
+        logDebug(s"Using ordinary shuffle: $reason.")
     }
   }
 

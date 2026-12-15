@@ -466,17 +466,10 @@ class QueryExecution(
   }
 
   protected def preparations: Seq[Rule[SparkPlan]] = {
-    val rules = QueryExecution.preparations(sparkSession,
+    QueryExecution.preparations(sparkSession,
       Option(InsertAdaptiveSparkPlan(AdaptiveExecutionContext(sparkSession, this))), false,
-      verifyCTEReuse = hasCTEReuse)
-    if (transactionOpt.isDefined) {
-      rules.map {
-        case DistributedPipelinedShuffle => DistributedPipelinedShuffle.inTransaction
-        case other => other
-      }
-    } else {
-      rules
-    }
+      verifyCTEReuse = hasCTEReuse,
+      inTransaction = transactionOpt.isDefined)
   }
 
   /**
@@ -849,7 +842,8 @@ object QueryExecution {
       sparkSession: SparkSession,
       adaptiveExecutionRule: Option[InsertAdaptiveSparkPlan] = None,
       subquery: Boolean,
-      verifyCTEReuse: Boolean = false): Seq[Rule[SparkPlan]] = {
+      verifyCTEReuse: Boolean = false,
+      inTransaction: Boolean = false): Seq[Rule[SparkPlan]] = {
     // Read once here so that both union barriers below, and the codegen gate they stamp for, answer
     // from the same values however long preparation takes.
     val unionConf = UnionConfSnapshot(sparkSession.sessionState.conf)
@@ -934,7 +928,7 @@ object QueryExecution {
               sparkSession.sessionState.conf.getConf(SQLConf.FAIL_ON_CTE_REUSE_WITHOUT_AQE)))
           } else {
             Nil
-          }) :+ DistributedPipelinedShuffle
+          }) :+ DistributedPipelinedShuffle(inTransaction = inTransaction)
       }) ++
       // Opt-in (SPARK-57399): runs last so it observes the final reuse decision (a reused
       // exchange means fan-out, which it refuses to make pipelined).

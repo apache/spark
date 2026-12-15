@@ -1130,13 +1130,11 @@ case class FileSourceScanExec(
       new FileSourceOptions(CaseInsensitiveMap(relation.options)))
   }
 
-  @transient private lazy val staticReadPartitions: Seq[FilePartition] =
-    computeReadPartitions(selectedPartitions)
-
   /**
    * Partition count of the scan's output RDD when no dynamic pruning filter is present, computed
    * without materializing `inputRDD` (which builds reader closures and posts driver metrics before
-   * an execution ID is active).
+   * an execution ID is active) or caching splits for [[createReadRDD]] (so execution still uses
+   * the live `leafNodeDefaultParallelism`).
    */
   private[sql] def staticNumPartitions: Option[Int] = {
     if (partitionFilters.exists(isDynamicPruningFilter) ||
@@ -1147,17 +1145,21 @@ case class FileSourceScanExec(
     } else if (bucketedScan) {
       Some(optionalNumCoalescedBuckets.getOrElse(relation.bucketSpec.get.numBuckets))
     } else {
-      Some(staticReadPartitions.size)
+      Some(computeReadPartitions(selectedPartitions, logSplitPlanning = false).size)
     }
   }
 
-  private def computeReadPartitions(selectedPartitions: ScanFileListing): Seq[FilePartition] = {
+  private def computeReadPartitions(
+      selectedPartitions: ScanFileListing,
+      logSplitPlanning: Boolean): Seq[FilePartition] = {
     val openCostInBytes = getSqlConf(relation.sparkSession).filesOpenCostInBytes
     val maxSplitBytes =
       FilePartition.maxSplitBytes(relation.sparkSession, selectedPartitions)
-    logInfo(log"Planning scan with bin packing, max size: ${MDC(MAX_SPLIT_BYTES, maxSplitBytes)} " +
-      log"bytes, open cost is considered as scanning ${MDC(OPEN_COST_IN_BYTES, openCostInBytes)} " +
-      log"bytes.")
+    if (logSplitPlanning) {
+      logInfo(log"Planning scan with bin packing, max size: " +
+        log"${MDC(MAX_SPLIT_BYTES, maxSplitBytes)} bytes, open cost is considered as scanning " +
+        log"${MDC(OPEN_COST_IN_BYTES, openCostInBytes)} bytes.")
+    }
 
     // Filter files with bucket pruning if possible
     val bucketingEnabled = getSqlConf(relation.sparkSession).bucketingEnabled
@@ -1204,11 +1206,7 @@ case class FileSourceScanExec(
   private def createReadRDD(
       readFile: PartitionedFile => Iterator[InternalRow],
       selectedPartitions: ScanFileListing): RDD[InternalRow] = {
-    val partitions = if (selectedPartitions eq this.selectedPartitions) {
-      staticReadPartitions
-    } else {
-      computeReadPartitions(selectedPartitions)
-    }
+    val partitions = computeReadPartitions(selectedPartitions, logSplitPlanning = true)
 
     new FileScanRDD(relation.sparkSession, readFile, partitions,
       new StructType(requiredSchema.fields ++ relation.partitionSchema.fields),
