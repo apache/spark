@@ -154,20 +154,35 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
       And(GreaterThanOrEqual(floor, other), LessThanOrEqual(ceil, other))
     checkExact(EqualTo(a, c), And(EqualTo(castA, c), equalBounds(floorA, ceilA, c)))
     checkExact(EqualNullSafe(c, a), And(EqualNullSafe(c, castA),
-      Coalesce(Seq(equalBounds(floorA, ceilA, c), IsNull(a)))))
+      Coalesce(Seq(equalBounds(floorA, ceilA, c), And(IsNull(a), IsNull(c))))))
+    // The exact null-safe term is exact on its own, without the cast comparison beside it.
+    analyze(EqualNullSafe(a, c)) match {
+      case ExactDecimalComparison(_, And(_, exactTerm)) =>
+        def evaluate(aValue: Option[String], cValue: Option[String]): Any = {
+          def literal(value: Option[String], scale: Int): Literal = Literal.create(
+            value.map(v => Decimal(BigDecimal(v), 38, scale)).orNull, DecimalType(38, scale))
+          exactTerm.transform {
+            case attribute: AttributeReference if attribute.name == "a" => literal(aValue, 6)
+            case attribute: AttributeReference if attribute.name == "c" => literal(cValue, 3)
+          }.eval()
+        }
+        assert(evaluate(None, Some("1.001")) == false)
+        assert(evaluate(Some("1.000500"), None) == false)
+        assert(evaluate(None, None) == true)
+        assert(evaluate(Some("1.000500"), Some("1.001")) == false)
+        assert(evaluate(Some("1.001000"), Some("1.001")) == true)
+      case other => fail(s"<=> was not rewritten to compare exactly: $other")
+    }
     // IN keeps an IN when it rounds only the value or only literal items.
     val items = Seq(c, Cast(d, DecimalType(38, 3)))
-    analyze(In(a, Seq(c, d))) match {
-      // The floor of the value is bound once, as it is read twice.
-      case ExactDecimalComparison(_: In, And(castIn, With(child, Seq(definition)))) =>
-        assert(castIn == withTimeZones(In(castA, items)))
-        assert(definition.child == withTimeZones(floorA))
-        val inlined = child.transform {
-          case ref: CommonExpressionRef if ref.id == definition.id => definition.child
-        }
-        assert(inlined == withTimeZones(If(EqualNullSafe(floorA, ceilA), In(floorA, items),
-          Or(LessThan(items(0), items(0)), LessThan(items(1), items(1))))))
-      case other => fail(s"IN was not rewritten to compare exactly: $other")
+    // The value-rounded IN reads the floor once, so it needs no With, whatever
+    // spark.sql.alwaysInlineCommonExpr is.
+    Seq("true", "false").foreach { alwaysInline =>
+      withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> alwaysInline) {
+        checkExact(In(a, Seq(c, d)), And(In(castA, items),
+          Or(EqualNullSafe(floorA, ceilA),
+            Or(LessThan(items(0), items(0)), LessThan(items(1), items(1))))))
+      }
     }
     def decimal(value: String): Literal = Literal(BigDecimal(value))
     // The literals that cannot equal the value are dropped, each leaving a no-match term.

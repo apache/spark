@@ -3684,21 +3684,53 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         checkAnswer(spark.table("t").select(col("b").isin(typedNull),
           !col("b").isin(lit(BigDecimal("1.0005")), typedNull)), Seq.fill(4)(Row(null, null)))
 
-        // An IN that rounds only the value computes the floor of the value once in a projection.
-        val in = sql("SELECT id, a IN (b, 1.5) FROM t")
-        checkAnswer(in, Seq(Row(0, false), Row(1, true), Row(2, null), Row(3, null)))
-        assert(in.queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(_.collect {
-          case f @ ExactDecimalBound(_, _, false) => f
-        })).length == 1, in.queryExecution.optimizedPlan.toString)
-        // spark.sql.alwaysInlineCommonExpr inlines the floor instead of binding it with With.
-        withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "true") {
-          val inlined = sql("SELECT id, a IN (b, 1.5) FROM t")
-          assert(!inlined.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
-            case _: With => true
-            case _ => false
-          })))
-          checkAnswer(inlined, Seq(Row(0, false), Row(1, true), Row(2, null), Row(3, null)))
+        // An IN that rounds only the value reads the floor of the value once, with no With and
+        // whatever spark.sql.alwaysInlineCommonExpr is, in a projection and in a filter.
+        def floors(df: DataFrame): Seq[Expression] =
+          df.queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(_.collect {
+            case f @ ExactDecimalBound(_, _, false) => f
+          }))
+        Seq("true", "false").foreach { alwaysInline =>
+          withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> alwaysInline) {
+            val in = sql("SELECT id, a IN (b, 1.5) FROM t")
+            checkAnswer(in, Seq(Row(0, false), Row(1, true), Row(2, null), Row(3, null)))
+            assert(!in.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
+              case _: With => true
+              case _ => false
+            })))
+            assert(floors(in).length == 1, in.queryExecution.optimizedPlan)
+            val filtered = sql("SELECT id FROM t WHERE a IN (b, 1.5)")
+            checkAnswer(filtered, Row(1))
+            assert(floors(filtered).length == 1, filtered.queryExecution.optimizedPlan)
+          }
         }
+        // A correlated subquery keeps an IN of an outer column among its predicates, so that
+        // decorrelation pulls it up into the join, with or without the decorrelation framework.
+        Seq("true", "false").foreach { decorrelate =>
+          withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> decorrelate) {
+            Seq(
+              "SELECT id FROM t l WHERE EXISTS " +
+                "(SELECT 1 FROM t r WHERE r.id = l.id AND l.a IN (r.b, 1.5))",
+              "SELECT id FROM t l WHERE l.id IN " +
+                "(SELECT r.id FROM t r WHERE r.id = l.id AND l.a IN (r.b, 1.5))"
+            ).foreach { query =>
+              val df = sql(query)
+              checkAnswer(df, Row(1))
+              assert(!df.queryExecution.optimizedPlan.exists {
+                case p: Project => p.projectList.exists(_.exists(_.isInstanceOf[ExactDecimalBound]))
+                case _ => false
+              }, df.queryExecution.optimizedPlan)
+            }
+          }
+        }
+        // Rewritten comparisons without the cast comparison, here with a scalar subquery
+        // operand, still give the rounded column an inferred IS NOT NULL filter.
+        val subqueryBound = sql("SELECT id FROM t WHERE a > (SELECT min(b) FROM t)")
+        checkAnswer(subqueryBound, Row(3))
+        assert(subqueryBound.queryExecution.optimizedPlan.exists(_.expressions.exists(_.exists {
+          case IsNotNull(attribute: Attribute) => attribute.name == "a"
+          case _ => false
+        })), subqueryBound.queryExecution.optimizedPlan)
         // The scalar subquery checks of the single-pass resolver see the exact equality in a
         // CTE body as a correlated equality.
         withSQLConf(SQLConf.SCALAR_SUBQUERY_USE_SINGLE_JOIN.key -> "false") {

@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import java.math.RoundingMode
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, And, ArrayContains, BinaryComparison, BinaryOperator, Cast, Coalesce, DecimalLiteral, EqualNullSafe, EqualTo, ExactDecimalBound, ExactDecimalComparison, Expression, GreaterThan, GreaterThanOrEqual, If, In, InSubquery, IsNull, LessThan, LessThanOrEqual, ListQuery, Literal, MapContainsKey, MapKeys, Or, PredicateHelper, RoundCeil, RoundFloor, Size, SubExprUtils, SubqueryExpression, With}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, And, ArrayContains, BinaryComparison, BinaryOperator, Cast, Coalesce, DecimalLiteral, EqualNullSafe, EqualTo, ExactDecimalBound, ExactDecimalComparison, Expression, GreaterThan, GreaterThanOrEqual, If, In, InSubquery, IsNull, LessThan, LessThanOrEqual, ListQuery, Literal, MapContainsKey, MapKeys, Or, PredicateHelper, RoundCeil, RoundFloor, Size, SubExprUtils, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -164,7 +164,7 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
    * DECIMAL(p, s), so a comparison bounds `a` with its FLOOR and CEILING:
    *  - `a < b` and `a >= b` compare `floor(a, s)`, `a > b` and `a <= b` compare `ceil(a, s)`.
    *  - `a = b` holds when `floor(a, s) >= b AND ceil(a, s) <= b`, as the floor is never above the
-   *    ceiling, and likewise for `<=>`.
+   *    ceiling, and `a <=> b` holds when those bounds hold or both operands are NULL.
    * The rounding cast comparison `CAST(a AS DECIMAL(p, s)) op b` is kept beside the bounds, with
    * `<` relaxed to `<=` and `>` to `>=`. Whenever the exact comparison holds, so does the cast one,
    * as `a` rounds to a neighboring value with `s` fraction digits, so the result does not change.
@@ -194,7 +194,8 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
       case _ if correlatedEquality =>
         And(compareBound(ceiling = false), compareBound(ceiling = true))
       case _: EqualTo => equalBounds
-      case _: EqualNullSafe => Coalesce(Seq(equalBounds, IsNull(rounded)))
+      case _: EqualNullSafe =>
+        Coalesce(Seq(equalBounds, And(IsNull(rounded), IsNull(other))))
       case _: LessThan | _: GreaterThanOrEqual => compareBound(ceiling = !leftIsRounded)
       case _ => compareBound(ceiling = leftIsRounded)
     }
@@ -215,19 +216,19 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
   /**
    * Rewrites `v IN (e1, e2, ...)` to compare exactly if the common type DECIMAL(p, s) of the IN
    * would round an operand, keeping the NULL semantics of IN:
-   *  - If it rounds only `v`: `IF(floor(v, s) <=> ceil(v, s), floor(v, s) IN (e1, e2, ...), x)`,
-   *    where `x` is NULL if an item is NULL and false otherwise, as `v` then has more than `s`
-   *    fraction digits and equals no item. `floor(v, s)` is bound once with `With`, unless `v` is
-   *    a constant or `spark.sql.alwaysInlineCommonExpr` is set.
+   *  - If it rounds only `v`: `CAST(v AS DECIMAL(p, s)) IN (e1, e2, ...) AND (floor(v, s) <=>
+   *    ceil(v, s) OR x)`, where `x` is NULL if an item is NULL and false otherwise. When the floor
+   *    and the ceiling are equal, `v` is NULL or exact in the common type, so the cast IN is
+   *    the exact answer; otherwise `v` has more than `s` fraction digits and equals no item.
    *  - If it rounds only literal items: `v IN (...)` of the other items and of the literals with
    *    at most `s` fraction digits, which are the only ones that `v` can equal. The IN is ORed
    *    with a no-match term for each literal it drops, which keeps the NULL semantics if
    *    analysis later replaces that literal with a nullable column.
    *  - Otherwise: `v = e1 OR v = e2 OR ...`, with each equality compared exactly.
-   * The first two keep the IN, which the optimizer can turn into a hash set lookup. The first and
-   * the last are ANDed with the rounding `CAST(v AS DECIMAL(p, s)) IN (...)`, which holds whenever
-   * `v` equals an item and is NULL or true when the exact IN is NULL, so the result does not
-   * change; it keeps the predicate that data sources can evaluate, and the hash set lookup.
+   * The first two keep the IN, which the optimizer can turn into a hash set lookup. The last is
+   * ANDed with the rounding `CAST(v AS DECIMAL(p, s)) IN (...)` too, which holds whenever `v`
+   * equals an item and is NULL or true when the exact IN is NULL, so the result does not change.
+   * The cast IN keeps the predicate that data sources can evaluate.
    */
   object ExactIn {
     def unapply(expression: Expression): Option[Expression] = expression match {
@@ -243,15 +244,7 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
             val items = list.map(castIfNeeded(_, commonType))
             // Only a NULL item makes an IN that matches no item NULL.
             val noMatch = buildBalancedPredicate(items.map(noMatchUnlessNull), Or)
-            def lookup(floor: Expression): Expression =
-              If(EqualNullSafe(floor, ceil), In(floor, items), noMatch)
-            val exactLookup =
-              if (value.foldable || conf.getConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR)) {
-                lookup(floor)
-              } else {
-                With(floor) { case Seq(floorRef) => lookup(floorRef) }
-              }
-            And(In(Cast(value, commonType), items), exactLookup)
+            And(In(Cast(value, commonType), items), Or(EqualNullSafe(floor, ceil), noMatch))
           } else if (!roundsOperand(Seq(value.dataType), commonType) &&
               roundedItems.forall(_.isInstanceOf[Literal])) {
             // The cast of a literal with at most `s` fraction digits is exact.
