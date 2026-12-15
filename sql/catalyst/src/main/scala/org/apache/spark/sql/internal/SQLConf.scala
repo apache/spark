@@ -5505,7 +5505,9 @@ object SQLConf {
       .doc("When true, a watermark on a window struct column tracks the end of the window, " +
         "and dropDuplicatesWithinWatermark keeps a key until the end of its window plus the " +
         "delay. When false, both read the struct as a timestamp, which gives a meaningless " +
-        "time. State eviction and late-row predicates use the second field when false; " +
+        "time: a watermark on the struct stays near 1970, and a deduplication key on a window " +
+        "of a watermarked timestamp column expires in the micro-batch that stores it. State " +
+        "eviction and late-row predicates use the second field when false; " +
         "stream-stream join state format 4 keeps its old two-field row read. A new query " +
         "records the value in its checkpoint, and a restart keeps the recorded value. A " +
         "checkpoint written before Spark 4.4 does not record it and uses false, because its " +
