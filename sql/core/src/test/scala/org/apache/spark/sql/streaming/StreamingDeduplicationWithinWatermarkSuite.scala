@@ -601,7 +601,7 @@ class StreamingDeduplicationWithinWatermarkSuite extends StateStoreMetricsTest
     }
   }
 
-  test("SPARK-XXXXX: dropDuplicatesWithinWatermark keeps the readWindowEnd of its checkpoint") {
+  test("SPARK-62947: dropDuplicatesWithinWatermark keeps the readWindowEnd of its checkpoint") {
     val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
     def query(input: MemoryStream[(String, Int)]): Dataset[(String, Long)] = input.toDS()
       .select($"_1".as("id"), window(timestamp_seconds($"_2"), "10 seconds").as("w"))
@@ -664,7 +664,7 @@ class StreamingDeduplicationWithinWatermarkSuite extends StateStoreMetricsTest
   // duplicates of c are dropped. Reading the window end instead would move the watermark to
   // t + 30 and remove c, whose expiry is near 1970, so a duplicate of c would come out although
   // the end of its window plus the delay keeps c until t + 40.
-  test("SPARK-XXXXX: dropDuplicatesWithinWatermark on a window column restarts from a " +
+  test("SPARK-62947: dropDuplicatesWithinWatermark on a window column restarts from a " +
       "Spark 4.3.0 checkpoint as Spark 4.3.0 does") {
     val t = 1700000000
     withTempDir { checkpoint =>

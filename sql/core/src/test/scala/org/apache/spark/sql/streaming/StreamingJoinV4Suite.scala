@@ -679,7 +679,7 @@ class StreamingOuterJoinV4Suite
   // readWindowEnd, so the restart reads false, keeps that index and gives the 4.3.0 answer: both
   // keys match. Reading the window end instead would look the rows up by end, miss both matches
   // and later emit all four rows as unmatched.
-  test("SPARK-XXXXX: a join on an end-first window struct restarts from a Spark 4.3.0 " +
+  test("SPARK-62947: a join on an end-first window struct restarts from a Spark 4.3.0 " +
       "checkpoint as Spark 4.3.0 does") {
     val t = 1700000000
     withTempDir { checkpoint =>

@@ -233,7 +233,7 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-XXXXX: old checkpoints keep reading a window struct as a timestamp") {
+  test("SPARK-62947: old checkpoints keep reading a window struct as a timestamp") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
     val entry = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END
@@ -246,7 +246,7 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     assert(!sessionConf.getConf(entry))
   }
 
-  test("SPARK-XXXXX: new checkpoints record reading the end of a window struct") {
+  test("SPARK-62947: new checkpoints record reading the end of a window struct") {
     val metadata = OffsetSeqMetadata(
       batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
     assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key).contains("true"))
