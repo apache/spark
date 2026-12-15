@@ -43,8 +43,10 @@ import org.apache.spark.sql.types._
  *    state, `NoCommonDeclaration` behaves like no state, so batch results are unaffected.
  */
 private[sql] object CharPaddingMetadata extends Enumeration {
+  import SparkCharVarcharUtils.{hasCharVarcharMetadata, hasRuntimeMetadata}
+
   private val CHAR_VARCHAR_TYPE_STRING_METADATA_KEY =
-    StructType.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+    SparkCharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
 
   val Raw, Padded, Mixed, NoCommonDeclaration = Value
 
@@ -127,7 +129,7 @@ private[sql] object CharPaddingMetadata extends Enumeration {
     val old = ref.dataType
     val actual = input.dataType
     val dt = if ((old ne actual) &&
-        (StructType.hasRuntimeMetadata(old) || StructType.hasRuntimeMetadata(actual))) {
+        (hasRuntimeMetadata(old) || hasRuntimeMetadata(actual))) {
       mapFields(old, actual, actual)((m, a, _) => fromInput(m, a))
     } else old
     if ((md eq ref.metadata) && (dt eq old)) ref
@@ -138,8 +140,8 @@ private[sql] object CharPaddingMetadata extends Enumeration {
   // slot that can contain a streaming value also needs the embedded policy when the
   // chosen type came from an unmarked batch operand, or coercion dropped field metadata.
   def forAlternatives(result: DataType, left: DataType, right: DataType): DataType = {
-    if (((left eq right) && (left eq result)) || (!StructType.hasCharVarcharMetadata(left) &&
-        !StructType.hasCharVarcharMetadata(right))) {
+    if (((left eq right) && (left eq result)) || (!hasCharVarcharMetadata(left) &&
+        !hasCharVarcharMetadata(right))) {
       return result
     }
     mapFields(result, left, right)((md, l, r) => mergePolicies(md, l, r, nested = true))

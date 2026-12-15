@@ -33,7 +33,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
   // visible for testing
   private[sql] val CHAR_VARCHAR_TYPE_STRING_METADATA_KEY =
-    StructType.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+    SparkCharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
 
   // Internal keys that `Union.mergeChildOutputs` puts on a union's output column so that its
   // declared VARCHAR type does not depend on how the union is nested. They only live in plans:
