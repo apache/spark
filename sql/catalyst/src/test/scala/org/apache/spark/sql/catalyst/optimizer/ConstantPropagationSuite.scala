@@ -417,7 +417,7 @@ class ConstantPropagationSuite extends PlanTest {
         ($"x" > 5L || (dIsZero && ($"id" > 3L || tenDividedBy($"y") > 1.0))) ->
           ($"x" > 5L || dIsZero),
         ((dIsZero && IsNotNull($"id" < 3L && tenDividedBy($"y") > 1.0)) || $"x" > 5L) ->
-          (dIsZero || $"x" > 5L),
+          (dIsZero || $"x" > 5L)
       ).foreach { case (written, expected) =>
         checkOrdered(withX, written && $"d" === 0.0 && $"id" === 7L,
           $"d" === 0.0 && $"id" === 7L && expected)
