@@ -351,8 +351,18 @@ class SparkSession private[sql] (
   }
 
   private def sql(sqlCommand: proto.SqlCommand): DataFrame = {
-    // Send the SQL once to the server and then check the output.
-    executeCommandWithDataFrameReturn(newCommand(_.setSqlCommand(sqlCommand)))
+    // Send the SQL once to the server and then check the output. The input relation carries the
+    // plan id of the DataFrame to be returned, so the server can cache the plan it analyzes for
+    // the command under the relation it returns, and later requests on the DataFrame reuse it.
+    // The legacy fields stay set for servers that do not read `input`.
+    val input = proto.Relation.newBuilder()
+    input.getCommonBuilder.setPlanId(planIdGenerator.getAndIncrement())
+    input.getSqlBuilder
+      .setQuery(sqlCommand.getSql)
+      .putAllNamedArguments(sqlCommand.getNamedArgumentsMap)
+      .addAllPosArguments(sqlCommand.getPosArgumentsList)
+    val command = sqlCommand.toBuilder.setInput(input).build()
+    executeCommandWithDataFrameReturn(newCommand(_.setSqlCommand(command)))
   }
 
   private def executeCommandWithDataFrameReturn(command: proto.Command): DataFrame = {
@@ -363,8 +373,14 @@ class SparkSession private[sql] (
       val response = responseIter
         .find(_.hasSqlCommandResult)
         .getOrElse(throw new RuntimeException("SQLCommandResult must be present"))
-      // Update the builder with the values from the result.
-      newDataFrame(_.mergeFrom(response.getSqlCommandResult.getRelation))
+      val relation = response.getSqlCommandResult.getRelation
+      if (relation.hasCommon && relation.getCommon.hasPlanId) {
+        // The server returned the input relation of a query: keep its plan id (see sql()).
+        newDataset(UnboundRowEncoder, proto.Plan.newBuilder().setRoot(relation).build())
+      } else {
+        // Update the builder with the values from the result.
+        newDataFrame(_.mergeFrom(relation))
+      }
     } finally {
       // consume the rest of the iterator
       responseIter.foreach(_ => ())

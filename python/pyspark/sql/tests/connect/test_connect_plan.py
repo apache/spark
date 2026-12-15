@@ -110,6 +110,25 @@ class SparkConnectPlanTests(PlanOnlyTestFixture):
         plan = self.connect.sql("SELECT 1")._plan.to_proto(self.connect)
         self.assertEqual(plan.root.sql.query, "SELECT 1")
 
+    def test_cached_relation_keeps_plan_id(self):
+        from pyspark.sql.connect.plan import CachedRelation
+
+        # A relation returned by spark.sql() for a query carries the plan ID the client sent
+        # with the SqlCommand; the DataFrame keeps it, so the server's plan cache entry is hit.
+        relation = proto.Relation()
+        relation.common.plan_id = 1234
+        relation.sql.query = "SELECT 1"
+        cached = CachedRelation(relation)
+        self.assertEqual(cached._plan_id, 1234)
+        self.assertEqual(cached.plan(None).common.plan_id, 1234)
+
+        # A relation without a plan ID, e.g. the local relation of a command, gets a new one.
+        local = proto.Relation()
+        local.local_relation.SetInParent()
+        cached = CachedRelation(local)
+        self.assertTrue(cached.plan(None).common.HasField("plan_id"))
+        self.assertEqual(cached.plan(None).common.plan_id, cached._plan_id)
+
     def test_bin_by(self):
         df = self.connect.readTable(table_name=self.tbl_name)
         result = df.binBy("start", "end", lit(datetime.timedelta(minutes=5)), ["value"])

@@ -28,6 +28,7 @@ import scala.util.Random
 import scala.util.control.NonFatal
 
 import com.google.common.collect.Lists
+import io.grpc.stub.StreamObserver
 import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.{SparkEnv, SparkException, SparkIllegalArgumentException}
@@ -840,6 +841,59 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       .analyzed
     sessionHolder.cacheAnalyzedPlan(rel, other)
     assert(cachedPlan(sessionHolder, rel).exists(_ eq first))
+  }
+
+  // Runs spark.sql() the way a client sends it: a SqlCommand whose input is `input`. Returns the
+  // relation of the SqlCommandResult.
+  private def runSqlCommand(
+      sessionHolder: SessionHolder,
+      input: proto.Relation): proto.Relation = {
+    val command = proto.Command
+      .newBuilder()
+      .setSqlCommand(proto.SqlCommand.newBuilder().setInput(input))
+      .build()
+    val executeHolder = SparkConnectTestUtils.createDummyExecuteHolder(sessionHolder, command)
+    val responses = mutable.ArrayBuffer.empty[proto.ExecutePlanResponse]
+    val observer = new StreamObserver[proto.ExecutePlanResponse] {
+      override def onNext(value: proto.ExecutePlanResponse): Unit = responses += value
+      override def onError(t: Throwable): Unit = {}
+      override def onCompleted(): Unit = {}
+    }
+    new SparkConnectPlanner(executeHolder).process(command, observer)
+    responses.find(_.hasSqlCommandResult).get.getSqlCommandResult.getRelation
+  }
+
+  test("spark.sql() caches the plan it analyzes under the returned relation") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val planner = new SparkConnectPlanner(sessionHolder)
+    val input = buildRelation("select id from range(3)")
+
+    // The client keeps the plan ID of the returned relation, so later requests send exactly it.
+    val relation = runSqlCommand(sessionHolder, input)
+    assert(relation == input)
+    val cached = cachedPlan(sessionHolder, relation)
+    assert(cached.exists(_.analyzed))
+
+    val plan = planner.transformRelation(relation, cachePlan = true)
+    assert(plan eq cached.get)
+    assert(Dataset.ofRows(spark, plan).collect().map(_.getLong(0)).toSeq == Seq(0L, 1L, 2L))
+  }
+
+  test("spark.sql() does not cache a command or a relation without a plan ID") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+
+    val command =
+      buildRelation("create or replace temporary view spark_sql_plan_id_v as select 1")
+    try {
+      assert(runSqlCommand(sessionHolder, command).hasLocalRelation)
+      assert(cachedPlan(sessionHolder, command).isEmpty)
+    } finally {
+      spark.catalog.dropTempView("spark_sql_plan_id_v")
+    }
+
+    val withoutPlanId = buildRelation("select 1").toBuilder.clearCommon().build()
+    assert(runSqlCommand(sessionHolder, withoutPlanId) == withoutPlanId)
+    assertPlanCache(sessionHolder, Some(Set()))
   }
 
   test("SPARK-50903: Do not cache a plan that fails analysis or runs a command") {

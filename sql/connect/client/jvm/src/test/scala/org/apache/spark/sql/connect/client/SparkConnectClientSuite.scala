@@ -310,6 +310,34 @@ class SparkConnectClientSuite extends ConnectFunSuite {
     assert(df.plan === service.getAndClearLatestInputPlan())
   }
 
+  test("spark.sql() sends the DataFrame's plan id with the SqlCommand and keeps it") {
+    startDummyServer(0)
+    client = SparkConnectClient
+      .builder()
+      .connectionString(s"sc://localhost:${server.getPort}")
+      .build()
+    client.setPlanCompressionOptions(None)
+    val session = SparkSession.builder().client(client).create()
+
+    val df = session.sql("SELECT :a", Map("a" -> 1))
+    val sent = service.getAndClearLatestInputPlan().getCommand.getSqlCommand
+    // The legacy fields stay set for servers that do not read `input`.
+    assert(sent.getSql === "SELECT :a")
+    assert(sent.getNamedArgumentsMap.containsKey("a"))
+    assert(sent.getInput.getSql.getQuery === "SELECT :a")
+    assert(sent.getInput.getSql.getNamedArgumentsMap === sent.getNamedArgumentsMap)
+    assert(sent.getInput.getCommon.hasPlanId)
+    // The dummy server returns the input, like a real server does for a query. The DataFrame
+    // keeps its plan id, so its later requests hit the server's plan cache entry.
+    assert(df.plan.getRoot === sent.getInput)
+
+    // A result without a plan id, e.g. from an older server, gets a new one.
+    service.sqlCommandResultWithoutPlanId = true
+    val df2 = session.sql("SELECT 2")
+    assert(df2.plan.getRoot.getCommon.hasPlanId)
+    assert(df2.plan.getRoot.getCommon.getPlanId !== df.plan.getRoot.getCommon.getPlanId)
+  }
+
   test("Custom Interceptor") {
     startDummyServer(0)
     client = SparkConnectClient
@@ -1591,6 +1619,8 @@ class DummySparkConnectService() extends SparkConnectServiceGrpc.SparkConnectSer
 
   var errorToThrowOnExecute: Option[Throwable] = None
   var errorToThrowOnAnalyze: Option[Throwable] = None
+  // When true, the SqlCommandResult drops the plan id of the input, like an older server.
+  @volatile var sqlCommandResultWithoutPlanId: Boolean = false
   var serverCapabilities: Seq[String] = Nil
 
   private var errorToThrowOnConfig: Map[String, Throwable] = Map.empty
@@ -1645,11 +1675,22 @@ class DummySparkConnectService() extends SparkConnectServiceGrpc.SparkConnectSer
     synchronized {
       inputPlan = request.getPlan
     }
-    val response = ExecutePlanResponse
+    val responseBuilder = ExecutePlanResponse
       .newBuilder()
       .setSessionId(requestSessionId)
       .setOperationId(operationId)
-      .build()
+    if (request.getPlan.hasCommand && request.getPlan.getCommand.hasSqlCommand) {
+      // Answer like a server does for a query: return the input relation.
+      val input = request.getPlan.getCommand.getSqlCommand.getInput
+      val relation = if (sqlCommandResultWithoutPlanId) {
+        input.toBuilder.clearCommon().build()
+      } else {
+        input
+      }
+      responseBuilder.setSqlCommandResult(
+        proto.ExecutePlanResponse.SqlCommandResult.newBuilder().setRelation(relation))
+    }
+    val response = responseBuilder.build()
     responseObserver.onNext(response)
     // Reattachable execute must end with ResultComplete
     if (request.getRequestOptionsList.asScala.exists { option =>

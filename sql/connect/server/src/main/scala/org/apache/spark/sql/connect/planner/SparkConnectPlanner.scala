@@ -3305,6 +3305,10 @@ class SparkConnectPlanner(
     } else {
       // No execution triggered for relations. Manually set ready
       tracker.setReadyForExecution()
+      // The client builds its DataFrame from the returned relation, keeping the plan ID it sent
+      // in the input, so its later requests send this relation back. Cache the plan analyzed
+      // here so that they do not analyze it again.
+      sessionHolder.cacheAnalyzedPlan(relation, df.queryExecution.analyzed)
       result.setRelation(relation)
     }
     executeHolder.eventsManager.postFinished(Some(rows.size))

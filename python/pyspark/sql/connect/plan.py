@@ -3255,8 +3255,14 @@ class CachedRelation(LogicalPlan):
     def __init__(self, plan: proto.Relation) -> None:
         super().__init__(None)
         self._plan = plan
-        # Update the plan ID based on the incremented counter.
-        self._plan.common.plan_id = self._plan_id
+        if plan.common.HasField("plan_id"):
+            # The relation returned by spark.sql() carries the plan ID the client allocated for
+            # the SqlCommand's input. Keep it: the server caches the plan it analyzed for the
+            # command under this exact relation, so later requests on the DataFrame reuse it.
+            self._root_plan_id = plan.common.plan_id
+        else:
+            # Update the plan ID based on the incremented counter.
+            self._plan.common.plan_id = self._plan_id
 
     def plan(self, session: "SparkConnectClient") -> proto.Relation:
         return self._plan
