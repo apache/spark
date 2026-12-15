@@ -105,7 +105,9 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
     val projections = ReplaceDataProjections(
       projection(query, rowNames: _*),
       Some(projection(query, "_partition")))
-    ReplaceData(narrowRelation, cond(read), query, tableRelation, projections)
+    ReplaceData(
+      narrowRelation, cond(read), query, tableRelation, projections,
+      V2CommandOutputs.updateOutput)
   }
 
   private def writeDelta(query: LogicalPlan): WriteDelta = {
@@ -113,7 +115,9 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
       Some(projection(query, writeColumns: _*)),
       projection(query, "pk"),
       Some(projection(query, "_partition")))
-    WriteDelta(narrowRelation, cond(read), query, tableRelation, projections)
+    WriteDelta(
+      narrowRelation, cond(read), query, tableRelation, projections,
+      V2CommandOutputs.updateOutput)
   }
 
   private def scannedColumns(plan: LogicalPlan, relation: LogicalPlan): Set[String] = {
@@ -219,7 +223,9 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
     Seq(query.output.length, -1).foreach { ordinal =>
       val projections = ReplaceDataProjections(
         ProjectingInternalRow(StructType(Seq(field)), IndexedSeq(ordinal)), None)
-      val write = ReplaceData(tableRelation, cond(read), query, tableRelation, projections)
+      val write = ReplaceData(
+        tableRelation, cond(read), query, tableRelation, projections,
+        V2CommandOutputs.updateOutput)
       val message = s"A projection of ReplaceData reads ordinal $ordinal of a query with " +
         s"${query.output.length} columns."
 
@@ -277,7 +283,9 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
     // a rule may rebuild the write relation with the same names and new exprIds
     val rebuiltRelation = TestRelation(tableRelation.output.map(_.newInstance()))
     Seq(tableRelation, rebuiltRelation).foreach { writeRelation =>
-      val write = ReplaceData(writeRelation, cond(read), query, tableRelation, projections)
+      val write = ReplaceData(
+        writeRelation, cond(read), query, tableRelation, projections,
+        V2CommandOutputs.updateOutput)
       comparePlans(Optimize.execute(write), write, checkAnalysis = false)
     }
   }
@@ -289,7 +297,9 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
     val query = updateQuery(read)
     val projections = ReplaceDataProjections(projection(query, dataColumns: _*), None)
     val writeRelation = TestRelation(tableRelation.output.map(_.newInstance()))
-    val write = ReplaceData(writeRelation, cond(read), query, tableWithMetadata, projections)
+    val write = ReplaceData(
+      writeRelation, cond(read), query, tableWithMetadata, projections,
+      V2CommandOutputs.updateOutput)
     comparePlans(Optimize.execute(write), write, checkAnalysis = false)
   }
 }

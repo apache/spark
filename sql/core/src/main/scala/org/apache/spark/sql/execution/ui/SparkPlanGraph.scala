@@ -57,8 +57,7 @@ case class SparkPlanGraph(
         metrics.get(m.accumulatorId).map { v =>
           val n = StringEscapeUtils.escapeJson(m.name)
           val mv = StringEscapeUtils.escapeJson(v)
-          val mt = StringEscapeUtils.escapeJson(m.metricType)
-          s"""{"name":"$n","value":"$mv","type":"$mt"}"""
+          s"""{"name":"$n","value":"$mv"}"""
         }
       }.mkString("[", ",", "]")
       val (prefix, extra) = node match {
