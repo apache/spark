@@ -18,8 +18,8 @@
 package org.apache.spark.types.variant;
 
 /**
- * An exception indicating that we are attempting to build a variant with it value or metadata
- * exceeding the 16MiB size limit.
+ * An exception indicating that we are attempting to build a variant with its value or metadata
+ * exceeding {@link VariantUtil#SIZE_LIMIT}.
  */
 public class VariantSizeLimitException extends RuntimeException {
 }

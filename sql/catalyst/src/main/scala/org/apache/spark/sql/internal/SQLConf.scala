@@ -9278,6 +9278,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL =
+    buildConf("spark.sql.legacy.charVarcharIgnoreNestedNotNull")
+      .internal()
+      .doc("When true, reading a struct, array or map column that holds a CHAR/VARCHAR field " +
+        "can report its nested NOT NULL fields as nullable, and writing such a column does not " +
+        "check the NOT NULL of its nested fields, which is the behavior of Spark 4.3 and earlier.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val CHAR_AS_VARCHAR = buildConf("spark.sql.charAsVarchar")
     .doc("When true, Spark replaces CHAR type with VARCHAR type in CREATE/REPLACE/ALTER TABLE " +
       "commands, so that newly created/updated tables will not have CHAR type columns/fields. " +
@@ -9368,6 +9379,23 @@ object SQLConf {
         "that do not support CHAR_READ_SIDE_PADDING, but keeps the rows whose CHAR values are " +
         "stored without padding.")
       .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS =
+    buildConf("spark.sql.legacy.keepCharVarcharTypesInV2Views")
+      .internal()
+      .doc("When true, a view loaded from a ViewCatalog keeps the CHAR and VARCHAR types " +
+        s"stored for its columns even when '${PRESERVE_CHAR_VARCHAR_TYPE_INFO.key}' and " +
+        s"'${CHAR_VARCHAR_STANDARD_SEMANTICS.key}' are false, as in Spark 4.4 and earlier, " +
+        "while a view created WITH SCHEMA EVOLUTION returns the columns of its query and " +
+        "one created WITH SCHEMA TYPE EVOLUTION takes the column types of its query. " +
+        "Collecting a CHAR or VARCHAR column through the Scala or Java Dataset " +
+        "API then fails, as does every query on a view created WITH SCHEMA BINDING over a " +
+        "table's CHAR or VARCHAR columns, but a streaming query that stored such a type in " +
+        "its state can restart from a checkpoint written by those versions.")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)

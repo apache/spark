@@ -30,17 +30,19 @@ import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{
   Alias, ArrayJoin, Attribute, AttributeReference, Cast, Concat, EqualTo, Expression, GreaterThan,
-  In, InSet, Literal, ScalarSubquery, StringRPad, StringToMap, Upper
+  In, InSet, KnownNotNull, Literal, ScalarSubquery, StringRPad, StringToMap, Upper
 }
 import org.apache.spark.sql.catalyst.expressions.Cast.toSQLId
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate, AppendData, Filter, LogicalPlan, OneRowRelation, Project, Union
 }
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, V2ExpressionBuilder}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.SchemaRequiredDataSource
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, InMemoryPartitionTableCatalog, InMemoryTable}
+import org.apache.spark.sql.connector.catalog.{
+  CatalogV2Util, InMemoryPartitionTableCatalog, InMemoryRowLevelOperationTableCatalog, InMemoryTable
+}
 import org.apache.spark.sql.execution.datasources.{ApplyCharTypePadding, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.{
   DataSourceV2Relation, DataSourceV2ScanRelation, PushDownUtils
@@ -2405,20 +2407,14 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
         },
         condition = "PARSE_SYNTAX_ERROR",
         parameters = Map("error" -> "'-'", "hint" -> ""),
-        context = ExpectedContext(
-          fragment = "SELECT cast('a' AS CHAR(:n))",
-          start = 0,
-          stop = 27))
+        context = ExpectedContext(fragment = ":n", start = 24, stop = 25))
       checkError(
         exception = intercept[ParseException] {
           spark.sql("SELECT cast('a' AS CHAR(:n))", Map("n" -> 1.5))
         },
         condition = "PARSE_SYNTAX_ERROR",
         parameters = Map("error" -> "'1.5D'", "hint" -> ""),
-        context = ExpectedContext(
-          fragment = "SELECT cast('a' AS CHAR(:n))",
-          start = 0,
-          stop = 27))
+        context = ExpectedContext(fragment = ":n", start = 24, stop = 25))
     }
   }
 
@@ -5032,7 +5028,7 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         SQLConf.CHAR_AS_VARCHAR.key -> "false",
         SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
-      withTable("t3", "t10", "ts", "w3", "w10") {
+      withTable("t3", "t10", "ts", "tu", "w3", "w10") {
         sql(s"CREATE TABLE t3 (v VARCHAR(3)) USING $format")
         sql(s"CREATE TABLE t10 (v VARCHAR(10)) USING $format")
         sql(s"CREATE TABLE ts (v STRING) USING $format")
@@ -5042,13 +5038,16 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         sql("INSERT INTO t10 VALUES ('abcdefgh')")
         sql("INSERT INTO ts VALUES ('abcdefghijklmnop')")
 
-        // V2 writes check the lengths only when the declared types of the query and the table
-        // differ. The union now declares VARCHAR(10), so writing it into VARCHAR(3) checks them.
-        assertLengthCheckFailure(
-          () => sql("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10"), limit = 3)
-        withSQLConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> "true") {
-          sql("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10")
-          checkAnswer(spark.table("w3"), Seq(Row("xy"), Row("abcdefgh")))
+        // V2 writes check the lengths even when the declared types of the query and the table
+        // match. The union now declares VARCHAR(10), and the legacy union keeps the first
+        // SELECT's VARCHAR(3), which matches the column but does not bound 'abcdefgh'.
+        val union = "SELECT v FROM t3 UNION ALL SELECT v FROM t10"
+        Seq("false" -> "varchar(10)", "true" -> "varchar(3)").foreach { case (legacy, declared) =>
+          withSQLConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> legacy) {
+            assert(CharVarcharUtils.getRawTypeString(
+              sql(union).queryExecution.analyzed.output.head.metadata) === Some(declared))
+            assertLengthCheckFailure(() => sql(s"INSERT INTO w3 $union"), limit = 3)
+          }
         }
 
         // A union with a STRING SELECT keeps the first SELECT's VARCHAR(3) however it is nested,
@@ -5061,6 +5060,11 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         def col(table: String): DataFrame = spark.table(table).select("v")
         assertLengthCheckFailure(
           () => col("t3").union(col("ts")).union(col("t10")).writeTo("w10").append(), limit = 10)
+
+        // A V2 CTAS checks the lengths too, so a V2 table created from a union with a STRING
+        // SELECT cannot declare VARCHAR(3) and hold a longer value.
+        assertLengthCheckFailure(() => sql(s"CREATE TABLE tu USING $format AS " +
+          "SELECT v FROM t3 UNION ALL SELECT v FROM ts"), limit = 3)
       }
     }
   }
@@ -5071,7 +5075,8 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         SQLConf.CHAR_AS_VARCHAR.key -> "false",
         SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
-      withTable("t3", "t10", "t10s", "ts", "tu", "w3", "w10", "t1", "t2", "w1") {
+      val tu = "spark_catalog.default.tu"
+      withTable("t3", "t10", "t10s", "ts", tu, "w3", "w10", "t1", "t2", "w1") {
         withView("spark_catalog.default.vm") {
           sql(s"CREATE TABLE t3 (v VARCHAR(3)) USING $format")
           sql(s"CREATE TABLE t10 (v VARCHAR(10)) USING $format")
@@ -5082,8 +5087,10 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
           sql("INSERT INTO t10s VALUES ('abc')")
           sql("INSERT INTO ts VALUES ('abcdefghijklmnop')")
           // A table and a view created from a union with a STRING SELECT declare VARCHAR(3) but
-          // hold a longer value.
-          sql(s"CREATE TABLE tu USING $format AS SELECT v FROM t3 UNION ALL SELECT v FROM ts")
+          // hold a longer value. The table is a file source table, since a V2 CTAS checks the
+          // lengths.
+          sql(s"CREATE TABLE $tu USING parquet AS " +
+            "SELECT v FROM testcat.t3 UNION ALL SELECT v FROM testcat.ts")
           sql("CREATE VIEW spark_catalog.default.vm AS " +
             "SELECT v FROM testcat.t3 UNION ALL SELECT v FROM testcat.ts")
           sql(s"CREATE TABLE t1 (s STRUCT<x: VARCHAR(3)>, i INT) USING $format")
@@ -5114,7 +5121,7 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
                 Seq(Row(Row("ab"), 1L), Row(Row("abc"), 2L)))
               // The declared VARCHAR(3) of tu and vm does not bound their values, so writing a
               // union over them into VARCHAR(10) checks the lengths.
-              Seq("tu", "spark_catalog.default.vm").foreach { source =>
+              Seq(tu, "spark_catalog.default.vm").foreach { source =>
                 assertLengthCheckFailure(() => sql(
                   s"INSERT INTO w10 SELECT v FROM $source UNION ALL SELECT v FROM t10"),
                   limit = 10)
@@ -5150,15 +5157,15 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
           }
           Seq("false", "true").foreach { legacy =>
             withSQLConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> legacy) {
-              // A union with a STRING SELECT keeps the first SELECT's VARCHAR(3), which matches
-              // the column, so it gets no projection, as before.
-              assert(!projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM ts"))
-              // A union whose first SELECT is the widest matches VARCHAR(10).
-              assert(!projected("INSERT INTO w10 SELECT v FROM t10 UNION ALL SELECT v FROM t3"))
-              // A widened union always gets the projection; the legacy union keeps VARCHAR(3),
-              // which matches the column.
-              assert(projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10") ===
-                (legacy == "false"))
+              // A write into a CHAR/VARCHAR column always gets the projection, also when the
+              // union declares the column's type: a union with a STRING SELECT keeps the first
+              // SELECT's VARCHAR(3), a union whose first SELECT is the widest has VARCHAR(10),
+              // and the legacy union keeps VARCHAR(3).
+              assert(projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM ts"))
+              assert(projected("INSERT INTO w10 SELECT v FROM t10 UNION ALL SELECT v FROM t3"))
+              assert(projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10"))
+              // A write into a STRING column of a union of STRING columns gets none.
+              assert(!projected("INSERT INTO ts SELECT v FROM ts UNION ALL SELECT v FROM ts"))
               // The legacy union is pruned, as before. The widened union keeps its empty SELECT,
               // whose removal would change its declared type.
               val emptySelect = sql("SELECT v FROM t3 UNION ALL SELECT v FROM t10 WHERE false")
@@ -5171,6 +5178,317 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
           val pruned = sql("SELECT v FROM t10 UNION ALL SELECT v FROM t3 WHERE false")
           assert(!pruned.queryExecution.optimizedPlan.exists(_.isInstanceOf[Union]))
         }
+      }
+    }
+  }
+
+  // A struct with a CHAR field next to NOT NULL fields, at the top level, inside a nested
+  // struct, an array element and a map value.
+  private val nestedNotNullStruct = "STRUCT<c: CHAR(2), z: STRING NOT NULL>"
+  private val nestedNotNullColumns = s"i INT, s STRUCT<c: CHAR(2), z: STRING NOT NULL, " +
+    s"n: $nestedNotNullStruct NOT NULL, o: $nestedNotNullStruct>, " +
+    s"a ARRAY<$nestedNotNullStruct>, m MAP<STRING, $nestedNotNullStruct>"
+  private val nestedNotNullPaths = Seq("s.z", "s.n", "s.n.z", "s.o.z", "a[].z", "m{}.z")
+
+  private def notNullPaths(dt: DataType, path: String = ""): Seq[String] = dt match {
+    case st: StructType =>
+      st.fields.toSeq.flatMap { f =>
+        val fieldPath = if (path.isEmpty) f.name else s"$path.${f.name}"
+        (if (f.nullable) Nil else Seq(fieldPath)) ++ notNullPaths(f.dataType, fieldPath)
+      }
+    case ArrayType(et, containsNull) =>
+      (if (containsNull) Nil else Seq(s"$path[]")) ++ notNullPaths(et, s"$path[]")
+    case MapType(_, vt, valueContainsNull) =>
+      (if (valueContainsNull) Nil else Seq(s"$path{}")) ++ notNullPaths(vt, s"$path{}")
+    case _ => Nil
+  }
+
+  private def withCodegenModes(f: => Unit): Unit = {
+    Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { mode =>
+      withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString) {
+        f
+      }
+    }
+  }
+
+  test("SPARK-61579: reading a struct with a CHAR field keeps its nested NOT NULL fields") {
+    Seq(false, true).foreach { standardSemantics =>
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standardSemantics.toString) {
+        withTable("t") {
+          sql(s"CREATE TABLE t($nestedNotNullColumns) USING $format")
+          sql(
+            """INSERT INTO t VALUES
+              |(1, NULL, NULL, NULL),
+              |(2,
+              | named_struct('c', 'a', 'z', 'z1', 'n', named_struct('c', 'b', 'z', 'z2'),
+              |   'o', NULL),
+              | array(named_struct('c', 'd', 'z', 'z3'), NULL),
+              | map('k', named_struct('c', 'e', 'z', 'z4'), 'k2', NULL)),
+              |(3,
+              | named_struct('c', NULL, 'z', 'z5', 'n', named_struct('c', NULL, 'z', 'z6'),
+              |   'o', named_struct('c', 'f', 'z', 'z7')),
+              | array(), map())""".stripMargin)
+          val df = spark.table("t")
+          assert(notNullPaths(df.schema) === nestedNotNullPaths)
+          assert(notNullPaths(df.queryExecution.executedPlan.schema) === nestedNotNullPaths)
+          // Reading the table into the schema it was declared with does not widen any field.
+          val declared = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+            StructType.fromDDL(nestedNotNullColumns))
+          checkAnswer(df.to(declared), df)
+          withCodegenModes {
+            checkAnswer(
+              spark.table("t"),
+              Seq(
+                Row(1, null, null, null),
+                Row(2,
+                  Row("a ", "z1", Row("b ", "z2"), null),
+                  Seq(Row("d ", "z3"), null),
+                  Map("k" -> Row("e ", "z4"), "k2" -> null)),
+                Row(3,
+                  Row(null, "z5", Row(null, "z6"), Row("f ", "z7")),
+                  Nil,
+                  Map.empty)))
+            checkAnswer(sql("SELECT s.n.z, s.o.c, a[0].c, m['k'].z FROM t WHERE i = 2"),
+              Row("z2", null, "d ", "z4"))
+          }
+          withCodegenModes {
+            assertLengthCheckFailure(
+              () => sql("""INSERT INTO t VALUES (4,
+                |named_struct('c', 'a', 'z', 'z', 'n', named_struct('c', 'abc', 'z', 'z'),
+                |  'o', NULL),
+                |NULL, NULL)""".stripMargin),
+              limit = 2)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-61579: reads through a rebuilt struct keep field metadata, pruning and pushdown") {
+    // The same table declared without the nested NOT NULL is read as before the change.
+    def columns(notNull: String): String = {
+      val a = s"a: ARRAY<STRUCT<x: INT, y: INT>> $notNull"
+      s"i INT, s STRUCT<c: CHAR(2), z: STRING $notNull COMMENT 'zip', d: CHAR(2) $notNull, " +
+        s"$a, p: STRUCT<q: STRING, r: STRING, $a> $notNull>"
+    }
+    withTable("t", "t_nullable") {
+      sql(s"CREATE TABLE t(${columns("NOT NULL")}) USING $format")
+      sql(s"CREATE TABLE t_nullable(${columns("")}) USING $format")
+      Seq("t", "t_nullable").foreach { name =>
+        sql(s"""INSERT INTO $name VALUES
+          |(1, named_struct('c', 'a', 'z', 'x', 'd', 'ab',
+          |  'a', array(named_struct('x', 1, 'y', 2)),
+          |  'p', named_struct('q', 'q', 'r', 'r', 'a', array(named_struct('x', 3, 'y', 4))))),
+          |(2, NULL)""".stripMargin)
+      }
+      val z = spark.table("t").schema("s").dataType.asInstanceOf[StructType]("z")
+      assert(!z.nullable)
+      assert(z.getComment() === Some("zip"))
+
+      def readSchema(df: DataFrame): String = df.queryExecution.optimizedPlan.collectFirst {
+        case r: DataSourceV2ScanRelation => r.scan.readSchema().catalogString
+      }.get
+      // The expressions above the scan, apart from the tags, and the predicates translated for a
+      // data source.
+      def evaluated(df: DataFrame): Seq[(String, Option[String])] = {
+        df.queryExecution.optimizedPlan.flatMap(_.expressions).map { e =>
+          val untagged = e.transform {
+            case KnownNotNull(child) => child
+            case a: AttributeReference => a.withQualifier(Nil)
+          }
+          untagged.sql -> new V2ExpressionBuilder(e, isPredicate = true).build().map(_.describe())
+        }
+      }
+      // The names, types and field metadata of the output, without nullability.
+      def output(plan: LogicalPlan): Seq[(String, String, Seq[Metadata])] = {
+        def metadata(dt: DataType): Seq[Metadata] = dt match {
+          case st: StructType => st.fields.toSeq.flatMap(f => f.metadata +: metadata(f.dataType))
+          case _ => Nil
+        }
+        plan.output.map(a => (a.name, a.dataType.catalogString, a.metadata +: metadata(a.dataType)))
+      }
+      Seq(
+        "SELECT s FROM %s",
+        "SELECT s.p, s.z FROM %s",
+        "SELECT s.p.q FROM %s",
+        "SELECT s.z FROM %s",
+        "SELECT i FROM %s WHERE s.z = 'x'",
+        "SELECT i FROM %s WHERE s.p.q = 'q'",
+        "SELECT s.d FROM %s",
+        "SELECT i FROM %s WHERE s.d = 'ab'",
+        "SELECT s.a.x FROM %s",
+        "SELECT s.p.a.x FROM %s").foreach { query =>
+        val df = sql(query.format("t"))
+        val base = sql(query.format("t_nullable"))
+        checkAnswer(df, base)
+        assert(output(df.queryExecution.analyzed) === output(base.queryExecution.analyzed), query)
+        assert(output(df.queryExecution.optimizedPlan) ===
+          output(base.queryExecution.optimizedPlan), query)
+        assert(readSchema(df) === readSchema(base), query)
+        assert(evaluated(df) === evaluated(base), query)
+      }
+      // The comparison on a NOT NULL CHAR field still translates with its read-side padding.
+      assert(evaluated(sql("SELECT i FROM t WHERE s.d = 'ab'")).flatMap(_._2)
+        .exists(_.contains(CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING)))
+    }
+  }
+
+  test("SPARK-61579: reading keeps a NOT NULL below the first level of an element") {
+    val element = "STRUCT<c: CHAR(2), z: STRING NOT NULL>"
+    val columns = "a ARRAY<STRUCT<c: CHAR(2), n: STRUCT<z: STRING NOT NULL> NOT NULL>>, " +
+      s"aa ARRAY<ARRAY<$element>>, am ARRAY<MAP<STRING, $element>>"
+    Seq(false, true).foreach { standardSemantics =>
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standardSemantics.toString) {
+        withTable("t") {
+          sql(s"CREATE TABLE t($columns) USING $format")
+          sql("""INSERT INTO t VALUES (
+            |array(named_struct('c', 'a', 'n', named_struct('z', 'x'))),
+            |array(array(named_struct('c', 'b', 'z', 'y'))),
+            |array(map('k', named_struct('c', 'd', 'z', 'w'))))""".stripMargin)
+          val df = spark.table("t")
+          val expected = Seq("a[].n", "a[].n.z", "aa[][].z", "am[]{}.z")
+          assert(notNullPaths(df.schema) === expected)
+          assert(notNullPaths(df.queryExecution.executedPlan.schema) === expected)
+          val declared = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+            StructType.fromDDL(columns))
+          checkAnswer(df.to(declared), Row(
+            Seq(Row("a ", Row("x"))), Seq(Seq(Row("b ", "y"))), Seq(Map("k" -> Row("d ", "w")))))
+        }
+      }
+    }
+  }
+
+  // A column whose nested fields are NOT NULL next to CHAR fields, and the values that put a NULL
+  // into one of them.
+  private val writeCheckColumns = "i INT, s STRUCT<c: CHAR(2), z: STRING NOT NULL, " +
+    "d: CHAR(2) NOT NULL, n: STRUCT<c: CHAR(2), z: STRING NOT NULL> NOT NULL>, " +
+    "a ARRAY<STRUCT<c: CHAR(2), z: STRING NOT NULL>>"
+  private def writeCheckStruct(z: String = "'z'", d: String = "'d'", n: String = ""): String = {
+    val nested = if (n.nonEmpty) n else "named_struct('c', 'b', 'z', 'y')"
+    s"named_struct('c', 'a', 'z', $z, 'd', $d, 'n', $nested)"
+  }
+  private val writeCheckArray = "array(named_struct('c', 'e', 'z', 'x'))"
+  private val nullString = "CAST(NULL AS STRING)"
+  private val writeCheckNulls = Seq(
+    "s.z" -> (writeCheckStruct(z = nullString), writeCheckArray),
+    "s.d" -> (writeCheckStruct(d = nullString), writeCheckArray),
+    "s.n" -> (writeCheckStruct(n = "CAST(NULL AS STRUCT<c: STRING, z: STRING>)"), writeCheckArray),
+    "s.n.z" -> (writeCheckStruct(n = s"named_struct('c', 'b', 'z', $nullString)"),
+      writeCheckArray),
+    "a[].z" -> (writeCheckStruct(), s"array(named_struct('c', 'e', 'z', $nullString))"))
+
+  private def assertNotNullViolation(what: String)(f: => Any): Unit = {
+    val e = intercept[Exception](f)
+    val conditions = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).collect {
+      case t: SparkThrowable => t.getCondition
+    }.toSeq
+    assert(conditions.contains("NOT_NULL_ASSERT_VIOLATION"), s"$what: $e")
+  }
+
+  test("SPARK-61579: MERGE UPDATE SET * with nested type coercion checks a nested NOT NULL") {
+    withSQLConf(
+        "spark.sql.catalog.rowlevel" -> classOf[InMemoryRowLevelOperationTableCatalog].getName,
+        SQLConf.MERGE_INTO_NESTED_TYPE_COERCION_ENABLED.key -> "true") {
+      withTable("rowlevel.t", "rowlevel.src") {
+        val columns =
+          "i INT, s STRUCT<c: CHAR(2), n: STRUCT<c: CHAR(2), z: STRING NOT NULL> NOT NULL>"
+        sql(s"CREATE TABLE rowlevel.t($columns)")
+        sql(s"CREATE TABLE rowlevel.src(${columns.replace(" NOT NULL", "")})")
+        sql("INSERT INTO rowlevel.t VALUES " +
+          "(1, named_struct('c', 'a', 'n', named_struct('c', 'b', 'z', 'y')))")
+        sql("""INSERT INTO rowlevel.src VALUES
+          |(1, named_struct('c', 'x', 'n', named_struct('c', 'w', 'z', 'v'))), (2, NULL),
+          |(3, named_struct('c', 'u', 'n', NULL))""".stripMargin)
+        sql("""MERGE INTO rowlevel.t t USING (SELECT * FROM rowlevel.src WHERE i < 3) src
+          |ON t.i = src.i
+          |WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+        checkAnswer(spark.table("rowlevel.t"), Seq(Row(1, Row("x ", Row("w ", "v"))), Row(2, null)))
+        assertNotNullViolation("NULL in s.n") {
+          sql("""MERGE INTO rowlevel.t t USING (SELECT * FROM rowlevel.src WHERE i = 3) src
+            |ON t.i = 1 WHEN MATCHED THEN UPDATE SET *""".stripMargin)
+        }
+      }
+    }
+  }
+
+  test("SPARK-61579: writes check a nested NOT NULL next to a CHAR field") {
+    withSQLConf(
+        "spark.sql.catalog.rowlevel" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable("rowlevel.t", "rowlevel.src") {
+        sql(s"CREATE TABLE rowlevel.t($writeCheckColumns)")
+        // The source declares the same columns without the nested NOT NULL.
+        sql(s"CREATE TABLE rowlevel.src(${writeCheckColumns.replace(" NOT NULL", "")})")
+        sql(s"INSERT INTO rowlevel.t VALUES (1, ${writeCheckStruct()}, $writeCheckArray)")
+        writeCheckNulls.zipWithIndex.foreach { case ((field, (struct, array)), index) =>
+          val i = index + 2
+          sql(s"INSERT INTO rowlevel.src VALUES ($i, $struct, $array)")
+          val source = s"(SELECT * FROM rowlevel.src WHERE i = $i) src"
+          Seq(
+            s"INSERT INTO rowlevel.t VALUES ($i, $struct, $array)",
+            s"INSERT INTO rowlevel.t SELECT * FROM rowlevel.src WHERE i = $i",
+            s"UPDATE rowlevel.t SET s = $struct, a = $array WHERE i = 1",
+            s"""MERGE INTO rowlevel.t t USING $source ON t.i = 1
+               |WHEN MATCHED THEN UPDATE SET s = src.s, a = src.a""".stripMargin,
+            s"""MERGE INTO rowlevel.t t USING $source ON t.i = src.i
+               |WHEN NOT MATCHED THEN INSERT *""".stripMargin).foreach { query =>
+            assertNotNullViolation(s"NULL in $field: $query")(sql(query).collect())
+          }
+        }
+        checkAnswer(spark.table("rowlevel.t"),
+          Row(1, Row("a ", "z", "d ", Row("b ", "y")), Seq(Row("e ", "x"))))
+      }
+    }
+  }
+
+  test("SPARK-61579: the legacy config ignores a nested NOT NULL next to a CHAR field") {
+    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key -> "true") {
+      withTable("t", "src") {
+        sql(s"CREATE TABLE t($writeCheckColumns) USING $format")
+        sql(s"CREATE TABLE src(${writeCheckColumns.replace(" NOT NULL", "")}) USING $format")
+        sql(s"""INSERT INTO src VALUES
+          |(1, ${writeCheckStruct(z = nullString)}, $writeCheckArray),
+          |(2, ${writeCheckStruct(d = nullString)}, $writeCheckArray)""".stripMargin)
+        sql("INSERT INTO t SELECT * FROM src")
+        val df = spark.table("t")
+        assert(notNullPaths(df.schema).isEmpty)
+        checkAnswer(sql("SELECT i FROM t WHERE s.z IS NULL"), Row(1))
+        checkAnswer(sql("SELECT i, s.d FROM t"), Seq(Row(1, "d "), Row(2, null)))
+      }
+    }
+  }
+
+  test("SPARK-61579: writes between tables with a nested NOT NULL next to a CHAR field") {
+    withSQLConf(
+        "spark.sql.catalog.rowlevel" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable("rowlevel.t", "rowlevel.src") {
+        Seq("rowlevel.t", "rowlevel.src").foreach { name =>
+          sql(s"CREATE TABLE $name($nestedNotNullColumns)")
+        }
+        sql(
+          """INSERT INTO rowlevel.t VALUES
+            |(1, named_struct('c', 'a', 'z', 'z1', 'n', named_struct('c', 'b', 'z', 'z2'),
+            |  'o', NULL), NULL, NULL),
+            |(2, NULL, NULL, NULL)""".stripMargin)
+        sql(
+          """INSERT INTO rowlevel.src VALUES
+            |(1, named_struct('c', 'x', 'z', 'z3', 'n', named_struct('c', 'y', 'z', 'z4'),
+            |  'o', named_struct('c', 'w', 'z', 'z5')), NULL, NULL),
+            |(3, named_struct('c', 'v', 'z', 'z6', 'n', named_struct('c', 'u', 'z', 'z7'),
+            |  'o', NULL), array(named_struct('c', 't', 'z', 'z8')), NULL)""".stripMargin)
+        sql("INSERT INTO rowlevel.t SELECT * FROM rowlevel.src WHERE i = 3")
+        sql(
+          """MERGE INTO rowlevel.t USING rowlevel.src ON t.i = src.i
+            |WHEN MATCHED THEN UPDATE SET *
+            |WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+        sql("UPDATE rowlevel.t SET i = i + 10 WHERE i = 2")
+        checkAnswer(
+          spark.table("rowlevel.t"),
+          Seq(
+            Row(1, Row("x ", "z3", Row("y ", "z4"), Row("w ", "z5")), null, null),
+            Row(12, null, null, null),
+            Row(3, Row("v ", "z6", Row("u ", "z7"), null), Seq(Row("t ", "z8")), null)))
       }
     }
   }
@@ -5387,12 +5705,51 @@ class DSV2CharVarcharScanTestSuite extends DSV2CharVarcharTestSuite {
         val padded = analyze(inScan = false)
         val read = analyze(inScan = true)
         assert(read.schema == padded.schema)
+        // The padded CHAR field keeps the NOT NULL it is stored with, but not its comment.
         val field = read.schema("s").dataType.asInstanceOf[StructType]("c")
-        assert(field.nullable && field.getComment().isEmpty)
+        assert(!field.nullable && field.getComment().isEmpty)
 
         val source = read.collectFirst { case r: DataSourceV2Relation => r }.get
         val stored = source.schema("s").dataType.asInstanceOf[StructType]("c")
         assert(!stored.nullable && stored.getComment().contains("stored CHAR"))
+      }
+    }
+  }
+
+  test("SPARK-61579: a V2 read keeps the nested NOT NULL it was analyzed with") {
+    val ignoreNestedNotNull = SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key
+    def charField(schema: StructType): StructField =
+      schema("s").dataType.asInstanceOf[StructType]("c")
+    def isScanOwned(df: Dataset[Row]): Boolean = df.queryExecution.analyzed.collectFirst {
+      case r: DataSourceV2Relation => r.charVarcharReadMode.isDefined
+    }.get
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withTable("t") {
+        sql(s"CREATE TABLE t(s STRUCT<c: CHAR(3) NOT NULL>) USING $format")
+        sql("INSERT INTO t SELECT named_struct('c', 'a')")
+        val reads = withSQLConf(ignoreNestedNotNull -> "false") {
+          Seq(spark.table("t"), spark.table("t").where("length(s.c) > 0"))
+        }
+        reads.foreach { df =>
+          assert(isScanOwned(df))
+          assert(!charField(df.schema).nullable)
+        }
+        withSQLConf(ignoreNestedNotNull -> "true") {
+          reads.foreach { df =>
+            assert(!charField(df.queryExecution.optimizedPlan.schema).nullable)
+            assert(!charField(df.queryExecution.executedPlan.schema).nullable)
+            checkAnswer(df, Row(Row("a  ")))
+          }
+          // A new read follows the current setting and keeps its padding projection.
+          val legacy = spark.table("t")
+          assert(!isScanOwned(legacy))
+          assert(charField(legacy.schema).nullable)
+          checkAnswer(legacy, Row(Row("a  ")))
+        }
+        assert(!charField(spark.table("t").schema).nullable)
       }
     }
   }
