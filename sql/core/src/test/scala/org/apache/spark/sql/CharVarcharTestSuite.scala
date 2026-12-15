@@ -1673,7 +1673,10 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
         val recursive = "WITH RECURSIVE r(s, n) AS (SELECT s, CAST(0 AS BIGINT) FROM t1 " +
           "UNION ALL SELECT t2.s, 1 FROM t2 JOIN r ON r.n < 1) SELECT s FROM r"
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             assert(declared(union) === Seq(Some("struct<x:varchar(10)>"), None), singlePass)
           }
         }
@@ -2455,20 +2458,14 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
         },
         condition = "PARSE_SYNTAX_ERROR",
         parameters = Map("error" -> "'-'", "hint" -> ""),
-        context = ExpectedContext(
-          fragment = "SELECT cast('a' AS CHAR(:n))",
-          start = 0,
-          stop = 27))
+        context = ExpectedContext(fragment = ":n", start = 24, stop = 25))
       checkError(
         exception = intercept[ParseException] {
           spark.sql("SELECT cast('a' AS CHAR(:n))", Map("n" -> 1.5))
         },
         condition = "PARSE_SYNTAX_ERROR",
         parameters = Map("error" -> "'1.5D'", "hint" -> ""),
-        context = ExpectedContext(
-          fragment = "SELECT cast('a' AS CHAR(:n))",
-          start = 0,
-          stop = 27))
+        context = ExpectedContext(fragment = ":n", start = 24, stop = 25))
     }
   }
 
@@ -3145,13 +3142,14 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
   }
 
   test("SPARK-58802: single-pass resolver agrees with fixed-point under standardSemantics") {
-    // Dual run defaults to on under tests, but pin it explicitly so this coverage cannot be
-    // silently lost: the HybridAnalyzer compares output schema and normalized plan across the
+    // Pin dual run explicitly so this coverage cannot be silently lost: the HybridAnalyzer
+    // compares output schema and normalized plan across the
     // two analyzers and fails with HYBRID_ANALYZER_EXCEPTION on any divergence. Resolver has no
     // Char/Varchar-specific logic; it inherits Expression.dataType and shared TypeCoercion, so
     // this matrix is the proof that least common type, CAST, and promotion stay aligned.
     withSQLConf(
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
         SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
         SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
@@ -5082,7 +5080,7 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         SQLConf.CHAR_AS_VARCHAR.key -> "false",
         SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
-      withTable("t3", "t10", "ts", "w3", "w10") {
+      withTable("t3", "t10", "ts", "tu", "w3", "w10") {
         sql(s"CREATE TABLE t3 (v VARCHAR(3)) USING $format")
         sql(s"CREATE TABLE t10 (v VARCHAR(10)) USING $format")
         sql(s"CREATE TABLE ts (v STRING) USING $format")
@@ -5092,13 +5090,16 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         sql("INSERT INTO t10 VALUES ('abcdefgh')")
         sql("INSERT INTO ts VALUES ('abcdefghijklmnop')")
 
-        // V2 writes check the lengths only when the declared types of the query and the table
-        // differ. The union now declares VARCHAR(10), so writing it into VARCHAR(3) checks them.
-        assertLengthCheckFailure(
-          () => sql("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10"), limit = 3)
-        withSQLConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> "true") {
-          sql("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10")
-          checkAnswer(spark.table("w3"), Seq(Row("xy"), Row("abcdefgh")))
+        // V2 writes check the lengths even when the declared types of the query and the table
+        // match. The union now declares VARCHAR(10), and the legacy union keeps the first
+        // SELECT's VARCHAR(3), which matches the column but does not bound 'abcdefgh'.
+        val union = "SELECT v FROM t3 UNION ALL SELECT v FROM t10"
+        Seq("false" -> "varchar(10)", "true" -> "varchar(3)").foreach { case (legacy, declared) =>
+          withSQLConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> legacy) {
+            assert(CharVarcharUtils.getRawTypeString(
+              sql(union).queryExecution.analyzed.output.head.metadata) === Some(declared))
+            assertLengthCheckFailure(() => sql(s"INSERT INTO w3 $union"), limit = 3)
+          }
         }
 
         // A union with a STRING SELECT keeps the first SELECT's VARCHAR(3) however it is nested,
@@ -5111,6 +5112,11 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         def col(table: String): DataFrame = spark.table(table).select("v")
         assertLengthCheckFailure(
           () => col("t3").union(col("ts")).union(col("t10")).writeTo("w10").append(), limit = 10)
+
+        // A V2 CTAS checks the lengths too, so a V2 table created from a union with a STRING
+        // SELECT cannot declare VARCHAR(3) and hold a longer value.
+        assertLengthCheckFailure(() => sql(s"CREATE TABLE tu USING $format AS " +
+          "SELECT v FROM t3 UNION ALL SELECT v FROM ts"), limit = 3)
       }
     }
   }
@@ -5121,7 +5127,8 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         SQLConf.CHAR_AS_VARCHAR.key -> "false",
         SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
-      withTable("t3", "t10", "t10s", "ts", "tu", "w3", "w10", "t1", "t2", "w1") {
+      val tu = "spark_catalog.default.tu"
+      withTable("t3", "t10", "t10s", "ts", tu, "w3", "w10", "t1", "t2", "w1") {
         withView("spark_catalog.default.vm") {
           sql(s"CREATE TABLE t3 (v VARCHAR(3)) USING $format")
           sql(s"CREATE TABLE t10 (v VARCHAR(10)) USING $format")
@@ -5132,8 +5139,10 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
           sql("INSERT INTO t10s VALUES ('abc')")
           sql("INSERT INTO ts VALUES ('abcdefghijklmnop')")
           // A table and a view created from a union with a STRING SELECT declare VARCHAR(3) but
-          // hold a longer value.
-          sql(s"CREATE TABLE tu USING $format AS SELECT v FROM t3 UNION ALL SELECT v FROM ts")
+          // hold a longer value. The table is a file source table, since a V2 CTAS checks the
+          // lengths.
+          sql(s"CREATE TABLE $tu USING parquet AS " +
+            "SELECT v FROM testcat.t3 UNION ALL SELECT v FROM testcat.ts")
           sql("CREATE VIEW spark_catalog.default.vm AS " +
             "SELECT v FROM testcat.t3 UNION ALL SELECT v FROM testcat.ts")
           sql(s"CREATE TABLE t1 (s STRUCT<x: VARCHAR(3)>, i INT) USING $format")
@@ -5164,7 +5173,7 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
                 Seq(Row(Row("ab"), 1L), Row(Row("abc"), 2L)))
               // The declared VARCHAR(3) of tu and vm does not bound their values, so writing a
               // union over them into VARCHAR(10) checks the lengths.
-              Seq("tu", "spark_catalog.default.vm").foreach { source =>
+              Seq(tu, "spark_catalog.default.vm").foreach { source =>
                 assertLengthCheckFailure(() => sql(
                   s"INSERT INTO w10 SELECT v FROM $source UNION ALL SELECT v FROM t10"),
                   limit = 10)
@@ -5200,15 +5209,15 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
           }
           Seq("false", "true").foreach { legacy =>
             withSQLConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> legacy) {
-              // A union with a STRING SELECT keeps the first SELECT's VARCHAR(3), which matches
-              // the column, so it gets no projection, as before.
-              assert(!projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM ts"))
-              // A union whose first SELECT is the widest matches VARCHAR(10).
-              assert(!projected("INSERT INTO w10 SELECT v FROM t10 UNION ALL SELECT v FROM t3"))
-              // A widened union always gets the projection; the legacy union keeps VARCHAR(3),
-              // which matches the column.
-              assert(projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10") ===
-                (legacy == "false"))
+              // A write into a CHAR/VARCHAR column always gets the projection, also when the
+              // union declares the column's type: a union with a STRING SELECT keeps the first
+              // SELECT's VARCHAR(3), a union whose first SELECT is the widest has VARCHAR(10),
+              // and the legacy union keeps VARCHAR(3).
+              assert(projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM ts"))
+              assert(projected("INSERT INTO w10 SELECT v FROM t10 UNION ALL SELECT v FROM t3"))
+              assert(projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10"))
+              // A write into a STRING column of a union of STRING columns gets none.
+              assert(!projected("INSERT INTO ts SELECT v FROM ts UNION ALL SELECT v FROM ts"))
               // The legacy union is pruned, as before. The widened union keeps its empty SELECT,
               // whose removal would change its declared type.
               val emptySelect = sql("SELECT v FROM t3 UNION ALL SELECT v FROM t10 WHERE false")

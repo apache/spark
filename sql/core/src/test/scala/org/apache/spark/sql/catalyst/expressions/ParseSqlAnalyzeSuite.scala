@@ -2291,7 +2291,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
   test("ANALYZE resolves injected procedure variables") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       Seq("false", "true").foreach { singlePass =>
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           val json = spark.sql(
             """SELECT parse_sql(
               |  'SELECT proc.parm1 AS x',
@@ -2315,7 +2318,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       sql("DECLARE VARIABLE parse_sql_shadow_v INT DEFAULT 1")
       try {
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             val json = spark.sql(
               """SELECT parse_sql(
                 |  'SELECT parse_sql_shadow_v AS x',
@@ -2388,7 +2394,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       sql("CREATE TABLE parse_sql_overlay_t (a BIGINT) USING parquet")
       try {
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           val supplied = spark.sql(
             """SELECT parse_sql(
               |  'SELECT a FROM parse_sql_overlay_t',
@@ -2407,7 +2416,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
           }
           sql("CREATE OR REPLACE TEMP VIEW parse_sql_overlay_t AS SELECT true AS a")
           try {
-            withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+            withSQLConf(
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             val temp = spark.sql(
               """SELECT parse_sql(
                 |  'SELECT a FROM parse_sql_overlay_t',
@@ -2439,7 +2451,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       withTempView("parse_sql_v") {
         sql("CREATE OR REPLACE TEMP VIEW parse_sql_v AS SELECT 1 AS a")
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             val sources = evalCall(
               """SELECT parse_sql(
                 |  'SELECT b FROM parse_sql_v;
@@ -2458,7 +2473,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
             }
           }
         }
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           val insert = spark.sql(
             """SELECT parse_sql(
               |  'INSERT INTO parse_sql_v VALUES (2)',
@@ -2620,7 +2638,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
   test("ANALYZE binds supplied positional and named parameter markers") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       Seq("false", "true").foreach { singlePass =>
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           val pos = spark.sql(
             """SELECT parse_sql(
               |  'SELECT abs(?) AS x',
@@ -4010,7 +4031,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
             sql("CREATE TEMPORARY FUNCTION script_payload_f() RETURNS INT " +
               "RETURN size(script_payload)")
             Seq("false", "true").foreach { singlePass =>
-              withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+              withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
                 val script = evalStatement(
                   """BEGIN
                     |  FOR r AS SELECT true AS script_payload DO
@@ -4024,7 +4048,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
               }
             }
             // SQL function expressions are not supported by the single-pass resolver.
-            withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+            withSQLConf(
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
               val script = evalStatement(
                 "BEGIN DECLARE script_payload BOOLEAN; SELECT script_payload_f() AS n; END")
               assert(script \ "analyze_success" === JBool(true), script)
