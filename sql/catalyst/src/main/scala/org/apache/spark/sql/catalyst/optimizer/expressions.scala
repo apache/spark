@@ -854,37 +854,44 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       mayFoldZero: Expression => Boolean,
       mayEnd: Boolean): Expression = {
     // The operands of an OR in an OR, or of an AND in an AND, are taken as one list, so that
-    // `a OR b OR c` gives the same as `a OR (b OR c)`.
-    val operands = operandsOf(e)
+    // `a OR b OR c` gives the same as `a OR (b OR c)`, and each is checked once.
+    val operands = operandsOf(e).toIndexedSeq
     val afterFoldedZero = operands.map(mayFoldZero).scanLeft(false)(_ || _).init
-    val rewrittenAll = operands.zip(afterFoldedZero).map { case (child, afterFolded) =>
-      f(child, mayEnd && !afterFolded)
+    // An operand is rewritten only where its rewrite is kept, or tells whether it ends `e`, as `f`
+    // folds a part whose columns all get a constant, which runs it on the driver.
+    val rewrites = new Array[Expression](operands.length)
+    def rewritten(i: Int): Expression = {
+      if (rewrites(i) == null) rewrites(i) = f(operands(i), mayEnd && !afterFoldedZero(i))
+      rewrites(i)
     }
     // A COALESCE runs the operands before the one that ends it, unlike an OR or an AND, where
     // the operands before it are removed with it, so where one of them, as rewritten, can fail,
-    // the ending one is not taken as ending it: the operands after it that can fail stay.
-    val afterCanFail = e match {
-      case _: Coalesce =>
-        rewrittenAll.map(!ExprUtils.canEvaluateUnconditionally(_)).scanLeft(false)(_ || _).init
-      case _ => operands.map(_ => false)
+    // the ending one is not taken as ending it: the operands after it that can fail stay. One that
+    // can not fail as written can not as rewritten either, so it is not rewritten for this.
+    lazy val firstCanFail = e match {
+      case _: Coalesce => operands.indices.find { i =>
+        !ExprUtils.canEvaluateUnconditionally(operands(i)) &&
+          !ExprUtils.canEvaluateUnconditionally(rewritten(i))
+      }.getOrElse(operands.length)
+      case _ => operands.length
     }
     val (newOperands, _) =
-      operands.zip(afterFoldedZero).zip(rewrittenAll).zip(afterCanFail)
-        .foldRight((List.empty[Expression], false)) {
-          case ((((child, afterFolded), rewritten), afterFailed), (laterChildren, laterCanFail)) =>
-            // An operand that ends an OR or an AND makes it a constant, so the operands before it
-            // go with it, also one that may fold a zero; those of a COALESCE stay.
-            val childMayEnd = e match {
-              case _: Coalesce => mayEnd && !afterFolded
-              case _ => mayEnd
-            }
-            if (!laterCanFail || (childMayEnd && !afterFailed && !foldsZero(child) &&
-                (rewritten ne child) && ends(e, rewritten))) {
-              (rewritten :: laterChildren, !ExprUtils.canEvaluateUnconditionally(rewritten))
-            } else {
-              (child :: laterChildren, true)
-            }
-        }
+      operands.indices.foldRight((List.empty[Expression], false)) {
+        case (i, (laterOperands, laterCanFail)) =>
+          val child = operands(i)
+          // An operand that ends an OR or an AND makes it a constant, so the operands before it
+          // go with it, also one that may fold a zero; those of a COALESCE stay.
+          val childMayEnd = e match {
+            case _: Coalesce => mayEnd && !afterFoldedZero(i)
+            case _ => mayEnd
+          }
+          if (!laterCanFail || (childMayEnd && !foldsZero(child) && firstCanFail >= i &&
+              (rewritten(i) ne child) && ends(e, rewritten(i)))) {
+            (rewritten(i) :: laterOperands, !ExprUtils.canEvaluateUnconditionally(rewritten(i)))
+          } else {
+            (child :: laterOperands, true)
+          }
+      }
     withOperands(e, newOperands.iterator)
   }
 

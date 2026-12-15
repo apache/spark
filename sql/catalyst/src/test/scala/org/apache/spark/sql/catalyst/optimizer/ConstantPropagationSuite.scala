@@ -509,6 +509,14 @@ class ConstantPropagationSuite extends PlanTest {
       val failsFirst =
         Coalesce(Seq(tenDividedBy($"y"), $"id".cast(DoubleType), tenDividedBy($"d"))) > 0.0
       checkOrdered(failableZero, failsFirst && $"id" === 7L, $"id" === 7L && failsFirst)
+      // An operand that can not end its operator, here as one before it can fail, is not
+      // rewritten, so the rule does not fold it, which `CountingEval` would count.
+      CountingEval.count.set(0)
+      val afterFailing = Coalesce(Seq(tenDividedBy($"y"), CountingEval($"id".cast(DoubleType)),
+        tenDividedBy($"x"))) > 0.0
+      comparePlans(ConstantPropagation(withX.where(afterFailing && $"id" === 7L).analyze),
+        withX.where(afterFailing && $"id" === 7L).analyze)
+      assert(CountingEval.count.get() == 0)
       // Also through an operator that can not fail, in a COALESCE, an IN or a comparison.
       Seq(
         (dIsZero && IsNotNull($"id" < 3L && tenDividedBy($"y") > 1.0)) || $"y" > 5.0,
@@ -1318,6 +1326,21 @@ private case class NotCopyable(child: Expression)(val unused: Int = 0)
   override def eval(input: InternalRow): Any = child.eval(input)
   override protected def withNewChildInternal(newChild: Expression): NotCopyable =
     NotCopyable(newChild)(unused)
+}
+
+/** An expression that counts how often it is evaluated, e.g. while a rule folds it. */
+private case class CountingEval(child: Expression) extends UnaryExpression with CodegenFallback {
+  override def dataType: DataType = child.dataType
+  override def eval(input: InternalRow): Any = {
+    CountingEval.count.incrementAndGet()
+    child.eval(input)
+  }
+  override protected def withNewChildInternal(newChild: Expression): CountingEval =
+    copy(child = newChild)
+}
+
+private object CountingEval {
+  val count = new java.util.concurrent.atomic.AtomicInteger()
 }
 
 /** A foldable object that fails to evaluate, which `TreeNode.clone` returns as it is. */
