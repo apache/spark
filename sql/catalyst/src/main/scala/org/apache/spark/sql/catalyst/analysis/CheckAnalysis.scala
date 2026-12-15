@@ -1178,10 +1178,10 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             // Reject a subquery in an argument: pass the value directly instead. Whether such an
             // argument could be invoked would otherwise depend on the optimizer rewriting it, e.g.
             // folding a one-row scalar subquery into a literal. A `Call` runs only after the
-            // analysis, so this fails before the procedure runs, and also when it would not run, as
-            // for `EXPLAIN CALL`. The checks of the subquery itself run before it. The legacy config
-            // keeps accepting such an argument, which `CheckProcedureArguments` then requires to
-            // fold.
+            // analysis, so this fails before the procedure runs, and also when it would not run,
+            // as for `EXPLAIN CALL`. The checks of the subquery itself run before it. The legacy
+            // config keeps accepting such an argument, which `CheckProcedureArguments` then
+            // requires to fold.
             c.procedure match {
               case ResolvedBoundProcedure(_, _, procedure)
                   if !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) =>
