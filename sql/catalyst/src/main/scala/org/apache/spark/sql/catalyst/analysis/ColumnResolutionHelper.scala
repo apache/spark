@@ -313,9 +313,19 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     val outerPlan = AnalysisContext.get.outerPlan
     if (outerPlan.isEmpty) return e
 
-    def resolve(nameParts: Seq[String]): Option[Expression] = try {
+    // A name that fails to resolve against one source, e.g. because it is ambiguous among the
+    // input of an aggregate, can still resolve against the next one, e.g. a selected column.
+    def resolveIn(source: LogicalPlan, nameParts: Seq[String]): Option[NamedExpression] = try {
+      source.resolveChildren(nameParts, conf.resolver)
+    } catch {
+      case ae: AnalysisException =>
+        logDebug(ae.getMessage)
+        None
+    }
+
+    def resolve(nameParts: Seq[String]): Option[Expression] = {
       val resolved = ColumnResolutionHelper.outerReferenceSources(outerPlan.get).iterator
-        .flatMap(_.resolveChildren(nameParts, conf.resolver))
+        .flatMap(resolveIn(_, nameParts))
         .nextOption()
       if (ColumnResolutionHelper.aggregateOfOuterPlan(outerPlan.get).isDefined) {
         resolved.map {
@@ -326,10 +336,6 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       } else {
         resolved.map(wrapOuterReference)
       }
-    } catch {
-      case ae: AnalysisException =>
-        logDebug(ae.getMessage)
-        None
     }
 
     e.transformWithPruning(

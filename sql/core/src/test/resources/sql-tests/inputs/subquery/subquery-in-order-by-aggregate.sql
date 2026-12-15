@@ -51,6 +51,15 @@ SELECT store, sum(qty) AS qty FROM orders o
 GROUP BY store
 ORDER BY max((SELECT max(w) FROM fx WHERE fx.w > qty)) NULLS FIRST, store;
 
+-- A selected grouping column whose name is ambiguous among the input of the aggregation.
+SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY o.store, o.qty
+ORDER BY sum((SELECT max(w) FROM fx WHERE w > qty)) NULLS FIRST, o.store;
+
+SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY o.store, o.qty
+HAVING sum((SELECT max(w) FROM fx WHERE w > qty)) > 0;
+
 -- GROUP BY ROLLUP.
 SELECT store FROM orders o
 GROUP BY ROLLUP(store)
@@ -104,6 +113,11 @@ ORDER BY EXISTS (SELECT 1 FROM fx WHERE fx.region = o.region);
 SELECT store FROM orders o
 GROUP BY store
 ORDER BY region;
+
+-- A name that is ambiguous among the input of the aggregation and not selected.
+SELECT o.store FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY o.store, o.qty
+ORDER BY sum((SELECT max(w) FROM fx WHERE w > qty));
 
 -- A correlated subquery outside an aggregate function is not allowed in ORDER BY.
 SELECT store FROM orders o

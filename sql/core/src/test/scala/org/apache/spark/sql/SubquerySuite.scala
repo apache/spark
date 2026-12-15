@@ -3047,6 +3047,13 @@ class SubquerySuite extends SharedSparkSession
             agg.child.output.filter(_.name == "region").map(_.exprId))
         }
 
+        // A selected grouping column whose name is ambiguous among the input of the aggregate.
+        checkAnswer(
+          sql("SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p " +
+            "GROUP BY o.store, o.qty " +
+            "ORDER BY sum((SELECT max(w) FROM fx WHERE w > qty)) NULLS FIRST, o.store"),
+          Row(1, 3) :: Row(2, 5) :: Row(1, 2) :: Row(2, 1) :: Nil)
+
         // A column that is neither grouped nor selected.
         checkAnswer(
           sql(s"SELECT store FROM orders o GROUP BY store ORDER BY $weighted DESC"),

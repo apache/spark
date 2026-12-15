@@ -182,6 +182,56 @@ Project [store#x, qty#xL]
 
 
 -- !query
+SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY o.store, o.qty
+ORDER BY sum((SELECT max(w) FROM fx WHERE w > qty)) NULLS FIRST, o.store
+-- !query analysis
+Project [store#x, qty#x]
++- Sort [sum(scalarsubquery(qty))#xL ASC NULLS FIRST, store#x ASC NULLS FIRST], true
+   +- Aggregate [store#x, qty#x], [store#x, qty#x, sum(scalar-subquery#x [qty#x]) AS sum(scalarsubquery(qty))#xL]
+      :  +- Aggregate [max(w#x) AS max(w)#x]
+      :     +- Filter (w#x > outer(qty#x))
+      :        +- SubqueryAlias fx
+      :           +- View (`fx`, [region#x, w#x, rate#x])
+      :              +- Project [cast(col1#x as string) AS region#x, cast(col2#x as int) AS w#x, cast(col3#x as decimal(6,2)) AS rate#x]
+      :                 +- LocalRelation [col1#x, col2#x, col3#x]
+      +- Join Cross
+         :- SubqueryAlias o
+         :  +- SubqueryAlias orders
+         :     +- View (`orders`, [id#x, store#x, region#x, qty#x, amount#x])
+         :        +- Project [cast(col1#x as int) AS id#x, cast(col2#x as int) AS store#x, cast(col3#x as string) AS region#x, cast(col4#x as int) AS qty#x, cast(col5#x as decimal(10,2)) AS amount#x]
+         :           +- LocalRelation [col1#x, col2#x, col3#x, col4#x, col5#x]
+         +- SubqueryAlias p
+            +- Project [0 AS qty#x]
+               +- OneRowRelation
+
+
+-- !query
+SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY o.store, o.qty
+HAVING sum((SELECT max(w) FROM fx WHERE w > qty)) > 0
+-- !query analysis
+Project [store#x, qty#x]
++- Filter (sum(scalarsubquery(qty))#xL > cast(0 as bigint))
+   +- Aggregate [store#x, qty#x], [store#x, qty#x, sum(scalar-subquery#x [qty#x]) AS sum(scalarsubquery(qty))#xL]
+      :  +- Aggregate [max(w#x) AS max(w)#x]
+      :     +- Filter (w#x > outer(qty#x))
+      :        +- SubqueryAlias fx
+      :           +- View (`fx`, [region#x, w#x, rate#x])
+      :              +- Project [cast(col1#x as string) AS region#x, cast(col2#x as int) AS w#x, cast(col3#x as decimal(6,2)) AS rate#x]
+      :                 +- LocalRelation [col1#x, col2#x, col3#x]
+      +- Join Cross
+         :- SubqueryAlias o
+         :  +- SubqueryAlias orders
+         :     +- View (`orders`, [id#x, store#x, region#x, qty#x, amount#x])
+         :        +- Project [cast(col1#x as int) AS id#x, cast(col2#x as int) AS store#x, cast(col3#x as string) AS region#x, cast(col4#x as int) AS qty#x, cast(col5#x as decimal(10,2)) AS amount#x]
+         :           +- LocalRelation [col1#x, col2#x, col3#x, col4#x, col5#x]
+         +- SubqueryAlias p
+            +- Project [0 AS qty#x]
+               +- OneRowRelation
+
+
+-- !query
 SELECT store FROM orders o
 GROUP BY ROLLUP(store)
 ORDER BY sum(qty * (SELECT max(w) FROM fx WHERE fx.region = o.region)) DESC, store
@@ -421,6 +471,29 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "startIndex" : 52,
     "stopIndex" : 57,
     "fragment" : "region"
+  } ]
+}
+
+
+-- !query
+SELECT o.store FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY o.store, o.qty
+ORDER BY sum((SELECT max(w) FROM fx WHERE w > qty))
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`qty`",
+    "proposal" : "`w`, `rate`, `region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 131,
+    "stopIndex" : 133,
+    "fragment" : "qty"
   } ]
 }
 

@@ -102,6 +102,30 @@ struct<store:int,qty:bigint>
 
 
 -- !query
+SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY o.store, o.qty
+ORDER BY sum((SELECT max(w) FROM fx WHERE w > qty)) NULLS FIRST, o.store
+-- !query schema
+struct<store:int,qty:int>
+-- !query output
+1	3
+2	5
+1	2
+2	1
+
+
+-- !query
+SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY o.store, o.qty
+HAVING sum((SELECT max(w) FROM fx WHERE w > qty)) > 0
+-- !query schema
+struct<store:int,qty:int>
+-- !query output
+1	2
+2	1
+
+
+-- !query
 SELECT store FROM orders o
 GROUP BY ROLLUP(store)
 ORDER BY sum(qty * (SELECT max(w) FROM fx WHERE fx.region = o.region)) DESC, store
@@ -276,6 +300,31 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "startIndex" : 52,
     "stopIndex" : 57,
     "fragment" : "region"
+  } ]
+}
+
+
+-- !query
+SELECT o.store FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY o.store, o.qty
+ORDER BY sum((SELECT max(w) FROM fx WHERE w > qty))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`qty`",
+    "proposal" : "`w`, `rate`, `region`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 131,
+    "stopIndex" : 133,
+    "fragment" : "qty"
   } ]
 }
 
