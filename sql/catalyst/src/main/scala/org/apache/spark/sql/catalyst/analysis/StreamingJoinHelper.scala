@@ -904,7 +904,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // watermark still bounds which of its rows a later row of the other input can match. That
     // other input is never evicted by a range condition: its cutoff would need a watermark on
     // this input. So this input's rows that arrive below the cutoff still meet every stored row
-    // of the other input that they can match, in the micro-batch they arrive in.
+    // of the other input that they can match, in the micro-batch they arrive in. A change that
+    // gives that other input a range cutoff here must also late-filter this input, or rows of
+    // this input that arrive late would silently miss the rows that the cutoff evicted.
     def withoutOwnWatermark: Option[ByValue] =
       if (eventTime.isDefined || rules.legacyMode || !rules.evictWithoutOwnWatermark) None else {
         getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
