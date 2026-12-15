@@ -588,7 +588,8 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     } else {
       Nil
     }) ++ (if (evalMode == EvalMode.ANSI) {
-      // Without ANSI, these key casts can return NULL, so they do not resolve.
+      // Without ANSI, a map cast does not resolve when its key cast can return NULL for some
+      // input, as these can (e.g. 'a' or NaN to INT).
       Seq(
         (Literal.create(Map(1.2D -> 1, 1.7D -> 2), MapType(DoubleType, IntegerType)),
           MapType(IntegerType, IntegerType), "1", Map(1 -> 2)),
@@ -663,7 +664,9 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     oneToOne.foreach { case (from, to) =>
       assert(!mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
     }
-    val lossy = Seq(
+    // The predicate is conservative: e.g. INT to UTF8_LCASE strings can not merge keys, but the
+    // collation alone makes it return true.
+    val mayMerge = Seq(
       DoubleType -> IntegerType,
       LongType -> IntegerType,
       LongType -> DoubleType,
@@ -679,7 +682,7 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       ArrayType(DoubleType) -> ArrayType(IntegerType),
       new StructType().add("a", IntegerType).add("b", DoubleType) ->
         new StructType().add("a", LongType).add("b", IntegerType))
-    lossy.foreach { case (from, to) =>
+    mayMerge.foreach { case (from, to) =>
       assert(mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
     }
   }

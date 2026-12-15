@@ -837,25 +837,28 @@ object Cast extends QueryErrorsBase {
    * `spark.sql.mapKeyDedupPolicy`. Conservative: returns false only for casts known to be
    * one-to-one, as a false positive only costs the duplicate-key check.
    */
-  def mapKeyCastMayMergeKeys(from: DataType, to: DataType): Boolean = (from, to) match {
-    case _ if from == to => false
-    case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
-      mapKeyCastMayMergeKeys(fromElement, toElement)
-    case (StructType(fromFields), StructType(toFields)) =>
-      fromFields.length != toFields.length || fromFields.zip(toFields).exists {
-        case (fromField, toField) => mapKeyCastMayMergeKeys(fromField.dataType, toField.dataType)
-      }
-    // A collation without binary equality makes distinct strings equal, and CHAR/VARCHAR
-    // constraints pad or truncate.
-    case (_, s: StringType) if !s.supportsBinaryEquality || s.constraint != NoConstraint => true
-    case (_: StringType | BooleanType | _: IntegralType, _: StringType) => false
-    case (fromType: IntegralType, toType: IntegralType) => fromType.defaultSize > toType.defaultSize
-    case (ByteType | ShortType, FloatType | DoubleType) => false
-    case (IntegerType | FloatType, DoubleType) => false
-    case (fromType @ (_: IntegralType | _: DecimalType), toType: DecimalType) =>
-      !toType.isWiderThan(fromType)
-    case _ => true
-  }
+  private[sql] def mapKeyCastMayMergeKeys(from: DataType, to: DataType): Boolean =
+    (from, to) match {
+      case _ if from == to => false
+      case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
+        mapKeyCastMayMergeKeys(fromElement, toElement)
+      case (StructType(fromFields), StructType(toFields)) =>
+        fromFields.length != toFields.length || fromFields.zip(toFields).exists {
+          case (fromField, toField) =>
+            mapKeyCastMayMergeKeys(fromField.dataType, toField.dataType)
+        }
+      // A collation without binary equality makes distinct strings equal, and CHAR/VARCHAR
+      // constraints pad or truncate.
+      case (_, s: StringType) if !s.supportsBinaryEquality || s.constraint != NoConstraint => true
+      case (_: StringType | BooleanType | _: IntegralType, _: StringType) => false
+      case (fromType: IntegralType, toType: IntegralType) =>
+        fromType.defaultSize > toType.defaultSize
+      case (ByteType | ShortType, FloatType | DoubleType) => false
+      case (IntegerType | FloatType, DoubleType) => false
+      case (fromType @ (_: IntegralType | _: DecimalType), toType: DecimalType) =>
+        !toType.isWiderThan(fromType)
+      case _ => true
+    }
 
   /**
    * Returns whether a map cast whose keys are cast from `fromKey` to `toKey` rebuilds the map to
@@ -864,7 +867,7 @@ object Cast extends QueryErrorsBase {
    * e.g. a struct with a CALENDAR INTERVAL, which also fail `map` and `map_from_arrays`, so the
    * cast keeps such keys as they are, as before.
    */
-  def mapKeyCastNeedsDeduplication(fromKey: DataType, toKey: DataType): Boolean =
+  private[sql] def mapKeyCastNeedsDeduplication(fromKey: DataType, toKey: DataType): Boolean =
     mapKeyCastMayMergeKeys(fromKey, toKey) && ArrayBasedMapBuilder.supportsKeyType(toKey)
 
   /**
@@ -874,18 +877,20 @@ object Cast extends QueryErrorsBase {
    * MAP<DOUBLE, INT>. This does not read the configs that make the cast keep duplicate keys or the
    * last entry, as they are read when the cast runs, after nullability is fixed at analysis.
    */
-  def mayFailOnDuplicateMapKey(from: DataType, to: DataType): Boolean = (from, to) match {
-    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
-      mapKeyCastNeedsDeduplication(fromKey, toKey) ||
-        mayFailOnDuplicateMapKey(fromValue, toValue)
-    case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
-      mayFailOnDuplicateMapKey(fromElement, toElement)
-    case (StructType(fromFields), StructType(toFields)) =>
-      fromFields.zip(toFields).exists {
-        case (fromField, toField) => mayFailOnDuplicateMapKey(fromField.dataType, toField.dataType)
-      }
-    case _ => false
-  }
+  private[sql] def mayFailOnDuplicateMapKey(from: DataType, to: DataType): Boolean =
+    (from, to) match {
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+        mapKeyCastNeedsDeduplication(fromKey, toKey) ||
+          mayFailOnDuplicateMapKey(fromValue, toValue)
+      case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
+        mayFailOnDuplicateMapKey(fromElement, toElement)
+      case (StructType(fromFields), StructType(toFields)) =>
+        fromFields.zip(toFields).exists {
+          case (fromField, toField) =>
+            mayFailOnDuplicateMapKey(fromField.dataType, toField.dataType)
+        }
+      case _ => false
+    }
 
   // A cast from VARIANT returns NULL for a struct field whose key is missing, and for an array
   // element or map value whose JSON value is null, unless that element or value is itself a

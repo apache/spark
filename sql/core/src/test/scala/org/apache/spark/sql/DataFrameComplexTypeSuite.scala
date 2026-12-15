@@ -405,7 +405,8 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
   }
 
   // Map casts whose key cast turns two keys of the map into one, with the LAST_WIN result, and
-  // whether only an ANSI cast allows the key cast, as it can return NULL otherwise. The `id`
+  // whether only an ANSI cast resolves: without ANSI, a map cast does not resolve when its key
+  // cast can return NULL for some input (e.g. 'a' or NaN to INT). The `id`
   // terms keep the input from being constant-folded; the last cast is constant-folded.
   private val lossyMapKeyCasts = Seq(
     ("CAST(map(1.2D + id, 1, 1.7D, 2) AS MAP<INT, INT>)", Map(1 -> 2), true),
@@ -494,6 +495,19 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
     }
   }
 
+  test("TRY_CAST of a map whose key cast merges distinct keys into a NOT NULL field") {
+    val input = "named_struct('m', map(id + 9007199254740992L, 1, 9007199254740993L, 2))"
+    val e = intercept[AnalysisException] {
+      spark.range(1).selectExpr(s"TRY_CAST($input AS STRUCT<m: MAP<DOUBLE, INT> NOT NULL>)")
+    }
+    assert(e.getCondition.startsWith("DATATYPE_MISMATCH"), e)
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkAnswer(
+        spark.range(1).selectExpr(s"TRY_CAST($input AS STRUCT<m: MAP<DOUBLE, INT>>)"),
+        Row(Row(null)))
+    }
+  }
+
   test("store assignment of a map whose key cast merges distinct keys") {
     // INSERT casts the keys and values and rebuilds the map with MapFromArrays, which applies
     // spark.sql.mapKeyDedupPolicy, also with the legacy config.
@@ -532,7 +546,7 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
     }
   }
 
-  test("map casts whose key cast merges distinct keys keep every entry in legacy mode") {
+  test("map casts whose key cast merges distinct keys keep every entry with the legacy config") {
     withEachCodegenMode {
       withSQLConf(
         SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true",

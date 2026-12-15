@@ -162,6 +162,6 @@ object ArrayBasedMapBuilder {
    * Whether the builder can compare keys of `keyType`. It orders the keys it does not hash, which
    * fails for keys that are not orderable, e.g. a struct with a CALENDAR INTERVAL.
    */
-  def supportsKeyType(keyType: DataType): Boolean =
+  private[sql] def supportsKeyType(keyType: DataType): Boolean =
     hashesKeys(keyType) || OrderUtils.isOrderable(keyType)
 }
