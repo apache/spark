@@ -708,6 +708,63 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
+  // While ignoreCastBounds is true, eviction does not use a cast that a new checkpoint evicts by,
+  // so the never-evicted error and warning name that conf and a new checkpoint instead of
+  // try_cast. An input bounded only through a cast that can fail outside TRY mode, which a new
+  // checkpoint does not evict either, keeps UNEVALUABLE_BOUND.
+  for (version <- Seq(2, 4)) {
+    test(s"a join of an input bounded through a cast while ignoreCastBounds is true, V$version") {
+      withJoinConf(version, ignoreCastBoundsKey -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        val day = 86400L
+        val (outerLeft, _, outer) = joinWithCastDate("left_outer")
+        testStream(outer)(
+          AddData(outerLeft, (1, day, 5)),
+          expectIgnoredCast("left", "LEFT OUTER"))
+        val (leftInput, rightInput, inner) = joinWithCastDate("inner")
+        val logAppender = new LogAppender("never evicted input")
+        withLogAppender(logAppender, level = Some(Level.WARN)) {
+          testStream(inner)(
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, day, 5)), AddData(rightInput, (9, day)))),
+            CheckNewAnswer())
+        }
+        val neverEvicted = warnings(logAppender, neverEvictedWarning)
+        assert(neverEvicted.size == 1)
+        assert(neverEvicted.head.contains(s"`$ignoreCastBoundsKey` is true"))
+        assert(neverEvicted.head.contains("Start the query from a new checkpoint"))
+        assert(!neverEvicted.head.contains("try_cast"))
+        val stringLeft = MemoryStream[(Int, Long, String)]
+        val stringRight = MemoryStream[(Int, Long)]
+        testStream(joinWithCastEnd(stringLeft, stringRight, $"end"))(
+          AddData(stringLeft, (1, 100L, "1970-01-01 00:33:20")),
+          expectNotEvicted("left", "LEFT OUTER"))
+      }
+    }
+
+    // A checkpoint whose offset log lacks ignoreCastBounds restores it as true, so a restart of an
+    // outer join that a first run evicted by the cast fails with the new checkpoint as remedy.
+    test(s"restart without ignoreCastBounds of an outer join evicted by a cast, V$version") {
+      withJoinConf(version, SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        withTempDir { checkpoint =>
+          val day = 86400L
+          val (leftInput, rightInput, result) = joinWithCastDate("left_outer")
+          testStream(result)(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, day, 5)), AddData(rightInput, (9, day)))),
+            CheckNewAnswer(),
+            StopStream)
+          removeConfs(checkpoint, ignoreCastBoundsKey)
+          testStream(result)(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            AddData(leftInput, (2, 2 * day, 6)),
+            expectIgnoredCast("left", "LEFT OUTER"))
+        }
+      }
+    }
+  }
+
   // The legacy mode evicts by the event time with the cutoff solved over the whole input, so a
   // restart in it of a join whose input a new checkpoint evicted by a cast keeps its answer with
   // every state format: state format 4 orders the state by the event time either way.
@@ -853,6 +910,14 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
       checkError(
         e.asInstanceOf[AnalysisException],
         condition = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.UNEVALUABLE_BOUND",
+        parameters = Map("side" -> side, "joinType" -> joinType))
+    }
+
+  private def expectIgnoredCast(side: String, joinType: String): StreamAction =
+    ExpectFailure[AnalysisException] { e =>
+      checkError(
+        e.asInstanceOf[AnalysisException],
+        condition = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.IGNORED_CAST_BOUND",
         parameters = Map("side" -> side, "joinType" -> joinType))
     }
 
