@@ -21,7 +21,9 @@ import java.util.concurrent.{CompletableFuture, CountDownLatch, CyclicBarrier, T
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration._
+import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
 import org.scalatest.BeforeAndAfter
@@ -29,7 +31,7 @@ import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
 import org.scalatest.matchers.should.Matchers
 
 import org.apache.spark.internal.config.SHUFFLE_MAPOUTPUT_DISPATCHER_NUM_THREADS
-import org.apache.spark.rpc.{RpcCallContext, RpcEnv}
+import org.apache.spark.rpc.{RpcAddress, RpcCallContext, RpcEndpointRef, RpcEnv, RpcTimeout}
 
 class StreamingShuffleOutputTrackerSuite
   extends SparkFunSuite
@@ -601,6 +603,58 @@ class StreamingShuffleOutputTrackerSuite
     assert(master.numShufflesWithTaskLocations === 0)
   }
 
+  test("parked watches complete with None when unregisterShuffle races with watch and register") {
+    val tracker = newTrackerMaster(new SparkConf(false))
+    val numShuffles = 500
+    val loc = StreamingShuffleTaskLocation("executor-0", "host-0", 9000)
+
+    // Pre-park one watch per shuffle with afterVersion = 100L and numMaps = 10 so a single
+    // concurrent writer registration cannot satisfy it; only unregisterShuffle can complete it
+    // before the 60s timeout.
+    val preParkedWatches = (0 until numShuffles).map { shuffleId =>
+      tracker.registerShuffle(shuffleId, numMaps = 10, numReduces = 2, jobId = 1)
+      val watch = tracker.watchAvailableLocations(
+        shuffleId, afterVersion = 100L, timeoutMs = 60000L)
+      assert(!watch.isDone)
+      watch
+    }
+
+    val racingWatches =
+      new Array[CompletableFuture[Option[VersionedShuffleLocationResponse]]](numShuffles)
+    val barrier = new CyclicBarrier(3)
+
+    val unregisterThread = new Thread(() => {
+      (0 until numShuffles).foreach { shuffleId =>
+        barrier.await()
+        tracker.unregisterShuffle(shuffleId)
+      }
+    })
+    val watchThread = new Thread(() => {
+      (0 until numShuffles).foreach { shuffleId =>
+        barrier.await()
+        racingWatches(shuffleId) = tracker.watchAvailableLocations(
+          shuffleId, afterVersion = 100L, timeoutMs = 60000L)
+      }
+    })
+    val registerThread = new Thread(() => {
+      (0 until numShuffles).foreach { shuffleId =>
+        barrier.await()
+        tracker.registerShuffleWriterTask(shuffleId, 0L, loc)
+      }
+    })
+
+    Seq(unregisterThread, watchThread, registerThread).foreach(_.start())
+    Seq(unregisterThread, watchThread, registerThread).foreach(_.join(10000L))
+
+    preParkedWatches.foreach { watch =>
+      assert(watch.get(5, TimeUnit.SECONDS).isEmpty)
+    }
+    racingWatches.foreach { watch =>
+      assert(watch.get(5, TimeUnit.SECONDS).isEmpty)
+    }
+    assert(tracker.numShufflesWithTaskLocations === 0)
+  }
+
   test("awaitAvailableShuffleWriterTaskLocations wakes when mapId location is overwritten") {
     val tracker = newTrackerMaster(new SparkConf(false))
     tracker.registerShuffle(shuffleId = 0, numMaps = 2, numReduces = 1, jobId = 1)
@@ -777,5 +831,58 @@ class StreamingShuffleOutputTrackerSuite
     assert(awaitRpcCount.get() === 2)
     assert(worker.awaitAvailableShuffleWriterTaskLocations(shuffleId, 0L, 30000L) === expected)
     assert(awaitRpcCount.get() === 2)
+  }
+
+  test("in-flight awaitAvailableShuffleWriterTaskLocations does not re-cache after " +
+      "unregisterShuffle") {
+    val worker = newTrackerWorker()
+    val firstRpcStarted = new CountDownLatch(1)
+    val firstReply = Promise[Option[VersionedShuffleLocationResponse]]()
+    val askCount = new AtomicInteger(0)
+
+    // Hold the first driver reply until after worker.unregisterShuffle runs so the reply callback
+    // races directly against cleanup; subsequent driver lookups return None as after cleanup.
+    worker.trackerEndpoint = new RpcEndpointRef(conf) {
+      override def address: RpcAddress = null
+      override def name: String = StreamingShuffleOutputTracker.ENDPOINT_NAME
+      override def send(message: Any): Unit = {}
+      override def ask[T: ClassTag](message: Any, timeout: RpcTimeout): Future[T] = {
+        if (askCount.incrementAndGet() == 1) {
+          firstRpcStarted.countDown()
+          firstReply.future.asInstanceOf[Future[T]]
+        } else {
+          Future.successful(None).asInstanceOf[Future[T]]
+        }
+      }
+    }
+
+    val shuffleId = 7
+    val staleSnapshot = VersionedShuffleLocationResponse(
+      ShuffleLocationResponse(
+        Map(0L -> StreamingShuffleTaskLocation("exec-1", "host-1", 9000)), 1),
+      1L)
+
+    val inFlightResult = new CompletableFuture[Option[VersionedShuffleLocationResponse]]()
+    val readerThread = new Thread(() => {
+      inFlightResult.complete(
+        worker.awaitAvailableShuffleWriterTaskLocations(shuffleId, 0L, 5000L))
+    })
+    readerThread.start()
+    assert(firstRpcStarted.await(5, TimeUnit.SECONDS))
+
+    // Unregister while the first await RPC is still in flight; a concurrent caller arriving after
+    // unregister must not coalesce onto the pre-unregister watch either.
+    worker.unregisterShuffle(shuffleId)
+    assert(worker.awaitAvailableShuffleWriterTaskLocations(shuffleId, 0L, 5000L).isEmpty)
+    assert(askCount.get() === 2)
+
+    // Deliver the late pre-unregister reply and verify it does not repopulate latestSnapshots.
+    firstReply.success(Some(staleSnapshot))
+    assert(inFlightResult.get(5, TimeUnit.SECONDS).contains(staleSnapshot))
+    readerThread.join(5000L)
+
+    assert(worker.numCachedShuffles === 0)
+    assert(worker.awaitAvailableShuffleWriterTaskLocations(shuffleId, 0L, 5000L).isEmpty)
+    assert(askCount.get() === 3)
   }
 }

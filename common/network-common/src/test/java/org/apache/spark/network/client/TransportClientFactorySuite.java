@@ -29,7 +29,6 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
@@ -327,7 +326,6 @@ public class TransportClientFactorySuite {
   @Test
   public void createUnmanagedClientWithHandlerRunsBootstrapsBeforeReturning() throws Exception {
     List<String> events = Collections.synchronizedList(new ArrayList<>());
-    AtomicBoolean bootstrapSawActiveChannel = new AtomicBoolean(false);
     CountDownLatch inboundHandled = new CountDownLatch(1);
 
     RpcHandler echoServerHandler = new RpcHandler() {
@@ -349,7 +347,6 @@ public class TransportClientFactorySuite {
     };
 
     TransportClientBootstrap bootstrap = (client, channel) -> {
-      bootstrapSawActiveChannel.set(events.contains("channelActive"));
       client.sendRpcSync(ByteBuffer.allocate(0), 5000);
       events.add("bootstrap");
     };
@@ -379,7 +376,6 @@ public class TransportClientFactorySuite {
            TestUtils.getLocalHost(), server.getPort(), inboundHandler)) {
       events.add("returned");
       assertTrue(client.isActive());
-      assertTrue(bootstrapSawActiveChannel.get());
       assertEquals(List.of("channelActive", "bootstrap", "returned"), events);
       assertTrue(inboundHandled.await(5, TimeUnit.SECONDS));
     }

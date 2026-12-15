@@ -377,8 +377,9 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
     // taskLocations.remove below acquires the same lock, so the two operations are
     // strictly serialized for the same shuffleId. The lambda re-reads
     // shuffleInfos.containsKey, with two possible outcomes:
-    //   - If that read happens after our shuffleInfos.remove, the lambda returns null
-    //     and no entry is installed.
+    //   - If that read happens after our shuffleInfos.remove, the lambda returns existing,
+    //     installing no new entry and leaving any prior state and parked watches intact for our
+    //     taskLocations.remove below to clear and drain.
     //   - If that read happens before our shuffleInfos.remove, the lambda installs the
     //     entry, but our taskLocations.remove then runs strictly after the lambda
     //     releases the bucket lock and clears the entry.
@@ -469,8 +470,8 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
     // which serializes with unregisterShuffle's taskLocations.remove. Together with
     // unregisterShuffle's (shuffleInfos.remove, then taskLocations.remove) ordering,
     // any concurrent unregisterShuffle ends with no orphan entry in taskLocations:
-    //   - If the lambda observes the already-cleared shuffleInfos, it returns null and
-    //     no entry is installed.
+    //   - If the lambda observes the already-cleared shuffleInfos, it returns existing,
+    //     installing nothing new and leaving any prior state for taskLocations.remove to drain.
     //   - If the lambda observes shuffleInfos still present, it installs the entry, and
     //     the matching unregisterShuffle's taskLocations.remove (which had to wait for
     //     this bucket lock) clears it strictly after.
@@ -483,7 +484,7 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
         val info = shuffleInfos.get(shuffleId)
         if (info == null) {
           registered = false
-          null
+          existing
         } else {
           val state = if (existing == null) new ShuffleLocationsState() else existing
           state.locations.put(mapId, location)
@@ -678,7 +679,7 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
         val info = shuffleInfos.get(shuffleId)
         if (info == null) {
           immediate = None
-          null
+          existing
         } else {
           val currentVersion = if (existing == null) 0L else existing.version.get()
           val currentSize = if (existing == null) 0 else existing.locations.size()
@@ -744,8 +745,10 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
     }
 
   // Coalesce concurrent reader waits on the same executor for the same (shuffleId, afterVersion)
-  // into a single in-flight RPC to the driver.
-  private val inFlightLocationWatches = new ConcurrentHashMap[
+  // into a single in-flight RPC to the driver. Guarded by snapshotCacheLock together with
+  // latestSnapshots so unregisterShuffle can atomically evict cached state and invalidate any
+  // in-flight watch before its reply callback can re-populate latestSnapshots.
+  private val inFlightLocationWatches = new java.util.HashMap[
     (Int, Long),
     CompletableFuture[Option[VersionedShuffleLocationResponse]]]()
 
@@ -753,24 +756,10 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
     latestSnapshots.size()
   }
 
-  private def getCachedSnapshot(shuffleId: Int): VersionedShuffleLocationResponse = {
-    snapshotCacheLock.synchronized {
-      latestSnapshots.get(shuffleId)
-    }
-  }
-
-  private def cacheSnapshot(shuffleId: Int, snapshot: VersionedShuffleLocationResponse): Unit = {
-    snapshotCacheLock.synchronized {
-      val prev = latestSnapshots.get(shuffleId)
-      if (prev == null || snapshot.version >= prev.version) {
-        latestSnapshots.put(shuffleId, snapshot)
-      }
-    }
-  }
-
   private def evictSnapshot(shuffleId: Int): Unit = {
     snapshotCacheLock.synchronized {
       latestSnapshots.remove(shuffleId)
+      inFlightLocationWatches.keySet().removeIf(_._1 == shuffleId)
     }
   }
 
@@ -781,6 +770,7 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
   override def stop(): Unit = {
     snapshotCacheLock.synchronized {
       latestSnapshots.clear()
+      inFlightLocationWatches.clear()
     }
   }
 
@@ -816,24 +806,35 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
       shuffleId: Int,
       afterVersion: Long,
       timeoutMs: Long): Option[VersionedShuffleLocationResponse] = {
-    val cached = getCachedSnapshot(shuffleId)
-    if (cached != null &&
-        (cached.version > afterVersion ||
-          (cached.response.numShuffleWriterTasks == 0 && afterVersion <= 0L))) {
-      return Some(cached)
-    }
-    val targetAfterVersion = if (cached != null) math.max(afterVersion, cached.version) else {
-      afterVersion
-    }
+    var targetAfterVersion = afterVersion
+    var key: (Int, Long) = null
+    var createdFuture: CompletableFuture[Option[VersionedShuffleLocationResponse]] = null
+    val sharedFuture: CompletableFuture[Option[VersionedShuffleLocationResponse]] =
+      snapshotCacheLock.synchronized {
+        val cached = latestSnapshots.get(shuffleId)
+        if (cached != null &&
+            (cached.version > afterVersion ||
+              (cached.response.numShuffleWriterTasks == 0 && afterVersion <= 0L))) {
+          return Some(cached)
+        }
+        targetAfterVersion = if (cached != null) {
+          math.max(afterVersion, cached.version)
+        } else {
+          afterVersion
+        }
+        key = (shuffleId, targetAfterVersion)
+        val existing = inFlightLocationWatches.get(key)
+        if (existing != null) {
+          existing
+        } else {
+          val f = new CompletableFuture[Option[VersionedShuffleLocationResponse]]()
+          inFlightLocationWatches.put(key, f)
+          createdFuture = f
+          f
+        }
+      }
     val effectiveTimeoutMs =
       math.min(math.max(0L, timeoutMs), math.max(0L, defaultAskTimeoutMs / 2))
-    val key = (shuffleId, targetAfterVersion)
-    var createdFuture: CompletableFuture[Option[VersionedShuffleLocationResponse]] = null
-    val sharedFuture = inFlightLocationWatches.computeIfAbsent(key, _ => {
-      val f = new CompletableFuture[Option[VersionedShuffleLocationResponse]]()
-      createdFuture = f
-      f
-    })
     if (createdFuture != null) {
       try {
         val rpcFuture = trackerEndpoint.ask[Option[VersionedShuffleLocationResponse]](
@@ -841,21 +842,34 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
             shuffleId, targetAfterVersion, effectiveTimeoutMs))
         rpcFuture.onComplete {
           case Success(value) =>
-            value match {
-              case Some(snapshot) => cacheSnapshot(shuffleId, snapshot)
-              case None => evictSnapshot(shuffleId)
+            snapshotCacheLock.synchronized {
+              if (inFlightLocationWatches.remove(key, createdFuture)) {
+                value match {
+                  case Some(snapshot) =>
+                    val prev = latestSnapshots.get(shuffleId)
+                    if (prev == null || snapshot.version >= prev.version) {
+                      latestSnapshots.put(shuffleId, snapshot)
+                    }
+                  case None =>
+                    latestSnapshots.remove(shuffleId)
+                    inFlightLocationWatches.keySet().removeIf(_._1 == shuffleId)
+                }
+              }
             }
-            inFlightLocationWatches.remove(key, createdFuture)
             createdFuture.complete(value)
           case Failure(e) =>
-            inFlightLocationWatches.remove(key, createdFuture)
+            snapshotCacheLock.synchronized {
+              inFlightLocationWatches.remove(key, createdFuture)
+            }
             logError(log"Error communicating with StreamingShuffleOutputTracker", e)
             createdFuture.completeExceptionally(
               new SparkException("Error communicating with StreamingShuffleOutputTracker", e))
         }(ThreadUtils.sameThread)
       } catch {
         case NonFatal(e) =>
-          inFlightLocationWatches.remove(key, createdFuture)
+          snapshotCacheLock.synchronized {
+            inFlightLocationWatches.remove(key, createdFuture)
+          }
           logError(log"Error communicating with StreamingShuffleOutputTracker", e)
           createdFuture.completeExceptionally(
             new SparkException("Error communicating with StreamingShuffleOutputTracker", e))

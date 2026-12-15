@@ -139,14 +139,20 @@ class StreamingShuffleWriterSuite
       sc: SparkContext,
       context: TaskContext,
       errorNotifier: ErrorNotifier = new ErrorNotifier(),
-      numPartitions: Int = 1): StreamingShuffleWriter[Int, Int] = {
+      numPartitions: Int = 1,
+      ackWaitIntervalMs: Long = 100L): StreamingShuffleWriter[Int, Int] = {
     SparkEnv.get.streamingShuffleOutputTracker.get
       .asInstanceOf[StreamingShuffleOutputTrackerMaster]
       .registerShuffle(shuffleId = 0, numMaps = 1, numReduces = numPartitions, jobId = 0)
     val rdd = sc.parallelize(1 to 4).map(x => (x, x))
     val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(numPartitions))
     val handle = new StreamingShuffleHandle(0, dep)
-    new StreamingShuffleWriter[Int, Int](handle, 0, context, errorNotifier = errorNotifier)
+    new StreamingShuffleWriter[Int, Int](
+      handle,
+      0,
+      context,
+      errorNotifier = errorNotifier,
+      ackWaitIntervalMs = ackWaitIntervalMs)
   }
 
   // A mock TransportClient whose send(ByteBuf) invokes `onSend` and then completes the write
@@ -542,7 +548,9 @@ class StreamingShuffleWriterSuite
     withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
       val context = createTaskContext(sc.conf, 0)
       try {
-        val writer = newWriter(sc, context, numPartitions = 2)
+        // Use a 1-minute fallback wait interval so write() can only finish within 5s via
+        // notifyAckOrError() rather than periodic wait expiry.
+        val writer = newWriter(sc, context, numPartitions = 2, ackWaitIntervalMs = 60000L)
         bindMockClient(writer, 0)(_ => ())
         bindMockClient(writer, 1)(_ => ())
 
@@ -570,6 +578,50 @@ class StreamingShuffleWriterSuite
         writeThread.join(5000L)
       } finally {
         context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("write wakes promptly from final termination-ack wait on ErrorNotifier and task failure") {
+    val boom = new SparkException("boom")
+    val triggers: Seq[
+        (String, (StreamingShuffleWriter[Int, Int], TaskContextImpl) => Unit)] = Seq(
+      ("errorNotifier", (writer, _) => writer.errorNotifier.markError(boom)),
+      ("taskFailure", (_, ctx) => ctx.markTaskFailed(boom)))
+
+    for ((label, trigger) <- triggers) {
+      withClue(s"trigger=$label: ") {
+        withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
+          val context = createTaskContext(sc.conf, 0)
+          try {
+            val writer = newWriter(sc, context, numPartitions = 1, ackWaitIntervalMs = 60000L)
+            bindMockClient(writer, 0)(_ => ())
+
+            val writeError = new java.util.concurrent.CompletableFuture[Throwable]()
+            val writeThread = new Thread(() => {
+              try {
+                writer.write(Iterator((0, 10)))
+                writeError.complete(null)
+              } catch {
+                case t: Throwable => writeError.complete(t)
+              }
+            })
+            writeThread.setDaemon(true)
+            writeThread.start()
+
+            eventually(Timeout(5.seconds)) {
+              writer.shards(0).lastSentSequenceNum.get() should be(1L)
+              writeThread.getState should be(Thread.State.TIMED_WAITING)
+            }
+            trigger(writer, context)
+
+            val caught = writeError.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            caught should be theSameInstanceAs boom
+            writeThread.join(5000L)
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
       }
     }
   }

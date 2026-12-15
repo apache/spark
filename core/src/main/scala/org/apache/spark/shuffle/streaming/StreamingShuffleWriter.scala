@@ -60,9 +60,11 @@ class StreamingShuffleWriter[K, V](
     mapId: Long,
     val context: TaskContext,
     serverHandler: Option[StreamingShuffleServerHandler] = None,
-    private[streaming] val errorNotifier: ErrorNotifier = new ErrorNotifier())
+    private[streaming] val errorNotifier: ErrorNotifier = new ErrorNotifier(),
+    ackWaitIntervalMs: Long = 100L)
     extends ShuffleWriter[K, V] with TaskContextAwareLogging {
   assert(SparkEnv.get.streamingShuffleOutputTracker.isDefined)
+  require(ackWaitIntervalMs > 0L, s"ackWaitIntervalMs must be positive, got $ackWaitIntervalMs")
   // Spark params.
   private val conf = SparkEnv.get.conf
   private val SEND_BUFFER_SIZE: Integer = 32 << 10 // 32 KB
@@ -565,7 +567,7 @@ class StreamingShuffleWriter[K, V](
         ackOrErrorLock.synchronized {
           while (allAcksReceived.getCount > 0) {
             throwErrorIfExists()
-            ackOrErrorLock.wait(100L)
+            ackOrErrorLock.wait(ackWaitIntervalMs)
           }
         }
       }

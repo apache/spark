@@ -536,75 +536,72 @@ class StreamingShuffleSuite
         errorNotifier = errorNotifier)
       with WaitForTaskExecuted
 
-    val context = createTaskContext(sparkConf, 0)
-
     def OneReaderOneWriterWithCustomHandler(
-        serverHandlerFactory: Option[() => StreamingShuffleServerHandler],
-        clientHandlerFactory: Option[() => StreamingShuffleClientHandler]): Unit = {
+        serverHandlerFactory: Option[TaskContext => TestStreamingShuffleServerHandler],
+        clientHandlerFactory: Option[TaskContext => TestStreamingShuffleClientHandler]): Unit = {
       withSpark(new SparkContext("local", "StreamingShuffleSuite", sparkConf)) { sc =>
-        SparkEnv.get.streamingShuffleOutputTracker.get
-          .asInstanceOf[StreamingShuffleOutputTrackerMaster]
-          .registerShuffle(shuffleId, 1, 1, 0)
+        val context = createTaskContext(sc.conf, 0)
+        try {
+          SparkEnv.get.streamingShuffleOutputTracker.get
+            .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+            .registerShuffle(shuffleId, 1, 1, 0)
 
+          val shuffleMapRdd = new MyRDD(sc, 1, Nil)
+          val shuffleDep =
+            new ShuffleDependency[Int, Int, Int](shuffleMapRdd, new HashPartitioner(1))
 
-        val shuffleMapRdd = new MyRDD(sc, 1, Nil)
-        val shuffleDep = new ShuffleDependency[Int, Int, Int](shuffleMapRdd, new HashPartitioner(1))
+          val serverHandler = serverHandlerFactory.map(_(context))
+          val clientHandler = clientHandlerFactory.map(_(context))
 
-        val serverHandler = serverHandlerFactory.map(_())
-        val clientHandler = clientHandlerFactory.map(_())
+          val writer = new StreamingShuffleWriter[Int, Int](
+            new StreamingShuffleHandle(shuffleId, shuffleDep),
+            0,
+            context,
+            serverHandler = serverHandler)
 
-        val writer = new StreamingShuffleWriter[Int, Int](
-          new StreamingShuffleHandle(shuffleId, shuffleDep),
-          0,
-          context,
-          serverHandler = serverHandler)
+          val reader = new MockStreamingShuffleReader[Int, Int](
+            new StreamingShuffleHandle(shuffleId, shuffleDep),
+            context,
+            clientHandler = clientHandler)
 
-        val reader = new MockStreamingShuffleReader[Int, Int](
-          new StreamingShuffleHandle(shuffleId, shuffleDep),
-          context,
-          clientHandler = clientHandler)
-
-        checkTestError(
-          intercept[SparkException] {
-            val it = Iterator((1, 1), (2, 2))
-            reader.read()
-            writer.write(it)
-
-            if (serverHandler != None) {
-              serverHandler.get.asInstanceOf[
-                TestStreamingShuffleServerHandler].waitForTaskExecuted()
-            } else {
-              clientHandler.get.asInstanceOf[
-                TestStreamingShuffleClientHandler].waitForTaskExecuted()
-            }
-
-            context.getTaskFailure.foreach(throw _)
-          })
+          checkTestError(
+            intercept[SparkException] {
+              val it = Iterator((1, 1), (2, 2))
+              reader.read()
+              writer.write(it)
+            })
+          serverHandler.foreach(_.waitForTaskExecuted())
+          clientHandler.foreach(_.waitForTaskExecuted())
+        } finally {
+          context.markTaskCompleted(None)
+        }
       }
     }
 
     OneReaderOneWriterWithCustomHandler(
-      Some(() => new TestStreamingShuffleServerHandler(onTerminationAckReceived, 0, 1, context) {
-        override def receive(
-            client: TransportClient,
-            message: ByteBuffer,
-            callback: RpcResponseCallback): Unit = {
-          this.context.markTaskFailed(testError)
-          logError(log"Streaming shuffle server handler receive failed", testError)
-          informTaskExecuted()
-        }
-      }),
+      Some(context =>
+        new TestStreamingShuffleServerHandler(onTerminationAckReceived, 0, 1, context) {
+          override def receive(
+              client: TransportClient,
+              message: ByteBuffer,
+              callback: RpcResponseCallback): Unit = {
+            logError(log"Streaming shuffle server handler receive failed", testError)
+            informTaskExecuted()
+            this.context.markTaskFailed(testError)
+          }
+        }),
       None)
 
     OneReaderOneWriterWithCustomHandler(
       None,
-      Some(() => new TestStreamingShuffleClientHandler(0, 0, null, shuffleId, context) {
-        override def receiveOneWay(client: TransportClient, message: ManagedBuffer): Unit = {
-          this.context.markTaskFailed(testError)
-          logError(log"Streaming shuffle client handler receive failed", testError)
-          informTaskExecuted()
-        }
-      }))
+      Some(context =>
+        new TestStreamingShuffleClientHandler(0, 0, null, shuffleId, context) {
+          override def receiveOneWay(client: TransportClient, message: ManagedBuffer): Unit = {
+            logError(log"Streaming shuffle client handler receive failed", testError)
+            informTaskExecuted()
+            this.context.markTaskFailed(testError)
+          }
+        }))
   }
 
   test("one-way shuffle frames stay live until consumed and are released on sequence errors") {
@@ -1125,56 +1122,118 @@ class StreamingShuffleSuite
         .registerShuffle(shuffleId, 1, 1, 0)
       val writerContext = createTaskContext(sc.conf, 0)
       val readerContext = createTaskContext(sc.conf, 0)
+      try {
+        val shuffleMapRdd = new MyRDD(sc, 1, Nil)
+        val shuffleDep =
+          new ShuffleDependency[Int, Int, Int](shuffleMapRdd, new HashPartitioner(1))
 
-      val shuffleMapRdd = new MyRDD(sc, 1, Nil)
-      val shuffleDep = new ShuffleDependency[Int, Int, Int](shuffleMapRdd, new HashPartitioner(1))
+        val writer = new StreamingShuffleWriter[Int, Int](
+          new StreamingShuffleHandle(shuffleId, shuffleDep),
+          0,
+          writerContext
+        )
 
-      val writer = new StreamingShuffleWriter[Int, Int](
-        new StreamingShuffleHandle(shuffleId, shuffleDep),
-        0,
-        writerContext
-      )
+        val readerSawTermAckFailure = new CountDownLatch(1)
+        val deferredTermAckSend =
+          new java.util.concurrent.CompletableFuture[() => Unit]()
+        val sharedErrorNotifier = new ErrorNotifier()
+        val reader = new MockStreamingShuffleReader[Int, Int](
+            new StreamingShuffleHandle(shuffleId, shuffleDep),
+            readerContext,
+            errorNotifier = sharedErrorNotifier) {
+          override protected def createClient(
+              mapId: Int,
+              remoteHost: String,
+              remotePort: Int): TransportClient = {
+            val handler = new StreamingShuffleClientHandler(
+                mapId,
+                reducePartitionId,
+                messageQueue,
+                shuffleId = shuffleId,
+                byteLimit = Long.MaxValue,
+                readerContext,
+                sharedErrorNotifier) {
+              override protected def sendTerminationAckMessage(
+                  client: TransportClient,
+                  shuffleWriterId: Int): Unit = {
+                // Hold the termination ack until the reader consumes the final termination
+                // message and parks on allTermAcksSentNotice.
+                deferredTermAckSend.complete(() =>
+                  super.sendTerminationAckMessage(client, shuffleWriterId))
+              }
 
-      val readerSawTermAckFailure = new CountDownLatch(1)
-      val sharedErrorNotifier = new ErrorNotifier()
-      val clientHandler = new StreamingShuffleClientHandler(
-        0,
-        0,
-        new LinkedBlockingQueue[StreamingShuffleMessage](),
-        shuffleId = shuffleId,
-        byteLimit = Long.MaxValue,
-        readerContext,
-        sharedErrorNotifier) {
-        override def handleResponse(future: NettyFuture[Void], errorMsg: String): Unit = {
-          if (errorMsg.contains("termination acknowledgment")) {
-            readerSawTermAckFailure.countDown()
-            throw testError
-          } else {
-            super.handleResponse(future, errorMsg)
+              override def handleResponse(future: NettyFuture[Void], errorMsg: String): Unit = {
+                if (errorMsg.contains("termination acknowledgment")) {
+                  readerSawTermAckFailure.countDown()
+                  throw testError
+                } else {
+                  super.handleResponse(future, errorMsg)
+                }
+              }
+            }
+            handler.setOnTermAckResponseHandler(onTermAckResponse)
+            val client = clientFactory.createUnmanagedClient(remoteHost, remotePort, handler)
+            handler.register(client)
+            client
           }
         }
+
+        eventually(Timeout(1.minute)) {
+          reader.clientMap.size should be(1)
+          reader.taskDiscoveryExecutor.getActiveCount should be(0)
+        }
+
+        val writeDone = new java.util.concurrent.CompletableFuture[Unit]()
+        val writerThread = new Thread(() => {
+          try {
+            writer.write(Iterator((1, 1)))
+            writeDone.complete(())
+          } catch {
+            case t: Throwable => writeDone.completeExceptionally(t)
+          }
+        })
+        writerThread.setDaemon(true)
+        writerThread.start()
+
+        val rowsIter = reader.read()
+        rowsIter.next() should be((1, 1))
+
+        val endOfStreamError = new java.util.concurrent.CompletableFuture[Throwable]()
+        val readerThread = new Thread(() => {
+          try {
+            rowsIter.hasNext
+            endOfStreamError.complete(null)
+          } catch {
+            case t: Throwable => endOfStreamError.complete(t)
+          }
+        })
+        readerThread.setDaemon(true)
+        readerThread.start()
+
+        val triggerTermAckSend = deferredTermAckSend.get(30, TimeUnit.SECONDS)
+        eventually(Timeout(30.seconds)) {
+          readerThread.getStackTrace.exists(frame =>
+            frame.getClassName == classOf[Semaphore].getName &&
+              frame.getMethodName == "tryAcquire") should be(true)
+        }
+        endOfStreamError.isDone should be(false)
+
+        // Fail the termination ack send while readerThread is parked on allTermAcksSentNotice;
+        // errorNotifier's listener releases the permit, and checkTaskFailure() after tryAcquire
+        // must rethrow testError instead of ending the iterator cleanly.
+        triggerTermAckSend()
+        readerSawTermAckFailure.await(30, TimeUnit.SECONDS) should be(true)
+
+        val caught = endOfStreamError.get(30, TimeUnit.SECONDS)
+        caught shouldBe a[SparkException]
+        checkTestError(caught.asInstanceOf[SparkException])
+        writeDone.get(30, TimeUnit.SECONDS)
+        readerThread.join(5000L)
+        writerThread.join(5000L)
+      } finally {
+        readerContext.markTaskCompleted(None)
+        writerContext.markTaskCompleted(None)
       }
-
-      val reader = new MockStreamingShuffleReader[Int, Int](
-        new StreamingShuffleHandle(shuffleId, shuffleDep),
-        readerContext,
-        clientHandler = Some(clientHandler),
-        errorNotifier = sharedErrorNotifier
-      )
-
-      eventually(Timeout(1.minute)) {
-        reader.clientMap.size should be(1)
-        reader.taskDiscoveryExecutor.getActiveCount should be(0)
-      }
-
-      writer.write(Iterator((1, 1)))
-
-      // make sure we read a response back before checking for error
-      readerSawTermAckFailure.await(30, TimeUnit.SECONDS) should be(true)
-
-      checkTestError(intercept[SparkException] {
-        reader.read().hasNext
-      })
     }
   }
 
