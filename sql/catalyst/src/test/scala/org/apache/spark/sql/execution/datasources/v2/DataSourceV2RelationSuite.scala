@@ -295,7 +295,7 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
         mappings = Seq(
           InferredFilter(LessThanOrEqual(j, Literal(-900)), Seq(lower)),
           InferredFilter(inferredUpper, Seq(upper)))
-        inferred <- Seq(mappings, mappings.reverse)
+        inferred <- Seq(mappings, mappings.reverse, mappings.take(1), mappings.drop(1))
       } {
         val scan = base.copy(pushedFilters = if (pushed) Seq(lower, upper) else Nil,
           inferredFilters = inferred)
@@ -384,6 +384,37 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
         InferredFilter(yearFilter, originals))) == expected)
   }
 
+  test("inferred mappings distinguish sibling fields of a struct") {
+    for (nested <- Seq(false, true); sameField <- Seq(false, true)) {
+      val fields = new StructType().add("a", IntegerType).add("b", IntegerType)
+      val s = AttributeReference("s",
+        if (nested) new StructType().add("inner", fields) else fields)()
+      val parent = if (nested) GetStructField(s, 0) else s
+      val pa = AttributeReference("pa", IntegerType)()
+      val pb = AttributeReference("pb", IntegerType)()
+      val first = GreaterThan(GetStructField(parent, 0), Literal(5))
+      val second = LessThan(GetStructField(parent, if (sameField) 0 else 1),
+        Literal(if (sameField) 9 else 3))
+      val inferredA = GreaterThan(pa, Literal(5))
+      val inferredB = LessThan(pb, Literal(3))
+      val columnStat = ColumnStat(distinctCount = Some(10), min = Some(0), max = Some(9),
+        nullCount = Some(0), avgLen = Some(4), maxLen = Some(4))
+      val stats = Statistics(sizeInBytes = 24000, rowCount = Some(BigInt(1000)),
+        attributeStats = AttributeMap(Seq(pa -> columnStat, pb -> columnStat)))
+      val estimator = FilterEstimation(And(first, second), stats, Seq(s, pa, pb),
+        childIsLeaf = true)
+      val expected = estimator.copy(condition =
+        if (sameField) inferredB else And(inferredA, inferredB)).estimate
+      assert(expected.get.rowCount.contains(BigInt(if (sameField) 334 else 149)))
+      val mappings = Seq(InferredFilter(inferredA, Seq(first)),
+        InferredFilter(inferredB, Seq(second)))
+      Seq(mappings, mappings.reverse).foreach { inferred =>
+        assert(estimator.estimateWithInferredFilters(inferred) == expected,
+          s"nested=$nested, sameField=$sameField")
+      }
+    }
+  }
+
   test("inferred leaf estimates retain residual proofs with unrelated pushed filters") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
       val base = scanWithIntegerStats()
@@ -437,6 +468,23 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       val expected = Filter(inferred, base).stats
       assert(expected.rowCount.contains(BigInt(101)))
       assert(Filter(GreaterThan(i, Literal(0)), scan).stats == expected)
+    }
+  }
+
+  test("unmatched inferred estimates do not increase above an opted-in scan") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(UnaryMinus(j), Literal(899))
+      val rewritten = GreaterThan(Add(UnaryMinus(j), Literal(0)), Literal(899))
+      val scan = base.copy(pushedFilters = Seq(LessThan(i, Literal(499))),
+        inferredFilters = Seq(InferredFilter(LessThan(j, Literal(-899)), Seq(original))))
+      assert(scan.stats.rowCount.contains(BigInt(50)))
+      assert(Filter(rewritten, scan).stats == scan.stats)
+      val project = Project(Seq(Alias(j, "k")()), scan)
+      val projectedFilter = Filter(
+        GreaterThan(Add(UnaryMinus(project.output.head), Literal(0)), Literal(899)), project)
+      assert(projectedFilter.stats == project.stats)
     }
   }
 
@@ -575,7 +623,9 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       assert(Filter(original, inner).stats.rowCount.contains(BigInt(101)))
 
       val pushed = GreaterThan(i, Literal(949))
-      val mixed = Filter(original, scan.copy(pushedFilters = Seq(pushed)))
+      val pushedScan = scan.copy(pushedFilters = Seq(pushed))
+      assert(pushedScan.stats.rowCount.contains(BigInt(51)))
+      val mixed = Filter(original, pushedScan)
       assert(mixed.stats.rowCount.contains(BigInt(51)),
         "the original group must include fully pushed predicates as well as residuals")
     }

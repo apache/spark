@@ -88,7 +88,7 @@ case class FilterEstimation(
 
   /**
    * Estimates connected groups of original and inferred predicates without double counting.
-   * Shared predicates, or shared columns on the same side of two mappings, connect their groups.
+   * Shared predicates, or overlapping column paths on the same side, connect their groups.
    * Unrelated predicates and independent groups compound, with each comparison using the same
    * input and separate column statistics.
    */
@@ -100,6 +100,32 @@ case class FilterEstimation(
     val originals = ExpressionSet(splitConjunctivePredicates(condition)
       .filterNot(_ == TrueLiteral))
     val outputTypes = AttributeMap(output.map(a => a -> a.dataType))
+
+    type InputPath = (ExprId, Seq[String])
+    def columnPath(expression: Expression): Option[InputPath] = expression match {
+      case attr: Attribute => Some(attr.exprId -> Seq.empty)
+      case field: GetStructField =>
+        columnPath(field.child).map { case (id, path) =>
+          id -> (path :+ field.childSchema(field.ordinal).name)
+        }
+      case _ => None
+    }
+    def inputPaths(expression: Expression): Set[InputPath] = {
+      columnPath(expression).map(Set(_))
+        .getOrElse(expression.children.flatMap(inputPaths).toSet)
+    }
+    def overlap(left: Set[InputPath], right: Set[InputPath]): Boolean = {
+      // A whole-struct reference overlaps its fields; sibling field paths stay separate.
+      left.exists { case (id, path) =>
+        right.exists { case (otherId, otherPath) =>
+          id == otherId && (path.startsWith(otherPath) || otherPath.startsWith(path))
+        }
+      }
+    }
+
+    val matchedInferred = ExpressionSet(inferredFilters.filter { filter =>
+      filter.originalFilters.flatMap(splitConjunctivePredicates).forall(originals.contains)
+    }.flatMap(filter => splitConjunctivePredicates(filter.child)))
     val unmatchedInferred = mutable.ArrayBuffer.empty[Expression]
     var pending = inferredFilters.flatMap { filter =>
       val sources = ExpressionSet(filter.originalFilters.flatMap(splitConjunctivePredicates))
@@ -109,14 +135,26 @@ case class FilterEstimation(
       val missingInputsPruned = missing.forall(_.references.exists { attr =>
         !outputTypes.get(attr).contains(attr.dataType)
       })
-      val inferred = splitConjunctivePredicates(filter.child)
-      if (!hasResidualFilters || originals.isEmpty || missingInputsPruned) {
-        Some(sources -> ExpressionSet(inferred))
+      val predicates = ExpressionSet(splitConjunctivePredicates(filter.child))
+      // A matched proof suffices; unmatched alternatives must not connect unrelated inputs.
+      val inferred = if (!hasResidualFilters && missing.nonEmpty) {
+        predicates -- matchedInferred
+      } else {
+        predicates
+      }
+      if (inferred.isEmpty) {
+        None
+      } else if (!hasResidualFilters || originals.isEmpty || missingInputsPruned) {
+        Some(sources -> inferred)
       } else {
         unmatchedInferred ++= inferred
         None
       }
     }
+    // Keep an unmapped range bound with mapped predicates on the same input.
+    val mappedSources = pending.foldLeft(ExpressionSet(Nil))(_ ++ _._1)
+    pending = pending ++ (originals -- mappedSources).toSeq
+      .map(original => ExpressionSet(Seq(original)) -> ExpressionSet(Nil))
     val groups = mutable.ArrayBuffer.empty[(ExpressionSet, ExpressionSet)]
     while (pending.nonEmpty) {
       var sources = pending.head._1
@@ -124,13 +162,17 @@ case class FilterEstimation(
       pending = pending.tail
       var expanded = true
       while (expanded) {
-        val sourceRefs = AttributeSet(sources.toSeq.flatMap(_.references))
-        val inferredRefs = AttributeSet(inferred.toSeq.flatMap(_.references))
+        // Leaf estimates also connect pushed predicates to originals left as residuals.
+        val sourceInputs = sources.toSeq
+          .filter(source => !hasResidualFilters || originals.contains(source))
+          .flatMap(inputPaths).toSet
+        val inferredInputs = inferred.toSeq.flatMap(inputPaths).toSet
         val (connected, rest) = pending.partition { case (moreSources, moreInferred) =>
           moreSources.exists(sources.contains) || moreInferred.exists(inferred.contains) ||
             moreSources.exists(inferred.contains) || moreInferred.exists(sources.contains) ||
-            moreSources.exists(_.references.intersect(sourceRefs).nonEmpty) ||
-            moreInferred.exists(_.references.intersect(inferredRefs).nonEmpty)
+            moreSources.exists(source => (!hasResidualFilters || originals.contains(source)) &&
+              overlap(inputPaths(source), sourceInputs)) ||
+            moreInferred.exists(predicate => overlap(inputPaths(predicate), inferredInputs))
         }
         connected.foreach { case (moreSources, moreInferred) =>
           sources ++= moreSources
@@ -139,14 +181,16 @@ case class FilterEstimation(
         pending = rest
         expanded = connected.nonEmpty
       }
-      groups += (((sources ++ inferred).intersect(originals), inferred))
+      if (inferred.nonEmpty) {
+        groups += (((sources ++ inferred).intersect(originals), inferred))
+      }
     }
 
     def strongestInferredCondition(inferred: ExpressionSet): Expression = {
       // Derived columns may encode the same restriction, such as day and year for a timestamp.
       // Combine ranges on the same inputs, then use the strongest estimate across input sets.
-      val byInputs = inferred.toSeq.groupBy(_.references)
-      inferred.iterator.map(_.references).toSeq.distinct
+      val byInputs = inferred.toSeq.groupBy(inputPaths)
+      inferred.iterator.map(inputPaths).toSeq.distinct
         .map(byInputs(_).reduceLeft(And)).minBy { candidate =>
           copy(condition = candidate).estimate.get.rowCount.get
         }

@@ -566,7 +566,17 @@ case class DataSourceV2ScanRelation(
    */
   private[sql] def estimateStatsWithFilters(filters: Seq[Expression]): Option[Statistics] = {
     val residuals = filters.filterNot(_ == Literal.TrueLiteral)
-    estimateStatsWithFilters(computeScanStats(), residuals, hasResidualFilters = residuals.nonEmpty)
+    val scanStats = computeScanStats()
+    val scanEstimate = estimateStatsWithFilters(scanStats, Nil, hasResidualFilters = false)
+    if (residuals.isEmpty) {
+      scanEstimate
+    } else {
+      // Unmatched provenance must not make a filter's estimate exceed the scan's own estimate.
+      for {
+        filtered <- estimateStatsWithFilters(scanStats, residuals, hasResidualFilters = true)
+        bound <- scanEstimate
+      } yield if (filtered.rowCount.get <= bound.rowCount.get) filtered else bound
+    }
   }
 
   private def estimateStatsWithFilters(

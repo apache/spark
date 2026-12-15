@@ -53,7 +53,7 @@ import org.apache.spark.sql.connector.read.SupportsPushDownJoin.ColumnWithAlias
 import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning, Partitioning, UnknownPartitioning}
 import org.apache.spark.sql.connector.write.{BatchWrite, DataWriter, DataWriterFactory, LogicalWriteInfo, PhysicalWriteInfo, Write, WriteBuilder, WriterCommitMessage}
-import org.apache.spark.sql.execution.{FilterExec, SortExec}
+import org.apache.spark.sql.execution.{FilterExec, RangeExec, SortExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.{
   BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation, PushedDownOperators,
@@ -1837,6 +1837,53 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
       assert(originals.size == 2)
       assert(originals.exists(containsFilter(_, "i > 2")))
       assert(originals.exists(containsFilter(_, "i < 8")))
+    }
+  }
+
+  gridTest("inferred residual OR predicates are estimated only once")(
+      for (optIn <- Seq(false, true); preserveOrder <- Seq(false, true))
+        yield (optIn, preserveOrder)) { case (optIn, preserveOrder) =>
+    withSQLConf(
+        SQLConf.CBO_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
+      val query = spark.read.format(classOf[CatalystFilterDataSourceV2].getName)
+        .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+          CatalystFilterScanBuilder.REPEAT_PUSHED_FILTERS)
+        .option(CatalystFilterScanBuilder.KEEP_RESIDUAL_FILTERS, "true")
+        .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, optIn.toString)
+        .option(CatalystFilterScanBuilder.REPORTED_ROW_COUNT, "1000")
+        .option(CatalystFilterScanBuilder.REPORT_COLUMN_STATS, "true")
+        .load().filter("i < 2 OR i > 7")
+      assert(query.queryExecution.optimizedPlan.stats.rowCount.contains(BigInt(396)))
+      checkAnswer(query, Seq(Row(0, 0), Row(1, -1), Row(8, -8), Row(9, -9)))
+    }
+  }
+
+  gridTest("inferred filters copied out of a lateral scan remain executable")(
+      Seq(false, true)) { adaptive =>
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true",
+        SQLConf.CBO_ENABLED.key -> "false") {
+      withTempView("inferred_lateral_source", "inferred_lateral_outer") {
+        spark.read.format(classOf[CatalystFilterDataSourceV2].getName)
+          .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+            CatalystFilterScanBuilder.NEGATE_I_TO_J)
+          .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "false")
+          .load().createOrReplaceTempView("inferred_lateral_source")
+        spark.range(20).selectExpr("CAST(-id AS INT) AS k")
+          .createOrReplaceTempView("inferred_lateral_outer")
+        val query = sql("SELECT o.k, t.i, t.j FROM inferred_lateral_outer o, " +
+          "LATERAL (SELECT * FROM inferred_lateral_source t WHERE t.i > 7 AND t.j = o.k) t")
+        checkAnswer(query, Seq(Row(-8, 8, -8), Row(-9, 9, -9)))
+        val outerFilters = collect(query.queryExecution.executedPlan) {
+          case filter: FilterExec if filter.child.exists(_.isInstanceOf[RangeExec]) &&
+              !filter.child.exists(_.isInstanceOf[BatchScanExec]) => filter.condition
+        }
+        assert(outerFilters.nonEmpty, query.queryExecution.executedPlan)
+        assert(!outerFilters.exists(_.exists(_.isInstanceOf[InferredFilter])))
+      }
     }
   }
 

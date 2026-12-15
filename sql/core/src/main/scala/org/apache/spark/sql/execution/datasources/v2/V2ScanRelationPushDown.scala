@@ -1185,23 +1185,26 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         mergeableScan = !hasBlockingPushdown(sHolder),
         onlyRowWisePushdowns = !hasRowSelectingPushdown(sHolder))
 
+      val originalCondition = getOriginalCondition(sHolder, filtersPushDown).flatMap(remapFilter)
+      // A rejected candidate falls back to the current residuals, including source rewrites.
+      val residualFilters = originalCondition.map { condition =>
+        // Keep each stay-up filter as a separate level above the restored pushed condition.
+        Seq(condition) ++ normalizedFilters.takeRight(filtersStayUp.length).map(projectionFunc)
+      }.getOrElse(normalizedFilters.map(projectionFunc))
+      val residualConjuncts = ExpressionSet(residualFilters.flatMap(splitConjunctivePredicates))
       val inferredAdjustmentFilters: Seq[Expression] =
         if (shouldAddPostPushdownAdjustmentFilters(scanRelation)) {
-          ExpressionSet(remappedInferredFilters).toSeq
+          ExpressionSet(remappedInferredFilters
+            .filterNot(filter => residualConjuncts.contains(filter.child))).toSeq
         } else {
           Nil
         }
-      val originalCondition = getOriginalCondition(sHolder, filtersPushDown).flatMap(remapFilter)
       val inferredConditions = if (conf.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER)) {
         inferredAdjustmentFilters.reduceLeftOption(And).toSeq
       } else {
         inferredAdjustmentFilters
       }
-      // A rejected candidate falls back to the current residuals, including source rewrites.
-      val finalFilters = inferredConditions ++ originalCondition.map { condition =>
-        // Keep each stay-up filter as a separate level above the restored pushed condition.
-        Seq(condition) ++ normalizedFilters.takeRight(filtersStayUp.length).map(projectionFunc)
-      }.getOrElse(normalizedFilters.map(projectionFunc))
+      val finalFilters = inferredConditions ++ residualFilters
       // bottom-most filters are put in the left of the list.
       val read = withConfirmedScanRead(scanRelation)
       val withFilter = finalFilters.foldLeft(read) { (plan, cond) =>
