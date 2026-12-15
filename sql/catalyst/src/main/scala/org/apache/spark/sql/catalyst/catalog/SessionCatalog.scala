@@ -1904,6 +1904,15 @@ class SessionCatalog(
       function = function,
       applySessionOverrides = false,
       alwaysSetAnsiValue = true)
+    // Except that, like for the body of a view or a SQL table function, an explicit setting of the
+    // caller decides how the body's colon paths decode escapes, since they record the Variant path
+    // mode when they are parsed.
+    val callerConf = SQLConf.get
+    if (callerConf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION) &&
+        callerConf.contains(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key)) {
+      conf.setConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL,
+        callerConf.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL))
+    }
     SQLConf.withExistingConf(conf) {
       val inputParam = function.inputParam
       val returnType = function.getScalarFuncReturnType
