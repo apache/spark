@@ -665,6 +665,19 @@ class XmlFunctionsSuite extends SharedSparkSession {
       Row(Row(null, badRec, null)) :: Row(Row(1, null, null)) :: Nil)
   }
 
+  test("SPARK-62960: from_xml with a repeated field name and a corrupt record column") {
+    withSQLConf(SQLConf.COLUMN_NAME_OF_CORRUPT_RECORD.key -> "_corrupt_record") {
+      val df = Seq("<ROW><kwh>10</kwh><status>ok</status></ROW>", "<ROW><kwh>x</kwh></ROW>").toDS()
+      def parse(schema: String): DataFrame =
+        df.selectExpr(s"from_xml(value, '$schema') AS r").selectExpr("r.*")
+      // The corrupt record column does not change the values of the other fields.
+      checkAnswer(
+        parse("kwh INT, kwh INT, status STRING, _corrupt_record STRING")
+          .toDF("a", "b", "c", "d").select("a", "b", "c"),
+        parse("kwh INT, kwh INT, status STRING"))
+    }
+  }
+
   test("parse timestamps with locale") {
     Seq("en-US", "ko-KR", "zh-CN", "ru-RU").foreach { langTag =>
       val locale = Locale.forLanguageTag(langTag)

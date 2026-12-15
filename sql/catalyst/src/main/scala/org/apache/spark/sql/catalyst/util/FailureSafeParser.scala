@@ -31,6 +31,10 @@ class FailureSafeParser[IN](
 
   private val corruptFieldIndex = schema.getFieldIndex(columnNameOfCorruptRecord)
   private val actualSchema = StructType(schema.filterNot(_.name == columnNameOfCorruptRecord))
+  // The position in `schema` of each field of `actualSchema`, the schema of the rows returned by
+  // the raw parser. The fields are placed by position, not by name, as a schema may repeat a name.
+  private val actualFieldPositions =
+    schema.indices.filterNot(schema(_).name == columnNameOfCorruptRecord).toArray
   private val resultRow = new GenericInternalRow(schema.length)
   private val nullResult = new GenericInternalRow(schema.length)
 
@@ -44,7 +48,7 @@ class FailureSafeParser[IN](
         var i = 0
         while (i < actualSchema.length) {
           val from = actualSchema(i)
-          resultRow(schema.fieldIndex(from.name)) = row.map(_.get(i, from.dataType)).orNull
+          resultRow(actualFieldPositions(i)) = row.map(_.get(i, from.dataType)).orNull
           i += 1
         }
         resultRow(corruptFieldIndex.get) = badRecord()
