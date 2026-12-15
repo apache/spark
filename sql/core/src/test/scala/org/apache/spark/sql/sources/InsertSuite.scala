@@ -36,6 +36,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.{PartitionOverwriteMode, StoreAssignmentPolicy}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.storage.StorageLevel
 import org.apache.spark.tags.ExtendedSQLTest
 import org.apache.spark.util.Utils
 
@@ -3458,6 +3459,24 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
         withSQLConf(key -> cacheConf) {
           checkAnswer(spark.table("t"), Seq.empty)
         }
+      }
+    }
+  }
+
+  test("SPARK-62920: RENAME keeps the storage level of the table cached with the same " +
+      "nullability of its partition columns") {
+    val key = SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key
+    withTable("t", "t2") {
+      sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+      withSQLConf(key -> "false") {
+        sql("CACHE TABLE t OPTIONS ('storageLevel' 'DISK_ONLY')")
+      }
+      withSQLConf(key -> "true") {
+        sql("CACHE TABLE t OPTIONS ('storageLevel' 'MEMORY_ONLY')")
+      }
+      withSQLConf(key -> "false") {
+        sql("ALTER TABLE t RENAME TO t2")
+        assert(spark.table("t2").storageLevel == StorageLevel.DISK_ONLY)
       }
     }
   }
