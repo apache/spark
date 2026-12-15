@@ -59,31 +59,76 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
   }
 
   test("SPARK-62512: V2 CREATE VIEW keeps the CHAR/VARCHAR type of a column with a comment") {
-    val name = "v2_create_char_comment"
-    val view = s"$catalog.$namespace.$name"
+    val baseName = "v2_create_char_comment"
     val src = "spark_catalog.default.src_char_comment"
-    val viewDdl = s"VIEW $view (k COMMENT 'char column', w COMMENT 'varchar column') " +
-      s"AS SELECT c, v FROM $src"
-    withSQLConf(
-        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
-        SQLConf.CHAR_AS_VARCHAR.key -> "false",
-        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
-        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+    val modes = Seq(
+      ("", s"${baseName}_def"),
+      ("WITH SCHEMA BINDING", s"${baseName}_bind"),
+      ("WITH SCHEMA EVOLUTION", s"${baseName}_evo"))
+    withSQLConf(defaultCharVarcharConfs: _*) {
       withTable(src) {
         sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3)) USING parquet")
-        sql(s"CREATE $viewDdl")
-        val cols = viewCatalog.getStoredView(Array(namespace), name).columns()
-        assert(cols.map(_.name()).toSeq === Seq("k", "w"))
-        assert(cols(0).dataType() === CharType(5))
-        assert(cols(0).comment() === "char column")
-        assert(cols(1).dataType() === VarcharType(3))
-        assert(cols(1).comment() === "varchar column")
+        sql(s"INSERT INTO $src VALUES ('ab', 'xy')")
+        modes.foreach { case (mode, name) =>
+          val view = s"$catalog.$namespace.$name"
+          sql(s"CREATE VIEW $view (k COMMENT 'char column', w COMMENT 'varchar column') $mode " +
+            s"AS SELECT c, v FROM $src")
+          val cols = viewCatalog.getStoredView(Array(namespace), name).columns()
+          assert(cols.map(_.name()).toSeq === Seq("k", "w"), name)
+          assert(cols(0).dataType() === CharType(5), name)
+          assert(cols(0).comment() === "char column", name)
+          assert(cols(1).dataType() === VarcharType(3), name)
+          assert(cols(1).comment() === "varchar column", name)
+
+          withBothViewAnalyzers {
+            withClue(name) {
+              assert(sql(s"SELECT k, w FROM $view WHERE k = 'ab'").collect().toSeq ===
+                Seq(Row("ab   ", "xy")))
+              val schema = spark.table(view).schema
+              assert(CharVarcharUtils.getRawType(schema(0).metadata) === Some(CharType(5)))
+              assert(CharVarcharUtils.getRawType(schema(1).metadata) === Some(VarcharType(3)))
+              assert(schema(0).getComment() === Some("char column"))
+              assert(schema(1).getComment() === Some("varchar column"))
+            }
+          }
+          withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+            checkAnswer(sql(s"SELECT k FROM $view WHERE k = 'ab'"), Row("ab   "))
+          }
+        }
+
+        // After widening the source table, fixed views keep enforcing the stored CHAR(5) while
+        // the WITH SCHEMA EVOLUTION view (stored as TYPE EVOLUTION due to the column list) takes
+        // the widened CHAR(10) and preserves the comment.
+        sql(s"DROP TABLE $src")
+        sql(s"CREATE TABLE $src (c CHAR(10), v VARCHAR(10)) USING parquet")
+        sql(s"INSERT INTO $src VALUES ('abcdefg', 'abcdefg')")
+        Seq(s"${baseName}_def", s"${baseName}_bind").foreach { name =>
+          val view = s"$catalog.$namespace.$name"
+          withClue(name) {
+            checkError(
+              exception = intercept[SparkRuntimeException](sql(s"SELECT k FROM $view").collect()),
+              condition = "EXCEED_LIMIT_LENGTH",
+              parameters = Map("limit" -> "5"))
+            assert(spark.table(view).schema(0).getComment() === Some("char column"))
+          }
+        }
+        val evoView = s"$catalog.$namespace.${baseName}_evo"
+        withBothViewAnalyzers {
+          val schema = spark.table(evoView).schema
+          assert(CharVarcharUtils.getRawType(schema(0).metadata) === Some(CharType(10)))
+          assert(schema(0).getComment() === Some("char column"))
+          assert(sql(s"SELECT k FROM $evoView WHERE k = 'abcdefg'").collect().toSeq ===
+            Seq(Row("abcdefg   ")))
+        }
 
         // The kept CHAR type follows CHAR_AS_VARCHAR, as it does for a column without a comment.
+        val replaceName = s"${baseName}_def"
+        val replaceView = s"$catalog.$namespace.$replaceName"
         withSQLConf(SQLConf.CHAR_AS_VARCHAR.key -> "true") {
-          sql(s"CREATE OR REPLACE $viewDdl")
-          val replaced = viewCatalog.getStoredView(Array(namespace), name).columns()
-          assert(replaced(0).dataType() === VarcharType(5))
+          sql(s"CREATE OR REPLACE VIEW $replaceView " +
+            s"(k COMMENT 'char column', w COMMENT 'varchar column') AS SELECT c, v FROM $src")
+          val replaced = viewCatalog.getStoredView(Array(namespace), replaceName).columns()
+          assert(replaced(0).dataType() === VarcharType(10))
           assert(replaced(0).comment() === "char column")
         }
       }
