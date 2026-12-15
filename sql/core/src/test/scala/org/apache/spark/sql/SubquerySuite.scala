@@ -3800,7 +3800,10 @@ class SubquerySuite extends SharedSparkSession
 
       Seq(false, true).foreach { singlePassResolverEnabled =>
         withSQLConf(
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassResolverEnabled.toString) {
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassResolverEnabled.toString,
+          // Without the single-pass resolver, compare both analyzers in a dual run.
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true") {
           Seq(ungroupedQuery, ambiguousQuery).foreach { query =>
             val start = query.lastIndexOf("status")
             checkError(
@@ -3831,7 +3834,10 @@ class SubquerySuite extends SharedSparkSession
       val start = query.indexOf("info.status")
       Seq(false, true).foreach { singlePassResolverEnabled =>
         withSQLConf(
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassResolverEnabled.toString) {
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassResolverEnabled.toString,
+          // Without the single-pass resolver, compare both analyzers in a dual run.
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true") {
           checkError(
             exception = intercept[AnalysisException](sql(query)),
             condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
