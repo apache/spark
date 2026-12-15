@@ -280,6 +280,49 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("inferred mappings keep the two range bounds in one group") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val lower = GreaterThan(i, Literal(899))
+      val upper = LessThan(i, Literal(901))
+      val condition = And(lower, upper)
+      val expected = Filter(condition, base).stats
+      assert(expected.rowCount.contains(BigInt(3)))
+      for {
+        inferredUpper <- Seq(GreaterThan(j, Literal(-910)), LessThan(i, Literal(1000)))
+        pushed <- Seq(false, true)
+        mappings = Seq(
+          InferredFilter(LessThanOrEqual(j, Literal(-900)), Seq(lower)),
+          InferredFilter(inferredUpper, Seq(upper)))
+        inferred <- Seq(mappings, mappings.reverse)
+      } {
+        val scan = base.copy(pushedFilters = if (pushed) Seq(lower, upper) else Nil,
+          inferredFilters = inferred)
+        val actual = if (pushed) scan.stats else Filter(condition, scan).stats
+        assert(actual == expected)
+      }
+    }
+  }
+
+  test("a residual inferred predicate participates in its comparison only once") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(i, Literal(499))
+      val inferred = Or(LessThan(j, Literal(-899)), GreaterThan(j, Literal(0)))
+      val condition = And(original, inferred)
+      val expected = Filter(condition, base).stats
+      assert(expected.rowCount.contains(BigInt(51)))
+      Seq(false, true).foreach { pushed =>
+        val scan = base.copy(pushedFilters = if (pushed) Seq(original) else Nil,
+          inferredFilters = Seq(InferredFilter(inferred, Seq(original))))
+        val residual = if (pushed) inferred else condition
+        assert(Filter(residual, scan).stats == expected)
+      }
+    }
+  }
+
   test("transitive mappings compare one connected original and inferred group") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
       val base = scanWithIntegerStats()
@@ -336,6 +379,9 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     assert(expected.get.rowCount.contains(BigInt(1000)))
     assert(estimator.estimateWithInferredFilters(Seq(
       InferredFilter(dayFilter, originals), InferredFilter(yearFilter, originals))) == expected)
+    assert(estimator.copy(condition = GreaterThan(timestamp, Literal(0)))
+      .estimateWithInferredFilters(Seq(InferredFilter(dayFilter, originals),
+        InferredFilter(yearFilter, originals))) == expected)
   }
 
   test("inferred leaf estimates retain residual proofs with unrelated pushed filters") {
@@ -378,6 +424,19 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       val scan = base.copy(inferredFilters = Seq(
         InferredFilter(LessThan(j, Literal(-899)), Seq(original))))
       assert(Filter(rewritten, scan).stats == Filter(rewritten, base).stats)
+    }
+  }
+
+  test("unmatched originals retain the scan's inferred estimate as a bound") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(Add(i, Literal(0)), Literal(899))
+      val inferred = LessThan(j, Literal(-899))
+      val scan = base.copy(inferredFilters = Seq(InferredFilter(inferred, Seq(original))))
+      val expected = Filter(inferred, base).stats
+      assert(expected.rowCount.contains(BigInt(101)))
+      assert(Filter(GreaterThan(i, Literal(0)), scan).stats == expected)
     }
   }
 

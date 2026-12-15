@@ -20,6 +20,8 @@ package org.apache.spark.sql.execution.datasources.v2
 import java.time.LocalTime
 import java.util.{EnumSet, OptionalLong, TimeZone}
 
+import org.apache.logging.log4j.Level
+
 import org.apache.spark.{SparkConf, SparkNumberFormatException}
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.{Row, SQLContext}
@@ -1282,6 +1284,25 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       val plan = V2ScanRelationPushDown(Filter(GreaterThan(id, Literal(5L)), relation))
       assert(findScan(plan).inferredFilters.isEmpty)
     }
+  }
+
+  test("invalid inferred filter warnings identify the original predicates") {
+    val schema = new StructType().add("id", LongType)
+    val reportedId = AttributeReference("id", LongType)()
+    val original = GreaterThan(reportedId, Literal(5L))
+    val inferred = GreaterThanOrEqual(reportedId, Literal(0L))
+    val relation = DataSourceV2Relation.create(
+      new InMemoryCatalystFilterTable(schema, Seq(inferred),
+        reportedOriginals = Some(Seq(original))), None, None, CaseInsensitiveStringMap.empty)
+    val appender = new LogAppender("invalid inferred originals")
+    withLogAppender(appender, level = Some(Level.WARN)) {
+      val plan = V2ScanRelationPushDown(
+        Filter(GreaterThan(relation.output.head, Literal(5L)), relation))
+      assert(findScan(plan).inferredFilters.isEmpty)
+    }
+    val warnings = appender.loggingEvents.map(_.getMessage.getFormattedMessage)
+    assert(warnings.exists(message => message.contains(inferred.toString) &&
+      message.contains(original.toString)))
   }
 
   gridTest("inferred filter mappings preserve each implication")(

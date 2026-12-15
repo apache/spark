@@ -311,6 +311,25 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
     }
   }
 
+  test("inferred filters retain bloom filters after DPP is dropped") {
+    withDppTestConf(
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false",
+        SQLConf.CBO_ENABLED.key -> "false",
+        SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true") {
+      withTempView("inferred_dpp_creation") {
+        spark.read.format(classOf[CatalystFilterDataSourceV2].getName)
+          .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+            CatalystFilterScanBuilder.NEGATE_I_TO_J)
+          .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "false")
+          .option(CatalystFilterScanBuilder.REPORTED_ROW_COUNT, "10")
+          .load().createOrReplaceTempView("inferred_dpp_creation")
+        val query = "SELECT * FROM (SELECT f5, SUM(a5) FROM bf5part GROUP BY f5) t " +
+          "JOIN inferred_dpp_creation v ON t.f5 = v.j WHERE v.i > 7"
+        assertRewroteWithBloomFilterForDroppedDpp(query)
+      }
+    }
+  }
+
   def columnPruningTakesEffect(plan: LogicalPlan): Boolean = {
     def takesEffect(plan: LogicalPlan): Boolean = {
       val result = org.apache.spark.sql.catalyst.optimizer.ColumnPruning.apply(plan)

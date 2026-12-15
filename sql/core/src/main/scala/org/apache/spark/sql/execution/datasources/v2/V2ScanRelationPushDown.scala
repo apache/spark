@@ -22,7 +22,7 @@ import java.util.{Locale, OptionalLong}
 import scala.collection.mutable
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
-import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAME, COLUMN_NAMES, EXPR, GROUP_BY_EXPRS, JOIN_CONDITION, JOIN_TYPE, POST_SCAN_FILTERS, PUSHED_FILTERS, RELATION_NAME, RELATION_OUTPUT}
+import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAME, COLUMN_NAMES, EXPR, EXPR_TERMS, GROUP_BY_EXPRS, JOIN_CONDITION, JOIN_TYPE, POST_SCAN_FILTERS, PUSHED_FILTERS, RELATION_NAME, RELATION_OUTPUT}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, Expression, ExpressionSet, ExprId, ExprUtils, GetArrayStructFields, GetStructField, IntegerLiteral, IsNotNull, IsNull, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
@@ -1521,8 +1521,9 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         r.inferredFilters.flatMap { filter =>
           val originals = filter.originalFilters.flatMap(splitConjunctivePredicates)
           if (originals.isEmpty || !originals.forall(queryFilterSet.contains)) {
-            logWarning(log"Ignoring inferred filter with invalid original filters: " +
-              log"${MDC(EXPR, filter)}")
+            logWarning(log"Ignoring inferred filter ${MDC(EXPR, filter)} " +
+              log"with invalid original filters: " +
+              log"${MDC(EXPR_TERMS, filter.originalFilters.mkString("[", ", ", "]"))}")
             Nil
           } else {
             rebindInferredFilter(filter.child, sHolder.output).toSeq

@@ -88,8 +88,9 @@ case class FilterEstimation(
 
   /**
    * Estimates connected groups of original and inferred predicates without double counting.
-   * Predicates shared by two mappings connect their groups. Unrelated predicates and independent
-   * groups compound, with each comparison using the same input and separate column statistics.
+   * Shared predicates, or shared columns on the same side of two mappings, connect their groups.
+   * Unrelated predicates and independent groups compound, with each comparison using the same
+   * input and separate column statistics.
    */
   def estimateWithInferredFilters(
       inferredFilters: Seq[InferredFilter],
@@ -99,6 +100,7 @@ case class FilterEstimation(
     val originals = ExpressionSet(splitConjunctivePredicates(condition)
       .filterNot(_ == TrueLiteral))
     val outputTypes = AttributeMap(output.map(a => a -> a.dataType))
+    val unmatchedInferred = mutable.ArrayBuffer.empty[Expression]
     var pending = inferredFilters.flatMap { filter =>
       val sources = ExpressionSet(filter.originalFilters.flatMap(splitConjunctivePredicates))
       // Check each implication before grouping so an unmatched original does not discard an
@@ -107,8 +109,12 @@ case class FilterEstimation(
       val missingInputsPruned = missing.forall(_.references.exists { attr =>
         !outputTypes.get(attr).contains(attr.dataType)
       })
-      Option.when(!hasResidualFilters || originals.isEmpty || missingInputsPruned) {
-        sources -> ExpressionSet(splitConjunctivePredicates(filter.child))
+      val inferred = splitConjunctivePredicates(filter.child)
+      if (!hasResidualFilters || originals.isEmpty || missingInputsPruned) {
+        Some(sources -> ExpressionSet(inferred))
+      } else {
+        unmatchedInferred ++= inferred
+        None
       }
     }
     val groups = mutable.ArrayBuffer.empty[(ExpressionSet, ExpressionSet)]
@@ -118,9 +124,13 @@ case class FilterEstimation(
       pending = pending.tail
       var expanded = true
       while (expanded) {
+        val sourceRefs = AttributeSet(sources.toSeq.flatMap(_.references))
+        val inferredRefs = AttributeSet(inferred.toSeq.flatMap(_.references))
         val (connected, rest) = pending.partition { case (moreSources, moreInferred) =>
           moreSources.exists(sources.contains) || moreInferred.exists(inferred.contains) ||
-            moreSources.exists(inferred.contains) || moreInferred.exists(sources.contains)
+            moreSources.exists(inferred.contains) || moreInferred.exists(sources.contains) ||
+            moreSources.exists(_.references.intersect(sourceRefs).nonEmpty) ||
+            moreInferred.exists(_.references.intersect(inferredRefs).nonEmpty)
         }
         connected.foreach { case (moreSources, moreInferred) =>
           sources ++= moreSources
@@ -129,25 +139,38 @@ case class FilterEstimation(
         pending = rest
         expanded = connected.nonEmpty
       }
-      groups += ((sources.intersect(originals), inferred))
+      groups += (((sources ++ inferred).intersect(originals), inferred))
+    }
+
+    def strongestInferredCondition(inferred: ExpressionSet): Expression = {
+      // Derived columns may encode the same restriction, such as day and year for a timestamp.
+      // Combine ranges on the same inputs, then use the strongest estimate across input sets.
+      val byInputs = inferred.toSeq.groupBy(_.references)
+      inferred.iterator.map(_.references).toSeq.distinct
+        .map(byInputs(_).reduceLeft(And)).minBy { candidate =>
+          copy(condition = candidate).estimate.get.rowCount.get
+        }
     }
 
     val groupedOriginals = groups.foldLeft(ExpressionSet(Nil))(_ ++ _._1)
     val selected = groups.map { case (sources, inferred) =>
       val originalCondition = sources.toSeq.reduceLeftOption(And).getOrElse(TrueLiteral)
-      // Derived columns may encode the same restriction, such as day and year for a timestamp.
-      // Combine ranges on the same inputs, then use the strongest estimate across input sets.
-      val byInputs = inferred.toSeq.groupBy(_.references)
-      val inferredCondition = inferred.iterator.map(_.references).toSeq.distinct
-        .map(byInputs(_).reduceLeft(And)).minBy { candidate =>
-          copy(condition = candidate).estimate.get.rowCount.get
-        }
-      Seq(originalCondition, inferredCondition).minBy { candidate =>
+      Seq(originalCondition, strongestInferredCondition(inferred)).minBy { candidate =>
         copy(condition = candidate).estimate.get.rowCount.get
       }
     }
     val conditions = (originals -- groupedOriginals).toSeq ++ selected
-    copy(condition = conditions.reduceLeftOption(And).getOrElse(TrueLiteral)).estimate
+    val groupedEstimate =
+      copy(condition = conditions.reduceLeftOption(And).getOrElse(TrueLiteral)).estimate.get
+    if (unmatchedInferred.isEmpty) {
+      Some(groupedEstimate)
+    } else {
+      // An unrecognized original prevents comparison, but the scan still guarantees its inferred
+      // predicate. Use it as a bound without compounding it with potentially related filters.
+      val inferredEstimate = copy(condition =
+        strongestInferredCondition(ExpressionSet(unmatchedInferred))).estimate.get
+      Some(Seq(groupedEstimate, inferredEstimate).minBy(_.rowCount.get))
+    }
   }
 
   /**

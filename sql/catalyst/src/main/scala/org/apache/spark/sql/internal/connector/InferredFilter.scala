@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.internal.connector
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, Predicate, TaggingExpression}
+import org.apache.spark.sql.catalyst.expressions.{Expression, NoThrow, Predicate, TaggingExpression}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{INFERRED_FILTER, TreePattern}
 
 /**
@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{INFERRED_FILTER, TreePat
  * propagated instances may still be evaluated by Spark.
  */
 case class InferredFilter(child: Expression, originalFilters: Seq[Expression])
-  extends TaggingExpression with Predicate {
+  extends TaggingExpression with Predicate with NoThrow {
 
   override def foldable: Boolean = false
 

@@ -51,4 +51,12 @@ class RemoveInferredFiltersSuite extends SparkFunSuite {
     val plan = FilterExec(And(Literal.TrueLiteral, first), scan)
     assert(RemoveInferredFilters(plan) eq plan)
   }
+
+  test("leaves a marker-free condition above an inferred filter unchanged") {
+    val condition = And(Literal.TrueLiteral, first)
+    val plan = FilterExec(condition, FilterExec(inferred, scan))
+    val cleaned = RemoveInferredFilters(plan).asInstanceOf[FilterExec]
+    assert(cleaned.condition eq condition)
+    assert(cleaned.child eq scan)
+  }
 }

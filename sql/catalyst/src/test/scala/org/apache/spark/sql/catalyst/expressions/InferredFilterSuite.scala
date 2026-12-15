@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, ConstantF
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation}
 import org.apache.spark.sql.internal.connector.InferredFilter
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{IntegerType, StringType}
 
 class InferredFilterSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("inferred filters evaluate only their predicate") {
@@ -75,6 +75,15 @@ class InferredFilterSuite extends SparkFunSuite with ExpressionEvalHelper {
     val original = GreaterThan(value, Literal(1))
     assert(helper.isLikelySelective(InferredFilter(GreaterThan(value, Literal(0)), Seq(original))))
     assert(!helper.isLikelySelective(InferredFilter(IsNotNull(value), Seq(original))))
+  }
+
+  test("inferred filter totality depends only on its child") {
+    val value = AttributeReference("value", IntegerType)()
+    val text = AttributeReference("text", StringType)()
+    val safe = GreaterThan(value, Literal(0))
+    val unsafe = GreaterThan(Cast(text, IntegerType, evalMode = EvalMode.ANSI), Literal(0))
+    assert(ExprUtils.canEvaluateUnconditionally(InferredFilter(safe, Seq(unsafe))))
+    assert(!ExprUtils.canEvaluateUnconditionally(InferredFilter(unsafe, Seq(safe))))
   }
 
   test("normalization ignores provenance on pruned original columns") {
