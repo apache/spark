@@ -45,10 +45,9 @@ import org.apache.spark.unsafe.types.UTF8String
  * constructs, or moving the cast from the expression side to the literal side, which enables them
  * to be optimized away later and pushed down to data sources.
  *
- * Currently this only handles cases where:
+ * Currently this handles cases where:
  *   1). `fromType` (of `fromExp`) and `toType` are of numeric types (i.e., short, int, float,
- *     decimal, etc), boolean type or datetime type; or `fromType` is `DateType` and `toType`
- *     is `StringType`
+ *     decimal, etc), boolean type or datetime type
  *   2). `fromType` can be safely coerced to `toType` without precision loss (e.g., short to int,
  *     int to long, time(3) to time(6), but not long to int, nor int to boolean)
  *
@@ -105,6 +104,9 @@ import org.apache.spark.unsafe.types.UTF8String
  *   ...
  * )`
  * and using the same rule with `BinaryComparison` show as before to optimize each `EqualTo`.
+ *
+ * Additionally, for binary comparisons of `Cast(dateExp, StringType)` with a `StringType` literal
+ * (not `In`/`InSet`), see `unwrapStringToDate`.
  */
 object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper {
 
