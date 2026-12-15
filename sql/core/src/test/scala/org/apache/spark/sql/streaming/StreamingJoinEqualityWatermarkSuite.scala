@@ -87,10 +87,11 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
 
   // Later right rows are late-filtered on rb, so the left input is evicted by lb = rb, and the
   // right input by la = ra. Earlier versions evicted both by la = ra, and so evicted left
-  // (5, 50) at watermark 40, although a later right row (5, 50) still matches it.
+  // (5, 50) at watermark 40, although a later right row (5, 50) still matches it. The restart
+  // variant matters only for state format 4, whose first micro-batch after a restart reads its
+  // state differently, see SPARK-62038; state formats 2 and 3 read their state the same way.
   for {
-    version <- Seq(2, 3, 4)
-    restart <- Seq(false, true)
+    (version, restart) <- Seq((2, false), (3, false), (4, false), (4, true))
   } {
     test(s"equality eviction follows the opposite watermark, V$version restart=$restart") {
       withJoinConf(version) {
