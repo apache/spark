@@ -134,6 +134,11 @@ object FakeV2SessionCatalog extends TableCatalog with FunctionCatalog with Suppo
  * @param tableCache A mapping from (catalog, identifier, time travel spec, table-state options) to
  *                   concrete tables. This pins one table state while allowing references to keep
  *                   different read-specific options.
+ * @param v2ViewCache A mapping from the relation cache key of a v2 view with CHAR/VARCHAR columns,
+ *                    loaded for a batch read, to its `CachedV2View` entry holding the raw stored
+ *                    [[CatalogTable]] and the unexpanded view plan built for each typing mode, so
+ *                    that a later reference under other CHAR/VARCHAR settings is re-typed without
+ *                    loading the view from its catalog again.
  * @param changelogCache A mapping from (catalog, identifier, changelog context, state options) to
  *                       changelog metadata. References retain their own scan options.
  * @param referredTempViewNames All the temp view names referred by the current view we are
@@ -157,6 +162,7 @@ case class AnalysisContext(
     maxNestedViewDepth: Int = -1,
     relationCache: mutable.Map[RelationCacheKey, LogicalPlan] = mutable.Map.empty,
     tableCache: mutable.Map[TableCacheKey, Table] = mutable.Map.empty,
+    v2ViewCache: mutable.Map[RelationCacheKey, CachedV2View] = mutable.Map.empty,
     changelogCache: mutable.Map[ChangelogCacheKey, ChangelogTable] = mutable.Map.empty,
     referredTempViewNames: Seq[Seq[String]] = Seq.empty,
     // 1. If we are resolving a view, this field will be restored from the view metadata,
@@ -173,14 +179,17 @@ case class AnalysisContext(
     referredTempVariableNames: Seq[Seq[String]] = Seq.empty,
     // The temporary variables that the analyzed plan does not mention: those that an IDENTIFIER
     // clause reads, which `ResolveIdentifierClause` records only in fixed-point analysis, like
-    // `referredTempFunctionNames`, and those whose missing optional field (`v.missing?`) resolved
-    // to NULL, which `VariableResolution` records. A temporary view, temporary ALTER VIEW, or
-    // CACHE TABLE AS SELECT stores the names in its metadata so they resolve when the stored view
-    // text is analyzed again. A persisted CREATE/ALTER VIEW instead rejects them -- usually in
-    // `ResolveIdentifierClause` while resolving the body, and otherwise (e.g. an IDENTIFIER nested
-    // in a scalar subquery) by persisted-view validation: `verifyTemporaryObjectsNotExists`, which
-    // the v1 runnable commands call while executing and the v2 commands reach during analysis via
-    // `CheckViewReferences`. When `spark.sql.legacy.allowSessionVariableInPersistedView` is set,
+    // `referredTempFunctionNames`, those that a GAP FILL clause value reads, which `ResolveGapFill`
+    // records because the generator holds most clause values as literals, and those whose missing
+    // optional field (`v.missing?`) resolved to NULL, which `VariableResolution` records. A
+    // temporary view, temporary ALTER VIEW, or CACHE TABLE AS SELECT stores the names in its
+    // metadata so they resolve when the stored view text is analyzed again. A persisted
+    // CREATE/ALTER VIEW instead rejects them. `ResolveIdentifierClause` rejects most IDENTIFIER
+    // clause variables while resolving the body, and persisted-view validation rejects the others,
+    // such as a GAP FILL or `v.missing?` variable or an IDENTIFIER nested in a scalar subquery:
+    // `verifyTemporaryObjectsNotExists`, which the v1 runnable commands call while executing and
+    // the v2 commands reach during analysis via `CheckViewReferences`. When
+    // `spark.sql.legacy.allowSessionVariableInPersistedView` is set,
     // the persisted paths simply discard the set. SQL function creation consumes it the same way
     // (SPARK-59970): a persistent function rejects the names, or discards them under the legacy
     // flag, and a temporary function stores them as informational metadata in its
@@ -311,6 +320,7 @@ object AnalysisContext {
       maxNestedViewDepth = maxNestedViewDepth,
       relationCache = originContext.relationCache,
       tableCache = originContext.tableCache,
+      v2ViewCache = originContext.v2ViewCache,
       changelogCache = originContext.changelogCache,
       referredTempViewNames = viewDesc.viewReferredTempViewNames,
       referredTempFunctionNames = mutable.Set(viewDesc.viewReferredTempFunctionNames: _*),
@@ -2161,6 +2171,11 @@ class Analyzer(
 
       case d: DataFrameDropColumns if !d.resolved =>
         resolveDataFrameDropColumns(d)
+
+      // A GAP FILL clause column must name a column, not a session variable or a function.
+      case g: UnresolvedGapFill =>
+        GapFillResolution.resolveExpressions(
+          g, resolveExpressionByPlanChildren(_, g, includeLastResort = true))
 
       case q: LogicalPlan =>
         logTrace(s"Attempting to resolve ${q.simpleString(conf.maxToStringFields)}")
@@ -4262,7 +4277,9 @@ class Analyzer(
       case v2Write: V2WriteCommand
           if v2Write.table.resolved && v2Write.query.resolved && !v2Write.outputResolved &&
             v2Write.pendingSchemaChanges.isEmpty =>
-        validateStoreAssignmentPolicy()
+        if (!v2Write.isOutputSchemaCompatible) {
+          validateStoreAssignmentPolicy()
+        }
         WriteOutputResolution.resolveOutputRelation(v2Write, execute, conf)
     }
   }

@@ -227,6 +227,23 @@ class V1WriteCommandSuite extends SharedSparkSession with V1WriteCommandSuiteBas
     }
   }
 
+  test("SPARK-62801: v1 write with already sorted plan - NOT NULL string partition column") {
+    withSQLConf(
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> SQLConf.StoreAssignmentPolicy.ANSI.toString) {
+      withPlannedWrite { _ =>
+        withTable("t") {
+          sql("CREATE TABLE t(i INT, j INT, k STRING NOT NULL) USING PARQUET PARTITIONED BY (k)")
+          executeAndCheckOrderingAndCustomValidate(
+            hasLogicalSort = true, orderingMatched = Some(true)) {
+            sql("INSERT INTO t SELECT i, j, coalesce(k, '') AS k FROM t0 ORDER BY k")
+          } { optimizedPlan =>
+            assert(optimizedPlan.collect { case s: Sort => s }.length == 1)
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-41914: v1 write with AQE and in-partition sorted - non-string partition column") {
     withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
       withPlannedWrite { enabled =>
