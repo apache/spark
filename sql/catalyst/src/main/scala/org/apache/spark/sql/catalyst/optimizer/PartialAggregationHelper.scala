@@ -27,9 +27,8 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
-import org.apache.spark.sql.catalyst.plans.{LeftSemiOrAnti, QueryPlan}
+import org.apache.spark.sql.catalyst.plans.{LeftSingle, QueryPlan}
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.rules.{RuleId, UnknownRuleId}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DYNAMIC_PRUNING_SUBQUERY, PLAN_EXPRESSION}
 import org.apache.spark.sql.catalyst.trees.TreePatternBits
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
@@ -61,11 +60,14 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
   }
 
   /**
-   * Whether `plan` is already an [[Aggregate]]/[[PartialAggregate]] or its full output row is
-   * already globally unique (`plan.distinctKeys.nonEmpty`, since every entry in `distinctKeys`
-   * is by construction a subset of `plan.output` -- including the empty `ExpressionSet()` from
-   * a 0-key global aggregate). Used to skip wrapping an already-deduplicated plan in another
-   * full-row dedup [[PartialAggregate]] (see [[tryPartialDeduplicate]]).
+   * Whether `plan` is already deduplicated and should not be wrapped in another full-row dedup
+   * [[PartialAggregate]] (see [[tryPartialDeduplicate]]). Returns true for:
+   *  - an [[Aggregate]] or [[PartialAggregate]];
+   *  - a [[Project]] directly over a [[PartialAggregate]] (unique only within each partition, but
+   *    still not deduplicated again);
+   *  - a plan whose full output row is already globally unique (`plan.distinctKeys.nonEmpty`, since
+   *    every entry in `distinctKeys` is by construction a subset of `plan.output` -- including the
+   *    empty `ExpressionSet()` from a 0-key global aggregate).
    */
   def isAlreadyDeduplicated(plan: LogicalPlan): Boolean = plan match {
     case _: Aggregate | _: PartialAggregate | Project(_, _: PartialAggregate) => true
@@ -211,7 +213,9 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    * Requires:
    *  - hash aggregation is enabled (`conf.useHashAggregation`) so planning does not fall back to
    *    a local `SortAggregateExec` + `SortExec`;
-   *  - `plan` is not already an aggregate operator;
+   *  - `plan` is not already deduplicated as [[isAlreadyDeduplicated]] defines it: an aggregate
+   *    operator, a [[Project]] directly over a [[PartialAggregate]], or a plan whose distinct keys
+   *    make its full output row unique;
    *  - non-empty output (grouping by zero keys would compute one global aggregate row per
    *    partition, fabricating rows out of an empty input);
    *  - every output column is binary-stable (which also guarantees hash-aggregate grouping-key
@@ -278,31 +282,53 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       keys.map(QueryPlan.normalizeExpressions(_, child.output)))
   }
 
-  private def joinExchangeKeys(j: Join): (Option[ExchangeKey], Option[ExchangeKey]) = {
-    getBroadcastHashJoinBuildSide(j, conf) match {
-      case Some(buildSide) =>
-        // BroadcastHashJoin: only the build side gets a BroadcastExchange; the streamed (probe)
-        // side has no Exchange at all and cannot share one with another operator.
-        val (leftKeys, rightKeys) = j match {
-          case ExtractEquiJoinKeys(_, lk, rk, _, _, _, _, _) => (lk, rk)
-          case _ => (Nil, Nil)
+  private def joinExchangeKeys(j: Join): (Seq[ExchangeKey], Seq[ExchangeKey]) = j match {
+    case ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, _, _, _, _, hint) =>
+      // Test binary stability directly rather than via `hashJoinSupported`, which logs a warning
+      // on unsupported keys and runs on every fixed-point round of `computeBlockedPlans`.
+      val keysBinaryStable =
+        leftKeys.concat(rightKeys).forall(e => UnsafeRowUtils.isBinaryStable(e.dataType))
+      val bhjBuildSide =
+        if (keysBinaryStable) getBroadcastHashJoinBuildSide(j, conf) else None
+      val bhjCertain = keysBinaryStable &&
+        (hint.isEmpty || getBroadcastBuildSide(j, hintOnly = true, conf).isDefined)
+      if (bhjCertain && bhjBuildSide.isDefined) {
+        // Certain BroadcastHashJoin: only the build side gets a BroadcastExchange; the streamed
+        // (probe) side has no Exchange at all and cannot share one with another operator.
+        bhjBuildSide.get match {
+          case BuildLeft => (Seq(makeExchangeKey(isBroadcast = true, j.left, leftKeys)), Nil)
+          case BuildRight => (Nil, Seq(makeExchangeKey(isBroadcast = true, j.right, rightKeys)))
         }
-        buildSide match {
-          case BuildLeft => (Some(makeExchangeKey(isBroadcast = true, j.left, leftKeys)), None)
-          case BuildRight => (None, Some(makeExchangeKey(isBroadcast = true, j.right, rightKeys)))
+      } else {
+        val leftExchanges = ArrayBuffer(makeExchangeKey(isBroadcast = false, j.left, leftKeys))
+        val rightExchanges = ArrayBuffer(makeExchangeKey(isBroadcast = false, j.right, rightKeys))
+        bhjBuildSide.foreach {
+          case BuildLeft => leftExchanges += makeExchangeKey(isBroadcast = true, j.left, leftKeys)
+          case BuildRight =>
+            rightExchanges += makeExchangeKey(isBroadcast = true, j.right, rightKeys)
         }
-      case None =>
-        j match {
-          case ExtractEquiJoinKeys(_, lk, rk, _, _, _, _, _) =>
-            (Some(makeExchangeKey(isBroadcast = false, j.left, lk)),
-              Some(makeExchangeKey(isBroadcast = false, j.right, rk)))
-          case Join(_, right, LeftSemiOrAnti(_), _, _) =>
-            // Non-equi LeftSemi/LeftAnti is planned as BroadcastNestedLoopJoin building right.
-            (None, Some(makeExchangeKey(isBroadcast = true, right, Nil)))
-          case _ =>
-            (None, None)
+        // When SortMergeJoin cannot take the join (`LeftSingle` or non-orderable keys),
+        // `JoinSelection` can fall through to BroadcastNestedLoopJoin.
+        if (joinType == LeftSingle || !RowOrdering.isOrderable(leftKeys)) {
+          val bnljBuildSide =
+            getBroadcastNestedLoopJoinBuildSide(hint, joinType)
+              .getOrElse(getSmallerSide(j.left, j.right))
+          bnljBuildSide match {
+            case BuildLeft => leftExchanges += makeExchangeKey(isBroadcast = true, j.left, Nil)
+            case BuildRight => rightExchanges += makeExchangeKey(isBroadcast = true, j.right, Nil)
+          }
         }
-    }
+        (leftExchanges.toSeq, rightExchanges.toSeq)
+      }
+    case ExtractSingleColumnNullAwareAntiJoin(_, rightKeys)
+        if canPlanAsBroadcastHashJoin(j, conf) =>
+      (Nil, Seq(makeExchangeKey(isBroadcast = true, j.right, rightKeys)))
+    case _ =>
+      getNonEquiJoinBuildSide(j, conf) match {
+        case Some(BuildLeft) => (Seq(makeExchangeKey(isBroadcast = true, j.left, Nil)), Nil)
+        case Some(BuildRight) => (Nil, Seq(makeExchangeKey(isBroadcast = true, j.right, Nil)))
+        case None => (Nil, Nil)
+      }
   }
 
   // Whether `a` is planned without a pre-shuffle partial phase, placing a ShuffleExchange
@@ -363,8 +389,14 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    *
    * Every consumer across `root` (and its non-DPP subqueries) that places an `Exchange` directly
    * over a subtree is keyed by its exact [[ExchangeKey]] `(isBroadcast, child, normKeys)`:
-   *  - BroadcastHashJoin: build side only (the streamed side has no `Exchange`).
-   *  - Shuffle join: both sides with their join keys.
+   *  - Certain BroadcastHashJoin (binary-stable keys with no hint or a broadcast hint, or a
+   *    broadcastable single-column null-aware anti join): build side only (the streamed side has
+   *    no `Exchange`).
+   *  - Other equi-joins (shuffle joins, hinted/non-binary-stable equi-joins, and `LeftSingle` or
+   *    non-orderable fallbacks): shuffles of both sides on their join keys, plus any broadcast or
+   *    nested-loop build side `JoinSelection` may choose.
+   *  - Non-equi joins: broadcast of the `getNonEquiJoinBuildSide` side (empty when planned as a
+   *    Cartesian product).
    *  - `Window` (with non-empty `partitionSpec`) and grouped `Aggregate`s planned without a
    *    partial phase (all-`PythonUDAF` or `bypassPartialAggregation`): their child with `None`.
    *
@@ -387,8 +419,8 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
     var converged = false
     while (!converged) {
       val consumers = mutable.HashMap.empty[ExchangeKey, mutable.Set[Option[LogicalPlan]]]
-      def record(keyOpt: Option[ExchangeKey], sig: Option[LogicalPlan]): Unit = {
-        keyOpt.foreach { k =>
+      def record(keys: Seq[ExchangeKey], sig: Option[LogicalPlan]): Unit = {
+        keys.foreach { k =>
           consumers.getOrElseUpdate(k, mutable.Set.empty) += sig
         }
       }
@@ -396,20 +428,22 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
         forEachNonDppSubquery(p)(walk)
         proposeJoinSides(p, blocked) match {
           case Some((j, newLeftOpt, newRightOpt)) =>
-            val (leftKey, rightKey) = joinExchangeKeys(j)
-            record(leftKey, newLeftOpt.map(_.canonicalized))
-            record(rightKey, newRightOpt.map(_.canonicalized))
-            // Walk subqueries hosted on an intermediate Project or the Join itself.
-            if (p.children.headOption.exists(_ ne j)) {
-              forEachNonDppSubquery(p.children.head)(walk)
-            }
+            val (leftKeys, rightKeys) = joinExchangeKeys(j)
+            record(leftKeys, newLeftOpt.map(_.canonicalized))
+            record(rightKeys, newRightOpt.map(_.canonicalized))
+            // Walk subqueries hosted on an intermediate Project or the Join itself (only when
+            // matched via an enclosing node `p ne j`; when `p eq j`, `p`'s own subqueries were
+            // already walked above and `j.left`'s will be walked by `walk(j.left)` below).
             if (p ne j) {
+              if (p.children.headOption.exists(_ ne j)) {
+                forEachNonDppSubquery(p.children.head)(walk)
+              }
               forEachNonDppSubquery(j)(walk)
             }
             p match {
               case a: Aggregate if hasDirectShuffleExchange(a) =>
                 record(
-                  Some(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions)), None)
+                  Seq(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions)), None)
               case _ =>
             }
             walk(j.left)
@@ -417,14 +451,14 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
           case None =>
             p match {
               case j: Join =>
-                val (leftKey, rightKey) = joinExchangeKeys(j)
-                record(leftKey, None)
-                record(rightKey, None)
+                val (leftKeys, rightKeys) = joinExchangeKeys(j)
+                record(leftKeys, None)
+                record(rightKeys, None)
               case w: Window if w.partitionSpec.nonEmpty =>
-                record(Some(makeExchangeKey(isBroadcast = false, w.child, w.partitionSpec)), None)
+                record(Seq(makeExchangeKey(isBroadcast = false, w.child, w.partitionSpec)), None)
               case a: Aggregate if hasDirectShuffleExchange(a) =>
                 record(
-                  Some(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions)), None)
+                  Seq(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions)), None)
               case _ =>
             }
             p.children.foreach(walk)
@@ -519,22 +553,17 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
 
   /**
    * Like [[org.apache.spark.sql.catalyst.plans.QueryPlan.transformUpWithSubqueriesAndPruning]],
-   * which this deliberately does NOT alias or wrap, because it differs in a way a caller must not
-   * get by accident: (1) it never descends into a [[DynamicPruningSubquery]]'s build plan, which
-   * must stay exactly what `PartitionPruning` captured (see [[dppProtectedBroadcastSides]]) --
-   * using the standard method here would silently reintroduce the broadcast-reuse bug that guards
-   * against; (2) it runs `postProcess` separately on each plan scope (the top-level `plan` and
-   * each subquery) that `f` actually rewrote, defaulting to a no-op since not every caller
-   * introduces cleanup-worthy `Project`s (e.g. [[DeduplicateRightSideOfLeftSemiAntiJoin]] never
-   * does).
+   * which this deliberately does NOT alias or wrap, because it never descends into a
+   * [[DynamicPruningSubquery]]'s build plan, which must stay exactly what `PartitionPruning`
+   * captured (see [[dppProtectedBroadcastSides]]) -- using the standard method here would silently
+   * reintroduce the broadcast-reuse bug that this method guards against by never descending into
+   * those build plans. Does not accept a `RuleId`, because both rules read plan-wide state computed
+   * per invocation and run in a `Once` batch (see `TreeNode.transformUpWithPruning`).
    */
   def transformUpSkippingDppBuildPlans(
       plan: LogicalPlan,
-      cond: TreePatternBits => Boolean,
-      ruleId: RuleId = UnknownRuleId,
-      postProcess: LogicalPlan => LogicalPlan = identity)(
+      cond: TreePatternBits => Boolean)(
       f: PartialFunction[LogicalPlan, LogicalPlan]): LogicalPlan = {
-    var changed = false
     val g: PartialFunction[LogicalPlan, LogicalPlan] =
       new PartialFunction[LogicalPlan, LogicalPlan] {
         override def isDefinedAt(x: LogicalPlan): Boolean = true
@@ -543,18 +572,12 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
               t.containsPattern(PLAN_EXPRESSION) && cond(t)) {
             case dpp: DynamicPruningSubquery => dpp
             case e: PlanExpression[LogicalPlan @unchecked] =>
-              val newSubPlan =
-                transformUpSkippingDppBuildPlans(e.plan, cond, ruleId, postProcess)(f)
+              val newSubPlan = transformUpSkippingDppBuildPlans(e.plan, cond)(f)
               if (newSubPlan ne e.plan) e.withNewPlan(newSubPlan) else e
           }
-          val result = f.applyOrElse(withRewrittenSubqueries, identity[LogicalPlan])
-          if (result ne withRewrittenSubqueries) {
-            changed = true
-          }
-          result
+          f.applyOrElse(withRewrittenSubqueries, identity[LogicalPlan])
         }
       }
-    val rewritten = plan.transformUpWithPruning(cond, ruleId)(g)
-    if (changed) postProcess(rewritten) else rewritten
+    plan.transformUpWithPruning(cond)(g)
   }
 }

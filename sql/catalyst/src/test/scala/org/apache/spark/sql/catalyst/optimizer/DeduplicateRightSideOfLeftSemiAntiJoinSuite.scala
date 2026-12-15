@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeReference, EqualTo, If, Literal, Rand, Size}
+import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeReference, EqualTo, If, Literal, Rand, ScalarSubquery, Size}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -254,6 +254,29 @@ class DeduplicateRightSideOfLeftSemiAntiJoinSuite extends StatsEstimationTestBas
           Some($"a" === $"x" && EqualTo($"b", If(udtAttr.isNull, Literal(0), Literal(1)))))
         .analyze
       assert(!Optimize.execute(udtPlan).exists(_.isInstanceOf[PartialAggregate]))
+    }
+  }
+
+  test("Defer rewriting plans rooted at Subquery and rewrite semi/anti inside subqueries") {
+    withSQLConf(defaultConfs: _*) {
+      val semiJoin = testRelation1
+        .join(testRelation2.select($"x"), LeftSemi, Some($"a" === $"x")).analyze
+
+      // Plans rooted at `Subquery` (as `OptimizeSubqueries`'s early per-subquery pass presents
+      // them) must be returned unchanged so `MergeSubplans` compares unrewritten subqueries.
+      val wrapped = Subquery(semiJoin, correlated = false)
+      assert(DeduplicateRightSideOfLeftSemiAntiJoin(wrapped) === wrapped)
+
+      // The exact same semi-join outside a `Subquery` root is deduplicated.
+      val direct = DeduplicateRightSideOfLeftSemiAntiJoin(semiJoin)
+      assert(direct.exists(_.isInstanceOf[PartialAggregate]))
+
+      // A plan whose only LeftSemi join sits inside a ScalarSubquery still passes the early
+      // `LEFT_SEMI_OR_ANTI_JOIN` pattern guard and gets deduplicated inside the subquery.
+      val subAgg = semiJoin.groupBy()(count(1).as("c")).analyze
+      val outer = Filter(ScalarSubquery(subAgg) > 0L, LocalRelation($"k".int))
+      val optOuter = DeduplicateRightSideOfLeftSemiAntiJoin(outer)
+      assert(optOuter.subqueriesAll.exists(_.exists(_.isInstanceOf[PartialAggregate])))
     }
   }
 }

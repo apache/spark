@@ -4159,7 +4159,9 @@ object SQLConf {
         "CBO reduction-ratio threshold). A pushed partial aggregation whose estimated reduction " +
         "does not materialize still hashes every row of its side and sends its buffer rows into " +
         "the join; enabling 'spark.sql.execution.aggregate.adaptivePartialAggregation.enabled', " +
-        "off by default, lets it pass rows through once it observes that it is not reducing them.")
+        "off by default, lets it pass rows through once it observes that it is not reducing " +
+        "them, though passed-through rows still keep their aggregation buffer columns into the " +
+        "join and are merged by the aggregate above the join.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf
@@ -5685,10 +5687,12 @@ object SQLConf {
       .doc("When true, hash aggregation adaptively bypasses the pre-shuffle partial aggregation " +
         "at runtime when it observes that the partial aggregation is not reducing the number of " +
         "rows enough to be worthwhile. Once bypassed, the remaining input rows are passed " +
-        "through as single-row partial aggregation buffers for the final aggregation to merge, " +
-        "which avoids the cost of maintaining and spilling a large aggregation map with little " +
-        "reduction benefit. Disabled by default. This applies only to hash aggregation with " +
-        "grouping keys.")
+        "through as single-row partial aggregation buffers for the final aggregation (or, for a " +
+        "partial aggregation pushed below a join via " +
+        "'spark.sql.optimizer.partialAggregationOptimization.benefitRatio', the aggregate above " +
+        "the join) to merge, which avoids the cost of maintaining and spilling a large " +
+        "aggregation map with little reduction benefit. Disabled by default. This applies only " +
+        "to hash aggregation with grouping keys.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

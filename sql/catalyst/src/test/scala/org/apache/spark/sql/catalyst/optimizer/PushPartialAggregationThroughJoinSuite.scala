@@ -762,10 +762,12 @@ class PushPartialAggregationThroughJoinSuite
       val unionQ = sumBranch.union(maxBranch).analyze
       assert(partialAggs(Optimize.execute(unionQ)).isEmpty)
 
-      // The exact same branch repeated verbatim is safe: build without `.analyze` so
-      // `DeduplicateRelations` does not renew `StatsTestPlan` ExprIds (which would orphan
-      // `attributeStats` and break canonical equality between the two copies). Both branches keep
-      // their CBO stats and BOTH are pushed identically (4 PartialAggregates total).
+      // The exact same branch repeated verbatim is safe: build without `.analyze`, because
+      // `DeduplicateRelations` would renew the second copy's `StatsTestPlan` ExprIds while its
+      // `attributeStats` stay keyed by the old ones, leaving that copy without column statistics
+      // so it would propose no push, conflict with the pushed copy over their shared exchanges,
+      // and leave both unpushed. Built this way, both branches keep their CBO stats and BOTH are
+      // pushed identically (4 PartialAggregates total).
       val sumBranch1 = fact.join(dim, Inner, Some(fk === dk)).groupBy(dg)(dg, sum(fv).as("s"))
       val identicalQ = Union(Seq(sumBranch1, sumBranch1))
       val optIdentical = Optimize.execute(identicalQ)
@@ -853,6 +855,15 @@ class PushPartialAggregationThroughJoinSuite
       assert(pas.exists(_.exists(_.expressions.exists(_.exists(_.isInstanceOf[Cast])))),
         s"expected CAST(a AS LONG) evaluated below the PartialAggregate: $opt")
       assertValidOptimized(q, opt)
+
+      // Pairing case for the side-projection no-throw guard (`sideProjectList.forall(...)`):
+      // `testRelation1`'s `a` has ratio 0.01 <= 0.5, so without that guard `GROUP BY a + 1`
+      // (which can overflow under ANSI mode) would push `testRelation1` and evaluate `a + 1` on
+      // rows the join discards.
+      val unsafeGroupExpr = Add($"a", Literal(1), NumericEvalContext(EvalMode.ANSI))
+      val qUnsafeGroup = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
+        .groupBy(unsafeGroupExpr)(unsafeGroupExpr.as("a1"), sum($"c").as("s")).analyze
+      assert(partialAggs(Optimize.execute(qUnsafeGroup)).isEmpty)
     }
 
     withPushConf(ratio = 1.0) {
@@ -955,7 +966,10 @@ class PushPartialAggregationThroughJoinSuite
     val (rk, rv, qk, sk, lk) = (attr("rk"), attr("rv"), attr("qk"), attr("sk"), attr("lk"))
     val rRel = statsPlan(rowCount, 16, rk -> Some(colStat(10)), rv -> None)
     val qRel = statsPlan(rowCount, 16, qk -> Some(colStat(10)))
-    val sRel = statsPlan(rowCount, 16, sk -> Some(colStat(10)))
+    val sRel = StatsTestPlan(
+      Seq(sk), rowCount = 1000000,
+      attributeStats = AttributeMap(Seq(sk -> colStat(10))),
+      size = Some(20L * 1024 * 1024))
     val lRel = statsPlan(rowCount, 16, lk -> Some(colStat(1000)))
     withPushConf(ratio = 0.5, broadcastThreshold = 10L * 1024 * 1024) {
       val scalarInner = ScalarSubquery(
@@ -967,9 +981,13 @@ class PushPartialAggregationThroughJoinSuite
       val optSub = Optimize.execute(qSub)
       assert(optSub.subqueriesAll.forall(p => partialAggs(p).isEmpty))
 
-      // LeftSemi join inside a subquery on a DPP-protected broadcast build side.
-      val semiSub = ScalarSubquery(
-        lRel.join(sRel, LeftSemi, Some(lk === sk)).groupBy()(count(1).as("c")))
+      // LeftSemi join inside a subquery on a DPP-protected broadcast build side. `sRel` is
+      // larger than the 10 MB broadcast threshold (while `filteredSemiBuild` stays broadcastable)
+      // so `DeduplicateRightSideOfLeftSemiAntiJoin` would otherwise deduplicate `sRel` if DPP
+      // protection did not block it.
+      val plainSemi = lRel.join(sRel, LeftSemi, Some(lk === sk))
+      assert(partialAggs(Optimize.execute(plainSemi)).size === 1)
+      val semiSub = ScalarSubquery(plainSemi.groupBy()(count(1).as("c")))
       val filteredSemiBuild = dppDim.where(dg === semiSub)
       val dppSemi = DynamicPruningSubquery(
         fk, filteredSemiBuild, Seq(dk), Seq(0), onlyInBroadcast = true)()
@@ -1180,6 +1198,250 @@ class PushPartialAggregationThroughJoinSuite
       val optDistinct = Optimize.execute(qAllDistinct)
       assert(partialAggs(optDistinct).size === 2)
       assertValidOptimized(qAllDistinct, optDistinct)
+    }
+  }
+
+  test("Exchange census covers hinted equi-joins, non-equi BNLJ, and subquery walks") {
+    val (fk, dk, dg) = (attr("fk"), attr("dk"), attr("dg"))
+    val (fk2, dk2, dg2) = (attr("fk"), attr("dk"), attr("dg"))
+    val (fk3, dk3, dg3) = (attr("fk"), attr("dk"), attr("dg"))
+    // Use LongType for `fv` so `bigF` and `d` have distinct schemas and do not canonicalize to
+    // the same `LocalRelation` (which would turn `bigF JOIN d` into a self-join).
+    val fv = AttributeReference("fv", LongType)()
+    val fv2 = AttributeReference("fv", LongType)()
+    val fv3 = AttributeReference("fv", LongType)()
+    val bigF1 = LocalRelation(fk, fv)
+    val bigF2 = LocalRelation(fk2, fv2)
+    val bigF3 = LocalRelation(fk3, fv3)
+    val d1 = LocalRelation(dk, dg)
+    val d2 = LocalRelation(dk2, dg2)
+    val d3 = LocalRelation(dk3, dg3)
+
+    // 1. Sort-merge-hinted inner equi-join whose right side is small enough to broadcast still
+    //    shuffles `f` on `fk`, so a Window over `f` partitioned by `fk` blocks pushing `f`.
+    val smallDim = StatsTestPlan(
+      Seq(dk, dg), rowCount = 100,
+      attributeStats = AttributeMap(Seq(dk -> colStat(10), dg -> colStat(2))),
+      size = Some(1600))
+    val largeFact = StatsTestPlan(
+      Seq(fk, fv), rowCount = 1000000,
+      attributeStats = AttributeMap(Seq(fk -> colStat(10), fv -> colStat(1000))),
+      size = Some(20L * 1024 * 1024))
+    val winFrame = SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
+    val winSpec = WindowSpecDefinition(Seq(fk), Nil, winFrame)
+    val ws = Alias(WindowExpression(sum(fv), winSpec), "ws")()
+    val winBranch = Window(Seq(ws), Seq(fk), Nil, largeFact)
+      .select(fk.as("k"), ws.toAttribute.as("v"))
+    val mergeHint = JoinHint(None, Some(HintInfo(Some(SHUFFLE_MERGE))))
+    val hintedJoinBranch = Aggregate(
+      Seq(dg), Seq(dg.as("k"), sum(fv).as("v")),
+      Join(largeFact, smallDim, Inner, Some(fk === dk), mergeHint))
+    withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024) {
+      // Control: without the Window sharing `largeFact`'s shuffle, the hinted join pushes it.
+      assert(PushPartialAggregationThroughJoin(hintedJoinBranch)
+        .collectFirst { case j: Join => j }.get.left.isInstanceOf[PartialAggregate])
+      val optHinted = PushPartialAggregationThroughJoin(Union(Seq(hintedJoinBranch, winBranch)))
+      val j = optHinted.collectFirst { case join: Join => join }.get
+      assert(!j.left.isInstanceOf[PartialAggregate],
+        s"expected MERGE-hinted join's shuffled left side to stay unpushed: $optHinted")
+
+      // Non-binary-stable join keys (e.g. non-binary collation) cannot use BroadcastHashJoin even
+      // when the right side fits `autoBroadcastJoinThreshold`; JoinSelection falls through to
+      // SortMergeJoin, so a Window partitioning the left side on the same key must block pushing.
+      val fkCol = AttributeReference("fk_col", StringType("UTF8_LCASE"))()
+      val dkCol = AttributeReference("dk_col", StringType("UTF8_LCASE"))()
+      val largeColFact = StatsTestPlan(
+        Seq(fkCol, fv), rowCount = 1000000,
+        attributeStats = AttributeMap(Seq(fkCol -> colStat(10), fv -> colStat(1000))),
+        size = Some(20L * 1024 * 1024))
+      val smallColDim = StatsTestPlan(
+        Seq(dkCol, dg), rowCount = 100,
+        attributeStats = AttributeMap(Seq(dkCol -> colStat(10), dg -> colStat(2))),
+        size = Some(1600))
+      val colJoinBranch = Aggregate(
+        Seq(dg), Seq(dg.as("k"), sum(fv).as("v")),
+        Join(largeColFact, smallColDim, Inner, Some(fkCol === dkCol), JoinHint.NONE))
+      val wsCol = Alias(
+        WindowExpression(sum(fv), WindowSpecDefinition(Seq(fkCol), Nil, winFrame)), "ws")()
+      val winColBranch = Window(Seq(wsCol), Seq(fkCol), Nil, largeColFact)
+        .select(Literal(1).as("k"), wsCol.toAttribute.as("v"))
+      assert(PushPartialAggregationThroughJoin(colJoinBranch)
+        .collectFirst { case join: Join => join }.get.left.isInstanceOf[PartialAggregate])
+      val optCol = PushPartialAggregationThroughJoin(Union(Seq(colJoinBranch, winColBranch)))
+      assert(!optCol.collectFirst { case join: Join => join }.get.left
+        .isInstanceOf[PartialAggregate],
+        s"expected non-binary-stable key SMJ left side to stay unpushed: $optCol")
+    }
+
+    // 2. Non-equi inner join whose smaller input BNLJ broadcasts: when another non-equi inner
+    //    join broadcasts the same smaller input without deduplicating it, both leave it unwrapped.
+    val smallNonEqui = StatsTestPlan(
+      Seq(dk, dg), rowCount = 100,
+      attributeStats = AttributeMap(Seq(dk -> colStat(10), dg -> colStat(2))),
+      size = Some(1600))
+    val distNonEqui = Aggregate(
+      Seq(fk, dk), Seq(fk, dk),
+      Join(largeFact, smallNonEqui, Inner, Some(fk < dk), JoinHint.NONE))
+    val plainNonEqui = Project(
+      Seq(fk, dk),
+      Join(largeFact, smallNonEqui, Inner, Some(fk < dk), JoinHint.NONE))
+    withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024) {
+      // Control: alone, `distNonEqui` deduplicates `smallNonEqui`.
+      assert(PushPartialAggregationThroughJoin(distNonEqui)
+        .collectFirst { case j: Join => j }.get.right.isInstanceOf[PartialAggregate])
+      val optBnlj = PushPartialAggregationThroughJoin(Union(Seq(distNonEqui, plainNonEqui)))
+      val joins = optBnlj.collect { case j: Join => j }
+      assert(joins.size === 2 && joins.forall(!_.right.isInstanceOf[PartialAggregate]),
+        s"expected shared BNLJ broadcast side to stay undeduplicated: $optBnlj")
+    }
+
+    // 3. All three subquery walks in `computeBlockedPlans`: a join input shared between the main
+    //    query and a non-DPP scalar subquery aggregated differently stays unpushed in both scopes
+    //    whether the subquery is hosted on (a) a Filter above the Aggregate, (b) an intermediate
+    //    Project between the Aggregate and Join, or (c) the Join condition itself.
+    withPushConf(ratio = 1.0) {
+      val subMax = Aggregate(Nil, Seq(Alias(max(fv2), "m")()),
+        bigF2.join(d2, Inner, Some(fk2 === dk2)))
+      val subSum = Aggregate(Nil, Seq(Alias(sum(fv3), "s")()),
+        bigF3.join(d3, Inner, Some(fk3 === dk3)))
+      // Control: each subquery pushes both sides on its own.
+      assert(partialAggs(PushPartialAggregationThroughJoin(subMax)).size === 2)
+      assert(partialAggs(PushPartialAggregationThroughJoin(subSum)).size === 2)
+
+      // (a) Subquery on an ordinary Filter above the main Aggregate.
+      val mainSum = Aggregate(Seq(dg), Seq(dg, Alias(sum(fv), "s")()),
+        bigF1.join(d1, Inner, Some(fk === dk)))
+      val qFilterSub = Filter(ScalarSubquery(subMax) > 0L, mainSum)
+      val optFilterSub = PushPartialAggregationThroughJoin(qFilterSub)
+      assert(partialAggs(optFilterSub).isEmpty &&
+        optFilterSub.subqueriesAll.forall(p => partialAggs(p).isEmpty),
+        s"expected conflict with Filter-hosted subquery to block both scopes: $optFilterSub")
+
+      // (b) Subquery in an intermediate Project between the matched Aggregate and Join.
+      val sqAlias = Alias(ScalarSubquery(subSum), "sq")()
+      val mainProjDist = Aggregate(Seq(fk, dk, sqAlias.toAttribute),
+        Seq(fk, dk, sqAlias.toAttribute),
+        Project(Seq(fk, dk, sqAlias), bigF1.join(d1, Inner, Some(fk === dk))))
+      val optProjSub = PushPartialAggregationThroughJoin(mainProjDist)
+      assert(partialAggs(optProjSub).isEmpty &&
+        optProjSub.subqueriesAll.forall(p => partialAggs(p).isEmpty),
+        s"expected conflict with Project-hosted subquery to block both scopes: $optProjSub")
+
+      // (c) Subquery in the matched Join's condition under a group-only Aggregate.
+      val mainJoinCondDist = Aggregate(Seq(fk, dk), Seq(fk, dk),
+        Join(bigF1, d1, Inner, Some(fk === dk && fv === ScalarSubquery(subSum)), JoinHint.NONE))
+      val optJoinCondSub = PushPartialAggregationThroughJoin(mainJoinCondDist)
+      assert(partialAggs(optJoinCondSub).isEmpty &&
+        optJoinCondSub.subqueriesAll.forall(p => partialAggs(p).isEmpty),
+        s"expected conflict with Join-condition subquery to block both scopes: $optJoinCondSub")
+    }
+
+    // 4. Census walks a LeftSemi join's left-input subqueries once per round, not twice.
+    withPushConf(ratio = 1.0) {
+      val subLeaf = LocalRelation(attr("sk"))
+      val subPlan = Aggregate(Nil, Seq(Alias(count(1), "c")()), subLeaf)
+      val semiPlan = Filter(ScalarSubquery(subPlan) > 0L, bigF1)
+        .join(d1, LeftSemi, Some(fk === dk))
+      var subVisits = 0
+      object CensusHelper extends PartialAggregationHelper {
+        def runCensus(): Set[LogicalPlan] =
+          computeBlockedPlans(semiPlan, Set.empty) { (p, _) =>
+            if (p eq subPlan) {
+              subVisits += 1
+            }
+            p match {
+              case j @ Join(_, right, LeftSemi, _, _) =>
+                Some((j, None, tryPartialDeduplicate(right)))
+              case _ => None
+            }
+          }
+      }
+      CensusHelper.runCensus()
+      assert(subVisits === 1,
+        s"expected left-input subquery of LeftSemi join to be visited once, got $subVisits")
+    }
+  }
+
+  test("Unpushed non-nullable COUNT column does not reshape DPP or shared side") {
+    val fk = attr("fk")
+    val dk = attr("dk")
+    val dg = attr("dg")
+    val da = AttributeReference("da", IntegerType, nullable = false)()
+    val db = AttributeReference("db", IntegerType, nullable = true)()
+    val bigFact = statsPlan(1000000, 16, fk -> Some(colStat(10)))
+    val dppDim = StatsTestPlan(
+      Seq(dk, dg, da, db), rowCount = 400000,
+      attributeStats = AttributeMap(Seq(dk -> colStat(1000), dg -> colStat(10))),
+      size = Some(6400000))
+
+    // 1. DPP-protected unpushed right side with non-nullable `da` referenced only by COUNT(da, db).
+    withPushConf(ratio = 1.0, broadcastThreshold = 10L * 1024 * 1024) {
+      val dpp = DynamicPruningSubquery(fk, dppDim, Seq(dk), Seq(0), onlyInBroadcast = true)()
+      val qDppCount = Aggregate(
+        Seq(dg), Seq(dg, Alias(Count(Seq(da, db)).toAggregateExpression(), "cnt")()),
+        bigFact.where(dpp).join(dppDim, Inner, Some(fk === dk)))
+      val opt = PushPartialAggregationThroughJoin(qDppCount)
+      val j = opt.collectFirst { case join: Join => join }.get
+      assert(j.left.isInstanceOf[PartialAggregate], s"expected probe side pushed: $opt")
+      assert(j.right.sameResult(dppDim), s"DPP build side was reshaped: ${j.right}")
+      assert(j.right.output === dppDim.output, s"DPP build side output pruned: ${j.right.output}")
+      assertValidOptimized(qDppCount, opt)
+    }
+
+    // 2. Shared unpushed right side under COUNT(da) stays canonically equal to its exchange twin.
+    withPushConf(ratio = 1.0) {
+      val (fk2, dk2, dg2) = (attr("fk"), attr("dk"), attr("dg"))
+      val da2 = AttributeReference("da", IntegerType, nullable = false)()
+      val db2 = AttributeReference("db", IntegerType, nullable = true)()
+      val f1 = LocalRelation(fk)
+      val r1 = LocalRelation(dk, dg, da, db)
+      val r2 = LocalRelation(dk2, dg2, da2, db2)
+      val winFrame = SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
+      val ws = Alias(WindowExpression(count(da2), WindowSpecDefinition(Seq(dk2), Nil, winFrame)),
+        "ws")()
+      val winBranch = Window(Seq(ws), Seq(dk2), Nil, r2)
+        .select(dg2.as("g"), ws.toAttribute.as("c"))
+      val joinBranch = Aggregate(
+        Seq(dg), Seq(dg.as("g"), Alias(Count(Seq(da)).toAggregateExpression(), "c")()),
+        f1.join(r1, Inner, Some(fk === dk)))
+      val opt = PushPartialAggregationThroughJoin(Union(Seq(joinBranch, winBranch)))
+      val j = opt.collectFirst { case join: Join => join }.get
+      val w = opt.collectFirst { case win: Window => win }.get
+      assert(j.left.isInstanceOf[PartialAggregate], s"expected left side pushed: $opt")
+      assert(j.right.canonicalized === w.child.canonicalized,
+        s"unpushed shared right side diverged from Window child:\n${j.right}\nvs\n${w.child}")
+    }
+  }
+
+  test("No RuleId pruning across shared Aggregate instances and pattern-pruned subquery push") {
+    val (fk, dk, dg) = (attr("fk"), attr("dk"), attr("dg"))
+    val fv = AttributeReference("fv", LongType)()
+    val f = LocalRelation(fk, fv)
+    val d = LocalRelation(dk, dg)
+
+    withPushConf(ratio = 1.0) {
+      val agg = Aggregate(Seq(dg), Seq(dg, Alias(sum(fv), "s")()),
+        f.join(d, Inner, Some(fk === dk)))
+      val conflicting = Aggregate(Seq(dg), Seq(dg, Alias(max(fv), "m")()),
+        f.join(d, Inner, Some(fk === dk)))
+
+      // First invocation leaves `agg` unchanged only because `conflicting` blocks its sides.
+      val first = PushPartialAggregationThroughJoin(Union(Seq(agg, conflicting)))
+      assert(partialAggs(first).isEmpty)
+
+      // Re-applying to the exact same `agg` instance without `conflicting` must still push it
+      // (would be wrongly skipped if `transformUpWithPruning` marked `agg` with a `RuleId`).
+      val second = PushPartialAggregationThroughJoin(agg)
+      assert(partialAggs(second).size === 2)
+
+      // Compatibility of the early `containsAllPatterns(AGGREGATE, JOIN)` guard: a query whose
+      // only Aggregate-over-Join sits inside a ScalarSubquery still gets pushed there.
+      val subAgg = Aggregate(Nil, Seq(Alias(sum(fv), "s")()),
+        f.join(d, Inner, Some(fk === dk)))
+      val outerOnlyFilter = Filter(ScalarSubquery(subAgg) > 0L, LocalRelation(attr("x")))
+      val optSub = PushPartialAggregationThroughJoin(outerOnlyFilter)
+      assert(optSub.subqueriesAll.exists(p => partialAggs(p).size === 2),
+        s"expected ScalarSubquery Aggregate-over-Join to be pushed: $optSub")
     }
   }
 }

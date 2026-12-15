@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN, PLAN_EXPRESSION}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, Decimal, DecimalType, DoubleType, IntegralType, LongType, NumericType}
 
 /**
@@ -284,6 +285,30 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     (newJoinKeys, complexJoinKeys.toSeq)
   }
 
+  // Locally collapses a newly-created `Project(upper, child)` with an immediate `Project` child
+  // (and strips a no-op identity `Project`) without recursing into deeper descendants or touching
+  // unpushed join inputs.
+  private def collapseTopProject(
+      upper: Seq[NamedExpression],
+      child: LogicalPlan): LogicalPlan = {
+    val collapsed = child match {
+      case p: Project =>
+        val lowerNeeded = AttributeSet(upper)
+        val prunedLower = p.projectList.filter(e => lowerNeeded.contains(e.toAttribute))
+        if (CollapseProject.canCollapseExpressions(
+            upper, prunedLower, conf.getConf(SQLConf.COLLAPSE_PROJECT_ALWAYS_INLINE))) {
+          Project(CollapseProject.buildCleanedProjectList(upper, prunedLower), p.child)
+        } else {
+          val lowerPlan =
+            if (prunedLower == p.child.output) p.child else Project(prunedLower, p.child)
+          Project(upper, lowerPlan)
+        }
+      case _ =>
+        Project(upper, child)
+    }
+    if (collapsed.projectList == collapsed.child.output) collapsed.child else collapsed
+  }
+
   private def buildPartialSide(
       sidePlan: LogicalPlan,
       sideProjectList: Seq[NamedExpression],
@@ -297,7 +322,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     val partialChild = if (prunedList == sidePlan.output) {
       sidePlan
     } else {
-      Project(prunedList, sidePlan)
+      collapseTopProject(prunedList, sidePlan)
     }
     PartialAggregate(partialGroupingExps, partialAggExprs, allBufferAttrs, partialChild)
   }
@@ -555,10 +580,25 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           rewrittenByKey.getOrElseUpdate(ae.canonicalized, rewriteAggExpr(ae))
       }.asInstanceOf[NamedExpression]
     }
-    val mergeChild = if (extraPostAliases.isEmpty) {
+    val aggRefs = AttributeSet(agg.groupingExpressions ++ newAggExprs)
+    val rawMergeChild = if (extraPostAliases.isEmpty) {
       baseMergeChild
     } else {
       Project(baseMergeChild.output ++ extraPostAliases.toSeq, baseMergeChild)
+    }
+    // Prune and collapse only the Project(s) directly above `newJoin`, never running whole-plan
+    // `ColumnPruning` into `newJoin`'s children: rewriting a `COUNT` over an unpushed side can
+    // drop references to non-nullable arguments, and pruning that side would change its canonical
+    // form relative to a frozen DPP build plan or a `ReuseExchange` twin.
+    val mergeChild = rawMergeChild match {
+      case Project(pList, child) =>
+        collapseTopProject(pList.filter(e => aggRefs.contains(e.toAttribute)), child)
+      case other =>
+        if (other.outputSet.subsetOf(aggRefs)) {
+          other
+        } else {
+          Project(other.output.filter(aggRefs.contains), other)
+        }
     }
 
     agg.copy(aggregateExpressions = newAggExprs, child = mergeChild)
@@ -664,7 +704,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!conf.partialAggregationOptimizationEnabled || plan.isInstanceOf[Subquery]) {
+    if (!conf.partialAggregationOptimizationEnabled ||
+        plan.isInstanceOf[Subquery] ||
+        !plan.containsAllPatterns(AGGREGATE, JOIN)) {
       // `OptimizeSubqueries` eagerly runs the full optimizer (including this rule) on each
       // subquery, wrapped in a `Subquery` node, well before `MergeSubplans` sees the main plan.
       // Pushing partial aggregation into a subquery at that point, independently of any sibling
@@ -705,8 +747,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       case _ => None
     }
 
-    transformUpSkippingDppBuildPlans(plan, _.containsAllPatterns(AGGREGATE, JOIN), ruleId,
-        postProcess = p => CollapseProject(ColumnPruning(p))) {
+    transformUpSkippingDppBuildPlans(plan, _.containsAllPatterns(AGGREGATE, JOIN)) {
       // Skip a join that already has a PartialAggregate child (from an earlier application of
       // this rule) to guarantee Once-batch idempotence; per-side uniqueness / existing Aggregate
       // children are checked independently per side in `benefitRatioForSide` /

@@ -210,8 +210,9 @@ object AggUtils {
   /**
    * Plans a map-side-only [[org.apache.spark.sql.catalyst.plans.logical.PartialAggregate]] with
    * no required child distribution. Runs in native `Partial` mode (or group-only when
-   * `aggregateExpressions` is empty), automatically inheriting `HashAggregateExec`'s adaptive
-   * partial aggregation pass-through and two-level fast hash map.
+   * `aggregateExpressions` is empty), inheriting `HashAggregateExec`'s two-level fast hash map
+   * and, when `spark.sql.execution.aggregate.adaptivePartialAggregation.enabled` is true, its
+   * adaptive partial aggregation pass-through.
    *
    * Note for downstream columnar/native execution plugins: unlike a paired Partial+Final
    * aggregation, this standalone `Partial` operator feeds a `Join` and a post-join `MergeBuffer`,

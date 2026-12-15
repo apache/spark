@@ -166,7 +166,10 @@ case class HashAggregateExec(
    * single-row partial buffers (see [[SQLConf.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED]]). It only
    * applies to a pre-shuffle partial aggregation with grouping keys:
    *   - `Partial` and `PartialMerge` modes only: the downstream `Final` aggregation merges the
-   *     passed-through single-row buffers. `Final`/`Complete` produce the result themselves and
+   *     passed-through single-row buffers (or, for a standalone `Partial` aggregation pushed below
+   *     a join by `AggUtils.planPartialAggregate` with no paired `Final` phase, a join consumes
+   *     the passed-through buffers and the aggregate above the join merges them through
+   *     `MergeBuffer`). `Final`/`Complete` produce the result themselves and
    *     have no such downstream. A `PartialMerge` member is the non-distinct aggregate of the
    *     DISTINCT intermediate phase (`AggUtils.planAggregateWithOneDistinct`): its input row is
    *     already a partial buffer, so the pass-through applies the merge to an empty buffer, which

@@ -40,7 +40,9 @@ object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
     !j.isStreaming && condition.forall(_.deterministic) && !canPlanAsBroadcastHashJoin(j, conf)
 
   def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!conf.partialAggregationOptimizationEnabled || plan.isInstanceOf[Subquery]) {
+    if (!conf.partialAggregationOptimizationEnabled ||
+        plan.isInstanceOf[Subquery] ||
+        !plan.containsPattern(LEFT_SEMI_OR_ANTI_JOIN)) {
       // See the matching check in `PushPartialAggregationThroughJoin.apply`: defer to the
       // explicit subquery traversal below instead of running during `OptimizeSubqueries`'s early,
       // per-subquery pass.
@@ -56,7 +58,7 @@ object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
       case _ => None
     }
 
-    transformUpSkippingDppBuildPlans(plan, _.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId) {
+    transformUpSkippingDppBuildPlans(plan, _.containsPattern(LEFT_SEMI_OR_ANTI_JOIN)) {
       case j @ Join(_, right, LeftSemiOrAnti(_), condition, _)
           if isEligibleForDedup(j, condition) && !blockedSides.contains(right.canonicalized) =>
         tryPartialDeduplicate(right).map { r =>

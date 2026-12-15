@@ -263,6 +263,10 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           assert(eLong.getCondition === eBase.getCondition)
           assert(eLong.getSqlState === eBase.getSqlState)
           assert(eLong.getMessageParameters === eBase.getMessageParameters)
+          // DeferredIntegralSum preserves the original SUM's origin into the deferred overflow
+          // expression (baseline's lazy Sum update Add currently carries no QueryContext).
+          assert(eLong.getQueryContext.length === 1)
+          assert(eLong.getQueryContext.head.fragment() === "SUM(v)")
 
           val dfDec = sql(ovfDecQ)
           assert(countPartialAggregates(dfDec.queryExecution.optimizedPlan) === 2)
@@ -506,7 +510,8 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       val query =
         """
           |SELECT f.id, a.ca_state,
-          |       SUM(f.net_paid), AVG(f.net_paid), SUM(f.big_dec), SUM(f.fine_dec),
+          |       SUM(f.net_paid), AVG(f.net_paid), SUM(f.big_dec), AVG(f.big_dec),
+          |       SUM(f.fine_dec),
           |       SUM(f.qty), TRY_SUM(f.qty), AVG(f.qty), COUNT(f.qty), COUNT(*),
           |       MIN(f.qty), MAX(f.qty), FIRST(f.qty, true), LAST(f.qty, true)
           |FROM q24_fact f
@@ -577,12 +582,12 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
       sql("ANALYZE TABLE nn_fact COMPUTE STATISTICS FOR ALL COLUMNS")
       sql("ANALYZE TABLE nn_addr COMPUTE STATISTICS FOR ALL COLUMNS")
 
-      // `wide_dec` (DECIMAL(20, 2)) stays a Decimal Sum (not rewritten to BIGINT by
-      // `DecimalAggregates` like DECIMAL(7, 2)), exercising the non-nullable Decimal single-row
-      // buffer branch in `singleRowBufferExprs`.
+      // `wide_dec` (DECIMAL(20, 2)) stays a Decimal Sum/Average (not rewritten to BIGINT/DOUBLE
+      // by `DecimalAggregates` like DECIMAL(7, 2)), exercising the non-nullable Decimal
+      // single-row buffer branches in `singleRowBufferExprs`.
       val query =
         """
-          |SELECT f.id, SUM(f.net_paid), AVG(f.net_paid), SUM(f.wide_dec),
+          |SELECT f.id, SUM(f.net_paid), AVG(f.net_paid), SUM(f.wide_dec), AVG(f.wide_dec),
           |       SUM(f.qty), COUNT(f.qty), SUM(f.amt)
           |FROM nn_fact f JOIN nn_addr a ON f.zip = a.ca_zip
           |GROUP BY f.id
@@ -596,12 +601,13 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         checkAnswer(df, base)
       }
 
-      // The small values above never approach a 64-bit boundary, so a high word that failed to
-      // sign-extend a negative NOT NULL BIGINT would not actually change the (still-correct)
-      // result. Use magnitudes where it would: `+6e18` and `-6e18`, each scaled by the same
-      // multiplicity `m` (10, from `nn_addr`'s '10001' rows) and merged back together in the same
-      // group, only cancel cleanly to 0L -- without a false intermediate overflow -- if the
-      // negative row's high word is sign-extended to -1, not left as 0, before the merge. A plain
+      // Under ANSI mode, the query above already fails if a negative NOT NULL BIGINT's high word
+      // is left 0 instead of sign-extended to -1, because group 2's -3 is then read as 2^64 - 3,
+      // which scaled by m = 10 does not fit in a BIGINT, so the query raises ARITHMETIC_OVERFLOW
+      // instead of returning -30; but its correctly scaled values stay within the BIGINT range.
+      // This case adds `+6e18` and `-6e18`, each scaled by the same multiplicity `m` (10, from
+      // `nn_addr`'s '10001' rows) to values outside that range and merged back together in the
+      // same group, which must cancel to 0L without a false intermediate overflow; a plain
       // (non-deferred) baseline SUM overflows on this pattern's running total, so the expected
       // value is asserted directly instead of against `runBaseline`.
       //
@@ -1143,6 +1149,20 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         """.stripMargin
       val subInBuildBase = runBaseline(subInBuildQ)
 
+      // Unpushed DPP-protected build side under COUNT(non_nullable, nullable) where the
+      // non-nullable column (`nn_id`) is referenced nowhere else must NOT be pruned by
+      // post-rewrite cleanup, or DPP broadcast reuse would be dropped.
+      val dppCountQ =
+        """
+          |SELECT d.region, SUM(fact.v), COUNT(d.nn_id, d.region_id)
+          |FROM dpp_fact fact
+          |JOIN (SELECT store_id, region, COALESCE(region_id, 0) AS nn_id, region_id
+          |      FROM dpp_dim WHERE region = 'r0') d
+          |  ON fact.store_id = d.store_id
+          |GROUP BY d.region
+        """.stripMargin
+      val dppCountBase = runBaseline(dppCountQ)
+
       Seq(true, false).foreach { aqe =>
         withPushConf(broadcastThreshold = 10L * 1024 * 1024,
             extra = Seq(
@@ -1167,6 +1187,14 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
               s" ${dfSubBuild.queryExecution.optimizedPlan}")
           assertReusedDppBroadcast(dfSubBuild, aqe)
           checkAnswer(dfSubBuild, subInBuildBase)
+
+          val dfDppCount = sql(dppCountQ)
+          val countJoin =
+            dfDppCount.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+          assert(countJoin.left.isInstanceOf[PartialAggregate])
+          assert(!countJoin.right.isInstanceOf[PartialAggregate])
+          assertReusedDppBroadcast(dfDppCount, aqe)
+          checkAnswer(dfDppCount, dppCountBase)
         }
       }
 
@@ -1300,6 +1328,158 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         val dfDist = sql(distinctQ)
         assert(countPartialAggregates(dfDist.queryExecution.optimizedPlan) === 2)
         checkAnswer(dfDist, distinctBase)
+      }
+    }
+  }
+
+  test("ANSI side-projection no-throw guard, unpushed COUNT overflow, subquery semi & NOT IN") {
+    // 1. ANSI GROUP BY of a throwing cast on the pushed side must not fail on unmatched rows,
+    //    while a non-throwing TRY_CAST over the exact same column `(d.k, d.s)` still pushes
+    //    (proving `grp_dim`'s CBO ratio clears the 0.5 threshold and the no-throw guard is what
+    //    blocked the throwing cast).
+    withTable("grp_fact", "grp_dim") {
+      sql("CREATE TABLE grp_fact(k INT, v INT) USING parquet")
+      sql("CREATE TABLE grp_dim(k INT, s STRING) USING parquet")
+      sql("INSERT INTO grp_fact VALUES (1, 10), (1, 20), (2, 30)")
+      sql(
+        """
+          |INSERT INTO grp_dim VALUES
+          |  (1, '100'), (1, '100'), (1, '100'), (1, '100'), (1, '100'), (1, '100'),
+          |  (2, '200'), (2, '200'), (2, '200'), (2, '200'), (2, '200'), (2, '200'),
+          |  (999, 'not_a_number'), (999, 'not_a_number')
+        """.stripMargin)
+      sql("ANALYZE TABLE grp_fact COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE grp_dim COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      val unsafeGroupQ =
+        """
+          |SELECT CAST(d.s AS INT), SUM(f.v)
+          |FROM grp_fact f JOIN grp_dim d ON f.k = d.k
+          |GROUP BY CAST(d.s AS INT)
+        """.stripMargin
+      val safeGroupQ =
+        """
+          |SELECT TRY_CAST(d.s AS INT), SUM(f.v)
+          |FROM grp_fact f JOIN grp_dim d ON f.k = d.k
+          |GROUP BY TRY_CAST(d.s AS INT)
+        """.stripMargin
+      val unsafeBase = runBaseline(unsafeGroupQ)
+      val safeBase = runBaseline(safeGroupQ)
+      withPushConf(ratio = 0.5) {
+        val dfUnsafe = sql(unsafeGroupQ)
+        val unsafeJoin =
+          dfUnsafe.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+        assert(!unsafeJoin.right.isInstanceOf[PartialAggregate])
+        checkAnswer(dfUnsafe, unsafeBase)
+
+        val dfSafe = sql(safeGroupQ)
+        val safeJoin = dfSafe.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+        assert(safeJoin.right.isInstanceOf[PartialAggregate])
+        checkAnswer(dfSafe, safeBase)
+      }
+    }
+
+    // 2. Unpushed side COUNT with nullable, non-nullable, mixed, and overflowing non-nullable
+    //    ANSI addition: baseline Count skips non-nullable arguments without evaluating them, so
+    //    the rewritten query must match baseline with no error.
+    withTempView("cnt_unpushed", "cnt_pushed") {
+      sql(
+        s"""
+           |SELECT 1 AS k, 10 AS g, 1 AS nn, CAST(NULL AS INT) AS nb,
+           |       ${Long.MaxValue}L AS x, 1L AS y
+           |UNION ALL SELECT 2, 10, 2, 20, 5L, 6L
+           |UNION ALL SELECT 3, 20, 3, 30, ${Long.MaxValue}L, 1L
+           |UNION ALL SELECT 4, 20, 4, CAST(NULL AS INT), 7L, 8L
+         """.stripMargin).repartition(2).createOrReplaceTempView("cnt_unpushed")
+      val pushedRows = (Seq.fill(6)(1) ++ Seq.fill(6)(2) ++ Seq.fill(6)(3) ++ Seq.fill(6)(4))
+        .map(k => s"SELECT $k AS k").mkString(" UNION ALL ")
+      sql(pushedRows).repartition(2).createOrReplaceTempView("cnt_pushed")
+      spark.catalog.cacheTable("cnt_unpushed")
+      spark.catalog.cacheTable("cnt_pushed")
+      sql("ANALYZE TABLE cnt_unpushed COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE cnt_pushed COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      val cntQ =
+        """
+          |SELECT u.g, COUNT(u.nn), COUNT(u.nb), COUNT(u.nn, u.nb), COUNT(u.nb, u.x + u.y)
+          |FROM cnt_unpushed u JOIN cnt_pushed p ON u.k = p.k
+          |GROUP BY u.g
+        """.stripMargin
+      val cntBase = runBaseline(cntQ)
+      withPushConf(ratio = 0.5) {
+        val dfCnt = sql(cntQ)
+        val j = dfCnt.queryExecution.optimizedPlan.collectFirst { case join: Join => join }.get
+        assert(!j.left.isInstanceOf[PartialAggregate])
+        assert(j.right.isInstanceOf[PartialAggregate])
+        checkAnswer(dfCnt, cntBase)
+      }
+    }
+
+    // 3. LeftSemi join inside a scalar subquery is deduplicated by the main plan's pass under
+    //    the full optimizer, and NOT IN null-aware anti-joins (single-column and multi-column)
+    //    preserve exact NULL and empty-subquery semantics when deduplicated.
+    withTable("ni_l", "ni_r_null", "ni_r_empty", "ni_r_nonnull") {
+      sql("CREATE TABLE ni_l(k1 INT, k2 INT, v INT) USING parquet")
+      sql("CREATE TABLE ni_r_null(k1 INT, k2 INT) USING parquet")
+      sql("CREATE TABLE ni_r_empty(k1 INT, k2 INT) USING parquet")
+      sql("CREATE TABLE ni_r_nonnull(k1 INT, k2 INT) USING parquet")
+      sql("INSERT INTO ni_l VALUES " +
+        "(1, 10, 100), (2, 20, 200), (3, 30, 300), (4, 99, 500), (null, 40, 400)")
+      sql(
+        """
+          |INSERT INTO ni_r_null VALUES
+          |  (1, 10), (1, 10), (1, 10), (1, 10),
+          |  (2, 20), (2, 20), (2, 20), (2, 20),
+          |  (null, 30), (null, 30)
+        """.stripMargin)
+      sql(
+        """
+          |INSERT INTO ni_r_nonnull VALUES
+          |  (1, 10), (1, 10), (1, 10), (1, 10),
+          |  (2, 20), (2, 20), (2, 20), (2, 20)
+        """.stripMargin)
+      Seq("ni_l", "ni_r_null", "ni_r_empty", "ni_r_nonnull").foreach { t =>
+        sql(s"ANALYZE TABLE $t COMPUTE STATISTICS FOR ALL COLUMNS")
+      }
+
+      // Semi-join inside a scalar subquery.
+      val semiSubQ =
+        "SELECT (SELECT COUNT(*) FROM ni_l l LEFT SEMI JOIN ni_r_nonnull r ON l.k1 = r.k1)"
+      val semiSubBase = runBaseline(semiSubQ)
+      withPushConf(ratio = 0.5) {
+        val dfSemiSub = sql(semiSubQ)
+        assert(dfSemiSub.queryExecution.optimizedPlan.subqueriesAll
+          .exists(p => countPartialAggregates(p) === 1),
+          s"expected LeftSemi inside scalar subquery to be deduplicated:" +
+            s" ${dfSemiSub.queryExecution.optimizedPlan}")
+        checkAnswer(dfSemiSub, semiSubBase)
+      }
+
+      // Single-column NOT IN (with null-aware broadcast disabled so NAAJ is not a BHJ) and
+      // multi-column NOT IN across all three right-side shapes: duplicates+NULL, empty,
+      // and duplicates-without-NULL.
+      val naaExtra = Seq(
+        SQLConf.NULL_AWARE_ANTI_JOIN_BROADCAST_THRESHOLD.key -> "0")
+      Seq("ni_r_null", "ni_r_empty", "ni_r_nonnull").foreach { rightTbl =>
+        val singleNotInQ =
+          s"SELECT k1, v FROM ni_l WHERE k1 NOT IN (SELECT k1 FROM $rightTbl)"
+        val multiNotInQ =
+          s"SELECT k1, k2, v FROM ni_l WHERE (k1, k2) NOT IN (SELECT k1, k2 FROM $rightTbl)"
+        val singleBase = runBaseline(singleNotInQ, extra = naaExtra)
+        val multiBase = runBaseline(multiNotInQ, extra = naaExtra)
+        withPushConf(ratio = 1.0, extra = naaExtra) {
+          val dfSingle = sql(singleNotInQ)
+          assert(countPartialAggregates(dfSingle.queryExecution.optimizedPlan) === 1,
+            s"expected single-col NOT IN right side ($rightTbl) to be deduplicated:" +
+              s" ${dfSingle.queryExecution.optimizedPlan}")
+          checkAnswer(dfSingle, singleBase)
+
+          val dfMulti = sql(multiNotInQ)
+          assert(countPartialAggregates(dfMulti.queryExecution.optimizedPlan) === 1,
+            s"expected multi-col NOT IN right side ($rightTbl) to be deduplicated:" +
+              s" ${dfMulti.queryExecution.optimizedPlan}")
+          checkAnswer(dfMulti, multiBase)
+        }
       }
     }
   }
