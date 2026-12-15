@@ -596,6 +596,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
   private val SIMPLIFY_RULES_AFTER_FOLDING: Seq[Rule[LogicalPlan]] = Seq(
     ReorderAssociativeOperator,
     LikeSimplification,
+    RLikeSimplification,
     BooleanSimplification,
     SimplifyConditionals,
     PushFoldableIntoBranches,
@@ -1780,6 +1781,118 @@ object LikeSimplification extends Rule[LogicalPlan] with PredicateHelper {
   }
 }
 
+/**
+ * Simplifies RLIKE with a constant pattern that is a single literal or a top-level alternation of
+ * literals to Contains or a balanced Or of Contains.
+ *
+ * The rewrite is made only for a deterministic plain (not CHAR/VARCHAR) string input with a
+ * UTF8_BINARY collation without space trimming, where substring matching is byte-exact. The
+ * replacement reads the input once per term, so a nondeterministic input is not rewritten, and an
+ * alternation of two or more distinct terms is rewritten only over an input that is cheap to read
+ * more than once: one that CollapseProject.isCheap accepts, such as a column or a nested field of
+ * one, or a lambda variable. Patterns with regex metacharacters, a term containing U+FFFD (RLIKE
+ * decodes malformed UTF-8 while Contains searches the raw bytes), other collations,
+ * `Literal(null)` patterns, and patterns over the term count or length limits stay RLIKE. The
+ * limits are configured by SQLConf.RLIKE_SIMPLIFICATION_MAX_TERMS (0 disables the rewrite and is
+ * the default) and SQLConf.RLIKE_SIMPLIFICATION_MAX_PATTERN_LENGTH. When
+ * SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION is below 2, the rewrite is skipped, so a query
+ * pinned to an earlier version, such as a streaming query restarted from a checkpoint written
+ * before the rewrite, keeps RLIKE and what was planned for it. The resulting Contains filters can
+ * be pushed down to data sources that translate Contains.
+ */
+object RLikeSimplification extends Rule[LogicalPlan] with PredicateHelper {
+  // Accepted patterns are a single non-empty literal or a top-level alternation of non-empty
+  // literals, with no Java regex metacharacter anywhere. `|` is a separator only, so `a|b`
+  // yields `Seq("a", "b")`; an empty term, an escape, a group, a quantifier, an anchor, a
+  // character class or a dot yields None. A term containing U+FFFD is also rejected: RLIKE
+  // decodes malformed UTF-8 bytes to U+FFFD before matching, while Contains searches the raw
+  // bytes, so the two can differ for such a pattern.
+  private val rlikeRegexMetacharacters: Set[Char] = "\\^$.|?*+()[]{}".toSet
+
+  private def containsExpr(input: Expression, term: String): Expression =
+    Contains(input, Literal.create(term, input.dataType))
+
+  private[sql] def rlikeLiteralTerms(
+      pattern: String, maxTerms: Int, maxPatternLength: Int): Option[Seq[String]] = {
+    if (pattern.isEmpty || pattern.length > maxPatternLength) {
+      return None
+    }
+    val terms = ArrayBuffer.empty[String]
+    val term = new StringBuilder
+    var i = 0
+    while (i < pattern.length) {
+      val c = pattern.charAt(i)
+      if (c == '|') {
+        if (term.isEmpty) {
+          return None
+        }
+        terms += term.toString
+        term.clear()
+        if (terms.length > maxTerms) {
+          return None
+        }
+      } else if (c == 0xFFFD.toChar || rlikeRegexMetacharacters.contains(c)) {
+        return None
+      } else {
+        term.append(c)
+      }
+      i += 1
+    }
+    if (term.isEmpty) {
+      return None
+    }
+    terms += term.toString
+    if (terms.length > maxTerms) {
+      return None
+    }
+    Some(terms.distinct.toSeq)
+  }
+
+  private def isCheapToDuplicate(input: Expression): Boolean =
+    CollapseProject.isCheap(input) || input.isInstanceOf[NamedLambdaVariable]
+
+  private def simplifyRLike(
+      rlike: RLike,
+      input: Expression,
+      pattern: String,
+      maxTerms: Int,
+      maxPatternLength: Int): Expression = {
+    rlikeLiteralTerms(pattern, maxTerms, maxPatternLength) match {
+      case Some(Seq(term)) => containsExpr(input, term)
+      case Some(terms) if isCheapToDuplicate(input) =>
+        buildBalancedPredicate(terms.map(containsExpr(input, _)), Or)
+      case _ => rlike
+    }
+  }
+
+  def apply(plan: LogicalPlan): LogicalPlan = {
+    val maxTerms = conf.getConf(SQLConf.RLIKE_SIMPLIFICATION_MAX_TERMS)
+    // Versions 0 and 1 of the regex cost estimate predate the rewrite, so a query pinned to
+    // them, such as a streaming query restarted from its checkpoint, keeps RLIKE, and with it
+    // the expensive classification of version 0 and, at both versions, the not-null filters
+    // that RLIKE implies and its place after a non-deterministic or throwable conjunct.
+    // maxTerms == 0 disables the rewrite.
+    if (conf.getConf(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION) < 2 || maxTerms == 0) {
+      plan
+    } else {
+      val maxPatternLength =
+        conf.getConf(SQLConf.RLIKE_SIMPLIFICATION_MAX_PATTERN_LENGTH)
+      // The limits can change between invocations on the same plan, so this transform is not
+      // memoized with this rule's id.
+      plan.transformAllExpressionsWithPruning(
+        _.containsPattern(RLIKE), UnknownRuleId) {
+        case r @ RLike(input, Literal(pattern, _: StringType))
+            if pattern != null && input.deterministic =>
+          input.dataType match {
+            case st: StringType
+                if st.supportsBinaryEquality && StringHelper.isPlainString(st) =>
+              simplifyRLike(r, input, pattern.toString, maxTerms, maxPatternLength)
+            case _ => r
+          }
+      }
+    }
+  }
+}
 
 /**
  * Replaces [[Expression Expressions]] that can be statically evaluated with

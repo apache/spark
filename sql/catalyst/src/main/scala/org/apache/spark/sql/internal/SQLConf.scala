@@ -697,14 +697,47 @@ object SQLConf {
     .internal()
     .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .doc(s"How ${AVOID_DOUBLE_FILTER_EVAL.key} decides whether a LIKE or RLIKE expression is " +
-      "expensive. 0: every LIKE and RLIKE expression is expensive, as in 4.2.0 for a subject " +
-      "that is not a literal. 1: only one whose pattern is likely to be expensive to match. A " +
-      "streaming query keeps the version recorded in its checkpoint, and one restarted from a " +
-      "checkpoint without it uses 0.")
+      "expensive. The version also decides whether RLikeSimplification may rewrite RLIKE. " +
+      "0: every LIKE and RLIKE expression is expensive, as in 4.2.0 for a subject that is not " +
+      "a literal. 1: only one whose pattern is likely to be expensive to match. 2: as 1, and " +
+      "RLikeSimplification may rewrite an RLIKE whose pattern is a literal or an alternation " +
+      "of literals to Contains or an Or of Contains, which it never does at 0 or 1. A " +
+      "streaming query keeps the version recorded in its checkpoint, and one restarted from " +
+      "a checkpoint without it uses 0.")
     .version("4.2.2")
     .intConf
     .checkValue(_ >= 0, "The version of the regex pattern cost estimate must be nonnegative.")
-    .createWithDefault(1)
+    .createWithDefault(2)
+
+  val RLIKE_SIMPLIFICATION_MAX_TERMS =
+    buildConf("spark.sql.optimizer.rlikeSimplification.maxTerms")
+    .internal()
+    .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+    .doc("The maximum number of literal terms in an RLIKE pattern that RLikeSimplification " +
+      "rewrites to Contains or a balanced Or of Contains. Patterns with more terms stay RLIKE. " +
+      "0 disables the rewrite and is the default. The rewrite also needs " +
+      s"'${REGEX_PATTERN_COST_ESTIMATE_VERSION.key}' to be at least 2, so a streaming query " +
+      "restarted from a checkpoint that recorded an earlier version, or none, keeps RLIKE. " +
+      "Enabling the rewrite is a performance trade-off: short string values can benefit, while " +
+      "KB-scale values can be slower for a single literal or an alternation whose later term " +
+      "matches early; benchmark the workload before enabling it.")
+    .version("4.5.0")
+    .intConf
+    .checkValue(_ >= 0, "The maximum number of RLike terms must be nonnegative.")
+    .createWithDefault(0)
+
+  val RLIKE_SIMPLIFICATION_MAX_PATTERN_LENGTH =
+    buildConf("spark.sql.optimizer.rlikeSimplification.maxPatternLength")
+    .internal()
+    .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+    .doc("The maximum length of an RLIKE pattern that RLikeSimplification rewrites to " +
+      "Contains or a balanced Or of Contains. Longer patterns stay RLIKE. Must be positive. " +
+      s"Used only when '${RLIKE_SIMPLIFICATION_MAX_TERMS.key}' is positive and " +
+      s"'${REGEX_PATTERN_COST_ESTIMATE_VERSION.key}' is at least 2.")
+    .version("4.5.0")
+    .intConf
+    .checkValue(_ > 0, "The maximum RLike pattern length must be positive.")
+    .createWithDefault(128)
 
   val AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF =
     buildConf("spark.sql.optimizer.avoidDoubleFilterEvalForPythonUDF")

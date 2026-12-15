@@ -11565,7 +11565,7 @@ class KeyGroupedPartitioningSuite
         // above the Filter is what drops it.
         val df = sql(
           """SELECT /*+ MERGE(u, t2) */ u.id, t2.data
-            |FROM (SELECT id FROM testcat.ns.t1 WHERE dept RLIKE 'x|y') u
+            |FROM (SELECT id FROM testcat.ns.t1 WHERE dept RLIKE '^(x|y)$') u
             |JOIN testcat.ns.t2 ON u.id = t2.id
             |""".stripMargin)
         val plan = df.queryExecution.executedPlan
