@@ -1841,12 +1841,17 @@ class AnalysisSuite extends AnalysisTest with Matchers {
       }.get
     }
 
-    // `v` is the DOUBLE alias, and nothing is cast for the INT column `v`.
-    def assertComparesAlias(query: String): Unit = {
+    // The condition compares the alias of type `aliasType`, and nothing but string literals is cast
+    // for the INT column the name also refers to.
+    def assertComparesAlias(
+        query: String,
+        aliasName: String = "v",
+        aliasType: DataType = DoubleType): Unit = {
       val condition = havingCondition(query)
-      assert(condition.references.exists(a => a.name == "v" && a.dataType == DoubleType),
+      assert(condition.references.exists(a => a.name == aliasName && a.dataType == aliasType),
         condition)
       assert(!condition.exists {
+        case Cast(Literal(_, _: StringType), _, _, _) => false
         case c: Cast =>
           c.dataType.isInstanceOf[IntegralType] || c.dataType.isInstanceOf[DecimalType]
         case _ => false
@@ -1858,6 +1863,13 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k, v > 0 HAVING v >= 2.5")
     assertComparesAlias(
       s"SELECT k, avg(v) AS v $input GROUP BY k HAVING ifnull(v >= 2.5, false)")
+    assertComparesAlias(
+      """
+        |SELECT k, map(1, avg(v)) AS m
+        |FROM VALUES (1, 2, map(1, 0)), (1, 3, map(1, 0)), (2, 4, map(1, 0)) AS t(k, v, m)
+        |GROUP BY k HAVING m.`1` >= 2.5""".stripMargin,
+      aliasName = "m",
+      aliasType = MapType(IntegerType, DoubleType))
 
     havingCondition(
       """

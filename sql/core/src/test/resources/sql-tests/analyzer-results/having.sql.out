@@ -790,6 +790,17 @@ Filter cast(ifnull((v#x >= cast(2.5 as double)), false) as boolean)
 
 
 -- !query
+SELECT k, map(1, avg(v)) AS m
+FROM VALUES (1, 2, map(1, 0)), (1, 3, map(1, 0)), (2, 4, map(1, 0)) AS t(k, v, m)
+GROUP BY k HAVING m.`1` >= 2.5
+-- !query analysis
+Filter (m#x[cast(1 as int)] >= cast(2.5 as double))
++- Aggregate [k#x], [k#x, map(1, avg(v#x)) AS m#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x, m#x]
+
+
+-- !query
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k HAVING max(v) >= 3 AND v >= 2.5
 -- !query analysis

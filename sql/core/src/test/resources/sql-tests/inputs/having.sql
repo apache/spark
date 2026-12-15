@@ -136,6 +136,9 @@ SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k HAVING abs(v + '0') >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k HAVING ifnull(v >= 2.5, false);
+SELECT k, map(1, avg(v)) AS m
+FROM VALUES (1, 2, map(1, 0)), (1, 3, map(1, 0)), (2, 4, map(1, 0)) AS t(k, v, m)
+GROUP BY k HAVING m.`1` >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k HAVING max(v) >= 3 AND v >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)

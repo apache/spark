@@ -425,12 +425,12 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     case _ => e
   }
 
-  // Sets `TempResolvedColumn.hostBeforeTypeCoercion` of the new columns in `host`. It is kept on
-  // the columns, as rules replace the nodes above them.
+  // Sets `TempResolvedColumn.beforeTypeCoercion` of the new columns in `host`. It is kept on the
+  // columns, as rules replace the nodes above them.
   private def rememberBeforeTypeCoercion(host: Expression): Unit = {
     host.foreach {
-      case t: TempResolvedColumn if t.hostBeforeTypeCoercion.isEmpty =>
-        t.hostBeforeTypeCoercion = Some(host)
+      case t: TempResolvedColumn if t.beforeTypeCoercion.isEmpty =>
+        t.beforeTypeCoercion = Some(TempResolvedColumnBeforeTypeCoercion(host, t))
       case _ =>
     }
   }

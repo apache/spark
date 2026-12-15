@@ -3479,11 +3479,12 @@ class Analyzer(
     def resolveExprsWithAggregate(
         exprs: Seq[Expression],
         agg: Aggregate): (Seq[NamedExpression], Seq[Expression]) = {
-      resolveExprsWithAggregate(exprs, agg, newTriedColumns())
+      resolveExprsWithAggregate(exprs, agg, newColumnIdentitySet())
     }
 
-    private def newTriedColumns(): util.Set[TempResolvedColumn] = util.Collections.newSetFromMap(
-      new util.IdentityHashMap[TempResolvedColumn, java.lang.Boolean])
+    private def newColumnIdentitySet(): util.Set[TempResolvedColumn] =
+      util.Collections.newSetFromMap(
+        new util.IdentityHashMap[TempResolvedColumn, java.lang.Boolean])
 
     // Adds the `TempResolvedColumn`s of `exprs` that are marked as tried to `triedColumns`.
     private def resolveExprsWithAggregate(
@@ -3581,14 +3582,10 @@ class Analyzer(
         exprs: Seq[Expression],
         agg: Aggregate,
         buildOperator: (Seq[Expression], Aggregate) => LogicalPlan): LogicalPlan = {
-      val triedColumns = newTriedColumns()
+      val triedColumns = newColumnIdentitySet()
       val (extraAggExprs, resolvedExprs) = resolveExprsWithAggregate(exprs, agg, triedColumns)
       val exprsBeforeTypeCoercion =
-        if (canReResolveAny(triedColumns, agg)) {
-          markTriedBeforeTypeCoercion(exprs, triedColumns)
-        } else {
-          None
-        }
+        if (triedColumns.isEmpty) None else markTriedBeforeTypeCoercion(exprs, triedColumns, agg)
       if (exprsBeforeTypeCoercion.isDefined) {
         buildOperator(exprsBeforeTypeCoercion.get, agg)
       } else if (extraAggExprs.isEmpty) {
@@ -3599,53 +3596,56 @@ class Analyzer(
       }
     }
 
-    // Whether `ResolveReferences` can re-resolve one of the tried columns, e.g. to a SELECT alias,
-    // an outer reference or a session variable. If it can't, the analysis fails on the column.
-    private def canReResolveAny(
-        triedColumns: util.Set[TempResolvedColumn],
-        agg: Aggregate): Boolean = {
-      triedColumns.asScala.exists { t =>
-        !resolveExpressionByPlanOutput(markTried(t), agg, includeLastResort = true)
-          .containsPattern(TEMP_RESOLVED_COLUMN)
-      }
-    }
-
     /**
      * Returns `exprs` as they were before type coercion, see
-     * `TempResolvedColumn.hostBeforeTypeCoercion`, with `triedColumns` marked as
-     * tried. `ResolveReferences` may re-resolve those columns to expressions of other types, and
-     * type coercion then runs again with these. Returns None if an expression doesn't have the
-     * columns before type coercion, e.g. because they were resolved later.
+     * `TempResolvedColumn.beforeTypeCoercion`, with the columns of `triedColumns` marked as tried,
+     * so that type coercion runs again after `ResolveReferences` re-resolves them. Returns None if
+     * none of the tried columns can be re-resolved, so the analysis fails on them as before, or if
+     * an expression doesn't have all of them before type coercion, e.g. as some were created later.
      */
     private def markTriedBeforeTypeCoercion(
         exprs: Seq[Expression],
-        triedColumns: util.Set[TempResolvedColumn]): Option[Seq[Expression]] = {
-      val marked = exprs.map { e =>
-        val tried = e.collect { case t: TempResolvedColumn if triedColumns.contains(t) => t }
-        if (tried.isEmpty) {
-          Some(e)
-        } else {
-          tried.head.hostBeforeTypeCoercion
-            .filter { before =>
-              tried.forall { t =>
-                t.hostBeforeTypeCoercion.exists(_ eq before) && before.exists(_ eq t)
-              }
-            }
-            .map { before =>
-              val markedBefore = before.transformWithPruning(
-                _.containsPattern(TEMP_RESOLVED_COLUMN)) {
-                case t: TempResolvedColumn if triedColumns.contains(t) =>
-                  withOrigin(t.origin)(markTried(t))
-              }
-              markedBefore.foreach {
-                case t: TempResolvedColumn => t.hostBeforeTypeCoercion = Some(markedBefore)
-                case _ =>
-              }
-              markedBefore
-            }
+        triedColumns: util.Set[TempResolvedColumn],
+        agg: Aggregate): Option[Seq[Expression]] = {
+      val triedPerExpr = exprs.map(_.collect {
+        case t: TempResolvedColumn if triedColumns.contains(t) => t
+      })
+      if (!triedPerExpr.flatten.exists(canReResolve(_, agg))) {
+        None
+      } else {
+        val marked = exprs.zip(triedPerExpr).map {
+          case (e, Nil) => Some(e)
+          case (_, tried) => markTriedBeforeTypeCoercion(tried)
         }
+        if (marked.forall(_.isDefined)) Some(marked.map(_.get)) else None
       }
-      if (marked.forall(_.isDefined)) Some(marked.map(_.get)) else None
+    }
+
+    private def markTriedBeforeTypeCoercion(tried: Seq[TempResolvedColumn]): Option[Expression] = {
+      val befores = tried.flatMap(_.beforeTypeCoercion)
+      if (befores.length < tried.length || befores.exists(b => !(b.host eq befores.head.host))) {
+        None
+      } else {
+        val host = befores.head.host
+        val originals = newColumnIdentitySet()
+        befores.foreach(b => originals.add(b.column))
+        val markedHost = host.transformWithPruning(_.containsPattern(TEMP_RESOLVED_COLUMN)) {
+          case t: TempResolvedColumn if originals.contains(t) => withOrigin(t.origin)(markTried(t))
+        }
+        markedHost.foreach {
+          case t: TempResolvedColumn =>
+            t.beforeTypeCoercion = Some(TempResolvedColumnBeforeTypeCoercion(markedHost, t))
+          case _ =>
+        }
+        Some(markedHost)
+      }
+    }
+
+    // Whether `ResolveReferences` can re-resolve the tried column `t`, e.g. to a SELECT alias, an
+    // outer reference or a session variable.
+    private def canReResolve(t: TempResolvedColumn, agg: Aggregate): Boolean = {
+      !resolveExpressionByPlanOutput(markTried(t), agg, includeLastResort = true)
+        .containsPattern(TEMP_RESOLVED_COLUMN)
     }
   }
 

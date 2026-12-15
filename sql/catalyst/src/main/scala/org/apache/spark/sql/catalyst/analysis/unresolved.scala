@@ -1376,16 +1376,32 @@ case class TempResolvedColumn(
   final override val nodePatterns: Seq[TreePattern] = Seq(TEMP_RESOLVED_COLUMN)
 
   /**
-   * The expression hosting this column as it was when the column was created, before type
-   * coercion. Type coercion casts the expressions around the column for its type, but if
+   * This column as it was created, before type coercion, and the expression hosting it then. Type
+   * coercion casts the expressions around the column for its type, but if
    * `ResolveAggregateFunctions` marks it as tried, `ResolveReferences` can re-resolve the name to
    * an expression of another type, e.g. a SELECT alias in HAVING, an outer reference or a session
-   * variable. `ResolveAggregateFunctions` then goes back to this expression, with the same columns
-   * marked as tried, so that type coercion runs again after they are re-resolved. It is not a tree
-   * node tag, as tags are copied to the expression that replaces the column.
+   * variable. `ResolveAggregateFunctions` then goes back to that expression, with the same columns
+   * marked as tried, so that type coercion runs again after they are re-resolved. Copies of the
+   * column, e.g. when type coercion changes its child, keep it. It is not a tree node tag, as tags
+   * are also copied to the expression that replaces the column.
    */
-  @transient private[analysis] var hostBeforeTypeCoercion: Option[Expression] = None
+  @transient private[analysis] var beforeTypeCoercion:
+    Option[TempResolvedColumnBeforeTypeCoercion] = None
+
+  override def copyTagsFrom(other: Expression): Unit = {
+    super.copyTagsFrom(other)
+    other match {
+      case t: TempResolvedColumn if beforeTypeCoercion.isEmpty =>
+        beforeTypeCoercion = t.beforeTypeCoercion
+      case _ =>
+    }
+  }
 }
+
+/** See `TempResolvedColumn.beforeTypeCoercion`. `column` is a node of `host`. */
+private[analysis] case class TempResolvedColumnBeforeTypeCoercion(
+    host: Expression,
+    column: TempResolvedColumn)
 
 /**
  * A place holder expression used in inverse distribution functions,
