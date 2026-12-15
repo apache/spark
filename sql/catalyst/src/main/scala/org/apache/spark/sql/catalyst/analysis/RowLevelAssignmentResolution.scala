@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{ArrayTransform, Attribute, AttributeReference, Cast, CreateNamedStruct, Expression, GetStructField, If, IsNull, LambdaFunction, Literal, MapFromArrays, MapKeys, MapValues, MetadataAttribute, NamedLambdaVariable}
+import org.apache.spark.sql.catalyst.expressions.{ArrayTransform, Attribute, AttributeReference, Cast, CommonExpressionDef, CommonExpressionRef, CreateNamedStruct, Expression, GetStructField, If, IsNull, KnownNotNull, LambdaFunction, Literal, MapFromArrays, MapKeys, MapValues, MetadataAttribute, NamedLambdaVariable, With}
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, InsertAction, MergeAction, UpdateAction}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -83,30 +83,31 @@ private[sql] object RowLevelAssignmentResolution {
    * and MERGE do for a table that supports row-level operations. A struct is reordered only if
    * its field names are the field names of the target struct in another order. Any other struct,
    * such as `struct(1, 2)` with the generated field names `col1` and `col2`, keeps its field
-   * order and is matched by position. Returns None if no struct needs to be reordered.
+   * order and is matched by position, but the structs nested in its fields are still matched
+   * recursively, so a nested struct with the field names of its target in another order is
+   * reordered. Returns None if no struct needs to be reordered.
    */
   private def reorderStructFieldsByName(
       value: Expression,
       targetType: DataType): Option[Expression] = (value.dataType, targetType) match {
-    case (valueType: StructType, structType: StructType) =>
-      fieldOrdinalsByName(valueType, structType).flatMap { ordinals =>
-        val fields = ordinals.map(i => GetStructField(value, i, Some(valueType(i).name)))
-        val reorderedFields = fields.zip(structType.fields).map { case (field, targetField) =>
-          reorderStructFieldsByName(field, targetField.dataType)
-        }
-        if (ordinals == valueType.indices && reorderedFields.forall(_.isEmpty)) {
-          None
-        } else {
-          val struct = CreateNamedStruct(ordinals.zip(fields.zip(reorderedFields)).flatMap {
-            case (i, (field, reordered)) =>
-              Seq(Literal(valueType(i).name), reordered.getOrElse(field))
-          })
-          if (value.nullable) {
-            Some(If(IsNull(value), Literal(null, struct.dataType), struct))
-          } else {
-            Some(struct)
-          }
-        }
+    case (valueType: StructType, structType: StructType)
+        if valueType.length == structType.length =>
+      val ordinals = fieldOrdinalsByName(valueType, structType).getOrElse(valueType.indices)
+      value match {
+        case struct: CreateNamedStruct =>
+          // The children of a struct constructor are its field values, so the new struct takes
+          // them as they are instead of reading them back out of the constructor.
+          rebuildStruct(valueType, structType, ordinals, struct.valExprs.toIndexedSeq)
+        case _ if readsCheaply(value) =>
+          rebuildStruct(valueType, structType, ordinals, readFields(value, valueType))
+            .map(nullIfNull(value, _))
+        case _ =>
+          // Any other value is computed, so it is evaluated once and its fields are read from
+          // the result, rather than evaluating it again for the null check and each field.
+          val commonDef = CommonExpressionDef(value)
+          val ref = new CommonExpressionRef(commonDef)
+          rebuildStruct(valueType, structType, ordinals, readFields(ref, valueType))
+            .map(struct => With(nullIfNull(ref, struct), Seq(commonDef)))
       }
 
     case (ArrayType(elementType, containsNull), ArrayType(targetElementType, _)) =>
@@ -140,21 +141,90 @@ private[sql] object RowLevelAssignmentResolution {
       None
   }
 
+  /**
+   * Builds the struct with the value fields at the given ordinals, in that order, where each
+   * field of the value is `fields(i)` and the nested structs in it are matched recursively.
+   * Returns None if the ordinals keep the field order and no nested struct needs to be reordered.
+   */
+  private def rebuildStruct(
+      valueType: StructType,
+      targetType: StructType,
+      ordinals: Seq[Int],
+      fields: IndexedSeq[Expression]): Option[CreateNamedStruct] = {
+    val orderedFields = ordinals.map(fields)
+    val reorderedFields = orderedFields.zip(targetType.fields).map { case (field, targetField) =>
+      reorderStructFieldsByName(field, targetField.dataType)
+    }
+    if (ordinals == valueType.indices && reorderedFields.forall(_.isEmpty)) {
+      None
+    } else {
+      Some(CreateNamedStruct(ordinals.zip(orderedFields.zip(reorderedFields)).flatMap {
+        case (i, (field, reordered)) =>
+          Seq(Literal(valueType(i).name), reordered.getOrElse(field))
+      }))
+    }
+  }
+
+  // Reads each field of a struct value. The fields of a nullable value are read from a non-null
+  // view of it, as they are only read if the value is not NULL, see `nullIfNull`, so that each
+  // field keeps the nullability that the value type declares for it.
+  private def readFields(value: Expression, valueType: StructType): IndexedSeq[Expression] = {
+    val input = if (value.nullable) KnownNotNull(value) else value
+    valueType.indices.map(i => GetStructField(input, i, Some(valueType(i).name)))
+  }
+
+  // The struct, or NULL if the value it is built from is NULL.
+  private def nullIfNull(value: Expression, struct: CreateNamedStruct): Expression = {
+    if (value.nullable) {
+      If(IsNull(value), Literal(null, struct.dataType), struct)
+    } else {
+      struct
+    }
+  }
+
+  // Whether the value is a column, a lambda variable, a common expression reference or a field of
+  // one of these, so that reading it again for each field costs no more evaluation.
+  private def readsCheaply(value: Expression): Boolean = value match {
+    case _: Attribute | _: NamedLambdaVariable | _: CommonExpressionRef => true
+    case GetStructField(child, _, _) => readsCheaply(child)
+    case KnownNotNull(child) => readsCheaply(child)
+    case _ => false
+  }
+
   // The ordinal of the value field with the name of each target field, if the field names of the
   // value are the field names of the target in some order.
   private def fieldOrdinalsByName(
       valueType: StructType,
       targetType: StructType): Option[Seq[Int]] = {
-    val resolver = SQLConf.get.resolver
-    val matches = targetType.fields.toSeq.map { targetField =>
-      valueType.indices.filter(i => resolver(valueType(i).name, targetField.name))
-    }
-    val ordinals = matches.flatten
-    if (valueType.length == targetType.length && matches.forall(_.length == 1) &&
-        ordinals.distinct.length == ordinals.length) {
-      Some(ordinals)
-    } else {
+    if (valueType.length != targetType.length) {
       None
+    } else {
+      val ordinalsByName = valueType.indices.groupBy(i => nameKey(valueType(i).name))
+      val matches = targetType.fields.toSeq.map { targetField =>
+        ordinalsByName.getOrElse(nameKey(targetField.name), Seq.empty)
+      }
+      val ordinals = matches.flatten
+      if (matches.forall(_.length == 1) && ordinals.distinct.length == ordinals.length) {
+        Some(ordinals)
+      } else {
+        None
+      }
+    }
+  }
+
+  // A key under which two field names are equal if and only if the resolver of the session
+  // matches them. Without case sensitivity, the resolver is `String.equalsIgnoreCase`, which
+  // matches two characters if the lower cases of their upper cases are equal, so the key maps
+  // each code point to the lower case of its upper case.
+  private def nameKey(name: String): String = {
+    if (SQLConf.get.caseSensitiveAnalysis) {
+      name
+    } else {
+      val key = new java.lang.StringBuilder(name.length)
+      name.codePoints().forEach { c =>
+        key.appendCodePoint(Character.toLowerCase(Character.toUpperCase(c)))
+      }
+      key.toString
     }
   }
 

@@ -27,9 +27,9 @@ import org.mockito.invocation.InvocationOnMock
 import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.sql.{AnalysisException, Row, SaveMode}
 import org.apache.spark.sql.catalyst.{AliasIdentifier, CatalystTypeConverters, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AnalysisTest, Analyzer, AsOfVersion, CreateTableHelper, DescribeCommandHelper, EmptyFunctionRegistry, KeepLegacyOutputs, NoSuchTableException, RelationCache, RelationResolution, ResolvedFieldName, ResolvedFieldPosition, ResolvedIdentifier, ResolvedNamespace, ResolvedTable, ResolvedTempView, ResolveSessionCatalog, ShowCommandHelper, TimeTravelSpec, UnresolvedAttribute, UnresolvedFieldPosition, UnresolvedInlineTable, UnresolvedNamespace, UnresolvedPartitionSpec, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTable}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AnalysisTest, Analyzer, AsOfVersion, CreateTableHelper, DescribeCommandHelper, EmptyFunctionRegistry, KeepLegacyOutputs, NoSuchTableException, RelationCache, RelationResolution, ResolvedFieldName, ResolvedFieldPosition, ResolvedIdentifier, ResolvedNamespace, ResolvedTable, ResolvedTempView, ResolveSessionCatalog, RowLevelAssignmentResolution, ShowCommandHelper, TimeTravelSpec, UnresolvedAttribute, UnresolvedFieldPosition, UnresolvedInlineTable, UnresolvedNamespace, UnresolvedPartitionSpec, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTable}
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, CatalogTable, CatalogTableType, InMemoryCatalog, SessionCatalog, TempVariableManager}
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Cast, EqualTo, Expression, InSubquery, IntegerLiteral, ListQuery, Literal, StringLiteral}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CaseWhen, Cast, CreateArray, CreateMap, CreateNamedStruct, EqualTo, Expression, GetStructField, If, InSubquery, IntegerLiteral, ListQuery, Literal, StringLiteral}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, AlterColumnSpec, AnalysisOnlyCommand, AppendData, Assignment, CreateTable, CreateTableAsSelect, DefaultValueExpression, DeleteAction, DeleteFromTable, DescribeNamespace, DescribeRelation, DescribeTablePartition, DropTable, InsertAction, InsertIntoStatement, LocalRelation, LogicalPlan, MergeIntoTable, OneRowRelation, OverwriteByExpression, OverwritePartitionsDynamic, Project, ReplaceTable, ReplaceTableAsSelect, SetTableLocation, SetTableProperties, ShowColumns, ShowCreateTable, ShowFunctions, ShowPartitions, ShowTablePartition, ShowTableProperties, ShowTables, ShowTablesExtended, ShowViews, SubqueryAlias, TableSpec, UnsetTableProperties, UpdateAction, UpdateTable}
@@ -48,7 +48,7 @@ import org.apache.spark.sql.internal.{HiveSerDe, SQLConf}
 import org.apache.spark.sql.internal.SQLConf.{PARTITION_OVERWRITE_MODE, PartitionOverwriteMode}
 import org.apache.spark.sql.sources.SimpleScanSource
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{BooleanType, CharType, DoubleType, IntegerType, LongType, StringType, StructField, StructType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, CharType, DataType, DoubleType, IntegerType, LongType, MapType, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -1758,19 +1758,56 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     )
   }
 
+  // The configs that the SPARK-62961 tests expect, unless a test sets them otherwise: struct
+  // fields are matched by name, and names are compared case-insensitively.
+  private def withStructAssignmentByName(f: => Unit): Unit = {
+    withSQLConf(
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.LEGACY_ROW_LEVEL_COMMAND_STRUCT_ASSIGNMENT_BY_POSITION.key -> "false") {
+      f
+    }
+  }
+
   // A v1 table does not support row-level operations. Spark does not run UPDATE or MERGE on it,
   // but a data source that runs these commands itself relies on the analyzed assignments.
   private def withStructTable(f: => Unit): Unit = {
-    withTable("t") {
-      sql("CREATE TABLE t (id INT, addr STRUCT<city: STRING, zip: STRING>, " +
-        "phones ARRAY<STRUCT<kind: STRING, num: STRING>>, " +
-        "places MAP<STRING, STRUCT<lat: DOUBLE, lon: DOUBLE>>) USING parquet")
-      f
+    withStructTableOfColumns("addr STRUCT<city: STRING, zip: STRING>, " +
+      "phones ARRAY<STRUCT<kind: STRING, num: STRING>>, " +
+      "places MAP<STRING, STRUCT<lat: DOUBLE, lon: DOUBLE>>")(f)
+  }
+
+  // A table like the one of `withStructTable`, with structs nested in structs and struct map keys.
+  private def withNestedStructTable(f: => Unit): Unit = {
+    withStructTableOfColumns("info STRUCT<addr: STRUCT<city: STRING, zip: STRING>, n: INT>, " +
+      "s STRUCT<n: STRUCT<a: INT, b: INT>, x: INT>, m MAP<STRUCT<a: INT, b: INT>, STRING>")(f)
+  }
+
+  private def withStructTableOfColumns(columns: String)(f: => Unit): Unit = {
+    withStructAssignmentByName {
+      withTable("t") {
+        sql(s"CREATE TABLE t (id INT, $columns) USING parquet")
+        f
+      }
     }
   }
 
   private def analyzeWithSession(command: String): LogicalPlan = {
     spark.sessionState.analyzer.execute(parsePlan(command))
+  }
+
+  // The analyzed value that the UPDATE command assigns to the column.
+  private def updatedValue(command: String, column: String): Expression = {
+    analyzeWithSession(command).asInstanceOf[UpdateTable].assignments.collectFirst {
+      case Assignment(key: AttributeReference, value) if key.name == column => value
+    }.get
+  }
+
+  // Checks the values that the UPDATE command assigns to the rows of its table.
+  private def checkUpdatedRows(update: UpdateTable, expected: Seq[Row]): Unit = {
+    val newValues = update.assignments.map { assignment =>
+      Alias(assignment.value, assignment.key.asInstanceOf[Attribute].name)()
+    }
+    checkAnswer(Dataset.ofRows(spark, Project(newValues, update.table)), expected)
   }
 
   // Evaluates the values assigned to the given columns, which must not reference other columns.
@@ -1810,11 +1847,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
           |    THEN named_struct('zip', addr.zip, 'city', upper(addr.city)) END,
           |  phones = transform(phones, p -> named_struct('num', p.num, 'kind', upper(p.kind)))
           |""".stripMargin).asInstanceOf[UpdateTable]
-      val newValues = update.assignments.map { assignment =>
-        Alias(assignment.value, assignment.key.asInstanceOf[Attribute].name)()
-      }
-      checkAnswer(
-        Dataset.ofRows(spark, Project(newValues, update.table)),
+      checkUpdatedRows(update,
         Seq(Row(Row("SF", "94110"), Seq(Row("HOME", "555"))), Row(null, null)))
     }
   }
@@ -1830,9 +1863,22 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       assert(assignedAddr("named_struct('zip', 98101, 'city', 'SEA')") == Row("SEA", "98101"))
       assert(assignedAddr("named_struct('ZIP', '98101', 'City', 'SEA')") == Row("SEA", "98101"))
       assert(assignedAddr("CAST(NULL AS STRUCT<zip: STRING, city: STRING>)") == null)
+      // The field names of the column in its order.
+      assert(assignedAddr("named_struct('city', 'SEA', 'zip', '98101')") == Row("SEA", "98101"))
       // Other field names: matched by position.
       assert(assignedAddr("struct('SEA', '98101')") == Row("SEA", "98101"))
       assert(assignedAddr("named_struct('town', 'SEA', 'zip', '98101')") == Row("SEA", "98101"))
+      assert(assignedAddr("named_struct('city', 'SEA', 'city', '98101')") == Row("SEA", "98101"))
+      updatedValue("UPDATE t SET addr = struct('SEA', '98101')", "addr") match {
+        case Cast(_: CreateNamedStruct, _, _, _) =>
+        case other => fail("Expect the cast of the struct, but got:\n" + other.treeString)
+      }
+      // Other field names that include the field names of the column: left to the cast, which
+      // cannot drop the extra field.
+      val e = intercept[AnalysisException] {
+        sql("UPDATE t SET addr = named_struct('zip', '98101', 'city', 'SEA', 'extra', 'x')")
+      }
+      assert(e.getCondition == "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", e.getMessage)
       withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
         assert(assignedAddr("named_struct('ZIP', '98101', 'City', 'SEA')") == Row("98101", "SEA"))
       }
@@ -1865,6 +1911,140 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
             "phones" -> Seq(Row("home", "555")),
             "places" -> Map("hq" -> Row(40.7, -74.0))))
         case other => fail("Expect MergeIntoTable, but got:\n" + other.treeString)
+      }
+    }
+  }
+
+  test("SPARK-62961: UPDATE on a table without row-level operations matches the fields of " +
+      "nested structs and struct map keys by name") {
+    withNestedStructTable {
+      def assigned(column: String, value: String): Any = {
+        val update = analyzeWithSession(s"UPDATE t SET $column = $value").asInstanceOf[UpdateTable]
+        evalAssignedValues(update.assignments, column)(column)
+      }
+      // A struct matched by position, holding a struct with the field names of its target in
+      // another order.
+      assert(assigned("info", "struct(named_struct('zip', '98101', 'city', 'SEA'), 1)") ==
+        Row(Row("SEA", "98101"), 1))
+      assert(assigned("info", "struct(struct('SEA', '98101'), 1)") == Row(Row("SEA", "98101"), 1))
+      // A struct with an extra field, holding a struct with the field names of its target in
+      // another order: left to the cast, which cannot drop the extra field.
+      val e = intercept[AnalysisException] {
+        sql("UPDATE t SET info = struct(named_struct('zip', '98101', 'city', 'SEA'), 1, 'x')")
+      }
+      assert(e.getCondition == "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", e.getMessage)
+      // A struct matched by name, with its fields in the order of the target or in another order,
+      // holding a struct with the field names of its target in another order.
+      assert(assigned("s", "named_struct('n', named_struct('b', 1, 'a', 2), 'x', 3)") ==
+        Row(Row(2, 1), 3))
+      assert(assigned("s", "named_struct('x', 3, 'n', named_struct('b', 1, 'a', 2))") ==
+        Row(Row(2, 1), 3))
+      // A map key.
+      assert(assigned("m", "map(named_struct('b', 1, 'a', 2), 'v')") == Map(Row(2, 1) -> "v"))
+    }
+  }
+
+  test("SPARK-62961: MERGE on a table without row-level operations matches the fields of a " +
+      "struct nested in a struct matched by position by name") {
+    withNestedStructTable {
+      val merge = analyzeWithSession(
+        """MERGE INTO t
+          |USING (SELECT 1 AS i,
+          |  named_struct('address', named_struct('zip', '98101', 'city', 'SEA'), 'n', 1) AS v) s
+          |ON t.id = s.i
+          |WHEN MATCHED THEN UPDATE SET info = s.v
+          |""".stripMargin)
+      merge match {
+        case MergeIntoTable(
+            _, source, _, Seq(UpdateAction(_, Seq(assignment), _)), Nil, Nil, _, _) =>
+          checkAnswer(
+            Dataset.ofRows(spark, Project(Seq(Alias(assignment.value, "info")()), source)),
+            Row(Row(Row("SEA", "98101"), 1)))
+        case other => fail("Expect MergeIntoTable, but got:\n" + other.treeString)
+      }
+    }
+  }
+
+  test("SPARK-62961: UPDATE on a table without row-level operations evaluates a struct value " +
+      "whose fields it matches by name once") {
+    withNestedStructTable {
+      sql("INSERT INTO t VALUES (1, NULL, NULL, NULL), (0, NULL, NULL, NULL)")
+      val update = analyzeWithSession(
+        """UPDATE t SET
+          |  info = CASE WHEN id > 0
+          |    THEN named_struct('n', id, 'addr', named_struct('zip', '98101', 'city', 'SEA')) END,
+          |  s = named_struct('x', id, 'n', named_struct('b', 1, 'a', 2))
+          |""".stripMargin).asInstanceOf[UpdateTable]
+      val values = update.assignments.map { assignment =>
+        assignment.key.asInstanceOf[Attribute].name -> assignment.value
+      }.toMap
+      val (info, s) = (values("info"), values("s"))
+      // A computed value is evaluated once, and the fields of a struct constructor are its
+      // children, which are not read back out of it.
+      assert(info.collect { case c: CaseWhen => c }.size == 1, info.treeString)
+      assert(s.collect { case g: GetStructField => g }.isEmpty, s.treeString)
+      checkUpdatedRows(update, Seq(
+        Row(Row(Row("SEA", "98101"), 1), Row(Row(2, 1), 1)),
+        Row(null, Row(Row(2, 1), 0))))
+      // A computed value whose fields are in the order of the target, holding a struct with the
+      // field names of its target in another order.
+      val nestedUpdate = analyzeWithSession(
+        """UPDATE t SET s = CASE WHEN id > 0
+          |  THEN named_struct('n', named_struct('b', id, 'a', 2), 'x', 3) END
+          |""".stripMargin).asInstanceOf[UpdateTable]
+      val nested = nestedUpdate.assignments.head.value
+      assert(nested.collect { case c: CaseWhen => c }.size == 1, nested.treeString)
+      checkUpdatedRows(nestedUpdate, Seq(Row(Row(Row(2, 1), 3)), Row(null)))
+    }
+  }
+
+  // Resolves the assignment of the value to a column of the given type and evaluates the value.
+  private def evalResolvedAssignment(keyType: DataType, value: Expression): Any = {
+    val resolved = RowLevelAssignmentResolution.resolveAssignment(
+      Assignment(AttributeReference("col", keyType)(), value)).value
+    assert(resolved.resolved, resolved.treeString)
+    CatalystTypeConverters.convertToScala(resolved.eval(), resolved.dataType)
+  }
+
+  // A struct of the NOT NULL integer fields `a` and `b`, and a value of a struct of these fields
+  // in the order `b`, `a`.
+  private val notNullAB =
+    StructType(Seq("a", "b").map(StructField(_, IntegerType, nullable = false)))
+  private val notNullBA = CreateNamedStruct(Seq(Literal("b"), Literal(1), Literal("a"), Literal(2)))
+
+  test("SPARK-62961: matching struct fields by name keeps the nullability of the fields") {
+    withStructAssignmentByName {
+      // A value that may be NULL, with NOT NULL fields, into a struct of NOT NULL fields.
+      Seq(true -> Row(2, 1), false -> null).foreach { case (condition, expected) =>
+        val value = If(Literal(condition), notNullBA, Literal(null, notNullBA.dataType))
+        assert(evalResolvedAssignment(notNullAB, value) == expected)
+      }
+    }
+  }
+
+  test("SPARK-62961: matching struct fields by name keeps the nullability of the fields of " +
+      "array elements and map values") {
+    withStructAssignmentByName {
+      val nullBA = Literal(null, notNullBA.dataType)
+      assert(evalResolvedAssignment(ArrayType(notNullAB, containsNull = true),
+        CreateArray(Seq(notNullBA, nullBA))) == Seq(Row(2, 1), null))
+      assert(evalResolvedAssignment(MapType(StringType, notNullAB, valueContainsNull = true),
+        CreateMap(Seq(Literal("k1"), notNullBA, Literal("k2"), nullBA))) ==
+        Map("k1" -> Row(2, 1), "k2" -> null))
+    }
+  }
+
+  test("SPARK-62961: a wide struct value with the field names of the target in its order is " +
+      "cast as it is") {
+    withStructAssignmentByName {
+      val names = (0 until 5000).map(i => s"f$i")
+      val value = CreateNamedStruct(names.flatMap(name => Seq(Literal(name), Literal(1))))
+      // The target fields may be NULL, so the types differ only in the nullability of the fields.
+      val targetType = StructType(names.map(StructField(_, IntegerType)))
+      RowLevelAssignmentResolution.resolveAssignment(
+          Assignment(AttributeReference("col", targetType)(), value)).value match {
+        case Cast(child, _, _, _) => assert(child eq value)
+        case other => fail("Expect the cast of the struct, but got:\n" + other.treeString)
       }
     }
   }
