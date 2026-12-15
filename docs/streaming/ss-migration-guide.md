@@ -328,10 +328,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   described above, because its state was written with the earlier read. For example, a watermark
   on the window column itself stays near 1970, and `dropDuplicatesWithinWatermark` on a window
   column derived from a watermarked timestamp column still emits duplicates in later
-  micro-batches. To get the fix, run the query from a new checkpoint. Do not restart, on an
-  earlier version, a checkpoint of a query started on Spark 4.4 or later: that version reads the
-  window struct the earlier way against the advanced watermark, so the query can stop advancing
-  its watermark, drop rows that are not late, miss stream-stream join matches and emit duplicates.
+  micro-batches. No configuration changes this: to get the fix, run the query from a new
+  checkpoint. Do not restart, on an earlier version, a checkpoint of a query started on Spark 4.4
+  or later: that version reads the window struct the earlier way against the advanced watermark,
+  so the query can stop advancing its watermark, drop rows that are not late, miss stream-stream
+  join matches and emit duplicates.
 
 - Since Spark 4.4, a new streaming query plans a stream-stream join over a streaming union as
   one join. Earlier versions planned one join per union input for a left semi join, and, with

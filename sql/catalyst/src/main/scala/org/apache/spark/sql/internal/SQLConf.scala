@@ -5511,7 +5511,9 @@ object SQLConf {
         "stream-stream join state format 4 keeps its old two-field row read. A new query " +
         "records the value in its checkpoint, and a restart keeps the recorded value. A " +
         "checkpoint written before Spark 4.4 does not record it and uses false, because its " +
-        "stored deduplication expiries and state format 4 time indexes come from that read.")
+        "stored deduplication expiries and state format 4 time indexes come from that read. " +
+        "Setting this conf has no effect on a query restarted from a checkpoint; only a new " +
+        "checkpoint takes the session value.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
