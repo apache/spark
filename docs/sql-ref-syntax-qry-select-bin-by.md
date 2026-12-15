@@ -20,10 +20,10 @@ license: |
 
 ### Description
 
-The `BIN BY` clause aligns the rows of a relation to a grid of fixed-width time bins.
+The `BIN BY` clause aligns the rows of a relation to a grid of time bins.
 Each input row has a time range, which a start column and an end column define. `BIN BY`
 returns one row for each bin that the time range overlaps. In each returned row, `BIN BY`
-scales the selected columns by the fraction of the time range that is in the bin.
+scales the columns listed in `DISTRIBUTE UNIFORM` by the fraction of the time range that is in the bin.
 
 The result has the columns of the relation, followed by three columns:
 
@@ -68,6 +68,18 @@ relation BIN BY (
     A constant expression that specifies the width of each bin, for example
     `INTERVAL '5' MINUTE`. The expression must be a day-time `INTERVAL` that is greater
     than zero.
+
+    For `TIMESTAMP_NTZ`, every bin is exactly `bin_width` long. For `TIMESTAMP`, the session time
+    zone also shapes the grid:
+
+    * When `bin_width` is at least one day, the whole days between `origin` and a bin boundary
+      are calendar days in the session time zone. A bin near a daylight saving time change can
+      then be shorter or longer than `bin_width`. For example, a 1-day bin that spans the change
+      is 23 or 25 hours long.
+    * When `bin_width` is shorter than one day, every bin is exactly `bin_width` long. The bins
+      can start at different local times in summer and in winter. For example, with the default
+      `origin` in `America/Los_Angeles`, 6-hour bins start at 00:00 in winter and at 01:00 in
+      summer.
 
 * **origin**
 
