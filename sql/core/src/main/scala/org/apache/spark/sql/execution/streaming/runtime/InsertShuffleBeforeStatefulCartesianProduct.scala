@@ -59,8 +59,9 @@ object InsertShuffleBeforeStatefulCartesianProduct extends Rule[SparkPlan] {
   /**
    * Keeps the child's partition count rather than the state partition count, which can differ: a
    * streaming global limit has one partition. A child that declares no count, such as
-   * flatMapGroupsWithState, transformWithState or a union, reports `UnknownPartitioning(0)`; a
-   * zero-partition shuffle would drop every row, so it gets the state partition count instead.
+   * flatMapGroupsWithState, transformWithState or a union whose children share no partitioning,
+   * reports `UnknownPartitioning(0)`; a zero-partition shuffle would drop every row, so it gets
+   * the state partition count instead.
    * Reuses the child's hash partitioning, so every row stays in its partition and no sort is
    * needed; round-robin otherwise. Some operators, such as GenerateExec, forward a partitioning
    * over attributes they no longer output, so the partitioning is reused only when the child still

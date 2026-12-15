@@ -346,7 +346,8 @@ class StreamingStatefulCartesianSuite extends StreamTest with StatefulCartesianE
         CheckAnswer((1, 0L), (1, 1L), (2, 0L), (2, 1L)),
         AssertOnQuery { q =>
           // No real query produces a hash partitioning whose count differs from the state
-          // partition count: a stateful operator's input has one partition per state partition.
+          // partition count: a stateful operator that hash-partitions its input requires one
+          // partition per state partition.
           // So take the planned query, drop the shuffle the rule inserted, give the dedup's input
           // 3 hash partitions while its state keeps 2, and apply the rule again.
           val rewritten = withoutInsertedShuffle(q.lastExecution.executedPlan).transformUp {
