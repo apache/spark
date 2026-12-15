@@ -51,7 +51,7 @@ import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.internal.{HiveSerDe, SQLConf}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.PartitioningUtils
-import org.apache.spark.util.{SerializableConfiguration, ThreadUtils}
+import org.apache.spark.util.{SerializableConfiguration, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
 
 // Note: The definition of these commands are based on the ones described in
@@ -620,8 +620,17 @@ case class AlterTableAddPartitionCommand(
     // Also the request to metastore times out when adding lot of partitions in one shot.
     // we should split them into smaller batches
     val batchSize = sparkSession.sessionState.conf.getConf(SQLConf.ADD_PARTITION_BATCH_SIZE)
+    var added = false
     parts.iterator.grouped(batchSize).foreach { batch =>
-      catalog.createPartitions(table.identifier, batch, ignoreIfExists = ifNotExists)
+      try {
+        catalog.createPartitions(table.identifier, batch, ignoreIfExists = ifNotExists)
+      } catch {
+        case NonFatal(e) if added =>
+          Utils.tryLogNonFatalError(
+            sparkSession.catalog.refreshTable(table.identifier.quotedString))
+          throw e
+      }
+      added = true
     }
 
     sparkSession.catalog.refreshTable(table.identifier.quotedString)
@@ -967,7 +976,13 @@ case class RepairTableCommand(
           table.storage.copy(locationUri = Some(location.toUri)),
           params)
       }
-      spark.sessionState.catalog.createPartitions(tableName, parts, ignoreIfExists = true)
+      try {
+        spark.sessionState.catalog.createPartitions(tableName, parts, ignoreIfExists = true)
+      } catch {
+        case NonFatal(e) if done > 0 =>
+          Utils.tryLogNonFatalError(spark.catalog.refreshTable(table.identifier.quotedString))
+          throw e
+      }
       done += parts.length
       logDebug(s"Recovered ${parts.length} partitions ($done/$total so far)")
     }
