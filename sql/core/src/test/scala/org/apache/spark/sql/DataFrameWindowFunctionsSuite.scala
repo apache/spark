@@ -712,13 +712,15 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
       ("lead(a, -1)", "`lead`", "ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING"),
       ("lead(a, 2)", "`lead`", "ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING")
     ).foreach { case (function, funcName, frame) =>
+      val windowExpr = s"$function OVER (ORDER BY a $frame)"
       checkError(
         exception = intercept[AnalysisException] {
-          sql(s"SELECT $function OVER (ORDER BY a $frame) FROM VALUES (1), (2) AS t(a)").collect()
+          sql(s"SELECT $windowExpr FROM VALUES (1), (2) AS t(a)").collect()
         },
-        condition = "INVALID_WINDOW_FRAME_FOR_FUNCTION.FRAME_NOT_ALLOWED",
-        sqlState = "42P20",
-        parameters = Map("funcName" -> funcName, "windowFrame" -> ("\"" + frame + "\"")))
+        condition = "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+        sqlState = "42601",
+        parameters = Map("funcName" -> funcName),
+        context = ExpectedContext(fragment = windowExpr, start = 7, stop = 6 + windowExpr.length))
     }
   }
 

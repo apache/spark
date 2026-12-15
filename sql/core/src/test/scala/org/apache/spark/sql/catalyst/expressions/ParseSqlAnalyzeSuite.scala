@@ -3609,7 +3609,7 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       ).foreach { case (supplied, query) =>
         val overlay = s"relations => array(named_struct('name', '$supplied', 'schema', 'a INT'))"
         val result = evalCall(s"SELECT parse_sql('$query', 'ANALYZE', $overlay)").head
-        assert(errorClass(result) === JString("_LEGACY_ERROR_TEMP_1008"), result)
+        assert(errorClass(result) === JString("CANNOT_READ_VIEW_AS_STREAM.BATCH_TEMP_VIEW"), result)
       }
       val persistent = "relations => array(named_struct('name', 'parse_sql_st_p', " +
         "'schema', 'a INT'))"
@@ -4160,7 +4160,7 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       val changes = "UNSUPPORTED_FEATURE.CHANGE_DATA_CAPTURE_ON_RELATION"
       val probes = Seq(
         s"SELECT * FROM $local VERSION AS OF 1" -> timeTravel,
-        s"SELECT * FROM STREAM $local" -> "_LEGACY_ERROR_TEMP_1008",
+        s"SELECT * FROM STREAM $local" -> "CANNOT_READ_VIEW_AS_STREAM.BATCH_TEMP_VIEW",
         s"SELECT * FROM $global CHANGES FROM VERSION 0" -> changes,
         s"SELECT * FROM $table VERSION AS OF 1" -> timeTravel,
         s"SELECT * FROM STREAM $table" -> "UNSUPPORTED_FEATURE.TABLE_OPERATION",

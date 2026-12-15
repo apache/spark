@@ -392,7 +392,7 @@ class RelationResolution(
       isTimeTravel: Boolean): Option[LogicalPlan] = {
     lookupSuppliedRelation(identity) {
       if (isStreaming) {
-        throw QueryCompilationErrors.readNonStreamingTempViewError(identifier.quoted)
+        throw QueryCompilationErrors.readNonStreamingTempViewError(identifier)
       }
       if (isTimeTravel) {
         throw QueryCompilationErrors.timeTravelUnsupportedError(toSQLId(identifier))
