@@ -25,16 +25,17 @@ import org.mockito.Mockito.{mock, when}
 import org.mockito.invocation.InvocationOnMock
 
 import org.apache.spark.SparkUnsupportedOperationException
-import org.apache.spark.sql.{AnalysisException, SaveMode}
-import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
+import org.apache.spark.sql.{AnalysisException, Row, SaveMode}
+import org.apache.spark.sql.catalyst.{AliasIdentifier, CatalystTypeConverters, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AnalysisTest, Analyzer, AsOfVersion, CreateTableHelper, DescribeCommandHelper, EmptyFunctionRegistry, KeepLegacyOutputs, NoSuchTableException, RelationCache, RelationResolution, ResolvedFieldName, ResolvedFieldPosition, ResolvedIdentifier, ResolvedNamespace, ResolvedTable, ResolvedTempView, ResolveSessionCatalog, ShowCommandHelper, TimeTravelSpec, UnresolvedAttribute, UnresolvedFieldPosition, UnresolvedInlineTable, UnresolvedNamespace, UnresolvedPartitionSpec, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTable}
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, CatalogTable, CatalogTableType, InMemoryCatalog, SessionCatalog, TempVariableManager}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, EqualTo, Expression, InSubquery, IntegerLiteral, ListQuery, Literal, StringLiteral}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Cast, EqualTo, Expression, InSubquery, IntegerLiteral, ListQuery, Literal, StringLiteral}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, AlterColumnSpec, AnalysisOnlyCommand, AppendData, Assignment, CreateTable, CreateTableAsSelect, DefaultValueExpression, DeleteAction, DeleteFromTable, DescribeNamespace, DescribeRelation, DescribeTablePartition, DropTable, InsertAction, InsertIntoStatement, LocalRelation, LogicalPlan, MergeIntoTable, OneRowRelation, OverwriteByExpression, OverwritePartitionsDynamic, Project, ReplaceTable, ReplaceTableAsSelect, SetTableLocation, SetTableProperties, ShowColumns, ShowCreateTable, ShowFunctions, ShowPartitions, ShowTablePartition, ShowTableProperties, ShowTables, ShowTablesExtended, ShowViews, SubqueryAlias, TableSpec, UnsetTableProperties, UpdateAction, UpdateTable}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.FakeV2Provider
 import org.apache.spark.sql.connector.catalog.{CatalogManager, Column, ColumnDefaultValue, Identifier, SupportsDelete, Table, TableCapability, TableCatalog, TableChange, TableContext, TableWritePrivilege, V1Table, WriteDistributionMode}
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
@@ -1755,6 +1756,117 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       condition = "NO_DEFAULT_COLUMN_VALUE_AVAILABLE",
       parameters = Map("colName" -> "`x`")
     )
+  }
+
+  // A v1 table does not support row-level operations. Spark does not run UPDATE or MERGE on it,
+  // but a data source that runs these commands itself relies on the analyzed assignments.
+  private def withStructTable(f: => Unit): Unit = {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, addr STRUCT<city: STRING, zip: STRING>, " +
+        "phones ARRAY<STRUCT<kind: STRING, num: STRING>>, " +
+        "places MAP<STRING, STRUCT<lat: DOUBLE, lon: DOUBLE>>) USING parquet")
+      f
+    }
+  }
+
+  private def analyzeWithSession(command: String): LogicalPlan = {
+    spark.sessionState.analyzer.execute(parsePlan(command))
+  }
+
+  // Evaluates the values assigned to the given columns, which must not reference other columns.
+  private def evalAssignedValues(
+      assignments: Seq[Assignment],
+      columns: String*): Map[String, Any] = {
+    assignments.collect {
+      case Assignment(key: AttributeReference, value) if columns.contains(key.name) =>
+        key.name -> CatalystTypeConverters.convertToScala(value.eval(), value.dataType)
+    }.toMap
+  }
+
+  test("SPARK-62961: UPDATE on a table without row-level operations matches struct fields " +
+      "by name") {
+    withStructTable {
+      val update = analyzeWithSession(
+        """UPDATE t SET
+          |  addr = named_struct('zip', '98101', 'city', 'SEA'),
+          |  phones = array(named_struct('num', '555', 'kind', 'home')),
+          |  places = map('hq', named_struct('lon', -122.3D, 'lat', 47.6D))
+          |""".stripMargin).asInstanceOf[UpdateTable]
+      assert(evalAssignedValues(update.assignments, "addr", "phones", "places") == Map(
+        "addr" -> Row("SEA", "98101"),
+        "phones" -> Seq(Row("home", "555")),
+        "places" -> Map("hq" -> Row(47.6, -122.3))))
+    }
+  }
+
+  test("SPARK-62961: UPDATE on a table without row-level operations matches the struct fields " +
+      "of a value computed from the row by name") {
+    withStructTable {
+      sql("INSERT INTO t VALUES (1, named_struct('city', 'sf', 'zip', '94110'), " +
+        "array(named_struct('kind', 'home', 'num', '555')), NULL), (2, NULL, NULL, NULL)")
+      val update = analyzeWithSession(
+        """UPDATE t SET
+          |  addr = CASE WHEN addr IS NOT NULL
+          |    THEN named_struct('zip', addr.zip, 'city', upper(addr.city)) END,
+          |  phones = transform(phones, p -> named_struct('num', p.num, 'kind', upper(p.kind)))
+          |""".stripMargin).asInstanceOf[UpdateTable]
+      val newValues = update.assignments.map { assignment =>
+        Alias(assignment.value, assignment.key.asInstanceOf[Attribute].name)()
+      }
+      checkAnswer(
+        Dataset.ofRows(spark, Project(newValues, update.table)),
+        Seq(Row(Row("SF", "94110"), Seq(Row("HOME", "555"))), Row(null, null)))
+    }
+  }
+
+  test("SPARK-62961: UPDATE on a table without row-level operations matches struct fields " +
+      "by position if the names differ") {
+    withStructTable {
+      def assignedAddr(value: String): Any = {
+        val update = analyzeWithSession(s"UPDATE t SET addr = $value").asInstanceOf[UpdateTable]
+        evalAssignedValues(update.assignments, "addr")("addr")
+      }
+      // The field names of the column in another order: matched by name.
+      assert(assignedAddr("named_struct('zip', 98101, 'city', 'SEA')") == Row("SEA", "98101"))
+      assert(assignedAddr("named_struct('ZIP', '98101', 'City', 'SEA')") == Row("SEA", "98101"))
+      assert(assignedAddr("CAST(NULL AS STRUCT<zip: STRING, city: STRING>)") == null)
+      // Other field names: matched by position.
+      assert(assignedAddr("struct('SEA', '98101')") == Row("SEA", "98101"))
+      assert(assignedAddr("named_struct('town', 'SEA', 'zip', '98101')") == Row("SEA", "98101"))
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        assert(assignedAddr("named_struct('ZIP', '98101', 'City', 'SEA')") == Row("98101", "SEA"))
+      }
+      withSQLConf(SQLConf.LEGACY_ROW_LEVEL_COMMAND_STRUCT_ASSIGNMENT_BY_POSITION.key -> "true") {
+        assert(assignedAddr("named_struct('zip', '98101', 'city', 'SEA')") == Row("98101", "SEA"))
+      }
+    }
+  }
+
+  test("SPARK-62961: MERGE on a table without row-level operations matches struct fields " +
+      "by name") {
+    withStructTable {
+      val merge = analyzeWithSession(
+        """MERGE INTO t
+          |USING (SELECT 1 AS i) s
+          |ON t.id = s.i
+          |WHEN MATCHED THEN UPDATE SET addr = named_struct('zip', '98101', 'city', 'SEA')
+          |WHEN NOT MATCHED THEN INSERT (id, addr, phones, places) VALUES (
+          |  s.i,
+          |  named_struct('zip', '10001', 'city', 'NYC'),
+          |  array(named_struct('num', '555', 'kind', 'home')),
+          |  map('hq', named_struct('lon', -74.0D, 'lat', 40.7D)))
+          |""".stripMargin)
+      merge match {
+        case MergeIntoTable(_, _, _, Seq(UpdateAction(_, updateAssigns, _)),
+            Seq(InsertAction(_, insertAssigns)), Nil, _, _) =>
+          assert(evalAssignedValues(updateAssigns, "addr") == Map("addr" -> Row("SEA", "98101")))
+          assert(evalAssignedValues(insertAssigns, "addr", "phones", "places") == Map(
+            "addr" -> Row("NYC", "10001"),
+            "phones" -> Seq(Row("home", "555")),
+            "places" -> Map("hq" -> Row(40.7, -74.0))))
+        case other => fail("Expect MergeIntoTable, but got:\n" + other.treeString)
+      }
+    }
   }
 
   test("SPARK-38869 INSERT INTO table with ACCEPT_ANY_SCHEMA capability") {

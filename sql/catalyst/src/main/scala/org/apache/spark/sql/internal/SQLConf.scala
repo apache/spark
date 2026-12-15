@@ -10709,6 +10709,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_ROW_LEVEL_COMMAND_STRUCT_ASSIGNMENT_BY_POSITION =
+    buildConf("spark.sql.legacy.rowLevelCommandStructAssignmentByPosition")
+      .internal()
+      .doc("When true, UPDATE and MERGE on a table that does not support row-level operations " +
+        "match the fields of an assigned struct value to the fields of the target struct by " +
+        "position, as in Spark 4.3 and earlier, even if the value has the field names of the " +
+        "target in another order. When false, the fields of such a value are matched by name, " +
+        "as they are for a table that supports row-level operations.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val TIME_TYPE_ENABLED =
     buildConf("spark.sql.timeType.enabled")
       .internal()
