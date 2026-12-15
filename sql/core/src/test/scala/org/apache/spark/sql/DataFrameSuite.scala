@@ -3501,7 +3501,7 @@ class DataFrameSuite extends SharedSparkSession
           coalesce(first, $"id".cast("double"), tenByY) > 0,
           coalesce(first, coalesce($"id".cast("double"), tenByY)) > 0,
           coalesce(first, coalesce($"id", tenByY.cast("long")).cast("double")) > 0,
-          coalesce(when(isZero, lit(null)).otherwise(-1.0) > 0,
+          coalesce(when(isZero, lit(null)).otherwise(-1.0) > $"x",
             coalesce($"id".cast("double"), tenByY) > 0),
           isZero || ($"id" < 3 && tenByY > 1),
           (isZero && ($"id" > 0 || tenByY > 1)) || $"x" > 5,
