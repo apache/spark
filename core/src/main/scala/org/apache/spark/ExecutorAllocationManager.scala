@@ -109,7 +109,7 @@ private[spark] class ExecutorAllocationManager(
     clock: Clock = new SystemClock(),
     resourceProfileManager: ResourceProfileManager,
     reliableShuffleStorage: Boolean,
-    isShuffleReliablyStored: Int => Boolean = _ => false)
+    isShuffleReliablyStored: Int => Boolean)
   extends Logging {
 
   allocationManager =>
@@ -257,7 +257,8 @@ private[spark] class ExecutorAllocationManager(
       }
     }
 
-    if (shuffleTrackingEnabled && (shuffleDecommissionEnabled || reliableShuffleStorage)) {
+    // With reliable storage, shuffle tracking covers only shuffles that are not reliably stored.
+    if (shuffleTrackingEnabled && shuffleDecommissionEnabled) {
       logWarning("You are enabling both shuffle tracking and other DA supported mechanism, " +
         "which will cause idle executors not to be released in a timely, " +
         "please check the configurations.")

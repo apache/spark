@@ -401,7 +401,8 @@ private[spark] class ExecutorMonitor(
          * has been committed.
          */
         event.blockUpdatedInfo.blockId match {
-          case ShuffleDataBlockId(shuffleId, _, _) => exec.addShuffle(shuffleId)
+          case ShuffleDataBlockId(shuffleId, _, _) if !isShuffleReliablyStored(shuffleId) =>
+            exec.addShuffle(shuffleId)
           case _ => // For now we only update on data blocks
         }
       }

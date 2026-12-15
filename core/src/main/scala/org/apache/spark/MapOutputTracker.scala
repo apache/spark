@@ -1227,7 +1227,7 @@ private[spark] class MapOutputTrackerMaster(
   override def containsShuffle(shuffleId: Int): Boolean = shuffleStatuses.contains(shuffleId)
 
   /** Whether this shuffle's output survives executor or host loss. False for unknown shuffles. */
-  override def isReliablyStored(shuffleId: Int): Boolean = {
+  def isReliablyStored(shuffleId: Int): Boolean = {
     shuffleStatuses.get(shuffleId).exists(_.isReliablyStored)
   }
 

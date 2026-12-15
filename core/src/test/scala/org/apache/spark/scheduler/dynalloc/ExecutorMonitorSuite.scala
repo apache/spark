@@ -384,7 +384,7 @@ class ExecutorMonitorSuite extends SparkFunSuite {
     assert(monitor.timedOutExecutors(idleDeadline) === Seq("1"))
   }
 
-  test("shuffle tracking ignores reliably stored shuffles") {
+  test("SPARK-59806: shuffle tracking ignores reliably stored shuffles") {
     val bus = mockListenerBus()
     conf.set(DYN_ALLOCATION_SHUFFLE_TRACKING_ENABLED, true).set(SHUFFLE_SERVICE_ENABLED, false)
     monitor = new ExecutorMonitor(
@@ -417,6 +417,19 @@ class ExecutorMonitorSuite extends SparkFunSuite {
     assert(monitor.timedOutExecutors(shuffleDeadline).toSet === Set("1", "2"))
   }
 
+
+  test("SPARK-59806: a migrated block of a reliably stored shuffle does not pin the executor") {
+    val bus = mockListenerBus()
+    conf.set(DYN_ALLOCATION_SHUFFLE_TRACKING_ENABLED, true).set(SHUFFLE_SERVICE_ENABLED, false)
+    monitor = new ExecutorMonitor(conf, client, bus, clock, allocationManagerSource(),
+      isShuffleReliablyStored = _ == 0)
+    knownExecs += "1"
+    monitor.onExecutorAdded(SparkListenerExecutorAdded(clock.getTimeMillis(), "1", execInfo))
+    monitor.onBlockUpdated(shuffleUpdate(0, "1"))
+    assert(monitor.timedOutExecutors(idleDeadline) === Seq("1"))
+    monitor.onBlockUpdated(shuffleUpdate(1, "1"))
+    assert(monitor.timedOutExecutors(shuffleDeadline).isEmpty)
+  }
 
   test("SPARK-28839: Avoids NPE in context cleaner when shuffle service is on") {
     val bus = mockListenerBus()
@@ -571,6 +584,12 @@ class ExecutorMonitorSuite extends SparkFunSuite {
     SparkListenerBlockUpdated(
       BlockUpdatedInfo(BlockManagerId(execId, "1.example.com", 42),
         RDDBlockId(rddId, splitIndex), level, 1L, 0L))
+  }
+
+  private def shuffleUpdate(shuffleId: Int, execId: String): SparkListenerBlockUpdated = {
+    SparkListenerBlockUpdated(
+      BlockUpdatedInfo(BlockManagerId(execId, "1.example.com", 42),
+        ShuffleDataBlockId(shuffleId, 0L, 0), StorageLevel.DISK_ONLY, 1L, 1L))
   }
 
   /**

@@ -735,7 +735,8 @@ class SparkContext(config: SparkConf) extends Logging {
               schedulerBackend.asInstanceOf[ExecutorAllocationClient], listenerBus, _conf,
               cleaner = cleaner, resourceProfileManager = resourceProfileManager,
               reliableShuffleStorage = _shuffleDriverComponents.supportsReliableStorage(),
-              isShuffleReliablyStored = _dagScheduler.isShuffleReliablyStored))
+              isShuffleReliablyStored =
+                _env.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster].isReliablyStored))
           case _ =>
             None
         }
