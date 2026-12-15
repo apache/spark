@@ -3501,7 +3501,7 @@ class DataFrameSuite extends SharedSparkSession
           coalesce(first, $"id".cast("double"), tenByY) > 0,
           coalesce(first, coalesce($"id".cast("double"), tenByY)) > 0,
           coalesce(first, coalesce($"id", tenByY.cast("long")).cast("double")) > 0,
-          coalesce(when(isZero, lit(null)).otherwise(false) === true,
+          coalesce(when(isZero, lit(null)).otherwise(-1.0) > 0,
             coalesce($"id".cast("double"), tenByY) > 0),
           isZero || ($"id" < 3 && tenByY > 1),
           (isZero && ($"id" > 0 || tenByY > 1)) || $"x" > 5,
@@ -3550,11 +3550,11 @@ class DataFrameSuite extends SharedSparkSession
             .select($"d".cast("string")), Seq(Row("-0.0"), Row("0.0")))
         }
         checkAnswer(df.where($"t".isin($"d".cast("string"),
-            coalesce($"id".cast("string"), tenByY.cast("string"))) === true &&
+            coalesce($"id".cast("string"), tenByY.cast("string"))) <=> true &&
             $"d" === 0.0 && $"id" === 7).select($"d".cast("string")),
           Seq(Row("-0.0"), Row("0.0")))
-        checkAnswer(df.where((functions.size($"arr") > 0 || $"s".cast("int").between(1, 100)) &&
-            $"arr" === array(lit(1.0))).select($"id"),
+        checkAnswer(df.where(($"arr".cast("string") === "[1.0]" ||
+            $"s".cast("int").between(1, 100)) && $"arr" === array(lit(1.0))).select($"id"),
           Seq(Row(7L), Row(7L)))
       }
     }

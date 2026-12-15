@@ -46,6 +46,21 @@ class ConstantPropagationSuite extends PlanTest {
           BooleanSimplification) :: Nil
   }
 
+  /**
+   * [[Optimize]] with [[NullPropagation]], which removes the operands of a COALESCE after one that
+   * is not NULL.
+   */
+  object OptimizeWithNullPropagation extends RuleExecutor[LogicalPlan] {
+    val batches =
+      Batch("AnalysisNodes", Once,
+        EliminateSubqueryAliases) ::
+        Batch("ConstantPropagation", FixedPoint(10),
+          ConstantPropagation,
+          ConstantFolding,
+          BooleanSimplification,
+          NullPropagation) :: Nil
+  }
+
   val testRelation = LocalRelation($"a".int, $"b".int, $"c".int, $"d".int.notNull)
 
   private val columnA = $"a"
@@ -379,11 +394,12 @@ class ConstantPropagationSuite extends PlanTest {
       // A constant that holds a zero of a DOUBLE or a FLOAT does not go into an expression that
       // can tell it from the zero of the other sign: with `d = 0.0`, `CAST(d AS STRING) = '0.0'`
       // would be TRUE, but is FALSE on a row with `d` = -0.0. So such an operand does not end its
-      // operator, also with a negative zero or a FLOAT.
+      // operator, also with a negative zero, compared with '-0.0', or a FLOAT.
       Seq(DoubleType -> Literal(0.0), DoubleType -> Literal(-0.0), FloatType -> Literal(0.0f),
           FloatType -> Literal(-0.0f)).foreach { case (dt, zero) =>
         val zeros = LocalRelation(AttributeReference("d", dt)(), $"y".double)
-        val signedZero = $"d".cast(StringType) === "0.0" || tenDividedBy($"y") > 1.0
+        val signedZero = $"d".cast(StringType) === zero.value.toString ||
+          tenDividedBy($"y") > 1.0
         checkOrdered(zeros, signedZero && $"d" === zero, $"d" === zero && signedZero)
       }
       // It keeps `d` also where an operand after it, or one inside such an operand, ends its
@@ -398,28 +414,33 @@ class ConstantPropagationSuite extends PlanTest {
         (dIsZero || ($"id" < 3L && tenDividedBy($"y") > 1.0)) -> dIsZero,
         ((dIsZero && ($"id" > 0L || tenDividedBy($"y") > 1.0)) || $"x" > 5L) ->
           (dIsZero || $"x" > 5L),
-        ((dIsZero && Coalesce(Seq($"id" > 0L, tenDividedBy($"y") > 1.0))) || $"x" > 5L) ->
-          ((dIsZero && Coalesce(Seq(Literal(true), tenDividedBy($"y") > 1.0))) || $"x" > 5L),
         ($"x" > 5L || (dIsZero && ($"id" > 3L || tenDividedBy($"y") > 1.0))) ->
           ($"x" > 5L || dIsZero),
         ((dIsZero && IsNotNull($"id" < 3L && tenDividedBy($"y") > 1.0)) || $"x" > 5L) ->
           (dIsZero || $"x" > 5L),
-        (In($"s", Seq($"d".cast(StringType), Coalesce(Seq($"id".cast(StringType),
-          tenDividedBy($"y").cast(StringType))))) === true) ->
-          (In($"s", Seq($"d".cast(StringType), Coalesce(Seq(Literal("7"),
-            tenDividedBy($"y").cast(StringType))))) === true),
-        (Coalesce(Seq(ifZero, Coalesce(Seq($"id".cast(DoubleType), tenDividedBy($"y"))))) >
-          0.0) -> (Coalesce(Seq(ifZero, Coalesce(Seq(Literal(7.0), tenDividedBy($"y"))))) > 0.0),
-        (Coalesce(Seq(ifZero, Coalesce(Seq($"id", tenDividedBy($"y").cast(LongType)))
-          .cast(DoubleType))) > 0.0) -> (Coalesce(Seq(ifZero,
-          Coalesce(Seq(Literal(7L), tenDividedBy($"y").cast(LongType))).cast(DoubleType))) > 0.0),
-        (Coalesce(Seq(If(dIsZero, Literal(null, BooleanType), Literal(false)) === true,
-          Coalesce(Seq($"id".cast(DoubleType), tenDividedBy($"y"))) > 0.0))) ->
-          Coalesce(Seq(If(dIsZero, Literal(null, BooleanType), Literal(false)) === true,
-            Coalesce(Seq(Literal(7.0), tenDividedBy($"y"))) > 0.0))
       ).foreach { case (written, expected) =>
         checkOrdered(withX, written && $"d" === 0.0 && $"id" === 7L,
           $"d" === 0.0 && $"id" === 7L && expected)
+      }
+      // Also in a COALESCE or an IN, where an operand that ends an operator is kept with the ones
+      // after it, which can fail, until `NullPropagation` removes them, so these run with it.
+      Seq[(Expression, Expression)](
+        ((dIsZero && Coalesce(Seq($"id" > 0L, tenDividedBy($"y") > 1.0))) || $"x" > 5L) ->
+          (dIsZero || $"x" > 5L),
+        (In($"s", Seq($"d".cast(StringType), Coalesce(Seq($"id".cast(StringType),
+          tenDividedBy($"y").cast(StringType))))) === true) ->
+          (In($"s", Seq($"d".cast(StringType), Literal("7"))) === true),
+        (Coalesce(Seq(ifZero, Coalesce(Seq($"id".cast(DoubleType), tenDividedBy($"y"))))) >
+          0.0) -> (Coalesce(Seq(ifZero, Literal(7.0))) > 0.0),
+        (Coalesce(Seq(ifZero, Coalesce(Seq($"id", tenDividedBy($"y").cast(LongType)))
+          .cast(DoubleType))) > 0.0) -> (Coalesce(Seq(ifZero, Literal(7.0))) > 0.0),
+        (Coalesce(Seq(If(dIsZero, Literal(null, BooleanType), Literal(false)) === true,
+          Coalesce(Seq($"id".cast(DoubleType), tenDividedBy($"y"))) > 0.0))) ->
+          Coalesce(Seq(If(dIsZero, Literal(null, BooleanType), Literal(false)) === true,
+            Literal(true)))
+      ).foreach { case (written, expected) =>
+        checkOrdered(withX, written && $"d" === 0.0 && $"id" === 7L,
+          $"d" === 0.0 && $"id" === 7L && expected, OptimizeWithNullPropagation)
       }
       // But not an operand that a constant would end a COALESCE with after one that is not taken
       // as one that can not fail, as `ifZero`, which tells the zeros apart.
@@ -615,9 +636,12 @@ class ConstantPropagationSuite extends PlanTest {
   }
 
   /** Checks the optimized plan also in the order of the conjuncts, which `comparePlans` sorts. */
-  private def checkOrdered(child: LogicalPlan, condition: Expression, expected: Expression)
-    : Unit = {
-    val optimized = Optimize.execute(child.where(condition).analyze)
+  private def checkOrdered(
+      child: LogicalPlan,
+      condition: Expression,
+      expected: Expression,
+      optimizer: RuleExecutor[LogicalPlan] = Optimize): Unit = {
+    val optimized = optimizer.execute(child.where(condition).analyze)
     val expectedPlan = child.where(expected).analyze
     comparePlans(optimized, expectedPlan)
     assert(conjuncts(optimized) == conjuncts(expectedPlan))
@@ -924,6 +948,12 @@ class ConstantPropagationSuite extends PlanTest {
         $"x" > 0L && ($"id" > 0L || tenDividedBy($"i") > 1.0) && $"i" === 0 &&
           $"id" === Literal(7).cast(LongType),
         $"x" > 0L && $"i" === 0 && $"id" === 7L)
+      // Also with an equality over a column that can not fail, `id = 7`, which then goes first, as
+      // `i = 0`, after the conjunct that is replaced, can fail.
+      checkOrdered(projected,
+        ($"x" > 0L || tenDividedBy($"i") > 1.0) && $"i" === 0 && $"id" === 7L &&
+          $"x" === Literal(7).cast(LongType),
+        $"id" === 7L && $"i" === 0 && $"x" === 7L)
       // Also where that can fail, after which `id = 7` goes first, so that it runs only on the rows
       // where `id` is 7, also where no conjunct after it can fail.
       checkOrdered(projected,
