@@ -361,6 +361,12 @@ class ConstantPropagationSuite extends PlanTest {
           columnA.cast(DoubleType), tenDividedBy(columnB))) > 0.0 && columnA === 5,
         Coalesce(Seq(Literal(null, DoubleType), Literal(5.0), tenDividedBy(columnB))) > 0.0 &&
           columnA === 5)
+      // Also where that one can fail as written, but not as rewritten.
+      checkOrdered(testRelation,
+        Coalesce(Seq(If(columnA > 3, Literal(null, DoubleType), tenDividedBy(columnA)),
+          columnA.cast(DoubleType), tenDividedBy(columnB))) > 0.0 && columnA === 5,
+        Coalesce(Seq(Literal(null, DoubleType), Literal(5.0), tenDividedBy(columnB))) > 0.0 &&
+          columnA === 5)
       // Here the one that ends it, `10 / b > 1.0 OR a > 3`, can fail as rewritten, so the operand
       // before it keeps `a`: a row with `a` = 1, where the first operand is TRUE, does not run the
       // division. It keeps `a` also after `BooleanSimplification` folds that one to TRUE, as an
@@ -383,7 +389,9 @@ class ConstantPropagationSuite extends PlanTest {
         Coalesce(Seq(If(columnA > 3, Literal(null, DoubleType), Literal(1.0)),
           tenDividedBy(columnC))) > 0.0,
         ((columnA > 3 || tenDividedBy(columnC) > 1.0) && tenDividedBy(columnB) > 1.0) ||
-          columnB > 0
+          columnB > 0,
+        // Nothing ends an IN.
+        In(columnB, Seq(columnA, tenDividedBy(columnC).cast(IntegerType)))
       ).foreach { kept =>
         checkOrdered(testRelation, kept && columnA === 5, columnA === 5 && kept)
       }
@@ -407,8 +415,8 @@ class ConstantPropagationSuite extends PlanTest {
         checkOrdered(zeros, signedZero && $"d" === zero, $"d" === zero && signedZero)
       }
       // It keeps `d` also where an operand after it, or one inside such an operand, ends its
-      // operator, which removes the operands after that one, e.g. `id < 3` here, also where it is
-      // the value of a COALESCE, and also where the constant of `d` comes from elsewhere: once
+      // operator, which removes the operands after that one, e.g. `id < 3` here, and also where
+      // the constant of `d` comes from elsewhere: once
       // `CAST(0 AS DOUBLE)` is folded, or from `d = 0.0` around the OR that the AND with `id = 7`
       // is in, which is rewritten with `id = 7` alone.
       val withX = LocalRelation($"d".double, $"y".double, $"id".long, $"x".long, $"s".string)
@@ -426,7 +434,15 @@ class ConstantPropagationSuite extends PlanTest {
         checkOrdered(withX, written && $"d" === 0.0 && $"id" === 7L,
           $"d" === 0.0 && $"id" === 7L && expected)
       }
-      // Also in a COALESCE or an IN, where an operand that ends an operator is kept with the ones
+      val endsAfter = dIsZero || ($"id" < 3L && tenDividedBy($"y") > 1.0)
+      checkOrdered(withX, endsAfter && $"d" === -0.0 && $"id" === 7L,
+        $"d" === -0.0 && $"id" === 7L && dIsZero)
+      checkOrdered(withX, endsAfter && $"d" === Literal(0).cast(DoubleType) && $"id" === 7L,
+        $"d" === 0.0 && $"id" === 7L && dIsZero)
+      checkOrdered(withX, (($"id" === 7L && endsAfter) || $"x" > 5L) && $"d" === 0.0,
+        $"d" === 0.0 && (($"id" === 7L && dIsZero) || $"x" > 5L))
+      // Also in a COALESCE or an IN, also where the operand is the value of a COALESCE, where an
+      // operand that ends an operator is kept with the ones
       // after it, which can fail, until `NullPropagation` removes them, so these run with it.
       Seq[(Expression, Expression)](
         ((dIsZero && Coalesce(Seq($"id" > 0L, tenDividedBy($"y") > 1.0))) || $"x" > 5L) ->
@@ -451,13 +467,6 @@ class ConstantPropagationSuite extends PlanTest {
       val endsAfterIfZero = Coalesce(Seq(ifZero, $"id".cast(DoubleType), tenDividedBy($"y"))) > 0.0
       checkOrdered(withX, endsAfterIfZero && $"d" === 0.0 && $"id" === 7L,
         $"d" === 0.0 && $"id" === 7L && endsAfterIfZero)
-      val endsAfter = dIsZero || ($"id" < 3L && tenDividedBy($"y") > 1.0)
-      checkOrdered(withX, endsAfter && $"d" === -0.0 && $"id" === 7L,
-        $"d" === -0.0 && $"id" === 7L && dIsZero)
-      checkOrdered(withX, endsAfter && $"d" === Literal(0).cast(DoubleType) && $"id" === 7L,
-        $"d" === 0.0 && $"id" === 7L && dIsZero)
-      checkOrdered(withX, (($"id" === 7L && endsAfter) || $"x" > 5L) && $"d" === 0.0,
-        $"d" === 0.0 && (($"id" === 7L && dIsZero) || $"x" > 5L))
       // An operand over `y`, which has no constant, does not stop one that ends the OR.
       Seq(
         ($"id" > 0L || $"y" > 5.0) || tenDividedBy($"x") > 1.0,
@@ -609,6 +618,9 @@ class ConstantPropagationSuite extends PlanTest {
       checkOrdered(projected,
         (shortOfI || ($"x" > 0L && ($"id" > 0L || tenDividedBy($"x") > 1.0))) && $"id" === 7L,
         $"id" === 7L && (shortOfI || $"x" > 0L))
+      checkOrdered(projected,
+        shortOfI || ($"id" === 7L && ($"id" > 0L || tenDividedBy($"x") > 1.0)),
+        shortOfI || $"id" === 7L)
       // Also where it has no constant at all, as another rule may make one later, e.g.
       // `OptimizeIn` makes `d IN (0.0)` an equality.
       val inZero =
