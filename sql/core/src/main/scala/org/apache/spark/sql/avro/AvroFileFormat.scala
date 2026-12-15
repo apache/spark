@@ -59,7 +59,7 @@ private[sql] class AvroFileFormat extends FileFormat
       spark: SparkSession,
       options: Map[String, String],
       files: Seq[FileStatus]): Option[StructType] = {
-    AvroUtils.inferSchema(spark, options, files, supportsArchiveScan = true)
+    AvroUtils.inferSchema(spark, options, files)
   }
 
   override def shortName(): String = "avro"
