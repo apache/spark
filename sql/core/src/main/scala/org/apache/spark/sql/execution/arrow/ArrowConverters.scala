@@ -427,19 +427,23 @@ private[sql] object ArrowConverters extends Logging {
       closeAll(resources.toSeq.reverse: _*)
     }
 
-    override def hasNext: Boolean = rowIterAndSchema._1.hasNext || {
-      if (arrowBatchIter.hasNext) {
-        rowIterAndSchema = nextBatch()
-        if (schema != rowIterAndSchema._2) {
-          throw new IllegalArgumentException(
-            s"ArrowBatch iterator contain 2 batches with" +
-              s" different schema: $schema and ${rowIterAndSchema._2}")
+    override def hasNext: Boolean = {
+      // Skip over empty batches: a zero-row batch must not hide the rows of
+      // the batches that follow it.
+      while (!rowIterAndSchema._1.hasNext) {
+        if (arrowBatchIter.hasNext) {
+          rowIterAndSchema = nextBatch()
+          if (schema != rowIterAndSchema._2) {
+            throw new IllegalArgumentException(
+              s"ArrowBatch iterator contain 2 batches with" +
+                s" different schema: $schema and ${rowIterAndSchema._2}")
+          }
+        } else {
+          closeAll(resources.toSeq.reverse: _*)
+          return false
         }
-        rowIterAndSchema._1.hasNext
-      } else {
-        closeAll(resources.toSeq.reverse: _*)
-        false
       }
+      true
     }
 
     override def next(): InternalRow = rowIterAndSchema._1.next()
