@@ -1864,7 +1864,8 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       assert(assignedAddr("named_struct('ZIP', '98101', 'City', 'SEA')") == Row("SEA", "98101"))
       // The dotless i and i have different lower cases but the same upper case, I, so
       // `String.equalsIgnoreCase` matches them.
-      assert(assignedAddr("named_struct('z\u0131p', '98101', 'c\u0131ty', 'SEA')") ==
+      val dotlessI = Character.toString(0x131)
+      assert(assignedAddr(s"named_struct('z${dotlessI}p', '98101', 'c${dotlessI}ty', 'SEA')") ==
         Row("SEA", "98101"))
       assert(assignedAddr("CAST(NULL AS STRUCT<zip: STRING, city: STRING>)") == null)
       // The field names of the column in its order.
@@ -2014,6 +2015,28 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       // A computed map is evaluated once, rather than once for its keys and once for its values.
       assert(places.collect { case c: CaseWhen => c }.size == 1, places.treeString)
       checkUpdatedRows(update, Seq(Row(Map("hq" -> Row(47.6, 1.0))), Row(null)))
+    }
+  }
+
+  test("SPARK-62961: the analyzed value of a computed struct or map that is matched by name " +
+      "evaluates without the optimizer") {
+    withNestedStructTable {
+      // The analyzed value is evaluated directly, without rewriting it first, as a data source may
+      // do with the assignments of UPDATE.
+      def evaluated(column: String, value: String): Any = {
+        val update = analyzeWithSession(s"UPDATE t SET $column = $value").asInstanceOf[UpdateTable]
+        val assigned = update.assignments.head.value
+        CatalystTypeConverters.convertToScala(assigned.eval(), assigned.dataType)
+      }
+      assert(evaluated("info", "CASE WHEN true THEN named_struct('n', 1, 'addr', " +
+        "named_struct('zip', '98101', 'city', 'SEA')) END") == Row(Row("SEA", "98101"), 1))
+      assert(evaluated("info", "CASE WHEN false THEN named_struct('n', 1, 'addr', " +
+        "named_struct('zip', '98101', 'city', 'SEA')) END") == null)
+      assert(evaluated("s", "CASE WHEN true THEN named_struct('x', 3, " +
+        "'n', named_struct('b', 1, 'a', 2)) END") == Row(Row(2, 1), 3))
+      assert(evaluated("s", "CAST(NULL AS STRUCT<x: INT, n: STRUCT<b: INT, a: INT>>)") == null)
+      assert(evaluated("m", "map(named_struct('b', 1, 'a', 2), 'v')") == Map(Row(2, 1) -> "v"))
+      assert(evaluated("m", "CAST(NULL AS MAP<STRUCT<b: INT, a: INT>, STRING>)") == null)
     }
   }
 
