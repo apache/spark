@@ -320,10 +320,31 @@ class ComputeCurrentTimeSuite extends PlanTest {
     val lits2 = literals[Long](plan2) ++ literals[Long](stored2)
     assert(lits2.nonEmpty && lits2.toSet.size == 1)
 
+    // A condition that reads the current date only through a TIME to TIMESTAMP cast reads the
+    // same time too.
+    val castCondition = EqualTo(
+      writeTable.output.head, Cast(Literal(0L, TimeType(6)), TimestampType, Some("UTC")))
+    assert(!castCondition.containsPattern(TreePattern.CURRENT_LIKE))
+    val plan3 = Optimize.execute(overwrite(queryWithCurrentTime(), castCondition))
+      .asInstanceOf[OverwriteByExpression]
+    val stored3 = plan3.analyzedQuery.get
+    assert(stored3.analyzed)
+    assert(!stored3.containsPattern(TreePattern.CURRENT_LIKE))
+    assert(!stored3.subqueries.exists(_.containsPattern(TreePattern.CURRENT_LIKE)))
+    // The rewritten condition holds the command's only date literal, the current date in UTC,
+    // and the current timestamp of the stored query, with its subquery, falls on that date.
+    val dates = dateLiterals(plan3)
+    assert(dates.size == 1, plan3)
+    val timestamps = literalsWithType(stored3, TimestampType)
+    assert(timestamps.size == 2 && timestamps.toSet.size == 1, stored3)
+    val timestampDate =
+      DateTimeUtils.microsToDays(timestamps.head.asInstanceOf[Long], ZoneId.of("UTC"))
+    assert(timestampDate == dates.head)
+
     // A stored query without the current time is kept as it is.
     val noTime = LocalRelation(AttributeReference("ts", TimestampType)())
-    val plan3 = Optimize.execute(overwrite(noTime)).asInstanceOf[OverwriteByExpression]
-    assert(plan3.analyzedQuery.get eq noTime)
+    val plan4 = Optimize.execute(overwrite(noTime)).asInstanceOf[OverwriteByExpression]
+    assert(plan4.analyzedQuery.get eq noTime)
   }
 
   test("the stored analyzed query of a command whose own expressions read no current time " +
