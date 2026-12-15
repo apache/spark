@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreeNode
 import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StoredExpressionText, StringUtils, TypeUtils}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper, StoredExpressionText, StringUtils, TypeUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog}
 import org.apache.spark.sql.connector.catalog.constraints.Check
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
@@ -233,7 +233,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       throw QueryCompilationErrors.cannotResolveDataFrameColumn(a)
     }
     val missingCol = a.sql
+    // A column hidden from name lookup cannot satisfy the reference, so it is not proposed.
     val candidates = operator.inputSet.toSeq
+      .filterNot(_.hiddenFromNameLookup)
       .map(attr => attr.qualifier :+ attr.name)
     val orderedCandidates =
       StringUtils.orderSuggestedIdentifiersBySimilarity(missingCol, candidates)

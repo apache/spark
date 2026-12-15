@@ -47,7 +47,7 @@ import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, Origin, TreeNodeTag}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{toPrettySQL, trimTempResolvedColumn}
+import org.apache.spark.sql.catalyst.util.{toPrettySQL, trimTempResolvedColumn, HIDDEN_FROM_NAME_LOOKUP}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns._
 // `View` is excluded to avoid clashing with the logical-plan `View` imported via
 // `org.apache.spark.sql.catalyst.plans.logical._`.
@@ -990,12 +990,16 @@ class Analyzer(
     Batch("Subquery", Once,
       UpdateOuterReferences),
     Batch("Cleanup", fixedPoint,
-      CleanupAliases),
+      CleanupAliases,
+      // Before HandleSpecialCommand, which can take the query out of the children of a command.
+      RemoveHiddenFromNameLookupMarks),
     Batch("HandleSpecialCommand", Once,
       HandleSpecialCommand),
     Batch("Remove watermark for batch query", Once,
       EliminateEventTimeWatermark),
-    Batch("ResolveUnresolvedHaving", Once, ResolveUnresolvedHaving)
+    Batch("ResolveUnresolvedHaving", Once, ResolveUnresolvedHaving),
+    // The plan may only be resolved now.
+    Batch("Remove hidden from name lookup marks", Once, RemoveHiddenFromNameLookupMarks)
   )
 
   /**
@@ -3527,16 +3531,26 @@ class Analyzer(
     }
 
     /**
-     * Set on the [[Project]] of a SELECT list once this rule has extracted from it a generator that
-     * reads lateral column aliases with a window function, with the names of these aliases.
-     * [[pushDownLateralAliases]] evaluates the window functions below that generator, over the
-     * input rows, so this rule then rejects another generator of the SELECT list: had it extracted
-     * the other generator first, the window functions would have seen the rows of the other
-     * generator. If a rewrite drops the tag, the window functions stay evaluated over the input
-     * rows.
+     * Set on each [[Project]] that this rule rebuilds from a SELECT list after extracting a
+     * generator from it. If the extracted generator reads lateral column aliases with a window
+     * function, the value holds the names of these aliases and the generator.
+     * [[pushDownLateralAliases]] evaluates such window functions below the generator, so a SELECT
+     * list with such a generator must not hold another one: the window functions would see either
+     * the input rows or the rows of the other generator, depending on which generator this rule
+     * extracts first.
      */
-    private val WINDOW_ALIAS_GENERATOR_TAG =
-      TreeNodeTag[(Seq[String], Generator)]("windowAliasGenerator")
+    private val EXTRACTED_GENERATOR_TAG =
+      TreeNodeTag[Option[(Seq[String], Generator)]]("extractedGenerator")
+
+    private def withExtractedGeneratorTag(
+        p: Project,
+        newProject: Project,
+        windowAliasGenerator: Option[(Seq[String], Generator)]): Project = {
+      // Copy the tags first: copyTagsFrom only copies tags to a node that has none.
+      newProject.copyTagsFrom(p)
+      newProject.setTagValue(EXTRACTED_GENERATOR_TAG, windowAliasGenerator)
+      newProject
+    }
 
     private def windowAliasInGeneratorError(
         windowAliasNames: Seq[String],
@@ -3555,20 +3569,21 @@ class Analyzer(
      * resolves a [[LateralColumnAliasReference]] in a [[Project]] or an [[Aggregate]], never in a
      * [[Generate]], so this function evaluates the referenced aliases of `projectList`, and
      * transitively the aliases they reference, in a new [[Project]] between `generate` and its
-     * child, under the internal names `_lca_<name>`. The generator and the references to these
-     * aliases in the rest of `projectList` read the new columns, and each alias stays in
-     * `projectList`, reading its column:
+     * child. The generator and the references to these aliases in the rest of `projectList` read
+     * the new columns, and each alias stays in `projectList`, reading its column:
      * {{{
-     *   Project [_lca_a AS a, x]
-     *   +- Generate explode(_lca_a), [x]
-     *      +- Project [<child output>, array(1, 2) AS _lca_a]
+     *   Project [a AS a, x]
+     *   +- Generate explode(a), [x]
+     *      +- Project [<child output>, array(1, 2) AS a]
      *         +- <child>
      * }}}
      * Each alias is thus evaluated once per input row, and the generator and the SELECT list see
-     * the same value. As no column below the SELECT list has the name of an alias, a reference by
-     * name still matches only a preceding alias of the SELECT list, as without the generator. A
-     * pushed-down alias that references another pushed-down alias is resolved by
-     * [[ResolveLateralColumnAliasReference]] in the new [[Project]].
+     * the same value. The new columns have the names of their aliases and, while the query is
+     * resolved, are hidden from name lookup (see HIDDEN_FROM_NAME_LOOKUP and
+     * [[RemoveHiddenFromNameLookupMarks]]), so a reference by name still matches only a preceding
+     * alias of the SELECT list, as without the generator, and an item that reads a new column is
+     * named after its alias. A pushed-down alias that references another pushed-down alias is
+     * resolved by [[ResolveLateralColumnAliasReference]] in the new [[Project]].
      *
      * @param p the [[Project]] of the SELECT list.
      * @param projectList the SELECT list, with the generator replaced by its output attributes.
@@ -3598,18 +3613,18 @@ class Analyzer(
           case a: Alias if pushedDownIds.contains(a.exprId) => a
         }
         // The window functions of the pushed-down aliases are evaluated below the generator. If
-        // another generator of the SELECT list was extracted before, its Generate is the child,
-        // and if one is still in the SELECT list, this rule extracts it above, so the window
-        // functions would see either the input rows or the rows of the other generator,
-        // depending on which generator this rule extracts first.
-        val windowAliasNames =
-          pushedDownAliases.filter(_.containsPattern(WINDOW_EXPRESSION)).map(_.name)
-        val afterOtherGenerator = generate.child match {
-          case g: Generate => g.qualifier.isEmpty
-          case _ => false
-        }
+        // this rule extracted another generator of the SELECT list before (see
+        // EXTRACTED_GENERATOR_TAG), that generator is below, and if one is still in the SELECT
+        // list, this rule extracts it above, so the window functions would see either the input
+        // rows or the rows of the other generator, depending on which generator this rule
+        // extracts first. A window function in a subquery sees the rows of the subquery, and
+        // `exists` does not enter subquery plans.
+        val windowAliasNames = pushedDownAliases
+          .filter(_.child.exists(_.isInstanceOf[WindowExpression]))
+          .map(_.name)
         if (windowAliasNames.nonEmpty &&
-            (afterOtherGenerator || projectList.exists(hasGenerator))) {
+            (p.getTagValue(EXTRACTED_GENERATOR_TAG).isDefined ||
+              projectList.exists(hasGenerator))) {
           throw windowAliasInGeneratorError(windowAliasNames, generate.generator)
         }
         // The columns that hold the pushed-down aliases below the generator, by alias ID.
@@ -3635,11 +3650,15 @@ class Analyzer(
           // With the columns of the aliases it reads, the alias has the data type and metadata,
           // such as a column comment, of the query with the aliases written out.
           val writtenOut = a.withNewChildren(Seq(readColumns(a.child))).asInstanceOf[Alias]
-          val newAlias = Alias(readColumns(a.child, keepReference = true), s"_lca_${a.name}")(
-            explicitMetadata = Some(writtenOut.metadata))
+          // Only the new alias marks its column as hidden from name lookup: the generator and the
+          // SELECT list read the column through an attribute with the metadata of `writtenOut`.
+          val newAlias = Alias(readColumns(a.child, keepReference = true), a.name)(
+            explicitMetadata = Some(new MetadataBuilder()
+              .withMetadata(writtenOut.metadata)
+              .putBoolean(HIDDEN_FROM_NAME_LOOKUP, true)
+              .build()))
           columns(a.exprId) = AttributeReference(
-            newAlias.name, writtenOut.dataType, writtenOut.nullable, writtenOut.metadata)(
-            newAlias.exprId)
+            a.name, writtenOut.dataType, writtenOut.nullable, writtenOut.metadata)(newAlias.exprId)
           newAlias
         }
         val newGenerator = trimAliases(readColumns(generate.generator)).asInstanceOf[Generator]
@@ -3660,12 +3679,10 @@ class Analyzer(
           case a: Attribute if a.resolved && newOutput.contains(a) => newOutput(a)
           case e => readColumns(e).asInstanceOf[NamedExpression]
         }
-        val newProject = Project(newProjectList, newGenerate)
-        if (windowAliasNames.nonEmpty) {
-          newProject.copyTagsFrom(p)
-          newProject.setTagValue(WINDOW_ALIAS_GENERATOR_TAG, (windowAliasNames, generate.generator))
-        }
-        Some(newProject)
+        val windowAliasGenerator =
+          if (windowAliasNames.nonEmpty) Some((windowAliasNames, generate.generator)) else None
+        Some(withExtractedGeneratorTag(
+          p, Project(newProjectList, newGenerate), windowAliasGenerator))
       }
     }
 
@@ -3764,15 +3781,15 @@ class Analyzer(
         resolvedGenerator match {
           case Some(g) =>
             // A generator that reads a lateral column alias with a window function was extracted
-            // from this SELECT list before, see WINDOW_ALIAS_GENERATOR_TAG.
-            p.getTagValue(WINDOW_ALIAS_GENERATOR_TAG).foreach { case (names, generator) =>
+            // from this SELECT list before, see EXTRACTED_GENERATOR_TAG.
+            p.getTagValue(EXTRACTED_GENERATOR_TAG).flatten.foreach { case (names, generator) =>
               throw windowAliasInGeneratorError(names, generator)
             }
             if (g.generator.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE)) {
               // The generator reads lateral column aliases, which must be evaluated below it.
               pushDownLateralAliases(p, newProjectList, g).getOrElse(p)
             } else {
-              Project(newProjectList, g)
+              withExtractedGeneratorTag(p, Project(newProjectList, g), windowAliasGenerator = None)
             }
           case None => p
         }
@@ -4677,11 +4694,16 @@ class Analyzer(
         }
     }
 
-    /** Check if the resolved child plan already contains a Window node (from SELECT list). */
+    /**
+     * Check if the resolved child plan already contains a Window node (from SELECT list), also
+     * below a generator of the SELECT list, which evaluates below it the window functions that
+     * its generator reads.
+     */
     private def hasWindowInPlan(plan: LogicalPlan): Boolean = plan match {
       case _: Window => true
       case p: Project => hasWindowInPlan(p.child)
       case f: Filter => hasWindowInPlan(f.child)
+      case g: Generate => hasWindowInPlan(g.child)
       case _ => false
     }
   }
@@ -4933,6 +4955,38 @@ object RemoveTempResolvedColumn extends Rule[LogicalPlan] {
           } else {
             t.child
           }
+      }
+    }
+  }
+}
+
+/**
+ * Removes [[HIDDEN_FROM_NAME_LOOKUP]] from a resolved plan. [[Analyzer.ExtractGenerator]] sets it
+ * on the columns that it adds below a generator for the lateral column aliases that the generator
+ * reads, so that no name lookup finds them while the query is resolved. Once the plan is resolved,
+ * no name lookup reaches them, and the optimizer may make such a column, or the alias that
+ * produces it, an output of the query, which must not hide that output from later name lookups,
+ * for example after it is written to files and read back.
+ */
+object RemoveHiddenFromNameLookupMarks extends Rule[LogicalPlan] {
+  private def unmark(metadata: Metadata): Metadata =
+    metadata.withKeyRemoved(HIDDEN_FROM_NAME_LOOKUP)
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    // An unresolved plan fails analysis, and the error proposes no marked column.
+    if (!plan.resolved || !plan.containsPattern(GENERATE)) {
+      plan
+    } else {
+      AnalysisHelper.allowInvokingTransformsInAnalyzer {
+        plan.transformUpWithSubqueries { case p =>
+          p.transformExpressions {
+            case a: Alias if a.explicitMetadata.exists(_.contains(HIDDEN_FROM_NAME_LOOKUP)) =>
+              Alias(a.child, a.name)(
+                a.exprId, a.qualifier, a.explicitMetadata.map(unmark), a.nonInheritableMetadataKeys)
+            case a: AttributeReference if a.metadata.contains(HIDDEN_FROM_NAME_LOOKUP) =>
+              a.withMetadata(unmark(a.metadata))
+          }
+        }
       }
     }
   }

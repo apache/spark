@@ -104,8 +104,10 @@ package object expressions  {
     // the DataFrame API) are unaddressable by any column reference, whose name parts are never
     // null. Exclude them from the case-insensitive name maps below so that grouping by the
     // lower-cased name does not throw a NullPointerException during resolution (SPARK-57725).
+    // Attributes hidden from name lookup (see HIDDEN_FROM_NAME_LOOKUP) are excluded as well.
     // Filter attrsArray (not attrs) to avoid re-traversing a possibly linked-list attrs.
-    @transient private lazy val namedAttrs: Seq[Attribute] = attrsArray.filter(_.name != null).toSeq
+    @transient private lazy val namedAttrs: Seq[Attribute] =
+      attrsArray.filter(a => a.name != null && !a.hiddenFromNameLookup).toSeq
 
     @transient private lazy val exprIdToOrdinal = {
       val arr = attrsArray

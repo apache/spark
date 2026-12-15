@@ -153,6 +153,9 @@ SELECT 1 AS a, 2 AS b, explode(array(a)) AS x, b + 1 AS c;
 -- reference to an LCA that a generator reads, before the LCA, should fail
 SELECT a AS z, 1 AS a, explode(array(a)) AS col;
 
+-- reference to an LCA that a generator reads, after the generator, should keep the LCA name
+SELECT 1 AS a, explode(array(a)) AS col, a;
+
 -- generator with LCA in argument and the same LCA after the generator should work
 SELECT array(1, 2) AS arr, explode(arr) AS col, size(arr) AS n;
 
@@ -182,6 +185,22 @@ FROM VALUES (1), (2) AS t(id);
 SELECT id, count(*) OVER () AS cnt, explode(array(1, 2)) AS x, explode(array(cnt)) AS col
 FROM VALUES (1), (2) AS t(id);
 
+-- generator with LCA on a window function in argument over a generator in FROM should work
+SELECT count(*) OVER () AS cnt, explode(array(cnt)) AS col
+FROM explode(array(1, 2));
+
+-- generator with LCA on a window function in argument after another generator that reads a
+-- hidden column should fail
+SELECT count(*) OVER () AS cnt, explode(array(t1.c1, t2.c1)) AS x, explode(array(cnt)) AS col
+FROM (VALUES (1), (2)) AS t1(c1)
+FULL OUTER JOIN (VALUES (2), (3)) AS t2(c1)
+USING (c1);
+
+-- QUALIFY on an LCA on a window function in argument of a generator should work
+SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col
+FROM VALUES (1), (2) AS t(id)
+QUALIFY cnt > 1;
+
 -- generator with LCA on an aggregate function in argument should work
 SELECT count(*) AS cnt, explode(array(cnt, cnt + 1)) AS col
 FROM VALUES (1), (2) AS t(id);
@@ -200,6 +219,10 @@ SELECT explode(array(1, 2, 3)) as col, count(*) OVER ();
 
 -- generator with window function and aggregate together resolves in order Aggregate -> Window -> Generator
 SELECT explode(array(1, 2, 3)), count(*) OVER (), count(*);
+
+-- QUALIFY on a window function with a generator and an aggregate should work
+SELECT explode(array(1, 2, 3)) AS col, count(*) OVER () AS cnt, count(*) AS n
+QUALIFY cnt > 0;
 
 -- generator LCA left-to-right should work
 SELECT explode(array(array(0), array(1), array(2))) as arr, explode(arr) as col;

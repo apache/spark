@@ -222,9 +222,21 @@ package object util extends Logging {
    */
   val AGGREGATED_ACCESS_ONLY = "__aggregated_access_only"
 
+  /**
+   * If set, no column reference by name resolves to this column, and it is never proposed for an
+   * unresolved column: the name lookup of
+   * [[org.apache.spark.sql.catalyst.expressions.AttributeSeq]] skips it. The analyzer sets it on
+   * the columns that it adds below a generator to evaluate the lateral column aliases that the
+   * generator reads, and removes it once the query is resolved.
+   */
+  val HIDDEN_FROM_NAME_LOOKUP = "__hidden_from_name_lookup"
+
   implicit class MetadataColumnHelper(attr: Attribute) {
 
     def isMetadataCol: Boolean = MetadataAttribute.isValid(attr.metadata)
+
+    def hiddenFromNameLookup: Boolean = attr.metadata.contains(HIDDEN_FROM_NAME_LOOKUP) &&
+      attr.metadata.getBoolean(HIDDEN_FROM_NAME_LOOKUP)
 
     def qualifiedAccessOnly: Boolean = attr.isMetadataCol &&
       attr.metadata.contains(QUALIFIED_ACCESS_ONLY) &&
@@ -269,6 +281,7 @@ package object util extends Logging {
     AUTO_GENERATED_ALIAS,
     METADATA_COL_ATTR_KEY,
     QUALIFIED_ACCESS_ONLY,
+    HIDDEN_FROM_NAME_LOOKUP,
     FIELD_ID_METADATA_KEY,
     FileSourceMetadataAttribute.FILE_SOURCE_METADATA_COL_ATTR_KEY,
     FileSourceConstantMetadataStructField.FILE_SOURCE_CONSTANT_METADATA_COL_ATTR_KEY,
