@@ -163,7 +163,8 @@ public class DataTypes {
   }
 
   /**
-   * Creates a fixed-dimension vector of {@code FloatType} or {@code DoubleType} coordinates.
+   * Creates a VectorDataType with the given coordinate type ({@code FloatType} or
+   * {@code DoubleType}) and dimension.
    * The dimension must be between 1 and 16,384, inclusive.
    *
    * @since 4.5.0

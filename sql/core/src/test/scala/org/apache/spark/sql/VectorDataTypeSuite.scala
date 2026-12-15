@@ -135,7 +135,8 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
             condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
             sqlState = "42K09",
             parameters = Map(
-              // The analyzer quotes the CAST as written in the query.
+              // sqlExpr is Spark's SQL rendering of the resolved CAST (Cast.sql), which
+              // equals the query text here only because the query writes the CAST in that form.
               "sqlExpr" -> ("\"" + cast + "\""),
               "srcType" -> toSQLType(IntegerType),
               "targetType" -> toSQLType(VectorDataType(FloatType, 3))),

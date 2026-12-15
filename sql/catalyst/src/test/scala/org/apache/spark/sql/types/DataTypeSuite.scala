@@ -1903,11 +1903,23 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
 
   test("VectorDataType string forms put the dimension before the coordinate type") {
     val vector = VectorDataType(FloatType, 768)
-    assert(vector.typeName === "vector")
+    assert(vector.typeName === "vector(768,float)")
     assert(vector.simpleString === "vector(768,float)")
     assert(vector.catalogString === "vector(768,float)")
     assert(vector.sql === "VECTOR(768, FLOAT)")
     assert(VectorDataType(DoubleType, 3).sql === "VECTOR(3, DOUBLE)")
+  }
+
+  test("VectorDataType schema trees show the dimension and the coordinate type") {
+    val schema = new StructType()
+      .add("v", VectorDataType(FloatType, 3))
+      .add("a", ArrayType(VectorDataType(DoubleType, 768)))
+    assert(schema.treeString ===
+      """root
+        | |-- v: vector(3,float) (nullable = true)
+        | |-- a: array (nullable = true)
+        | |    |-- element: vector(768,double) (containsNull = true)
+        |""".stripMargin)
   }
 
   test("VectorDataType asNullable returns the same type, since coordinates are never null") {

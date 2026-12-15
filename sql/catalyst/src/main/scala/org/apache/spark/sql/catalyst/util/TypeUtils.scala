@@ -177,10 +177,18 @@ object TypeUtils extends QueryErrorsBase {
     if (!conf.timestampNanosTypesEnabled && containsTimestampNanosType(dataType)) {
       throw DataTypeErrors.timestampNanosTypesNotEnabledError()
     }
-    if (!conf.isFileTypeEnabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
-      throw QueryCompilationErrors.unsupportedFileTypeError()
+    val fileTypeDisabled = !conf.isFileTypeEnabled
+    val vectorTypeDisabled = !conf.isVectorTypeEnabled
+    def isDisabledFileOrVector(t: DataType): Boolean = t match {
+      case _: FileType => fileTypeDisabled
+      case _: VectorDataType => vectorTypeDisabled
+      case _ => false
     }
-    if (!conf.isVectorTypeEnabled && dataType.existsRecursively(_.isInstanceOf[VectorDataType])) {
+    if ((fileTypeDisabled || vectorTypeDisabled) &&
+        dataType.existsRecursively(isDisabledFileOrVector)) {
+      if (fileTypeDisabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
+        throw QueryCompilationErrors.unsupportedFileTypeError()
+      }
       throw DataTypeErrors.vectorTypeNotEnabledError()
     }
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {

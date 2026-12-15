@@ -46,7 +46,7 @@ case class VectorDataType(elementType: DataType, dimension: Int) extends DataTyp
     throw DataTypeErrors.unsupportedVectorCoordinateTypeError(elementType)
   }
 
-  override def typeName: String = "vector"
+  override def typeName: String = s"vector($dimension,${elementType.simpleString})"
 
   override def simpleString: String = s"vector($dimension,${elementType.simpleString})"
 
@@ -55,7 +55,7 @@ case class VectorDataType(elementType: DataType, dimension: Int) extends DataTyp
   override def defaultSize: Int = dimension * elementType.defaultSize
 
   override private[sql] def jsonValue =
-    ("type" -> typeName) ~ ("elementType" -> elementType.jsonValue) ~ ("dimension" -> dimension)
+    ("type" -> "vector") ~ ("elementType" -> elementType.jsonValue) ~ ("dimension" -> dimension)
 
   override private[spark] def asNullable: VectorDataType = this
 

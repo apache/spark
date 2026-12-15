@@ -601,7 +601,7 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
     }
 
     val dimension =
-      try getIntegerValue(ctx.dimension)
+      try ctx.dimension.getText.toInt
       catch {
         case _: NumberFormatException => rejectDimension(ctx.dimension.getText)
       }

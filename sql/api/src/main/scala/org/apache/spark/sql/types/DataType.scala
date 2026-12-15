@@ -462,24 +462,6 @@ object DataType {
         inStructField)
       MapType(keyType, valueType, n)
 
-    case JSortedObject(
-          ("dimension", JInt(dimension)),
-          ("elementType", t: JValue),
-          ("type", JString("vector"))) =>
-      if (!dimension.isValidInt) {
-        throw DataTypeErrors.invalidVectorDimensionError(dimension.toString)
-      }
-      assertValidTypeForCollations(fieldPath, "vector", collationsMap)
-      assertValidTypeForCharVarcharCollations(fieldPath, "vector", charVarcharCollationsMap)
-      val elementType = parseDataType(
-        t,
-        appendFieldToPath(fieldPath, "element"),
-        collationsMap,
-        charVarcharCollationsMap,
-        remainingCharVarcharPaths,
-        inStructField)
-      VectorDataType(elementType, dimension.toInt)
-
     case JSortedObject(("fields", JArray(fields)), ("type", JString("struct"))) =>
       assertValidTypeForCollations(fieldPath, "struct", collationsMap)
       assertValidTypeForCharVarcharCollations(fieldPath, "struct", charVarcharCollationsMap)
@@ -523,6 +505,24 @@ object DataType {
           ("type", JString("udt"))) =>
       assertValidTypeForCharVarcharCollations(fieldPath, "udt", charVarcharCollationsMap)
       new PythonUserDefinedType(parseDataType(v), pyClass, serialized)
+
+    case JSortedObject(
+          ("dimension", JInt(dimension)),
+          ("elementType", t: JValue),
+          ("type", JString("vector"))) =>
+      if (!dimension.isValidInt) {
+        throw DataTypeErrors.invalidVectorDimensionError(dimension.toString)
+      }
+      assertValidTypeForCollations(fieldPath, "vector", collationsMap)
+      assertValidTypeForCharVarcharCollations(fieldPath, "vector", charVarcharCollationsMap)
+      val elementType = parseDataType(
+        t,
+        appendFieldToPath(fieldPath, "element"),
+        collationsMap,
+        charVarcharCollationsMap,
+        remainingCharVarcharPaths,
+        inStructField)
+      VectorDataType(elementType, dimension.toInt)
 
     case other =>
       throw new SparkIllegalArgumentException(

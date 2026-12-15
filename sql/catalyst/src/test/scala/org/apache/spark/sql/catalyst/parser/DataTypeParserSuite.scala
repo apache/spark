@@ -725,6 +725,25 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("VECTOR DDL with a parameter marker as the dimension fails with DIMENSION") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      Seq("?", ":d").foreach { marker =>
+        val declaration = s"VECTOR($marker, FLOAT)"
+        val ddl = s"STRUCT<v: $declaration>"
+        val start = ddl.indexOf(declaration)
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            CatalystSqlParser.parseDataType(ddl)
+          },
+          condition = "INVALID_VECTOR_TYPE.DIMENSION",
+          sqlState = "22023",
+          parameters = Map("dimension" -> marker, "maxDimension" -> "16384"),
+          context = ExpectedContext(fragment = declaration, start = start,
+            stop = start + declaration.length - 1))
+      }
+    }
+  }
+
   test("VECTOR DDL with an unsupported coordinate type fails with COORDINATE_TYPE") {
     val supportedTypes =
       VectorDataType.SUPPORTED_ELEMENT_TYPES.map(t => DataTypeErrors.toSQLType(t)).mkString(", ")
@@ -782,6 +801,22 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
           condition = "PARSE_SYNTAX_ERROR",
           sqlState = "42601",
           parameters = Map("error" -> "'VECTOR'", "hint" -> ""))
+      }
+    }
+  }
+
+  test("each parse reads the current VECTOR setting") {
+    Seq(false, true, false).foreach { enabled =>
+      withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> enabled.toString) {
+        if (enabled) {
+          assert(DataType.fromDDL("VECTOR(3, FLOAT)") === VectorDataType(FloatType, 3))
+        } else {
+          checkError(
+            exception = intercept[ParseException](DataType.fromDDL("VECTOR(3, FLOAT)")),
+            condition = "PARSE_SYNTAX_ERROR",
+            sqlState = "42601",
+            parameters = Map("error" -> "'VECTOR'", "hint" -> ""))
+        }
       }
     }
   }
