@@ -22,7 +22,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, Dataset, SaveMode}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes.Append
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorsUtils, StreamingDeduplicateWithinWatermarkExec}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
-import org.apache.spark.sql.functions.{timestamp_seconds, window}
+import org.apache.spark.sql.functions.{expr, lit, struct, timestamp_seconds, when, window}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types.{LongType, StringType, StructType}
@@ -626,6 +626,60 @@ class StreamingDeduplicationWithinWatermarkSuite extends StateStoreMetricsTest
         // The key is stored again, now with the expiry t + 20.
         AddData(input, "a" -> (t + 5)),
         CheckNewAnswer())
+    }
+  }
+
+  test("SPARK-62479: dropDuplicatesWithinWatermark keeps a key whose window end is NULL") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val input = MemoryStream[(String, Int, Boolean)]
+      val start = timestamp_seconds($"_2")
+      val windowCol = struct(start.as("start"),
+        when($"_3", lit(null).cast("timestamp"))
+          .otherwise(start + expr("INTERVAL 10 SECONDS")).as("end"))
+      val result = input.toDF()
+        .select($"_1".as("id"), windowCol.as("w"))
+        .withWatermark("w", "10 seconds")
+        .dropDuplicatesWithinWatermark("id")
+        .select($"id".as[String], $"w.end".cast("long").as[Option[Long]])
+      val t = 1700000000
+      testStream(result, Append)(
+        AddData(input, ("a", t + 100, false)),
+        CheckNewAnswer(("a", Option(t + 110L))),
+        // The watermark is t + 100. No watermark passes a NULL end, so the key of "n" never
+        // expires, and its duplicates are dropped.
+        AddData(input, ("n", t + 100, true)),
+        CheckNewAnswer(("n", Option.empty[Long])),
+        AddData(input, ("n", t + 101, true)),
+        CheckNewAnswer(),
+        // The watermark moves to t + 1000.
+        AddData(input, ("b", t + 1000, false)),
+        CheckNewAnswer(("b", Option(t + 1010L))),
+        AddData(input, ("n", t + 1001, true)),
+        CheckNewAnswer())
+    }
+  }
+
+  test("SPARK-62479: dropDuplicatesWithinWatermark reads a NULL window as time 0") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val input = MemoryStream[(String, Int, Boolean)]
+      val start = timestamp_seconds($"_2")
+      val windowCol = when($"_3", lit(null)).otherwise(
+        struct(start.as("start"), (start + expr("INTERVAL 10 SECONDS")).as("end")))
+      val result = input.toDF()
+        .select($"_1".as("id"), windowCol.as("w"))
+        .withWatermark("w", "10 seconds")
+        .dropDuplicatesWithinWatermark("id")
+        .select($"id".as[String])
+      val t = 1700000000
+      testStream(result, Append)(
+        AddData(input, ("a", t + 100, false)),
+        CheckNewAnswer("a"),
+        // As for a NULL timestamp, the key of a NULL window expires once the watermark passes the
+        // delay, which the watermark t + 100 already has, so each later duplicate comes out.
+        AddData(input, ("n", t + 100, true)),
+        CheckNewAnswer("n"),
+        AddData(input, ("n", t + 101, true)),
+        CheckNewAnswer("n"))
     }
   }
 

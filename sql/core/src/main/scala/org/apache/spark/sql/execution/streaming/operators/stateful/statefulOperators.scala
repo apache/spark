@@ -1711,15 +1711,30 @@ case class StreamingDeduplicateWithinWatermarkExec(
     allowMultipleEventTimeColumns = false).get
   private lazy val delayThresholdMs = eventTimeCol.metadata.getLong(EventTimeWatermark.delayKey)
   private lazy val eventTimeColOrdinal: Int = child.output.indexOf(eventTimeCol)
-  // The event time of a row, in microseconds, as the watermark reads it: the end of the window
-  // for a window struct column.
-  @transient private lazy val eventTimeMicros: UnsafeRow => Long =
+  // The time a key stored for a row expires, in microseconds: the event time of the row as the
+  // watermark reads it, the end of the window for a window struct column, plus the delay.
+  @transient private lazy val expiresAtMicros: UnsafeRow => Long = {
+    // The unit of timestamp in Spark is microseconds, convert the delay threshold to micros.
+    val delayMicros = DateTimeUtils.millisToMicros(delayThresholdMs)
     EventTimeWatermarkExec.eventTimeValue(eventTimeCol, watermarkReadsWindowEnd) match {
-      case _: Attribute => row => row.getLong(eventTimeColOrdinal)
+      case _: Attribute => row => row.getLong(eventTimeColOrdinal) + delayMicros
       case value =>
         val projection = UnsafeProjection.create(value :: Nil, child.output)
-        row => projection(row).getLong(0)
+        row => {
+          val eventTime = projection(row)
+          if (!eventTime.isNullAt(0)) {
+            eventTime.getLong(0) + delayMicros
+          } else if (row.isNullAt(eventTimeColOrdinal)) {
+            // A NULL window reads as time 0, as a NULL timestamp does.
+            delayMicros
+          } else {
+            // A NULL end of a window never expires, as no watermark passes it. Stream-stream
+            // join state keeps a row with a NULL end in the same way.
+            Long.MaxValue
+          }
+        }
     }
+  }
 
   protected def initializeReusedDupInfoRow(): Option[UnsafeRow] = {
     val timeoutToUnsafeRow = UnsafeProjection.create(schemaForValueRow)
@@ -1735,11 +1750,7 @@ case class StreamingDeduplicateWithinWatermarkExec(
     assert(reusedDupInfoRow.isDefined, "This should have reused row.")
     val timeoutRow = reusedDupInfoRow.get
 
-    val timestamp = eventTimeMicros(data)
-    // The unit of timestamp in Spark is microseconds, convert the delay threshold to micros.
-    val expiresAt = timestamp + DateTimeUtils.millisToMicros(delayThresholdMs)
-
-    timeoutRow.setLong(0, expiresAt)
+    timeoutRow.setLong(0, expiresAtMicros(data))
     store.put(key, timeoutRow)
   }
 
