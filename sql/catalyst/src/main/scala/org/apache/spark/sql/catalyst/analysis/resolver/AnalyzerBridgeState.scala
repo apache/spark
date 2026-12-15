@@ -22,6 +22,7 @@ import java.util.HashMap
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.catalog.UnresolvedCatalogRelation
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * The [[AnalyzerBridgeState]] is a state passed from legacy [[Analyzer]] to the single-pass
@@ -38,6 +39,9 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
  *   [[LogicalRelation]] counterparts. We cannot import those nodes here because of recursive
  *   dependencies, so we rely on overridden [[LogicalPlan.equals]] and [[LogicalPlan.hashCode]].
  *   Keys are canonicalized to compensate for stats added by [[DetermineTableStats]].
+ * @param hiveRelationConversionFailures A map from canonicalized [[HiveTableRelation]] to the
+ *   failure of its conversion. It allows the single-pass [[Resolver]] to fail the same way
+ *   without converting the relation again.
  */
 case class AnalyzerBridgeState(
     relationsWithResolvedMetadata: AnalyzerBridgeState.RelationsWithResolvedMetadata =
@@ -45,11 +49,19 @@ case class AnalyzerBridgeState(
     catalogRelationsWithResolvedMetadata: AnalyzerBridgeState.CatalogRelationsWithResolvedMetadata =
       new AnalyzerBridgeState.CatalogRelationsWithResolvedMetadata,
     hiveRelationsWithResolvedMetadata: AnalyzerBridgeState.HiveRelationsWithResolvedMetadata =
-      new AnalyzerBridgeState.HiveRelationsWithResolvedMetadata
+      new AnalyzerBridgeState.HiveRelationsWithResolvedMetadata,
+    hiveRelationConversionFailures: AnalyzerBridgeState.HiveRelationConversionFailures =
+      new AnalyzerBridgeState.HiveRelationConversionFailures
 ) {
   def addUnresolvedRelation(unresolvedRelation: UnresolvedRelation, relation: LogicalPlan): Unit = {
+    val conf = SQLConf.get
     relationsWithResolvedMetadata.put(
-      BridgedRelationId(unresolvedRelation, AnalysisContext.get.catalogAndNamespace),
+      BridgedRelationId(
+        unresolvedRelation,
+        AnalysisContext.get.catalogAndNamespace,
+        charVarcharFirstClassTypes = conf.charVarcharFirstClassTypes,
+        keepCharVarcharTypesInV2Views =
+          conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)),
       relation
     )
   }
@@ -63,10 +75,19 @@ case class AnalyzerBridgeState(
   def getLogicalRelationForHiveRelation(hiveRelation: LogicalPlan): Option[LogicalPlan] = {
     Option(hiveRelationsWithResolvedMetadata.get(hiveRelation.canonicalized))
   }
+
+  def addHiveRelationConversionFailure(hiveRelation: LogicalPlan, failure: Throwable): Unit = {
+    hiveRelationConversionFailures.put(hiveRelation.canonicalized, failure)
+  }
+
+  def getHiveRelationConversionFailure(hiveRelation: LogicalPlan): Option[Throwable] = {
+    Option(hiveRelationConversionFailures.get(hiveRelation.canonicalized))
+  }
 }
 
 object AnalyzerBridgeState {
   type RelationsWithResolvedMetadata = HashMap[BridgedRelationId, LogicalPlan]
   type CatalogRelationsWithResolvedMetadata = HashMap[UnresolvedCatalogRelation, LogicalPlan]
   type HiveRelationsWithResolvedMetadata = HashMap[LogicalPlan, LogicalPlan]
+  type HiveRelationConversionFailures = HashMap[LogicalPlan, Throwable]
 }

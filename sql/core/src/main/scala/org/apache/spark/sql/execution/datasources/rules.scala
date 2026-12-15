@@ -27,11 +27,12 @@ import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{AnalysisException, SaveMode}
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog._
-import org.apache.spark.sql.catalyst.expressions.{Expression, InputFileBlockLength, InputFileBlockStart, InputFileName}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Cast, CreateMap, Expression, If, In, InputFileBlockLength, InputFileBlockStart, InputFileName, Literal, RaiseError}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.FileTypeColumnUsage
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, FileTypeColumnUsage}
 import org.apache.spark.sql.catalyst.util.TypeUtils._
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -40,7 +41,7 @@ import org.apache.spark.sql.execution.datasources.{CreateTable => CreateTableV1}
 import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.InsertableRelation
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, MapType, StringType, StructField, StructType}
 import org.apache.spark.sql.util.PartitioningUtils.normalizePartitionSpec
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
@@ -178,7 +179,8 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       // inserting into (i.e. using the same compression).
       // If the one of the provider is [[FileDataSourceV2]] and the other one is its corresponding
       // [[FileFormat]], the two providers are considered compatible.
-      if (fallBackV2ToV1(existingProvider) != fallBackV2ToV1(specifiedProvider)) {
+      val existingV1Provider = fallBackV2ToV1(existingProvider)
+      if (existingV1Provider != fallBackV2ToV1(specifiedProvider)) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
           tableName, existingProvider, specifiedProvider)
       }
@@ -247,11 +249,16 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
         query
       }
 
-      c.copy(
-        tableDesc = existingTable,
-        query = Some(TableOutputResolver.resolveOutputColumns(
-          tableDesc.qualifiedName, toAttributes(existingTable.schema), newQuery,
-          byName = true, conf)))
+      val tableAttrs = toAttributes(existingTable.schema)
+      val resolvedQuery = TableOutputResolver.resolveOutputColumns(
+        tableDesc.qualifiedName, tableAttrs, newQuery, byName = true, conf)
+      val checkedQuery = if (classOf[FileFormat].isAssignableFrom(existingV1Provider)) {
+        PreprocessTableInsertion.assertNonDefaultPartitionValues(
+          resolvedQuery, tableAttrs, existingTable.partitionSchema)
+      } else {
+        resolvedQuery
+      }
+      c.copy(tableDesc = existingTable, query = Some(checkedQuery))
 
     // Here we normalize partition, bucket and sort column names, w.r.t. the case sensitivity
     // config, and do various checks:
@@ -391,13 +398,16 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
           s"The spec ($spec) contains an empty partition column value")
       }
     }
-    // Reject a NULL static partition value at analysis time. A per-row check would be too
-    // late: a static INSERT OVERWRITE deletes the partition before writing, and an insert of
-    // no rows still registers the partition.
+    // Reject a static partition value of NULL, an empty string or the default partition name at
+    // analysis time. A per-row check would be too late: a static INSERT OVERWRITE deletes the
+    // partition before writing, and an insert of no rows still registers the partition.
     if (conf.storeAssignmentPolicy != SQLConf.StoreAssignmentPolicy.LEGACY) {
       normalizedPartSpec.foreach {
         case (name, Some(null)) if tableColumns.exists(a => a.name == name && !a.nullable) =>
           throw QueryExecutionErrors.notNullAssertViolation(s"\n$name\n")
+        case (name, Some("" | ExternalCatalogUtils.DEFAULT_PARTITION_NAME))
+            if tableColumns.exists(a => a.name == name && !a.nullable) =>
+          throw QueryExecutionErrors.invalidNotNullPartitionValueError(name)
         case _ =>
       }
     }
@@ -409,7 +419,7 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
     } else {
       insert.query
     }
-    val newQuery = try {
+    val resolvedQuery = try {
       val byName = hasColumnList || insert.byName
       TableOutputResolver.suitableForByNameCheck(byName, expected = expectedColumns,
         queryOutput = query.output)
@@ -433,6 +443,7 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
         newException.setStackTrace(e.getStackTrace)
         throw newException
     }
+    val newQuery = assertNonDefaultPartitionValues(resolvedQuery, expectedColumns, partColNames)
     if (normalizedPartSpec.nonEmpty) {
       if (normalizedPartSpec.size != partColNames.length) {
         throw QueryCompilationErrors.requestedPartitionsMismatchTablePartitionsError(
@@ -490,6 +501,36 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
           restoreDataTypeNullability(rVal, oVal),
           oValNull)
       case _ => resolved
+    }
+  }
+
+  /**
+   * File source and Hive tables write an empty partition value, and the default partition name
+   * itself, to the default partition, which is read back as NULL. Fails such a value for a
+   * NOT NULL partition column.
+   */
+  private[datasources] def assertNonDefaultPartitionValues(
+      query: LogicalPlan,
+      expectedColumns: Seq[Attribute],
+      partitionSchema: StructType): LogicalPlan = {
+    if (conf.storeAssignmentPolicy == SQLConf.StoreAssignmentPolicy.LEGACY) {
+      query
+    } else {
+      val output = query.output.zip(expectedColumns).map {
+        case (attr, col) if !col.nullable && partitionSchema.exists(_.name == col.name) &&
+            (attr.dataType.isInstanceOf[StringType] || attr.dataType == BinaryType) =>
+          val nullPartitionValues =
+            Seq("", ExternalCatalogUtils.DEFAULT_PARTITION_NAME).map(Literal(_))
+          val error = RaiseError(
+            Literal("INVALID_NOT_NULL_PARTITION_VALUE"),
+            CreateMap(Seq(Literal("columnName"), Literal(toSQLId(col.name)))),
+            attr.dataType)
+          val checked = If(In(Cast(attr, StringType), nullPartitionValues), error, attr)
+          Alias(AssertNotNull(checked, Seq(col.name)), attr.name)(
+            explicitMetadata = Some(attr.metadata))
+        case (attr, _) => attr
+      }
+      if (output == query.output) query else Project(output, query)
     }
   }
 }
@@ -643,7 +684,7 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
 
         val redo = redoSignature || viewFields.zipWithIndex.exists { case (field, index) =>
           val planField = viewQueryFields(index)
-          (field.dataType != planField.dataType ||
+          (!sameType(field, planField) ||
             field.nullable != planField.nullable ||
             (viewSchemaMode == SchemaEvolution && (
               field.getComment() != planField.getComment() ||
@@ -694,5 +735,17 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
         }
       case _ => // OK
     }
+  }
+
+  // A CHAR/VARCHAR type and a STRING that records it are the same type here: which of the two a
+  // column has depends on the configs its relation was typed under, which can differ between a
+  // view's stored schema and its body, for example through a view's captured configs or a
+  // relation that the per-query cache shares. Keep the existing comparison for equal types: a
+  // change to only a column's top-level CHAR/VARCHAR annotation (when its physical DataType is
+  // unchanged) has never counted as a type change.
+  private def sameType(stored: StructField, body: StructField): Boolean = {
+    stored.dataType == body.dataType ||
+      CharVarcharUtils.restoreCharVarcharTypes(stored.dataType, stored.metadata) ==
+        CharVarcharUtils.restoreCharVarcharTypes(body.dataType, body.metadata)
   }
 }
