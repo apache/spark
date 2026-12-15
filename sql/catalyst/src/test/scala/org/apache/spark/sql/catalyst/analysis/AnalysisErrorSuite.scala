@@ -340,10 +340,8 @@ class AnalysisErrorSuite extends AnalysisTest with DataTypeErrorsBase {
           UnresolvedAttribute("a") :: Nil,
           SortOrder(UnresolvedAttribute("b"), Ascending) :: Nil,
           SpecifiedWindowFrame(RangeFrame, Literal(1), Literal(2)))).as("window")),
-    condition = "INVALID_WINDOW_FRAME_FOR_FUNCTION.FRAME_NOT_ALLOWED",
-    messageParameters = Map(
-      "funcName" -> "`lead`",
-      "windowFrame" -> "\"RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING\""))
+    condition = "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+    messageParameters = Map("funcName" -> toSQLId("lead")))
 
   errorConditionTest(
     "the offset of nth_value window function is negative or zero",

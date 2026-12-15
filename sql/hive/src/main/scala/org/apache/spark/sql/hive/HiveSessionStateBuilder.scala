@@ -95,14 +95,14 @@ class HiveSessionStateBuilder(
 
     override val singlePassMetadataResolverExtensions: Seq[ResolverExtension] = Seq(
       new DataSourceResolver(session),
-      new FileResolver(session),
-      new HiveTableRelationResolver(catalog)
+      new FileResolver(session)
     )
 
     override val singlePassPostHocResolutionRules: Seq[Rule[LogicalPlan]] =
       DetectAmbiguousSelfJoin +:
-      ApplyCharTypePadding +:
       new DetermineTableStats(session) +:
+      SinglePassRelationConversions(catalog) +:
+      ApplyCharTypePadding +:
       singlePassCustomPostHocResolutionRules
 
     override val singlePassExtendedResolutionChecks: Seq[LogicalPlan => Unit] = {

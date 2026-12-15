@@ -27,6 +27,7 @@ import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 case class DeleteFromTableExec(
+    override val output: Seq[Attribute],
     table: SupportsDeleteV2,
     condition: Array[Predicate],
     refreshCache: () => Unit,
@@ -50,8 +51,8 @@ case class DeleteFromTableExec(
     }
     transaction.foreach(TransactionUtils.commit)
     refreshCache()
-    Seq.empty
+    // SupportsDeleteV2 does not report the affected row count, so return -1 for an unknown count.
+    // TODO(SPARK-58239): Use a connector-reported deleted row count when one is available.
+    Seq(InternalRow(-1L))
   }
-
-  override def output: Seq[Attribute] = Nil
 }

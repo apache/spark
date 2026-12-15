@@ -34,7 +34,7 @@ def determine_modules_for_files(filenames):
     """
     Given a list of filenames, return the set of modules that contain those files.
     If a file is not associated with a more specific submodule, then this method will consider that
-    file to belong to the 'root' module. `.github` directory is counted only in GitHub Actions.
+    file to belong to the 'root' module.
 
     >>> sorted(x.name for x in determine_modules_for_files(["python/pyspark/a.py", "sql/core/foo"]))
     ['pyspark-core', 'pyspark-periodic', 'sql']
@@ -42,12 +42,19 @@ def determine_modules_for_files(filenames):
     ['root']
     >>> [x.name for x in determine_modules_for_files(["python/README.md"])]
     []
+
+    Ignored files select only the modules that opt in to matching them:
+    >>> [x.name for x in determine_modules_for_files(["python/pyspark/ml/connect/AGENTS.md"])]
+    ['lint-agent-docs']
     """
     changed_modules = set()
     for filename in filenames:
         if modules.is_ignored_file(filename):
-            continue
-        if ("GITHUB_ACTIONS" not in os.environ) and filename.startswith(".github"):
+            changed_modules.update(
+                module
+                for module in modules.all_modules
+                if module.match_ignored_files and module.contains_file(filename)
+            )
             continue
         matched_at_least_one_module = False
         for module in modules.all_modules:
@@ -96,7 +103,7 @@ def determine_modules_to_test(changed_modules, deduplicated=True):
     >>> [x.name for x in determine_modules_to_test([modules.core])]
     ['root']
     >>> [x.name for x in determine_modules_to_test([modules.graphx])]
-    ['graphx', 'examples', 'graph']
+    ['graphx', 'graph', 'examples']
     """
     modules_to_test = set()
     for module in changed_modules:

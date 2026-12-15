@@ -23,6 +23,7 @@ import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
+import org.apache.spark.internal.LogKeys.CONFIG
 import org.apache.spark.sql.catalyst.expressions.{Expression, StringLiteral}
 import org.apache.spark.sql.catalyst.plans.logical.{ExternalLookupHint,
   ExternalLookupHintCacheOptions, LogicalPlan, SubqueryAlias, UnaryNode, UnresolvedHint,
@@ -30,6 +31,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{ExternalLookupHint,
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_HINT
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
+import org.apache.spark.sql.execution.datasources.v2.ExternalLookupRelations
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
 
 /**
@@ -41,6 +44,9 @@ import org.apache.spark.util.Utils
  *  - A cache option is a string of the form `key=value`, such as `'cache_ttl=5s'`. It overrides a
  *    `spark.sql.join.externalLookup.cache.*` configuration for the joins that the hint marks. The
  *    marker keeps only the options that the hint sets.
+ *
+ * When external lookup joins are disabled, the hint is removed with a warning, and its parameters
+ * are not checked.
  */
 object ResolveExternalLookupHint extends Rule[LogicalPlan] with QueryErrorsBase {
   private val HINT_NAME = "EXTERNAL_LOOKUP"
@@ -57,8 +63,18 @@ object ResolveExternalLookupHint extends Rule[LogicalPlan] with QueryErrorsBase 
     plan.resolveOperatorsUpWithPruning(_.containsPattern(UNRESOLVED_HINT), ruleId) {
       case UnresolvedHint(name, parameters, child)
           if name.toUpperCase(Locale.ROOT) == HINT_NAME =>
-        resolveHint(parameters, child)
+        if (ExternalLookupRelations.lookupJoinsEnabled) {
+          resolveHint(parameters, child)
+        } else {
+          logDisabledHint()
+          child
+        }
     }
+
+  /** Logs that an `EXTERNAL_LOOKUP` hint is ignored because external lookup joins are disabled. */
+  private def logDisabledHint(): Unit =
+    logWarning(log"The EXTERNAL_LOOKUP hint is ignored because " +
+      log"${MDC(CONFIG, SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key)} is false.")
 
   private def resolveHint(parameters: Seq[Expression], child: LogicalPlan): LogicalPlan = {
     val relationNames = mutable.ArrayBuffer.empty[Seq[String]]
