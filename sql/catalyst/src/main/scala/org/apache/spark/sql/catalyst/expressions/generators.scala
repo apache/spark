@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.GapFillNeighbors.{FIRST_FIELD, NEXT_TIME_FIELD}
 import org.apache.spark.sql.catalyst.expressions.GapFillRows.{valueField, TIME_FIELD}
+import org.apache.spark.sql.catalyst.expressions.GapFillRowsIterator.{AFTER_ROWS, INPUT_ROW_DONE, INPUT_ROW_NEXT, KILL_CHECK_INTERVAL, LEADING_ROWS}
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, GapFillMethod, InputParameter}
@@ -565,31 +566,31 @@ object GapFillRows {
  * input row in [[row]] itself and then calls `start` with the time and `neighbors`.
  */
 class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] {
-  import generator._
-  import GapFillRowsIterator._
-
-  private val bins = GapFillBins(timeColumn.dataType, binWidth, alignTo, rangeStart, rangeEnd,
-    maxGap, timeZoneId, generator.getContextOrNull())
-  private val numValues = valueColumns.length
-  private val methods = fillMethods.toArray
-  private val values = valueColumns.toArray
+  private val bins = GapFillBins(generator.timeColumn.dataType, generator.binWidth,
+    generator.alignTo, generator.rangeStart, generator.rangeEnd, generator.maxGap,
+    generator.timeZoneId, generator.getContextOrNull())
+  private val numValues = generator.valueColumns.length
+  private val methods = generator.fillMethods.toArray
+  private val values = generator.valueColumns.toArray
   private val constants: Array[Any] = methods.map {
     case GapFillMethod.Constant(value) => value.eval()
     case GapFillMethod.Null | GapFillMethod.ForwardFill | GapFillMethod.BackwardFill |
         GapFillMethod.Linear => null
   }
   // The first struct field of `neighbors` of each column.
-  private val fields: Array[Int] = GapFillNeighbors.firstValueFields(fillMethods)
-  private val fieldTypes = neighbors.dataType.asInstanceOf[StructType].fields.map(_.dataType)
+  private val fields: Array[Int] = GapFillNeighbors.firstValueFields(generator.fillMethods)
+  private val fieldTypes =
+    generator.neighbors.dataType.asInstanceOf[StructType].fields.map(_.dataType)
   // A DATE time is a number of days.
   private val timeIsDate = bins.isDate
   private val binStartIndex = valueField(numValues)
-  private val isGeneratedIndex = if (outputBinStart) binStartIndex + 1 else binStartIndex
+  private val isGeneratedIndex =
+    if (generator.outputBinStart) binStartIndex + 1 else binStartIndex
   /** The input row. */
-  val row = new GenericInternalRow(elementSchema.length)
+  val row = new GenericInternalRow(generator.elementSchema.length)
   // Every added row is this one row object. The added rows before the input row come first, so
   // they cannot use [[row]], which holds the values of the input row until it is returned.
-  private val added = new GenericInternalRow(elementSchema.length)
+  private val added = new GenericInternalRow(generator.elementSchema.length)
 
   private var neighborsRow: InternalRow = _
   private var time = 0L
@@ -601,7 +602,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   private var addedSinceKillCheck = 0
 
   def start(input: InternalRow): this.type = {
-    val rawTime = timeColumn.eval(input)
+    val rawTime = generator.timeColumn.eval(input)
     var i = 0
     while (i < numValues) {
       row.update(valueField(i), values(i).eval(input))
@@ -612,7 +613,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
     } else {
       val inputTime =
         if (timeIsDate) rawTime.asInstanceOf[Int].toLong else rawTime.asInstanceOf[Long]
-      start(false, inputTime, neighbors.eval(input).asInstanceOf[InternalRow])
+      start(false, inputTime, generator.neighbors.eval(input).asInstanceOf[InternalRow])
     }
   }
 
@@ -626,14 +627,16 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
     stage = INPUT_ROW_NEXT
     if (timeIsNull) {
       row.setNullAt(TIME_FIELD)
-      if (outputBinStart) row.setNullAt(binStartIndex)
+      if (generator.outputBinStart) row.setNullAt(binStartIndex)
     } else {
       time = inputTime
       row.update(TIME_FIELD, timeValue(time))
       // The bin of every time is computed, so a time whose bin does not fit in a long raises as
       // TIME_BUCKET does, also when no bin start is output.
       val binStart = bins.binOf(time)._2
-      if (outputBinStart) row.update(binStartIndex, timeValue(bins.checkBinStartYear(binStart)))
+      if (generator.outputBinStart) {
+        row.update(binStartIndex, timeValue(bins.checkBinStartYear(binStart)))
+      }
       neighborsRow = inputNeighbors
       // The added rows are checked before any of them is written, so a row that would add too
       // many rows fails at once.
@@ -650,7 +653,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
         stage = LEADING_ROWS
       }
     }
-    if (outputIsGenerated) row.setBoolean(isGeneratedIndex, false)
+    if (generator.outputIsGenerated) row.setBoolean(isGeneratedIndex, false)
     this
   }
 
@@ -685,7 +688,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
       // checkAddedRows checked that every bin start of the run is between the years 1 and 9999.
       val bin = timeValue(bins.next())
       added.update(TIME_FIELD, bin)
-      if (outputBinStart) added.update(binStartIndex, bin)
+      if (generator.outputBinStart) added.update(binStartIndex, bin)
       added
     }
   }
@@ -710,7 +713,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
       }
       i += 1
     }
-    if (outputIsGenerated) added.setBoolean(isGeneratedIndex, true)
+    if (generator.outputIsGenerated) added.setBoolean(isGeneratedIndex, true)
   }
 }
 

@@ -22,6 +22,7 @@ import java.time.{LocalDate, LocalDateTime, ZoneId, ZoneOffset}
 import org.apache.spark.{QueryContext, SparkException}
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
+import org.apache.spark.sql.catalyst.util.GapFillBins.{AFTER_RUN, LEADING_RUN, MAX_ADDED_ROWS, MAX_BIN_START, MAX_BIN_START_DAYS, MIN_BIN_START, MIN_BIN_START_DAYS, NO_RUN, NUM_RUNS}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types.{DataType, DateType, TimestampNTZType, TimestampType}
 import org.apache.spark.unsafe.array.ByteArrayMethods
@@ -55,8 +56,6 @@ class GapFillBins(
     maxGap: Option[Long],
     zone: ZoneId,
     context: QueryContext) {
-  import GapFillBins._
-
   // The next bin start, its number, and the end of the added rows. No row is left when the next
   // bin start is at the end or after it.
   private var start = 0L
