@@ -99,7 +99,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   is a streaming union as one join per union input in every micro-batch, as Spark 4.3 does, so
   each join drops late rows of its union input, and evicts its state, by that input's own
   watermark (see [SPARK-62903](https://issues.apache.org/jira/browse/SPARK-62903)). The joins
-  read the same source data, and the query keeps one offset-log entry per source.
+  read the same source data, and the query keeps one offset-log entry per source. When the
+  joins can't share one scan of the right input, for example when the union inputs filter on
+  different keys, each join scans it, and the right input's `numInputRows` counts its rows once
+  per join. The joined rows are not affected.
   - Each join reads its own copy of the right input, so the query plans one join per union input
     only when every copy gives the same rows. The right input can then hold only projections,
     filters, watermarks, unions, repartitions, `explode` and other generators, time windows,
@@ -113,8 +116,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     union.
   - The query decides this once, when it first starts, and the checkpoint records it. So the
     number of joins stays the same in every micro-batch and across restarts, also when the
-    query changes later. To apply the rule to a changed right input, start the query from a new
-    checkpoint location.
+    query changes later. If a restarted query adds a non-deterministic expression, such as
+    `rand()`, to the right input of a join that was split, the copies can give different rows,
+    as in Spark 4.3. After such a change, start the query from a new checkpoint location.
   - Each join judges its union input by that input's own watermark, so some new queries that ran
     as one join now fail when they start. A stateful operator after the join that reads a column
     that only some union inputs watermark fails with
