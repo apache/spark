@@ -40,6 +40,7 @@ import org.scalatest.concurrent.Eventually
 import org.scalatest.matchers.must.Matchers._
 
 import org.apache.spark.TestUtils._
+import org.apache.spark.deploy.LocalSparkCluster
 import org.apache.spark.executor.ExecutorExitCode
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Tests._
@@ -1451,7 +1452,7 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     // should be counted as network failure, and thus the job should not throw SparkException.
 
     val conf = new SparkConf().set(TASK_MAX_FAILURES, 1)
-    val sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code-heartbeat", conf)
+    sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code-heartbeat", conf)
     val result = sc.parallelize(1 to 10, 1).map { x =>
       val context = org.apache.spark.TaskContext.get()
       if (context.taskAttemptId() == 0) {
@@ -1464,18 +1465,18 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     sc.stop()
   }
 
-  test("SPARK-39957: ExitCode HEARTBEAT_FAILURE will be counted as task failure when" +
+  test("SPARK-39957: ExitCode HEARTBEAT_FAILURE will be counted as task failure when " +
     "EXECUTOR_REMOVE_DELAY is disabled") {
     // If the executor is removed by onDisconnected, the executor loss will be considered as a task
     // failure. Spark will throw a SparkException because TASK_MAX_FAILURES is 1.
 
     val conf = new SparkConf().set(TASK_MAX_FAILURES, 1).set(EXECUTOR_REMOVE_DELAY.key, "0s")
-    val sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code-heartbeat", conf)
+    sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code-heartbeat", conf)
     eventually(timeout(30.seconds), interval(1.seconds)) {
       val e = intercept[SparkException] {
         sc.parallelize(1 to 10, 1).map { x =>
           val context = org.apache.spark.TaskContext.get()
-          if (context.taskAttemptId() == 0) {
+          if (context.attemptNumber() == 0) {
             System.exit(ExecutorExitCode.HEARTBEAT_FAILURE)
           } else {
             x
@@ -1498,7 +1499,7 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
   test("SPARK-50247: BLOCK_MANAGER_REREGISTRATION_FAILED should be counted as network failure") {
     // This test case follows the test structure of HEARTBEAT_FAILURE error code (SPARK-39957)
     val conf = new SparkConf().set(TASK_MAX_FAILURES, 1)
-    val sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code", conf)
+    sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code", conf)
     val result = sc.parallelize(1 to 10, 1).map { x =>
       val context = org.apache.spark.TaskContext.get()
       if (context.taskAttemptId() == 0) {
@@ -1515,12 +1516,12 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     "EXECUTOR_REMOVE_DELAY is disabled") {
     // This test case follows the test structure of HEARTBEAT_FAILURE error code (SPARK-39957)
     val conf = new SparkConf().set(TASK_MAX_FAILURES, 1).set(EXECUTOR_REMOVE_DELAY.key, "0s")
-    val sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code", conf)
+    sc = new SparkContext("local-cluster[1, 1, 1024]", "test-exit-code", conf)
     eventually(timeout(30.seconds), interval(1.seconds)) {
       val e = intercept[SparkException] {
         sc.parallelize(1 to 10, 1).map { x =>
           val context = org.apache.spark.TaskContext.get()
-          if (context.taskAttemptId() == 0) {
+          if (context.attemptNumber() == 0) {
             System.exit(ExecutorExitCode.BLOCK_MANAGER_REREGISTRATION_FAILED)
           } else {
             x
@@ -1620,6 +1621,20 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     assert(metrics.usedOffHeapStorageMemory > 0)
     assert(metrics.usedOffHeapStorageMemory <= metrics.totalOffHeapStorageMemory)
     rdd.unpersist(blocking = true)
+  }
+
+  test("SPARK-62647: Stop the local cluster when the driver memory manager fails to initialize") {
+    val conf = new SparkConf()
+      .setAppName("test")
+      .setMaster("local-cluster[1,1,1024]")
+      .set(EXECUTOR_MEMORY.key, "100m")
+      // Tests skip the minimum memory check unless the reserved memory is set.
+      .set(TEST_RESERVED_MEMORY, 300L * 1024 * 1024)
+    val e = intercept[SparkIllegalArgumentException] {
+      new SparkContext(conf)
+    }
+    assert(e.getCondition === "INVALID_EXECUTOR_MEMORY.CONFIG_MEMORY")
+    assert(LocalSparkCluster.get.isEmpty)
   }
 
   test("SPARK-41246: fail-fast on RDD id overflow") {

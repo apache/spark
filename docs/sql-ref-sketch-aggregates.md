@@ -958,7 +958,7 @@ kll_merge_agg_double(sketch [, k])
 | Argument | Type | Description |
 |----------|------|-------------|
 | `sketch` | BINARY | A KLL sketch in binary format (e.g., from `kll_sketch_agg_*`) |
-| `k` | INT (optional) | Controls accuracy and size of the merged sketch. Range: 8-65535. If not specified, the merged sketch adopts the k value from the first input sketch. |
+| `k` | INT (optional) | Controls accuracy and size of the merged sketch. Range: 8-65535. If not specified, the merged sketch takes the smallest k among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input). |
 
 Returns a BINARY containing the merged KLL sketch.
 
@@ -991,9 +991,10 @@ FROM (
 ```
 
 **Notes:**
-- When `k` is not specified, the merged sketch adopts the k value from the first input sketch.
 - The merge operation can handle input sketches with different k values.
 - NULL values are ignored during aggregation.
+- Without `k`, a small sketch that never compacted can lower the k of the result, so the result can be less exact than the larger input. Pass `k` to keep a larger k.
+- `kll_sketch_merge_*` keeps the k of its left sketch, so for the same two sketches it can return a different k. For example, a non-empty k 1000 sketch merged with a non-empty k 100 sketch gives k 1000 with `kll_sketch_merge_*` (left first) and k 100 with this function.
 - Use this function when you need to merge multiple sketches in an aggregation context. For merging exactly two sketches, use the scalar `kll_sketch_merge_*` functions instead.
 
 ---
@@ -1073,11 +1074,14 @@ FROM VALUES (1, 6), (2, 7), (3, 8), (4, 9), (5, 10) tab(col1, col2);
 ```
 
 **Errors:**
-- Throws an error if sketches are of incompatible types or formats.
+- Invalid sketch buffers can raise an error.
+- Sketches of different types, such as bigint and double, can merge without an error and give wrong values.
 
 **Notes:**
-- The merge operation can handle input sketches with different k values.
-- Use this function when you need to merge exactly two sketches in an scalar context. For merging multiple sketches in an aggregation context, use the aggregate `kll_merge_agg_*` functions instead.
+- The result has the k of `left`. The values of `right` are merged into it.
+- The reported error bound follows the smallest k that `left`, or a compacted `right`, has used, so the result can report a larger k than the one its accuracy is based on.
+- An empty `right` changes nothing. A NULL input gives NULL. Different k values never cause an error.
+- Use this function when you need to merge exactly two sketches in a scalar context. For merging multiple sketches in an aggregation context, use the aggregate `kll_merge_agg_*` functions instead.
 
 ---
 

@@ -38,7 +38,7 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsWithPruning(
     _.containsPattern(UPDATE_TABLE)) {
-    case u @ UpdateTable(aliasedTable, assignments, cond)
+    case u @ UpdateTable(aliasedTable, assignments, cond, _)
         if u.resolved && u.rewritable && u.aligned =>
 
       EliminateSubqueryAliases(aliasedTable) match {
@@ -51,11 +51,12 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
           val writeAttrs = resolveWriteAttrs(r, table.operation, updatedAttrs)
           table.operation match {
             case _: SupportsDelta =>
-              buildWriteDeltaPlan(r, table, dataAssignments, updateCond, writeAttrs)
+              buildWriteDeltaPlan(r, table, dataAssignments, updateCond, writeAttrs, u.output)
             case _ if SubqueryExpression.hasSubquery(updateCond) =>
-              buildReplaceDataWithUnionPlan(r, table, dataAssignments, updateCond, writeAttrs)
+              buildReplaceDataWithUnionPlan(
+                r, table, dataAssignments, updateCond, writeAttrs, u.output)
             case _ =>
-              buildReplaceDataPlan(r, table, dataAssignments, updateCond, writeAttrs)
+              buildReplaceDataPlan(r, table, dataAssignments, updateCond, writeAttrs, u.output)
           }
 
         case _ =>
@@ -70,7 +71,8 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
       operationTable: RowLevelOperationTable,
       assignments: Seq[Assignment],
       cond: Expression,
-      writeAttrs: Seq[AttributeReference]): ReplaceData = {
+      writeAttrs: Seq[AttributeReference],
+      output: Seq[Attribute]): ReplaceData = {
 
     // resolve all required metadata attrs that may be used for grouping data on write
     val metadataAttrs = resolveRequiredMetadataAttrs(relation, operationTable.operation)
@@ -88,7 +90,7 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
     val writeRelation = relation.copy(table = operationTable, output = writeAttrs)
     val projections = buildReplaceDataProjections(query, dataAttrs(writeRelation), metadataAttrs)
     val groupFilterCond = if (groupFilterEnabled) Some(cond) else None
-    ReplaceData(writeRelation, cond, query, relation, projections, groupFilterCond)
+    ReplaceData(writeRelation, cond, query, relation, projections, output, groupFilterCond)
   }
 
   // build a rewrite plan for sources that support replacing groups of data (e.g. files, partitions)
@@ -98,7 +100,8 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
       operationTable: RowLevelOperationTable,
       assignments: Seq[Assignment],
       cond: Expression,
-      writeAttrs: Seq[AttributeReference]): ReplaceData = {
+      writeAttrs: Seq[AttributeReference],
+      output: Seq[Attribute]): ReplaceData = {
 
     // resolve all required metadata attrs that may be used for grouping data on write
     val metadataAttrs = resolveRequiredMetadataAttrs(relation, operationTable.operation)
@@ -127,7 +130,7 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
     val writeRelation = relation.copy(table = operationTable, output = writeAttrs)
     val projections = buildReplaceDataProjections(query, dataAttrs(writeRelation), metadataAttrs)
     val groupFilterCond = if (groupFilterEnabled) Some(cond) else None
-    ReplaceData(writeRelation, cond, query, relation, projections, groupFilterCond)
+    ReplaceData(writeRelation, cond, query, relation, projections, output, groupFilterCond)
   }
 
   // this method assumes the assignments have been already aligned before
@@ -166,7 +169,8 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
       operationTable: RowLevelOperationTable,
       assignments: Seq[Assignment],
       cond: Expression,
-      writeAttrs: Seq[AttributeReference]): WriteDelta = {
+      writeAttrs: Seq[AttributeReference],
+      output: Seq[Attribute]): WriteDelta = {
 
     val operation = operationTable.operation.asInstanceOf[SupportsDelta]
 
@@ -193,7 +197,7 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
     val projections = buildWriteDeltaProjections(
       rowDeltaPlan, dataAttrs(writeRelation), rowIdAttrs, metadataAttrs)
     val groupFilterCond = if (groupFilterEnabled) Some(cond) else None
-    WriteDelta(writeRelation, cond, rowDeltaPlan, relation, projections, groupFilterCond)
+    WriteDelta(writeRelation, cond, rowDeltaPlan, relation, projections, output, groupFilterCond)
   }
 
   // this method assumes the assignments have been already aligned before

@@ -168,6 +168,7 @@ class EndToEndAPISuite extends PipelineTest with APITest with SparkConnectServer
       |${spec.database.map(database => s"""database: "$database"""").getOrElse("")}
       |storage: "file://${projectDir.resolve("storage").toAbsolutePath}"
       |configuration:
+      |  "${SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key}": "false"
       |  "${SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key}": "false"
       |libraries:
       |$libraries

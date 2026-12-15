@@ -484,7 +484,9 @@ class DataFramePivotSuite extends SharedSparkSession {
   test("ORDER BY on a column dropped by PIVOT fails name resolution") {
     // PIVOT drops the pivoted measure column, so `t.v` fails name resolution with
     // UNRESOLVED_COLUMN: the dropped column is never appended to a lower operator.
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       checkError(
         exception = intercept[AnalysisException] {
           spark.sql(
@@ -505,7 +507,9 @@ class DataFramePivotSuite extends SharedSparkSession {
     // The Column reference carries the dropped column's id, so unlike the SQL case above it
     // reaches hidden-output insertion rather than failing name resolution, and analysis fails
     // with MISSING_ATTRIBUTES.
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       val df = Seq((1, 1, 100), (2, 2, 200)).toDF("id", "m", "v")
       val pivoted = df.groupBy("id").pivot("m", Seq(1, 2)).agg(sum($"v"))
 
