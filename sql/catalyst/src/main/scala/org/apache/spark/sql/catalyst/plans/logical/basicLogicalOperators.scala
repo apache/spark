@@ -1488,7 +1488,9 @@ case class Aggregate(
 
   override lazy val validConstraints: ExpressionSet = {
     val nonAgg = aggregateExpressions.filter(!_.exists(_.isInstanceOf[AggregateExpression]))
-    getAllValidConstraints(nonAgg)
+    // A FLOAT or DOUBLE key is output normalized, so the constraints over it are marked.
+    getAllValidConstraints(
+      nonAgg, ConstraintHelper.markNormalizedKeys(child.constraints, groupingExpressions))
   }
 
   override protected def withNewChildInternal(newChild: LogicalPlan): Aggregate =

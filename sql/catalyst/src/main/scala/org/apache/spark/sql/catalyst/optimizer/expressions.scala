@@ -165,23 +165,36 @@ object ConstantFolding extends Rule[LogicalPlan] {
  */
 object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
   def apply(plan: LogicalPlan): LogicalPlan = {
-    val childColumns = new ChildColumns(plan)
-    // The checks fold a conjunct with the foldable columns of the child in only if
-    // `FoldablePropagation`, which puts them into the condition, is not excluded.
-    val propagatesFoldables = !excludedRules(FoldablePropagation.ruleName)
+    val rewriter = new ConditionRewriter(plan)
     plan.transformUpWithPruning(
       _.containsAllPatterns(LITERAL, FILTER, BINARY_COMPARISON), ruleId) {
       case f: Filter =>
-        val (newCondition, _) = traverse(f.condition, replaceChildren = true, nullIsFalse = true,
-          new FailableColumns(failableColumnsOf(f.child, childColumns),
-            if (propagatesFoldables) foldableColumnsOf(f.child, childColumns)
-            else AttributeMap.empty))
-        if (newCondition.isDefined) {
-          f.copy(condition = newCondition.get)
-        } else {
-          f
-        }
+        rewriter.rewrite(f.condition, f.child).map(c => f.copy(condition = c)).getOrElse(f)
     }
+  }
+
+  /**
+   * Rewrites the condition of a filter in `plan` as this rule does, for a rule that judges a
+   * condition as this rule would rewrite it, without running this rule over the plan below the
+   * filter. It keeps the columns that can fail and the foldable ones of the plans below that it
+   * has looked at, by their identity, so a rule can use one for all the filters of `plan`. The
+   * child given to it is `plan` or a plan below it, possibly with rewritten filters; a reference
+   * to a CTE whose definition is not in `plan` counts as one with no column that can fail. It
+   * rewrites the condition over the child as it is now; this rule runs later on the plan as the
+   * rules in between leave it.
+   */
+  private[optimizer] class ConditionRewriter(plan: LogicalPlan) {
+    private val childColumns = new ChildColumns(plan)
+    // The checks fold a conjunct with the foldable columns of the child in only if
+    // `FoldablePropagation`, which puts them into the condition, is not excluded.
+    private val propagatesFoldables = !excludedRules(FoldablePropagation.ruleName)
+
+    /** The condition of `Filter(condition, child)` as this rule rewrites it, if it changes. */
+    def rewrite(condition: Expression, child: LogicalPlan): Option[Expression] =
+      traverse(condition, replaceChildren = true, nullIsFalse = true,
+        new FailableColumns(failableColumnsOf(child, childColumns),
+          if (propagatesFoldables) foldableColumnsOf(child, childColumns)
+          else AttributeMap.empty))._1
   }
 
   /**
@@ -576,9 +589,9 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
 
   /**
    * The rules that `spark.sql.optimizer.excludedRules` excludes. Unlike `Optimizer.batches`, this
-   * does not leave out the non-excludable rules, none of which this rule checks.
+   * does not leave out the non-excludable rules, none of which a caller in this package checks.
    */
-  private def excludedRules: Set[String] =
+  private[optimizer] def excludedRules: Set[String] =
     conf.optimizerExcludedRules.toSeq.flatMap(Utils.stringToSeq).toSet
 
   /** The most times that [[simplify]] simplifies an expression. */

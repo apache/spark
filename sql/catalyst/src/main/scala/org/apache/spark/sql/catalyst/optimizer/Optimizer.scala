@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
+import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.internal.{LogKeys}
@@ -2482,7 +2483,8 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
 
   def apply(plan: LogicalPlan): LogicalPlan = {
     if (conf.constraintPropagationEnabled) {
-      inferFilters(plan, inferAcrossAsOfJoins(plan))
+      inferFilters(
+        plan, inferAcrossAsOfJoins(plan), new ConstantPropagation.ConditionRewriter(plan))
     } else {
       plan
     }
@@ -2499,8 +2501,11 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     case _ => conf.inferFiltersAcrossAsOfJoinEnabled
   }
 
+  // `propagation` rewrites the conditions of the filters of `plan` as ConstantPropagation does.
   private def inferFilters(
-      plan: LogicalPlan, acrossAsOfJoins: Boolean): LogicalPlan = plan.transformWithPruning(
+      plan: LogicalPlan,
+      acrossAsOfJoins: Boolean,
+      propagation: ConstantPropagation.ConditionRewriter): LogicalPlan = plan.transformWithPruning(
     _.containsAnyPattern(FILTER, JOIN, AS_OF_JOIN)) {
     // The new filters go ahead of the condition, or, with
     // `spark.sql.optimizer.evaluateNotNullChecksInOrder`, each just before the first conjunct at
@@ -2511,9 +2516,48 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       val canAdd: Expression => Boolean =
         if (filter.getTagValue(asOfInputFilterTag).isDefined) canBeAsOfFilter else canBeFilter
       lazy val failable = failableOutput(child)
+      // A constraint that the condition gives by substituting its own literal bindings into its
+      // other conjuncts goes ahead of the condition, so one that can fail would run the parts of
+      // it that can fail on rows that the binding drops. Such a copy is added only if it cannot
+      // fail once the literals it holds, and the other bindings where ConstantPropagation
+      // substitutes them, are folded, e.g. `(10 / x > 0 AND 'a' <> 'a') OR y > 1` from `s = 'a'`,
+      // which BooleanSimplification turns into `y > 1`.
+      lazy val fromCondition =
+        inferConstraintsFromLiteralBindings(ExpressionSet(splitConjunctivePredicates(condition)))
+      // Also one that reads a column the condition binds to a literal (`=` or `<=>`), as
+      // ConstantPropagation can substitute the binding into it and a later rule push the result
+      // where the binding does not hold. It is judged as ConstantPropagation rewrites it next to
+      // the bindings over the same child, so that a binding is substituted only where
+      // ConstantPropagation substitutes it, and none if ConstantPropagation is excluded. Like
+      // `cannotFail`, the rewrite can tag a constant part of it that fails to fold in a
+      // conditional branch, and such a part can be in the plan.
+      lazy val ownEqualities = splitConjunctivePredicates(condition).filter {
+        case EqualTo(_: AttributeReference, _: Literal) |
+             EqualTo(_: Literal, _: AttributeReference) |
+             EqualNullSafe(_: AttributeReference, _: Literal) |
+             EqualNullSafe(_: Literal, _: AttributeReference) => true
+        case _ => false
+      }
+      lazy val ownBound = AttributeSet(ownEqualities.flatMap(_.references))
+      lazy val propagates = !ConstantPropagation.excludedRules(ConstantPropagation.ruleName)
+      def withOwnBindings(c: Expression): Expression = if (!propagates || ownEqualities.isEmpty) {
+        c
+      } else {
+        val bindings = ExpressionSet(ownEqualities)
+        propagation.rewrite((ownEqualities :+ c).reduce(And), child).map { rewritten =>
+          splitConjunctivePredicates(rewritten).filterNot(bindings.contains)
+            .reduceOption(And).getOrElse(Literal.TrueLiteral)
+        }.getOrElse(c)
+      }
       val newFilters = (filter.constraints --
         (child.constraints ++ splitConjunctivePredicates(condition))).toSeq.filter { c =>
-          canAdd(c) && !c.references.exists(failable.contains)
+          canAdd(c) && !c.references.exists(failable.contains) && holdsForEitherSign(c) &&
+            (cannotFail(c) ||
+              (if (fromCondition.contains(c) || c.references.exists(ownBound.contains)) {
+                simplifyConstraint(withOwnBindings(c)).exists(cannotFail)
+              } else {
+                true
+              }))
         }
       if (newFilters.nonEmpty) {
         Filter(withInferredPredicates(newFilters, condition, child), child)
@@ -2649,7 +2693,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       .union(constructIsNotNullConstraints(constraints, plan.output))
       .filter { c =>
         c.references.nonEmpty && c.references.subsetOf(plan.outputSet) && c.deterministic
-      } -- plan.constraints).toSeq.filter(canAdd)
+      } -- plan.constraints).toSeq.filter(c => canAdd(c) && holdsForEitherSign(c))
     if (newPredicates.isEmpty) {
       plan
     } else {
@@ -2667,10 +2711,10 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   }
 
   private def inferAsOfInputFilter(plan: LogicalPlan, constraints: ExpressionSet): LogicalPlan = {
-    // Under the legacy flag, a later run of this rule infers with canBeFilter from a Filter that
-    // lost its tag, so an equality or literal added here could lead to a filter that can fail.
-    // IS NOT NULL takes no part in that inference.
-    val canAdd: Expression => Boolean = if (conf.legacyInferFailableFiltersFromConstraints) {
+    // Under inferFailableFiltersFromConstraints, a later run of this rule infers with canBeFilter
+    // from a Filter that lost its tag, so an equality or literal added here could lead to a filter
+    // that can fail. IS NOT NULL takes no part in that inference.
+    val canAdd: Expression => Boolean = if (conf.inferFailableFiltersFromConstraints) {
       c => c.isInstanceOf[IsNotNull] && canBeAsOfFilter(c)
     } else {
       canBeAsOfFilter
@@ -2680,14 +2724,173 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     newPlan
   }
 
-  private def canBeFilter(constraint: Expression): Boolean =
-    conf.legacyInferFailableFiltersFromConstraints || cannotFail(constraint)
+  /** The marks of [[ConstraintHelper]] that [[holdsForEitherSign]] looks for. */
+  private val signMarks = Seq(ConstraintHelper.SIGNED_ZERO_BINDINGS,
+    ConstraintHelper.SIGNED_ZERO_LITERAL, ConstraintHelper.INEXACT_SUBSTITUTION)
 
   /**
-   * An as-of input gets no filter that can fail, even with the legacy flag on, since as-of joins
-   * had no inferred filters before. Nor an IN or correlated EXISTS filter: a sort-merge semi join
-   * makes the as-of join sort that input again, and a NOT IN over nullable columns is a
-   * nested-loop join if it has several columns or spark.sql.optimizeNullAwareAntiJoin is off.
+   * Whether `c`, a constraint that `canAdd` accepted, can be added as a filter. A constraint can
+   * be inferred by substituting one expression for another that is equal to it, but two equal
+   * FLOAT or DOUBLE values can differ in the sign of a zero (-0.0 = 0.0). [[ConstraintHelper]]
+   * marks such constraints: the ones it infers by substituting a FLOAT or DOUBLE zero for an
+   * attribute bound to it (see [[ConstraintHelper.SIGNED_ZERO_BINDINGS]]), and the ones it infers
+   * through an equality or a literal that may be only equal to the value it replaces (see
+   * [[ConstraintHelper.INEXACT_SUBSTITUTION]]). A marked constraint may not hold on a row where
+   * an operator tells the two values apart: `CAST(-0.0D AS STRING) = '0.0'`, inferred from
+   * `CAST(d AS STRING) = '0.0' AND d = -0.0D`, is false on a row where `d` is 0.0, which the
+   * condition keeps, so as a filter it would drop that row. An aggregate marks the constraints
+   * of its child over a FLOAT or DOUBLE grouping key in the same way, as it outputs the key
+   * normalized (see [[ConstraintHelper.markNormalizedKeys]]).
+   *
+   * With inferFailableFiltersFromConstraints, `c` is added if it is not marked, or if it cannot
+   * fail and all its operators are total (each gives equal results for equal operands, see
+   * [[ExprUtils.canEvaluateUnconditionally]]). Otherwise it is added only if its marks are only
+   * scalar zero bindings, and either every FLOAT or DOUBLE zero in it is an operand only of total
+   * operators (see [[ConstraintHelper.zerosOnlyUnderTotalOperators]]), or it substitutes zeros for
+   * at most [[ConstraintHelper.MAX_SIGNED_ZERO_BINDINGS]] columns and every combination of signs of
+   * those zeros simplifies, by rewrites that a literal decides, to the same expression (see
+   * [[simplifyConstraint]] and [[ConstraintHelper.sameWithSigns]]), which is not TRUE and holds
+   * none of the substituted zeros. When unsure, e.g. a rewrite throws or a part may hold a zero
+   * this cannot see, `c` is not added. Without the flag, `canAdd` accepts only constraints that
+   * `cannotFail` accepts, and all of them are added, also one that depends on the sign of a zero.
+   *
+   * The three checks treat constant parts differently on purpose, and each errs on the side of
+   * not adding `c`: the total check here takes `c` as it is, without folding, so a constant part
+   * counts by its operators, e.g. `CAST(-0.0D AS STRING)` as a cast that tells -0.0 from 0.0;
+   * `cannotFail` folds constant parts as in a conditional branch, so a part that fails to fold
+   * stays and counts as one that can fail; [[simplifyConstraint]] folds them outside a
+   * conditional branch, so a part that fails to fold makes it give None.
+   *
+   * The marks are best effort. A rule that builds a constraint from parts of a marked one can
+   * lose them, and that constraint is then added, as Spark 4.3 added every constraint. A mark on
+   * a literal other than [[ConstraintHelper.SIGNED_ZERO_LITERAL]] on a zero is ignored (see
+   * [[ConstraintHelper.hasMark]]).
+   */
+  private def holdsForEitherSign(c: Expression): Boolean = {
+    // A mark anywhere in `c`, also SIGNED_ZERO_BINDINGS below its root, which a rule that builds
+    // a constraint around a marked one leaves there and `zeroSignVariants` rejects.
+    lazy val marked = c.exists(e => signMarks.exists(ConstraintHelper.hasMark(e, _)))
+    if (!conf.inferFailableFiltersFromConstraints || !marked ||
+        ExprUtils.canEvaluateUnconditionally(stripCannotFail(c))) {
+      true
+    } else {
+      ConstraintHelper.zerosOnlyUnderTotalOperators(c) ||
+        ConstraintHelper.zeroSignVariants(c).exists { variants =>
+          val keepsZero = ConstraintHelper.holdsSubstitutedZero(c)
+          def simplified(v: Expression): Option[Expression] =
+            simplifyConstraint(v).filterNot(keepsZero)
+          simplified(variants.head).exists { s =>
+            s != Literal.TrueLiteral &&
+              variants.tail.forall(v => simplified(v).exists(ConstraintHelper.sameWithSigns(_, s)))
+          }
+        }
+    }
+  }
+
+  /**
+   * A copy of `constraint` simplified by rewrites that a literal decides, applied until it no
+   * longer changes, at most 10 times, or None if one of the rules it stands for is excluded,
+   * `constraint` cannot be copied or its copy shares a node with it, or a rewrite throws. The
+   * rewrites are [[ConstantFolding]] and the cases of [[BooleanSimplification]],
+   * [[SimplifyConditionals]] and [[NullPropagation]] that a TRUE, FALSE or NULL literal decides
+   * (see [[simplifyByLiterals]]). A filter that is added because its simplified copy cannot fail
+   * relies on those rules simplifying it in the plan, so the exclusion of any of them gives None.
+   * No rewrite merges or drops a part because it equals another one, as those rules decide by
+   * `semanticEquals`, which takes -0.0 and 0.0 as equal: e.g. `a AND NOT b` with `a` and `b` equal
+   * but for the sign of a zero would become FALSE or NULL for every sign. It works on a copy
+   * because [[ConstantFolding]] tags a constant part that fails to fold, and the parts of
+   * `constraint` can be in the plan.
+   */
+  private def simplifyConstraint(constraint: Expression): Option[Expression] = {
+    val excluded = ConstantPropagation.excludedRules
+    if (Seq(ConstantFolding, BooleanSimplification, SimplifyConditionals, NullPropagation)
+        .exists(r => excluded(r.ruleName))) {
+      None
+    } else {
+      def once(e: Expression): Expression =
+        simplifyByLiterals(ConstantFolding.constantFolding(e))
+      // Whether `to`, a clone of `from`, shares no node with it.
+      def fresh(from: Expression, to: Expression): Boolean = !(to eq from) &&
+        from.children.zip(to.children).forall { case (f, t) => fresh(f, t) }
+      try {
+        Some(constraint.clone()).filter(fresh(constraint, _)).map { copy =>
+          var current = once(copy)
+          var next = once(current)
+          var iterations = 2
+          while (!next.fastEquals(current) && iterations < 10) {
+            current = next
+            next = once(current)
+            iterations += 1
+          }
+          next
+        }
+      } catch {
+        case NonFatal(_) => None
+      }
+    }
+  }
+
+  /**
+   * The rewrites of [[BooleanSimplification]], [[SimplifyConditionals]] and [[NullPropagation]]
+   * whose result a TRUE, FALSE or NULL literal operand decides, bottom up. A TRUE or FALSE result
+   * is a new literal, not [[Literal.TrueLiteral]] or [[Literal.FalseLiteral]]: `transformUp`
+   * copies the tags of the node it replaces onto a result that has none, and those two are
+   * shared by every plan.
+   */
+  private def simplifyByLiterals(e: Expression): Expression = {
+    import Literal.{FalseLiteral, TrueLiteral}
+    def falseOrNull(c: Expression): Boolean = c match {
+      case FalseLiteral | Literal(null, _) => true
+      case _ => false
+    }
+    e.transformUp {
+      case And(TrueLiteral, r) => r
+      case And(l, TrueLiteral) => l
+      case And(FalseLiteral, _) | And(_, FalseLiteral) => Literal(false, BooleanType)
+      case Or(FalseLiteral, r) => r
+      case Or(l, FalseLiteral) => l
+      case Or(TrueLiteral, _) | Or(_, TrueLiteral) => Literal(true, BooleanType)
+      case If(TrueLiteral, t, _) => t
+      case If(c, _, f) if falseOrNull(c) => f
+      case w @ CaseWhen(branches, elseValue) if branches.exists(b => falseOrNull(b._1)) =>
+        val kept = branches.filterNot(b => falseOrNull(b._1))
+        if (kept.isEmpty) elseValue.getOrElse(Literal.create(null, w.dataType))
+        else w.copy(branches = kept)
+      // A TRUE branch drops the branches after it and the ELSE value. A leading one leaves
+      // `CASE WHEN TRUE THEN v END`, which compares between variants as `v` does, and which
+      // ConstantFolding folds when `v` is a literal.
+      case CaseWhen(branches, _) if branches.exists(_._1 == TrueLiteral) =>
+        val (before, from) = branches.span(_._1 != TrueLiteral)
+        CaseWhen(before :+ from.head, None)
+      case c @ Coalesce(children) if children.exists(_.isInstanceOf[Literal]) =>
+        // A null literal is dropped, and a non-null literal ends the list.
+        val nonNull = children.filter {
+          case Literal(null, _) => false
+          case _ => true
+        }
+        val end = nonNull.indexWhere(_.isInstanceOf[Literal])
+        nonNull.take(if (end >= 0) end + 1 else nonNull.length) match {
+          case Seq() => Literal.create(null, c.dataType)
+          case Seq(only) => only
+          case kept => Coalesce(kept)
+        }
+      case n if n.nullIntolerant && n.children.exists {
+          case Literal(null, _) => true
+          case _ => false
+        } =>
+        Literal.create(null, n.dataType)
+    }
+  }
+
+  private def canBeFilter(constraint: Expression): Boolean =
+    conf.inferFailableFiltersFromConstraints || cannotFail(constraint)
+
+  /**
+   * An as-of input gets no filter that can fail, even with inferFailableFiltersFromConstraints on,
+   * since as-of joins had no inferred filters before. Nor an IN or correlated EXISTS filter: a
+   * sort-merge semi join makes the as-of join sort that input again, and a NOT IN over nullable
+   * columns is a nested-loop join if it has several columns or spark.sql.optimizeNullAwareAntiJoin
+   * is off.
    */
   private def canBeAsOfFilter(constraint: Expression): Boolean =
     !SubqueryExpression.hasInOrCorrelatedExistsSubquery(constraint) && cannotFail(constraint)
@@ -2695,11 +2898,13 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   /**
    * A constraint only says what holds on the rows an operator outputs. As a filter, it also runs
    * on rows and values the query may never evaluate it on, e.g. `10 / x > 0` from `x = y AND
-   * 10 / y > 0` on a row where `x` is 0 and `y` is not, so only a constraint that cannot fail
-   * becomes a filter. Constant parts count as what they evaluate to, as they are folded right
-   * after this rule. An uncorrelated subquery counts as a constant, as it runs once whichever
-   * rows use it, and a correlated one by its values and its correlation condition. Callers pass
-   * the original expressions, because [[ExpressionSet.filter]] tests the canonicalized ones.
+   * 10 / y > 0` on a row where `x` is 0 and `y` is not, so with
+   * spark.sql.optimizer.inferFailableFiltersFromConstraints false, and for an as-of input, only a
+   * constraint that cannot fail becomes a filter. Constant parts count as what they evaluate
+   * to, as they are folded right after this rule. An uncorrelated subquery counts as a
+   * constant, as it runs once whichever rows use it, and a correlated one by its values and its
+   * correlation condition. Callers pass the original expressions, because
+   * [[ExpressionSet.filter]] tests the canonicalized ones.
    */
   private def cannotFail(constraint: Expression): Boolean = ExprUtils.canEvaluateUnconditionally(
     stripCannotFail(ConstantFolding.constantFolding(constraint, isConditionalBranch = true)))

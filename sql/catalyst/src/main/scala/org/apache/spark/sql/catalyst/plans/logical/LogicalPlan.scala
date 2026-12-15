@@ -333,10 +333,13 @@ abstract class LogicalQueryStage extends LeafNode {
 trait UnaryNode extends LogicalPlan with UnaryLike[LogicalPlan] {
   /**
    * Generates all valid constraints including an set of aliased constraints by replacing the
-   * original constraint expressions with the corresponding alias
+   * original constraint expressions with the corresponding alias, starting from
+   * `childConstraints`, the constraints of the child by default.
    */
-  protected def getAllValidConstraints(projectList: Seq[NamedExpression]): ExpressionSet = {
-    var allConstraints = child.constraints
+  protected def getAllValidConstraints(
+      projectList: Seq[NamedExpression],
+      childConstraints: ExpressionSet = child.constraints): ExpressionSet = {
+    var allConstraints = childConstraints
     projectList.foreach {
       case a @ Alias(l: Literal, _) =>
         allConstraints += EqualNullSafe(a.toAttribute, l)

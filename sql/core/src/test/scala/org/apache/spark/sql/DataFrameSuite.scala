@@ -27,13 +27,13 @@ import scala.util.Random
 
 import org.scalatest.matchers.should.Matchers._
 
-import org.apache.spark.{SparkArithmeticException, SparkException}
+import org.apache.spark.{SparkArithmeticException, SparkException, SparkThrowable}
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.MultiInstanceRelation
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, EqualTo, ExpressionSet, GreaterThan, Literal, PythonUDF, ScalarSubquery}
-import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, NullPropagation}
+import org.apache.spark.sql.catalyst.optimizer.{ConstantPropagation, ConvertToLocalRelation, NullPropagation}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LeafNode, LocalRelation, LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util.RandomUUIDGenerator
@@ -42,7 +42,8 @@ import org.apache.spark.sql.execution.{FilterExec, LogicalRDD, QueryExecution, S
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
-import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec,
+  ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.expressions.{Aggregator, Window}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -2069,16 +2070,40 @@ class DataFrameSuite extends SharedSparkSession
       spark.range(3).selectExpr("id AS k", "id AS b").createOrReplaceTempView("t2")
       val c = "CASE WHEN t1.v < 0 THEN raise_error('bad v') ELSE TRUE END"
       val c2 = "CASE WHEN t1.v < 0 THEN raise_error('bad v2') ELSE TRUE END"
-      Seq(
-        s"(t1.k = t2.k AND $c AND t1.a = 1) OR (t1.k = t2.k AND $c AND t2.b = 2)",
-        s"t1.k = t2.k AND ((t1.a = 1 AND $c) OR (t2.b = 2 AND $c))",
-        s"t1.k = t2.k AND ((t1.a = 1 AND $c) OR (t2.b = 2 AND $c2))").foreach { cond =>
+      def check(cond: String): Unit = {
         val joined = sql(s"SELECT t1.k, t2.k FROM t1 JOIN t2 ON $cond")
         checkAnswer(joined, Seq(Row(1L, 1L), Row(2L, 2L)))
         // `t1.k = t2.k` stays an equi-join key.
         assert(collect(joined.queryExecution.executedPlan) {
           case j: BroadcastNestedLoopJoinExec => j
         }.isEmpty)
+      }
+      // With inferFailableFiltersFromConstraints on (the default), the filter `CASE WHEN t1.v < 0
+      // THEN raise_error('bad v') ELSE TRUE END` inferred from the condition runs on t1.k = 3.
+      val first = s"(t1.k = t2.k AND $c AND t1.a = 1) OR (t1.k = t2.k AND $c AND t2.b = 2)"
+      withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "false") {
+        check(first)
+      }
+      withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+        val joined = sql(s"SELECT t1.k, t2.k FROM t1 JOIN t2 ON $first")
+        val e = intercept[Exception](joined.collect())
+        val raised = sparkThrowableIn(e)
+        assert(raised.isDefined, e)
+        checkError(raised.get, condition = "USER_RAISED_EXCEPTION",
+          parameters = Map("errorMessage" -> "bad v"))
+        // `t1.k = t2.k` still stays an equi-join key.
+        assert(collect(joined.queryExecution.executedPlan) {
+          case j: BroadcastHashJoinExec => j.leftKeys
+          case j: SortMergeJoinExec => j.leftKeys
+          case j: ShuffledHashJoinExec => j.leftKeys
+        }.exists(_.exists(_.references.exists(_.name == "k"))))
+      }
+      Seq("true", "false").foreach { flag =>
+        withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> flag) {
+          Seq(
+            s"t1.k = t2.k AND ((t1.a = 1 AND $c) OR (t2.b = 2 AND $c))",
+            s"t1.k = t2.k AND ((t1.a = 1 AND $c) OR (t2.b = 2 AND $c2))").foreach(check)
+        }
       }
     }
   }
@@ -3043,44 +3068,260 @@ class DataFrameSuite extends SharedSparkSession
     }
   }
 
+  /** The first `SparkThrowable` with an error condition in the causes of the failure of `f`. */
+  private def sparkThrowableOf(f: => Unit): Option[SparkThrowable] = {
+    val e = intercept[Exception](f)
+    sparkThrowableIn(e)
+  }
+
+  private def sparkThrowableIn(e: Throwable): Option[SparkThrowable] =
+    Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+      .collectFirst { case t: SparkThrowable if t.getCondition != null => t }
+
+  /** The error condition of [[sparkThrowableOf]] `f`. */
+  private def conditionOfFailure(f: => Unit): Option[String] =
+    sparkThrowableOf(f).map(_.getCondition)
+
   test("SPARK-60985: an inferred filter does not raise an error the query does not raise") {
+    withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "false") {
+      withTempPath { dir =>
+        // On (0, 6), neither `x = y` nor `10 / y` fails, whichever is evaluated first. On
+        // (3000000000, 1), neither does the cast of `y`, but the cast of `x` overflows.
+        Seq((0L, 6L), (6L, 6L), (3000000000L, 1L)).toDF("x", "y")
+          .write.parquet(dir.getCanonicalPath)
+        val df = spark.read.parquet(dir.getCanonicalPath)
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          checkAnswer(df.where($"x" === $"y" && lit(10L) / $"y" > 0), Row(6L, 6L))
+          checkAnswer(
+            df.select($"x").distinct().join(df.select($"y").distinct(), $"x" === $"y")
+              .where(lit(10L) / $"y" > 0),
+            Row(6L, 6L))
+          checkAnswer(
+            df.where($"x" === $"y" && $"y".cast("float").cast("int") > 0), Row(6L, 6L))
+          // The binding `a.y = 0` turns `b.y = 10 / a.y` into `b.y = 10 / 0`, which no row reaches.
+          checkAnswer(
+            df.as("a").join(df.as("b"), $"a.x" === $"b.x" && $"b.y" === lit(10L) / $"a.y")
+              .where($"a.y" === 0),
+            Seq.empty)
+        }
+        // With inferFailableFiltersFromConstraints on (the default), each query raises the error
+        // that Spark 4.3 raises.
+        withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true",
+            SQLConf.ANSI_ENABLED.key -> "true") {
+          Seq(
+            df.where($"x" === $"y" && lit(10L) / $"y" > 0) -> "DIVIDE_BY_ZERO",
+            df.select($"x").distinct().join(df.select($"y").distinct(), $"x" === $"y")
+              .where(lit(10L) / $"y" > 0) -> "DIVIDE_BY_ZERO",
+            df.where($"x" === $"y" && $"y".cast("float").cast("int") > 0) -> "CAST_OVERFLOW",
+            df.as("a").join(df.as("b"), $"a.x" === $"b.x" && $"b.y" === lit(10L) / $"a.y")
+              .where($"a.y" === 0) -> "DIVIDE_BY_ZERO"
+          ).foreach { case (query, condition) =>
+            assert(conditionOfFailure(query.collect()) === Some(condition))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62969: a filter inferred by substituting a DOUBLE zero keeps the rows of " +
+    "either sign") {
+    withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+      withTempPath { dir =>
+        val schema = "rid INT, s STRING, id BIGINT, x INT, y DOUBLE, d DOUBLE"
+        Seq((1, "1", 7L, Some(0), Some(1.0), 0.0), (2, "x", 7L, Some(1), Some(0.0), -0.0),
+          (3, "-0.0", 7L, Some(5), Some(-0.0), -0.0), (4, "0.0", 7L, Some(0), Some(100.0), 0.0),
+          (5, "x", 1L, Some(0), Some(0.0), 1.0), (6, "0", 0L, Some(1), Some(1.0), 0.0),
+          (7, "1", 7L, Some(1), Some(1.0), 1.0), (8, null, 7L, None, None, 0.0))
+          .toDF(schema.split(", ").map(_.split(" ")(0)).toIndexedSeq: _*)
+          // TODO(SPARK-60322): one file, as Parquet pushdown of `d = -0.0D` skips a file of only
+          // 0.0 and 1.0 values.
+          .coalesce(1).write.parquet(dir.getCanonicalPath)
+        val aF1Join = "SELECT rid FROM (SELECT t.rid, t.x, t.y, t.id, u.x AS ux FROM t JOIN t u " +
+          "ON t.x = u.x AND t.rid = u.rid LIMIT 100) " +
+          "WHERE x = 0 AND ((ux > 0 AND 10 / y > 1) OR id >= 3)"
+        withTempView("t") {
+          spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("t")
+          // `d = -0.0D` is pushed below the aggregate, and a conjunct over `id` stays above it,
+          // so the zero reaches that conjunct only through a filter inferred from it.
+          val r2 = "(SELECT rid, s, max(id) AS id, x, y, d FROM t GROUP BY rid, s, x, y, d)"
+          val zeroCase = "coalesce(CASE WHEN CAST(d AS STRING) = '0.0' THEN NULL " +
+            "ELSE -1.0D END, CAST(id AS DOUBLE), 10 / y) > 0"
+          Seq(
+            s"$zeroCase AND d = -0.0D" -> Seq(1, 2, 3, 4, 8),
+            "d = -0.0D AND ((NOT (CAST(d * y AS STRING) = '-0.0') OR id > 0))" ->
+              Seq(1, 2, 3, 4, 6, 8),
+            s"$zeroCase AND y = 0.0D AND d = -0.0D" -> Seq(2, 3),
+            // As in Spark 4.3, an inferred filter drops the rows on which the condition as
+            // written divides by zero, so these queries return rows.
+            "((10 / y > 1 AND x > 5) OR id >= 3) AND x = 0" -> Seq(1, 4),
+            "((((CAST(d * y AS STRING) = '-0.0' OR coalesce(10 / y, CAST(id AS DOUBLE)) > 0) AND " +
+              s"(CAST(d AS STRING) = '-0.0' AND $zeroCase)) OR (NOT (id < 3) OR d > 5.0D))) " +
+              "AND d = -0.0D" -> Seq(1, 2, 3, 4, 8),
+            // As in Spark 4.3, by the filter inferred with y = 0.0D, whose zero is an operand
+            // only of `*`, `>`, AND and OR.
+            "y = 0.0D AND (((coalesce(10 / (x - 1), CAST(id AS DOUBLE)) > 0 AND y * d > 1.0D) " +
+              "OR id <> 1) AND s <> '')" -> Seq(2, 3),
+            // The filter inferred with x = 5, which is pushed below the aggregate, reads `id`,
+            // which the condition binds to 0. Once that is substituted, it can fail, so it is not
+            // added; added, it would be pushed below the aggregate as `CAST(y AS STRING) = '-0.0'
+            // OR coalesce(10 / y, 0.0) > 0`, which divides by zero on row 3, where the aggregate
+            // outputs y as 0.0.
+            "((CAST(y AS STRING) = '-0.0' OR coalesce(10 / y, CAST(id AS DOUBLE)) > 0) OR " +
+              "(NOT (10 / x > 1) AND 10 / (x - 1) > 0)) AND id = 0 AND x = 5" -> Seq()
+          ).foreach { case (cond, rids) =>
+            Seq("true", "false").foreach { cg =>
+              withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+                  SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> cg) {
+                checkAnswer(sql(s"SELECT rid FROM $r2 WHERE $cond"), rids.map(Row(_)))
+              }
+            }
+          }
+          val cy = "coalesce(y, 1.0D)"
+          Seq(
+            // `a AND NOT b`, where `a` and `b` differ only in the sign of a zero, holds on row 3
+            // (d = -0.0, y = -0.0), but the filter inferred with d = 0.0D does not.
+            "SELECT rid FROM (SELECT *, rand(1) AS r FROM t WHERE d = 0.0D) " +
+              s"WHERE ((startswith(CAST($cy - d AS STRING), '0') " +
+              s"AND NOT startswith(CAST($cy - (-d) AS STRING), '0')) " +
+              "OR (id < 0 AND 10 / y > 1)) AND r >= 0" -> Seq(3),
+            // On row 3, `(y - -0.0) - (y - 0.0)` is 0.0, but `(y - 0.0) - (y - -0.0)`, the one
+            // with d = 0.0D, is -0.0.
+            "SELECT rid FROM (SELECT *, rand(1) AS r FROM t WHERE d = 0.0D) " +
+              s"WHERE startswith(concat(CAST(($cy - d * 1.0D) - ($cy - (-d) * 1.0D) AS STRING), " +
+              "CAST(coalesce(y, -0.0D) AS STRING), CAST(coalesce(y, 0.0D) AS STRING)), '0') " +
+              "AND r >= 0" -> Seq(1, 2, 3, 4, 6, 8),
+            // With d = -0.0D, `IF(c, 0.0D, d * 1.0D)` and `x OR y`, where `x` and `y` are equal
+            // but for the sign of a zero, simplify to `0.0D` and `x`, as `semanticEquals` takes
+            // -0.0 and 0.0 as equal. A filter inferred with d = -0.0D would simplify so as well,
+            // to `startswith(CAST(y - 0.0D AS STRING), '0')`, which is false on row 3
+            // (y = -0.0), where the condition holds.
+            "SELECT rid FROM (SELECT *, rand(1) AS r FROM t WHERE d = -0.0D) WHERE " +
+              s"startswith(CAST($cy - IF($cy > 1.0D, 0.0D, d * 1.0D) AS STRING), '0') " +
+              "AND r >= 0" -> Seq(2, 3),
+            "SELECT rid FROM (SELECT *, rand(1) AS r FROM t WHERE d = -0.0D) WHERE " +
+              s"(startswith(CAST($cy - 0.0D AS STRING), '0') OR " +
+              s"startswith(CAST($cy - d * 1.0D AS STRING), '0')) AND r >= 0" -> Seq(2, 3),
+            // The filter inferred with s = 'x' from the condition itself, `(10 / (rid - 5) > 0 AND
+            // 'x' <> 'x') OR id <> 1`, folds to `id <> 1`, which drops row 5, as in Spark 4.3.
+            "SELECT rid FROM t WHERE ((10 / (rid - 5) > 0 AND s <> 'x') OR id <> 1) AND s = 'x'" ->
+              Seq(2),
+            // The one inferred with s = 'x', `10 / x > 1 OR CAST(y AS STRING) = '0.0'` once
+            // folded, can fail, so it is not added; ahead of the condition it would divide by zero
+            // on row 5, which the condition drops.
+            "SELECT rid FROM t WHERE s = 'x' AND ((((CAST(d * y AS STRING) = '-0.0' OR " +
+              s"$zeroCase) AND 10 / x > 1) AND ((10 / x > 1 AND s <> '') OR " +
+              "CAST(y AS STRING) = '0.0')))" -> Seq(2),
+            // The filter inferred with s = 'x' from the condition itself, `(10 / (rid - 6) > 0 AND
+            // NOT startswith('x', 'y')) OR id <> 7`, folds to `10 / (rid - 6) > 0 OR id <> 7`,
+            // which can fail, so it is not added; ahead of the condition it would divide by zero
+            // on row 6, which `s = 'x'` drops. ConstantPropagation does not substitute into
+            // `startswith`, so Spark 4.3 added it and raised DIVIDE_BY_ZERO.
+            "SELECT rid FROM t WHERE s = 'x' AND ((10 / (rid - 6) > 0 AND " +
+              "NOT startswith(s, 'y')) OR id <> 7)" -> Seq(5),
+            // The filter inferred with s = 'x' from below the LIMIT reads `id`, which the
+            // condition binds to 7. Judged with `id` substituted where ConstantPropagation does
+            // not (`startswith`), it would look as if it could not fail, and ahead of the
+            // condition it would divide by zero on row 2. Spark 4.3 returns no rows too.
+            "SELECT rid FROM (SELECT * FROM t WHERE s = 'x' LIMIT 10) WHERE id = 7 AND " +
+              "((10 / (rid - 2) > 0 AND NOT startswith(CAST(id AS STRING), '7') AND s <> 'y') " +
+              "OR y > 0)" -> Seq(),
+            // The filter `(t.x > 0 AND 10 / y > 1) OR id >= 3`, inferred through `t.x = u.x`,
+            // reads `x`, which the condition binds to 0. Judged with `x` substituted where
+            // ConstantPropagation does not substitute it (e.g. `t.x > 0`, ahead of `10 / y`), it
+            // would look as if it could not fail.
+            aF1Join -> Seq(1, 4),
+            // `array(-0.0D)`, folded from `array(d)` with d = -0.0D, is not `[0.0`.
+            "SELECT rid FROM (SELECT * FROM t WHERE d = -0.0D LIMIT 10) " +
+              "WHERE startswith(CAST(concat(array(d), array(y)) AS STRING), '[0.0') " +
+              "OR (id < 0 AND 10 / y > 1)" -> Seq(1, 4, 6, 8)
+          ).foreach { case (query, rids) =>
+            Seq("true", "false").foreach { cg =>
+              withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+                  SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> cg) {
+                checkAnswer(sql(query), rids.map(Row(_)))
+              }
+            }
+          }
+          // Without ConstantPropagation, nothing substitutes `x` in the plan either.
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+              SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantPropagation.ruleName) {
+            checkAnswer(sql(aF1Join), Seq(Row(1), Row(4)))
+          }
+          // The aggregate outputs 0.0 for the group of row 3 (d = -0.0), so the condition below
+          // it does not hold on its output, and the filter `CAST(d AS STRING) = '-0.0' OR
+          // 5 > 100` inferred with x = 5 would drop that group. Also through DISTINCT and
+          // INTERSECT, and through the alias of a key that is not a column, also of a struct.
+          val below = "WHERE CAST(d AS STRING) = '-0.0' OR x > 100"
+          Seq(
+            s"(SELECT rid, d, x FROM t $below GROUP BY rid, d, x)" -> "0.0",
+            s"(SELECT DISTINCT rid, d, x FROM t $below)" -> "0.0",
+            s"((SELECT rid, d, x FROM t $below) INTERSECT (SELECT rid, d, x FROM t))" -> "0.0",
+            "(SELECT rid, d * 1.0D AS d, x FROM t WHERE CAST(d * 1.0D AS STRING) = '-0.0' " +
+              "OR x > 100 GROUP BY rid, d * 1.0D, x)" -> "0.0",
+            "(SELECT rid, named_struct('a', d) AS d, x FROM t WHERE CAST(named_struct('a', d) " +
+              "AS STRING) = '{-0.0}' OR x > 100 GROUP BY rid, named_struct('a', d), x)" -> "{0.0}"
+          ).foreach { case (aggregated, d) =>
+            Seq("true", "false").foreach { cg =>
+              withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+                  SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> cg) {
+                checkAnswer(sql("SELECT rid, CAST(d AS STRING) FROM (SELECT *, rand(1) AS r " +
+                  s"FROM $aggregated) WHERE x = 5 AND r >= 0"), Row(3, d))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62969: the example of the migration guide returns the row where d is 0.0") {
     withTempPath { dir =>
-      // On (0, 6), neither `x = y` nor `10 / y` fails, whichever is evaluated first. On
-      // (3000000000, 1), neither does the cast of `y`, but the cast of `x` overflows.
-      Seq((0L, 6L), (6L, 6L), (3000000000L, 1L)).toDF("x", "y").write.parquet(dir.getCanonicalPath)
-      val df = spark.read.parquet(dir.getCanonicalPath)
-      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-        checkAnswer(df.where($"x" === $"y" && lit(10L) / $"y" > 0), Row(6L, 6L))
-        checkAnswer(
-          df.select($"x").distinct().join(df.select($"y").distinct(), $"x" === $"y")
-            .where(lit(10L) / $"y" > 0),
-          Row(6L, 6L))
-        checkAnswer(
-          df.where($"x" === $"y" && $"y".cast("float").cast("int") > 0), Row(6L, 6L))
-        // The binding `a.y = 0` turns `b.y = 10 / a.y` into `b.y = 10 / 0`, which no row reaches.
-        checkAnswer(
-          df.as("a").join(df.as("b"), $"a.x" === $"b.x" && $"b.y" === lit(10L) / $"a.y")
-            .where($"a.y" === 0),
-          Seq.empty)
+      spark.range(1, 4).selectExpr("CAST(id AS INT) AS rid",
+        "CASE id WHEN 1 THEN 0.0D WHEN 2 THEN -0.0D ELSE 1.0D END AS d", "5L AS id")
+        .coalesce(1).write.parquet(dir.getCanonicalPath)
+      withTempView("t") {
+        spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("t")
+        Seq("true", "false").foreach { cg =>
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> cg) {
+            val query = "SELECT rid FROM (SELECT * FROM t WHERE d = -0.0D LIMIT 10) " +
+              "WHERE CAST(d AS STRING) = '0.0' OR id < 0"
+            withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+              checkAnswer(sql(query), Row(1))
+            }
+            // With the flag off, `CAST(-0.0D AS STRING) = '0.0' OR id < 0` is inferred, as it
+            // cannot fail once folded to `id < 0`, as in Spark 4.3.
+            withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "false") {
+              checkAnswer(sql(query), Nil)
+            }
+          }
+        }
       }
     }
   }
 
   test("SPARK-60985: a correlated subquery is inferred with its correlation condition") {
-    withTempPath { dir =>
-      // `r.y` is 0 on one row, which the correlation condition `s.b = 10 / r.y` would divide by.
-      Seq(6L).toDF("x").write.parquet(s"${dir.getCanonicalPath}/l")
-      Seq(0L, 6L).toDF("y").write.parquet(s"${dir.getCanonicalPath}/r")
-      Seq((0L, 1L), (6L, 1L)).toDF("a", "b").write.parquet(s"${dir.getCanonicalPath}/s")
-      withTempView("l", "r", "s") {
-        Seq("l", "r", "s").foreach { t =>
-          spark.read.parquet(s"${dir.getCanonicalPath}/$t").createOrReplaceTempView(t)
-        }
-        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-          checkAnswer(
-            sql("SELECT * FROM l LEFT JOIN r ON l.x = r.y AND " +
-              "l.x IN (SELECT a FROM s WHERE s.b = 10 / l.x)"),
-            Row(6L, null))
+    withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "false") {
+      withTempPath { dir =>
+        // `r.y` is 0 on one row, which the correlation condition `s.b = 10 / r.y` would divide by.
+        Seq(6L).toDF("x").write.parquet(s"${dir.getCanonicalPath}/l")
+        Seq(0L, 6L).toDF("y").write.parquet(s"${dir.getCanonicalPath}/r")
+        Seq((0L, 1L), (6L, 1L)).toDF("a", "b").write.parquet(s"${dir.getCanonicalPath}/s")
+        withTempView("l", "r", "s") {
+          Seq("l", "r", "s").foreach { t =>
+            spark.read.parquet(s"${dir.getCanonicalPath}/$t").createOrReplaceTempView(t)
+          }
+          val query = "SELECT * FROM l LEFT JOIN r ON l.x = r.y AND " +
+            "l.x IN (SELECT a FROM s WHERE s.b = 10 / l.x)"
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+            checkAnswer(sql(query), Row(6L, null))
+          }
+          // With inferFailableFiltersFromConstraints on (the default), the query raises the error
+          // that Spark 4.3 raises.
+          withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true",
+              SQLConf.ANSI_ENABLED.key -> "true") {
+            assert(conditionOfFailure(sql(query).collect()) === Some("DIVIDE_BY_ZERO"))
+          }
         }
       }
     }
@@ -3451,10 +3692,22 @@ class DataFrameSuite extends SharedSparkSession
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       // The first conjunct of the filter is false on every row, so the `AND` short-circuit keeps
       // the division by zero on `l` = 3 from being evaluated.
-      val df = spark.range(0, 10, 1, 1).toDF("l")
+      def df: DataFrame = spark.range(0, 10, 1, 1).toDF("l")
         .join(spark.range(0, 10, 1, 1).toDF("r"), $"l" === $"r")
         .where(rand(10) * 10 > 100 && lit(10L) / ($"l" - 3) > 0)
-      checkAnswer(df, Nil)
+      withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "false") {
+        checkAnswer(df, Nil)
+      }
+      // With inferFailableFiltersFromConstraints on (the default), `10 / (r - 3) > 0` is inferred
+      // through `l = r` and runs on every right row.
+      withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+        checkError(
+          exception = intercept[SparkArithmeticException](df.collect()),
+          condition = "DIVIDE_BY_ZERO",
+          parameters = Map("config" -> "\"spark.sql.ansi.enabled\""),
+          context =
+            ExpectedContext(fragment = "div", callSitePattern = getCurrentClassCallSitePattern))
+      }
     }
   }
 

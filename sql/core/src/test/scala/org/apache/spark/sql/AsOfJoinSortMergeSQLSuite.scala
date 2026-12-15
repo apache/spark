@@ -23,7 +23,7 @@ import scala.util.Random
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, CodegenObjectFactoryMode,
-  EqualTo, Expression, Literal}
+  EqualTo, Expression, IsNotNull, Literal}
 import org.apache.spark.sql.catalyst.optimizer.InferFiltersFromConstraints
 import org.apache.spark.sql.catalyst.plans.{AsOfJoinDirection, Backward, Forward, Nearest}
 import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, LogicalPlan}
@@ -1417,27 +1417,57 @@ class AsOfJoinSortMergeSQLSuite extends QueryTest
   }
 
   test("WHERE on the left ON key also filters the right scan") {
-    withTradeQuoteTables {
-      Seq("LEFT ASOF JOIN", "ASOF JOIN").foreach { join =>
-        val text =
-          s"""
-             |SELECT t.trade_time, q.bid_price
-             |FROM trades_t t $join quotes_t q
-             |  MATCH_CONDITION (t.trade_time >= q.quote_time)
-             |  ON t.symbol = q.symbol
-             |WHERE t.symbol = 'MSFT'
-             |""".stripMargin
-        val expected = Row(Timestamp.valueOf("2026-06-29 10:00:12"), 420.50) :: Nil
-        withClue(s"$join: ") {
-          val query = sql(text)
-          checkSortMergeAsOf(query, expected)
-          assert(scanFiltersOnEquality(query, "quotes_t", "symbol", "MSFT"))
-        }
-        withClue(s"$join, inference across as-of joins off: ") {
-          withSQLConf(SQLConf.INFER_FILTERS_ACROSS_AS_OF_JOIN_ENABLED.key -> "false") {
+    withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "false") {
+      withTradeQuoteTables {
+        Seq("LEFT ASOF JOIN", "ASOF JOIN").foreach { join =>
+          val text =
+            s"""
+               |SELECT t.trade_time, q.bid_price
+               |FROM trades_t t $join quotes_t q
+               |  MATCH_CONDITION (t.trade_time >= q.quote_time)
+               |  ON t.symbol = q.symbol
+               |WHERE t.symbol = 'MSFT'
+               |""".stripMargin
+          val expected = Row(Timestamp.valueOf("2026-06-29 10:00:12"), 420.50) :: Nil
+          withClue(s"$join: ") {
             val query = sql(text)
             checkSortMergeAsOf(query, expected)
-            assert(scanFilterColumns(query, "quotes_t").isEmpty)
+            assert(scanFiltersOnEquality(query, "quotes_t", "symbol", "MSFT"))
+          }
+          withClue(s"$join, inference across as-of joins off: ") {
+            withSQLConf(SQLConf.INFER_FILTERS_ACROSS_AS_OF_JOIN_ENABLED.key -> "false") {
+              val query = sql(text)
+              checkSortMergeAsOf(query, expected)
+              assert(scanFilterColumns(query, "quotes_t").isEmpty)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62969: with inferFailableFiltersFromConstraints on, the right scan gets no " +
+    "filter on the ON key") {
+    withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+      withTradeQuoteTables {
+        Seq("LEFT ASOF JOIN", "ASOF JOIN").foreach { join =>
+          withClue(s"$join: ") {
+            val query = sql(
+              s"""
+                 |SELECT t.trade_time, q.bid_price
+                 |FROM trades_t t $join quotes_t q
+                 |  MATCH_CONDITION (t.trade_time >= q.quote_time)
+                 |  ON t.symbol = q.symbol
+                 |WHERE t.symbol = 'MSFT'
+                 |""".stripMargin)
+            checkSortMergeAsOf(query, Row(Timestamp.valueOf("2026-06-29 10:00:12"), 420.50) :: Nil)
+            // With the flag, an input of the as-of join gets no filter on the ON key from the
+            // other input, only IS NOT NULL from the ON condition.
+            val filters = scanDataFilters(query, "quotes_t")
+            assert(filters.nonEmpty && filters.forall {
+              case IsNotNull(a: Attribute) => a.name == "symbol"
+              case _ => false
+            }, filters)
           }
         }
       }
@@ -1446,32 +1476,48 @@ class AsOfJoinSortMergeSQLSuite extends QueryTest
 
   test("a right input filter on the ON key filters the left scan only for an inner join") {
     withTradeQuoteTables {
-      // A left outer join keeps every trade, so only the inner join may skip the other symbols.
-      val leftOuterQuery = sql(
-        """
-          |SELECT t.trade_time, q.bid_price
-          |FROM trades_t t LEFT ASOF JOIN (SELECT * FROM quotes_t WHERE symbol = 'MSFT') q
-          |  MATCH_CONDITION (t.trade_time >= q.quote_time)
-          |  ON t.symbol = q.symbol
-          |""".stripMargin)
-      checkSortMergeAsOf(
-        leftOuterQuery,
-        Seq(
-          Row(Timestamp.valueOf("2026-06-29 09:59:59"), null),
-          Row(Timestamp.valueOf("2026-06-29 10:00:05"), null),
-          Row(Timestamp.valueOf("2026-06-29 10:00:11"), null),
-          Row(Timestamp.valueOf("2026-06-29 10:00:12"), 420.50)))
-      assert(scanFilterColumns(leftOuterQuery, "trades_t").isEmpty)
+      // A left outer join keeps every trade, so only the inner join may skip the other symbols,
+      // also with inferFailableFiltersFromConstraints on (the default).
+      Seq("false", "true").foreach { flag =>
+        withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> flag) {
+          val leftOuterQuery = sql(
+            """
+              |SELECT t.trade_time, q.bid_price
+              |FROM trades_t t LEFT ASOF JOIN (SELECT * FROM quotes_t WHERE symbol = 'MSFT') q
+              |  MATCH_CONDITION (t.trade_time >= q.quote_time)
+              |  ON t.symbol = q.symbol
+              |""".stripMargin)
+          checkSortMergeAsOf(
+            leftOuterQuery,
+            Seq(
+              Row(Timestamp.valueOf("2026-06-29 09:59:59"), null),
+              Row(Timestamp.valueOf("2026-06-29 10:00:05"), null),
+              Row(Timestamp.valueOf("2026-06-29 10:00:11"), null),
+              Row(Timestamp.valueOf("2026-06-29 10:00:12"), 420.50)))
+          assert(scanFilterColumns(leftOuterQuery, "trades_t").isEmpty, flag)
+        }
+      }
 
-      val innerQuery = sql(
+      def innerQuery: DataFrame = sql(
         """
           |SELECT t.trade_time, q.bid_price
           |FROM trades_t t ASOF JOIN (SELECT * FROM quotes_t WHERE symbol = 'MSFT') q
           |  MATCH_CONDITION (t.trade_time >= q.quote_time)
           |  ON t.symbol = q.symbol
           |""".stripMargin)
-      checkSortMergeAsOf(innerQuery, Row(Timestamp.valueOf("2026-06-29 10:00:12"), 420.50) :: Nil)
-      assert(scanFiltersOnEquality(innerQuery, "trades_t", "symbol", "MSFT"))
+      withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "false") {
+        val query = innerQuery
+        checkSortMergeAsOf(query, Row(Timestamp.valueOf("2026-06-29 10:00:12"), 420.50) :: Nil)
+        assert(scanFiltersOnEquality(query, "trades_t", "symbol", "MSFT"))
+      }
+      // With inferFailableFiltersFromConstraints on (the default), the left scan gets only
+      // IS NOT NULL across the join.
+      withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+        val query = innerQuery
+        checkSortMergeAsOf(query, Row(Timestamp.valueOf("2026-06-29 10:00:12"), 420.50) :: Nil)
+        val filters = scanDataFilters(query, "trades_t")
+        assert(filters.nonEmpty && filters.forall(_.isInstanceOf[IsNotNull]), filters)
+      }
     }
   }
 
@@ -1627,7 +1673,7 @@ class AsOfJoinSortMergeSQLSuite extends QueryTest
           |WHERE 10 / lat.a > 0
           |""".stripMargin -> Seq(Row(2, 30)),
         // An uncorrelated lateral body runs the as-of case twice. Only IS NOT NULL, not k = a,
-        // may come out of the first run, under the legacy flag.
+        // may come out of the first run, under inferFailableFiltersFromConstraints.
         """
           |SELECT o.id, lat.v
           |FROM asof_o o, LATERAL (
@@ -1650,7 +1696,7 @@ class AsOfJoinSortMergeSQLSuite extends QueryTest
       // Parquet would skip the file of the 'text' row by its statistics.
       withSQLConf(
           SQLConf.ANSI_ENABLED.key -> "true",
-          SQLConf.LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true",
+          SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true",
           SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
         for ((query, expected) <- cases) {
           withClue(query) {
@@ -1666,26 +1712,28 @@ class AsOfJoinSortMergeSQLSuite extends QueryTest
   }
 
   test("an outer NOT IN pushed into a lateral as-of join runs once") {
-    // The main plan's run adds l.k = l.a to the inlined lateral body. It must not also rewrite
-    // the pushed-in l.a NOT IN with it into a second anti join.
-    withSubqueryAsOfTables {
-      val df = checkOneSubqueryJoin(
-        """
-          |SELECT o.id, lat.v
-          |FROM asof_o o, LATERAL (
-          |  SELECT l.k, l.a, r.v
-          |  FROM asof_l l ASOF JOIN asof_r r
-          |    MATCH_CONDITION (l.ts >= r.ts)
-          |    ON l.k = r.k AND r.k = l.a
-          |  WHERE l.id = o.id) lat
-          |WHERE lat.a NOT IN (SELECT x FROM asof_s)
-          |""".stripMargin,
-        onLeftInput = true,
-        Row(2, 30) :: Nil)
-      assert(scanDataFilters(df, "asof_l").exists {
-        case EqualTo(x: Attribute, y: Attribute) => Set(x.name, y.name) == Set("k", "a")
-        case _ => false
-      }, s"Expected l.k = l.a on the scan of asof_l in plan:\n${df.queryExecution.executedPlan}")
+    withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "false") {
+      // The main plan's run adds l.k = l.a to the inlined lateral body. It must not also rewrite
+      // the pushed-in l.a NOT IN with it into a second anti join.
+      withSubqueryAsOfTables {
+        val df = checkOneSubqueryJoin(
+          """
+            |SELECT o.id, lat.v
+            |FROM asof_o o, LATERAL (
+            |  SELECT l.k, l.a, r.v
+            |  FROM asof_l l ASOF JOIN asof_r r
+            |    MATCH_CONDITION (l.ts >= r.ts)
+            |    ON l.k = r.k AND r.k = l.a
+            |  WHERE l.id = o.id) lat
+            |WHERE lat.a NOT IN (SELECT x FROM asof_s)
+            |""".stripMargin,
+          onLeftInput = true,
+          Row(2, 30) :: Nil)
+        assert(scanDataFilters(df, "asof_l").exists {
+          case EqualTo(x: Attribute, y: Attribute) => Set(x.name, y.name) == Set("k", "a")
+          case _ => false
+        }, s"Expected l.k = l.a on the scan of asof_l in plan:\n${df.queryExecution.executedPlan}")
+      }
     }
   }
 
@@ -1699,14 +1747,15 @@ class AsOfJoinSortMergeSQLSuite extends QueryTest
           |""".stripMargin)
       withGuardedConditionConfs {
         // WHERE t.lo = 0 and ON CAST(r.v AS INT) >= t.lo give CAST(r.v AS INT) >= 0. As a right
-        // filter it would cast 'abc', which only the 'text' row could match, and fail. The legacy
-        // flag must not add it either, as as-of joins had no inferred filters before.
+        // filter it would cast 'abc', which only the 'text' row could match, and fail.
+        // inferFailableFiltersFromConstraints must not add it either, as as-of joins had no
+        // inferred filters before.
         val results = Seq(
           "LEFT ASOF JOIN" -> Seq(Row(1, "42"), Row(2, null)),
           "ASOF JOIN" -> Seq(Row(1, "42")))
-        for ((join, expected) <- results; legacy <- Seq("false", "true")) {
-          withClue(s"$join, legacy inference $legacy: ") {
-            withSQLConf(SQLConf.LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> legacy) {
+        for ((join, expected) <- results; failable <- Seq("false", "true")) {
+          withClue(s"$join, inferFailableFiltersFromConstraints $failable: ") {
+            withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> failable) {
               checkSortMergeAsOf(
                 sql(
                   s"""
@@ -1778,71 +1827,74 @@ class AsOfJoinSortMergeSQLSuite extends QueryTest
   }
 
   test("an input subquery filter next to an inferred ON key filter runs once") {
-    // The inferred equality or literal must not rewrite the input's own subquery into a second
-    // semi or anti join on that input.
-    withTable("asof_l", "asof_r", "asof_s", "asof_listed") {
-      sql(
-        """
-          |CREATE TABLE asof_l USING parquet AS
-          |SELECT * FROM VALUES (1, 10, 1), (2, 10, 2), (3, 10, 3) AS l(k, ts, a)
-          |""".stripMargin)
-      sql(
-        """
-          |CREATE TABLE asof_r USING parquet AS
-          |SELECT * FROM VALUES (1, 5, 1, 'X'), (2, 5, 2, 'X'), (3, 5, 3, 'Y') AS r(k, ts, a, venue)
-          |""".stripMargin)
-      sql("CREATE TABLE asof_s USING parquet AS SELECT * FROM VALUES (2) AS s(x)")
-      sql(
-        """
-          |CREATE TABLE asof_listed USING parquet AS
-          |SELECT * FROM VALUES (1, 'X'), (3, 'X') AS s(k, venue)
-          |""".stripMargin)
-      val keyEqualsA: Expression => Boolean = {
-        case EqualTo(x: Attribute, y: Attribute) => Set(x.name, y.name) == Set("k", "a")
-        case _ => false
-      }
-      val keyIsOne: Expression => Boolean = {
-        case EqualTo(x: Attribute, Literal(1, _)) => x.name == "k"
-        case EqualTo(Literal(1, _), x: Attribute) => x.name == "k"
-        case _ => false
-      }
-      // The query, whether its subquery is on the left input, the expected rows, and the table
-      // and filter that the rule adds to the scan of that input.
-      val cases = Seq(
-        // ON l.k = r.k AND l.k = r.a adds r.k = r.a next to r.a NOT IN.
-        ("""
-           |SELECT l.k, r.ts
-           |FROM asof_l l LEFT ASOF JOIN
-           |  (SELECT * FROM asof_r WHERE a NOT IN (SELECT x FROM asof_s)) r
-           |  MATCH_CONDITION (l.ts >= r.ts)
-           |  ON l.k = r.k AND l.k = r.a
-           |""".stripMargin, false, Seq(Row(1, 5), Row(2, null), Row(3, 5)), "asof_r",
-          keyEqualsA),
-        // WHERE l.k = 1 adds r.k = 1 next to (r.k, r.venue) IN.
-        ("""
-           |SELECT l.k, r.venue
-           |FROM asof_l l LEFT ASOF JOIN
-           |  (SELECT * FROM asof_r WHERE (k, venue) IN (SELECT k, venue FROM asof_listed)) r
-           |  MATCH_CONDITION (l.ts >= r.ts)
-           |  ON l.k = r.k
-           |WHERE l.k = 1
-           |""".stripMargin, false, Seq(Row(1, "X")), "asof_r", keyIsOne),
-        // For an inner join, ON l.k = r.k AND r.k = l.a adds l.k = l.a next to l.a NOT IN.
-        ("""
-           |SELECT l.k, r.ts
-           |FROM (SELECT * FROM asof_l WHERE a NOT IN (SELECT x FROM asof_s)) l
-           |ASOF JOIN asof_r r
-           |  MATCH_CONDITION (l.ts >= r.ts)
-           |  ON l.k = r.k AND r.k = l.a
-           |""".stripMargin, true, Seq(Row(1, 5), Row(3, 5)), "asof_l", keyEqualsA))
-      // No broadcast, so the IN subquery runs as a sort-merge semi join.
-      withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
-        for ((query, onLeftInput, expected, table, isAddedFilter) <- cases) {
-          withClue(query) {
-            val df = checkOneSubqueryJoin(query, onLeftInput, expected)
-            assert(scanDataFilters(df, table).exists(isAddedFilter),
-              s"Expected the added key filter on the scan of $table in plan:\n" +
-                df.queryExecution.executedPlan)
+    withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "false") {
+      // The inferred equality or literal must not rewrite the input's own subquery into a second
+      // semi or anti join on that input.
+      withTable("asof_l", "asof_r", "asof_s", "asof_listed") {
+        sql(
+          """
+            |CREATE TABLE asof_l USING parquet AS
+            |SELECT * FROM VALUES (1, 10, 1), (2, 10, 2), (3, 10, 3) AS l(k, ts, a)
+            |""".stripMargin)
+        sql(
+          """
+            |CREATE TABLE asof_r USING parquet AS
+            |SELECT * FROM VALUES (1, 5, 1, 'X'), (2, 5, 2, 'X'), (3, 5, 3, 'Y')
+            |  AS r(k, ts, a, venue)
+            |""".stripMargin)
+        sql("CREATE TABLE asof_s USING parquet AS SELECT * FROM VALUES (2) AS s(x)")
+        sql(
+          """
+            |CREATE TABLE asof_listed USING parquet AS
+            |SELECT * FROM VALUES (1, 'X'), (3, 'X') AS s(k, venue)
+            |""".stripMargin)
+        val keyEqualsA: Expression => Boolean = {
+          case EqualTo(x: Attribute, y: Attribute) => Set(x.name, y.name) == Set("k", "a")
+          case _ => false
+        }
+        val keyIsOne: Expression => Boolean = {
+          case EqualTo(x: Attribute, Literal(1, _)) => x.name == "k"
+          case EqualTo(Literal(1, _), x: Attribute) => x.name == "k"
+          case _ => false
+        }
+        // The query, whether its subquery is on the left input, the expected rows, and the table
+        // and filter that the rule adds to the scan of that input.
+        val cases = Seq(
+          // ON l.k = r.k AND l.k = r.a adds r.k = r.a next to r.a NOT IN.
+          ("""
+             |SELECT l.k, r.ts
+             |FROM asof_l l LEFT ASOF JOIN
+             |  (SELECT * FROM asof_r WHERE a NOT IN (SELECT x FROM asof_s)) r
+             |  MATCH_CONDITION (l.ts >= r.ts)
+             |  ON l.k = r.k AND l.k = r.a
+             |""".stripMargin, false, Seq(Row(1, 5), Row(2, null), Row(3, 5)), "asof_r",
+            keyEqualsA),
+          // WHERE l.k = 1 adds r.k = 1 next to (r.k, r.venue) IN.
+          ("""
+             |SELECT l.k, r.venue
+             |FROM asof_l l LEFT ASOF JOIN
+             |  (SELECT * FROM asof_r WHERE (k, venue) IN (SELECT k, venue FROM asof_listed)) r
+             |  MATCH_CONDITION (l.ts >= r.ts)
+             |  ON l.k = r.k
+             |WHERE l.k = 1
+             |""".stripMargin, false, Seq(Row(1, "X")), "asof_r", keyIsOne),
+          // For an inner join, ON l.k = r.k AND r.k = l.a adds l.k = l.a next to l.a NOT IN.
+          ("""
+             |SELECT l.k, r.ts
+             |FROM (SELECT * FROM asof_l WHERE a NOT IN (SELECT x FROM asof_s)) l
+             |ASOF JOIN asof_r r
+             |  MATCH_CONDITION (l.ts >= r.ts)
+             |  ON l.k = r.k AND r.k = l.a
+             |""".stripMargin, true, Seq(Row(1, 5), Row(3, 5)), "asof_l", keyEqualsA))
+        // No broadcast, so the IN subquery runs as a sort-merge semi join.
+        withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+          for ((query, onLeftInput, expected, table, isAddedFilter) <- cases) {
+            withClue(query) {
+              val df = checkOneSubqueryJoin(query, onLeftInput, expected)
+              assert(scanDataFilters(df, table).exists(isAddedFilter),
+                s"Expected the added key filter on the scan of $table in plan:\n" +
+                  df.queryExecution.executedPlan)
+            }
           }
         }
       }

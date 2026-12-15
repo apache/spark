@@ -1288,20 +1288,19 @@ class HiveUDFSuite extends QueryTest with TestHiveSingleton {
   }
 
   test("SPARK-58792: inferred literal-binding conjunct must not corrupt a copied Hive UDF") {
-    // InferFiltersFromConstraints substitutes the pt = literal binding into the UDF
-    // conjunct and ANDs the substituted copy into the same Filter, so the Filter holds
-    // two copies of one UDF expression whose argument constness differs (literal vs.
-    // attribute). The conjunct is a bare boolean UDF call rather than a
-    // BinaryComparison, so ConstantPropagation (which substitutes into BinaryComparisons
-    // only) never rewrites the original conjunct into the same constant form, and the
-    // divergent pair reaches execution with stock rules - no rules excluded. A real
-    // table is used because a LocalRelation source lets the optimizer evaluate the
-    // Filter on the driver per-conjunct, which does not interleave the two copies.
-    // With a shared GenericUDF instance, the second row threw ClassCastException:
-    // TimestampWritable cannot be cast to java.sql.Timestamp.
-    // A Hive UDF can fail, so InferFiltersFromConstraints only copies it with the legacy
-    // configuration.
-    withSQLConf(SQLConf.LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+    // InferFiltersFromConstraints substitutes the pt = literal binding below the LIMIT into
+    // the UDF conjunct and ANDs the substituted copy into the Filter above it, so that
+    // Filter holds two copies of one UDF expression whose argument constness differs
+    // (literal vs. attribute), with stock rules - no rules excluded. A real table is used
+    // because a LocalRelation source lets the optimizer evaluate the Filter on the driver
+    // per-conjunct, which does not interleave the two copies. With a shared GenericUDF
+    // instance, the second row threw ClassCastException: TimestampWritable cannot be cast to
+    // java.sql.Timestamp.
+    // A Hive UDF can fail, so InferFiltersFromConstraints only copies it with
+    // spark.sql.optimizer.inferFailableFiltersFromConstraints, and not from a binding in the
+    // same Filter: that copy goes ahead of the binding, so it is added only if it cannot fail
+    // once folded. From a binding below another operator, as the LIMIT here, it still copies it.
+    withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
       withUserDefinedFunction("hive_gt" -> true) {
         sql(s"CREATE TEMPORARY FUNCTION hive_gt AS '${classOf[GenericUDFOPGreaterThan].getName}'")
         withTable("gt_table") {
@@ -1314,19 +1313,28 @@ class HiveUDFSuite extends QueryTest with TestHiveSingleton {
             |  (4, DATE '2024-09-11', TIMESTAMP '2024-09-01 00:00:00')
             |""".stripMargin)
           val df = sql("""
+            |SELECT id FROM (SELECT * FROM gt_table WHERE pt = DATE '2024-09-10' LIMIT 10)
+            |WHERE hive_gt(CAST(pt AS TIMESTAMP), created_at)
+            |ORDER BY id
+            |""".stripMargin)
+          // Guard against the test going silently vacuous: one optimized Filter must hold
+          // both copies, exactly one of them with a literal first argument.
+          def udfsPerFilter(df: DataFrame): Seq[Seq[HiveGenericUDF]] =
+            df.queryExecution.optimizedPlan.collect {
+              case f: Filter => f.condition.collect { case u: HiveGenericUDF => u }
+            }
+          assert(udfsPerFilter(df).exists(udfs => udfs.size == 2 &&
+            udfs.count(_.children.head.isInstanceOf[Literal]) == 1), udfsPerFilter(df))
+          checkAnswer(df, Row(1) :: Row(2) :: Nil)
+          // With the binding in the same Filter, the copy is not added.
+          val sameFilter = sql("""
             |SELECT id FROM gt_table
             |WHERE pt = DATE '2024-09-10'
             |  AND hive_gt(CAST(pt AS TIMESTAMP), created_at)
             |ORDER BY id
             |""".stripMargin)
-          // Guard against the test going silently vacuous: the optimized Filter must
-          // hold both copies, exactly one of them with a literal first argument.
-          val udfs = df.queryExecution.optimizedPlan.collect {
-            case f: Filter => f.condition.collect { case u: HiveGenericUDF => u }
-          }.flatten
-          assert(udfs.size == 2)
-          assert(udfs.count(_.children.head.isInstanceOf[Literal]) == 1)
-          checkAnswer(df, Row(1) :: Row(2) :: Nil)
+          assert(udfsPerFilter(sameFilter).flatten.size == 1, udfsPerFilter(sameFilter))
+          checkAnswer(sameFilter, Row(1) :: Row(2) :: Nil)
         }
       }
     }

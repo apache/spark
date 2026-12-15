@@ -22,7 +22,7 @@ import java.util.Locale
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkArithmeticException, TaskContext}
 import org.apache.spark.TestUtils.{assertNotSpilled, assertSpilled}
 import org.apache.spark.internal.config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -2104,13 +2104,27 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       // `rand(10) * 10 > 100` is false on every row, so the `AND` short-circuit keeps the
       // division by zero on t.id = 3 from being evaluated.
-      checkAnswer(
-        sql(
-          """SELECT * FROM range(0, 10, 1, 1) t JOIN range(0, 10, 1, 1) r ON t.id = r.id
-            |JOIN range(0, 10, 1, 1) s ON r.id = s.id
-            |WHERE rand(10) * 10 > 100 AND 10L / (t.id - 3) > 0
-            |""".stripMargin),
-        Nil)
+      def nonDeterministicFirst: DataFrame = sql(
+        """SELECT * FROM range(0, 10, 1, 1) t JOIN range(0, 10, 1, 1) r ON t.id = r.id
+          |JOIN range(0, 10, 1, 1) s ON r.id = s.id
+          |WHERE rand(10) * 10 > 100 AND 10L / (t.id - 3) > 0
+          |""".stripMargin)
+      withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "false") {
+        checkAnswer(nonDeterministicFirst, Nil)
+      }
+      // With inferFailableFiltersFromConstraints on (the default), `10 / (r.id - 3) > 0` and `10 /
+      // (s.id - 3) > 0` are inferred through the join keys and run on every row of r and s, as in
+      // Spark 4.3.
+      withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+        val e = intercept[Exception](nonDeterministicFirst.collect())
+        // A single failure is thrown as it is, several are wrapped, with the first as the cause.
+        val divide = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+          .collectFirst { case a: SparkArithmeticException => a }
+        assert(divide.isDefined, e)
+        checkError(divide.get, condition = "DIVIDE_BY_ZERO",
+          parameters = Map("config" -> "\"spark.sql.ansi.enabled\""),
+          context = ExpectedContext("10L / (t.id - 3)", 147, 162))
+      }
       // The CASE WHEN removes the row whose id is 3, the only one where the division is by zero.
       // The division follows the throwable CASE WHEN, so it stays above it.
       checkAnswer(

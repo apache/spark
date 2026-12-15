@@ -2147,30 +2147,57 @@ object SQLConf {
     .booleanConf
     .createWithDefault(true)
 
-  val LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS =
-    buildConf("spark.sql.legacy.inferFailableFiltersFromConstraints")
+  val INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS =
+    buildConf("spark.sql.optimizer.inferFailableFiltersFromConstraints")
       .internal()
-      .doc("When true, the query optimizer also infers a filter from data constraints when " +
-        "evaluating it can fail or is otherwise observable, such as `10 / x > 0` from " +
-        "`x = y AND 10 / y > 0` in ANSI mode, or a UDF. Such a filter runs on rows that the " +
-        "query does not evaluate the expression on, so the query can raise an error that it " +
-        "does not raise without the filter. When false, only a filter that `ExprUtils." +
-        "canEvaluateUnconditionally` accepts is inferred, which also leaves out some " +
-        "expressions that cannot fail, such as `upper(s) = 'A'`.")
+      .doc("When true (the default), the query optimizer infers filters from data constraints as " +
+        "Spark 4.3 did, also a filter whose evaluation can fail or is otherwise observable, such " +
+        "as `10 / x > 0` from `x = y AND 10 / y > 0` in ANSI mode, or a UDF. Such a filter runs " +
+        "on rows that the query does not evaluate the expression on, so the query can raise an " +
+        "error that it does not raise without the filter, and a UDF can be evaluated twice per " +
+        "row. Unlike Spark 4.3, it infers no filter over a column whose computation can fail, it " +
+        "infers a filter that the condition of a Filter gives from its own literal bindings, or " +
+        "that reads a column the condition binds to a literal, only if it cannot fail once " +
+        "ConstantPropagation has rewritten it next to the condition's literal bindings (`=` or " +
+        "`<=>` a literal; none if that rule is excluded) and it is folded, as it goes ahead of " +
+        "the condition, and it infers a " +
+        "filter through a FLOAT or DOUBLE value, i.e. through an equality of columns of a type " +
+        "with a FLOAT or DOUBLE in it (also in the SQL type of a user-defined type), a literal " +
+        "of such a type that is not a scalar, a scalar FLOAT or DOUBLE zero, or a grouping key " +
+        "of such a type of an aggregate, only if it cannot fail and each of its operators gives " +
+        "equal results for equal operands (`ExprUtils.canEvaluateUnconditionally`), or, for a " +
+        "filter that only substitutes zeros, if each operator that a FLOAT or DOUBLE zero in it " +
+        "is an operand of, directly or not, cannot fail and gives equal results for equal " +
+        "operands, e.g. `10 / x > 1 OR -0.0D * y > 1.0D` from `10 / x > 1 OR d * y > 1.0D` " +
+        "above an aggregate and the binding `d = -0.0D` below it, or if it substitutes zeros for " +
+        "up to three columns and every combination of their signs simplifies, by rewrites that a " +
+        "literal decides, to the same filter, which is not TRUE and holds none of the " +
+        "substituted zeros. " +
+        "Two equal FLOAT or DOUBLE values can differ in the sign of a zero (-0.0 = 0.0), so such " +
+        "a filter, e.g. `CAST(-0.0D AS STRING) = '0.0'` from `CAST(d AS STRING) = '0.0' AND d = " +
+        "-0.0D`, can drop rows that the query keeps. Finding these filters is best effort. The " +
+        "inputs of a sort-merge AS-OF join get only IS NOT NULL filters across the join. When " +
+        "false, only a filter that `ExprUtils.canEvaluateUnconditionally` accepts once its " +
+        "constant parts are folded is inferred, which also leaves out some expressions that " +
+        "cannot fail, such as `upper(s) = 'A'`, and a filter inferred by substituting a FLOAT or " +
+        "DOUBLE zero is inferred whenever that check accepts it, also when it depends on the " +
+        "sign of that zero, as in Spark 4.3.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val INFER_FILTERS_ACROSS_AS_OF_JOIN_ENABLED =
     buildConf("spark.sql.optimizer.inferFiltersAcrossAsOfJoin.enabled")
       .internal()
       .doc("When true, the query optimizer infers filters for the inputs of a sort-merge " +
-        "AS-OF join from its ON condition and its other input, such as `q.k = 7` from " +
-        "`ON t.k = q.k` and `t.k = 7`, but never a filter that can fail, and only IS NOT NULL " +
-        "while spark.sql.legacy.inferFailableFiltersFromConstraints is true. When false, it " +
-        "infers no filter across such a join, while each input keeps the filters inferred " +
-        "from its own constraints and other joins keep theirs.")
+        "AS-OF join from its ON condition and its other input, but never a filter that can " +
+        "fail. While spark.sql.optimizer.inferFailableFiltersFromConstraints is true (the " +
+        "default), these are only IS NOT NULL filters, such as `q.k IS NOT NULL` from " +
+        "`ON t.k = q.k`. While it is false, they also include filters such as `q.k = 7` from " +
+        "`ON t.k = q.k` and `t.k = 7`. When this conf is false, the query optimizer infers no " +
+        "filter across such a join, while each input keeps the filters inferred from its own " +
+        "constraints and other joins keep theirs.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -11437,8 +11464,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def constraintPropagationEnabled: Boolean = getConf(CONSTRAINT_PROPAGATION_ENABLED)
 
-  def legacyInferFailableFiltersFromConstraints: Boolean =
-    getConf(LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS)
+  def inferFailableFiltersFromConstraints: Boolean =
+    getConf(INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS)
 
   def inferFiltersAcrossAsOfJoinEnabled: Boolean = getConf(INFER_FILTERS_ACROSS_AS_OF_JOIN_ENABLED)
 
