@@ -28,7 +28,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode, Sessio
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
-import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.expressions.{Cast, Contains, Expression, Or => CatalystOr, RLike}
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, CreateTableAsSelect, Filter, LogicalPlan, ReplaceTableAsSelect}
 import org.apache.spark.sql.catalyst.util.{GenericArrayData, V2ExpressionBuilder}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, CachingInMemoryTableCatalog, CatalogV2Util, Column, ColumnDefaultValue, DefaultValue, GenerationExpression, Identifier, InMemoryBaseTable, InMemoryTableCatalog, MixedColumnIdTableCatalog, NullColumnIdInMemoryTableCatalog, NullTableIdAndNullColumnIdInMemoryTableCatalog, NullTableIdInMemoryTableCatalog, SupportsV1OverwriteWithSaveAsTable, TableCatalog, TableInfo, TypeChangeResetsColIdTableCatalog}
@@ -1664,7 +1664,7 @@ class DataSourceV2DataFrameSuite
     }.get
   }
 
-  test("RLIKE simplification controls V2 filter pushdown") {
+  test("RLIKE simplification controls V2 filter translation and handoff") {
     val tableName = "testcat.ns1.ns2.tbl"
     withTable(tableName) {
       sql(s"CREATE TABLE $tableName (id INT, value STRING) USING foo")
@@ -1675,17 +1675,26 @@ class DataSourceV2DataFrameSuite
         case scan: InMemoryBaseTable#InMemoryBatchScan => scan.pushedFilters.toSeq
         case other => fail(s"unexpected scan type ${other.getClass.getName}")
       }
+      def residualConditions(df: DataFrame): Seq[Expression] =
+        df.queryExecution.optimizedPlan.collect {
+          case Filter(condition, _) => condition
+        }
 
-      // Disabled mode pushes only the inferred nullability filter. Enabled mode translates
-      // the RLike alternation as one disjunction of Contains predicates.
+      // This unpartitioned source records every offered filter but cannot evaluate these
+      // predicates, so both modes retain a Spark Filter above the scan.
       val disabled = query
       assert(pushedFilters(disabled).toSet == Set(IsNotNull("value")))
+      assert(residualConditions(disabled).exists(_.exists(_.isInstanceOf[RLike])))
       checkAnswer(disabled, Seq(Row(1), Row(2)))
 
       withSQLConf(SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true") {
         val enabled = query
         assert(pushedFilters(enabled).toSet == Set(
           Or(StringContains("value", "foo"), StringContains("value", "bar"))))
+        assert(residualConditions(enabled).exists {
+          case CatalystOr(_: Contains, _: Contains) => true
+          case _ => false
+        })
         checkAnswer(enabled, Seq(Row(1), Row(2)))
       }
     }

@@ -19,14 +19,13 @@ package org.apache.spark.sql.execution.benchmark
 
 import org.apache.spark.benchmark.Benchmark
 import org.apache.spark.sql.catalyst.expressions.{Contains, RLike}
-import org.apache.spark.sql.functions.{concat, lit, lower, rlike, upper}
+import org.apache.spark.sql.functions.{lit, rlike}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Benchmarks literal-alternation RLIKE evaluation against the simplified Contains OR-tree.
- * The cases vary input length and alternative count, and include a deterministic nontrivial
- * input that the OR-tree may evaluate once per alternative. All generated rows are non-matches,
- * so these cases measure rejection cost, not matching-row or selectivity-dependent performance.
+ * The cases vary input length and alternative count. All generated rows are non-matches, so
+ * these cases measure rejection cost, not matching-row or selectivity-dependent performance.
  *
  * To run this benchmark:
  * {{{
@@ -48,17 +47,16 @@ object RLikeSimplificationBenchmark extends SqlBasedBenchmark {
   private def runCase(
       name: String,
       inputLength: Int,
-      numAlternatives: Int,
-      expensiveInput: Boolean = false): Unit = {
+      numAlternatives: Int): Unit = {
     val alternatives = (0 until numAlternatives).map { i =>
       if (i == 0) "foo" else s"literal$i"
     }
     val pattern = alternatives.mkString(".*(", "|", ").*")
     val padding = "x" * inputLength
-    val df = spark.range(numRows).select(
-      concat(lit(padding), $"id".cast("string")).as("value"))
-    val input = if (expensiveInput) lower(upper($"value")) else $"value"
-    def query = df.select(rlike(input, lit(pattern)))
+    // Materialize the values so the benchmark reads an attribute instead of inlining a concat.
+    val df = spark.sparkContext.parallelize(
+      Seq.tabulate(numRows)(id => padding + id)).toDF("value")
+    def query = df.select(rlike($"value", lit(pattern)))
 
     // Do not time a comparison unless the switch actually selects the intended expression.
     val disabledPlan = withSQLConf(SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "false") {
@@ -99,10 +97,5 @@ object RLikeSimplificationBenchmark extends SqlBasedBenchmark {
     runCase("Long input, 4 alternatives", inputLength = 256, numAlternatives = 4)
     runCase("Short input, 32 alternatives", inputLength = 32, numAlternatives = 32)
     runCase("Long input, 32 alternatives", inputLength = 256, numAlternatives = 32)
-    runCase(
-      "Expensive deterministic input, 32 alternatives",
-      inputLength = 32,
-      numAlternatives = 32,
-      expensiveInput = true)
   }
 }

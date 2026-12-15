@@ -1030,6 +1030,21 @@ class ConstantPropagationSuite extends PlanTest {
       comparePlans(ConstantPropagation(nullable), nullable)
     }
   }
+
+  test("SPARK-60844: Simulate RLIKE simplification after constant folding") {
+    withSQLConf(
+      SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true",
+      SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "2") {
+      val input = AttributeReference("t", StringType)()
+      // Invoke the private helper directly to isolate the simulated rule sequence.
+      val simplify = ConstantPropagation.getClass.getDeclaredMethod("simplify", classOf[Expression])
+      simplify.setAccessible(true)
+      val result = simplify.invoke(ConstantPropagation, RLike(input, Literal("a|b")))
+        .asInstanceOf[Option[(Expression, Boolean)]]
+      val expected = Or(Contains(input, Literal("a")), Contains(input, Literal("b")))
+      assert(result.exists(_._1.fastEquals(expected)))
+    }
+  }
 }
 
 /** An expression that can not be copied, as `TreeNode.clone` fails for it. */
