@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{ArrayTransform, Attribute, AttributeReference, Cast, CommonExpressionDef, CommonExpressionRef, CreateNamedStruct, Expression, GetStructField, If, IsNull, KnownNotNull, LambdaFunction, Literal, MapFromArrays, MapKeys, MapValues, MetadataAttribute, NamedLambdaVariable, With}
+import org.apache.spark.sql.catalyst.expressions.{ArrayTransform, Attribute, AttributeReference, Cast, CreateArray, CreateNamedStruct, Expression, GetArrayItem, GetStructField, If, IsNull, KnownNotNull, LambdaFunction, Literal, MetadataAttribute, NamedLambdaVariable, TransformKeys, TransformValues}
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, InsertAction, MergeAction, UpdateAction}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -104,10 +104,10 @@ private[sql] object RowLevelAssignmentResolution {
         case _ =>
           // Any other value is computed, so it is evaluated once and its fields are read from
           // the result, rather than evaluating it again for the null check and each field.
-          val commonDef = CommonExpressionDef(value)
-          val ref = new CommonExpressionRef(commonDef)
-          rebuildStruct(valueType, structType, ordinals, readFields(ref, valueType))
-            .map(struct => With(nullIfNull(ref, struct), Seq(commonDef)))
+          evaluatedOnce(value) { element =>
+            rebuildStruct(valueType, structType, ordinals, readFields(element, valueType))
+              .map(nullIfNull(element, _))
+          }
       }
 
     case (ArrayType(elementType, containsNull), ArrayType(targetElementType, _)) =>
@@ -125,24 +125,17 @@ private[sql] object RowLevelAssignmentResolution {
       if (reorderedKey.isEmpty && reorderedValue.isEmpty) {
         None
       } else {
-        def transform(
-            array: Expression,
-            variable: NamedLambdaVariable,
-            reordered: Option[Expression]): Expression = {
-          reordered.map(f => ArrayTransform(array, LambdaFunction(f, Seq(variable))))
-            .getOrElse(array)
-        }
-        def rebuildMap(map: Expression): Expression = MapFromArrays(
-          transform(MapKeys(map), key, reorderedKey),
-          transform(MapValues(map), mapValue, reorderedValue))
-        if (readsCheaply(value)) {
-          Some(rebuildMap(value))
-        } else {
-          // A computed map is evaluated once and its keys and values are read from the result,
-          // rather than evaluating it again for the keys and for the values.
-          val commonDef = CommonExpressionDef(value)
-          Some(With(rebuildMap(new CommonExpressionRef(commonDef)), Seq(commonDef)))
-        }
+        // Each transform takes the map as its argument, so a computed map is evaluated once. A NULL
+        // map stays NULL, and the key transform checks for duplicate keys as MapFromArrays does.
+        val values = reorderedValue.map { f =>
+          TransformValues(value, LambdaFunction(f, Seq(key, mapValue)))
+        }.getOrElse(value)
+        Some(reorderedKey.map { f =>
+          val MapType(_, valueAfterKey, valueAfterKeyContainsNull) = values.dataType
+          val valueVariable =
+            NamedLambdaVariable("value", valueAfterKey, valueAfterKeyContainsNull)
+          TransformKeys(values, LambdaFunction(f, Seq(key, valueVariable)))
+        }.getOrElse(values))
       }
 
     case _ =>
@@ -173,6 +166,20 @@ private[sql] object RowLevelAssignmentResolution {
     }
   }
 
+  // Evaluates a computed value once, and passes a lambda variable that holds the value to `f`,
+  // which builds the expression that reads the value. The value is the only element of the array
+  // that is transformed, so the result has no `With` expression, which the optimizer would have to
+  // rewrite, and it can be evaluated as analyzed.
+  private def evaluatedOnce(value: Expression)(
+      f: Expression => Option[Expression]): Option[Expression] = {
+    val element = NamedLambdaVariable("value", value.dataType, value.nullable)
+    f(element).map { body =>
+      GetArrayItem(
+        ArrayTransform(CreateArray(Seq(value)), LambdaFunction(body, Seq(element))),
+        Literal(0))
+    }
+  }
+
   // Reads each field of a struct value. The fields of a nullable value are read from a non-null
   // view of it, as they are only read if the value is not NULL, see `nullIfNull`, so that each
   // field keeps the nullability that the value type declares for it.
@@ -190,49 +197,28 @@ private[sql] object RowLevelAssignmentResolution {
     }
   }
 
-  // Whether the value is a column, a lambda variable, a common expression reference or a field of
-  // one of these, so that reading it again for each field costs no more evaluation.
+  // Whether the value is a column, a lambda variable or a field of one of these, so that reading it
+  // again for each field costs no more evaluation.
   private def readsCheaply(value: Expression): Boolean = value match {
-    case _: Attribute | _: NamedLambdaVariable | _: CommonExpressionRef => true
+    case _: Attribute | _: NamedLambdaVariable => true
     case GetStructField(child, _, _) => readsCheaply(child)
     case KnownNotNull(child) => readsCheaply(child)
     case _ => false
   }
 
-  // The ordinal of the value field with the name of each target field, if the field names of the
-  // value are the field names of the target in some order.
+  // The ordinal of the value field that matches each target field, if the field names of the value
+  // match the field names of the target in some order, as the resolver of the session matches them.
   private def fieldOrdinalsByName(
       valueType: StructType,
       targetType: StructType): Option[Seq[Int]] = {
-    if (valueType.length != targetType.length) {
-      None
-    } else {
-      val ordinalsByName = valueType.indices.groupBy(i => nameKey(valueType(i).name))
-      val matches = targetType.fields.toSeq.map { targetField =>
-        ordinalsByName.getOrElse(nameKey(targetField.name), Seq.empty)
-      }
-      val ordinals = matches.flatten
-      if (matches.forall(_.length == 1) && ordinals.distinct.length == ordinals.length) {
-        Some(ordinals)
-      } else {
-        None
-      }
+    val resolver = SQLConf.get.resolver
+    val ordinals = targetType.fieldNames.toSeq.map { name =>
+      valueType.fieldNames.indexWhere(resolver(_, name))
     }
-  }
-
-  // A key under which two field names are equal if and only if the resolver of the session
-  // matches them. Without case sensitivity, the resolver is `String.equalsIgnoreCase`, which
-  // matches two characters if the lower cases of their upper cases are equal, so the key maps
-  // each code point to the lower case of its upper case.
-  private def nameKey(name: String): String = {
-    if (SQLConf.get.caseSensitiveAnalysis) {
-      name
+    if (ordinals.forall(_ >= 0) && ordinals.distinct.length == ordinals.length) {
+      Some(ordinals)
     } else {
-      val key = new java.lang.StringBuilder(name.length)
-      name.codePoints().forEach { c =>
-        key.appendCodePoint(Character.toLowerCase(Character.toUpperCase(c)))
-      }
-      key.toString
+      None
     }
   }
 
