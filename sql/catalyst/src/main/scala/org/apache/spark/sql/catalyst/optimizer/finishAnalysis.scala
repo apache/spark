@@ -152,8 +152,8 @@ object EvalGapFillCurrentTimeValues extends Rule[LogicalPlan] {
 
 /**
  * Computes the current date and time to make sure we return the same result in a single query.
- * This includes the analyzed input query that a command stores to plan again when it runs, if the
- * command's own expressions read the current time, see [[KeepAnalyzedQuery]].
+ * This includes the analyzed input query of an overwrite by expression, see
+ * [[OverwriteByExpression.analyzedQuery]].
  */
 object ComputeCurrentTime extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = {
@@ -170,22 +170,18 @@ object ComputeCurrentTime extends Rule[LogicalPlan] {
       case s: SubqueryExpression => s.plan.exists(_.expressions.exists(readsCurrentTime))
       case other => transform.isDefinedAt(other)
     }
-    // A write through the V1 fallback plans its stored query again. When the command's own
-    // expressions read the current time, as the condition of INSERT ... REPLACE WHERE can, the
-    // query must read the same time, not the time of that later planning. Otherwise the query is
-    // left as analyzed, so that it still matches cached data when it is planned. This is decided
-    // before the rewrite of the plan replaces the current time in the command's expressions.
-    // An overwrite into a native DSv2 table never plans its stored query, but the query is
-    // rewritten too: deciding here whether the planner falls back to V1 would duplicate the
-    // planner's choice, and if the two ever disagreed, a fallback write would silently read two
-    // current times again.
+    // The V1 fallback plans the stored query of an overwrite again when it runs. If the condition
+    // reads the current time, the query is rewritten to the same instant, also for a DSv2 table.
+    // The cost: a cached DataFrame or view in the input that reads the current time no longer
+    // matches, so the V1 fallback recomputes it and writes the condition's instant. Other queries
+    // stay analyzed to match cached data.
     val withStoredQueries = plan.transformDownWithPruning(_.containsPattern(COMMAND)) {
-      case c: KeepAnalyzedQuery
-          if c.storedAnalyzedQuery.isDefined && c.expressions.exists(readsCurrentTime) =>
-        val query = c.storedAnalyzedQuery.get
+      case o: OverwriteByExpression
+          if o.analyzedQuery.isDefined && o.expressions.exists(readsCurrentTime) =>
+        val query = o.analyzedQuery.get
         val rewritten = rewrite(query)
         if (rewritten eq query) {
-          c
+          o
         } else {
           // The rewrite replaces current date and time functions with literals, and TIME to
           // TIMESTAMP casts with resolved date and time builder calls that the later planning
@@ -195,7 +191,7 @@ object ComputeCurrentTime extends Rule[LogicalPlan] {
           // planned.
           val updated = updateNullability(rewritten)
           if (query.analyzed) updated.setAnalyzed()
-          c.withStoredAnalyzedQuery(updated)
+          o.copy(analyzedQuery = Some(updated))
         }
     }
     rewrite(withStoredQueries)
