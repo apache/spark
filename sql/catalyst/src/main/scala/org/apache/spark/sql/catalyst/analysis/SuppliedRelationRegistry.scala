@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{
   AddCheckConstraint,
   CacheTable,
@@ -26,11 +27,31 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   UncacheTable
 }
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{CatalogManager, LookupCatalog}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.LexicalThreadLocal
+
+/**
+ * What analysis knows about a relation. A missing schema would need to be inferred by executing
+ * the DDL; it is distinct from a query's known zero-column schema. A caller supplies only a
+ * schema, while a CREATE statement also identifies the kind of object it creates.
+ */
+private[sql] case class SuppliedRelation(schema: Option[StructType], kind: SuppliedRelation.Kind)
+
+private[sql] object SuppliedRelation {
+  sealed trait Kind
+  case object Unspecified extends Kind
+  case object Table extends Kind
+  case object View extends Kind
+
+  /** Normalize the schema once so every stand-in exposes the same types as a real relation. */
+  def apply(schema: Option[StructType], kind: Kind): SuppliedRelation =
+    new SuppliedRelation(schema.map(CharVarcharUtils.replaceCharVarcharWithStringInSchema), kind)
+}
 
 /**
  * A lexical registry of schema-only relations supplied by an analysis caller.
@@ -40,44 +61,57 @@ import org.apache.spark.util.LexicalThreadLocal
  * view, persistent table, or persistent view) for that analysis only.
  */
 private[sql] object SuppliedRelationRegistry
-  extends LexicalThreadLocal[Seq[(Seq[String], StructType)]] {
+  extends LexicalThreadLocal[Seq[(Seq[String], SuppliedRelation)]] {
 
   val IDENTITY_TAG: TreeNodeTag[Seq[String]] =
     TreeNodeTag[Seq[String]]("suppliedRelationIdentity")
 
   /** Install `relations`, whose names must already be [[canonicalize]]d. */
-  def create(relations: Seq[(Seq[String], StructType)]): Handle = {
+  def create(relations: Seq[(Seq[String], SuppliedRelation)]): Handle = {
     if (relations.isEmpty) createHandle(None) else createHandle(Some(relations))
   }
 
   /**
-   * The schema of the supplied relation named `nameParts`. The arguments are by-name, so the name
-   * and the resolver are built only when a registry is installed.
+   * The supplied relation named `nameParts`, even if its schema is unknown. The name and resolver
+   * are evaluated only when a registry is installed.
    */
   def lookup(
       nameParts: => Seq[String],
-      resolver: => ((String, String) => Boolean)): Option[StructType] = {
-    get().flatMap { relations =>
-      SuppliedNames.find(relations, nameParts, resolver)
-    }
+      resolver: => ((String, String) => Boolean)): Option[SuppliedRelation] = {
+    get().flatMap(relations => SuppliedNames.find(relations, nameParts, resolver))
   }
 
   /**
    * Set on a relation that names a catalog object, so no supplied relation stands in for it: the
-   * target of ADD CONSTRAINT, CACHE TABLE, or UNCACHE TABLE, and the source of a metric view,
-   * which reads the relations its definition was written over, as a view body does.
+   * target of ADD CONSTRAINT, CACHE TABLE, or UNCACHE TABLE, and any relation in the definition
+   * of a metric view (its source, filter, and subqueries in its source, filter, dimension, or
+   * measure expressions), which reads the relations it was written over, as a view body does.
    */
   val CATALOG_TARGET_TAG: TreeNodeTag[Unit] = TreeNodeTag[Unit]("suppliedCatalogTarget")
 
-  /** Tags the catalog-only command targets in `plan`. Does nothing without supplied relations. */
-  /** Tags every relation of `plan`, the definition of a metric view, as a catalog object. */
-  def markCatalogOnly(plan: LogicalPlan): Unit = {
-    plan.foreach {
+  private def tagSubqueryPlans(plan: LogicalPlan): Unit = {
+    plan.foreachWithSubqueries {
       case u: UnresolvedRelation => u.setTagValue(CATALOG_TARGET_TAG, ())
       case _ =>
     }
   }
 
+  /**
+   * Tags every relation of `placeholder`, the planned definition of a metric view, as a catalog
+   * object: its source and filter (including subqueries) and any subquery in its dimension or
+   * measure expressions.
+   */
+  def markCatalogOnly(placeholder: MetricViewPlaceholder): Unit = {
+    tagSubqueryPlans(placeholder.child)
+    placeholder.inputColumns.foreach { col =>
+      col.expr.foreach {
+        case s: SubqueryExpression => tagSubqueryPlans(s.plan)
+        case _ =>
+      }
+    }
+  }
+
+  /** Tags the catalog-only command targets in `plan`. Does nothing without supplied relations. */
   def markCatalogTargets(plan: LogicalPlan): Unit = {
     if (get().nonEmpty) {
       plan.foreach {

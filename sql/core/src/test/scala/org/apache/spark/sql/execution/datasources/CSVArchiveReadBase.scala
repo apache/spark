@@ -18,12 +18,17 @@
 package org.apache.spark.sql.execution.datasources
 
 import java.io.File
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
-import org.apache.spark.sql.AnalysisException
+import org.apache.hadoop.fs.{FSDataInputStream, Path, RawLocalFileSystem}
+import org.apache.hadoop.security.AccessControlException
+
+import org.apache.spark.SparkException
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StringType
+import org.apache.spark.sql.types.{StringType, StructType}
 
 /**
  * Binds [[ArchiveReadSuiteBase]]'s file-format hooks to CSV. The header-mode-specific tests live in
@@ -47,11 +52,10 @@ trait CSVArchiveReadBase extends ArchiveReadSuiteBase {
   override protected def multiLineInferenceOptions: Option[Map[String, String]] =
     Some(Map("multiLine" -> "true"))
 
-  // CSV infers its schema from row content (supportsSchemaInference defaults true); inference is
-  // triggered by the `inferSchema` option. CSV is positional/header-keyed and cannot represent
-  // nested types, so it opts out of the schema-merge and complex-type tests.
   override protected def inferenceOptions: Map[String, String] = Map("inferSchema" -> "true")
 
+  // CSV is positional and cannot represent nested types, so it opts out of the complex-type and
+  // schema-merge tests.
   override protected def supportsComplexTypes: Boolean = false
 
   override protected def supportsSchemaMerge: Boolean = false
@@ -94,10 +98,8 @@ trait CSVArchiveReadBase extends ArchiveReadSuiteBase {
   }
 
   test("CSV: inference uses the same record model as the scan (quoted embedded newline)") {
-    // In default (non-multiLine) mode the scan reads line by line, so a quoted field containing a
-    // newline is split across rows; inference must tokenize the archived entry the same way, so it
-    // infers the same schema as that entry read as a loose file (rather than parsing the entry as
-    // one continuous stream and disagreeing with the read).
+    // The default scan reads line by line, so a quoted field containing a newline splits across
+    // rows; inference must tokenize the entry the same way.
     val entry = csvEntry("a,b", "\"x\ny\",2")
     withArchiveFile() { archive =>
       writeArchive(archive, Seq(entryName(0) -> entry))
@@ -116,8 +118,7 @@ trait CSVArchiveReadBase extends ArchiveReadSuiteBase {
 
   test("CSV: archive inference under multiLine matches the scan (quoted embedded newline)") {
     // Under multiLine the scan reads each entry as one stream, so a quoted embedded newline is one
-    // record; inference dispatches to the same stream model and agrees with that entry read as a
-    // loose multiLine file. Pins the multiLine branch of the per-mode tokenization dispatch.
+    // record; inference must agree.
     val entry = csvEntry("a,b", "\"x\ny\",2")
     withArchiveFile() { archive =>
       writeArchive(archive, Seq(entryName(0) -> entry))
@@ -134,20 +135,13 @@ trait CSVArchiveReadBase extends ArchiveReadSuiteBase {
     }
   }
 
-  test("CSV: the DSv2 path refuses to infer a schema for an archive (UNABLE_TO_INFER_SCHEMA)") {
-    // Forcing csv off the V1 source list routes the archive read through the DSv2 CSVTable, which
-    // cannot read archives and must fail with UNABLE_TO_INFER_SCHEMA, not parse raw bytes.
+  test("SPARK-62907: the DSv2 CSV source rejects an archive read with the " +
+      "singleVariantColumn option") {
+    // Like a given schema, the option makes the VARIANT schema without reading any file.
     withArchiveFile() { archive =>
       writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
-      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
-        val e = intercept[AnalysisException] {
-          spark.read.options(readOptions).option("inferSchema", "true")
-            .format(format).load(archive.getCanonicalPath)
-        }
-        assert(e.getCondition == "UNABLE_TO_INFER_SCHEMA",
-          s"expected UNABLE_TO_INFER_SCHEMA on the DSv2 path, " +
-            s"got ${e.getCondition}: ${e.getMessage}")
-      }
+      checkArchiveRejectedByDataSourceV2(
+        spark.read.options(readOptions).option("singleVariantColumn", "v"), archive, archive)
     }
   }
 }
@@ -214,7 +208,73 @@ trait CSVHeaderlessArchiveReadBase extends CSVArchiveReadBase {
 class CSVHeaderTarArchiveReadSuite
   extends ArchiveReadSuiteBase
   with CSVHeaderArchiveReadBase
-  with TarArchiveReadBase
+  with TarArchiveReadBase {
+
+  Seq(true, false).foreach { ignoreCorrupt =>
+    test(s"SPARK-62734: archive inference honors ignoreCorruptFiles=$ignoreCorrupt when " +
+        "advancing to a later entry fails") {
+      withArchiveFile() { archive =>
+        val entry = csvBytes("id,name\n1,Alice\n")
+        writeArchive(archive, Seq(entryName(0) -> entry))
+        // Keep the first entry and append a full 512-byte header block of garbage, so advancing
+        // past the entry fails; a cut header would read as a clean EOF instead.
+        val firstEntryLength = 512 + (entry.length + 511) / 512 * 512
+        Files.write(archive.toPath, Files.readAllBytes(archive.toPath).take(firstEntryLength) ++
+          Array.fill(512)('x'.toByte))
+        withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> ignoreCorrupt.toString) {
+          if (ignoreCorrupt) {
+            // Inference keeps the rows read before the failure, like the scan.
+            val df = spark.read.options(readOptions ++ inferenceOptions)
+              .format(format).load(archive.getCanonicalPath)
+            assert(df.schema == StructType.fromDDL(readSchema))
+            checkAnswer(df, Row(1, "Alice"))
+          } else {
+            val e = intercept[SparkException](inferredSchema(Seq(archive.getCanonicalPath)))
+            checkErrorMatchPVals(
+              exception = e,
+              condition = "FAILED_READ_FILE.NO_HINT",
+              parameters = Map("path" -> s".*${archive.getName}"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62734: multiLine archive inference honors ignoreCorruptFiles when reading the " +
+      "next record ahead fails") {
+    withArchiveFile() { archive =>
+      val entry = csvBytes(("id,name" +: (1 to 100).map(i => s"$i,n$i")).mkString("\n"))
+      writeArchive(archive, Seq(entryName(0) -> entry))
+      // Cut the entry's body in half. With a small input buffer, the multiLine tokenizer hits the
+      // cut while reading the next record ahead in `next`, after the entry has been opened.
+      Files.write(archive.toPath, Files.readAllBytes(archive.toPath).take(512 + entry.length / 2))
+      withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
+        val schema = inferredSchema(
+          Seq(archive.getCanonicalPath), Map("multiLine" -> "true", "inputBufferSize" -> "64"))
+        assert(schema == StructType.fromDDL(readSchema))
+      }
+    }
+  }
+
+  test("SPARK-62734: archive inference raises an access error even with ignoreCorruptFiles") {
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq(entryName(0) -> csvBytes("id,name\n1,Alice\n")))
+      val scheme = AccessDeniedLocalFileSystem.scheme
+      withSQLConf(
+          SQLConf.IGNORE_CORRUPT_FILES.key -> "true",
+          s"fs.$scheme.impl" -> classOf[AccessDeniedLocalFileSystem].getName,
+          s"fs.$scheme.impl.disable.cache" -> "true") {
+        val e = intercept[SparkException](
+          inferredSchema(Seq(s"$scheme://${archive.getCanonicalPath}")))
+        checkErrorMatchPVals(
+          exception = e,
+          condition = "FAILED_READ_FILE.NO_HINT",
+          parameters = Map("path" -> s".*${archive.getName}"))
+        assert(e.getCause.isInstanceOf[AccessControlException])
+      }
+    }
+  }
+}
 
 class CSVHeaderZipArchiveReadSuite
   extends ArchiveReadSuiteBase
@@ -240,3 +300,15 @@ class CSVHeaderlessSevenZArchiveReadSuite
   extends ArchiveReadSuiteBase
   with CSVHeaderlessArchiveReadBase
   with SevenZArchiveReadBase
+
+/** A local file system whose reads fail with an access error, like an HDFS path without access. */
+class AccessDeniedLocalFileSystem extends RawLocalFileSystem {
+  override def getScheme: String = AccessDeniedLocalFileSystem.scheme
+  override def getUri: URI = URI.create(s"${AccessDeniedLocalFileSystem.scheme}:///")
+  override def open(f: Path, bufferSize: Int): FSDataInputStream =
+    throw new AccessControlException(s"Permission denied: $f")
+}
+
+object AccessDeniedLocalFileSystem {
+  val scheme = "accessdenied"
+}

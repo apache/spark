@@ -352,6 +352,14 @@ class StreamingTestsMixin:
                 errorClass="VALUE_NOT_POSITIVE",
                 messageParameters={"arg_name": "timeout", "arg_value": "int"},
             )
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(PySparkValueError) as pe:
+                    q.awaitTermination(value)
+                self.check_error(
+                    pe.exception,
+                    errorClass="VALUE_NOT_FINITE",
+                    messageParameters={"arg_name": "timeout", "arg_value": str(value)},
+                )
             now = time.time()
             # test should take at least 2 seconds
             res = q.awaitTermination(2.6)
@@ -452,6 +460,14 @@ class StreamingTestsMixin:
                 errorClass="VALUE_NOT_POSITIVE",
                 messageParameters={"arg_name": "timeout", "arg_value": "int"},
             )
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(PySparkValueError) as pe:
+                    self.spark.streams.awaitAnyTermination(value)
+                self.check_error(
+                    pe.exception,
+                    errorClass="VALUE_NOT_FINITE",
+                    messageParameters={"arg_name": "timeout", "arg_value": str(value)},
+                )
             now = time.time()
             # test should take at least 2 seconds
             res = self.spark.streams.awaitAnyTermination(2.6)
