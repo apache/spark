@@ -429,14 +429,14 @@ class SparkSession:
 
     table.__doc__ = PySparkSession.table.__doc__
 
-    def getOrCreateDataFrame(
-        self, path: str, create: Callable[[], ParentDataFrame]
+    def loadOrComputeDataFrame(
+        self, path: str, compute: Callable[[], ParentDataFrame]
     ) -> ParentDataFrame:
         raise PySparkNotImplementedError(
-            errorClass="NOT_IMPLEMENTED", messageParameters={"feature": "getOrCreateDataFrame"}
+            errorClass="NOT_IMPLEMENTED", messageParameters={"feature": "loadOrComputeDataFrame"}
         )
 
-    getOrCreateDataFrame.__doc__ = PySparkSession.getOrCreateDataFrame.__doc__
+    loadOrComputeDataFrame.__doc__ = PySparkSession.loadOrComputeDataFrame.__doc__
 
     @property
     def read(self) -> "DataFrameReader":
@@ -1522,7 +1522,7 @@ def _test() -> None:
     pyspark.sql.connect.session.SparkSession.__doc__ = None
     del pyspark.sql.connect.session.SparkSession.Builder.master.__doc__
     # Classic only.
-    del pyspark.sql.connect.session.SparkSession.getOrCreateDataFrame.__doc__
+    del pyspark.sql.connect.session.SparkSession.loadOrComputeDataFrame.__doc__
 
     failure_count, test_count = doctest.testmod(
         pyspark.sql.connect.session,
