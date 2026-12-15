@@ -135,6 +135,8 @@ SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k H
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k HAVING abs(v + '0') >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING ifnull(v >= 2.5, false);
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k HAVING max(v) >= 3 AND v >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY ROLLUP(k) HAVING v >= 2.5;
@@ -151,6 +153,8 @@ GROUP BY k HAVING count(*) >= hav_thr;
 SET VARIABLE hav_thr = 0.5;
 SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k ORDER BY count(*) * hav_thr DESC, k;
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k ORDER BY ifnull(count(*) * hav_thr, 0) DESC, k;
 DROP TEMPORARY VARIABLE hav_thr;
 
 -- The same, when a grouping expression references the column. The single-pass analyzer resolves

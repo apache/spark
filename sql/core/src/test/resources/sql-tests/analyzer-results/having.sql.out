@@ -781,6 +781,16 @@ Filter (abs((v#x + cast(0 as double))) >= cast(2.5 as double))
 
 -- !query
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING ifnull(v >= 2.5, false)
+-- !query analysis
+Filter cast(ifnull((v#x >= cast(2.5 as double)), false) as boolean)
++- Aggregate [k#x], [k#x, avg(v#x) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k HAVING max(v) >= 3 AND v >= 2.5
 -- !query analysis
 Project [k#x, v#x]
@@ -861,6 +871,16 @@ SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k ORDER BY count(*) * hav_thr DESC, k
 -- !query analysis
 Sort [(cast(count(1)#xL as double) * variablereference(system.session.hav_thr=0.5D)) DESC NULLS LAST, k#x ASC NULLS FIRST], true
++- Aggregate [k#x], [k#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, hav_thr#x]
+
+
+-- !query
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k ORDER BY ifnull(count(*) * hav_thr, 0) DESC, k
+-- !query analysis
+Sort [ifnull((cast(count(1) as double) * variablereference(system.session.hav_thr=0.5D)), 0) DESC NULLS LAST, k#x ASC NULLS FIRST], true
 +- Aggregate [k#x], [k#x, count(1) AS count(1)#xL]
    +- SubqueryAlias t
       +- LocalRelation [k#x, hav_thr#x]

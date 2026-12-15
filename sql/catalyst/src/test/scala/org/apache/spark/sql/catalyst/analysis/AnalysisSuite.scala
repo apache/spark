@@ -1847,7 +1847,8 @@ class AnalysisSuite extends AnalysisTest with Matchers {
       assert(condition.references.exists(a => a.name == "v" && a.dataType == DoubleType),
         condition)
       assert(!condition.exists {
-        case c: Cast => c.dataType != DoubleType
+        case c: Cast =>
+          c.dataType.isInstanceOf[IntegralType] || c.dataType.isInstanceOf[DecimalType]
         case _ => false
       }, condition)
     }
@@ -1855,6 +1856,8 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING v >= 2.5")
     assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING abs(v + '0') >= 2.5")
     assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k, v > 0 HAVING v >= 2.5")
+    assertComparesAlias(
+      s"SELECT k, avg(v) AS v $input GROUP BY k HAVING ifnull(v >= 2.5, false)")
 
     havingCondition(
       """

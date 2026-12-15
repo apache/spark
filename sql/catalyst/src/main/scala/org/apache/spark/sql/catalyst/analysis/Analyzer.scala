@@ -3612,7 +3612,7 @@ class Analyzer(
 
     /**
      * Returns `exprs` as they were before type coercion, see
-     * `ColumnResolutionHelper.EXPRESSION_BEFORE_TYPE_COERCION`, with `triedColumns` marked as
+     * `TempResolvedColumn.hostBeforeTypeCoercion`, with `triedColumns` marked as
      * tried. `ResolveReferences` may re-resolve those columns to expressions of other types, and
      * type coercion then runs again with these. Returns None if an expression doesn't have the
      * columns before type coercion, e.g. because they were resolved later.
@@ -3625,16 +3625,22 @@ class Analyzer(
         if (tried.isEmpty) {
           Some(e)
         } else {
-          e.getTagValue(ColumnResolutionHelper.EXPRESSION_BEFORE_TYPE_COERCION)
-            .filter(before => tried.forall(t => before.exists(_ eq t)))
+          tried.head.hostBeforeTypeCoercion
+            .filter { before =>
+              tried.forall { t =>
+                t.hostBeforeTypeCoercion.exists(_ eq before) && before.exists(_ eq t)
+              }
+            }
             .map { before =>
               val markedBefore = before.transformWithPruning(
                 _.containsPattern(TEMP_RESOLVED_COLUMN)) {
                 case t: TempResolvedColumn if triedColumns.contains(t) =>
                   withOrigin(t.origin)(markTried(t))
               }
-              markedBefore.setTagValue(
-                ColumnResolutionHelper.EXPRESSION_BEFORE_TYPE_COERCION, markedBefore)
+              markedBefore.foreach {
+                case t: TempResolvedColumn => t.hostBeforeTypeCoercion = Some(markedBefore)
+                case _ =>
+              }
               markedBefore
             }
         }

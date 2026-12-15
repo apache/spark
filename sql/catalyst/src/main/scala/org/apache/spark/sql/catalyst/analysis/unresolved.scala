@@ -1374,6 +1374,17 @@ case class TempResolvedColumn(
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
   final override val nodePatterns: Seq[TreePattern] = Seq(TEMP_RESOLVED_COLUMN)
+
+  /**
+   * The expression hosting this column as it was when the column was created, before type
+   * coercion. Type coercion casts the expressions around the column for its type, but if
+   * `ResolveAggregateFunctions` marks it as tried, `ResolveReferences` can re-resolve the name to
+   * an expression of another type, e.g. a SELECT alias in HAVING, an outer reference or a session
+   * variable. `ResolveAggregateFunctions` then goes back to this expression, with the same columns
+   * marked as tried, so that type coercion runs again after they are re-resolved. It is not a tree
+   * node tag, as tags are copied to the expression that replaces the column.
+   */
+  @transient private[analysis] var hostBeforeTypeCoercion: Option[Expression] = None
 }
 
 /**
