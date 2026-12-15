@@ -26,7 +26,7 @@ class DeltaBasedNoMetadataMergeIntoTableSuite extends MergeIntoTableSuiteBase {
 
   import testImplicits._
 
-  override protected def deltaMerge = true
+  override protected def deltaBasedMerge = true
 
   override protected def extraTableProps: java.util.Map[String, String] = {
     val props = new java.util.HashMap[String, String]()

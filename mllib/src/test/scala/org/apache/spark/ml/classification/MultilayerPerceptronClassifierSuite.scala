@@ -48,6 +48,9 @@ class MultilayerPerceptronClassifierSuite extends MLTest with DefaultReadWriteTe
 
   test("Input Validation") {
     val mlpc = new MultilayerPerceptronClassifier()
+    assert(mlpc.getIntermediateStorageLevel === "MEMORY_AND_DISK")
+    mlpc.setIntermediateStorageLevel("DISK_ONLY")
+    assert(mlpc.getIntermediateStorageLevel === "DISK_ONLY")
     intercept[IllegalArgumentException] {
       mlpc.setLayers(Array.empty[Int])
     }
@@ -223,14 +226,17 @@ class MultilayerPerceptronClassifierSuite extends MLTest with DefaultReadWriteTe
       .setFeaturesCol("myFeatures")
       .setLabelCol("myLabel")
       .setPredictionCol("myPrediction")
+      .setIntermediateStorageLevel("DISK_ONLY")
 
     testDefaultReadWrite(mlp, testParams = true)
   }
 
   test("read/write: MultilayerPerceptronClassificationModel") {
     val mlp = new MultilayerPerceptronClassifier().setLayers(Array(2, 3, 2)).setMaxIter(5)
+      .setIntermediateStorageLevel("DISK_ONLY")
     val mlpModel = mlp.fit(dataset)
     val newMlpModel = testDefaultReadWrite(mlpModel, testParams = true)
+    assert(newMlpModel.getIntermediateStorageLevel === "DISK_ONLY")
     assert(newMlpModel.layers === mlpModel.layers)
     assert(newMlpModel.weights === mlpModel.weights)
   }
