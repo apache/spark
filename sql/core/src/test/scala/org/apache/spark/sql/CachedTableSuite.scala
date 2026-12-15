@@ -38,25 +38,31 @@ import org.apache.spark.sql.catalyst.analysis.AsOfVersion
 import org.apache.spark.sql.catalyst.analysis.TempTableAlreadyExistsException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, Join, JoinStrategyHint, LogicalPlan, SHUFFLE_HASH, SubqueryAlias, UnaryNode}
-import org.apache.spark.sql.catalyst.util.DateTimeConstants
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, DateTimeConstants}
+import org.apache.spark.sql.connector.catalog.{Column => V2Column}
 import org.apache.spark.sql.connector.catalog.BasicInMemoryTableCatalog
 import org.apache.spark.sql.connector.catalog.CatalogPlugin
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.CatalogHelper
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.catalog.InMemoryCatalog
+import org.apache.spark.sql.connector.catalog.InMemoryTable
 import org.apache.spark.sql.connector.catalog.TableWritePrivilege
 import org.apache.spark.sql.connector.catalog.TruncatableTable
+import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.distributions.Distribution
+import org.apache.spark.sql.connector.expressions.{SortOrder, Transform}
 import org.apache.spark.sql.execution.{ColumnarToRowExec, ExecSubqueryExpression, RDDScanExec, SparkPlan, SparkPlanInfo, SparkStrategy}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
 import org.apache.spark.sql.execution.columnar._
 import org.apache.spark.sql.execution.command.CommandUtils
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, V2TableRefreshUtil}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.ui.SparkListenerSQLAdaptiveExecutionUpdate
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{StringType, StructField, StructType}
+import org.apache.spark.sql.types.{CharType, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, PartitionKeyedAccumulator}
 import org.apache.spark.storage.{RDDBlockId, StorageLevel}
 import org.apache.spark.storage.StorageLevel.{MEMORY_AND_DISK, MEMORY_AND_DISK_2, MEMORY_ONLY}
@@ -65,6 +71,33 @@ import org.apache.spark.unsafe.types.CalendarInterval
 import org.apache.spark.util.{AccumulatorContext, ThreadUtils, Utils}
 
 private case class BigData(s: String)
+
+class UnversionedCacheTableCatalog extends InMemoryCatalog {
+  // Both CREATE and ALTER must produce unversioned tables.
+  // scalastyle:off argcount
+  override protected def newInMemoryTable(
+      name: String,
+      columns: Array[V2Column],
+      partitioning: Array[Transform],
+      properties: util.Map[String, String],
+      constraints: Array[Constraint],
+      distribution: Distribution,
+      ordering: Array[SortOrder],
+      requiredNumPartitions: Option[Int],
+      advisoryPartitionSize: Option[Long],
+      distributionStrictlyRequired: Boolean,
+      numRowsPerSplit: Int,
+      id: String,
+      schemaAlignmentConfig: SchemaAlignmentConfig): InMemoryTable = {
+    // scalastyle:on argcount
+    new InMemoryTable(name, columns, partitioning, properties, constraints, distribution,
+      ordering, requiredNumPartitions, advisoryPartitionSize, distributionStrictlyRequired,
+      numRowsPerSplit, id, schemaAlignmentConfig) {
+      override def version(): String = null
+      override def setVersion(version: String): Unit = ()
+    }
+  }
+}
 
 /**
  * A pass-through node that counts how many times it is copied with a new child, i.e. how many
@@ -2024,6 +2057,366 @@ class CachedTableSuite extends SharedSparkSession
         spark.sql("CACHE TABLE SPARK_52684 AS SELECT raise_error('SPARK-52684') AS c1")
       }
       assert(!spark.catalog.tableExists("SPARK_52684"))
+    }
+  }
+
+  private def withCharVarcharCacheTable(f: String => Unit): Unit =
+    withCharVarcharCacheTable("testcat")(f)
+
+  private def withCharVarcharCacheTable(catalogName: String)(f: String => Unit): Unit = {
+    val t = s"$catalogName.tbl"
+    withSQLConf(
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable(t) {
+        withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+          sql(s"CREATE TABLE $t (c CHAR(3) COMMENT 'code', v VARCHAR(2)) USING foo")
+          // Store the raw strings so padding and standard length checks give different results.
+          sql(s"INSERT INTO $t VALUES ('a', 'ab  ')")
+        }
+        f(t)
+      }
+    }
+  }
+
+  test("SPARK-62530: fresh reads of a cached V2 table resolve CHAR/VARCHAR types and mode") {
+    Seq(false, true).foreach { cacheStandard =>
+      withCharVarcharCacheTable { t =>
+        withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> cacheStandard.toString) {
+          sql(s"CACHE TABLE $t")
+          Seq(cacheStandard, !cacheStandard, cacheStandard).foreach { standard =>
+            withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard.toString) {
+              val df = spark.table(t)
+              val r = df.queryExecution.analyzed.collectFirst {
+                case r: DataSourceV2Relation => r
+              }.get
+              assert(r.isVersioned)
+              assert(r.charVarcharReadMode.contains(
+                if (standard) CharVarcharReadMode.Check else CharVarcharReadMode.Padding))
+              assert(df.schema("c").dataType == (if (standard) CharType(3) else StringType))
+              assert(df.schema("v").dataType == (if (standard) VarcharType(2) else StringType))
+              assert(df.schema("c").getComment().contains("code"))
+              if (standard == cacheStandard) assertCached(df) else assertNotCached(df)
+              checkAnswer(df, Row("a  ", if (standard) "ab" else "ab  "))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62530: a flag-off V2 cache hit retains its output with fresh IDs") {
+    withCharVarcharCacheTable { t =>
+      val flag = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
+      withSQLConf(flag -> "false", SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+        def relation(df: DataFrame): DataSourceV2Relation =
+          df.queryExecution.analyzed.collectFirst { case r: DataSourceV2Relation => r }.get
+        val cached = spark.table(t).cache()
+        val original = relation(cached)
+        val cachedTypes = original.output.map(_.dataType)
+        assert(cachedTypes == Seq(StringType, StringType))
+        for (inScan <- Seq(false, true)) {
+          withSQLConf(flag -> inScan.toString,
+              SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+              SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+            val fresh = spark.table(t)
+            val r = relation(fresh)
+            assert(r.outputSet.intersect(original.outputSet).isEmpty)
+            val types = if (inScan) Seq(CharType(3), VarcharType(2)) else cachedTypes
+            assert(r.output.map(_.dataType) == types)
+            assert(r.charVarcharReadMode == Option.when(inScan)(CharVarcharReadMode.Padding))
+            // Both paths must apply the fresh read's padding to the raw cached table.
+            checkAnswer(fresh.selectExpr("octet_length(c)"), Row(3))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62530: refresh marks a rebound V2 read analyzed only for a scan-owned policy") {
+    val flag = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
+    for (inScan <- Seq(false, true)) {
+      withCharVarcharCacheTable { t =>
+        val captured = withSQLConf(flag -> inScan.toString) {
+          spark.table(t).queryExecution.analyzed.collectFirst {
+            case r: DataSourceV2Relation => r
+          }.get
+        }
+        withSQLConf(flag -> (!inScan).toString) {
+          sql(s"ALTER TABLE $t ADD COLUMN i INT")
+          val rebound = V2TableRefreshUtil.refresh(spark, captured)
+          assert(rebound.output.map(_.exprId) == captured.output.map(_.exprId))
+          assert(rebound.analyzed == inScan)
+        }
+      }
+    }
+  }
+
+  for (versioned <- Seq(true, false); checked <- Seq(true, false)) {
+    test(s"SPARK-62530: delayed cache registration, versioned=$versioned, checked=$checked") {
+      val standard = SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key
+      val padding = SQLConf.READ_SIDE_CHAR_PADDING.key
+      withSQLConf("spark.sql.catalog.unversioned" -> classOf[UnversionedCacheTableCatalog].getName,
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true") {
+        withCharVarcharCacheTable(if (versioned) "testcat" else "unversioned") { t =>
+          withSQLConf(standard -> checked.toString, padding -> checked.toString) {
+            val df = spark.table(t)
+            val r = df.queryExecution.analyzed.collectFirst {
+              case r: DataSourceV2Relation => r
+            }.get
+            assert(r.isVersioned == versioned)
+            assert(r.charVarcharReadMode == Option.when(checked)(CharVarcharReadMode.Check))
+            val originalRow = if (checked) Row("a  ", "ab") else Row("a", "ab  ")
+
+            withSQLConf(standard -> "false", padding -> "true") {
+              df.cache()
+            }
+            assertCached(spark.table(t))
+            checkAnswer(spark.table(t), originalRow)
+            if (checked) {
+              withSQLConf(standard -> "false") {
+                sql(s"INSERT INTO $t VALUES ('b', 'xy')")
+              }
+            } else {
+              sql(s"REFRESH TABLE $t")
+            }
+            val rebuilt = spark.table(t)
+            assertCached(rebuilt)
+            assert(rebuilt.schema("c").dataType == (if (checked) CharType(3) else StringType))
+            val expected = if (checked) Seq(originalRow, Row("b  ", "xy")) else Seq(originalRow)
+            checkAnswer(rebuilt, expected)
+            if (!checked) {
+              df.unpersist(blocking = true)
+              assertNotCached(spark.table(t))
+              assert(cacheManager.isEmpty)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62530: a cached query keeps each V2 read's representation and mode") {
+    withCharVarcharCacheTable { t =>
+      val standard = SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key
+      withSQLConf(standard -> "true",
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true") {
+        def mixed(): DataFrame = {
+          val checked = spark.table(t).selectExpr("v AS checked")
+          val raw = withSQLConf(standard -> "false",
+              SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+            spark.table(t).selectExpr("v AS raw")
+          }
+          checked.crossJoin(raw)
+        }
+        val original = mixed().cache()
+        checkAnswer(original, Row("ab", "ab  "))
+        withSQLConf(standard -> "false") {
+          sql(s"REFRESH TABLE $t")
+        }
+        val rebuilt = mixed()
+        assertCached(rebuilt)
+        assert(rebuilt.schema("checked").dataType == VarcharType(2))
+        assert(rebuilt.schema("raw").dataType == StringType)
+        checkAnswer(rebuilt, Row("ab", "ab  "))
+      }
+    }
+  }
+
+  test("SPARK-62530: rebuilding a cached V2 table keeps its CHAR/VARCHAR read mode") {
+    Seq(false, true).foreach { cacheInScan =>
+      withCharVarcharCacheTable { t =>
+        val flag = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
+        withSQLConf(flag -> cacheInScan.toString) {
+          sql(s"CACHE TABLE $t")
+          assertCached(spark.table(t))
+          withSQLConf(flag -> (!cacheInScan).toString) {
+            sql(s"INSERT INTO $t VALUES ('b', 'xy')")
+            assertNotCached(spark.table(t))
+          }
+          val df = spark.table(t)
+          assertCached(df)
+          checkAnswer(df, Seq(Row("a  ", "ab  "), Row("b  ", "xy")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62530: rebuilding a V2 cache keeps the original CHAR/VARCHAR representation") {
+    for (standard <- Seq(true, false); wholeTable <- Seq(true, false)) {
+      withCharVarcharCacheTable { t =>
+        val standardKey = SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key
+        withSQLConf(standardKey -> standard.toString,
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true") {
+          // A whole-table entry adopts the current table schema. A query entry goes through
+          // V2TableRefreshUtil to rebind the table to the attributes the query was analyzed with.
+          def read(): DataFrame =
+            if (wholeTable) spark.table(t) else sql(s"SELECT c, v FROM $t WHERE c IS NOT NULL")
+
+          val originalRow = Row("a  ", if (standard) "ab" else "ab  ")
+          checkAnswer(read().cache(), originalRow)
+          assertCached(read())
+          withSQLConf(standardKey -> (!standard).toString) {
+            sql(s"INSERT INTO $t VALUES ('b', 'xy')")
+            assertNotCached(read())
+          }
+          val result = read()
+          assertCached(result)
+          assert(result.schema("c").dataType == (if (standard) CharType(3) else StringType))
+          assert(result.schema("v").dataType == (if (standard) VarcharType(2) else StringType))
+          checkAnswer(result, Seq(originalRow, Row("b  ", "xy")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62530: an unversioned V2 cache distinguishes captured CHAR declarations") {
+    val t = "unversioned.tbl"
+    withSQLConf("spark.sql.catalog.unversioned" -> classOf[UnversionedCacheTableCatalog].getName,
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t (a CHAR(2), b CHAR(4)) USING foo")
+        withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+          sql(s"INSERT INTO $t VALUES ('A', 'B')")
+        }
+        val captured = spark.table(t)
+        captured.queryExecution.assertAnalyzed()
+
+        // Both reads pad b, but only the captured read must also pad a.
+        sql(s"ALTER TABLE $t ALTER COLUMN a TYPE VARCHAR(2)")
+        checkAnswer(spark.table(t).cache(), Row("A", "B   "))
+        checkAnswer(captured, Row("A ", "B   "))
+        assertNotCached(captured)
+        assertCached(spark.table(t))
+      }
+    }
+  }
+
+  test("SPARK-62530: flag-off whole-table cache refresh uses the current CHAR settings") {
+    val t = "testcat.tbl"
+    withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false",
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t (i INT) USING foo")
+        sql(s"INSERT INTO $t VALUES (1)")
+        sql(s"CACHE TABLE $t")
+        withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+          sql(s"ALTER TABLE $t ADD COLUMN c CHAR(3)")
+          val refreshed = spark.table(t)
+          assert(refreshed.schema("c").dataType == CharType(3))
+          assertCached(refreshed)
+          checkAnswer(refreshed, Row(1, null))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62530: a rebuilt V2 table cache reflects changes to CHAR/VARCHAR columns") {
+    withCharVarcharCacheTable { t =>
+      val standardKey = SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key
+      withSQLConf(standardKey -> "true",
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true") {
+        sql(s"CACHE TABLE $t")
+        withSQLConf(standardKey -> "false") {
+          sql(s"ALTER TABLE $t ADD COLUMN extra CHAR(4)")
+          sql(s"ALTER TABLE $t ALTER COLUMN v TYPE VARCHAR(3)")
+        }
+        val extended = spark.table(t)
+        assertCached(extended)
+        assert(extended.schema("extra").dataType == CharType(4))
+        assert(extended.schema("v").dataType == VarcharType(3))
+        checkAnswer(extended, Row("a  ", "ab ", null))
+
+        withSQLConf(standardKey -> "false") {
+          sql(s"ALTER TABLE $t ADD COLUMN id INT")
+          sql(s"ALTER TABLE $t DROP COLUMNS (c, v, extra)")
+        }
+        val remaining = spark.table(t)
+        assertCached(remaining)
+        assert(remaining.columns.toSeq == Seq("id"))
+        checkAnswer(remaining, Row(null))
+      }
+    }
+  }
+
+  for {
+    versioned <- Seq(true, false)
+    (initialType, inScan, padding, firstClass) <- Seq(
+      ("VARCHAR(2)", true, true, false),
+      ("INT", true, true, true),
+      ("INT", true, false, false),
+      ("INT", false, true, false))
+  } {
+    test(s"SPARK-62530: first CHAR added to $initialType cache, versioned=$versioned, " +
+        s"inScan=$inScan, padding=$padding, firstClass=$firstClass") {
+      val catalogName = if (versioned) "testcat" else "unversioned"
+      val t = s"$catalogName.tbl"
+      val scanKey = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
+      val padKey = SQLConf.READ_SIDE_CHAR_PADDING.key
+      val typeKey = SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key
+      withSQLConf("spark.sql.catalog.unversioned" -> classOf[UnversionedCacheTableCatalog].getName,
+          SQLConf.CHAR_AS_VARCHAR.key -> "false",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          scanKey -> inScan.toString, padKey -> padding.toString, typeKey -> firstClass.toString) {
+        withTable(t) {
+          sql(s"CREATE TABLE $t (i $initialType) USING foo")
+          val original = spark.table(t)
+          val relation = original.queryExecution.analyzed.collectFirst {
+            case r: DataSourceV2Relation => r
+          }.get
+          assert(relation.charVarcharReadMode.isEmpty)
+          assert(relation.isVersioned == versioned)
+
+          def opposite[A](body: => A): A = withSQLConf(scanKey -> (!inScan).toString,
+              padKey -> (!padding).toString, typeKey -> (!firstClass).toString)(body)
+          opposite {
+            original.cache()
+            // A dormant policy does not split cache keys for identical INT reads.
+            if (initialType == "INT") assertCached(spark.table(t))
+            sql(s"ALTER TABLE $t ADD COLUMN c CHAR(3)")
+            withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true",
+                typeKey -> "false") {
+              sql(s"INSERT INTO $t VALUES (NULL, 'a')")
+            }
+          }
+          val added = spark.table(t)
+          assertCached(added)
+          val addedRelation = added.queryExecution.analyzed.collectFirst {
+            case r: DataSourceV2Relation => r
+          }.get
+          assert(addedRelation.isVersioned == versioned)
+          assert(addedRelation.charVarcharReadMode ==
+            Option.when(inScan && padding)(CharVarcharReadMode.Padding))
+          assert(added.schema("c").dataType == (if (firstClass) CharType(3) else StringType))
+          checkAnswer(added, Row(null, if (padding) "a  " else "a"))
+
+          opposite { sql(s"ALTER TABLE $t DROP COLUMN c") }
+          val dropped = spark.table(t)
+          assertCached(dropped)
+          assert(dropped.columns.toSeq == Seq("i"))
+          checkAnswer(dropped, Row(null))
+
+          opposite { sql(s"ALTER TABLE $t ADD COLUMN c CHAR(4)") }
+          val readded = spark.table(t)
+          assertCached(readded)
+          assert(readded.schema("c").dataType == (if (firstClass) CharType(4) else StringType))
+          checkAnswer(readded, Row(null, null))
+        }
+      }
     }
   }
 

@@ -285,6 +285,8 @@ class ExplicitlyUnsupportedResolverFeatureSuite extends SharedSparkSession {
       // Dual run falls back to the fixed-point Analyzer, which names the columns after the
       // changed outer references.
       withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
         SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
         SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0") {
         val df = spark.sql(query)
