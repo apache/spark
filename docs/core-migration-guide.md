@@ -105,6 +105,8 @@ license: |
 
 - Since Spark 4.0, Spark reports its executor pod status by checking all containers of that pod. To restore the legacy behavior, you can set `spark.kubernetes.executor.checkAllContainers` to `false`.
 
+- Since Spark 4.0, `spark.kubernetes.allocation.batch.delay` must be greater than `100ms`, and the driver fails at startup otherwise. A value without a time unit is read as milliseconds, so a value such as `2`, which earlier versions accepted as 2 milliseconds, is now rejected. Specify the unit explicitly, for example `2s`.
+
 - Since Spark 4.0, Spark uses `~/.ivy2.5.2` as Ivy user directory by default to isolate the existing systems from Apache Ivy's incompatibility. To restore the legacy behavior, you can set `spark.jars.ivy` to `~/.ivy2`.
 
 - Since Spark 4.0, Spark uses the external shuffle service for deleting shuffle blocks for deallocated executors when the shuffle is no longer needed. To restore the legacy behavior, you can set `spark.shuffle.service.removeShuffle` to `false`.
