@@ -3421,55 +3421,13 @@ class Analyzer(
    */
   object ResolveAggregateFunctions extends Rule[LogicalPlan] {
     def apply(plan: LogicalPlan): LogicalPlan = {
-      val markedPlan = markTriedIfNotGroupingOrAggregateInput(plan)
       val collatedPlan =
         if (conf.getConf(SQLConf.RUN_COLLATION_TYPE_CASTS_BEFORE_ALIAS_ASSIGNMENT)) {
-          CollationRulesRunner(markedPlan)
+          CollationRulesRunner(plan)
         } else {
-          markedPlan
+          plan
         }
       doApply(collatedPlan)
-    }
-
-    /**
-     * Marks a [[TempResolvedColumn]] as tried as soon as it is known that it can be neither an
-     * aggregate function input nor part of a grouping expression: it is not under an aggregate
-     * function, or a function that may be one, and no grouping expression references its column.
-     * `ResolveReferences` may then re-resolve the name, e.g. to a SELECT alias in HAVING, an outer
-     * reference or a session variable, of a different data type than the column. Doing this before
-     * type coercion keeps it from casting the expression around the name for the column's type.
-     * A column that a grouping expression references is left to `buildAggExprList`, as whether the
-     * expression around it matches a grouping expression can depend on type coercion.
-     */
-    private def markTriedIfNotGroupingOrAggregateInput(plan: LogicalPlan): LogicalPlan = {
-      plan.resolveOperatorsUpWithPruning(
-        _.containsAllPatterns(AGGREGATE, TEMP_RESOLVED_COLUMN)) {
-        case h @ UnresolvedHaving(_, agg: Aggregate) if agg.resolved =>
-          h.mapExpressions(markTriedIfNotGroupingOrAggregateInput(_, agg))
-        case f @ Filter(_, agg: Aggregate) if agg.resolved =>
-          f.mapExpressions(markTriedIfNotGroupingOrAggregateInput(_, agg))
-        case s @ Sort(_, _, agg: Aggregate, _) if agg.resolved =>
-          s.mapExpressions(markTriedIfNotGroupingOrAggregateInput(_, agg))
-        case s @ Sort(_, _, Filter(_, agg: Aggregate), _) if agg.resolved =>
-          s.mapExpressions(markTriedIfNotGroupingOrAggregateInput(_, agg))
-      }
-    }
-
-    private def markTriedIfNotGroupingOrAggregateInput(
-        expr: Expression,
-        agg: Aggregate): Expression = {
-      lazy val groupingReferences =
-        AttributeSet.fromAttributeSets(agg.groupingExpressions.map(_.references))
-      def mark(e: Expression): Expression = e match {
-        case _: AggregateExpression | _: UnresolvedFunction => e
-        case t: TempResolvedColumn if !t.hasTried && t.child.references.nonEmpty &&
-            !t.child.references.exists(groupingReferences.contains) =>
-          withOrigin(t.origin)(markTried(t))
-        case _: TempResolvedColumn => e
-        case _ if e.containsPattern(TEMP_RESOLVED_COLUMN) => e.mapChildren(mark)
-        case _ => e
-      }
-      mark(expr)
     }
 
     def doApply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
@@ -3521,12 +3479,23 @@ class Analyzer(
     def resolveExprsWithAggregate(
         exprs: Seq[Expression],
         agg: Aggregate): (Seq[NamedExpression], Seq[Expression]) = {
+      resolveExprsWithAggregate(exprs, agg, newTriedColumns())
+    }
+
+    private def newTriedColumns(): util.Set[TempResolvedColumn] = util.Collections.newSetFromMap(
+      new util.IdentityHashMap[TempResolvedColumn, java.lang.Boolean])
+
+    // Adds the `TempResolvedColumn`s of `exprs` that are marked as tried to `triedColumns`.
+    private def resolveExprsWithAggregate(
+        exprs: Seq[Expression],
+        agg: Aggregate,
+        triedColumns: util.Set[TempResolvedColumn]): (Seq[NamedExpression], Seq[Expression]) = {
       val extraAggExprs = new LinkedHashMap[Expression, NamedExpression]
       val transformed = exprs.map { e =>
         if (!e.resolved) {
           e
         } else {
-          buildAggExprList(e, agg, extraAggExprs)
+          buildAggExprList(e, agg, extraAggExprs, triedColumns)
         }
       }
       (extraAggExprs.values().asScala.toSeq, transformed)
@@ -3535,7 +3504,8 @@ class Analyzer(
     private def buildAggExprList(
         expr: Expression,
         agg: Aggregate,
-        aggExprMap: LinkedHashMap[Expression, NamedExpression]): Expression = {
+        aggExprMap: LinkedHashMap[Expression, NamedExpression],
+        triedColumns: util.Set[TempResolvedColumn]): Expression = {
       // Avoid adding an extra aggregate expression if it's already present in
       // `agg.aggregateExpressions`. Trim inner aliases from aggregate expressions because of
       // expressions like `spark_grouping_id` that can have inner aliases.
@@ -3573,6 +3543,7 @@ class Analyzer(
               // This column is neither inside aggregate functions nor a grouping column. It
               // shouldn't be resolved with `agg.child.output`. Mark it as "hasTried", so that it
               // can be re-resolved later or go back to `UnresolvedAttribute` at the end.
+              triedColumns.add(t)
               withOrigin(t.origin)(markTried(t))
             } else {
               // This is a nested column, we still have a chance to match grouping expressions with
@@ -3581,15 +3552,17 @@ class Analyzer(
               val childWithTempCol = t.child.transformUp {
                 case a: Attribute => TempResolvedColumn(a, Seq(a.name))
               }
-              val newChild = buildAggExprList(childWithTempCol, agg, aggExprMap)
+              val newChild = buildAggExprList(childWithTempCol, agg, aggExprMap, triedColumns)
               if (newChild.containsPattern(TEMP_RESOLVED_COLUMN)) {
+                triedColumns.add(t)
                 withOrigin(t.origin)(markTried(t))
               } else {
                 newChild
               }
             }
           case other =>
-            other.withNewChildren(other.children.map(buildAggExprList(_, agg, aggExprMap)))
+            other.withNewChildren(
+              other.children.map(buildAggExprList(_, agg, aggExprMap, triedColumns)))
         }
       }
     }
@@ -3608,13 +3581,65 @@ class Analyzer(
         exprs: Seq[Expression],
         agg: Aggregate,
         buildOperator: (Seq[Expression], Aggregate) => LogicalPlan): LogicalPlan = {
-      val (extraAggExprs, resolvedExprs) = resolveExprsWithAggregate(exprs, agg)
-      if (extraAggExprs.isEmpty) {
+      val triedColumns = newTriedColumns()
+      val (extraAggExprs, resolvedExprs) = resolveExprsWithAggregate(exprs, agg, triedColumns)
+      val exprsBeforeTypeCoercion =
+        if (canReResolveAny(triedColumns, agg)) {
+          markTriedBeforeTypeCoercion(exprs, triedColumns)
+        } else {
+          None
+        }
+      if (exprsBeforeTypeCoercion.isDefined) {
+        buildOperator(exprsBeforeTypeCoercion.get, agg)
+      } else if (extraAggExprs.isEmpty) {
         buildOperator(resolvedExprs, agg)
       } else {
         Project(agg.output, buildOperator(resolvedExprs, agg.copy(
           aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)))
       }
+    }
+
+    // Whether `ResolveReferences` can re-resolve one of the tried columns, e.g. to a SELECT alias,
+    // an outer reference or a session variable. If it can't, the analysis fails on the column.
+    private def canReResolveAny(
+        triedColumns: util.Set[TempResolvedColumn],
+        agg: Aggregate): Boolean = {
+      triedColumns.asScala.exists { t =>
+        !resolveExpressionByPlanOutput(markTried(t), agg, includeLastResort = true)
+          .containsPattern(TEMP_RESOLVED_COLUMN)
+      }
+    }
+
+    /**
+     * Returns `exprs` as they were before type coercion, see
+     * `ColumnResolutionHelper.EXPRESSION_BEFORE_TYPE_COERCION`, with `triedColumns` marked as
+     * tried. `ResolveReferences` may re-resolve those columns to expressions of other types, and
+     * type coercion then runs again with these. Returns None if an expression doesn't have the
+     * columns before type coercion, e.g. because they were resolved later.
+     */
+    private def markTriedBeforeTypeCoercion(
+        exprs: Seq[Expression],
+        triedColumns: util.Set[TempResolvedColumn]): Option[Seq[Expression]] = {
+      val marked = exprs.map { e =>
+        val tried = e.collect { case t: TempResolvedColumn if triedColumns.contains(t) => t }
+        if (tried.isEmpty) {
+          Some(e)
+        } else {
+          e.getTagValue(ColumnResolutionHelper.EXPRESSION_BEFORE_TYPE_COERCION)
+            .filter(before => tried.forall(t => before.exists(_ eq t)))
+            .map { before =>
+              val markedBefore = before.transformWithPruning(
+                _.containsPattern(TEMP_RESOLVED_COLUMN)) {
+                case t: TempResolvedColumn if triedColumns.contains(t) =>
+                  withOrigin(t.origin)(markTried(t))
+              }
+              markedBefore.setTagValue(
+                ColumnResolutionHelper.EXPRESSION_BEFORE_TYPE_COERCION, markedBefore)
+              markedBefore
+            }
+        }
+      }
+      if (marked.forall(_.isDefined)) Some(marked.map(_.get)) else None
     }
   }
 
@@ -4927,8 +4952,7 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
  * - Replace [[TempResolvedColumn]] with [[AttributeReference]] if it's inside aggregate functions
  *   or grouping expressions.
  * - Mark [[TempResolvedColumn]] as `hasTried` if not inside aggregate functions or grouping
- *   expressions, hoping other rules can re-resolve it. It does so before the hosting expression
- *   is resolved if no grouping expression references the column.
+ *   expressions, hoping other rules can re-resolve it.
  * `ResolveReferences` will re-resolve [[TempResolvedColumn]] if `hasTried` is true, and keep it
  * unchanged if the resolution fails. We should turn it back to [[UnresolvedAttribute]] so that the
  * analyzer can report missing column error later.

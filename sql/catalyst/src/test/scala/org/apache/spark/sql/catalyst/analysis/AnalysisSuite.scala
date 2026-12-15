@@ -1841,16 +1841,20 @@ class AnalysisSuite extends AnalysisTest with Matchers {
       }.get
     }
 
-    havingCondition(
-      """
-        |SELECT k, avg(v) AS v
-        |FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
-        |GROUP BY k
-        |HAVING v >= 2.5""".stripMargin) match {
-      case GreaterThanOrEqual(v: AttributeReference, Cast(_: Literal, DoubleType, _, _)) =>
-        assert(v.name == "v" && v.dataType == DoubleType)
-      case other => fail(s"Unexpected HAVING condition: $other")
+    // `v` is the DOUBLE alias, and nothing is cast for the INT column `v`.
+    def assertComparesAlias(query: String): Unit = {
+      val condition = havingCondition(query)
+      assert(condition.references.exists(a => a.name == "v" && a.dataType == DoubleType),
+        condition)
+      assert(!condition.exists {
+        case c: Cast => c.dataType != DoubleType
+        case _ => false
+      }, condition)
     }
+    val input = "FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)"
+    assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING v >= 2.5")
+    assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING abs(v + '0') >= 2.5")
+    assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k, v > 0 HAVING v >= 2.5")
 
     havingCondition(
       """

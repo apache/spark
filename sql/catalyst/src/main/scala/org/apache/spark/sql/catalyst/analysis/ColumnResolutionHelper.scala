@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.SubExprUtils.wrapOuterReference
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.connector.catalog.CatalogManager
@@ -401,7 +402,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
   // "Column c2 not found".
   protected def resolveColWithAgg(e: Expression, plan: LogicalPlan): Expression = plan match {
     case agg: Aggregate =>
-      e.transformWithPruning(_.containsAnyPattern(UNRESOLVED_ATTRIBUTE)) {
+      val resolved = e.transformWithPruning(_.containsAnyPattern(UNRESOLVED_ATTRIBUTE)) {
         case u: UnresolvedAttribute =>
           try {
             agg.child.resolve(u.nameParts, conf.resolver).map({
@@ -414,7 +415,23 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
               u
           }
       }
+      if (!(resolved eq e)) {
+        resolved match {
+          case sortOrder: SortOrder => rememberBeforeTypeCoercion(sortOrder.child)
+          case other => rememberBeforeTypeCoercion(other)
+        }
+      }
+      resolved
     case _ => e
+  }
+
+  // `ResolveAggregateFunctions` goes back to this expression if it marks one of its
+  // `TempResolvedColumn`s as tried, see `ColumnResolutionHelper.EXPRESSION_BEFORE_TYPE_COERCION`.
+  private def rememberBeforeTypeCoercion(e: Expression): Unit = {
+    if (e.containsPattern(TEMP_RESOLVED_COLUMN) &&
+        e.getTagValue(ColumnResolutionHelper.EXPRESSION_BEFORE_TYPE_COERCION).isEmpty) {
+      e.setTagValue(ColumnResolutionHelper.EXPRESSION_BEFORE_TYPE_COERCION, e)
+    }
   }
 
   protected def resolveLateralColumnAlias(selectList: Seq[Expression]): Seq[Expression] = {
@@ -963,6 +980,18 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
 }
 
 object ColumnResolutionHelper {
+
+  /**
+   * The expression hosting [[TempResolvedColumn]]s as it was when they were created, before type
+   * coercion. Type coercion casts the expressions around a [[TempResolvedColumn]] for the type of
+   * the column, but if `ResolveAggregateFunctions` marks it as tried, `ResolveReferences` can
+   * re-resolve the name to an expression of another type, e.g. a SELECT alias in HAVING, an outer
+   * reference or a session variable. `ResolveAggregateFunctions` then goes back to this expression,
+   * with the same columns marked as tried, so that type coercion runs again after they are
+   * re-resolved.
+   */
+  val EXPRESSION_BEFORE_TYPE_COERCION =
+    TreeNodeTag[Expression]("expression_before_type_coercion")
 
   /**
    * Returns true if `resolveExprsAndAddMissingAttrs` can resolve a name below `plan` and add the

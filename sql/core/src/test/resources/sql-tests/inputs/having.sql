@@ -133,6 +133,8 @@ DROP VIEW hav_outer;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING abs(v) >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING abs(v + '0') >= 2.5;
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k HAVING max(v) >= 3 AND v >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY ROLLUP(k) HAVING v >= 2.5;
@@ -150,3 +152,19 @@ SET VARIABLE hav_thr = 0.5;
 SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k ORDER BY count(*) * hav_thr DESC, k;
 DROP TEMPORARY VARIABLE hav_thr;
+
+-- The same, when a grouping expression references the column. The single-pass analyzer resolves
+-- the name to the column there and rejects these queries.
+SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=false;
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false;
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k, v > 0 HAVING v >= 2.5;
+SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
+  SELECT k FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+  GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr
+);
+DECLARE VARIABLE hav_thr DOUBLE DEFAULT 1.5;
+SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr;
+DROP TEMPORARY VARIABLE hav_thr;
+SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=true;
