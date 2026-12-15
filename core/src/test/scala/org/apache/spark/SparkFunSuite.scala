@@ -292,6 +292,9 @@ abstract class SparkFunSuite
       throw new SparkException(s"Cannot get any logger to add the appender")
     }
     val restoreLevels = loggers.map(_.getLevel)
+    val config = LogManager.getContext(false).asInstanceOf[LoggerContext].getConfiguration
+    val loggersWithoutConfig =
+      loggers.map(_.getName).filter(name => config.getLoggerConfig(name).getName != name)
     loggers.foreach { l =>
       val logger = l.asInstanceOf[Logger]
       logger.addAppender(appender)
@@ -310,8 +313,9 @@ abstract class SparkFunSuite
           logger.asInstanceOf[Logger].setLevel(restoreLevels(i))
           logger.asInstanceOf[Logger].get().setLevel(restoreLevels(i))
         }
-        LogManager.getContext(false).asInstanceOf[LoggerContext].updateLoggers()
       }
+      loggersWithoutConfig.foreach(config.removeLogger)
+      LogManager.getContext(false).asInstanceOf[LoggerContext].updateLoggers()
     }
   }
 
