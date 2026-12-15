@@ -29,7 +29,6 @@ import org.apache.spark.internal.LogKeys.{BATCH_ID, PRETTY_ID_STRING}
 import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.datasources.v2.python.PythonMicroBatchStreamWithRealTimeMode
 import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, OneTimeTrigger, ProcessingTimeTrigger, RealTimeTrigger, StreamingErrors}
 import org.apache.spark.sql.execution.streaming.checkpointing.{AsyncCommitLog, AsyncOffsetSeqLog, CommitMetadataBase, OffsetSeqBase, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreWriter
@@ -94,10 +93,7 @@ class AsyncProgressTrackingMicroBatchExecution(
         } catch {
           case e: InterruptedException =>
             Thread.currentThread.interrupt()
-            if (hasPythonRealTimeSource) {
-              throw e
-            }
-            throw new RejectedExecutionException("Producer interrupted", e)
+            throw e
           case e: Throwable =>
             logError("Encountered error in async write executor service", e)
             errorNotifier.markError(e)
@@ -384,12 +380,6 @@ class AsyncProgressTrackingMicroBatchExecution(
       commitLog.writtenToDurableStorage.poll()
     }
     commitLog.purge(commitLog.writtenToDurableStorage.peek())
-  }
-
-  private def hasPythonRealTimeSource: Boolean = {
-    trigger.isInstanceOf[RealTimeTrigger] && uniqueSources.keys.exists {
-      _.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode]
-    }
   }
 
   override def cleanup(): Unit = {
