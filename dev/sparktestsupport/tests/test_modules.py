@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import itertools
 import os
 import re
 import subprocess
@@ -22,6 +23,8 @@ import unittest
 from functools import cache
 from pathlib import Path, PurePath
 from unittest import mock
+
+from lint.agent_docs import agent_docs_lint
 
 from sparktestsupport import SPARK_HOME, modules
 from sparktestsupport.shellutils import is_exe
@@ -50,11 +53,15 @@ class IsIgnoredFileTests(unittest.TestCase):
 
     def test_agent_docs_are_ignored(self):
         for path in [
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "CLAUDE.md",
+            "python/pyspark/ml/connect/AGENTS.md",
+            "python/pyspark/ml/connect/AGENTS.override.md",
             ".agents/pr-workflow.md",
             "sql/core/.agents/x.md",
             ".ignore",
             "python/.ignore",
-            "dev/agent_docs_lint.py",
         ]:
             self.assertTrue(modules.is_ignored_file(path), path)
         self.assertFalse(modules.is_ignored_file("x.agents/y.md"))
@@ -258,6 +265,28 @@ class ModuleDefinitionsTests(unittest.TestCase):
 
     def test_sql_changes_do_not_select_rust_sdk_tests(self):
         self.assertNotIn(modules.rust_sdk, determine_modules_to_test([modules.sql]))
+
+    def test_lint_agent_docs_matches_linter_inputs(self):
+        dirs = ("", "python/pyspark/ml/connect/")
+        names = {
+            *agent_docs_lint.NAMES,
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "CLAUDE.md",
+            ".agents/x.md",
+            ".agents/x.txt",
+            ".agents/sub/x.md",
+            "x.agents/y.md",
+            "NOT_AGENTS.md",
+            "AGENTS.MD",
+        }
+        for directory, name in itertools.product(dirs, sorted(names)):
+            path = directory + name
+            with self.subTest(path=path):
+                is_instruction = os.path.basename(path) in agent_docs_lint.NAMES
+                is_input = is_instruction or agent_docs_lint.is_detail_file(path)
+                self.assertEqual(modules.lint_agent_docs.contains_file(path), is_input)
+                self.assertEqual(modules.is_ignored_file(path), is_input)
 
     def test_udf_worker_changes_select_core_catalyst_sql_and_root(self):
         changed_modules = determine_modules_for_files(
