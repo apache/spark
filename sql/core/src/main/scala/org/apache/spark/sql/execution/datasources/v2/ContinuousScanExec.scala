@@ -76,16 +76,8 @@ case class ContinuousScanExec(
       readerFactory,
       customMetrics)
     postDriverMetrics(scan.reportDriverMetrics())
-    charVarcharReadNormalization.fold[RDD[InternalRow]](inputRDD) { norm =>
-      // The queue owns offsets and epoch markers. Check rows as this epoch consumes them, not
-      // on the read-ahead thread, where a bad row could fail an earlier epoch.
-      val input = output
-      inputRDD.mapPartitionsWithIndexInternal { (index, rows) =>
-        val project = norm.rowProjection(input)
-        project.initialize(index)
-        // The queue hands out owned rows; the projection's reusable buffer must not escape.
-        rows.map(row => project(row).copy())
-      }
-    }
+    // The queue owns offsets and epoch markers. Check rows as this epoch consumes them, not
+    // on the read-ahead thread, where a bad row could fail an earlier epoch.
+    normalizeRows(inputRDD, output)
   }
 }

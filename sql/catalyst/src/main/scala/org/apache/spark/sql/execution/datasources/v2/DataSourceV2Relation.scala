@@ -714,7 +714,7 @@ case class StreamingDataSourceV2Relation(
     realTimeModeDuration: Option[Long] = None,
     sourceIdentifyingName: StreamingSourceIdentifyingName = Unassigned,
     charVarcharReadMode: Option[CharVarcharReadMode] = None,
-    charVarcharTrustNestedNotNull: Boolean = true)
+    charVarcharTrustNestedNotNull: Boolean = CharVarcharUtils.trustsNestedNotNull(SQLConf.get))
   extends DataSourceV2RelationBase(table, output, catalog, identifier, options) {
 
   override def isStreaming: Boolean = true

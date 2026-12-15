@@ -496,7 +496,7 @@ case class CreateNamedStruct(children: Seq[Expression]) extends Expression with 
         // but dataType is evaluated eagerly by the encoder before type checking; keep it null-safe
         // and preserve the null name rather than throwing a NullPointerException (SPARK-57736).
         StructField(if (name == null) null else name.toString, expr.dataType, expr.nullable,
-          CharVarcharUtils.StreamingCharPadding.embedded(metadata))
+          CharPaddingMetadata.embedded(metadata))
     }
     StructType(fields)
   }

@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.AlwaysProcess
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils.StreamingCharPadding
+import org.apache.spark.sql.catalyst.util.CharPaddingMetadata
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{AbstractArrayType, AbstractMapType, AbstractStringType}
 import org.apache.spark.sql.types._
@@ -323,7 +323,7 @@ object TypeCoercion extends TypeCoercionBase {
    */
   def findCommonTypeDifferentOnlyInNullFlags(t1: DataType, t2: DataType): Option[DataType] = {
     if (t1 eq t2) Some(t1)
-    else commonTypeWithoutPolicies(t1, t2).map(StreamingCharPadding.forAlternatives(_, t1, t2))
+    else commonTypeWithoutPolicies(t1, t2).map(CharPaddingMetadata.forAlternatives(_, t1, t2))
   }
 
   private def commonTypeWithoutPolicies(t1: DataType, t2: DataType): Option[DataType] =
