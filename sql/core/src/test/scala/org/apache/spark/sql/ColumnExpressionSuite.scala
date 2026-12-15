@@ -1316,6 +1316,29 @@ class ColumnExpressionSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62715: simple CASE in a lambda function in a recursive CTE reads its operand per " +
+      "element") {
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      // `UnionLoopExec` optimizes the anchor and the recursive step again. The lambda function is
+      // in the first condition of the CASE around it, which is always evaluated, and still reads
+      // the operand per element there, so a sum of 50 bits is neither 0 nor 50.
+      val lambdaCase = "CASE reduce(sequence(1, 50), 0, (acc, x) -> acc + CASE " +
+        "CAST(rand(0) * 2 AS INT) WHEN 0 THEN 0 WHEN 1 THEN 1 END) WHEN 0 THEN 'zero' " +
+        "WHEN 50 THEN 'all' ELSE 'mixed' END"
+      onEachEvalPath {
+        checkAnswer(
+          sql(
+            s"""WITH RECURSIVE r(a, v) AS (
+               |  SELECT id, $lambdaCase FROM range(0, 20, 1, 1)
+               |  UNION ALL
+               |  SELECT a + 1000, $lambdaCase FROM r WHERE a < 1000)
+               |SELECT * FROM r WHERE v <> 'mixed'
+               |""".stripMargin),
+          Nil)
+      }
+    }
+  }
+
   test("in") {
     val df = Seq((1, "x"), (2, "y"), (3, "z")).toDF("a", "b")
     checkAnswer(df.filter($"a".isin(1, 2)),
