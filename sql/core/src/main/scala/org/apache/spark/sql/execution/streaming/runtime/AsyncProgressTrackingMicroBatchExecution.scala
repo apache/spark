@@ -93,7 +93,7 @@ class AsyncProgressTrackingMicroBatchExecution(
         } catch {
           case e: InterruptedException =>
             Thread.currentThread.interrupt()
-            throw e
+            throw new RejectedExecutionException("Producer interrupted", e)
           case e: Throwable =>
             logError("Encountered error in async write executor service", e)
             errorNotifier.markError(e)
@@ -401,7 +401,6 @@ class AsyncProgressTrackingMicroBatchExecution(
       logWarning(log"Async progress tracking executor for query " +
         log"${MDC(PRETTY_ID_STRING, prettyIdString)} did not terminate in 30 seconds")
     }
-    // Pending commits after source stop remain a shared MBM/RTM shutdown issue.
     commitAllSources()
     super.cleanup()
   }

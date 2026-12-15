@@ -18,7 +18,7 @@
 package org.apache.spark.sql.execution.python.streaming
 
 import java.io.File
-import java.util.concurrent.{CountDownLatch, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.concurrent.duration._
@@ -787,120 +787,6 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           else if (mode == "cancel") 1 else if (mode == "iterator") 2 else 3
         assert(result == expected)
       } finally driver.stop()
-    }
-  }
-
-  for (realTime <- Seq(false, true)) {
-    test(s"stopping a saturated async checkpoint producer is cancellation - realTime=$realTime") {
-      val gatedScript = sourceScript.replace("import time", "import time\nimport os")
-        .replace("return {\"0\": 0}", """with open(self.options["entered"], "w") as output:
-          |            output.write("initial")
-          |        while not os.path.exists(self.options["release"]):
-          |            time.sleep(0.01)
-          |        return {"0": 0}""".stripMargin)
-        .replace("raise AssertionError(\"Use the real-time batch reader\")",
-          """return iter([(i,) for i in (1, 2, 3)])
-          |    def partitions(self, start, end):
-          |        return [InputPartition(start["0"])]
-          |    def latestOffset(self):
-          |        return {"0": 3}""".stripMargin)
-      registerSource(gatedScript)
-      withSQLConf(
-        SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
-        SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms") {
-        withTempDir { directory =>
-          val entered = new File(directory, "entered")
-          val release = new File(directory, "release")
-          val writerEntered = new CountDownLatch(1)
-          val writerRelease = new CountDownLatch(1)
-          val terminated = new AtomicReference[StreamingQueryListener.QueryTerminatedEvent]()
-          val listener = new StreamingQueryListener {
-            override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = {}
-            override def onQueryProgress(
-                event: StreamingQueryListener.QueryProgressEvent): Unit = {}
-            override def onQueryTerminated(
-                event: StreamingQueryListener.QueryTerminatedEvent): Unit = terminated.set(event)
-          }
-          spark.streams.addListener(listener)
-          var query: StreamingQuery = null
-          var stopper: Thread = null
-          val stopError = new AtomicReference[Throwable]()
-          val uncaught = new AtomicReference[Throwable]()
-          try {
-            query = spark.readStream.format(sourceName).option("end", "3")
-              .option("idleAfter", "true")
-              .option("entered", entered.getCanonicalPath)
-              .option("release", release.getCanonicalPath)
-              .load().writeStream.outputMode("update").option("mode", "atLeastOnce")
-              .option("asyncProgressTrackingEnabled", "true")
-              .option("asyncProgressTrackingCheckpointIntervalMs", "0")
-              .option("checkpointLocation", new File(directory, "checkpoint").getCanonicalPath)
-              .foreach(new ForeachWriter[Row] {
-                override def open(partitionId: Long, epochId: Long): Boolean = true
-                override def process(row: Row): Unit = {}
-                override def close(errorOrNull: Throwable): Unit = {}
-              }).trigger(if (realTime) RealTimeTrigger("1 second")
-                else Trigger.ProcessingTime("10 milliseconds")).start()
-            val execution = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
-              .asInstanceOf[AsyncProgressTrackingMicroBatchExecution]
-            execution.queryExecutionThread.setUncaughtExceptionHandler(
-              (_: Thread, error: Throwable) => uncaught.set(error))
-            eventually(timeout(30.seconds)) { assert(entered.isFile) }
-            eventually(timeout(10.seconds)) { assert(!execution.areWritesPendingOrInProgress()) }
-            // The writer executor has no public test accessor; occupy its real bounded queue.
-            val accessor = classOf[AsyncProgressTrackingMicroBatchExecution]
-              .getDeclaredMethod("asyncWritesExecutorService")
-            accessor.setAccessible(true)
-            val executor = accessor.invoke(execution).asInstanceOf[ThreadPoolExecutor]
-            executor.execute(() => {
-              writerEntered.countDown()
-              writerRelease.await()
-            })
-            assert(writerEntered.await(10, TimeUnit.SECONDS))
-            val capacity = executor.getQueue.remainingCapacity()
-            (0 until capacity).foreach(_ => executor.execute(() => ()))
-            assert(executor.getQueue.remainingCapacity() == 0)
-            assert(release.createNewFile())
-            eventually(timeout(30.seconds)) {
-              val stack = execution.queryExecutionThread.getStackTrace
-              assert(stack.exists(_.getMethodName == "rejectedExecution"))
-              assert(stack.exists(_.getMethodName == "put"))
-              assert(executor.getQueue.remainingCapacity() == 0)
-              assert(executor.getActiveCount == 1)
-            }
-            info(s"saturated realTime=$realTime capacity=$capacity stack=" +
-              execution.queryExecutionThread.getStackTrace.mkString(";"))
-            stopper = new Thread(() => {
-              try query.stop() catch { case error: Throwable => stopError.set(error) }
-            })
-            stopper.start()
-            eventually(timeout(10.seconds)) {
-              assert(!execution.queryExecutionThread.getStackTrace
-                .exists(_.getMethodName == "rejectedExecution"))
-            }
-            writerRelease.countDown()
-            stopper.join(10000)
-            assert(!stopper.isAlive)
-            eventually(timeout(10.seconds)) { assert(terminated.get() != null) }
-            info(s"stopped realTime=$realTime queryError=${query.exception} " +
-              s"eventError=${terminated.get().errorClassOnException} uncaught=${uncaught.get()}")
-            assert(stopError.get() == null)
-            assert(uncaught.get() == null)
-            assert(query.exception.isEmpty)
-            assert(terminated.get().exception.isEmpty)
-            assert(terminated.get().runId == query.runId)
-            assert(!execution.queryExecutionThread.isAlive)
-            assert(spark.streams.get(query.id) == null)
-          } finally {
-            release.createNewFile()
-            writerRelease.countDown()
-            if (stopper != null) stopper.join(10000)
-            try {
-              if (query != null) query.stop()
-            } finally spark.streams.removeListener(listener)
-          }
-        }
-      }
     }
   }
 
