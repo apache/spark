@@ -139,18 +139,23 @@ case class BatchScanExec(
    * (`spjParams.joinKeyPositions`) makes one task read the splits of several of the scan's
    * partition keys, one after the other. The ordering the source reports holds within each
    * split, not across them. A sort order on a partition expression of the output partitioning
-   * other than a transform still holds, since that expression has one value in a task.
+   * other than a transform still holds, since that expression has one value in a task. The side
+   * that a partially clustered join does not replicate reads a single split in a task, so the
+   * reported ordering holds there.
    */
   override def outputOrdering: Seq[SortOrder] = {
-    val ordering = super.outputOrdering
-    val mergesKeys = spjParams.reducers.exists(_.exists(_.isDefined)) ||
-      spjParams.joinKeyPositions.isDefined
-    outputPartitioning match {
-      case k: KeyGroupedPartitioning if mergesKeys =>
+    val reported = super.outputOrdering
+    val numKeys = spjParams.keyGroupedPartitioning.map(_.length).getOrElse(0)
+    val oneSplitPerTask = spjParams.commonPartitionValues.isDefined &&
+      spjParams.applyPartialClustering && !spjParams.replicatePartitions
+    val mergesKeys = !oneSplitPerTask && (spjParams.reducers.exists(_.exists(_.isDefined)) ||
+      spjParams.joinKeyPositions.exists(_.distinct.length < numKeys))
+    if (reported.isEmpty || !mergesKeys) reported else outputPartitioning match {
+      case k: KeyGroupedPartitioning =>
         val keys = ExpressionSet(
           k.expressions.filterNot(_.exists(_.isInstanceOf[TransformExpression])))
-        ordering.filter(order => keys.contains(order.child))
-      case _ => ordering
+        reported.filter(order => keys.contains(order.child))
+      case _ => reported
     }
   }
 
