@@ -67,11 +67,14 @@ class IsIgnoredFileTests(unittest.TestCase):
         self.assertFalse(modules.is_ignored_file("x.agents/y.md"))
 
     def test_every_ignore_pattern_matches_a_tracked_file(self):
+        # Kept in sync with agent_docs_lint.NAMES even when no override file is tracked.
+        allowed_unmatched = {"AGENTS.override.md"}
         paths = [PurePath("/") / filename for filename in _tracked_files()]
         unmatched = [
             pattern
             for pattern in modules.ignored_file_patterns
-            if not any(modules._matches_ignore_pattern(path, pattern) for path in paths)
+            if pattern not in allowed_unmatched
+            and not any(modules._matches_ignore_pattern(path, pattern) for path in paths)
         ]
         self.assertEqual(unmatched, [])
 
