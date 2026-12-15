@@ -21,7 +21,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, Cast,
   ConditionalExpression, EvalMode, Expression, HigherOrderFunction, In, NamedExpression, Or,
-  SortOrder}
+  SortOrder, TryEval}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.catalyst.plans.LeftExistence
@@ -116,13 +116,15 @@ import org.apache.spark.sql.types.VariantType
  * because they are not currently classified as [[Expression.throwable]]. If an extraction is
  * classified as throwable, it crosses a join only when cast-error deferral is enabled.
  *
- * An extraction that can fail is never hoisted from a position that its operator does not always
- * evaluate: a branch of a [[ConditionalExpression]] (`CASE WHEN`, `IF`, `COALESCE`, ...), an
- * operand of a short-circuiting `AND`/`OR` other than the first, an `IN` list, a lambda function
- * of a [[HigherOrderFunction]], or the function of an aggregate with a `FILTER` clause. The
- * hoisted `Project` evaluates it on every row, so a guard such as
- * `max(CASE WHEN k = 'int' THEN cast(v AS int) END)` would no longer protect the rows it skips, and
- * the query would fail on them. Such an extraction stays in place and its variant is read whole.
+ * An extraction that can fail is never hoisted from a position that its operator guards: one it
+ * does not always evaluate -- a branch of a [[ConditionalExpression]] (`CASE WHEN`, `IF`,
+ * `COALESCE`, ...), an operand of a short-circuiting `AND`/`OR` other than the first, an `IN` list,
+ * a lambda function of a [[HigherOrderFunction]], or the function of an aggregate with a `FILTER`
+ * clause -- or the child of a [[TryEval]] (behind `try_add` of a date, for example), which returns
+ * null when its child fails. The hoisted `Project` evaluates the extraction on every row and lets
+ * it fail, so a guard such as `max(CASE WHEN k = 'int' THEN cast(v AS int) END)` would no longer
+ * protect the rows it skips, and the query would fail on them. Such an extraction stays in place
+ * and its variant is read whole.
  */
 object PullOutVariantExtractions extends Rule[LogicalPlan] {
 
@@ -196,12 +198,14 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     case _ => true
   }
 
-  // The children of `e` that are evaluated whenever `e` is. A conditional expression can skip its
-  // other children, and so can a short-circuiting `AND`/`OR` its right operand. `IN` evaluates its
-  // list only until an element matches, and nothing at all when the list is empty. A higher-order
-  // function does not call its lambda functions on an empty array, and an aggregate with a FILTER
-  // clause evaluates its function only on the rows that pass it.
-  private def alwaysEvaluatedChildren(e: Expression): Seq[Expression] = e match {
+  // The children of `e` that it does not guard: those it evaluates whenever it is evaluated, and
+  // whose errors it does not catch. A conditional expression can skip its other children, and so
+  // can a short-circuiting `AND`/`OR` its right operand. `IN` evaluates its list only until an
+  // element matches, and nothing at all when the list is empty. A higher-order function does not
+  // call its lambda functions on an empty array, and an aggregate with a FILTER clause evaluates
+  // its function only on the rows that pass it. A `TryEval` returns null when its child fails.
+  private def unguardedChildren(e: Expression): Seq[Expression] = e match {
+    case _: TryEval => Nil
     case c: ConditionalExpression => c.alwaysEvaluatedInputs
     case and: And => Seq(and.left)
     case or: Or => Seq(or.left)
@@ -213,19 +217,19 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
 
   /**
    * Applies `rule` to the extractions in `e`, top-down, except that an extraction which can fail is
-   * left in place where `e` does not always evaluate it (see the class doc).
+   * left in place where `e` guards it (see the class doc).
    */
   private def transformExtractions(e: Expression)(
       rule: PartialFunction[Expression, Expression]): Expression = {
-    def visit(expr: Expression, alwaysEvaluated: Boolean): Expression = expr match {
-      case ex if (alwaysEvaluated || !canFail(ex)) && rule.isDefinedAt(ex) => rule(ex)
+    def visit(expr: Expression, unguarded: Boolean): Expression = expr match {
+      case ex if (unguarded || !canFail(ex)) && rule.isDefinedAt(ex) => rule(ex)
       case _ =>
-        val alwaysEvaluatedInputs = alwaysEvaluatedChildren(expr)
+        val unguardedInputs = unguardedChildren(expr)
         expr.mapChildren { child =>
-          visit(child, alwaysEvaluated && alwaysEvaluatedInputs.exists(_ eq child))
+          visit(child, unguarded && unguardedInputs.exists(_ eq child))
         }
     }
-    visit(e, alwaysEvaluated = true)
+    visit(e, unguarded = true)
   }
 
   /**

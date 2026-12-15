@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.datasources
 
+import java.sql.Date
+
 import org.apache.spark.{SparkConf, SparkRuntimeException}
 import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions._
@@ -633,13 +635,14 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
     }
   }
 
-  test("strict extraction that an aggregate argument does not always evaluate is not hoisted") {
-    // Each aggregate argument evaluates a strict extraction only on some rows: in a CASE WHEN or
-    // IF branch, after the first COALESCE argument, past the first operand of a short-circuiting
-    // AND/OR, in an IN list past the first match, under a FILTER clause, or in a lambda function
-    // that an empty array never calls. The row it skips holds a string, which fails the cast.
-    // Hoisting the extraction below the aggregate would evaluate it on every row and raise
-    // INVALID_VARIANT_CAST, so it stays in place and `v` is read whole.
+  test("strict extraction that an aggregate argument guards is not hoisted") {
+    // Each aggregate argument guards a strict extraction. It evaluates the extraction only on some
+    // rows: in a CASE WHEN or IF branch, after the first COALESCE argument, past the first operand
+    // of a short-circuiting AND/OR, in an IN list past the first match, under a FILTER clause, or
+    // in a lambda function that an empty array never calls. Or it returns null when the extraction
+    // fails, in the TryEval behind `try_add` of a date. The second row holds a string, which fails
+    // the cast. Hoisting the extraction below the aggregate would evaluate it on every row, outside
+    // its guard, and raise INVALID_VARIANT_CAST, so it stays in place and `v` is read whole.
     withVariantParquetData(
       "k string, n int, a array<int>, v variant",
       "('int', null, array(1), parse_json('1'))",
@@ -654,7 +657,8 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
         "max(if(k in ('int') and cast(v as int) in (1), 1, 0))" -> 1,
         "max(if(0 in (n, cast(v as int)), 1, 0))" -> 1,
         "max(cast(v as int)) filter (where k = 'int')" -> 1,
-        "max(aggregate(a, 0, (acc, x) -> acc + x + cast(v as int)))" -> 2
+        "max(aggregate(a, 0, (acc, x) -> acc + x + cast(v as int)))" -> 2,
+        "max(try_add(date'2012-01-01', cast(v as int)))" -> Date.valueOf("2012-01-02")
       ).foreach { case (agg, expected) =>
         val df = sql(s"select $agg from T")
         checkAnswer(df, Row(expected))
@@ -683,11 +687,12 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
     }
   }
 
-  test("strict extraction that a projection above a join does not always evaluate stays above it") {
+  test("strict extraction that a projection above a join guards stays above it") {
     // The projection above the join casts `ss.data` only on the row whose dimension name is 'y',
-    // in a CASE WHEN branch or past the first operand of an AND; the other row holds a string,
-    // which fails the cast. Pushing the cast through the join to the SS scan would evaluate it on
-    // every SS row and raise INVALID_VARIANT_CAST.
+    // in a CASE WHEN branch or past the first operand of an AND, or it returns null when the cast
+    // fails, in the TryEval behind `try_add` of a date. The other row holds a string, which fails
+    // the cast. Pushing the cast through the join to the SS scan would evaluate it on every SS row,
+    // outside its guard, and raise INVALID_VARIANT_CAST.
     withVariantParquetTables(
       VariantTable(
         "SS", "k int, data variant",
@@ -695,7 +700,9 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
       VariantTable("DIM", "k int, name string", Seq("(1, 'x')", "(2, 'y')"))) {
       Seq(
         "case when d.name = 'y' then cast(ss.data as int) end" -> Seq(Row(1, null), Row(2, 42)),
-        "d.name = 'y' and cast(ss.data as int) > 0" -> Seq(Row(1, false), Row(2, true))
+        "d.name = 'y' and cast(ss.data as int) > 0" -> Seq(Row(1, false), Row(2, true)),
+        "try_add(date'2012-01-01', cast(ss.data as int))" ->
+          Seq(Row(1, null), Row(2, Date.valueOf("2012-02-12")))
       ).foreach { case (projection, expected) =>
         val df = sql(s"select ss.k, $projection as c from SS ss join DIM d on ss.k = d.k")
         checkAnswer(df, expected)
