@@ -2307,6 +2307,28 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("exact decimal to timestamp and ANSI interval casts for 35 to 38 digit decimals") {
+    // A decimal built from java.math.BigDecimal, as values read from data are, has Scala's
+    // default 34-digit math context, which used to round the product before HALF_UP.
+    val secondsDec = Literal(Decimal(new java.math.BigDecimal(
+      "123456789012.34567849999999999999999999")))
+    checkEvaluation(cast(secondsDec, DayTimeIntervalType(SECOND)),
+      Duration.of(123456789012345678L, ChronoUnit.MICROS))
+    val yearsDec = Literal(Decimal(new java.math.BigDecimal(
+      "1.0416666666666666666666666666666666625")))
+    checkEvaluation(cast(yearsDec, YearMonthIntervalType(YEAR)), Period.ofMonths(12))
+
+    val justUnderOneSecond = "0." + "9" * 38
+    checkEvaluation(
+      cast(Literal(Decimal(new java.math.BigDecimal(justUnderOneSecond))), TimestampType),
+      999999L)
+    // SPARK-45438 negates exactly, which resets a string literal's 38-digit math context.
+    checkEvaluation(
+      cast(UnaryMinus(Literal(Decimal(justUnderOneSecond))), TimestampType), -999999L)
+    checkEvaluation(
+      cast(Abs(Literal(Decimal("-" + justUnderOneSecond))), TimestampType), 999999L)
+  }
+
   test("SPARK-39865: toString() and sql() methods of CheckOverflowInTableInsert") {
     val cast = Cast(Literal(1.0), IntegerType)
     val expr = CheckOverflowInTableInsert(cast, "column_1")
