@@ -297,7 +297,7 @@ class ComputeCurrentTimeSuite extends PlanTest {
     query
   }
 
-  test("the stored analyzed query of a command reads the same current time") {
+  test("the stored analyzed query of an overwrite reads the same current time as its condition") {
     val plan = Optimize.execute(overwrite(queryWithCurrentTime()))
       .asInstanceOf[OverwriteByExpression]
     val stored = plan.analyzedQuery.get
@@ -307,44 +307,48 @@ class ComputeCurrentTimeSuite extends PlanTest {
     // The condition, the query child and the stored query, with its subquery, read one time.
     val lits = literals[Long](plan) ++ literals[Long](stored)
     assert(lits.nonEmpty && lits.toSet.size == 1)
+  }
 
-    // A condition that reads the current time only in a subquery reads the same time too.
+  test("the stored analyzed query of an overwrite reads the same current time as a condition " +
+      "with a subquery") {
     val conditionSubquery =
       ScalarSubquery(Project(Seq(Alias(CurrentTimestamp(), "now")()), LocalRelation()))
     val condition = EqualTo(writeTable.output.head, conditionSubquery)
-    val plan2 = Optimize.execute(overwrite(queryWithCurrentTime(), condition))
+    val plan = Optimize.execute(overwrite(queryWithCurrentTime(), condition))
       .asInstanceOf[OverwriteByExpression]
-    val stored2 = plan2.analyzedQuery.get
-    assert(stored2.analyzed)
-    assert(!stored2.containsPattern(TreePattern.CURRENT_LIKE))
-    val lits2 = literals[Long](plan2) ++ literals[Long](stored2)
-    assert(lits2.nonEmpty && lits2.toSet.size == 1)
+    val stored = plan.analyzedQuery.get
+    assert(stored.analyzed)
+    assert(!stored.containsPattern(TreePattern.CURRENT_LIKE))
+    val lits = literals[Long](plan) ++ literals[Long](stored)
+    assert(lits.nonEmpty && lits.toSet.size == 1)
+  }
 
-    // A condition that reads the current date only through a TIME to TIMESTAMP cast reads the
-    // same time too.
+  test("the stored analyzed query of an overwrite reads the same current date as a condition " +
+      "with a TIME to TIMESTAMP cast") {
     val castCondition = EqualTo(
       writeTable.output.head, Cast(Literal(0L, TimeType(6)), TimestampType, Some("UTC")))
     assert(!castCondition.containsPattern(TreePattern.CURRENT_LIKE))
-    val plan3 = Optimize.execute(overwrite(queryWithCurrentTime(), castCondition))
+    val plan = Optimize.execute(overwrite(queryWithCurrentTime(), castCondition))
       .asInstanceOf[OverwriteByExpression]
-    val stored3 = plan3.analyzedQuery.get
-    assert(stored3.analyzed)
-    assert(!stored3.containsPattern(TreePattern.CURRENT_LIKE))
-    assert(!stored3.subqueries.exists(_.containsPattern(TreePattern.CURRENT_LIKE)))
+    val stored = plan.analyzedQuery.get
+    assert(stored.analyzed)
+    assert(!stored.containsPattern(TreePattern.CURRENT_LIKE))
+    assert(!stored.subqueries.exists(_.containsPattern(TreePattern.CURRENT_LIKE)))
     // The rewritten condition holds the command's only date literal, the current date in UTC,
     // and the current timestamp of the stored query, with its subquery, falls on that date.
-    val dates = dateLiterals(plan3)
-    assert(dates.size == 1, plan3)
-    val timestamps = literalsWithType(stored3, TimestampType)
-    assert(timestamps.size == 2 && timestamps.toSet.size == 1, stored3)
+    val dates = dateLiterals(plan)
+    assert(dates.size == 1, plan)
+    val timestamps = literalsWithType(stored, TimestampType)
+    assert(timestamps.size == 2 && timestamps.toSet.size == 1, stored)
     val timestampDate =
       DateTimeUtils.microsToDays(timestamps.head.asInstanceOf[Long], ZoneId.of("UTC"))
     assert(timestampDate == dates.head)
+  }
 
-    // A stored query without the current time is kept as it is.
+  test("a stored query without the current time is kept as it is") {
     val noTime = LocalRelation(AttributeReference("ts", TimestampType)())
-    val plan4 = Optimize.execute(overwrite(noTime)).asInstanceOf[OverwriteByExpression]
-    assert(plan4.analyzedQuery.get eq noTime)
+    val plan = Optimize.execute(overwrite(noTime)).asInstanceOf[OverwriteByExpression]
+    assert(plan.analyzedQuery.get eq noTime)
   }
 
   test("the stored analyzed query of a command whose own expressions read no current time " +
