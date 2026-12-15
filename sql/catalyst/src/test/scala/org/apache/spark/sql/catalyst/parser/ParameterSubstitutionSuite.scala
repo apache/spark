@@ -246,7 +246,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
     Seq("longParameter" -> "x", "p" -> "a much longer value").foreach { case (name, value) =>
       val marker = s":$name"
       val original = s"SELECT $marker"
-      val ParameterSubstitution(substituted, _, mapper) =
+      val (substituted, mapper) =
         ParameterHandler.substituteParameters(
           original,
           NamedParameterContext(Map(name -> Literal(value))))
@@ -291,7 +291,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
   test("ParseErrorListener maps positions through the parameter mapper") {
     val original = "SELECT 'prefix':longParameter, missing"
     Seq[Any](1, "a much longer value").foreach { value =>
-      val ParameterSubstitution(substituted, _, mapper) =
+      val (substituted, mapper) =
         ParameterHandler.substituteParameters(
           original,
           NamedParameterContext(Map("longParameter" -> Literal(value))))
@@ -345,7 +345,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
 
   test("a nested parse maps its origin to the original SQL and drops the outer mapper") {
     val original = "SELECT :p, * FROM IDENTIFIER(:t)"
-    val ParameterSubstitution(substituted, _, mapper) =
+    val (substituted, mapper) =
       ParameterHandler.substituteParameters(
         original,
         NamedParameterContext(Map(
@@ -405,7 +405,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
   test("Origin.sqlTextSlice returns the SQL as written for a parameterized statement") {
     val marker = ":longParameter"
     val original = s"SELECT $marker, 1"
-    val ParameterSubstitution(substituted, _, mapper) =
+    val (substituted, mapper) =
       ParameterHandler.substituteParameters(
         original,
         NamedParameterContext(Map("longParameter" -> Literal("a much longer value"))))
@@ -428,7 +428,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
 
   test("PositionMapper keeps its lookup state out of the serialized form") {
     val original = "SELECT :a,\n  :b,\n  missing"
-    val ParameterSubstitution(substituted, _, mapper) =
+    val (substituted, mapper) =
       ParameterHandler.substituteParameters(
         original,
         NamedParameterContext(Map("a" -> Literal("x\ny"), "b" -> Literal(12345678))))
@@ -458,7 +458,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
   test("parse error inside a replacement underlines the marker in the original SQL") {
     val original = "SELECT :a, CAST(1 AS DECIMAL(:second))"
     val marker = ":second"
-    val ParameterSubstitution(substituted, _, mapper) =
+    val (substituted, mapper) =
       ParameterHandler.substituteParameters(
         original,
         NamedParameterContext(Map("a" -> Literal("abc\ndef"), "second" -> Literal("not_int"))))
@@ -494,7 +494,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
 
   test("PositionMapper accounts for quote-adjacent separator spaces") {
     val original = "SELECT 'prefix':hello, missing"
-    val ParameterSubstitution(substituted, _, mapper) =
+    val (substituted, mapper) =
       ParameterHandler.substituteParameters(
         original,
         NamedParameterContext(Map("hello" -> Literal("value"))))

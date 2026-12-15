@@ -85,7 +85,7 @@ class SubstituteParamsParser extends Logging {
       expectationType: ParameterExpectation.Value,
       allParametersAreNamed: Boolean,
       originalArgs: Seq[Any],
-      originalParamNames: Seq[String]): ParameterSubstitution = {
+      originalParamNames: Seq[String]): (String, Int, PositionMapper) = {
     val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(sqlText)))
     lexer.removeErrorListeners()
     lexer.addErrorListener(ParseErrorListener)
