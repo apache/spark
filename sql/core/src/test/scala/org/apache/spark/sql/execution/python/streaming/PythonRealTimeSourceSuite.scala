@@ -173,6 +173,84 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
+  test("RTM executor settings are captured at preparation before factory creation") {
+    registerSource(sourceScript.replace("    def open(self, partition):", """
+      |    def open(self, partition):
+      |        import os
+      |        assert os.environ["RTM_SETUP_SNAPSHOT"] == "prepared"
+      |""".stripMargin)
+      .replace("        return Reader(self.options)", """
+        |        assert schema.simpleString() == "struct<id:int>"
+        |        return Reader(self.options)
+        |""".stripMargin)
+      .replace("return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3", """
+        |        def records():
+        |            import os
+        |            yield (self.start + 1,)
+        |            yield (self.start + 2,)
+        |            while not os.path.exists(self.options["releasepath"]):
+        |                time.sleep(0.01)
+        |            yield (self.start + 3,)
+        |        return records(), self.start + 3
+        |""".stripMargin))
+    val delay = SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key
+    val records = SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key
+    val environment = "spark.pythonWorkerEnv.RTM_SETUP_SNAPSHOT"
+    withTempDir { directory =>
+      val releasePath = new File(directory, "release").getCanonicalPath
+      withSQLConf(delay -> "100ms", records -> "100", environment -> "constructed") {
+        val ds = new PythonDataSourceV2
+        ds.setShortName(sourceName)
+        val stream = new PythonScan(ds, sourceName, StructType.fromDDL("id INT"),
+          new CaseInsensitiveStringMap(
+            Map("maxPollTimeout" -> "0.002", "releasePath" -> releasePath).asJava), Array.empty)
+          .toMicroBatchStream("")
+        try {
+          val realTime = stream.asInstanceOf[SupportsRealTimeMode]
+          withSQLConf(delay -> "2ms", records -> "2", environment -> "prepared") {
+            realTime.prepareForRealTimeMode()
+          }
+          withSQLConf(delay -> "200ms", records -> "200", environment -> "late") {
+            val factory = stream.createReaderFactory()
+            val partitions = realTime.planInputPartitions(stream.initialOffset())
+            val result = spark.sparkContext.parallelize(partitions.toSeq, 1).map { partition =>
+              val reader = factory.createReader(partition).asInstanceOf[SupportsRealTimeBatchRead]
+              val release = new File(releasePath)
+              val firstBatch = new CountDownLatch(1)
+              val fallback = new Thread(() => {
+                if (!firstBatch.await(10, TimeUnit.SECONDS)) release.createNewFile()
+              })
+              fallback.setDaemon(true)
+              fallback.start()
+              try {
+                val rows = Vector.newBuilder[Int]
+                val deadline = System.currentTimeMillis() + 1000L
+                (1 to 2).foreach { _ =>
+                  assert(reader.readNext(deadline))
+                  rows += reader.get().getInt(0)
+                }
+                assert(!release.exists(), "Two rows must arrive before releasing the third")
+                firstBatch.countDown()
+                release.createNewFile()
+                while (reader.readNext(deadline)) rows += reader.get().getInt(0)
+                (rows.result(),
+                  reader.completedOffset.get
+                    .asInstanceOf[PythonStreamingSourcePartitionOffset].json)
+              } finally {
+                firstBatch.countDown()
+                release.createNewFile()
+                fallback.join(10000)
+                reader.close()
+              }
+            }.collect().head
+            assert(result._1 == Vector(1, 2, 3))
+            assert(parse(result._2) == parse("""{"partition":0,"offset":3}"""))
+          }
+        } finally stream.stop()
+      }
+    }
+  }
+
   Seq(false, true).foreach { admissionControl =>
     test(s"restored RTM progress is available before planning - admission=$admissionControl") {
       val parameters = if (admissionControl) "self, start, limit" else "self"
@@ -1137,108 +1215,11 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  Seq(false, true).foreach { async =>
-    test(s"startup stop closes active and idle Python sources - async=$async") {
-      val heldPrepare = sourceScript.replace("import time", "import time\nimport os, sys")
-        .replace("self.options = options",
-          """self.options = options
-            |        with open(self.options["pidpath"], "w") as output:
-            |            output.write(str(os.getpid()))
-            |        if self.options.get("hold", "false") == "true":
-            |            worker = sys.modules["__main__"]
-            |            original = worker.read_int
-            |            def read(stream):
-            |                value = original(stream)
-            |                if value == worker.PREPARE_FOR_REAL_TIME_MODE_FUNC_ID:
-            |                    with open(self.options["marker"], "w") as output:
-            |                        output.write("prepare")
-            |                    time.sleep(600)
-            |                return value
-            |            worker.read_int = read""".stripMargin)
-      registerSource(heldPrepare)
-      val peerName = "IdlePythonSource"
-      val peer = createUserDefinedPythonDataSource(peerName,
-        heldPrepare.replace(s"class $sourceName(DataSource):", s"class $peerName(DataSource):"))
-      spark.dataSource.registerPython(peerName, peer)
-      withSQLConf(
-        SQLConf.STREAMING_STOP_TIMEOUT.key -> "2s",
-        SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
-        SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
-          async.toString) {
-        withTempDir { directory =>
-          val marker = new File(directory, "prepare")
-          val activePid = new File(directory, "active")
-          val peerPid = new File(directory, "peer")
-          val input = spark.readStream.format(sourceName).option("hold", "true")
-            .option("marker", marker.getCanonicalPath).option("pidPath", activePid.getCanonicalPath)
-            .load().union(spark.readStream.format(peerName)
-              .option("pidPath", peerPid.getCanonicalPath).load())
-          val terminated = new AtomicReference[StreamingQueryListener.QueryTerminatedEvent]()
-          val listener = new StreamingQueryListener {
-            override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = {}
-            override def onQueryProgress(
-                event: StreamingQueryListener.QueryProgressEvent): Unit = {}
-            override def onQueryTerminated(
-                event: StreamingQueryListener.QueryTerminatedEvent): Unit = terminated.set(event)
-          }
-          spark.streams.addListener(listener)
-          val query = input.writeStream.outputMode("update").option("mode", "atLeastOnce")
-            .option("checkpointLocation", new File(directory, "checkpoint").getCanonicalPath)
-            .foreach(new ForeachWriter[Row] {
-              override def open(partitionId: Long, epochId: Long): Boolean = true
-              override def process(row: Row): Unit = {}
-              override def close(errorOrNull: Throwable): Unit = {}
-            }).trigger(RealTimeTrigger("1 second")).start()
-          val execution = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
-          val uncaught = new AtomicReference[Throwable]()
-          execution.queryExecutionThread.setUncaughtExceptionHandler(
-            (_: Thread, error: Throwable) => uncaught.set(error))
-          val stopError = new AtomicReference[Throwable]()
-          val stopper = new Thread(() => {
-            try query.stop() catch { case error: Throwable => stopError.set(error) }
-          })
-          try {
-            eventually(timeout(30.seconds)) {
-              assert(marker.length() > 0 && activePid.length() > 0 && peerPid.length() > 0)
-              assert(execution.queryExecutionThread.getStackTrace.exists {
-                _.getMethodName == "prepareForRealTimeMode"
-              })
-            }
-            def readPid(path: File): Long = {
-              val input = scala.io.Source.fromFile(path)
-              try input.mkString.toLong finally input.close()
-            }
-            val active = readPid(activePid)
-            val idle = readPid(peerPid)
-            assert(active != idle)
-            stopper.start()
-            stopper.join(10000)
-            assert(!stopper.isAlive)
-            assert(stopError.get() == null)
-            eventually(timeout(30.seconds)) {
-              assert(!execution.queryExecutionThread.isAlive)
-              assert(spark.streams.get(query.id) == null)
-              assert(terminated.get() != null && terminated.get().runId == query.runId)
-              Seq(active, idle).foreach { pid =>
-                assert(!ProcessHandle.of(pid).isPresent || !ProcessHandle.of(pid).get().isAlive)
-              }
-            }
-            assert(uncaught.get() == null)
-          } finally {
-            stopper.join(10000)
-            if (execution.queryExecutionThread.isAlive) query.stop()
-            spark.streams.removeListener(listener)
-          }
-        }
-      }
-    }
-  }
-
   for {
     realTime <- Seq(false, true)
     firstFailure <- Seq("none", "stopWorker", "stop")
   } {
-    test(s"driver cleanup retries only in MBM: realTime=$realTime, failure=$firstFailure") {
+    test(s"driver cleanup allows explicit retry: realTime=$realTime, failure=$firstFailure") {
       spark.sparkContext
       // Mock process resources to inject cleanup failures without starting a Python process.
       val factory = mock(classOf[PythonWorkerFactory])
@@ -1269,9 +1250,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         verify(factory, times(if (firstFailure == "stopWorker") 0 else 1)).stop()
         clearInvocations(factory)
         runner.stop()
-        val retryCount = if (realTime) 0 else 1
-        verify(factory, times(retryCount)).stopWorker(worker)
-        verify(factory, times(retryCount)).stop()
+        verify(factory).stopWorker(worker)
+        verify(factory).stop()
       } finally {
         setField("pythonWorkerFactory", None)
         runner.stop()

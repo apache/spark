@@ -568,26 +568,6 @@ class MicroBatchExecution(
     }
   }
 
-  override protected def stopSources(): Unit = {
-    try {
-      super.stopSources()
-    } finally {
-      if (trigger.isInstanceOf[RealTimeTrigger]) {
-        sources.distinct.filterNot(uniqueSources.contains).foreach {
-          case source if source.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode] =>
-            try {
-              source.stop()
-            } catch {
-              case NonFatal(error) =>
-                logWarning(log"Failed to stop initializing Python real-time source " +
-                  log"${MDC(LogKeys.SPARK_DATA_STREAM, source)}", error)
-            }
-          case _ =>
-        }
-      }
-    }
-  }
-
   /**
    * Signals to the thread executing micro-batches that it should stop running after the next
    * batch. This method blocks until the thread stops running.

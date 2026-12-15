@@ -471,12 +471,7 @@ def main(infile: IO, outfile: IO) -> None:
                 elif func_id == PREPARE_FOR_TRIGGER_AVAILABLE_NOW_FUNC_ID:
                     prepare_for_trigger_available_now_func(reader, outfile)
                 elif func_id == LATEST_OFFSET_ADMISSION_CONTROL_FUNC_ID:
-                    if real_time_prepared:
-                        json.loads(utf8_deserializer.loads(infile))
-                        READ_LIMIT_REGISTRY.get(json.loads(utf8_deserializer.loads(infile)))
-                        write_with_length(latest_offset, outfile)
-                    else:
-                        latest_offset_admission_control_func(reader, infile, outfile)
+                    latest_offset_admission_control_func(reader, infile, outfile)
                 elif func_id == GET_DEFAULT_READ_LIMIT_FUNC_ID:
                     get_default_read_limit_func(reader, outfile)
                 elif func_id == REPORT_LATEST_OFFSET_FUNC_ID:

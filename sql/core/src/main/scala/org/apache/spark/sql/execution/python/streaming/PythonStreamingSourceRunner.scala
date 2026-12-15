@@ -20,7 +20,6 @@ package org.apache.spark.sql.execution.python.streaming
 
 import java.io.{BufferedInputStream, BufferedOutputStream, DataInputStream, DataOutputStream}
 import java.nio.channels.Channels
-import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
@@ -113,7 +112,6 @@ class PythonStreamingSourceRunner(
     PythonWorkerEnvironment.mergeValidated(func.envVars, SQLConf.get)
   private val pythonExec: String = func.pythonExec
   private var pythonWorker: Option[PythonWorker] = None
-  private val stopped = new AtomicBoolean(false)
   private var pythonWorkerFactory: Option[PythonWorkerFactory] = None
   private val pythonVer: String = func.pythonVer
 
@@ -374,7 +372,6 @@ class PythonStreamingSourceRunner(
    * Stop the python worker process and invoke stop() on stream reader.
    */
   def stop(): Unit = {
-    if (realTimeMode && !stopped.compareAndSet(false, true)) return
     logInfo(log"Stopping streaming runner for module: " +
       log"${MDC(LogKeys.MODULE_NAME, workerModule)}.")
     try {

@@ -47,13 +47,18 @@ abstract class PythonMicroBatchStreamBase(
   with AcceptsLatestSeenOffset
   with Logging {
 
-  private val batchDelayNs =
-    SQLConf.get.getConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY)
-  private val maxRecords = SQLConf.get.arrowMaxRecordsPerBatch
-  private val dataSourceFunction = ds.source.createPythonFunction(
-    ds.getOrCreateDataSourceInPython(shortName, options, Some(outputSchema)).dataSource)
-  private val workerEnvVars = PythonWorkerEnvironment
-    .mergeValidated(dataSourceFunction.envVars, SQLConf.get).asScala.toMap
+  private var realTimeReaderFactory: Option[PartitionReaderFactory] = None
+
+  protected def prepareRealTimeReader(): Unit = {
+    val conf = SQLConf.get
+    val batchDelayNs = conf.getConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY)
+    val maxRecords = conf.arrowMaxRecordsPerBatch
+    val function = ds.source.createPythonFunction(
+      ds.getOrCreateDataSourceInPython(shortName, options, Some(outputSchema)).dataSource)
+    val workerEnvVars = PythonWorkerEnvironment.mergeValidated(function.envVars, conf).asScala.toMap
+    realTimeReaderFactory = Some(new PythonRealTimePartitionReaderFactory(
+      function, outputSchema, maxRecords, batchDelayNs, workerEnvVars))
+  }
 
   protected var restoredRealTimeOffset: Option[Offset] = None
 
@@ -106,8 +111,7 @@ abstract class PythonMicroBatchStreamBase(
 
   override def createReaderFactory(): PartitionReaderFactory = {
     if (runner.isRealTimeMode) {
-      new PythonRealTimePartitionReaderFactory(
-        dataSourceFunction, outputSchema, maxRecords, batchDelayNs, workerEnvVars)
+      realTimeReaderFactory.get
     } else {
       new PythonStreamingPartitionReaderFactory(
         ds.source, readInfo.func, outputSchema, None, None)
@@ -199,7 +203,10 @@ private[sql] trait PythonMicroBatchStreamWithRealTimeMode extends SupportsRealTi
   self: PythonMicroBatchStreamBase =>
 
   private var plannedStart: Offset = _
-  override def prepareForRealTimeMode(): Unit = runner.prepareForRealTimeMode()
+  override def prepareForRealTimeMode(): Unit = {
+    prepareRealTimeReader()
+    runner.prepareForRealTimeMode()
+  }
 
   override def planInputPartitions(start: Offset): Array[InputPartition] = {
     val partitions: Array[InputPartition] =
