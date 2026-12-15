@@ -61,7 +61,6 @@ ignored_file_patterns = (
     # GitHub Pages.
     ".nojekyll",
     # GitHub metadata and workflow assets not checked by lint-workflows.
-    "/.github/labeler.yml",
     "/.github/workflows/images/",
     # Linters, formatters, and their configs. These are typically triggered by
     # the `precondition` job regardless of modifications to these files.
@@ -96,7 +95,6 @@ ignored_file_patterns = (
     "/dev/py-cleanup",
     "/dev/requirements.txt",  # legacy, replaced in CI by pyproject.toml
     "/dev/spark_jira_utils.py",
-    "/dev/spark_merge_footer.py",
     "/dev/spark-test-image/connect-gen-protos/",
     # Always run by the `precondition` job in build_and_test.yml.
     "/dev/sparktestsupport/tests/",
