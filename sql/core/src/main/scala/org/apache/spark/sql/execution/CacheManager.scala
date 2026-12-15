@@ -440,11 +440,11 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    * an entry built under either value of the setting. Cache lookup compares the plans as they are,
    * so a scan that normalizes and a projection never share an entry.
    *
-   * Likewise, a file source relation reads its partition columns as NOT NULL or as nullable, see
-   * spark.sql.fileSource.read.partitionColumnsAsNullable. So when either plan reads a partition
-   * column as NOT NULL, the plans are compared again with the partition columns of each such
-   * relation read as nullable. Cache lookup keeps the two apart, as an entry that reads them as
-   * NOT NULL can hold a wrong value for a NULL one.
+   * Likewise, a file source relation reads the partition columns that its table declares NOT NULL
+   * as nullable under spark.sql.fileSource.read.partitionColumnsAsNullable. So when either plan
+   * has such a relation, the plans are compared again with the partition columns of each file
+   * source relation read as nullable. Cache lookup keeps the two apart, as an entry that reads
+   * them as NOT NULL can hold a wrong value for a NULL one.
    *
    * The checks returned for one `target` share the plans without their read modes: the target's
    * and each entry plan's are derived at most once, so one invalidation can apply several checks
@@ -452,46 +452,46 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private def matchesAcrossReadModes(target: LogicalPlan)
       : ((LogicalPlan, LogicalPlan) => Boolean) => LogicalPlan => Boolean = {
+    lazy val targetHasReadMode = hasReadMode(target)
     lazy val targetWithoutReadModes = withoutReadModes(target)
     // Keyed by identity: the checks see the plan objects of the entries, and hashing a plan by
     // value would walk it.
     val entriesWithoutReadModes = new IdentityHashMap[LogicalPlan, Option[LogicalPlan]]()
     entryMatches => entryPlan => entryMatches(entryPlan, target) || {
-      val entryWithoutReadModes = entriesWithoutReadModes.computeIfAbsent(
-        entryPlan, (p: LogicalPlan) => withoutReadModes(p))
-      (entryWithoutReadModes.isDefined || targetWithoutReadModes.isDefined) &&
-        entryMatches(
-          entryWithoutReadModes.getOrElse(entryPlan),
-          targetWithoutReadModes.getOrElse(target))
+      val entryWithoutReadModes = entriesWithoutReadModes.computeIfAbsent(entryPlan,
+        (p: LogicalPlan) => Option.when(targetHasReadMode || hasReadMode(p))(withoutReadModes(p)))
+      entryWithoutReadModes.exists(entryMatches(_, targetWithoutReadModes))
     }
+  }
+
+  /**
+   * Whether a relation of `plan` records a CHAR/VARCHAR read mode or reads the partition columns
+   * that its table declares NOT NULL as nullable.
+   */
+  private def hasReadMode(plan: LogicalPlan): Boolean = existsWithSubqueries(plan) {
+    case r @ LogicalRelationWithTable(fsRelation: HadoopFsRelation, Some(table))
+        if table.partitionSchema.exists(!_.nullable) =>
+      r.charVarcharReadMode.isDefined || fsRelation.partitionSchema.forall(_.nullable)
+    case r: LogicalRelation => r.charVarcharReadMode.isDefined
+    case r: HiveTableRelation => r.charVarcharReadMode.isDefined
+    case r: DataSourceV2Relation => r.charVarcharReadMode.isDefined
+    case _ => false
   }
 
   /**
    * `plan` with each relation that records a CHAR/VARCHAR read mode replaced by the padding
    * projection of that mode and the partition columns of each file source relation read as
-   * nullable, or None if no relation of `plan` records a read mode or reads a partition column as
-   * NOT NULL.
+   * nullable.
    */
-  private def withoutReadModes(plan: LogicalPlan): Option[LogicalPlan] = {
-    val hasReadMode = existsWithSubqueries(plan) {
-      case r @ LogicalRelationWithTable(fsRelation: HadoopFsRelation, _) =>
-        r.charVarcharReadMode.isDefined || fsRelation.partitionSchema.exists(!_.nullable)
-      case r: LogicalRelation => r.charVarcharReadMode.isDefined
-      case r: HiveTableRelation => r.charVarcharReadMode.isDefined
-      case r: DataSourceV2Relation => r.charVarcharReadMode.isDefined
-      case _ => false
+  private def withoutReadModes(plan: LogicalPlan): LogicalPlan =
+    plan.transformUpWithSubqueries {
+      case r: LogicalRelation =>
+        ApplyCharTypePadding.withReadModeAsProjection(r.withNullablePartitionColumns)
+      case r: HiveTableRelation if r.charVarcharReadMode.isDefined =>
+        ApplyCharTypePadding.withReadModeAsProjection(r)
+      case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
+        r.withReadModeAsProjection
     }
-    Option.when(hasReadMode) {
-      plan.transformUpWithSubqueries {
-        case r: LogicalRelation =>
-          ApplyCharTypePadding.withReadModeAsProjection(r.withNullablePartitionColumns)
-        case r: HiveTableRelation if r.charVarcharReadMode.isDefined =>
-          ApplyCharTypePadding.withReadModeAsProjection(r)
-        case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
-          r.withReadModeAsProjection
-      }
-    }
-  }
 
   /**
    *  Re-caches all the cache entries that satisfies the given `condition`.
@@ -633,14 +633,18 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   }
 
   /**
-   * Optionally returns cached data for the given [[Dataset]], also matching an entry built with
-   * the other value of a read mode setting, see [[matchesAcrossReadModes]].
+   * Optionally returns cached data for the given [[Dataset]]. When no entry matches it as it is,
+   * also matches an entry built with the other value of a read mode setting, see
+   * [[matchesAcrossReadModes]].
    */
   private[sql] def lookupCachedDataAcrossReadModes(query: Dataset[_]): Option[CachedData] = {
-    val matches = matchesAcrossReadModes(query.queryExecution.normalized) {
-      (entryPlan, target) => entryPlan.sameResult(target)
+    val plan = query.queryExecution.normalized
+    lookupCachedDataInternal(plan).orElse {
+      val matches = matchesAcrossReadModes(plan) {
+        (entryPlan, target) => entryPlan.sameResult(target)
+      }
+      cachedData.find(cd => matches(cd.plan))
     }
-    cachedData.find(cd => matches(cd.plan))
   }
 
   private def lookupCachedDataInternal(
