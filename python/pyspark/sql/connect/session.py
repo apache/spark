@@ -66,6 +66,7 @@ from pyspark.sql.connect.plan import (
     CachedRelation,
     CachedRemoteRelation,
     ChunkedCachedLocalRelation,
+    LoadOrComputeDataFrame,
     LocalRelation,
     LogicalPlan,
     Range,
@@ -429,14 +430,21 @@ class SparkSession:
 
     table.__doc__ = PySparkSession.table.__doc__
 
-    def getOrCreateDataFrame(
-        self, path: str, create: Callable[[], ParentDataFrame]
+    def loadOrComputeDataFrame(
+        self, path: str, compute: Callable[[], ParentDataFrame]
     ) -> ParentDataFrame:
-        raise PySparkNotImplementedError(
-            errorClass="NOT_IMPLEMENTED", messageParameters={"feature": "getOrCreateDataFrame"}
-        )
+        if not self._execute_load_or_compute_dataframe(path, None):
+            self._execute_load_or_compute_dataframe(path, compute())
+        return self.read.parquet(path)
 
-    getOrCreateDataFrame.__doc__ = PySparkSession.getOrCreateDataFrame.__doc__
+    loadOrComputeDataFrame.__doc__ = PySparkSession.loadOrComputeDataFrame.__doc__
+
+    def _execute_load_or_compute_dataframe(self, path: str, df: Optional[ParentDataFrame]) -> bool:
+        # compute runs on the client, so the server is only asked to check or store.
+        child = cast(DataFrame, df)._plan if df is not None else None
+        cmd = LoadOrComputeDataFrame(child, path)
+        _, properties, _ = self.client.execute_command(cmd.command(self._client))
+        return properties["load_or_compute_dataframe_command_result"]
 
     @property
     def read(self) -> "DataFrameReader":
@@ -1521,8 +1529,6 @@ def _test() -> None:
     # Spark Connect does not support to set master together.
     pyspark.sql.connect.session.SparkSession.__doc__ = None
     del pyspark.sql.connect.session.SparkSession.Builder.master.__doc__
-    # Classic only.
-    del pyspark.sql.connect.session.SparkSession.getOrCreateDataFrame.__doc__
 
     failure_count, test_count = doctest.testmod(
         pyspark.sql.connect.session,

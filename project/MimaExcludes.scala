@@ -42,9 +42,9 @@ object MimaExcludes {
 
   // Exclude rules for 4.5.x from 4.4.0 (add 4.5-specific filters below as needed).
   lazy val v45excludes: Seq[Problem => Boolean] = v44excludes ++ Seq(
-    // [SPARK-60775][SQL][PYTHON] Add SparkSession.getOrCreateDataFrame
+    // [SPARK-60775][SQL][PYTHON] Add SparkSession.loadOrComputeDataFrame
     ProblemFilters.exclude[ReversedMissingMethodProblem](
-      "org.apache.spark.sql.SparkSession.getOrCreateDataFrame"),
+      "org.apache.spark.sql.SparkSession.loadOrComputeDataFrame"),
     // [SPARK-60177][SQL] Support CREATE OR REPLACE for metric views in the session catalog
     ProblemFilters.exclude[IncompatibleResultTypeProblem](
       "org.apache.spark.sql.metricview.logical.ResolvedMetricView.identifier"),

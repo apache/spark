@@ -302,10 +302,29 @@ class SparkSession private[sql] (
     throw ConnectClientUnsupportedErrors.baseRelationToDataFrame()
 
   /** @inheritdoc */
-  override def getOrCreateDataFrame(
+  override def loadOrComputeDataFrame(
       path: String,
-      create: () => org.apache.spark.sql.DataFrame): DataFrame =
-    throw ConnectClientUnsupportedErrors.getOrCreateDataFrame()
+      compute: () => org.apache.spark.sql.DataFrame): DataFrame = {
+    if (!executeLoadOrComputeDataFrame(path, None)) {
+      executeLoadOrComputeDataFrame(path, Some(compute()))
+    }
+    read.parquet(path)
+  }
+
+  // compute runs on the client, so the server is only asked to check or store.
+  private def executeLoadOrComputeDataFrame(
+      path: String,
+      df: Option[org.apache.spark.sql.DataFrame]): Boolean = {
+    val command = newCommand { builder =>
+      val commandBuilder = builder.getLoadOrComputeDataframeCommandBuilder.setPath(path)
+      df.foreach(d => commandBuilder.setRelation(d.plan.getRoot))
+    }
+    execute(command)
+      .find(_.hasLoadOrComputeDataframeCommandResult)
+      .getOrElse(throw new RuntimeException("LoadOrComputeDataFrameCommandResult must be present"))
+      .getLoadOrComputeDataframeCommandResult
+      .getMaterialized
+  }
 
   /** @inheritdoc */
   override def executeCommand(
