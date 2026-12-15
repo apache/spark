@@ -7633,6 +7633,13 @@
     ],
     "sqlState" : "42601"
   },
+  "PARSE_SQL_ANALYZE_AMBIGUOUS_CURSOR" : {
+    "message" : [
+      "The declaration of cursor <cursorName> depends on which control-flow path reaches this statement.",
+      "For OPEN, use the same cursor query text on every path. For DECLARE, ensure no path has already declared the cursor in this scope."
+    ],
+    "sqlState" : "0A000"
+  },
   "PARSE_SQL_ANALYZE_REQUIRES_SESSION" : {
     "message" : [
       "<functionName> ANALYZE needs an active Spark session with catalog access. ANALYZE is evaluated on the driver; a missing session usually means the call ran in a task."
