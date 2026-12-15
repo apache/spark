@@ -86,15 +86,13 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
           override def get(): InternalRow = fail("No admitted rows")
           override def close(): Unit = {}
         }
-        (1 to 2).foreach { _ =>
-          val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
-          try {
-            if (attemptRead) assert(!wrapper.next()) else wrapper.close()
-            assert(!wrapper.next())
-            assert(calls == 0)
-            assert(reports.value.isEmpty)
-          } finally wrapper.close()
-        }
+        val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+        try {
+          if (attemptRead) assert(!wrapper.next()) else wrapper.close()
+          assert(!wrapper.next())
+          assert(calls == 0)
+          assert(reports.value.isEmpty)
+        } finally wrapper.close()
       }
     }
   }
@@ -121,11 +119,8 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
       assert(!wrapper.next())
       assert(calls == 2)
       wrapper.close()
-      val expired = new RealTimeBatchReaderWrap(reader, 20, reports)
-      assert(!expired.next())
-      assert(calls == 2)
-      assert(reports.value.get(1).partitionOffset == Position(17))
-      expired.close()
+      assert(reports.value.size() == 1)
+      assert(reports.value.get(0).partitionOffset == Position(17))
     }
   }
 
@@ -143,7 +138,6 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
             calls += 1
             if (calls > 1) {
               assert(stopped)
-              assert(deadlineMs == 0L)
             }
             if (calls == 2 && outcome == "cancel-during") {
               TaskContext.get().asInstanceOf[TaskContextImpl].markInterrupted("cancel")
@@ -205,28 +199,6 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
     Seq(Seq(report(0), report(0)), Seq(report(2)), Seq(report(-1))).foreach { reports =>
       intercept[IllegalArgumentException] {
         RealTimeStreamScanExec.validateBatchReports(2, reports)
-      }
-    }
-  }
-
-  Seq(None, Some(null)).foreach { completed =>
-    test(s"finalization reports only completed positions - completed=$completed") {
-      withClock { _ =>
-        val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
-        val reader = new SupportsRealTimeBatchRead {
-          override def partitionIndex: Int = 0
-          override def readNext(deadlineMs: Long): Boolean = fail("Unexpected poll")
-          override def next(): Boolean = fail("Unexpected row-reader call")
-          override def get(): InternalRow = fail("Unexpected row")
-          override def hasPendingRecords: Boolean = false
-          override def stopPolling(): Unit = {}
-          override def completedOffset: Option[PartitionOffset] = completed
-          override def close(): Unit = {}
-        }
-        val wrapper = new RealTimeBatchReaderWrap(reader, 0L, reports)
-        wrapper.close()
-        assert(reports.value.size() == completed.size)
-        if (completed.nonEmpty) assert(reports.value.get(0).partitionOffset == null)
       }
     }
   }

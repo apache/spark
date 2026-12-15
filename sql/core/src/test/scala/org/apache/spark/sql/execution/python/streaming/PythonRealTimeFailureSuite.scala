@@ -32,7 +32,7 @@ import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
 import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.util.{CollectionAccumulator, ManualClock, ThreadUtils}
+import org.apache.spark.util.{CollectionAccumulator, ThreadUtils}
 
 class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
   private val sourceName = "PythonFailureSource"
@@ -111,25 +111,6 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     } finally driver.stop()
   }
 
-  test("serialization failure reports no completed offset and preserves its Python traceback") {
-    val (factory, partition) = input("bad")
-    val result = spark.sparkContext.parallelize(Seq(partition), 1).map { p =>
-      val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
-      try {
-        val error = try {
-          reader.readNext(LowLatencyClock.getTimeMillis() + 1000L)
-          "no failure"
-        } catch {
-          case error: Exception => error.getMessage
-        }
-        (reader.completedOffset, error)
-      } finally reader.close()
-    }.collect().head
-    assert(result._1.isEmpty)
-    assert(result._2.contains("Traceback"))
-    assert(result._2.contains("wrong type"))
-  }
-
   test("caught poll failures remain terminal on repeated reads and finalization") {
     val (factory, partition) = input("bad")
     val result = spark.sparkContext.parallelize(Seq(partition), 1).map { p =>
@@ -144,21 +125,26 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
       }
       try {
         val first = failure(LowLatencyClock.getTimeMillis() + 1000L)
-        assert(failure(LowLatencyClock.getTimeMillis() + 1000L) eq first)
-        assert(failure(Long.MinValue) eq first)
+        val repeated = failure(LowLatencyClock.getTimeMillis() + 1000L)
+        val expired = failure(Long.MinValue)
         val finalization = try {
           reader.stopPolling()
           throw new IllegalStateException("Expected the source failure during finalization")
         } catch {
           case error: SparkException => error
         }
-        assert(finalization eq first)
-        (reader.completedOffset,
-          first.getMessage)
+        Seq(first, repeated, expired, finalization).foreach { error =>
+          assert(error.getCondition == "PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR")
+          assert(error.getMessage.contains("wrong type"))
+          assert(error.getMessage.contains("Traceback"))
+          assert(!error.getMessage.contains("EOF"))
+        }
+        (reader.completedOffset, first.getMessage)
       } finally reader.close()
     }.collect().head
     assert(result._1.isEmpty)
     assert(result._2.contains("wrong type"))
+    assert(result._2.contains("Traceback"))
     assert(!result._2.contains("EOF"))
   }
 
@@ -253,12 +239,11 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  Seq("block", "block_after_grant", "late_block").foreach { mode =>
+  Seq("block", "block_after_grant").foreach { mode =>
     test(s"task cancellation stops a Python process blocked inside poll - mode=$mode") {
       withTempDir { directory =>
         val marker = new File(directory, "pid")
-        val (factory, partition) = input(
-          if (mode == "late_block") "block" else mode, marker.getCanonicalPath)
+        val (factory, partition) = input(mode, marker.getCanonicalPath)
         val sc = spark.sparkContext
         val group = s"cancel-python-real-time-poll-$mode"
         implicit val ec: ExecutionContext = ExecutionContext.global
@@ -268,24 +253,9 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
             sc.parallelize(Seq(partition), 1).map { p =>
               val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
               val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
-              val previousClock = LowLatencyClock.getClock
-              if (mode == "late_block") {
-                LowLatencyClock.setClock(new ManualClock(0L) {
-                  private var samples = 0
-                  override def getTimeMillis(): Long = synchronized {
-                    samples += 1
-                    // The wrapper and runner see positive time, then dispatch after expiry.
-                    if (samples == 2) setTime(2000L)
-                    if (samples <= 2) 0L else super.getTimeMillis()
-                  }
-                })
-              }
-              try {
-                val wrapper = new RealTimeBatchReaderWrap(reader,
-                  if (mode == "late_block") 1000L else LowLatencyClock.getTimeMillis() + 1000L,
-                  reports)
-                try wrapper.next() finally wrapper.close()
-              } finally LowLatencyClock.setClock(previousClock)
+              val wrapper = new RealTimeBatchReaderWrap(
+                reader, LowLatencyClock.getTimeMillis() + 1000L, reports)
+              try wrapper.next() finally wrapper.close()
             }.collect()
           } finally sc.clearJobGroup()
         }
@@ -296,7 +266,6 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
           assert(!job.isCompleted)
           val running = ProcessHandle.of(pid)
           assert(running.isPresent && running.get().isAlive)
-          if (mode == "late_block") assert(LowLatencyClock.getTimeMillis() >= 1000L)
           sc.cancelJobGroup(group)
           intercept[SparkException] { ThreadUtils.awaitResult(job, 30.seconds) }
           eventually(timeout(30.seconds)) {

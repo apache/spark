@@ -31,6 +31,7 @@ import java.nio.channels.Channels
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 
+import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters._
@@ -268,14 +269,21 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
     PythonWorkerUtils.writeBytes(Array[Byte](3), dataOut)
     dataOut.writeInt(POLL_DATA_END)
     dataOut.writeInt(42)
-    val dataIn = new DataInputStream(new ByteArrayInputStream(output.toByteArray))
+    val shortReads = new ByteArrayInputStream(output.toByteArray) {
+      override def read(bytes: Array[Byte], offset: Int, length: Int): Int =
+        super.read(bytes, offset, math.min(length, 1))
+    }
+    val dataIn = new DataInputStream(shortReads)
     var permissions = 0
     val input = new PythonRealTimeArrowInput(dataIn, () => permissions += 1)
     val bytes = new Array[Byte](8)
-    assert(input.read(bytes, 0, 8) == 2)
-    assert(bytes.take(2).toSeq == Seq[Byte](1, 2))
-    assert(permissions == 1)
-    assert(input.read() == 3)
+    val received = ArrayBuffer.empty[Byte]
+    while (received.size < 3) {
+      val count = input.read(bytes, 0, bytes.length)
+      assert(count > 0)
+      received ++= bytes.take(count)
+    }
+    assert(received.toSeq == Seq[Byte](1, 2, 3))
     assert(permissions == 2)
     assert(input.read() == -1)
     assert(input.read(bytes, 0, 0) == 0)
