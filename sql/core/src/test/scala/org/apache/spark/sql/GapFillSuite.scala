@@ -1344,6 +1344,26 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("FFILL takes a value from a row next to which no row is added") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      // No row is added next to the row at 00:00, and the row at 00:15 has no value, so the row
+      // added at 00:30 takes the value of the row at 00:00.
+      val query = "SELECT * FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00', 5), " +
+        "(TIMESTAMP_NTZ '2026-01-01 00:15:00', NULL), " +
+        "(TIMESTAMP_NTZ '2026-01-01 00:45:00', 7) AS t(ts, v) " +
+        "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (v FFILL) IS_GENERATED)"
+      codegenModes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          checkAnswer(sql(query), Seq(
+            Row(ntz("2026-01-01 00:00:00"), 5, false),
+            Row(ntz("2026-01-01 00:15:00"), null, false),
+            Row(ntz("2026-01-01 00:30:00"), 5, true),
+            Row(ntz("2026-01-01 00:45:00"), 7, false)))
+        }
+      }
+    }
+  }
+
   test("each FFILL column takes the last non-NULL value of its own column") {
     withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
       // i is NULL at 00:30 and s is not, so the row added at 00:45 takes i from 00:00 and s from
@@ -2004,6 +2024,32 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           assert(generatorInCodegenStage(pruned) == wholeStageOn, mode)
           checkAnswer(pruned, Row(2))
         }
+      }
+    }
+  }
+
+  test("a value column that the GAP FILL input repeats compiles in whole-stage code generation") {
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString,
+        SQLConf.CODEGEN_FALLBACK.key -> "false") {
+      withTable("gap_fill_repeated") {
+        sql(s"CREATE TABLE gap_fill_repeated USING parquet AS $readings")
+        // The optimizer drops the alias of `v AS v`, so the generator reads the same column twice.
+        // Without the fallback, a stage that does not compile fails the query.
+        val df = sql(s"SELECT * FROM (SELECT p, ts, v, v AS v FROM gap_fill_repeated) $gapFill")
+        val Seq(first, second) =
+          generateOf(df.queryExecution.optimizedPlan).generator.asInstanceOf[GapFillRows]
+            .valueColumns
+        assert(first.semanticEquals(second), Seq(first, second))
+        assert(generatorInCodegenStage(df))
+        checkAnswer(df, Seq(
+          Row("p1", ntz("2026-01-01 00:00:00"), 90, 90),
+          Row("p1", ntz("2026-01-01 00:15:00"), null, null),
+          Row("p1", ntz("2026-01-01 00:30:00"), null, null),
+          Row("p1", ntz("2026-01-01 00:45:00"), 75, 75)))
       }
     }
   }

@@ -943,7 +943,8 @@ final class InterpolateWindowFunctionFrame(
  * all that FFILL reads. It computes no other field, because the planner rejects BFILL and LINEAR.
  * An iterator one row ahead gives the time of the next row, so each row is read a fixed number of
  * times, also when the buffer has spilled. Only rows with a time give values. The value fields of
- * a row next to which GAP FILL adds no row are NULL, because [[GapFillRows]] does not read them.
+ * a row next to which GAP FILL adds no row are NULL, because [[GapFillRows]] reads them only when
+ * it adds rows next to the row.
  *
  * @param target to write results to.
  * @param ordinal the position in `target` of the result of the first function.

@@ -646,7 +646,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
       bins.checkAddedRows(time, first, next, neighborsRow.isNullAt(NEXT_TIME_FIELD))
       if (first) {
         bins.setRun(GapFillBins.LEADING_RUN)
-        setAddedValues(afterInput = false)
+        if (bins.hasNext) setAddedValues(afterInput = false)
         stage = LEADING_ROWS
       }
     }
@@ -662,7 +662,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
       stage = AFTER_ROWS
       if (!timeIsNull) {
         bins.setRun(GapFillBins.AFTER_RUN)
-        setAddedValues(afterInput = true)
+        if (bins.hasNext) setAddedValues(afterInput = true)
       }
     }
     stage == INPUT_ROW_NEXT || bins.hasNext
@@ -693,8 +693,8 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   private def timeValue(time: Long): Any = if (timeIsDate) time.toInt else time
 
   /**
-   * Sets the values that are the same in every added row on one side of the input row. A row
-   * before the input row has no FFILL value.
+   * Sets the values that are the same in every added row on one side of the input row. It is
+   * called only when that side adds a row. A row before the input row has no FFILL value.
    */
   private def setAddedValues(afterInput: Boolean): Unit = {
     var i = 0

@@ -474,9 +474,11 @@ case class GenerateExec(
    *
    * The generator reads the input columns as variables, read from a local variable holding the
    * input row, as it reads the variables of a child in its stage. Its code then stays in the loop
-   * and is not split into a method, which could not return the iterator that it makes. The
-   * required child columns are read for every output row, after the loop may have returned, so
-   * they read the field.
+   * and is not split into a method, which could not return the iterator that it makes. As
+   * `consume` does for the columns that its parent reads, the loop reads each column that the
+   * generator reads once, before the code of the generator, so a column that the generator reads
+   * twice is declared once. The required child columns are read for every output row, after the
+   * loop may have returned, so they read the field.
    */
   private def codeGenManyRows(ctx: CodegenContext, manyRows: Expression): String = {
     val input = ctx.addMutableState(
@@ -495,6 +497,8 @@ case class GenerateExec(
     }
     ctx.INPUT_ROW = null
     ctx.currentVars = inputColumns
+    val readInputColumns =
+      evaluateRequiredVariables(child.output, inputColumns, generator.references)
     val data = manyRows.genCode(ctx)
     ctx.currentVars = null
     ctx.INPUT_ROW = row
@@ -511,6 +515,7 @@ case class GenerateExec(
        |  if ($rows == null || !$rows.hasNext()) {
        |    $row = (InternalRow) $input.next();
        |    InternalRow $loadRow = $row;
+       |    $readInputColumns
        |    ${data.code}
        |    $rows = ${data.value}.toIterator();
        |    continue;
