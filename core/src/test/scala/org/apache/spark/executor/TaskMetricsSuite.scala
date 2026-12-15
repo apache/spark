@@ -17,6 +17,8 @@
 
 package org.apache.spark.executor
 
+import java.util.concurrent.{CyclicBarrier, Executors, TimeUnit}
+
 import org.scalatest.Assertions
 
 import org.apache.spark._
@@ -69,6 +71,36 @@ class TaskMetricsSuite extends SparkFunSuite {
     assert(tm.diskBytesSpilled == 707L)
     assert(tm.peakExecutionMemory == 808L)
     assert(tm.updatedBlockStatuses == Seq(block1, block2))
+  }
+
+  test("concurrent spill byte increments are not lost") {
+    // Spills can be reported from more than one thread of a task, for example from the input
+    // threads of piped RDDs, so every increment must be counted even under contention.
+    val tm = new TaskMetrics
+    val numThreads = 4
+    val incrementsPerThread = 10000
+    val barrier = new CyclicBarrier(numThreads)
+    val pool = Executors.newFixedThreadPool(numThreads)
+    try {
+      val futures = (0 until numThreads).map { _ =>
+        pool.submit(new Runnable {
+          override def run(): Unit = {
+            barrier.await()
+            var i = 0
+            while (i < incrementsPerThread) {
+              tm.incMemoryBytesSpilled(1L)
+              tm.incDiskBytesSpilled(1L)
+              i += 1
+            }
+          }
+        })
+      }
+      futures.foreach(_.get(1, TimeUnit.MINUTES))
+    } finally {
+      pool.shutdown()
+    }
+    assert(tm.memoryBytesSpilled === numThreads.toLong * incrementsPerThread)
+    assert(tm.diskBytesSpilled === numThreads.toLong * incrementsPerThread)
   }
 
   test("mutating shuffle read metrics values") {

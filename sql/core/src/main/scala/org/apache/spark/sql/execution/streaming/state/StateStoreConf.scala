@@ -116,6 +116,9 @@ class StateStoreConf(
   /** Whether to skip null values for hash based stream-stream joins. */
   val skipNullsForStreamStreamJoins: Boolean = sqlConf.stateStoreSkipNullsForStreamStreamJoins
 
+  /** Whether stream-stream join state format V4 probes may reuse native RocksDB iterators. */
+  val reuseJoinProbeIterators: Boolean = sqlConf.stateStoreRocksDBReuseJoinProbeIterators
+
   /** The compression codec used to compress delta and snapshot files. */
   val compressionCodec: String = sqlConf.stateStoreCompressionCodec
 
