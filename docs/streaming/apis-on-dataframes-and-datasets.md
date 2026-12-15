@@ -562,6 +562,22 @@ then drops intermediate state of a window < watermark, and appends the final
 counts to the Result Table/sink. For example, the final counts of window `12:00 - 12:10` is
 appended to the Result Table only after the watermark is updated to `12:11`.
 
+A filter written after `withWatermark` that does not reference the event-time column can be
+applied before the watermark, for example so that the source reads less data. The watermark then
+follows only the rows that pass the filter. For example, in
+`words.withWatermark("timestamp", "10 minutes").where("word = 'dog'")`, the watermark follows only
+the rows for `dog`. Such a watermark is never later than one that follows every row, so no
+additional rows are dropped as late, but the output can be delayed. Under the default `min`
+policy for [multiple watermarks](#policy-for-handling-multiple-watermarks), an input whose rows
+rarely pass such a filter can hold back the global watermark, and with it the output of the whole
+query.
+
+When the watermark should follow only the rows that pass, write the filter before
+`withWatermark`, so that the query states it. When the watermark should follow every row, make
+sure that rows that pass keep arriving on each input, or consider the `max` policy, which lets
+the global watermark follow the fastest input at the cost of dropping more late rows from the
+slower inputs.
+
 #### Types of time windows
 
 Spark supports three types of time windows: tumbling (fixed), sliding and session.
