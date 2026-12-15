@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, CollectList, CollectSet, CollectUnion, Count, HyperLogLogPlusPlus, Mode, PandasMode, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.catalyst.expressions.variant.CanonicalizeVariant
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -302,118 +302,12 @@ class InsertVariantCanonicalizationInExpressionsSuite extends VariantCanonicaliz
     }
   }
 
-  // Aggregate functions that compare their inputs internally.
-
-  private val equalityAggregates = Seq[AggregateFunction](
-    CollectSet(v), CollectUnion(a), Mode(v), PandasMode(v), HyperLogLogPlusPlus(v))
-
-  private def aggregate(function: AggregateFunction): Aggregate = {
-    Aggregate(Nil, Seq(function.toAggregateExpression().as("result")), input)
-  }
-
-  private def window(function: AggregateFunction): Window = {
-    val spec = WindowSpecDefinition(Nil, Nil,
-      SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing))
-    Window(Seq(WindowExpression(function.toAggregateExpression(), spec).as("result")),
-      Nil, Nil, input)
-  }
-
-  private def aggregateExpressions(plan: LogicalPlan): Seq[AggregateExpression] = {
-    plan.flatMap(_.expressions.flatMap(_.collect { case ae: AggregateExpression => ae }))
-  }
-
-  gridTest("canonicalize the argument of an aggregate that compares its inputs")(
-      equalityAggregates) { function =>
-    Seq(aggregate(function), window(function)).foreach { plan =>
-      val rewritten = InsertVariantCanonicalizationInExpressions(plan)
-      val argument = aggregateExpressions(rewritten).head.aggregateFunction.children.head
-
-      // The argument is rewritten in place, so the plan keeps its shape and its output.
-      assert(rewritten.children == Seq(input))
-      assert(rewritten.output == plan.output)
-      assert(argument.dataType == function.children.head.dataType)
-      function match {
-        case _: CollectUnion =>
-          assert(isCanonicalized(argument))
-          assert(argument.references == a.references)
-        case _ => assert(argument == CanonicalizeVariant(v))
-      }
-      assert(InsertVariantCanonicalizationInExpressions(rewritten) eq rewritten)
-    }
-  }
-
-  test("canonicalize nested Variants in an aggregate argument without changing its type") {
-    val nestedArrayType = ArrayType(StructType(Seq(
-      StructField("v", VariantType), StructField("values", ArrayType(VariantType)),
-      StructField("i", IntegerType))))
-    val nested = AttributeReference("nested", nestedArrayType)()
-    val relation = LocalRelation(nested)
-    val functions = Seq[AggregateFunction](CollectSet(nested), CollectUnion(nested),
-      Mode(nested), PandasMode(nested), HyperLogLogPlusPlus(nested))
-    val plan = Aggregate(Nil, functions.zipWithIndex.map { case (function, index) =>
-      function.toAggregateExpression().as(s"result_$index")
-    }, relation)
-    val rewritten = InsertVariantCanonicalizationInExpressions(plan)
-
-    assert(rewritten.children == Seq(relation))
-    assert(rewritten.output == plan.output)
-    aggregateExpressions(rewritten).foreach { expression =>
-      val argument = expression.aggregateFunction.children.head
-      assert(argument.dataType == nestedArrayType)
-      assert(argument.nullable == nested.nullable)
-      assert(canonicalizations(argument).size == 2)
-    }
-  }
-
-  test("keep the canonicalization of a filtered aggregate argument inside the aggregate") {
-    val filter = i > Literal(0)
-    val struct = namedStruct(Literal("v"), v, Literal("i"), i)
-    Seq[Expression](v, struct).foreach { argument =>
-      val expression = CollectSet(argument)
-        .toAggregateExpression(isDistinct = false, filter = Some(filter))
-      val plan = Aggregate(Nil, Seq(expression.as("result")), input)
-      val rewritten = InsertVariantCanonicalizationInExpressions(plan)
-      val actual = aggregateExpressions(rewritten).head
-
-      // A projection below the aggregate would canonicalize the rows the filter excludes.
-      assert(rewritten.children == Seq(input))
-      assert(actual.filter == Some(filter))
-      assert(actual.mode == expression.mode)
-      assert(actual.resultId == expression.resultId)
-      val canonical = actual.aggregateFunction.children.head
-      assert(canonical.dataType == argument.dataType)
-      assert(canonicalizations(canonical).size == 1)
-      // A struct that is not a plain column is evaluated once, through a common expression.
-      assert(canonical.collect { case e if e == argument => e }.size == 1)
-    }
-  }
-
-  test("leave an aggregate argument that a child already canonicalized untouched") {
-    val projection = Project(Seq(Alias(CanonicalizeVariant(v), "canonical")()), input)
-    val expression = CollectSet(projection.output.head).toAggregateExpression()
-    val plan = Aggregate(Nil, Seq(expression.as("result")), projection)
-
-    assert(InsertVariantCanonicalizationInExpressions(plan) eq plan)
-  }
-
-  test("leave other aggregates and Variant-free arguments unchanged") {
-    val untouched = Seq[AggregateFunction](
-      CollectList(v), Count(Seq(v)), CollectSet(i), Mode(i), PandasMode(i),
-      HyperLogLogPlusPlus(i), CollectUnion(CreateArray(Seq(i))))
-    untouched.foreach { function =>
-      val plan = aggregate(function)
-      assert(InsertVariantCanonicalizationInExpressions(plan) eq plan)
-    }
-  }
-
   test("leave every expression unchanged when the feature is disabled") {
     val subquery = ListQuery(project(EqualTo(v, w)), numCols = 1)
     val plans = Seq(
       project(EqualTo(v, w)),
       project(In(v, Seq(w))),
-      project(InSubquery(Seq(EqualTo(v, w)), subquery)),
-      aggregate(CollectSet(v)),
-      window(CollectSet(v))) ++ collectionExpressions.map(project(_))
+      project(InSubquery(Seq(EqualTo(v, w)), subquery))) ++ collectionExpressions.map(project(_))
     withSQLConf(enabledKey -> "false") {
       plans.foreach { plan =>
         assert(InsertVariantCanonicalizationInExpressions(plan) eq plan)
@@ -502,16 +396,6 @@ class InsertVariantCanonicalizationInExpressionsSuite extends VariantCanonicaliz
     assert(comparisons == Seq(EqualTo(
       CanonicalizeVariant(v), Literal(variant("1"), VariantType))),
       s"Unexpected plan:\n$optimized")
-  }
-
-  test("canonicalize collect_set when the optimizer eliminates DISTINCT") {
-    val relation = LocalRelation(Seq(v, i), rows)
-    val expression = CollectSet(v).toAggregateExpression(isDistinct = true)
-    val plan = Aggregate(Nil, Seq(expression.as("result")), relation)
-    val actual = aggregateExpressions(SimpleTestOptimizer.execute(plan)).head
-
-    assert(!actual.isDistinct)
-    assert(actual.aggregateFunction == CollectSet(CanonicalizeVariant(v)))
   }
 
   test("produce the same plan for a query without Variant with the feature on and off") {

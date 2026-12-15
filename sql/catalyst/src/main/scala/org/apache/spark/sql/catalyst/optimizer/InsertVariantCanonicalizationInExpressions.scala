@@ -18,7 +18,6 @@
 package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.expressions.{ArrayContains, ArrayDistinct, ArrayExcept, ArrayIntersect, ArrayPosition, ArrayRemove, ArraysOverlap, ArrayUnion, AttributeSet, Equality, Expression, HashExpression, In, InSet, Literal, SubqueryExpression}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectSet, CollectUnion, HyperLogLogPlusPlus, Mode, PandasMode}
 import org.apache.spark.sql.catalyst.plans.logical.{DomainJoin, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -31,12 +30,12 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
  * SELECT * FROM a JOIN b
  *   ON canonicalize_variant(a.variant_column) = canonicalize_variant(b.variant_column)
  *
- * The expressions are equality (`=` and `<=>`), IN, the array functions that compare elements,
- * hash expressions, and the aggregate functions that compare their inputs internally, such as
- * collect_set. Rewriting equality also covers the expressions that are defined through it, join
- * conditions and comparisons inside lambdas. Rewriting an aggregate argument in place applies
- * independently of DISTINCT, keeps the argument inside the FILTER of the aggregate and also
- * handles window aggregates.
+ * The expressions are equality (`=` and `<=>`), IN, the array functions that compare elements
+ * and hash expressions. Rewriting equality also covers the expressions that are defined through
+ * it, join conditions and comparisons inside lambdas. The aggregate functions that compare
+ * their inputs internally, such as collect_set, are rewritten by
+ * [[InsertVariantCanonicalizationInAggregate]], which runs only after the rules that
+ * restructure aggregates.
  *
  * IN subqueries need no case of their own: they are rewritten into joins, whose equality
  * conditions are canonicalized like any other.
@@ -45,6 +44,11 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
  * FinishAnalysis, for the comparisons a query writes; right after the "Replace Operators" batch,
  * for the joins that set operations become; and in the "Insert Variant Canonicalization" batch,
  * for the joins that subqueries become.
+ *
+ * The constant expressions of an inline table are the exception: analysis evaluates them before
+ * the first run, so a comparison in them is not canonicalized. Only a table that holds a
+ * CURRENT_LIKE expression and no expression that only the running query can evaluate is still
+ * unevaluated then, and [[EvalInlineTables]] evaluates it after that run.
  */
 object InsertVariantCanonicalizationInExpressions extends Rule[LogicalPlan] {
   import InsertVariantCanonicalization._
@@ -104,8 +108,7 @@ object InsertVariantCanonicalizationInExpressions extends Rule[LogicalPlan] {
 
     case expression @ (_: ArrayContains | _: ArrayPosition | _: ArrayRemove |
         _: ArraysOverlap | _: ArrayDistinct | _: ArrayUnion | _: ArrayIntersect |
-        _: ArrayExcept | _: HashExpression[_] | _: CollectSet | _: CollectUnion | _: Mode |
-        _: PandasMode | _: HyperLogLogPlusPlus) =>
+        _: ArrayExcept | _: HashExpression[_]) =>
       canonicalizeChildren(expression, known)
   }
 

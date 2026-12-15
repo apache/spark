@@ -1203,6 +1203,69 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     }
   }
 
+  test("equality-based aggregates canonicalize only the Variants that they read") {
+    // A Variant of a primitive type that Spark does not define cannot be canonicalized.
+    val unknownType = new VariantVal(
+      Array(primitiveHeader(TYPE_INFO_MASK)), Array[Byte](VERSION, 0, 0))
+    val rows = Seq(
+      Row(1, VariantExpressionEvalUtils.parseJson(UTF8String.fromString("1"))),
+      Row(2, VariantExpressionEvalUtils.parseJson(UTF8String.fromString("1.0"))),
+      Row(3, unknownType))
+    val df = spark.createDataFrame(
+      spark.sparkContext.parallelize(rows), StructType.fromDDL("id int, v variant"))
+
+    withSQLConf(SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "true") {
+      checkError(
+        exception = intercept[SparkRuntimeException] {
+          df.selectExpr("collect_set(v)").collect()
+        },
+        condition = "UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT",
+        parameters = Map("id" -> TYPE_INFO_MASK.toString))
+      // The filtered DISTINCT aggregate splits the Aggregate with an Expand, which reads every
+      // row. The row that the FILTER of collect_set excludes must still not be canonicalized.
+      checkAnswer(
+        df.selectExpr(
+          "count(DISTINCT id) FILTER (WHERE id > 0)",
+          "size(collect_set(v) FILTER (WHERE is_valid_variant(v)))"),
+        Row(3, 1))
+      // A struct argument is rebuilt from a common expression, which stays inside collect_set as
+      // well: parse_json must not read the invalid JSON of the row that the FILTER excludes.
+      val json = Seq(("1", 1, true), ("1.0", 1, true), ("{", 2, false)).toDF("s", "i", "ok")
+      checkAnswer(
+        json.selectExpr(
+          "size(collect_set(named_struct('v', parse_json(s), 'i', i)) FILTER (WHERE ok))"),
+        Row(1))
+    }
+  }
+
+  test("equality-based aggregates leave a constant argument as it is written") {
+    // An object that repeats a key cannot be canonicalized.
+    val repeatedKey = new VariantVal(
+      Array[Byte](objectHeader(false, 1, 1), 2, 0, 1, 0, 2, 4,
+        primitiveHeader(INT1), 1, primitiveHeader(INT1), 2),
+      Array[Byte](VERSION, 2, 0, 1, 2, 'a'.toByte, 'a'.toByte))
+    checkError(
+      exception = intercept[SparkRuntimeException] {
+        VariantExpressionEvalUtils.canonicalizeVariant(repeatedKey)
+      },
+      condition = "VARIANT_DUPLICATE_KEY",
+      parameters = Map("key" -> "a"))
+    val df = spark.range(3).withColumn("c", lit(repeatedKey))
+
+    withSQLConf(SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "true") {
+      // Canonicalizing the constant while planning would fail an aggregate that reads no row.
+      checkAnswer(df.selectExpr("size(collect_set(c) FILTER (WHERE false))"), Row(0))
+      checkAnswer(df.where("id < 0").select(size(collect_set(lit(repeatedKey)))), Row(0))
+      checkAnswer(
+        df.selectExpr("schema_of_variant(collect_set(parse_json('1.0'))[0])"),
+        Row("DECIMAL(1,0)"))
+      // collect_union compares the elements of each array, also those of a constant array.
+      checkAnswer(
+        df.selectExpr("size(collect_union(array(parse_json('1'), parse_json('1.0'))))"),
+        Row(1))
+    }
+  }
+
   test("group/order/join variant are disabled") {
     checkError(
       exception = intercept[AnalysisException] {

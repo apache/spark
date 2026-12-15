@@ -20,14 +20,14 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.expressions.variant.{CanonicalizeVariant, ParseJson, VariantGet}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, CollectList, CollectSet, CollectUnion, Count, HyperLogLogPlusPlus, Mode, PandasMode}
+import org.apache.spark.sql.catalyst.expressions.variant.{CanonicalizeVariant, IsValidVariant, ParseJson, VariantGet}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
 class InsertVariantCanonicalizationInAggregateSuite extends VariantCanonicalizationTestBase {
-  import InsertVariantCanonicalization.{canonicalizeVariantsRecursively, variantTypeExistsRecursively}
+  import InsertVariantCanonicalization.{canonicalizeVariantsRecursively, isCanonicalized, variantTypeExistsRecursively}
 
   private val input = LocalRelation(
     AttributeReference("v", VariantType)(),
@@ -427,6 +427,145 @@ class InsertVariantCanonicalizationInAggregateSuite extends VariantCanonicalizat
     }
   }
 
+  // Aggregate functions that compare their inputs internally.
+
+  private val variantArray = AttributeReference("a", ArrayType(VariantType))()
+  private val functionInput = LocalRelation(variantAttribute, variantArray, intAttribute)
+  private val equalityAggregates = Seq[AggregateFunction](
+    CollectSet(variantAttribute), CollectUnion(variantArray), Mode(variantAttribute),
+    PandasMode(variantAttribute), HyperLogLogPlusPlus(variantAttribute))
+
+  private def aggregate(function: AggregateFunction): Aggregate = {
+    Aggregate(Nil, Seq(function.toAggregateExpression().as("result")), functionInput)
+  }
+
+  private def window(function: AggregateFunction): Window = {
+    val spec = WindowSpecDefinition(Nil, Nil,
+      SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing))
+    Window(Seq(WindowExpression(function.toAggregateExpression(), spec).as("result")),
+      Nil, Nil, functionInput)
+  }
+
+  private def aggregateExpressions(plan: LogicalPlan): Seq[AggregateExpression] = {
+    plan.flatMap(_.expressions.flatMap(_.collect { case ae: AggregateExpression => ae }))
+  }
+
+  equalityAggregates.foreach { function =>
+    test(s"canonicalize the argument of ${function.prettyName}") {
+      Seq(aggregate(function), window(function)).foreach { plan =>
+        val rewritten = InsertVariantCanonicalizationInAggregate(plan)
+        val argument = aggregateExpressions(rewritten).head.aggregateFunction.children.head
+
+        // The argument is rewritten in place, so the plan keeps its shape and its output.
+        assert(rewritten.children == Seq(functionInput))
+        assert(rewritten.output == plan.output)
+        assert(argument.dataType == function.children.head.dataType)
+        function match {
+          case _: CollectUnion =>
+            assert(isCanonicalized(argument))
+            assert(argument.references == variantArray.references)
+          case _ => assert(argument == CanonicalizeVariant(variantAttribute))
+        }
+        assert(InsertVariantCanonicalizationInAggregate(rewritten) eq rewritten)
+      }
+    }
+  }
+
+  test("canonicalize nested Variants in an aggregate argument without changing its type") {
+    val nestedArrayType = ArrayType(StructType(Seq(
+      StructField("v", VariantType), StructField("values", ArrayType(VariantType)),
+      StructField("i", IntegerType))))
+    val nested = AttributeReference("nested", nestedArrayType)()
+    val relation = LocalRelation(nested)
+    val functions = Seq[AggregateFunction](CollectSet(nested), CollectUnion(nested),
+      Mode(nested), PandasMode(nested), HyperLogLogPlusPlus(nested))
+    val plan = Aggregate(Nil, functions.zipWithIndex.map { case (function, index) =>
+      function.toAggregateExpression().as(s"result_$index")
+    }, relation)
+    val rewritten = InsertVariantCanonicalizationInAggregate(plan)
+
+    assert(rewritten.children == Seq(relation))
+    assert(rewritten.output == plan.output)
+    aggregateExpressions(rewritten).foreach { expression =>
+      val argument = expression.aggregateFunction.children.head
+      assert(argument.dataType == nestedArrayType)
+      assert(argument.nullable == nested.nullable)
+      assert(canonicalizations(argument).size == 2)
+    }
+  }
+
+  test("keep the canonicalization of a filtered aggregate argument inside the aggregate") {
+    val filter = intAttribute > Literal(0)
+    val struct = namedStruct(Literal("v"), variantAttribute, Literal("i"), intAttribute)
+    Seq[Expression](variantAttribute, struct).foreach { argument =>
+      val expression = CollectSet(argument)
+        .toAggregateExpression(isDistinct = false, filter = Some(filter))
+      val plan = Aggregate(Nil, Seq(expression.as("result")), input)
+      val rewritten = InsertVariantCanonicalizationInAggregate(plan)
+      val actual = aggregateExpressions(rewritten).head
+
+      // A projection below the aggregate would canonicalize the rows the filter excludes.
+      assert(rewritten.children == Seq(input))
+      assert(actual.filter == Some(filter))
+      assert(actual.mode == expression.mode)
+      assert(actual.resultId == expression.resultId)
+      val canonical = actual.aggregateFunction.children.head
+      assert(canonical.dataType == argument.dataType)
+      assert(canonicalizations(canonical).size == 1)
+      // A struct that is not a plain column is evaluated once, through a common expression.
+      assert(canonical.collect { case e if e == argument => e }.size == 1)
+    }
+  }
+
+  test("leave an aggregate argument that a child already canonicalized untouched") {
+    val canonical = Alias(CanonicalizeVariant(variantAttribute), "canonical")()
+    val projection = Project(Seq(canonical), input)
+    val expression = CollectSet(canonical.toAttribute).toAggregateExpression()
+    val plan = Aggregate(Nil, Seq(expression.as("result")), projection)
+
+    assert(InsertVariantCanonicalizationInAggregate(plan) eq plan)
+  }
+
+  test("leave a constant argument as it is written, except the array of collect_union") {
+    val constant = Literal(variant("1.0"), VariantType)
+    val functions = Seq[AggregateFunction](
+      CollectSet(constant), Mode(constant), PandasMode(constant), HyperLogLogPlusPlus(constant))
+    functions.foreach { function =>
+      Seq(aggregate(function), window(function)).foreach { plan =>
+        assert(InsertVariantCanonicalizationInAggregate(plan) eq plan)
+      }
+    }
+
+    // collect_union compares the elements of each array with each other.
+    val array = CreateArray(Seq(constant, Literal(variant("1"), VariantType)))
+    val rewritten = InsertVariantCanonicalizationInAggregate(aggregate(CollectUnion(array)))
+    val argument = aggregateExpressions(rewritten).head.aggregateFunction.children.head
+    assert(argument.dataType == array.dataType)
+    assert(isCanonicalized(argument))
+    assert(canonicalizations(argument).size == 1)
+  }
+
+  test("leave other aggregate functions and Variant-free arguments unchanged") {
+    val untouched = Seq[AggregateFunction](
+      CollectList(variantAttribute), Count(Seq(variantAttribute)), CollectSet(intAttribute),
+      Mode(intAttribute), PandasMode(intAttribute), HyperLogLogPlusPlus(intAttribute),
+      CollectUnion(CreateArray(Seq(intAttribute))))
+    untouched.foreach { function =>
+      val plan = aggregate(function)
+      assert(InsertVariantCanonicalizationInAggregate(plan) eq plan)
+    }
+  }
+
+  test("leave every aggregate argument unchanged when the feature is disabled") {
+    withSQLConf(enabledKey -> "false") {
+      equalityAggregates.foreach { function =>
+        Seq(aggregate(function), window(function)).foreach { plan =>
+          assert(InsertVariantCanonicalizationInAggregate(plan) eq plan)
+        }
+      }
+    }
+  }
+
   // The tests below run the whole optimizer, to pin where the rule sits among the other rules.
 
   test("canonicalize the aggregates created for DISTINCT, deduplication and set operations") {
@@ -492,6 +631,55 @@ class InsertVariantCanonicalizationInAggregateSuite extends VariantCanonicalizat
     assert(canonicalizations(optimized).isEmpty)
     withSQLConf(enabledKey -> "false") {
       comparePlans(optimized, SimpleTestOptimizer.execute(plan))
+    }
+  }
+
+  test("canonicalize collect_set when the optimizer eliminates DISTINCT") {
+    val relation = LocalRelation(input.output, rows)
+    val expression = CollectSet(variantAttribute).toAggregateExpression(isDistinct = true)
+    val plan = Aggregate(Nil, Seq(expression.as("result")), relation)
+    val actual = aggregateExpressions(SimpleTestOptimizer.execute(plan)).head
+
+    assert(!actual.isDistinct)
+    assert(actual.aggregateFunction == CollectSet(CanonicalizeVariant(variantAttribute)))
+  }
+
+  test("canonicalize a filtered argument above the Expand of a split distinct aggregate") {
+    val collected = CollectSet(variantAttribute)
+      .toAggregateExpression(isDistinct = false, filter = Some(IsValidVariant(variantAttribute)))
+    val plan = Aggregate(
+      Nil,
+      Seq(
+        countDistinctWithFilter(intAttribute > 0, intAttribute).as("count"),
+        collected.as("set")),
+      LocalRelation(input.output, rows))
+    val optimized = optimize(plan)
+
+    // RewriteDistinctAggregates runs before the rule. It moves the argument of collect_set into
+    // an Expand, which evaluates it for every row, and leaves the filter in the Aggregate above.
+    // The Expand has to pass the Variant on as it is, because the filter may exclude the row.
+    val expands = optimized.collect { case expand: Expand => expand }
+    assert(expands.size == 1, s"Unexpected plan:\n$optimized")
+    assert(canonicalizations(expands.head).isEmpty, s"Unexpected plan:\n$optimized")
+    val sets = aggregateExpressions(optimized)
+      .filter(_.aggregateFunction.isInstanceOf[CollectSet])
+    assert(sets.size == 1, s"Unexpected plan:\n$optimized")
+    assert(sets.head.filter.isDefined)
+    assert(canonicalizations(sets.head.aggregateFunction).size == 1)
+    assert(canonicalizations(optimized).size == 1)
+  }
+
+  test("plan an aggregate that reads no row over a constant that cannot be canonicalized") {
+    // Canonicalizing this constant while planning would fail the query.
+    val constant = Literal(malformedVariant, VariantType)
+    val filtered = CollectSet(constant)
+      .toAggregateExpression(isDistinct = false, filter = Some(Literal(false)))
+    val plans = Seq(
+      Aggregate(Nil, Seq(filtered.as("result")), LocalRelation(input.output, rows)),
+      Aggregate(Nil, Seq(CollectSet(constant).toAggregateExpression().as("result")), input))
+
+    plans.foreach { plan =>
+      assert(canonicalizations(SimpleTestOptimizer.execute(plan)).isEmpty)
     }
   }
 }

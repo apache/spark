@@ -389,8 +389,12 @@ abstract class Optimizer(catalogManager: CatalogManager)
       SpecialDatetimeValues,
       RewriteAsOfJoin,
       RewriteNearestByJoin,
-      // Canonicalize the Variant comparisons a query writes before a later rule can evaluate
-      // them, for example on inline tables and local relations.
+      // Canonicalize the Variant comparisons a query writes before a later rule, such as
+      // EvalInlineTables, ConvertToLocalRelation or ConstantFolding, can evaluate them. Analysis
+      // has already evaluated the constant expressions of an inline table, so a comparison in
+      // them is not canonicalized. The exception is a table that holds a CURRENT_LIKE expression
+      // and no expression that only the running query can evaluate: EvalInlineTables evaluates
+      // it, after this rule.
       InsertVariantCanonicalizationInExpressions,
       EvalInlineTables,
       ReplaceTranspose,

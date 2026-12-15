@@ -21,18 +21,19 @@ import scala.collection.immutable.VectorMap
 import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, Attribute, AttributeSet, BoundReference, CommonExpressionRef, CreateNamedStruct, Expression, GetStructField, If, IsNull, KnownNotNull, KnownVariantCanonicalized, LambdaFunction, Literal, NamedExpression, NamedLambdaVariable, TransformValues, With}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, CollectSet, CollectUnion, HyperLogLogPlusPlus, Mode, PandasMode}
 import org.apache.spark.sql.catalyst.expressions.variant.CanonicalizeVariant
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, LogicalPlan, Project, UnionBase}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
+import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, AGGREGATE_EXPRESSION}
 import org.apache.spark.sql.types.{ArrayType, MapType, Metadata, StructType, VariantType}
 import org.apache.spark.util.ArrayImplicits.SparkArrayOps
 
 /**
- * Adds [[CanonicalizeVariant]] to grouping expressions and distinct aggregate arguments that
- * contain Variant values, ensuring logically equal Variants have identical bytes before
- * aggregation:
+ * Adds [[CanonicalizeVariant]] to the Variant values that an aggregation compares, ensuring
+ * logically equal Variants have identical bytes before aggregation. These are grouping
+ * expressions, distinct aggregate arguments and the arguments of the aggregate functions that
+ * compare their inputs internally:
  *
  * SELECT variant_column, COUNT(*) FROM TABLE GROUP BY variant_column =>
  * SELECT _groupingvariantcanonicalization AS variant_column, COUNT(*) FROM (
@@ -43,6 +44,9 @@ import org.apache.spark.util.ArrayImplicits.SparkArrayOps
  * SELECT COUNT(DISTINCT _distinctvariantcanonicalization) FROM (
  *   SELECT canonicalize_variant(variant_column) AS _distinctvariantcanonicalization FROM TABLE
  * )
+ *
+ * SELECT collect_set(variant_column) FROM TABLE =>
+ * SELECT collect_set(canonicalize_variant(variant_column)) FROM TABLE
  *
  * This rule runs after [[PullOutGroupingExpressions]], so the grouping keys a query writes are
  * attributes, but rules such as decorrelation add aggregates that group by other expressions. A
@@ -56,10 +60,23 @@ import org.apache.spark.util.ArrayImplicits.SparkArrayOps
  * constant argument is left alone: it needs no canonicalization, and the planner ignores it
  * when it forms the distinct group.
  *
+ * The aggregate functions that compare their inputs are collect_set, collect_union, mode,
+ * pandas mode and approx_count_distinct, as aggregates and as window functions. Their argument
+ * is canonicalized in place, so it stays inside the FILTER of the function and a row that the
+ * FILTER excludes is not canonicalized. For that the rule has to run after
+ * [[RewriteDistinctAggregates]] as well: that rule moves the arguments of the aggregates next to
+ * a filtered or a second DISTINCT aggregate into an Expand, which evaluates them for every row,
+ * and leaves each FILTER in the Aggregate above it. A constant argument is left as it is
+ * written: it has one value for every row, and its canonicalization would be evaluated while
+ * planning, also for an aggregate that reads no row. collect_union is the exception, because it
+ * compares the elements of each array with each other, so the elements of a constant array are
+ * canonicalized as well.
+ *
  * The aggregate keeps its output attributes: a canonicalized key is aliased back under its
  * original expression ID, so references outside the rewritten tree, such as subquery join
- * conditions, stay valid. Aggregate functions other than DISTINCT ones keep reading the original
- * values, so an aggregate over a grouping key still sees each row's own representation.
+ * conditions, stay valid. Any other aggregate function that is not DISTINCT, such as
+ * collect_list, reads each row's original value, also over a grouping key, and every FILTER
+ * stays as it is written.
  */
 object InsertVariantCanonicalizationInAggregate extends Rule[LogicalPlan] {
   import InsertVariantCanonicalization._
@@ -68,7 +85,7 @@ object InsertVariantCanonicalizationInAggregate extends Rule[LogicalPlan] {
     if (!conf.insertVariantCanonicalizationEnabled) {
       return plan
     }
-    plan.transformUpWithPruning(_.containsPattern(AGGREGATE)) {
+    canonicalizeComparedArguments(plan).transformUpWithPruning(_.containsPattern(AGGREGATE)) {
       case agg @ Aggregate(groupingExprs, aggregateExpressions, child, hint)
           if (groupingExprs ++ distinctAggregateChildren(aggregateExpressions))
             .exists(variantTypeExistsRecursively) =>
@@ -110,6 +127,45 @@ object InsertVariantCanonicalizationInAggregate extends Rule[LogicalPlan] {
     }
   }
 
+  /**
+   * Canonicalizes, in place, the arguments of the aggregate functions that compare their inputs,
+   * in every operator that holds such a function.
+   */
+  private def canonicalizeComparedArguments(plan: LogicalPlan): LogicalPlan = {
+    // TODO: SparkOptimizer runs RewriteDistinctAggregates again after this rule, in its
+    // "MergeSubplans" batch, on the scalar subqueries that batch merges into one Aggregate with
+    // a FILTER per subquery. An argument canonicalized here then moves into an Expand, where it
+    // is evaluated for the rows its FILTER excludes.
+    plan.transformUpWithPruning(_.containsPattern(AGGREGATE_EXPRESSION)) { case node =>
+      lazy val known = AttributeSet(node.children.flatMap(canonicalizedOutputAttributes(_).toSeq))
+      def canonicalize(argument: Expression): Expression = {
+        if (variantTypeExistsRecursively(argument)) {
+          canonicalizeVariantsRecursively(argument, known)
+        } else {
+          argument
+        }
+      }
+      node.transformExpressionsUpWithPruning(_.containsPattern(AGGREGATE_EXPRESSION)) {
+        case ae: AggregateExpression =>
+          val function = ae.aggregateFunction
+          val canonical = function match {
+            case _: CollectUnion => function.mapChildren(canonicalize)
+            case _: CollectSet | _: Mode | _: PandasMode | _: HyperLogLogPlusPlus =>
+              function.mapChildren {
+                case constant if constant.foldable => constant
+                case argument => canonicalize(argument)
+              }
+            case _ => function
+          }
+          if (canonical eq function) {
+            ae
+          } else {
+            ae.copy(aggregateFunction = canonical.asInstanceOf[AggregateFunction])
+          }
+      }
+    }
+  }
+
   private def distinctAggregateChildren(
       aggregateExpressions: Seq[NamedExpression]): Seq[Expression] = {
     aggregateExpressions.flatMap(_.collect {
@@ -122,8 +178,9 @@ object InsertVariantCanonicalizationInAggregate extends Rule[LogicalPlan] {
       groupingKeys: Set[Expression],
       groupingAliases: Map[Expression, NamedExpression],
       distinctAliases: Map[Expression, NamedExpression]): Expression = expression match {
-    // Aggregate functions and their FILTER keep reading the original values. Only DISTINCT
-    // arguments are compared by value, so only they are replaced by their canonical form.
+    // Only DISTINCT arguments are replaced by the canonical columns projected below. The other
+    // aggregate functions and every FILTER keep reading the values as they are written: the
+    // functions that compare their inputs have canonicalized their own arguments in place.
     case ae: AggregateExpression if ae.isDistinct =>
       val arguments = ae.aggregateFunction.children.map { argument =>
         distinctAliases.get(argument.canonicalized).map(_.toAttribute).getOrElse(argument)
@@ -221,10 +278,12 @@ private[optimizer] object InsertVariantCanonicalization {
             } => attribute
         })
       case u: UnionBase =>
-        val knownPerChild = u.children.map(canonicalizedOutputAttributes)
+        val outputAndKnownPerChild = u.children.map { child =>
+          (child.output.toIndexedSeq, canonicalizedOutputAttributes(child))
+        }
         AttributeSet(u.output.zipWithIndex.collect {
-          case (attribute, index) if u.children.zip(knownPerChild).forall { case (child, known) =>
-              known.contains(child.output(index))
+          case (attribute, index) if outputAndKnownPerChild.forall { case (output, known) =>
+              known.contains(output(index))
             } => attribute
         })
       case _ =>
