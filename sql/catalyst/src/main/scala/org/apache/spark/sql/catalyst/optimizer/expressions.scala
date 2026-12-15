@@ -48,8 +48,7 @@ import org.apache.spark.util.ArrayImplicits._
  * equivalent [[Literal]] values.
  */
 object ConstantFolding extends Rule[LogicalPlan] {
-  // This tag is for avoid repeatedly evaluating expression inside conditional expression
-  // which has already failed to evaluate before.
+  // Avoid retrying failed constant folds in conditional expressions and MERGE instructions.
   private[sql] val FAILED_TO_EVALUATE = TreeNodeTag[Unit]("FAILED_TO_EVALUATE")
 
   private def hasNoSideEffect(e: Expression): Boolean = e match {
@@ -77,24 +76,42 @@ object ConstantFolding extends Rule[LogicalPlan] {
   private[sql] def evalToLiteral(expr: Expression): Literal =
     Literal.create(expr.freshCopyIfContainsStatefulExpression().eval(EmptyRow), expr.dataType)
 
-  private def tryFold(expr: Expression, isConditionalBranch: Boolean): Expression = {
+  private def tryFold(
+      expr: Expression,
+      isConditionalBranch: Boolean,
+      failed: java.util.Set[Expression]): Expression = {
     try {
       evalToLiteral(expr)
     } catch {
       case NonFatal(_) if isConditionalBranch =>
-        // When doing constant folding inside conditional expressions, we should not fail
-        // during expression evaluation, as the branch we are evaluating may not be reached at
-        // runtime, and we shouldn't fail the query, to match the original behavior.
-        expr.setTagValue(FAILED_TO_EVALUATE, ())
+        // Defer failures in expressions that may not be evaluated at runtime.
+        if (failed == null) expr.setTagValue(FAILED_TO_EVALUATE, ()) else failed.add(expr)
         expr
     }
   }
 
   private[sql] def constantFolding(
       e: Expression,
-      isConditionalBranch: Boolean = false): Expression = e match {
+      isConditionalBranch: Boolean = false): Expression = {
+    constantFolding(e, isConditionalBranch, failed = null)
+  }
+
+  /**
+   * Folds the parts of `e` that can be statically evaluated. With `failed`, it adds a part that
+   * fails in a conditional branch to it, and skips the parts in it as tagged ones, instead of
+   * tagging such a part, which may be shared with a plan, so that a rule can check whether `e`
+   * folds without leaving a mark on it.
+   */
+  private[sql] def constantFolding(
+      e: Expression,
+      isConditionalBranch: Boolean,
+      failed: java.util.Set[Expression]): Expression = e match {
     case c: ConditionalExpression if !c.foldable =>
-      c.mapChildren(constantFolding(_, isConditionalBranch = true))
+      c.mapChildren(constantFolding(_, isConditionalBranch = true, failed))
+
+    case i: MergeRows.Instruction =>
+      // MERGE evaluates one instruction list per row and stops at the first match.
+      i.mapChildren(constantFolding(_, isConditionalBranch = true, failed))
 
     // Skip redundant folding of literals. This rule is technically not necessary. Placing this
     // here avoids running the next rule for Literal values, which would create a new Literal
@@ -107,10 +124,10 @@ object ConstantFolding extends Rule[LogicalPlan] {
     case Size(c: CreateArray, _) if c.children.forall(hasNoSideEffect) =>
       Literal(c.children.length)
 
-    case e if e.containsTag(FAILED_TO_EVALUATE) => e
+    case e if e.containsTag(FAILED_TO_EVALUATE) || (failed != null && failed.contains(e)) => e
 
     // Fold expressions that are foldable.
-    case e if e.foldable => tryFold(e, isConditionalBranch)
+    case e if e.foldable => tryFold(e, isConditionalBranch, failed)
 
     // Don't replace ScalarSubquery if its plan is an aggregate that may suffer from a COUNT bug.
     case s @ ScalarSubquery(_, _, _, _, _, mayHaveCountBug, _)
@@ -123,9 +140,9 @@ object ConstantFolding extends Rule[LogicalPlan] {
       Literal(null, s.dataType)
 
     case other =>
-      val newOther = other.mapChildren(constantFolding(_, isConditionalBranch))
+      val newOther = other.mapChildren(constantFolding(_, isConditionalBranch, failed))
       if (newOther.foldable) {
-        tryFold(newOther, isConditionalBranch)
+        tryFold(newOther, isConditionalBranch, failed)
       } else {
         newOther
       }
