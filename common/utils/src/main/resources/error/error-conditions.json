@@ -6876,9 +6876,9 @@
   },
   "MAX_ARCHIVE_DEPTH_EXCEEDED" : {
     "message" : [
-      "Cannot read archive entry <entry> in archive <path>: it is nested more than <maxDepth> archives deep."
+      "Cannot read archive entry <entry> in archive <path>: it is nested deeper than the maximum archive nesting depth (<maxDepth>). To read it, set <config> to a larger value."
     ],
-    "sqlState" : "KD003"
+    "sqlState" : "54000"
   },
   "MERGE_CARDINALITY_VIOLATION" : {
     "message" : [

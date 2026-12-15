@@ -28,9 +28,9 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.commons.compress.archivers.sevenz.{SevenZArchiveEntry, SevenZOutputFile}
 import org.apache.commons.compress.archivers.tar.{TarArchiveEntry, TarArchiveOutputStream}
-import org.apache.commons.compress.archivers.zip.{ZipArchiveEntry, ZipArchiveOutputStream}
+import org.apache.commons.compress.archivers.zip.{UnixStat, ZipArchiveEntry, ZipArchiveOutputStream}
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{GlobPattern, Path}
+import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.compress.GzipCodec
 
 import org.apache.spark.{SparkRuntimeException, SparkUnsupportedOperationException, TaskContext, TaskContextImpl}
@@ -39,6 +39,7 @@ import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.catalyst.FileSourceOptions
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.util.{TaskCompletionListener, Utils}
 
 /**
  * Unit tests for the streaming [[SupportsArchiveFormat]] engine: `isArchivePath` dispatch and
@@ -235,9 +236,29 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
   private def collectFiltered(file: File, glob: String): Seq[String] =
     SupportsArchiveFormat.readArchiveEntries(
         new Path(file.toURI), new Configuration(),
-        archivePathFilter = Some(new GlobPattern(glob))) { (entry, _) =>
+        archivePathFilter = Some(FileSourceOptions.compileArchivePathFilter(glob))) { (entry, _) =>
       Iterator.single(entry.getName)
     }.toList
+
+  /** A task context to run a read in, as an executor would. */
+  private def newTaskContext(): TaskContextImpl = new TaskContextImpl(
+    stageId = 0,
+    stageAttemptNumber = 0,
+    partitionId = 0,
+    taskAttemptId = 1L,
+    attemptNumber = 0,
+    numPartitions = 0,
+    taskMemoryManager = null,
+    localProperties = new Properties,
+    metricsSystem = null,
+    cpuAmount = 1)
+
+  /** Names of the nested zip/7z spill directories now under Spark's local directory. */
+  private def nestedSpillDirs(): Set[String] = {
+    val localDir = new File(Utils.getLocalDir(spark.sparkContext.getConf))
+    Option(localDir.listFiles()).getOrElse(Array.empty)
+      .filter(_.getName.startsWith("nested-archive")).map(_.getName).toSet
+  }
 
   // ----- isArchivePath ------------------------------------------------------
 
@@ -421,17 +442,7 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
       val tar = new File(dir, "ctx.tar")
       writeTar(tar, Seq(textEntry("a.csv", "a"), textEntry("b.csv", "b")))
 
-      val ctx = new TaskContextImpl(
-        stageId = 0,
-        stageAttemptNumber = 0,
-        partitionId = 0,
-        taskAttemptId = 1L,
-        attemptNumber = 0,
-        numPartitions = 0,
-        taskMemoryManager = null,
-        localProperties = new Properties,
-        metricsSystem = null,
-        cpuAmount = 1)
+      val ctx = newTaskContext()
       TaskContext.setTaskContext(ctx)
       try {
         val it = SupportsArchiveFormat.readArchiveEntries(
@@ -696,6 +707,21 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
     assert(ex.getMessage.contains("archivePathFilter"))
   }
 
+  test("archivePathFilter: a glob may match under a prefix unless its literal part rules it out") {
+    Seq(
+      ("data/*.csv", "backups/old.zip!/", false),
+      ("data/*.csv", "data/new.zip!/", true),
+      ("top.csv", "inner.zip!/", false),
+      ("inner.zip!/sub/*", "inner.zip!/", true),
+      ("*.csv", "backups/old.zip!/", true),
+      // Only the part before the first glob character counts: `{` ends the literal prefix.
+      ("a{b,c}/*", "ad.zip!/", true)
+    ).foreach { case (glob, prefix, expected) =>
+      assert(FileSourceOptions.compileArchivePathFilter(glob).mayMatchUnder(prefix) == expected,
+        s"glob $glob under $prefix")
+    }
+  }
+
   test("archivePathFilter: an empty value disables the filter rather than matching nothing") {
     val options = new FileSourceOptions(
       Map(FileSourceOptions.ARCHIVE_PATH_FILTER -> ""))
@@ -771,7 +797,9 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
         Seq(textEntry("a.csv", "a"), textEntry("sub/b.json", "b")))
       val outer = new File(dir, "outer.tar")
       writeTar(outer, Seq(textEntry("top.csv", "top"), Entry("inner.zip", inner)))
-      // The nested archive is opened whatever the glob; the glob selects among its entries.
+      // The nested archive is opened when the glob can match a path inside it, as *.csv and
+      // inner.zip!/* can, and skipped when the glob's leading literal part rules that out, as
+      // top.csv does; the glob selects among an opened archive's entries.
       assert(collectFiltered(outer, "*.csv") == Seq("top.csv", "inner.zip!/a.csv"))
       assert(collectFiltered(outer, "inner.zip!/*") ==
         Seq("inner.zip!/a.csv", "inner.zip!/sub/b.json"))
@@ -799,11 +827,135 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
       checkError(
         exception = intercept[SparkRuntimeException](collectWithMaxDepth(2)),
         condition = "MAX_ARCHIVE_DEPTH_EXCEEDED",
-        parameters = Map("entry" -> "l2.tar!/l3.tar", "path" -> path, "maxDepth" -> "2"))
+        parameters = Map(
+          "entry" -> "l2.tar!/l3.tar", "path" -> path, "maxDepth" -> "2",
+          "config" -> s"\"${SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key}\""))
       checkError(
         exception = intercept[SparkRuntimeException](collectWithMaxDepth(1)),
         condition = "MAX_ARCHIVE_DEPTH_EXCEEDED",
-        parameters = Map("entry" -> "l2.tar", "path" -> path, "maxDepth" -> "1"))
+        parameters = Map(
+          "entry" -> "l2.tar", "path" -> path, "maxDepth" -> "1",
+          "config" -> s"\"${SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key}\""))
+    }
+  }
+
+  test("readArchiveEntries: archivePathFilter skips a nested archive it cannot match beneath") {
+    withTempDir { dir =>
+      val tar = new File(dir, "outer.tar")
+      // backups/old.zip is not a readable zip, so opening it would fail the read.
+      writeTar(tar, Seq(
+        textEntry("data/a.csv", "a"),
+        textEntry("backups/old.zip", "not a zip"),
+        textEntry("data/b.csv", "b")))
+      assert(collectFiltered(tar, "data/*.csv") == Seq("data/a.csv", "data/b.csv"))
+    }
+  }
+
+  test("readArchiveEntries: a zip symlink named like an archive is read as a plain entry") {
+    withTempDir { dir =>
+      val zip = new File(dir, "links.zip")
+      val out = new ZipArchiveOutputStream(new FileOutputStream(zip))
+      try {
+        Seq("a.csv" -> "a", "latest.zip" -> "v2.zip", "b.csv" -> "b").foreach { case (name, body) =>
+          val entry = new ZipArchiveEntry(name)
+          // A zip symlink stores its target as its data.
+          if (name == "latest.zip") {
+            entry.setUnixMode(UnixStat.LINK_FLAG | UnixStat.DEFAULT_LINK_PERM)
+          }
+          out.putArchiveEntry(entry)
+          out.write(body.getBytes(StandardCharsets.UTF_8))
+          out.closeArchiveEntry()
+        }
+      } finally out.close()
+      assert(collect(zip) == Seq("a.csv" -> "a", "latest.zip" -> "v2.zip", "b.csv" -> "b"))
+    }
+  }
+
+  test("readArchiveEntries: a nested multi-member .tar.gz inside a zip or 7z reads in full") {
+    withTempDir { dir =>
+      val body = (0 until 20000).mkString(",")
+      val tar = archiveBytes(dir, "inner.tar", writeTar,
+        Seq(textEntry("a.csv", body), textEntry("b.csv", body.reverse)))
+      // Several hundred gzip members, concatenated, as bgzip and appending writers produce. Only
+      // on JDK 17 does GZIPInputStream stop at a member's end inside a zip or 7z entry.
+      val gzipped = new ByteArrayOutputStream()
+      tar.grouped(512).foreach { chunk =>
+        val member = new GZIPOutputStream(gzipped)
+        member.write(chunk)
+        member.finish()
+      }
+      Seq(new File(dir, "outer.zip") -> writeZip _, new File(dir, "outer.7z") -> writeSevenZ _)
+        .foreach { case (outer, write) =>
+          write(outer, Seq(Entry("inner.tar.gz", gzipped.toByteArray)))
+          assert(collect(outer) ==
+            Seq("inner.tar.gz!/a.csv" -> body, "inner.tar.gz!/b.csv" -> body.reverse),
+            s"in ${outer.getName}")
+        }
+    }
+  }
+
+  test("readArchiveEntries: nested archives add no task-completion listeners") {
+    withTempDir { dir =>
+      val nested = archiveBytes(dir, "n.tar", writeTar, Seq(textEntry("a.csv", "a")))
+      val outer = new File(dir, "outer.tar")
+      writeTar(outer, (0 until 50).map(i => Entry(s"n$i.tar", nested)))
+      val plain = new File(dir, "plain.tar")
+      writeTar(plain, Seq(textEntry("a.csv", "a")))
+      // Counts the listeners that reading `file` inside a task registers.
+      def listenersFor(file: File): Int = {
+        var listeners = 0
+        val ctx = new TaskContextImpl(
+            stageId = 0,
+            stageAttemptNumber = 0,
+            partitionId = 0,
+            taskAttemptId = 1L,
+            attemptNumber = 0,
+            numPartitions = 0,
+            taskMemoryManager = null,
+            localProperties = new Properties,
+            metricsSystem = null,
+            cpuAmount = 1) {
+          override def addTaskCompletionListener(listener: TaskCompletionListener): this.type = {
+            listeners += 1
+            super.addTaskCompletionListener(listener)
+          }
+        }
+        TaskContext.setTaskContext(ctx)
+        try {
+          collect(file)
+          ctx.markTaskCompleted(None)
+        } finally {
+          TaskContext.unset()
+        }
+        listeners
+      }
+      // The 50 nested archives register no more listeners than a read of a single plain entry.
+      assert(listenersFor(outer) == listenersFor(plain))
+    }
+  }
+
+  test("readArchiveEntries: task completion releases a partly read nested zip's spill dir") {
+    withTempDir { dir =>
+      val nested = archiveBytes(dir, "n.zip", writeZip,
+        Seq(textEntry("a.csv", "a"), textEntry("b.csv", "b")))
+      val outer = new File(dir, "outer.tar")
+      writeTar(outer, Seq(Entry("n.zip", nested)))
+      val before = nestedSpillDirs()
+      val ctx = newTaskContext()
+      TaskContext.setTaskContext(ctx)
+      try {
+        val it = SupportsArchiveFormat.readArchiveEntries(
+          new Path(outer.toURI), new Configuration(), archivePathFilter = None) {
+          (entry, _) => Iterator.single(entry.getName)
+        }
+        assert(it.next() == "n.zip!/a.csv")
+        assert((nestedSpillDirs() -- before).nonEmpty)
+        // The iterator is never closed, so only the task's completion releases the nested zip.
+        ctx.markTaskCompleted(None)
+        assert((nestedSpillDirs() -- before).isEmpty)
+      } finally {
+        TaskContext.unset()
+      }
     }
   }
 }

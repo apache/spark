@@ -27,7 +27,7 @@ import org.apache.avro.generic.{GenericDatumReader, GenericRecord}
 import org.apache.avro.mapred.{AvroOutputFormat, FsInput}
 import org.apache.avro.mapreduce.AvroJob
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.hadoop.mapreduce.Job
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
@@ -36,7 +36,7 @@ import org.apache.spark.internal.LogKeys.{CODEC_LEVEL, CODEC_NAME, CONFIG, PATH}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.avro.AvroCompressionCodec._
 import org.apache.spark.sql.avro.AvroOptions.IGNORE_EXTENSION
-import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
+import org.apache.spark.sql.catalyst.{ArchivePathFilter, FileSourceOptions, InternalRow}
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.execution.datasources.{DataSourceUtils, OutputWriterFactory, SupportsArchiveFormat}
 import org.apache.spark.sql.internal.SQLConf
@@ -251,7 +251,7 @@ private[sql] object AvroUtils extends Logging {
       ignoreExtension: Boolean,
       ignoreCorruptFiles: Boolean,
       ignoreMissingFiles: Boolean,
-      archivePathFilter: Option[GlobPattern]): Schema = {
+      archivePathFilter: Option[ArchivePathFilter]): Schema = {
     archives.iterator
       .flatMap { f =>
         firstArchiveEntrySchema(
@@ -276,7 +276,7 @@ private[sql] object AvroUtils extends Logging {
       conf: Configuration,
       ignoreCorruptFiles: Boolean,
       ignoreMissingFiles: Boolean,
-      archivePathFilter: Option[GlobPattern]): Option[Schema] = {
+      archivePathFilter: Option[ArchivePathFilter]): Option[Schema] = {
     try {
       // The iterator is closed below to release the archive without draining the other entries.
       val entries = SupportsArchiveFormat.readArchiveEntries(

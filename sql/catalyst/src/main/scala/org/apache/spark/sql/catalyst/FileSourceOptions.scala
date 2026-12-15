@@ -88,8 +88,10 @@ class FileSourceOptions(
   /**
    * Glob selecting which inner archive entries to read, matched against each entry's full path
    * within the archive (e.g. `subdir/*`, `*/*.csv`). An entry of a nested archive is matched by its
-   * full `nested.tar!/entry` path; the nested archive itself is opened whatever the glob. An empty
-   * value disables the filter, matching how an empty [[ignoredPathSegmentRegex]] is treated.
+   * full `nested.tar!/entry` path. A nested archive is opened unless the glob's leading literal
+   * part rules out every path beneath it: a glob that starts with `data/` skips `backups/old.zip`,
+   * while `*.csv` still opens it. An empty value disables the filter, matching how an empty
+   * [[ignoredPathSegmentRegex]] is treated.
    * Validated here so an invalid glob fails on the driver.
    */
   val archivePathFilter: Option[String] = {
@@ -107,7 +109,7 @@ class FileSourceOptions(
    * readers, whose signatures are fixed -- carry [[archivePathFilter]] instead and compile it
    * themselves.
    */
-  @transient lazy val archivePathFilterPattern: Option[GlobPattern] =
+  @transient lazy val archivePathFilterPattern: Option[ArchivePathFilter] =
     archivePathFilter.map(FileSourceOptions.compileArchivePathFilter)
 
   // The raw option value, captured eagerly because `parameters` is transient and so unavailable
@@ -168,13 +170,37 @@ object FileSourceOptions {
   }
 
   /** Compiles `archivePathFilter` into a glob matcher, reporting an invalid glob clearly. */
-  def compileArchivePathFilter(glob: String): GlobPattern = {
+  def compileArchivePathFilter(glob: String): ArchivePathFilter = {
     try {
-      new GlobPattern(glob)
+      new ArchivePathFilter(glob)
     } catch {
       case NonFatal(e) =>
         throw new IllegalArgumentException(
           s"The '$ARCHIVE_PATH_FILTER' value '$glob' is not a valid glob.", e)
     }
   }
+}
+
+/**
+ * A compiled `archivePathFilter` glob, with the leading literal part that every path it matches
+ * starts with.
+ *
+ * @param glob the `archivePathFilter` value, a Hadoop glob matched against an entry's full path
+ */
+class ArchivePathFilter(glob: String) {
+  private val pattern = new GlobPattern(glob)
+
+  // Characters that match only themselves wherever they appear in a glob.
+  private val literalPrefix =
+    glob.takeWhile(c => c.isLetterOrDigit || "/._-:!".indexOf(c.toInt) >= 0)
+
+  /** Whether `path`, an entry's full path within its archive, matches the glob. */
+  def matches(path: String): Boolean = pattern.matches(path)
+
+  /**
+   * Whether the glob can match a path that starts with `prefix`, such as the `outer.tar!/` prefix
+   * of a nested archive's entries: false when the glob's leading literal part rules them all out.
+   */
+  def mayMatchUnder(prefix: String): Boolean =
+    prefix.startsWith(literalPrefix) || literalPrefix.startsWith(prefix)
 }

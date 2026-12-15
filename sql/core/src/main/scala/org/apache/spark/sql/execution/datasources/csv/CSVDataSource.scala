@@ -25,7 +25,7 @@ import scala.util.control.NonFatal
 
 import com.univocity.parsers.csv.CsvParser
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.hadoop.hdfs.BlockMissingException
 import org.apache.hadoop.mapreduce.Job
 import org.apache.hadoop.mapreduce.lib.input.FileInputFormat
@@ -38,7 +38,7 @@ import org.apache.spark.internal.LogKeys.PATH
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.rdd.{BinaryFileRDD, RDD}
 import org.apache.spark.sql.{Dataset, Encoders, SparkSession}
-import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
+import org.apache.spark.sql.catalyst.{ArchivePathFilter, FileSourceOptions, InternalRow}
 import org.apache.spark.sql.catalyst.csv.{CSVHeaderChecker, CSVInferSchema, CSVOptions, UnivocityParser}
 import org.apache.spark.sql.catalyst.util.CompressionCodecs
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
@@ -125,7 +125,7 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
       getHeaderChecker: (Boolean, String) => CSVHeaderChecker,
       requiredSchema: StructType,
       ignoredPathSegmentRegex: Pattern,
-      archivePathFilter: Option[GlobPattern]): Iterator[InternalRow]
+      archivePathFilter: Option[ArchivePathFilter]): Iterator[InternalRow]
 
   /**
    * Shared driver used by the [[readArchive]] implementations: streams each non-skipped entry's
@@ -139,7 +139,7 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
       getParser: () => UnivocityParser,
       getHeaderChecker: (Boolean, String) => CSVHeaderChecker,
       ignoredPathSegmentRegex: Pattern,
-      archivePathFilter: Option[GlobPattern])(
+      archivePathFilter: Option[ArchivePathFilter])(
       parseEntry: (UnivocityParser, CSVHeaderChecker, InputStream) => Iterator[InternalRow])
     : Iterator[InternalRow] = {
     SupportsArchiveFormat.readArchiveEntries(
@@ -358,7 +358,7 @@ object TextInputCSVDataSource extends CSVDataSource {
       getHeaderChecker: (Boolean, String) => CSVHeaderChecker,
       requiredSchema: StructType,
       ignoredPathSegmentRegex: Pattern,
-      archivePathFilter: Option[GlobPattern]): Iterator[InternalRow] =
+      archivePathFilter: Option[ArchivePathFilter]): Iterator[InternalRow] =
     streamArchiveEntries(
         conf, file, getParser, getHeaderChecker, ignoredPathSegmentRegex, archivePathFilter) {
       (parser, headerChecker, in) =>
@@ -486,7 +486,7 @@ object MultiLineCSVDataSource extends CSVDataSource {
       getHeaderChecker: (Boolean, String) => CSVHeaderChecker,
       requiredSchema: StructType,
       ignoredPathSegmentRegex: Pattern,
-      archivePathFilter: Option[GlobPattern]): Iterator[InternalRow] =
+      archivePathFilter: Option[ArchivePathFilter]): Iterator[InternalRow] =
     streamArchiveEntries(
         conf, file, getParser, getHeaderChecker, ignoredPathSegmentRegex, archivePathFilter) {
       (parser, headerChecker, in) =>

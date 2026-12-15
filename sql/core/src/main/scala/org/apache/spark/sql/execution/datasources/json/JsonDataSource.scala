@@ -23,7 +23,7 @@ import scala.util.control.NonFatal
 
 import com.fasterxml.jackson.core.{JsonFactory, JsonParser}
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.hadoop.io.Text
 import org.apache.hadoop.mapreduce.Job
 import org.apache.hadoop.mapreduce.lib.input.FileInputFormat
@@ -35,7 +35,7 @@ import org.apache.spark.internal.LogKeys.PATH
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.rdd.{BinaryFileRDD, RDD}
 import org.apache.spark.sql.{Dataset, Encoders, SparkSession}
-import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
+import org.apache.spark.sql.catalyst.{ArchivePathFilter, FileSourceOptions, InternalRow}
 import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JacksonParser, JsonInferSchema, JSONOptions}
 import org.apache.spark.sql.catalyst.util.{CompressionCodecs, FailureSafeParser}
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
@@ -91,7 +91,7 @@ abstract class JsonDataSource extends Serializable with Logging with SupportsArc
       file: PartitionedFile,
       parser: () => JacksonParser,
       schema: StructType,
-      archivePathFilter: Option[GlobPattern]): Iterator[InternalRow] =
+      archivePathFilter: Option[ArchivePathFilter]): Iterator[InternalRow] =
     SupportsArchiveFormat.readArchiveEntries(
         file.toPath, conf, archivePathFilter = archivePathFilter) { (_, in) =>
       readStream(in, parser(), schema)

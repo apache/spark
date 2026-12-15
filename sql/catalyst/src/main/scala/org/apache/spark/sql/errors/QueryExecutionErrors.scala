@@ -1077,8 +1077,11 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
   def maxArchiveDepthExceeded(entry: String, path: String, maxDepth: Int): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "MAX_ARCHIVE_DEPTH_EXCEEDED",
-      messageParameters =
-        Map("entry" -> entry, "path" -> path, "maxDepth" -> maxDepth.toString))
+      messageParameters = Map(
+        "entry" -> entry,
+        "path" -> path,
+        "maxDepth" -> maxDepth.toString,
+        "config" -> toSQLConf(SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key)))
   }
 
   def cannotCreateColumnarReaderError(): Throwable = {

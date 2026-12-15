@@ -58,6 +58,35 @@ trait TarArchiveTestUtils {
     } finally out.close()
   }
 
+  /**
+   * Writes a plain `.tar` of `entries` in order, writing each entry named in `links` as a link
+   * entry of the given type (`TarConstants.LF_SYMLINK` or `TarConstants.LF_LINK`), which points at
+   * another file and holds no data of its own.
+   */
+  protected def writeTarWithLinks(
+      dest: File,
+      entries: Seq[(String, Array[Byte])],
+      links: Map[String, Byte]): Unit = {
+    val out = new TarArchiveOutputStream(new FileOutputStream(dest))
+    try {
+      entries.foreach { case (entryName, bytes) =>
+        links.get(entryName) match {
+          case Some(linkFlag) =>
+            val link = new TarArchiveEntry(entryName, linkFlag)
+            link.setLinkName("v2.tar.gz")
+            out.putArchiveEntry(link)
+          case None =>
+            val entry = new TarArchiveEntry(entryName)
+            entry.setSize(bytes.length.toLong)
+            out.putArchiveEntry(entry)
+            out.write(bytes)
+        }
+        out.closeArchiveEntry()
+      }
+      out.finish()
+    } finally out.close()
+  }
+
   /** Writes bytes that are not a valid gzip-compressed tar archive to `dest`. */
   protected def writeCorruptArchive(dest: File): Unit =
     Files.write(dest.toPath, "this is not a valid gzip-compressed tar archive"

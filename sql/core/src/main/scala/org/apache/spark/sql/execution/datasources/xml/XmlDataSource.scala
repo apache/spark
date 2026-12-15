@@ -23,7 +23,7 @@ import java.nio.charset.{Charset, StandardCharsets}
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.hadoop.hdfs.BlockMissingException
 import org.apache.hadoop.mapreduce.Job
 import org.apache.hadoop.mapreduce.lib.input.FileInputFormat
@@ -34,7 +34,7 @@ import org.apache.spark.input.{PortableDataStream, StreamInputFormat}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{BinaryFileRDD, RDD}
 import org.apache.spark.sql.{Dataset, Encoders, SparkSession}
-import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
+import org.apache.spark.sql.catalyst.{ArchivePathFilter, FileSourceOptions, InternalRow}
 import org.apache.spark.sql.catalyst.util.{CompressionCodecs, FailureSafeParser}
 import org.apache.spark.sql.catalyst.xml.{StaxXmlParser, StaxXMLRecordReader, XmlInferSchema, XmlOptions}
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
@@ -88,7 +88,7 @@ abstract class XmlDataSource extends Serializable with Logging with SupportsArch
       file: PartitionedFile,
       parser: () => StaxXmlParser,
       schema: StructType,
-      archivePathFilter: Option[GlobPattern]): Iterator[InternalRow] =
+      archivePathFilter: Option[ArchivePathFilter]): Iterator[InternalRow] =
     SupportsArchiveFormat.readArchiveEntries(
         file.toPath, conf, archivePathFilter = archivePathFilter) { (_, in) =>
       readStream(in, parser(), schema)

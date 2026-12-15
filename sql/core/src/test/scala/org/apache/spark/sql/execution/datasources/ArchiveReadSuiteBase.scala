@@ -271,6 +271,13 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     writeArchive(dest, Seq(s"nested.$ext" -> archiveBytes(entries, ext)))
   }
 
+  /** Names of the nested zip/7z spill directories now under Spark's local directory. */
+  private def nestedSpillDirs(): Set[String] = {
+    val localDir = new File(Utils.getLocalDir(spark.sparkContext.getConf))
+    Option(localDir.listFiles()).getOrElse(Array.empty)
+      .filter(_.getName.startsWith("nested-archive")).map(_.getName).toSet
+  }
+
   /** Runs `body` and returns the depth limit error it must fail with, thrown or as a cause. */
   private def interceptDepthLimit(body: => Any): SparkRuntimeException = {
     val e = intercept[Exception](body)
@@ -552,11 +559,48 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
       writeArchive(archive, Seq(
         s"top.$fileExtension" -> encodeFile(sampleDf((1, "top"))),
         s"nested.$ext" -> innerBytes))
-      // The nested archive is opened whatever the glob, which then selects among its entries.
+      // The nested archive is opened because the glob can match a path inside it, and the glob
+      // then selects among its entries.
       checkAnswer(
         read(archive.getCanonicalPath, Map("archivePathFilter" -> s"nested.$ext!/keep.*"))
           .select("id", "name"),
         Seq(Row(2, "keep")))
+    }
+  }
+
+  Seq(true, false).foreach { ignoreCorrupt =>
+    test("archivePathFilter skips a nested archive the glob cannot match beneath " +
+        s"(ignoreCorruptFiles=$ignoreCorrupt)") {
+      // Opening backups/old, which is not a readable archive, would fail the read or, with
+      // ignoreCorruptFiles, skip the rest of the top archive along with data/b.
+      withArchiveFile() { archive =>
+        writeArchive(archive, Seq(
+          s"data/a.$fileExtension" -> encodeFile(sampleDf((1, "a"))),
+          s"backups/old.$corruptArchiveExtension" -> corruptArchiveBytes(),
+          s"data/b.$fileExtension" -> encodeFile(sampleDf((2, "b")))))
+        withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> ignoreCorrupt.toString) {
+          checkAnswer(
+            read(archive.getCanonicalPath, Map("archivePathFilter" -> s"data/*.$fileExtension"))
+              .select("id", "name"),
+            Seq(Row(1, "a"), Row(2, "b")))
+        }
+      }
+    }
+  }
+
+  test("archivePathFilter skips a too deeply nested archive the glob cannot match beneath") {
+    val ext = archiveExtensions.head
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq(
+        s"data/a.$fileExtension" -> encodeFile(sampleDf((1, "a"))),
+        s"backups/old.$ext" ->
+          archiveBytes(Seq(entryName(0) -> encodeFile(sampleDf((2, "b")))), ext)))
+      withSQLConf(SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key -> "1") {
+        checkAnswer(
+          read(archive.getCanonicalPath, Map("archivePathFilter" -> s"data/*.$fileExtension"))
+            .select("id", "name"),
+          Seq(Row(1, "a")))
+      }
     }
   }
 
@@ -584,12 +628,15 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
         exception = interceptDepthLimit(readAtMaxDepth(2)),
         condition = "MAX_ARCHIVE_DEPTH_EXCEEDED",
         parameters = Map(
-          "entry" -> s"level2.$ext!/level3.$ext", "path" -> path, "maxDepth" -> "2"))
+          "entry" -> s"level2.$ext!/level3.$ext", "path" -> path, "maxDepth" -> "2",
+          "config" -> s"\"${SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key}\""))
       // 1 admits only the top archive, so even the first nested archive is too deep.
       checkError(
         exception = interceptDepthLimit(readAtMaxDepth(1)),
         condition = "MAX_ARCHIVE_DEPTH_EXCEEDED",
-        parameters = Map("entry" -> s"level2.$ext", "path" -> path, "maxDepth" -> "1"))
+        parameters = Map(
+          "entry" -> s"level2.$ext", "path" -> path, "maxDepth" -> "1",
+          "config" -> s"\"${SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key}\""))
     }
   }
 
@@ -598,16 +645,11 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     // iterator early has to close that one too. A driver-side reader (Avro header inference) takes
     // one entry and closes, with no task completion to fall back on.
     val ext = archiveExtensions.head
-    val nestedDirs = () => {
-      val localDir = new File(Utils.getLocalDir(spark.sparkContext.getConf))
-      Option(localDir.listFiles()).getOrElse(Array.empty)
-        .filter(_.getName.startsWith("nested-archive")).map(_.getName).toSet
-    }
     withArchiveFile() { archive =>
       writeNestedArchive(archive, Seq(
         entryName(0) -> encodeFile(sampleDf((1, "Alice"))),
         entryName(1) -> encodeFile(sampleDf((2, "Bob")))))
-      val before = nestedDirs()
+      val before = nestedSpillDirs()
       val entries = SupportsArchiveFormat.readArchiveEntries(
         new Path(archive.toURI), spark.sessionState.newHadoopConf(),
         archivePathFilter = None) { (entry, _) =>
@@ -616,7 +658,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
       assert(entries.hasNext)
       entries.next()
       entries.asInstanceOf[java.io.Closeable].close()
-      assert((nestedDirs() -- before).isEmpty,
+      assert((nestedSpillDirs() -- before).isEmpty,
         s"closing early leaked the nested archive's spill dir (ext=$ext)")
     }
   }
@@ -638,27 +680,36 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
           parameters = Map(
             "entry" -> s"level2.$ext",
             "path" -> new Path(archive.toURI).toString,
-            "maxDepth" -> "1"))
+            "maxDepth" -> "1",
+            "config" -> s"\"${SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key}\""))
       }
     }
   }
 
   if (supportsSchemaInference) {
-    test("the depth limit still fails schema inference under ignoreCorruptFiles") {
-      val ext = archiveExtensions.head
-      val level2 = archiveBytes(Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice")))), ext)
-      withArchiveFile() { archive =>
-        writeArchive(archive, Seq(s"level2.$ext" -> level2))
-        withSQLConf(
-            SQLConf.IGNORE_CORRUPT_FILES.key -> "true",
-            SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key -> "1") {
-          checkError(
-            exception = interceptDepthLimit(inferredSchema(Seq(archive.getCanonicalPath))),
-            condition = "MAX_ARCHIVE_DEPTH_EXCEEDED",
-            parameters = Map(
-              "entry" -> s"level2.$ext",
-              "path" -> new Path(archive.toURI).toString,
-              "maxDepth" -> "1"))
+    // Covers the format's default inference mode and, when `multiLineInferenceOptions` is set, the
+    // other one, which reads archives through its own corrupt-file handling.
+    val inferenceModes = Seq("" -> Map.empty[String, String]) ++
+      multiLineInferenceOptions.map(opts => s" (${opts.mkString(", ")})" -> opts)
+    inferenceModes.foreach { case (modeSuffix, modeOptions) =>
+      test(s"the depth limit still fails schema inference under ignoreCorruptFiles$modeSuffix") {
+        val ext = archiveExtensions.head
+        val level2 = archiveBytes(Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice")))), ext)
+        withArchiveFile() { archive =>
+          writeArchive(archive, Seq(s"level2.$ext" -> level2))
+          withSQLConf(
+              SQLConf.IGNORE_CORRUPT_FILES.key -> "true",
+              SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key -> "1") {
+            checkError(
+              exception = interceptDepthLimit(
+                inferredSchema(Seq(archive.getCanonicalPath), modeOptions)),
+              condition = "MAX_ARCHIVE_DEPTH_EXCEEDED",
+              parameters = Map(
+                "entry" -> s"level2.$ext",
+                "path" -> new Path(archive.toURI).toString,
+                "maxDepth" -> "1",
+                "config" -> s"\"${SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key}\""))
+          }
         }
       }
     }
@@ -670,6 +721,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
       // fails; the whole top archive is skipped or errors, matching the top-level contract.
       withArchiveFile() { archive =>
         writeArchive(archive, Seq(s"nested.$corruptArchiveExtension" -> corruptArchiveBytes()))
+        val before = nestedSpillDirs()
         withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> ignoreCorrupt.toString) {
           if (ignoreCorrupt) {
             checkAnswer(read(archive.getCanonicalPath), Seq.empty[Row])
@@ -677,6 +729,9 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
             intercept[SparkException](read(archive.getCanonicalPath).collect())
           }
         }
+        // A nested zip or 7z that fails to open must not leave its spilled copy behind.
+        assert((nestedSpillDirs() -- before).isEmpty,
+          "a corrupt nested archive left its spill dir behind")
       }
     }
   }

@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import java.io.{Closeable, File, FileOutputStream, InputStream}
+import java.io.{Closeable, File, FileOutputStream, InputStream, PushbackInputStream}
 import java.nio.ByteBuffer
 import java.nio.channels.{NonWritableChannelException, SeekableByteChannel}
 import java.util.Locale
@@ -30,11 +30,11 @@ import scala.util.control.NonFatal
 import org.apache.commons.compress.archivers.ArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.tar.{TarArchiveEntry, TarArchiveInputStream}
-import org.apache.commons.compress.archivers.zip.ZipFile
+import org.apache.commons.compress.archivers.zip.{ZipArchiveEntry, ZipFile}
 import org.apache.commons.io.ByteOrderMark
 import org.apache.commons.io.input.{BOMInputStream, CloseShieldInputStream}
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, FSDataInputStream, GlobPattern, Path}
+import org.apache.hadoop.fs.{FileStatus, FSDataInputStream, Path}
 import org.apache.hadoop.io.Text
 import org.apache.hadoop.util.LineReader
 
@@ -42,7 +42,7 @@ import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.io.HadoopCodecStreams
 import org.apache.spark.paths.SparkPath
-import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.{ArchivePathFilter, InternalRow}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.{HadoopFSUtils, Utils}
@@ -117,7 +117,7 @@ trait SupportsArchiveFormat extends Logging {
       file: PartitionedFile,
       conf: Configuration,
       tempPrefix: String,
-      archivePathFilter: Option[GlobPattern])(
+      archivePathFilter: Option[ArchivePathFilter])(
       readEntry: PartitionedFile => Iterator[InternalRow]): Iterator[InternalRow] = {
     val tempDir = Utils.createTempDir(Utils.getLocalDir(SparkEnv.get.conf), tempPrefix)
     // Register cleanup before constructing `entries`, which can throw before returning an iterator
@@ -303,7 +303,8 @@ object SupportsArchiveFormat {
    * Opens an archive nested inside an already-open entry, reading from that entry's stream.
    *
    * @param name the entry's name, which selects the container by extension
-   * @param in   the entry's byte stream, positioned at the entry start
+   * @param in   the entry's byte stream, positioned at the entry start; closing the result closes
+   *             it, so pass a close-shielded stream
    * @param conf Hadoop configuration used to open a spilled container
    * @return the nested archive's entries; closing it releases the container and any spilled file
    */
@@ -314,9 +315,11 @@ object SupportsArchiveFormat {
     val n = name.toLowerCase(Locale.ROOT)
     if (n.endsWith(".tar") || n.endsWith(".tar.gz") || n.endsWith(".tgz")) {
       // No codec layer decompresses `in` here, unlike the path-based tar open, so unwrap gzip
-      // directly. `in` belongs to the enclosing container and is not this method's to close.
+      // directly. Closing the returned entries closes `in`, so the caller passes a close-shielded
+      // stream that leaves the enclosing container open.
       val gzipped = n.endsWith(".tar.gz") || n.endsWith(".tgz")
-      val tar = new TarArchiveInputStream(if (gzipped) new GZIPInputStream(in) else in)
+      val tar = new TarArchiveInputStream(
+        if (gzipped) new GZIPInputStream(new ReadAheadAvailableInputStream(in)) else in)
       val entries = Iterator.continually(tar.getNextEntry).takeWhile(_ != null)
         .map((_, tar: InputStream))
       closeable(entries, () => tar.close())
@@ -424,34 +427,66 @@ object SupportsArchiveFormat {
   }
 
   /**
+   * Whether a kept entry is opened as a nested archive rather than passed to `parseEntry`: its name
+   * ends in a supported archive extension and it holds data, unlike a tar or zip link entry.
+   *
+   * @param entry                       the archive entry to test
+   * @param keepNestedArchivesAsEntries the legacy setting that opens no entry as an archive
+   */
+  private def opensAsNestedArchive(
+      entry: ArchiveEntry,
+      keepNestedArchivesAsEntries: Boolean): Boolean = {
+    val holdsData = entry match {
+      case tar: TarArchiveEntry => !tar.isSymbolicLink && !tar.isLink
+      case zip: ZipArchiveEntry => !zip.isUnixSymlink
+      case _ => true
+    }
+    !keepNestedArchivesAsEntries && holdsData && isArchiveFileName(entry.getName)
+  }
+
+  /**
    * Whether an entry is a directory or a name Spark's file listing would filter out, so archive
-   * reads match a loose-file scan.
+   * reads match a loose-file scan, or an entry `archivePathFilter` excludes.
    *
    * @param entry                   the archive entry to test
+   * @param opensAsArchive          whether the entry is opened as a nested archive if kept (see
+   *                                [[opensAsNestedArchive]])
    * @param namePrefix              prefix of the entry's full path, "" unless its archive is nested
    * @param ignoredPathSegmentRegex per-segment filter matched against each `/`-separated component
    * @param archivePathFilter       optional glob matched against the entry's full path
-   * @return true if the entry is a directory, any path component is filtered out, or the entry's
-   *         path does not match `archivePathFilter`
+   * @return true if the entry is a directory, any path component is filtered out, or
+   *         `archivePathFilter` excludes it: an entry opened as a nested archive is excluded only
+   *         when the glob's leading literal part rules out every path beneath it, and any other
+   *         entry when its full path does not match the glob
    */
   private def shouldSkipEntry(
       entry: ArchiveEntry,
+      opensAsArchive: Boolean,
       namePrefix: String,
       ignoredPathSegmentRegex: Pattern,
-      archivePathFilter: Option[GlobPattern]): Boolean = {
+      archivePathFilter: Option[ArchivePathFilter]): Boolean = {
     if (entry.isDirectory) return true
     val name = entry.getName
     // A nested archive is a container, like a directory: the glob selects the entries inside it.
-    if (!isArchiveFileName(name) && archivePathFilter.exists(!_.matches(namePrefix + name))) {
-      return true
+    val excluded = archivePathFilter.exists { filter =>
+      if (opensAsArchive) !filter.mayMatchUnder(namePrefix + name + "!/")
+      else !filter.matches(namePrefix + name)
     }
+    if (excluded) return true
     name.split("/").exists(c =>
       c.nonEmpty && HadoopFSUtils.shouldFilterOutPathName(c, ignoredPathSegmentRegex))
   }
 
   /**
    * Streams the archive at `path` entry by entry, applying `parseEntry` to each non-skipped
-   * `(entry, stream)` and concatenating the results.
+   * `(entry, stream)` and concatenating the results. A kept entry that is itself an archive (its
+   * name ends in a supported archive extension and it holds data rather than being a link) is
+   * opened instead, and its entries are streamed through the same skip rules and `parseEntry`
+   * under the composed `outer!/inner` name; meeting a nested archive at
+   * `spark.sql.files.archive.reader.maxNestingDepth` levels, read from `conf`, throws
+   * `MAX_ARCHIVE_DEPTH_EXCEEDED`. When
+   * `spark.sql.legacy.files.archive.reader.keepNestedArchivesAsEntries` is true in `conf`, such an
+   * entry is passed to `parseEntry` like any other.
    *
    * @param path                    the archive path
    * @param conf                    Hadoop configuration used to open the archive
@@ -461,21 +496,30 @@ object SupportsArchiveFormat {
    * @param archivePathFilter       optional glob matched against the entry's full path, which for
    *                                an entry of a nested archive is its `outer!/inner` name
    * @param parseEntry              turns one entry's `(entry, stream)` into an iterator of results
-   * @return the concatenated results across kept entries, lazily one entry at a time
+   * @return the concatenated results of `parseEntry` across kept entries, including the entries
+   *         of nested archives, lazily one entry at a time
    */
   def readArchiveEntries[T](
       path: Path,
       conf: Configuration,
       ignoredPathSegmentRegex: Pattern = HadoopFSUtils.defaultIgnoredPathSegmentRegexPattern,
-      archivePathFilter: Option[GlobPattern])(
+      archivePathFilter: Option[ArchivePathFilter])(
       parseEntry: (ArchiveEntry, InputStream) => Iterator[T]): Iterator[T] = {
     // Read from `conf`, which carries the session's SQL confs, rather than `SQLConf.get`: schema
     // inference also opens archives on threads and in jobs the session conf does not reach.
     val maxDepth = conf.getInt(SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key,
       SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.defaultValue.get)
+    val keepNestedArchivesAsEntries = conf.getBoolean(
+      SQLConf.LEGACY_ARCHIVE_READER_KEEP_NESTED_ARCHIVES_AS_ENTRIES.key,
+      SQLConf.LEGACY_ARCHIVE_READER_KEEP_NESTED_ARCHIVES_AS_ENTRIES.defaultValue.get)
+    val archive = openArchiveStream(path, conf)
+    // One listener for the whole read: TaskContext keeps a listener until the task ends, so one
+    // per nested archive would keep every closed nested container referenced until then.
+    val openLevels = new OpenArchiveLevels
+    Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit](_ => openLevels.closeAll()))
     streamEntries(
-      openArchiveStream(path, conf), path, conf, "", 1, maxDepth,
-      ignoredPathSegmentRegex, archivePathFilter)(parseEntry)
+      archive, path, conf, "", 1, maxDepth, keepNestedArchivesAsEntries,
+      ignoredPathSegmentRegex, archivePathFilter, openLevels)(parseEntry)
   }
 
   /**
@@ -487,8 +531,12 @@ object SupportsArchiveFormat {
    *                   archive and `outer!/inner!/` one level deeper), composing the full
    *                   `outer!/inner!/leaf` name each entry reports
    * @param depth      1 for the top-level archive, incremented on each recursion
-   * @param maxDepth   recursion ceiling; exceeding it fails the read (zip-bomb / cycle guard)
+   * @param maxDepth   recursion ceiling; meeting a nested archive at it fails the read. It bounds
+   *                   nesting depth, not how much an archive expands to.
+   * @param keepNestedArchivesAsEntries the legacy setting that opens no entry as an archive
+   * @param openLevels the read's open levels, which this level joins until it is closed
    */
+  // scalastyle:off argcount
   private def streamEntries[T](
       archive: ArchiveEntries,
       path: Path,
@@ -496,19 +544,22 @@ object SupportsArchiveFormat {
       namePrefix: String,
       depth: Int,
       maxDepth: Int,
+      keepNestedArchivesAsEntries: Boolean,
       ignoredPathSegmentRegex: Pattern,
-      archivePathFilter: Option[GlobPattern])(
+      archivePathFilter: Option[ArchivePathFilter],
+      openLevels: OpenArchiveLevels)(
       parseEntry: (ArchiveEntry, InputStream) => Iterator[T]): Iterator[T] = {
-    var closed = false
-
-    def cleanup(): Unit = {
-      if (!closed) {
+    val level = new Closeable {
+      private var closed = false
+      override def close(): Unit = if (!closed) {
         closed = true
+        openLevels.remove(this)
         try archive.close() catch { case NonFatal(_) => }
       }
     }
+    openLevels.add(level)
 
-    Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit](_ => cleanup()))
+    def cleanup(): Unit = level.close()
 
     val entries = new Iterator[T] with Closeable {
       private var currentIter: Iterator[T] = Iterator.empty
@@ -523,11 +574,14 @@ object SupportsArchiveFormat {
             case _ =>
           }
           var next: (ArchiveEntry, InputStream) = null
+          var nextOpensAsArchive = false
           while (next == null && archive.hasNext) {
             val entry = archive.next()
-            if (!shouldSkipEntry(
-                entry._1, namePrefix, ignoredPathSegmentRegex, archivePathFilter)) {
+            val opensAsArchive = opensAsNestedArchive(entry._1, keepNestedArchivesAsEntries)
+            if (!shouldSkipEntry(entry._1, opensAsArchive, namePrefix, ignoredPathSegmentRegex,
+                archivePathFilter)) {
               next = entry
+              nextOpensAsArchive = opensAsArchive
             }
           }
           if (next == null) {
@@ -541,7 +595,7 @@ object SupportsArchiveFormat {
             // Tar and 7z skip any unread remainder of the entry when the cursor advances; zip
             // closes the entry's stream when the next entry is opened.
             val stream = CloseShieldInputStream.wrap(next._2)
-            currentIter = if (isArchiveFileName(next._1.getName)) {
+            currentIter = if (nextOpensAsArchive) {
               if (depth >= maxDepth) {
                 throw QueryExecutionErrors.maxArchiveDepthExceeded(
                   entry.getName, path.toString, maxDepth)
@@ -549,7 +603,8 @@ object SupportsArchiveFormat {
               streamEntries(
                 openNestedArchiveStream(next._1.getName, stream, conf),
                 path, conf, s"${entry.getName}!/", depth + 1, maxDepth,
-                ignoredPathSegmentRegex, archivePathFilter)(parseEntry)
+                keepNestedArchivesAsEntries, ignoredPathSegmentRegex, archivePathFilter,
+                openLevels)(parseEntry)
             } else {
               parseEntry(entry, stream)
             }
@@ -592,6 +647,7 @@ object SupportsArchiveFormat {
     }
     entries
   }
+  // scalastyle:on argcount
 
   /**
    * Copies one archive entry's bytes to a fresh temp file under localDir.
@@ -627,7 +683,7 @@ object SupportsArchiveFormat {
       conf: Configuration,
       localDir: File,
       entryFilter: String => Boolean,
-      archivePathFilter: Option[GlobPattern]): Iterator[(String, File)] =
+      archivePathFilter: Option[ArchivePathFilter]): Iterator[(String, File)] =
     readArchiveEntries(path, conf, archivePathFilter = archivePathFilter) { (entry, in) =>
       val name = entry.getName
       if (entryFilter(name)) {
@@ -654,6 +710,27 @@ private class PrefixedArchiveEntry(entry: ArchiveEntry, prefix: String) extends 
   }
   override def isDirectory: Boolean = entry.isDirectory
   override def getLastModifiedDate: java.util.Date = entry.getLastModifiedDate
+}
+
+/**
+ * The archive levels one read holds open, at most one per nesting level: the top-level archive and
+ * the nested archives being read inside it. A level leaves when it is closed, so the read's single
+ * task-completion listener closes only the levels still open, innermost first.
+ */
+private class OpenArchiveLevels {
+  // Innermost first: a nested level opens after the level holding it and closes before it.
+  private val levels = new java.util.ArrayDeque[Closeable]()
+
+  def add(level: Closeable): Unit = levels.push(level)
+
+  def remove(level: Closeable): Unit = levels.removeFirstOccurrence(level)
+
+  def closeAll(): Unit = {
+    while (!levels.isEmpty) {
+      val level = levels.pop()
+      try level.close() catch { case NonFatal(_) => }
+    }
+  }
 }
 
 /**
@@ -691,6 +768,27 @@ private class HadoopSeekableByteChannel(in: FSDataInputStream, length: Long)
 
   override def write(src: ByteBuffer): Int = throw new NonWritableChannelException
   override def truncate(size: Long): SeekableByteChannel = throw new NonWritableChannelException
+}
+
+/**
+ * Reports a byte as available whenever one can still be read, reading ahead by one byte. On
+ * JDK 17, [[GZIPInputStream]] stops at the end of a gzip member when `available()` is 0, as it is
+ * for a zip or 7z entry stream, so a multi-member gzip would decode only partway (JDK-7036144).
+ *
+ * @param in the stream to read
+ */
+private class ReadAheadAvailableInputStream(in: InputStream) extends PushbackInputStream(in, 1) {
+  override def available(): Int = super.available() match {
+    case 0 =>
+      val b = read()
+      if (b < 0) {
+        0
+      } else {
+        unread(b)
+        1
+      }
+    case n => n
+  }
 }
 
 /**

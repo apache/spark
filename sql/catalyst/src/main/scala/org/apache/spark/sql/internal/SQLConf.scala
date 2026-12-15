@@ -3850,7 +3850,12 @@ object SQLConf {
 
   val ARCHIVE_FORMAT_READER_ENABLED = buildConf("spark.sql.files.archive.reader.enabled")
     .doc("When true, supported file-based data sources can read archive files, reading each " +
-      "archive's entries as if they were separate files, during both scan and schema inference.")
+      "archive's entries as if they were separate files, during both scan and schema inference. " +
+      "An entry that is itself an archive is read the same way, up to " +
+      "spark.sql.files.archive.reader.maxNestingDepth levels. A nested .zip or .7z archive is " +
+      "copied to a temporary file in Spark's local directory while it is read, so it needs that " +
+      "much local disk, and each nested .zip or .7z in a chain holds its own copy at the same " +
+      "time.")
     .version("4.3.0")
     .withBindingPolicy(ConfigBindingPolicy.SESSION)
     .booleanConf
@@ -3860,12 +3865,26 @@ object SQLConf {
     buildConf("spark.sql.files.archive.reader.maxNestingDepth")
       .doc("Maximum number of archive levels an archive reader opens. The top-level archive is " +
         "depth 1, so 2 admits one level of nesting. Reading an archive nested deeper than " +
-        "this limit fails, guarding against zip bombs and cyclic archives.")
+        "this limit fails. The limit bounds how deeply archives nest, which stops an archive " +
+        "that contains itself, but not how many archives one level holds or how much they " +
+        "expand to.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .intConf
       .checkValue(_ >= 1, "The max archive nesting depth must be at least 1.")
       .createWithDefault(10)
+
+  val LEGACY_ARCHIVE_READER_KEEP_NESTED_ARCHIVES_AS_ENTRIES =
+    buildConf("spark.sql.legacy.files.archive.reader.keepNestedArchivesAsEntries")
+      .internal()
+      .doc("When true, restores the behavior before Spark 4.5, where an archive entry whose " +
+        "name ends in .tar, .tar.gz, .tgz, .zip or .7z is read as an ordinary entry, its bytes " +
+        "handed to the data source and archivePathFilter matched against its own name, instead " +
+        "of being opened as a nested archive.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
 
   val FILES_OPEN_COST_IN_BYTES = buildConf("spark.sql.files.openCostInBytes")
     .internal()
