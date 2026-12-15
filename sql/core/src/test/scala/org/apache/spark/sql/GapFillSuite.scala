@@ -26,7 +26,7 @@ import scala.concurrent.duration._
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{Alias, CodegenObjectFactoryMode, Expression, GapFillNeighbors, GapFillRows, Literal, SupportQueryContext, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, CodegenObjectFactoryMode, Expression, GapFillNeighbors, GapFillRows, Literal, WindowExpression}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, GapFillMethod, Generate, LogicalPlan, Project, UnresolvedGapFill, Window}
 import org.apache.spark.sql.catalyst.trees.TreePattern.GAP_FILL_ROWS
@@ -1084,8 +1084,9 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
 
   test("RANGE BETWEEN adds the bin starts from its start to before its end") {
     withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
-      // The range bounds are not on the grid. Rows outside the range are kept, and the row
-      // before it fills the gap inside it.
+      // The range starts between two bin starts and ends at the bin start 01:00, which it does
+      // not include. Rows outside the range are kept, and the row before it fills the gap inside
+      // it.
       checkAnswer(
         sql("SELECT * FROM VALUES ('p1', TIMESTAMP_NTZ '2025-12-31 23:50:00', 5), " +
           "('p1', TIMESTAMP_NTZ '2026-01-01 01:10:00', 8) AS t(p, ts, v) " +
@@ -1340,6 +1341,27 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           Row("p", ntz("2026-01-01 00:15:00"), 5, true),
           Row("q", ntz("2026-01-01 00:15:00"), 4, true),
           Row("q", ntz("2026-01-01 00:45:00"), 4, true)))
+    }
+  }
+
+  test("each FFILL column takes the last non-NULL value of its own column") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      // i is NULL at 00:30 and s is not, so the row added at 00:45 takes i from 00:00 and s from
+      // 00:30.
+      val query = "SELECT * FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00', 1, 'a'), " +
+        "(TIMESTAMP_NTZ '2026-01-01 00:30:00', NULL, 'b'), " +
+        "(TIMESTAMP_NTZ '2026-01-01 01:00:00', 3, 'c') AS t(ts, i, s) " +
+        "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (i FFILL, s FFILL) IS_GENERATED)"
+      codegenModes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          checkAnswer(sql(query), Seq(
+            Row(ntz("2026-01-01 00:00:00"), 1, "a", false),
+            Row(ntz("2026-01-01 00:15:00"), 1, "a", true),
+            Row(ntz("2026-01-01 00:30:00"), null, "b", false),
+            Row(ntz("2026-01-01 00:45:00"), 1, "b", true),
+            Row(ntz("2026-01-01 01:00:00"), 3, "c", false)))
+        }
+      }
     }
   }
 
@@ -1623,27 +1645,22 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("both GAP FILL expressions keep the GAP FILL clause as their query context") {
+  test("the GAP FILL generator keeps the GAP FILL clause as its query context") {
     withReadingsAnd(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-      // The contexts of the generator and of the window function, which its frame gives to its
-      // grid.
       def contexts(expressions: Seq[Expression]): Seq[Option[(String, Int, Int)]] =
-        expressions.flatMap(_.collect {
-          case expression @ (_: GapFillRows | _: GapFillNeighbors) =>
-            expression.asInstanceOf[SupportQueryContext]
-        }).map { expression =>
-          Option(expression.getContextOrNull())
+        expressions.flatMap(_.collect { case generator: GapFillRows => generator }).map {
+          generator => Option(generator.getContextOrNull())
             .map(context => (context.fragment, context.startIndex, context.stopIndex))
         }
       // Both queries read p above GAP FILL, so the Window stays under the Generate, and the
-      // optimizer copies both expressions with their evaluated clause values each time it runs.
-      // It runs twice for the subqueries of a row-level DELETE, UPDATE or MERGE. The second query
+      // optimizer copies the generator with its evaluated clause values each time it runs. It
+      // runs twice for the subqueries of a row-level DELETE, UPDATE or MERGE. The second query
       // reads only some of the columns of GAP FILL.
       Seq("SELECT *", "SELECT p, ts").foreach { select =>
         val query = s"$select FROM readings GAP FILL (PARTITION BY p ORDER BY ts " +
           "BIN WIDTH INTERVAL 15 MINUTES FILL (v FFILL))"
         val clause = clauseContext(query)
-        val expected = Seq.fill(2)(Some((clause.fragment, clause.startIndex, clause.stopIndex)))
+        val expected = Seq(Some((clause.fragment, clause.startIndex, clause.stopIndex)))
         val execution = sql(query).queryExecution
         val optimized = execution.optimizedPlan
         val again = spark.sessionState.optimizer.execute(optimized)
@@ -1730,7 +1747,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           Row(Date.valueOf("2026-01-02"), true),
           Row(Date.valueOf("2026-01-03"), false),
           Row(Date.valueOf("2026-01-04"), true)))
-      // A gap of 2^32 days is too long for a long in microseconds.
+      // A gap of 2^32 - 1 days is too long for a long in microseconds.
       def edges(clause: String): DataFrame = sql("SELECT v, is_generated FROM VALUES " +
         "(date_from_unix_date(-2147483648), 1), " +
         "(date_from_unix_date(2147483647), 2) AS t(d, v) GAP FILL (ORDER BY d " +
@@ -1745,6 +1762,10 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
       checkOverflow("SELECT * FROM VALUES (DATE '9999-12-30'), (DATE '9999-12-30' + 3) AS t(d) " +
         "GAP FILL (ORDER BY d BIN WIDTH INTERVAL 1 DAY)")
+      // 0001-01-01 is a Monday, and the 7 day bins start on Thursdays, as 1970-01-01 does. So a
+      // row would be added before it at the start of its bin, 0000-12-28.
+      checkOverflow("SELECT * FROM VALUES (DATE '0001-01-01') AS t(d) " +
+        "GAP FILL (ORDER BY d BIN WIDTH INTERVAL 7 DAYS)")
       // The range ends at the next bin start, in the year 10000, which is not output.
       checkAnswer(
         sql("SELECT * FROM VALUES (DATE '9999-12-30') AS t(d) GAP FILL (ORDER BY d " +
@@ -1790,8 +1811,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   test("the GAP FILL grid rejects a clause value that is not a number of days or microseconds") {
     checkError(
       exception = intercept[SparkException] {
-        GapFillBins(TimestampNTZType, Literal("15 minutes"), Literal(0L), None, None, None, None,
-          null)
+        GapFillBins(TimestampNTZType, Literal("15 minutes"), Literal(0L), None, None, None, None)
       },
       condition = "INTERNAL_ERROR",
       sqlState = "XX000",
@@ -1799,8 +1819,10 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         "A GAP FILL clause value must be a number of days or microseconds, but got 15 minutes."))
   }
 
-  test("the GAP FILL grid has a time zone only for a TIMESTAMP time") {
+  test("the GAP FILL grid and its EXPLAIN text have a time zone only for a TIMESTAMP time") {
     // The analyzer sets the session time zone only for a TIMESTAMP time column.
+    val binWidth = Literal(MICROS_PER_MINUTE)
+    val alignTo = Literal(0L)
     Seq(
       (TimestampType, None, "A GAP FILL time of type TIMESTAMP needs the session time zone."),
       (TimestampNTZType, Some("UTC"),
@@ -1808,14 +1830,16 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       (DateType, Some("UTC"), "A GAP FILL time of type DATE has no time zone, but got UTC."),
       (LongType, None, "GAP FILL has no time of type BIGINT.")).foreach {
       case (timeType, timeZoneId, message) =>
-        checkError(
-          exception = intercept[SparkException] {
-            GapFillBins(timeType, Literal(MICROS_PER_MINUTE), Literal(0L), None, None, None,
-              timeZoneId, null)
-          },
-          condition = "INTERNAL_ERROR",
-          sqlState = "XX000",
-          parameters = Map("message" -> message))
+        val grid = () => GapFillBins(timeType, binWidth, alignTo, None, None, None, timeZoneId)
+        val explainText = () => GapFillRows.clauseArgs(AttributeReference("ts", timeType)(),
+          Nil, Nil, binWidth, alignTo, None, None, None, timeZoneId)
+        Seq(grid, explainText).foreach { build =>
+          checkError(
+            exception = intercept[SparkException](build()),
+            condition = "INTERNAL_ERROR",
+            sqlState = "XX000",
+            parameters = Map("message" -> message))
+        }
     }
   }
 

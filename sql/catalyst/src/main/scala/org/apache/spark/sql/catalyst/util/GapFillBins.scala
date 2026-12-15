@@ -44,7 +44,8 @@ import org.apache.spark.unsafe.array.ByteArrayMethods
  * @param range the start and the end of RANGE BETWEEN.
  * @param maxGap the MAX GAP in microseconds.
  * @param zone the time zone of the grid.
- * @param context the query context of its errors, which is the GAP FILL clause.
+ * @param context the query context of its errors, which is the GAP FILL clause, or null for a
+ *                caller that raises none of them.
  */
 class GapFillBins(
     val isDate: Boolean,
@@ -270,9 +271,8 @@ class GapFillBins(
 object GapFillBins {
   /**
    * Returns the grid of the clause values of a GAP FILL expression, which are constants.
-   * `timeType` is the type of the time column. The analyzer sets `timeZoneId` to the session time
-   * zone for a TIMESTAMP time column and leaves it empty for the other types. `context` is the
-   * query context of the errors of the grid.
+   * `timeType` is the type of the time column, and [[gridZone]] gives the time zone of the grid
+   * from it and `timeZoneId`. `context` is the query context of the errors of the grid.
    */
   def apply(
       timeType: DataType,
@@ -283,18 +283,7 @@ object GapFillBins {
       maxGap: Option[Expression],
       timeZoneId: Option[String],
       context: QueryContext): GapFillBins = {
-    // A TIMESTAMP_NTZ time has no time zone, so its grid is in UTC, which is exact time. A DATE
-    // grid is whole days, which no time zone changes.
-    val zone = (timeType, timeZoneId) match {
-      case (TimestampType, Some(sessionZone)) => DateTimeUtils.getZoneId(sessionZone)
-      case (TimestampType, None) => throw SparkException.internalError(
-        "A GAP FILL time of type TIMESTAMP needs the session time zone.")
-      case (TimestampNTZType | DateType, None) => ZoneOffset.UTC
-      case (TimestampNTZType | DateType, Some(zoneId)) => throw SparkException.internalError(
-        s"A GAP FILL time of type ${timeType.sql} has no time zone, but got $zoneId.")
-      case (other, _) =>
-        throw SparkException.internalError(s"GAP FILL has no time of type ${other.sql}.")
-    }
+    val zone = gridZone(timeType, timeZoneId)
     // A DATE value is a number of days.
     def value(expression: Expression): Long = expression.eval() match {
       case days: Int => days.toLong
@@ -311,6 +300,39 @@ object GapFillBins {
       zone,
       context)
   }
+
+  /**
+   * Returns the grid of a caller that raises none of its errors, so they have no query context.
+   * [[GapFillBins.isDate]] and [[GapFillBins.addsRows]] raise no error.
+   */
+  def apply(
+      timeType: DataType,
+      binWidth: Expression,
+      alignTo: Expression,
+      rangeStart: Option[Expression],
+      rangeEnd: Option[Expression],
+      maxGap: Option[Expression],
+      timeZoneId: Option[String]): GapFillBins =
+    apply(timeType, binWidth, alignTo, rangeStart, rangeEnd, maxGap, timeZoneId, null)
+
+  /**
+   * Returns the time zone of the grid of a time column of type `timeType`. The analyzer sets
+   * `timeZoneId` to the session time zone for a TIMESTAMP time column and leaves it empty for the
+   * other types. A TIMESTAMP_NTZ time has no time zone, so its grid is in UTC, which is exact
+   * time. A DATE grid is whole days, which no time zone changes, so it gets UTC too. Any other
+   * type, and a time zone that does not fit the type, is an internal error.
+   */
+  def gridZone(timeType: DataType, timeZoneId: Option[String]): ZoneId =
+    (timeType, timeZoneId) match {
+      case (TimestampType, Some(sessionZone)) => DateTimeUtils.getZoneId(sessionZone)
+      case (TimestampType, None) => throw SparkException.internalError(
+        "A GAP FILL time of type TIMESTAMP needs the session time zone.")
+      case (TimestampNTZType | DateType, None) => ZoneOffset.UTC
+      case (TimestampNTZType | DateType, Some(zoneId)) => throw SparkException.internalError(
+        s"A GAP FILL time of type ${timeType.sql} has no time zone, but got $zoneId.")
+      case (other, _) =>
+        throw SparkException.internalError(s"GAP FILL has no time of type ${other.sql}.")
+    }
 
   // The bin starts that GAP FILL can output, as UTC instants for TIMESTAMP.
   private val MIN_BIN_START: Long =

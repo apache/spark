@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.util.Locale
 
-import org.apache.spark.{QueryContext, SparkException}
+import org.apache.spark.SparkException
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, UnresolvedException}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
@@ -1252,16 +1252,11 @@ case class GapFillNeighbors(
     rangeStart: Option[Expression],
     rangeEnd: Option[Expression],
     maxGap: Option[Expression],
-    timeZoneId: Option[String]) extends WindowFunction with Unevaluable with SupportQueryContext {
+    timeZoneId: Option[String]) extends WindowFunction with Unevaluable {
 
   override def children: Seq[Expression] =
     (timeColumn +: valueColumns) ++
       (binWidth +: alignTo +: (rangeStart ++ rangeEnd ++ maxGap).toSeq)
-
-  // The analyzer makes this function with the origin of the GAP FILL clause. Its frame gives this
-  // context to its grid, as [[GapFillRows]] does, so every grid has the clause as the query context
-  // of its errors.
-  override def initQueryContext(): Option[QueryContext] = Some(origin.context)
 
   override def dataType: StructType = {
     val timeType = timeColumn.dataType
@@ -1330,10 +1325,11 @@ object GapFillNeighbors {
    * Returns the first field of each value column in the [[GapFillNeighbors]] struct, in the order
    * of `fillMethods`: `last_k` for FFILL and LINEAR, and `next_k` for BFILL. The value fields
    * come after `next_time` and `first`. A NULL or CONSTANT column has no field, so its entry is
-   * the field of the column after it.
+   * not a field of that column and must not be read. It is the first field of the next column
+   * that has fields, or one past the last field when no such column comes after it.
    */
   def firstValueFields(fillMethods: Seq[GapFillMethod]): Array[Int] =
-    fillMethods.scanLeft(FIRST_FIELD + 1)((field, method) => field + numFields(method)).toArray
+    fillMethods.scanLeft(FIRST_FIELD + 1)((field, method) => field + numFields(method)).init.toArray
 
   // Returns the number of fields of a value column that `method` fills. The number does not
   // depend on the types, so any types give it.

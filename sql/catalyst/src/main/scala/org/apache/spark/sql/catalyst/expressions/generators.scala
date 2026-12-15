@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, GapFillMethod, InputParameter}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{GAP_FILL_ROWS, GENERATOR, TreePattern}
-import org.apache.spark.sql.catalyst.util.{truncatedString, ArrayData, CollationFactory, DateFormatter, DateTimeUtils, GapFillBins, IntervalStringStyles, IntervalUtils, MapData, TimestampFormatter}
+import org.apache.spark.sql.catalyst.util.{truncatedString, ArrayData, CollationFactory, DateFormatter, GapFillBins, IntervalStringStyles, IntervalUtils, MapData, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.SQLKeywordUtils._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
@@ -521,16 +521,15 @@ object GapFillRows {
     val maxFields = SQLConf.get.maxToStringFields
     def interval(micros: Long): String = IntervalUtils.toDayTimeIntervalString(
       micros, IntervalStringStyles.ANSI_STYLE, DayTimeIntervalType.DAY, DayTimeIntervalType.SECOND)
-    val formatTime: Any => String = timeColumn.dataType match {
-      case DateType =>
-        val formatter = DateFormatter()
-        days => formatter.format(days.asInstanceOf[Int])
-      // A TIMESTAMP_NTZ time has no zone, so it is shown in UTC.
-      case TimestampType | TimestampNTZType =>
-        val formatter = TimestampFormatter.getFractionFormatter(
-          DateTimeUtils.getZoneId(timeZoneId.getOrElse("UTC")))
-        micros => formatter.format(micros.asInstanceOf[Long])
-      case other => throw SparkException.internalError(s"GAP FILL has no time of type $other.")
+    // The zone of the grid also rejects a time type that GAP FILL does not take, so a time that
+    // is not a DATE is a TIMESTAMP or a TIMESTAMP_NTZ.
+    val zone = GapFillBins.gridZone(timeColumn.dataType, timeZoneId)
+    val formatTime: Any => String = if (timeColumn.dataType == DateType) {
+      val formatter = DateFormatter()
+      days => formatter.format(days.asInstanceOf[Int])
+    } else {
+      val formatter = TimestampFormatter.getFractionFormatter(zone)
+      micros => formatter.format(micros.asInstanceOf[Long])
     }
     def value(expression: Expression, show: Any => String): String = expression match {
       case Literal(literal, _) if literal != null => show(literal)

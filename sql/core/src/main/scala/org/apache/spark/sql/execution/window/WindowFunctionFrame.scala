@@ -961,9 +961,10 @@ final class GapFillNeighborsWindowFunctionFrame(
 
   private[this] val function = functions.head
   private[this] val timeType = function.timeColumn.dataType
+  // The frame reads only isDate and addsRows of its grid, which raise no error, so the grid has no
+  // query context. When addsRows catches an overflow, the generator raises it for the same row.
   private[this] val bins = GapFillBins(timeType, function.binWidth, function.alignTo,
-    function.rangeStart, function.rangeEnd, function.maxGap, function.timeZoneId,
-    function.getContextOrNull())
+    function.rangeStart, function.rangeEnd, function.maxGap, function.timeZoneId)
   private[this] val numColumns = function.valueColumns.length
   private[this] val types = function.valueColumns.map(_.dataType).toArray
   private[this] val timeIsDate = bins.isDate
