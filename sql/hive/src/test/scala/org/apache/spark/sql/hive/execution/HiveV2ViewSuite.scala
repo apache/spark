@@ -49,8 +49,12 @@ class HiveV2ViewSuite extends QueryTest with TestHiveSingleton {
   private def viewName(name: String): String = s"`$catalog`.`$namespace`.`$name`"
 
   // Runs `f` with the v2 namespace as the current namespace. Views are referenced by their
-  // single-part names, as the test Hive session cannot resolve multi-part names of a
-  // non-session catalog in queries.
+  // single-part names because `TestHiveQueryExecution` converts every relation name in a query
+  // to a v1 `TableIdentifier` before analysis, and that rejects the three-part names of a
+  // non-session catalog (IDENTIFIER_TOO_MANY_NAME_PARTS). This is a test-only artifact: the Hive
+  // analyzer resolves such names, and so does a plain `QueryExecution`. Two-part names are
+  // avoided too, as `TestHiveQueryExecution` also auto-loads its built-in test tables (such as
+  // `src`) for any name that matches one.
   private def withV2Namespace(f: => Unit): Unit = {
     withNamespace(s"$catalog.$namespace") {
       sql(s"CREATE NAMESPACE $catalog.$namespace")
