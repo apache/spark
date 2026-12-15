@@ -23,7 +23,7 @@ import java.math.BigDecimal
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{ZoneId, ZoneOffset}
 import java.util.{ArrayList, Arrays, UUID}
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentLinkedQueue, FutureTask}
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.jdk.CollectionConverters._
@@ -41,6 +41,7 @@ import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.types.variant.{ChunkedUtf8Writer, Variant, VariantBuilder, VariantJsonWriter, VariantUtil}
+import org.apache.spark.unsafe.array.ByteArrayMethods
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 import org.apache.spark.util.SizeEstimator
 
@@ -233,13 +234,17 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     failure.foreach(throw _)
   }
 
-  test("every variant type has a case, so a type added later fails here first") {
-    val samples = Seq(parse("{}"), parse("[]"), scalar(_.appendNull()),
+  private def typeSamples: Seq[Variant] = {
+    Seq(parse("{}"), parse("[]"), scalar(_.appendNull()),
       scalar(_.appendBoolean(true)), scalar(_.appendLong(1)), scalar(_.appendString("s")),
       scalar(_.appendDouble(1.5)), scalar(_.appendDecimal(new BigDecimal("1.5"))),
       scalar(_.appendDate(1)), scalar(_.appendTimestamp(1)), scalar(_.appendTimestampNtz(1)),
       scalar(_.appendFloat(1.5f)), scalar(_.appendBinary(Array[Byte](1))),
       scalar(_.appendUuid(UUID.fromString("123e4567-e89b-12d3-a456-426614174000"))))
+  }
+
+  test("every variant type has a case, so a type added later fails here first") {
+    val samples = typeSamples
     assert(samples.map(_.getType).toSet == VariantUtil.Type.values().toSet)
     samples.foreach(v => assertSameJson(v, v.getType.toString))
   }
@@ -641,6 +646,33 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(afterArray.forall(_ != null), "[1] did not go through the thread's writer")
   }
 
+  test("the thread writer releases large values and keys after casts and Hive formatting") {
+    // Measure the writer itself on a fresh thread. Expressions do not own the thread-local
+    // writer, and a large last key can be retained by Jackson even when the output is released.
+    val task = new FutureTask[Unit](() => {
+      val zone = ZoneOffset.UTC
+      VariantGet.toJsonUTF8String(parse("""{"x":1}"""), zone, incremental = true)
+      val writer = VariantJsonWriter.forCurrentThread()
+      val before = SizeEstimator.estimate(writer)
+      def checkRetained(): Unit = {
+        val growth = SizeEstimator.estimate(writer) - before
+        assert(growth <= (136L << 10), s"thread writer grew by $growth bytes")
+      }
+      val text = "x" * 400000
+      Seq(scalar(_.appendString(text)), objectWithKey(text)).foreach { v =>
+        val expected = v.toJson(zone)
+        assert(VariantGet.toJsonUTF8String(v, zone, incremental = true) ==
+          UTF8String.fromString(expected))
+        checkRetained()
+        val value = new VariantVal(v.getValue, v.getMetadata)
+        assert(VariantGet.toJsonString(value, zone, incremental = true) == expected)
+        checkRetained()
+      }
+    })
+    new Thread(task).start()
+    task.get()
+  }
+
   test("a cast fails a variant past the thread writer's byte limit, and then casts the next") {
     val large = parse(s"""{"a":"${"x" * 200}"}""")
     val small = parse("""{"b":[1,2]}""")
@@ -898,6 +930,25 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("BoundedCharArrayWriter grows geometrically without overflowing or exceeding its limit") {
+    val max = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
+    val capacity = 1 << 30
+    assert(BoundedCharArrayWriter.nextCapacity(capacity, capacity + 4000, max) == max)
+    assert(BoundedCharArrayWriter.nextCapacity(capacity, max, max) == max)
+
+    val chars = "axb".toCharArray
+    Seq[BoundedCharArrayWriter => Unit](
+      _.write('x'), _.write(chars, 1, 1), _.write("axb", 1, 1)).foreach { write =>
+      val writer = new BoundedCharArrayWriter(maxChars = 1000)
+      (0 until 1000).foreach(_ => write(writer))
+      assert(writer.capacity == 1000)
+      assert(writer.toString == "x" * 1000)
+      val e = intercept[SparkUnsupportedOperationException](write(writer))
+      checkError(e, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.CHARACTERS", sqlState = "54000",
+        parameters = Map("sizeLimit" -> "1000"))
+    }
+  }
+
   test("BoundedCharArrayWriter fails text that its String or UTF-8 form could not hold") {
     // Small limits stand in for the JVM's array limit: text under the char limit can still need
     // more UTF-8 bytes, or a longer UTF-16 String, than the limit allows.
@@ -1090,30 +1141,48 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     Seq(jsonArray(ref), jsonObject("k" -> ref))
   }
 
-  // Fails if `e` does not write into a bounded writer, so that a test of its buffers with the flag
-  // on would observe the flag-off path instead.
+  // Lower the limit on the prepared expression itself so a flag-off writer fails this check.
   private def assertBoundedWriter(e: Expression): Unit = withSQLConf(flag -> "true") {
-    val error = intercept[SparkUnsupportedOperationException] {
-      prepareEvaluation(e) match {
-        case array: JsonArray =>
-          array.maxResultSize = 100
-          array.eval(largeRow(200))
-        case _ =>
-          val evaluator = JsonObjectEvaluator(Seq(largeRowSchema), Seq(false), Seq(false),
-            Seq(false), keepNullMembers = true, "UTC", "json_object")
-          evaluator.maxTextSize = 100
-          evaluator.evaluate(InternalRow(UTF8String.fromString("k"), largeRow(200).getStruct(0, 2)))
-      }
+    val expr = prepareEvaluation(e)
+    expr match {
+      case array: JsonArray => array.maxResultSize = 100
+      case obj: JsonObjectExpr => obj.objectEvaluator.maxTextSize = 100
+      case other => fail(s"Unexpected expression: $other")
     }
-    assert(error.getCondition.startsWith("JSON_TEXT_SIZE_LIMIT_EXCEEDED"), error.getMessage)
+    val error = intercept[SparkUnsupportedOperationException](expr.eval(largeRow(200)))
+    checkError(error, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.CHARACTERS", sqlState = "54000",
+      parameters = Map("sizeLimit" -> "100"))
   }
 
-  test("JSON_ARRAY and JSON_OBJECT reuse their buffers on consecutive large rows") {
-    // Each row holds 100000 ASCII chars outside a null variant. After the first, the flag-on
-    // writers reuse the buffers it grew, and allocate per row about what the flag-off path does,
-    // plus at most the row's result: the flag-off JSON_ARRAY builds its result in a new
-    // StringBuilder of 1 byte per char, while both paths copy the text into a String and its
-    // UTF-8 bytes.
+  test("JSON_ARRAY releases its large result buffer after success and failure") {
+    withSQLConf(flag -> "true") {
+      val refs = Seq(0, 1).map(BoundReference(_, largeRowSchema, nullable = false))
+      val array = JsonArray(refs, Seq(false, false), Seq(false, false),
+        JsonConstructorNullBehavior.Null, StringType, Some("UTC"))
+      array.maxResultSize = 150000
+      val large = largeRow(100000).getStruct(0, 2)
+      val small = largeRow(10).getStruct(0, 2)
+      def checkReleased(): Unit = {
+        assert(array.resultWriter.capacity <= BoundedCharArrayWriter.RetainedChars)
+      }
+      val first = array.eval(InternalRow(large, small))
+      assert(first.toString.length > 100000)
+      checkReleased()
+      assert(array.eval(InternalRow(large, small)) == first)
+      checkReleased()
+      // The second element fails during append, before converting the result to UTF-8.
+      val e = intercept[SparkUnsupportedOperationException](array.eval(InternalRow(large, large)))
+      checkError(e, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.CHARACTERS", sqlState = "54000",
+        parameters = Map("sizeLimit" -> "150000"))
+      checkReleased()
+      assert(array.eval(InternalRow(large, small)) == first)
+    }
+  }
+
+  test("JSON_ARRAY elements and JSON_OBJECT reuse their buffers on consecutive large rows") {
+    // Each row holds 100000 ASCII chars outside a null variant. Element and object writers
+    // should reuse their buffers. Allow for JSON_ARRAY rebuilding its result in a char array
+    // where the flag-off path uses a StringBuilder with one byte per ASCII character.
     val chars = 100000
     val input = largeRow(chars)
     largeRowExpressions().foreach { e =>
@@ -1161,7 +1230,10 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
       .add("a", ArrayType(VariantType))
       .add("m", MapType(StringType, VariantType))
       .add("s", StringType)
-    val rows = variants.map { v =>
+    val scalars = typeSamples ++ Seq(scalar(_.appendDouble(Double.NaN)),
+      scalar(_.appendFloat(Float.NegativeInfinity)), scalar(_.appendLong(Long.MinValue)),
+      scalar(_.appendDecimal(new BigDecimal("0.00000000001"))))
+    val rows = (variants ++ scalars.map(v => new VariantVal(v.getValue, v.getMetadata))).map { v =>
       InternalRow(v, new GenericArrayData(Array[Any](v, null, v)),
         ArrayBasedMapData(Array[Any](UTF8String.fromString("k")), Array[Any](v)),
         UTF8String.fromString("\u00e9\u2028\u0001"))
@@ -1179,6 +1251,31 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
         out.toString
       }
       assert(generate(enabled = true) == generate(enabled = false), s"options $options")
+    }
+  }
+
+  test("JacksonGenerator preserves errors for malformed and oversized scalar variants") {
+    val unknown = new VariantVal(Array[Byte]((63 << 2).toByte), parse("null").getMetadata)
+    def generator(): JacksonGenerator =
+      new JacksonGenerator(VariantType, new CharArrayWriter(), new JSONOptions(Map.empty, "UTC"))
+    Seq(false, true).foreach { enabled =>
+      withSQLConf(flag -> enabled.toString) {
+        val e = intercept[SparkRuntimeException](generator().write(unknown))
+        checkError(e, condition = "UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT", sqlState = "22023",
+          parameters = Map("id" -> "63"))
+      }
+    }
+    withSQLConf(flag -> "true") {
+      Seq("42", "{}", "[]").foreach { json =>
+        val gen = generator()
+        gen.maxVariantJsonChars = 1
+        val v = parse(json)
+        val e = intercept[SparkUnsupportedOperationException] {
+          gen.write(new VariantVal(v.getValue, v.getMetadata))
+        }
+        checkError(e, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.CHARACTERS", sqlState = "54000",
+          parameters = Map("sizeLimit" -> "1"))
+      }
     }
   }
 
@@ -1277,8 +1374,8 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(off > 200000, s"to_json keeps $off bytes per expression with the flag off")
     assert(on < (132 << 10) + generatorBytes,
       s"to_json keeps $on bytes per expression with the flag on")
-    // JSON_ARRAY and JSON_OBJECT keep a large buffer while consecutive rows need it, so they are
-    // measured after the large row and then a small one, which releases it.
+    // A small value releases the large buffers of JSON_ARRAY elements and JSON_OBJECT.
+    // JSON_ARRAY's result buffer is released after each large row.
     val ref = BoundReference(0, VariantType, nullable = true)
     val small = parse("""{"c":2}""")
     val largeThenSmall: Expression => Unit = { e =>

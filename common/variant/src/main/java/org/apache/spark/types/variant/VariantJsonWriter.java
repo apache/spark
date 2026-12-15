@@ -17,9 +17,7 @@
 
 package org.apache.spark.types.variant;
 
-import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonGenerator;
-import com.fasterxml.jackson.core.StreamWriteConstraints;
 
 import java.io.IOException;
 import java.io.StringWriter;
@@ -34,9 +32,8 @@ import static org.apache.spark.types.variant.VariantUtil.*;
 
 /**
  * Writes a variant as the same JSON text as {@link Variant#toJson(ZoneId)} without building the
- * text as a String. It walks the variant like {@code Variant.toJsonImpl}, and a Jackson generator
- * from the factory {@code Variant.escapeJson} uses, without its nesting limit, writes all of the
- * text.
+ * text as a String. It walks the variant like {@code Variant.toJsonImpl} and uses the same
+ * Jackson factory as {@code Variant.escapeJson} to escape keys and strings.
  *
  * <p>An instance reuses its generator and buffers across calls, so it is not thread-safe.
  * {@link #forCurrentThread} returns one per thread, for callers that keep no writer of their own.
@@ -63,13 +60,6 @@ public final class VariantJsonWriter {
     public void close() {}
   }
 
-  // JSON_FACTORY with no limit on nesting depth: Jackson's generators stop at 1000 levels by
-  // default, and toJson has no such limit.
-  private static final JsonFactory WRITE_FACTORY = JSON_FACTORY.rebuild()
-      .streamWriteConstraints(
-          StreamWriteConstraints.builder().maxNestingDepth(Integer.MAX_VALUE).build())
-      .build();
-
   // Kept for the life of its thread: a generator with its buffers and the bounded scratch of a
   // ChunkedUtf8Writer (64 KiB of chars, up to 64 KiB of byte chunk and 4 KiB of encoder output),
   // about 136 KiB in all, whatever size of value the thread has written.
@@ -91,20 +81,20 @@ public final class VariantJsonWriter {
   /** Writes the same text as {@code v.toJson(zoneId)} to {@code out}. */
   public void write(Variant v, ZoneId zoneId, Writer out) throws IOException {
     if (gen == null) {
-      gen = WRITE_FACTORY.createGenerator(target);
+      gen = JSON_FACTORY.createGenerator(target);
       gen.setRootValueSeparator(null);
     }
     target.out = out;
     boolean done = false;
     try {
-      emit(v.value, v.metadata, v.pos, zoneId);
+      emit(gen, v.value, v.metadata, v.pos, zoneId);
       gen.flush();
       done = true;
     } catch (UncheckedIOException e) {
       throw e.getCause();
     } finally {
       target.out = null;
-      // A variant that failed part-way leaves the generator inside one of its values.
+      // A failed write can leave part of a value in the generator's output buffer.
       if (!done) gen = null;
     }
   }
@@ -151,6 +141,23 @@ public final class VariantJsonWriter {
     return true;
   }
 
+  /**
+   * Writes a short scalar or empty container as one value in the caller's generator, avoiding a
+   * second generator and flush. Returns false without writing for values that may need streaming.
+   */
+  public static boolean tryWriteDirect(Variant v, ZoneId zoneId, JsonGenerator gen)
+      throws IOException {
+    if (isShortScalar(v)) {
+      emit(gen, v.value, v.metadata, v.pos, zoneId);
+    } else if (isEmptyContainer(v)) {
+      // Preserve the compact form even when the enclosing generator pretty-prints.
+      gen.writeRawValue(v.getType() == Type.OBJECT ? "{}" : "[]");
+    } else {
+      return false;
+    }
+    return true;
+  }
+
   /** Returns the same bytes as {@code v.toJson(zoneId).getBytes(StandardCharsets.UTF_8)}. */
   public byte[] toJsonUtf8(Variant v, ZoneId zoneId) {
     boolean done = false;
@@ -190,20 +197,26 @@ public final class VariantJsonWriter {
 
   // Walks the variant in the same order as `Variant.toJsonImpl`, so a malformed variant fails with
   // the same error from the same element.
-  private void emit(byte[] value, byte[] metadata, int pos, ZoneId zoneId) throws IOException {
+  // For containers the private generator has no root separator. Write punctuation ourselves
+  // and let Jackson escape keys as strings. Otherwise its cached child contexts retain the last
+  // field name at every depth, potentially keeping large keys alive for the life of the thread.
+  private static void emit(
+      JsonGenerator gen, byte[] value, byte[] metadata, int pos, ZoneId zoneId) throws IOException {
     Type type = getType(value, pos);
     switch (type) {
       case OBJECT:
         handleObject(value, pos, (size, idSize, offsetSize, idStart, offsetStart, dataStart) -> {
           try {
-            gen.writeStartObject();
+            gen.writeRaw('{');
             for (int i = 0; i < size; ++i) {
               int id = readUnsigned(value, idStart + idSize * i, idSize);
               int offset = readUnsigned(value, offsetStart + offsetSize * i, offsetSize);
-              gen.writeFieldName(getMetadataKey(metadata, id));
-              emit(value, metadata, dataStart + offset, zoneId);
+              if (i != 0) gen.writeRaw(',');
+              gen.writeString(getMetadataKey(metadata, id));
+              gen.writeRaw(':');
+              emit(gen, value, metadata, dataStart + offset, zoneId);
             }
-            gen.writeEndObject();
+            gen.writeRaw('}');
           } catch (IOException e) {
             throw new UncheckedIOException(e);
           }
@@ -213,12 +226,13 @@ public final class VariantJsonWriter {
       case ARRAY:
         handleArray(value, pos, (size, offsetSize, offsetStart, dataStart) -> {
           try {
-            gen.writeStartArray();
+            gen.writeRaw('[');
             for (int i = 0; i < size; ++i) {
               int offset = readUnsigned(value, offsetStart + offsetSize * i, offsetSize);
-              emit(value, metadata, dataStart + offset, zoneId);
+              if (i != 0) gen.writeRaw(',');
+              emit(gen, value, metadata, dataStart + offset, zoneId);
             }
-            gen.writeEndArray();
+            gen.writeRaw(']');
           } catch (IOException e) {
             throw new UncheckedIOException(e);
           }

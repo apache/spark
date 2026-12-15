@@ -171,8 +171,9 @@ case class JsonToStructsEvaluator(
 }
 
 /**
- * A `CharArrayWriter` that keeps a buffer over 32768 chars only while consecutive texts need it,
- * going back to 32768 chars after a `reset` that drops a text that fits, and fails with
+ * A task-local, unsynchronized writer. Only one thread may use an instance. With `releaseLarge`,
+ * reset restores the small buffer after every oversized result. Otherwise large buffers are
+ * reused until a non-empty text fits in 32768 chars. The writer fails with
  * `JSON_TEXT_SIZE_LIMIT_EXCEEDED` instead of an `OutOfMemoryError` (or, on some JDKs, a
  * `NegativeArraySizeException`) when its text would not fit where it goes: past `maxChars` chars
  * while writing (by default the largest array the JVM allocates), past `maxUtf16Chars` chars when
@@ -182,29 +183,45 @@ case class JsonToStructsEvaluator(
 private[sql] class BoundedCharArrayWriter(
     maxChars: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
     maxUtf8Bytes: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
-    maxUtf16Chars: Int = BoundedCharArrayWriter.MaxUtf16Chars)
-  extends CharArrayWriter(BoundedCharArrayWriter.InitialChars) {
+    maxUtf16Chars: Int = BoundedCharArrayWriter.MaxUtf16Chars,
+    releaseLarge: Boolean = false)
+  extends CharArrayWriter(math.min(maxChars, BoundedCharArrayWriter.InitialChars)) {
   import BoundedCharArrayWriter.RetainedChars
 
-  private def checkRoom(len: Int): Unit = {
+  // Keep the last small buffer so reset does not allocate after each large result.
+  private var smallBuffer: Array[Char] = _
+
+  private def ensureRoom(len: Int): Unit = {
     if (len > maxChars - count) {
       throw QueryExecutionErrors.jsonTextCharacterLimitExceededError(maxChars)
+    }
+    if (count + len > buf.length) {
+      val cap = BoundedCharArrayWriter.nextCapacity(buf.length, count + len, maxChars)
+      if (releaseLarge && cap > RetainedChars && buf.length <= RetainedChars) {
+        smallBuffer = buf
+      }
+      buf = java.util.Arrays.copyOf(buf, cap)
     }
   }
 
   override def write(c: Int): Unit = {
-    checkRoom(1)
-    super.write(c)
+    ensureRoom(1)
+    buf(count) = c.toChar
+    count += 1
   }
 
   override def write(cbuf: Array[Char], off: Int, len: Int): Unit = {
-    checkRoom(len)
-    super.write(cbuf, off, len)
+    java.util.Objects.checkFromIndexSize(off, len, cbuf.length)
+    ensureRoom(len)
+    System.arraycopy(cbuf, off, buf, count, len)
+    count += len
   }
 
   override def write(str: String, off: Int, len: Int): Unit = {
-    checkRoom(len)
-    super.write(str, off, len)
+    java.util.Objects.checkFromIndexSize(off, len, str.length)
+    ensureRoom(len)
+    str.getChars(off, off + len, buf, count)
+    count += len
   }
 
   // `CharArrayWriter.append(csq, start, end)` copies the range into a new String before writing.
@@ -215,16 +232,19 @@ private[sql] class BoundedCharArrayWriter(
     case _ => super.append(csq, start, end)
   }
 
-  // A buffer over `RetainedChars` chars is replaced only after a non-empty text that fits within
-  // `RetainedChars` chars, so consecutive larger texts reuse the buffer grown for the first of
-  // them, and a reset with nothing written keeps it.
+  // Element and object writers reuse large buffers. The result writer restores its small one.
   override def reset(): Unit = {
     val dropped = count
-    super.reset()
-    if (buf.length > RetainedChars && dropped > 0 && dropped <= RetainedChars) {
+    count = 0
+    if (smallBuffer != null) {
+      buf = smallBuffer
+      smallBuffer = null
+    } else if (buf.length > RetainedChars && dropped > 0 && dropped <= RetainedChars) {
       buf = new Array[Char](RetainedChars)
     }
   }
+
+  override def toString: String = new String(buf, 0, count)
 
   /**
    * The text as a `String`. A `String` that holds a char above U+00FF takes 2 bytes per char, so
@@ -269,6 +289,13 @@ private[sql] object BoundedCharArrayWriter {
   val RetainedChars: Int = 32768
   // The most chars of a String that holds a char above U+00FF, at 2 bytes per char.
   val MaxUtf16Chars: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH / 2
+
+  // Doubling in Int overflows at 2^30, making every subsequent write copy the entire buffer.
+  // Keep small texts in reusable storage. For a large fragment leave room for a closing bracket.
+  def nextCapacity(current: Int, needed: Int, limit: Int): Int = {
+    val upper = if (needed <= RetainedChars) math.min(RetainedChars, limit) else limit
+    math.min(upper.toLong, math.max(needed.toLong + 1, 2L * current)).toInt
+  }
 }
 
 /**

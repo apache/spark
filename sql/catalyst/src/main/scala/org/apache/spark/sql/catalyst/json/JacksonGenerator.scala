@@ -113,8 +113,8 @@ class JacksonGenerator(
     case customPattern => TimeFormatter(customPattern, isParsing = false)
   }
 
-  // Writes variants into the generator with `VariantJsonWriter` instead of building each one's
-  // JSON as a String (`spark.sql.variant.incrementalJsonWriter.enabled`).
+  // Write short scalars and empty containers directly. Stream all other variants through
+  // VariantJsonWriter so their JSON stays compact even with pretty printing enabled.
   private val incrementalVariantJson = dataType.existsRecursively(_.isInstanceOf[VariantType]) &&
     SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
   private lazy val variantJsonWriter = new VariantJsonWriter()
@@ -377,12 +377,16 @@ class JacksonGenerator(
 
   def write(v: VariantVal): Unit = {
     if (incrementalVariantJson) {
-      // writeRawValue writes what precedes a value (a separator or indentation), which writeRaw
-      // does not, so together they write the same as writeRawValue(v.toJson(...)) below.
-      gen.writeRawValue("")
-      variantJsonChars = 0
-      variantJsonWriter.write(
-        new Variant(v.getValue, v.getMetadata), options.zoneId, rawVariantWriter)
+      val variant = new Variant(v.getValue, v.getMetadata)
+      // Short scalars and empty containers always fit the default limit. With a lower limit
+      // route even these through rawVariantWriter so every character is counted.
+      if (maxVariantJsonChars < Int.MaxValue ||
+          !VariantJsonWriter.tryWriteDirect(variant, options.zoneId, gen)) {
+        // Register one value (including separators and indentation) before writing its raw text.
+        gen.writeRawValue("")
+        variantJsonChars = 0
+        variantJsonWriter.write(variant, options.zoneId, rawVariantWriter)
+      }
     } else {
       gen.writeRawValue(v.toJson(options.zoneId))
     }

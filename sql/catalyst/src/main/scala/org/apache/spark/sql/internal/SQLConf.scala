@@ -8193,33 +8193,29 @@ object SQLConf {
   val VARIANT_INCREMENTAL_JSON_WRITER_ENABLED =
     buildConf("spark.sql.variant.incrementalJsonWriter.enabled")
       .internal()
-      .doc("When true, Spark writes VARIANT values as JSON text without first building each " +
-        "value's whole text as a String. JSON generators (to_json, JSON_ARRAY, JSON_OBJECT, " +
-        "JSON file writes, Dataset.toJSON) write variants directly into their output, and " +
-        "to_json, JSON_ARRAY and JSON_OBJECT of a value that contains a variant do not keep a " +
-        "buffer as large as the largest value for the rest of the task. Casts of variants to " +
-        "strings, including variant_get " +
-        "and reads of shredded Parquet variants, write non-empty variant objects and arrays " +
-        "with a writer that each thread reuses; casts of arrays, structs and maps that hold " +
-        "variants, Dataset.show and the spark-sql CLI output also write variant strings and " +
-        "binary with it. The JSON text is " +
-        "the same either way. With this on, to_json, JSON_ARRAY and JSON_OBJECT of a value " +
-        "whose type contains a variant, and casts of variants to strings, fail with " +
-        "JSON_TEXT_SIZE_LIMIT_EXCEEDED instead of an OutOfMemoryError when their text would " +
-        "pass the JVM's array size limit (a JSON_ARRAY or JSON_OBJECT argument given as a " +
-        "nested JSON constructor or with FORMAT JSON is a string, so it does not count), and " +
-        "JSON generators fail with it when one variant's text would pass Int.MaxValue chars; " +
-        "casts of arrays, structs and maps that hold variants fail with it only when one " +
-        "variant's text would pass the limit, and otherwise with their existing limit error. " +
-        "Dataset.toJSON in classic Spark and the spark-sql CLI output still fail with an " +
-        "OutOfMemoryError as before (Dataset.toJSON in Spark Connect runs to_json and fails " +
-        "with JSON_TEXT_SIZE_LIMIT_EXCEEDED). to_json keeps at most 32768 chars of buffer " +
-        "between values (up to about 132 KiB), and JSON_ARRAY and JSON_OBJECT keep a buffer " +
-        "over 32768 chars only while consecutive values need it, going back to at most 32768 " +
-        "chars (about 64 KiB per JSON_OBJECT and per JSON_ARRAY element and result) after a " +
-        "value that fits; casts keep about 136 KiB per thread; to_json values of more than " +
-        "32768 chars whose text lies mostly outside variants can take somewhat longer, because " +
-        "its buffer does not stay as large as the largest value.")
+      .doc("When true, Spark writes VARIANT values incrementally with the same JSON output. " +
+        "JSON generators (to_json, JSON_ARRAY, JSON_OBJECT, JSON file writes and Dataset.toJSON) " +
+        "write short scalars and empty containers directly and stream non-empty objects and " +
+        "arrays, strings and binary. Casts of variants to strings, including variant_get and " +
+        "shredded Parquet reads, use a per-thread writer for non-empty objects and arrays. " +
+        "Casts of arrays, structs and maps containing variants, Dataset.show, the spark-sql CLI " +
+        "and the Thrift server also use it for variant strings and binary. " +
+        "For types containing a variant, to_json and JSON_OBJECT check the result size. " +
+        "JSON_ARRAY checks each element whose type contains a variant and, if any does, the " +
+        "whole result. Other elements keep their original writers and limits. Nested JSON " +
+        "constructors and FORMAT JSON arguments count as strings. " +
+        "These checks and casts of variants to strings raise JSON_TEXT_SIZE_LIMIT_EXCEEDED " +
+        "when the text exceeds the JVM array size limit. Casts of arrays, structs and maps " +
+        "check individual variants this way and keep their existing combined size limit. " +
+        "JSON generators also check each variant against Int.MaxValue characters. The combined " +
+        "output of classic Dataset.toJSON, the spark-sql CLI and the Thrift server can still " +
+        "cause an OutOfMemoryError. Spark Connect Dataset.toJSON uses to_json. " +
+        "Between rows, to_json keeps up to 32768 characters of buffer (about 132 KiB including " +
+        "byte buffers), and the JSON_ARRAY result keeps up to 32768 characters (64 KiB). " +
+        "JSON_OBJECT and JSON_ARRAY elements containing variants can reuse larger buffers " +
+        "until the next value that fits in 32768 characters. The shared writer keeps about " +
+        "136 KiB per thread. For to_json, JSON_ARRAY and JSON_OBJECT, regrowing buffers can " +
+        "slow down values over 32768 characters with most of their text outside variants.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

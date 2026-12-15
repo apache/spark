@@ -1547,9 +1547,9 @@ case class JsonArray(
   // With `spark.sql.variant.incrementalJsonWriter.enabled` on and a variant in a rendered element's
   // type, whose evaluator then bounds its text, the result is built in a `BoundedCharArrayWriter`
   // too, so that a result whose chars or UTF-8 bytes would not fit fails with
-  // JSON_TEXT_SIZE_LIMIT_EXCEEDED instead of an OutOfMemoryError. Like the elements' writers, it
-  // keeps a buffer over 32768 chars only while consecutive rows need it, and goes back to 32768
-  // chars after a row that fits; otherwise a `StringBuilder` is built per row.
+  // JSON_TEXT_SIZE_LIMIT_EXCEEDED instead of an OutOfMemoryError. The result writer releases
+  // buffers over 32768 chars after every row, including failures. Element writers can still
+  // reuse large buffers across consecutive large values. Otherwise we build a StringBuilder.
   @transient private lazy val incrementalResult: Boolean =
     values.indices.exists { i =>
       !formatJson(i) && values(i).dataType.existsRecursively(_.isInstanceOf[VariantType])
@@ -1559,8 +1559,9 @@ case class JsonArray(
   // before the first row.
   private[sql] var maxResultSize: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
 
-  @transient private lazy val resultWriter: BoundedCharArrayWriter =
-    new BoundedCharArrayWriter(maxChars = maxResultSize, maxUtf8Bytes = maxResultSize)
+  @transient private[expressions] lazy val resultWriter: BoundedCharArrayWriter =
+    new BoundedCharArrayWriter(
+      maxChars = maxResultSize, maxUtf8Bytes = maxResultSize, releaseLarge = true)
 
   @transient private lazy val cachedValidatedFormatJsonTexts: Array[String] =
     new Array[String](values.length)
@@ -1651,13 +1652,14 @@ case class JsonArray(
   }
 
   override def eval(input: InternalRow): Any = {
-    val sb: java.lang.Appendable = if (incrementalResult) {
-      // Drops the text of a row that failed part-way.
-      resultWriter.reset()
-      resultWriter
+    if (incrementalResult) {
+      try render(input, resultWriter) finally resultWriter.reset()
     } else {
-      new java.lang.StringBuilder()
+      render(input, new java.lang.StringBuilder())
     }
+  }
+
+  private def render(input: InternalRow, sb: java.lang.Appendable): Any = {
     sb.append('[')
     var first = true
     var i = 0
@@ -1688,7 +1690,7 @@ case class JsonArray(
     sb.append(']')
     val jsonStr = sb match {
       case bounded: BoundedCharArrayWriter =>
-        try bounded.toCheckedUTF8String() finally bounded.reset()
+        bounded.toCheckedUTF8String()
       case _ => UTF8String.fromString(sb.toString)
     }
     if (returning == StringType) {
@@ -2786,14 +2788,15 @@ case class JsonObjectExpr(
     timeZoneId.getOrElse(SQLConf.get.sessionLocalTimeZone)
 
   // Writes the whole object through one JacksonGenerator lifecycle (see [[JsonObjectEvaluator]]).
-  @transient private lazy val objectEvaluator: JsonObjectEvaluator = JsonObjectEvaluator(
-    memberArray.map(_._2.dataType).toImmutableArraySeq,
-    rawJson,
-    needsValidation,
-    memberArray.map(_._2.foldable).toImmutableArraySeq,
-    nullBehavior == JsonConstructorNullBehavior.Null,
-    resolvedZoneId,
-    prettyName)
+  @transient private[expressions] lazy val objectEvaluator: JsonObjectEvaluator =
+    JsonObjectEvaluator(
+      memberArray.map(_._2.dataType).toImmutableArraySeq,
+      rawJson,
+      needsValidation,
+      memberArray.map(_._2.foldable).toImmutableArraySeq,
+      nullBehavior == JsonConstructorNullBehavior.Null,
+      resolvedZoneId,
+      prettyName)
 
   // Render through an `Invoke` of the object evaluator (like `to_json`) rather than mixing in
   // `CodegenFallback`, which would drop the enclosing Project from whole-stage codegen. The members
