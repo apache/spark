@@ -507,17 +507,13 @@ case class StreamingSymmetricHashJoinExec(
     evictionRules.copy(evictByBoundedColumn = true, wholeInputFallback = false))
 
   /**
-   * How a new checkpoint would evict the input, with the rules that a new checkpoint records by
-   * default. A checkpoint of an earlier version restores rules that give no cutoff through unix
-   * time functions, which a new checkpoint sees through, so the remedy for a restored input
-   * follows these rules.
+   * How a new checkpoint would evict the input, with every rule that a new checkpoint records by
+   * default. A checkpoint of an earlier version restores earlier rules, such as no cutoff through
+   * unix time functions or a cutoff from conjuncts of any sign, so the remedy for a restored
+   * input follows the defaults, including those of rules added later.
    */
-  private def defaultNewEviction(side: JoinSide): JoinStateEviction = {
-    val defaults = JoinEvictionRules.fromConf(new SQLConf)
-    stateEviction(side, evictionRules.copy(evictByBoundedColumn = true, wholeInputFallback = false,
-      inexactTermsAsExact = defaults.inexactTermsAsExact,
-      seesThroughUnixTimeFunctions = defaults.seesThroughUnixTimeFunctions))
-  }
+  private def defaultNewEviction(side: JoinSide): JoinStateEviction =
+    stateEviction(side, JoinEvictionRules.fromConf(new SQLConf))
 
   private def emitsUnmatchedRows(side: JoinSide): Boolean = (side, joinType) match {
     case (_, FullOuter) | (LeftSide, LeftOuter) | (RightSide, RightOuter) => true

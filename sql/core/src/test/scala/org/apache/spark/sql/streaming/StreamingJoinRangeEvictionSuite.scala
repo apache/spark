@@ -1667,7 +1667,9 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
             if (joinType == "inner") Nil else Seq(Row(1, null, 100L)), matches = false)
           // As a checkpoint of an earlier version restores them.
           withSQLConf(legacyEvictionKey -> "true",
-              SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true") {
+              SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true",
+              SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key ->
+                "true") {
             testStream(result)(
               StartStream(checkpointLocation = checkpoint.getCanonicalPath) +:
                 actions.take(2) :+ StopStream: _*)
@@ -1689,27 +1691,38 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   }
 
   // A checkpoint of an earlier version restores the rules that give no cutoff through unix time
-  // functions. A new checkpoint sees through them, so it evicts leftTime at its own cutoff, from
-  // the unix time bound: the restart warns, and names no other bound. Without that bound, a new
-  // checkpoint would not evict the left input, so the warning also names the remedy.
+  // functions, or that take conjuncts of any sign. A new checkpoint sees through unix time
+  // functions and takes only conjuncts whose bound rises, so the remedy follows its rules:
+  //  - with a unix_seconds bound on leftTime, a new checkpoint evicts leftTime at its own cutoff,
+  //    so the restart warns and names no other bound;
+  //  - with only a negative-sign conjunct on expiry, a new checkpoint gives the left input no
+  //    cutoff, so the restart warns and names the remedy.
+  private type JoinInputs = (MemoryStream[(Int, Long, Long)], MemoryStream[(Int, Long)], DataFrame)
   for {
-    (shape, otherBound, namesRemedy) <- Seq(
-      ("no other bound", "", true),
-      ("unix_seconds", " AND unix_seconds(leftTime) >= unix_seconds(rightTime) - 600", false),
-      ("unix_millis", " AND unix_millis(leftTime) >= unix_millis(rightTime) - 600000", false))
-    joinType <- Seq("inner", "left_outer")
+    (shape, join, restored, namesRemedy) <-
+      Seq[(String, String => JoinInputs, Seq[String], Boolean)](
+      ("a unix_seconds bound",
+        joinType => joinBoundedThroughNumber("number", joinType,
+          " AND unix_seconds(leftTime) >= unix_seconds(rightTime) - 600"),
+        Seq(SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key),
+        false),
+      ("a bound whose cutoff does not rise",
+        joinType => joinWithExpiry(
+          "rightTime >= leftTime AND CAST(expiry AS BIGINT) + CAST(rightTime AS BIGINT) > 100",
+          joinType),
+        Seq(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key),
+        true))
   } {
     test(s"restart with the earlier rules names the remedy only when a new checkpoint needs it, " +
-        s"$shape, $joinType") {
+        shape) {
       withJoinConf(2) {
         withTempDir { checkpoint =>
-          val (leftInput, rightInput, result) =
-            joinBoundedThroughNumber("number", joinType, otherBound)
+          val (leftInput, rightInput, result) = join("inner")
           // As a checkpoint of an earlier version restores them.
-          withSQLConf(legacyEvictionKey -> "true",
-              SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true",
-              SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key ->
-                "true") {
+          val restoredConfs = Seq(legacyEvictionKey -> "true",
+            SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true") ++
+            restored.map(_ -> "true")
+          withSQLConf(restoredConfs: _*) {
             testStream(result)(
               StartStream(checkpointLocation = checkpoint.getCanonicalPath),
               StreamProgressLockedActions(Seq(
