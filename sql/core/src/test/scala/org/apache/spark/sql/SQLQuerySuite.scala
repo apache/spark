@@ -5154,7 +5154,10 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       for (confValue <- Seq(false, true)) {
         withSQLConf(
           SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> confValue.toString,
-          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> confValue.toString
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> confValue.toString,
+          SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0"
         ) {
           val analyzedPlan = sql(
             """SELECT
@@ -5497,6 +5500,7 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     withSQLConf(
       SQLConf.PREFER_COLUMN_OVER_LCA_IN_ARRAY_INDEX.key -> "false",
       // Single-pass analyzer doesn't support this legacy behavior.
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"
     ) {
       checkAnswer(sql(query), Row(1, 2))
@@ -5511,7 +5515,11 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-56035: Introduce `AggregationValidator` for single-pass `Aggregate` validation") {
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true") {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0") {
       sql("SELECT col1 + rand() FROM VALUES(1) GROUP BY ALL")
       sql("SELECT col1 + rand() FROM VALUES(1) GROUP BY 1")
       sql("SELECT rand() FROM VALUES(1) GROUP BY ALL")
@@ -5638,7 +5646,10 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-57353: legacy analyzer handles CUBE/ROLLUP/GROUPING SETS correctly") {
-    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       checkAnswer(
         sql(
           """SELECT a, SUM(b) as s FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)

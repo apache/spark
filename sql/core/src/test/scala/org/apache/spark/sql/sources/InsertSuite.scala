@@ -60,6 +60,17 @@ case class SimpleInsert(userSpecifiedSchema: StructType)(@transient val sparkSes
   }
 }
 
+class SimpleSaveSource extends SimpleInsertSource with CreatableRelationProvider {
+  override def createRelation(
+      sqlContext: SQLContext,
+      mode: SaveMode,
+      parameters: Map[String, String],
+      data: DataFrame): BaseRelation = {
+    data.collect()
+    SimpleInsert(data.schema)(sqlContext.sparkSession)
+  }
+}
+
 @ExtendedSQLTest
 class InsertSuite extends DataSourceTest with SharedSparkSession {
   import testImplicits._
@@ -3191,6 +3202,101 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
           parameters = Map("walkedTypePath" -> "\np\n"))
       }
       checkAnswer(sql("SELECT i FROM t"), Row(1))
+    }
+  }
+
+  test("SPARK-62801: V1 INSERT rejects an empty dynamic partition value for a NOT NULL " +
+      "partition column") {
+    withTable("t") {
+      sql("CREATE TABLE t(i INT, p STRING NOT NULL, q STRING, b BINARY NOT NULL) USING parquet " +
+        "PARTITIONED BY (p, q, b)")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        Seq("SELECT 1, '', 'a', X'01'" -> "p", "SELECT 1, 'a', 'a', X''" -> "b").foreach {
+          case (query, column) =>
+            checkError(
+              exception = intercept[SparkRuntimeException] {
+                sql(s"INSERT INTO t $query")
+              },
+              condition = "INVALID_NOT_NULL_PARTITION_VALUE",
+              parameters = Map("columnName" -> s"`$column`"))
+        }
+        sql("INSERT INTO t SELECT 1, 'a', '', X'01'")
+      }
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+        sql("INSERT INTO t SELECT 2, '', 'a', X''")
+      }
+      checkAnswer(sql("SELECT i, q FROM t"), Seq(Row(1, null), Row(2, "a")))
+    }
+  }
+
+  test("SPARK-62801: V1 INSERT rejects an empty static partition value for a NOT NULL " +
+      "partition column of a table whose partitions are not tracked in the catalog") {
+    withSQLConf(SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "false") {
+      withTable("t") {
+        sql("CREATE TABLE t(i INT, p STRING NOT NULL, q STRING) USING parquet " +
+          "PARTITIONED BY (p, q)")
+        withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              sql("INSERT INTO t PARTITION (p = '', q = 'a') SELECT 1")
+            },
+            condition = "INVALID_NOT_NULL_PARTITION_VALUE",
+            parameters = Map("columnName" -> "`p`"))
+          sql("INSERT INTO t PARTITION (p = 'a', q = '') SELECT 1")
+        }
+        checkAnswer(sql("SELECT i, q FROM t"), Row(1, null))
+      }
+    }
+  }
+
+  test("SPARK-62801: V1 INSERT accepts an empty string for a NOT NULL data column") {
+    withSQLConf(
+      SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL.key -> "true",
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+      withTable("t") {
+        sql("CREATE TABLE t(s STRING NOT NULL) USING parquet")
+        sql("INSERT INTO t SELECT ''")
+        checkAnswer(spark.table("t"), Row(""))
+      }
+    }
+  }
+
+  test("SPARK-62801: V1 saveAsTable append rejects an empty partition value for a NOT NULL " +
+      "partition column of a file source table") {
+    withTable("t", "s") {
+      sql("CREATE TABLE t(i INT, p STRING NOT NULL) USING parquet PARTITIONED BY (p)")
+      sql(s"CREATE TABLE s(i INT, p STRING NOT NULL) USING ${classOf[SimpleSaveSource].getName} " +
+        "PARTITIONED BY (p)")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        val df = Seq((1, "")).toDF("i", "p")
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            df.write.mode(SaveMode.Append).format("parquet").partitionBy("p").saveAsTable("t")
+          },
+          condition = "INVALID_NOT_NULL_PARTITION_VALUE",
+          parameters = Map("columnName" -> "`p`"))
+        df.write.mode(SaveMode.Append).format(classOf[SimpleSaveSource].getName)
+          .partitionBy("p").saveAsTable("s")
+      }
+    }
+  }
+
+  test("SPARK-62801: V1 INSERT rejects the default partition name as a value of a NOT NULL " +
+      "partition column") {
+    withTable("t") {
+      sql("CREATE TABLE t(i INT, p STRING NOT NULL) USING parquet PARTITIONED BY (p)")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        Seq(
+          "INSERT INTO t PARTITION (p = '__HIVE_DEFAULT_PARTITION__') SELECT 1",
+          "INSERT INTO t SELECT 1, '__HIVE_DEFAULT_PARTITION__'").foreach { query =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              sql(query)
+            },
+            condition = "INVALID_NOT_NULL_PARTITION_VALUE",
+            parameters = Map("columnName" -> "`p`"))
+        }
+      }
     }
   }
 

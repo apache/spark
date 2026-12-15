@@ -880,6 +880,7 @@ class BinBySuite extends QueryTest with SharedSparkSession {
     // child does not produce it, and analysis fails with MISSING_ATTRIBUTES.
     withSQLConf(
         SQLConf.BIN_BY_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
         SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       checkError(
         exception = intercept[AnalysisException] {

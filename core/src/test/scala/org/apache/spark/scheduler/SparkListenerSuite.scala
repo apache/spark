@@ -36,7 +36,7 @@ import org.apache.spark.executor.TaskMetrics
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Network.RPC_MESSAGE_MAX_SIZE
 import org.apache.spark.metrics.MetricsSystem
-import org.apache.spark.util.{ResetSystemProperties, RpcUtils}
+import org.apache.spark.util.{ResetSystemProperties, RpcUtils, Utils}
 
 class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Matchers
   with ResetSystemProperties {
@@ -879,6 +879,32 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
     assert(bus.getQueueCapacity(APP_STATUS_QUEUE) == Some(5))
     // check the size of event log queue is 5 as configured
     assert(bus.getQueueCapacity(EVENT_LOG_QUEUE) == Some(2))
+  }
+
+  test("SPARK-62935: Redact the properties of job and stage events in the slow event log") {
+    val (secretKey, secretValue) =
+      ("spark.executorEnv.HADOOP_CREDSTORE_PASSWORD", "secret_password")
+    sc = new SparkContext("local", "SparkListenerSuite", new SparkConf()
+      .set(LISTENER_BUS_LOG_SLOW_EVENT_ENABLED, true)
+      .set(LISTENER_BUS_LOG_SLOW_EVENT_TIME_THRESHOLD, 0L)
+      .set(secretKey, secretValue))
+    val testAppender = new LogAppender("slow events")
+    withLogAppender(testAppender) {
+      // A SQL execution sets the configs of its session, which include the SparkConf, as local
+      // properties, so they become the properties of its jobs and stages.
+      sc.setLocalProperty(secretKey, secretValue)
+      sc.parallelize(1 to 10).count()
+      sc.listenerBus.waitUntilEmpty()
+    }
+    val messages = testAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+    Seq("SparkListenerJobStart", "SparkListenerStageSubmitted").foreach { event =>
+      val slowEventMessages = messages.filter(_.startsWith(s"Process of event $event("))
+      assert(slowEventMessages.nonEmpty)
+      slowEventMessages.foreach { message =>
+        assert(message.contains(s"$secretKey=${Utils.REDACTION_REPLACEMENT_TEXT}"))
+        assert(!message.contains(secretValue))
+      }
+    }
   }
 
   test("SPARK-39973: Suppress error logs when the number of timers is set to 0") {

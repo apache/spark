@@ -18,19 +18,24 @@
 package org.apache.spark.shuffle.streaming
 
 import java.io.IOException
-import java.net.{InetAddress, Socket}
+import java.net.{ConnectException, InetAddress, Socket}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.PrivilegedExceptionAction
 import java.util.Properties
+import java.util.concurrent.TimeoutException
 import java.util.zip.CRC32C
+
+import scala.concurrent.Future
+import scala.jdk.CollectionConverters._
+import scala.reflect.ClassTag
 
 import io.netty.buffer.{ByteBuf, Unpooled}
 import io.netty.channel.{Channel, ChannelConfig, ChannelFuture}
 import io.netty.util.concurrent.GenericFutureListener
 import org.apache.hadoop.security.UserGroupInformation
 import org.mockito.ArgumentMatchers.any
-import org.mockito.Mockito.when
+import org.mockito.Mockito.{doReturn, spy, when}
 import org.scalatest.concurrent.Eventually.eventually
 import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.matchers.should.Matchers
@@ -54,6 +59,8 @@ import org.apache.spark.network.client.TransportClient
 import org.apache.spark.network.netty.SparkTransportConf
 import org.apache.spark.network.server.NoOpRpcHandler
 import org.apache.spark.network.shuffle.streaming.{CreditControlMessage, DataMessage, StreamingShuffleMessage, TerminationAckMessage, TerminationControlMessage}
+import org.apache.spark.network.ssl.SslSampleConfigs
+import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcTimeout}
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager.QUERY_ID_PROPERTY_KEY
 import org.apache.spark.util.ErrorNotifier
 
@@ -129,6 +136,84 @@ class StreamingShuffleWriterSuite
         new StreamingShuffleWriter[Int, Int](handle, 0, context)
       }
       assert(e.getMessage.contains("memory budget"))
+    }
+  }
+
+  test("SPARK-62911: writer closes its transport context when its constructor fails") {
+    def reloaderThreads(): Int = Thread.getAllStackTraces.keySet.asScala
+      .count(_.getName == "Truststore reloader thread")
+    val conf = newConf()
+      .set("spark.ssl.rpc.enabled", "true")
+      .set("spark.ssl.rpc.keyStore", SslSampleConfigs.keyStorePath)
+      .set("spark.ssl.rpc.keyStorePassword", "password")
+      .set("spark.ssl.rpc.keyPassword", "password")
+      .set("spark.ssl.rpc.trustStore", SslSampleConfigs.trustStorePath)
+      .set("spark.ssl.rpc.trustStorePassword", "password")
+      .set("spark.ssl.rpc.trustStoreReloadingEnabled", "true")
+      .set("spark.streaming-shuffle-writer-0-0.io.mode", "invalid")
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
+      val numThreads = reloaderThreads()
+      val e = intercept[IllegalArgumentException] {
+        newWriter(sc, createTaskContext(sc.conf, 0))
+      }
+      assert(e.getMessage.contains("IOMode"))
+      reloaderThreads() should be(numThreads)
+    }
+  }
+
+  test("SPARK-62911: writer closes its server when it fails to register the server") {
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
+      // On an executor, the writer registers its server with the driver's tracker over RPC. This
+      // fake driver endpoint fails that RPC, which the writer sends after binding the server.
+      var port = -1
+      val tracker = new StreamingShuffleOutputTrackerWorker(sc.conf)
+      tracker.trackerEndpoint = new RpcEndpointRef(sc.conf) {
+        override def address: RpcAddress = null
+        override def name: String = StreamingShuffleOutputTracker.ENDPOINT_NAME
+        override def send(message: Any): Unit = {}
+        override def ask[T: ClassTag](message: Any, timeout: RpcTimeout): Future[T] = {
+          port = message.asInstanceOf[UpdateStreamingShuffleTaskLocation].location.port
+          Future.failed(new TimeoutException("Registration timed out"))
+        }
+      }
+      // A spy of the driver's SparkEnv that returns this tracker stands in for an executor's.
+      val env = SparkEnv.get
+      val executorEnv = spy(env)
+      doReturn(Some(tracker), Seq.empty: _*).when(executorEnv).streamingShuffleOutputTracker
+      val rdd = sc.parallelize(1 to 4).map(x => (x, x))
+      val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+      SparkEnv.set(executorEnv)
+      val e = try {
+        intercept[SparkException] {
+          new StreamingShuffleWriter[Int, Int](
+            new StreamingShuffleHandle(0, dep), 0, createTaskContext(sc.conf, 0))
+        }
+      } finally {
+        SparkEnv.set(env)
+      }
+      assert(e.getMessage.contains("Error communicating with StreamingShuffleOutputTracker"))
+      assert(port > 0)
+      intercept[ConnectException] {
+        new Socket(InetAddress.getLoopbackAddress, port).close()
+      }
+    }
+  }
+
+  test("SPARK-62911: writer cancels its shards' connection futures when its server fails " +
+    "to start") {
+    val conf = newConf().set("spark.streaming-shuffle-writer-0-0.io.mode", "invalid")
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
+      val rdd = sc.parallelize(1 to 4).map(x => (x, x))
+      val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+      val context = createTaskContext(sc.conf, 0)
+      // The constructor fails, so pass the handler to see the future the shard waits on.
+      val handler = new StreamingShuffleServerHandler(
+        (_: Int, _: Long) => (), 0, 1, context, new ErrorNotifier())
+      intercept[IllegalArgumentException] {
+        new StreamingShuffleWriter[Int, Int](
+          new StreamingShuffleHandle(0, dep), 0, context, Some(handler))
+      }
+      assert(handler.futureClients(0).isCompletedExceptionally)
     }
   }
 
