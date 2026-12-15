@@ -1,3 +1,4 @@
+--ONLY_IF spark
 -- Tests correlated subqueries in the aggregate functions of an ORDER BY over an aggregation,
 -- whose outer references name input columns of the aggregation that are not in the SELECT list.
 
