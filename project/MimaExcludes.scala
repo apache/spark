@@ -166,6 +166,7 @@ object MimaExcludes {
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.errors.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.classic.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.connect.*"),
+    ProblemFilters.exclude[Problem]("org.apache.spark.sql.metricview.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.scripting.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.types.variant.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.ui.flamegraph.*"),
