@@ -815,10 +815,13 @@ case object VariantGet {
       case _: AtomicType =>
         val (value, valueType): (Any, DataType) = variantType match {
           case Type.OBJECT | Type.ARRAY =>
-            return if (dataType.isInstanceOf[StringType]) {
-              UTF8String.fromString(v.toJson(castArgs.zoneId))
-            } else {
-              invalidCast()
+            dataType match {
+              case st: StringType if !StringHelper.isPlainString(st) =>
+                (UTF8String.fromString(v.toJson(castArgs.zoneId)), StringType)
+              case _: StringType =>
+                return UTF8String.fromString(v.toJson(castArgs.zoneId))
+              case _ =>
+                return invalidCast()
             }
           case Type.BOOLEAN => (v.getBoolean, BooleanType)
           case Type.LONG => (v.getLong, LongType)
