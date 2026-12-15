@@ -8281,11 +8281,22 @@ object SQLConf {
 
   val MAP_KEY_DEDUP_POLICY = buildConf("spark.sql.mapKeyDedupPolicy")
     .doc("The policy to deduplicate map keys in built-in functions: CreateMap, MapFromArrays, " +
-      "MapFromEntries, StringToMap, MapConcat and TransformKeys. EXCEPTION fails the query " +
+      "MapFromEntries, StringToMap, MapConcat and TransformKeys, and in a cast of a map whose " +
+      "key cast can turn distinct keys into equal ones. EXCEPTION fails the query " +
       "when duplicate keys are detected. LAST_WIN makes the last inserted key take precedence.")
     .version("3.0.0")
     .enumConf(MapKeyDedupPolicy)
     .createWithDefault(MapKeyDedupPolicy.EXCEPTION)
+
+  val LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS =
+    buildConf("spark.sql.legacy.castMapAllowDuplicateKeys")
+      .internal()
+      .doc("When true, a cast of a map whose key cast can turn distinct keys into equal ones, " +
+        "such as MAP<DOUBLE, INT> to MAP<INT, INT>, keeps every entry, so the result can have " +
+        "duplicate keys. When false, such a cast applies spark.sql.mapKeyDedupPolicy.")
+      .version("5.0.0")
+      .booleanConf
+      .createWithDefault(false)
 
   val LEGACY_LOOSE_UPCAST = buildConf("spark.sql.legacy.doLooseUpcast")
     .internal()

@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, GenericArrayData, MapData}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -557,6 +557,109 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     {
       val ret = cast(map, IntegerType)
       assert(ret.resolved === false)
+    }
+  }
+
+  test("cast from map whose key cast merges distinct keys") {
+    // TIMESTAMP to DATE turns two times of a day into that day, and DOUBLE to FLOAT rounds
+    // 1.00000001 and 1.00000002 to 1.0.
+    val day = LocalDate.of(2024, 1, 1)
+    def timestamps: Literal = Literal.create(
+      Map(Instant.parse("2024-01-01T08:00:00Z") -> 1.5D,
+        Instant.parse("2024-01-01T20:00:00Z") -> 2.5D),
+      MapType(TimestampType, DoubleType))
+    val dateMap = MapType(DateType, DoubleType)
+    val lossyCasts = Seq(
+      (timestamps, dateMap, localDateToDays(day).toString, Map(day -> 2.5D)),
+      (Literal.create(Map(1.00000001D -> 1, 1.00000002D -> 2), MapType(DoubleType, IntegerType)),
+        MapType(FloatType, IntegerType), "1.0", Map(1.0F -> 2))
+    ) ++ (if (evalMode != EvalMode.TRY) {
+      // Interpreted TRY_CAST returns NULL for the failing array element or struct field only.
+      Seq(
+        (Literal(new GenericArrayData(Array(timestamps.value)), ArrayType(timestamps.dataType)),
+          ArrayType(dateMap), localDateToDays(day).toString, Seq(Map(day -> 2.5D))),
+        (Literal(InternalRow(timestamps.value), new StructType().add("m", timestamps.dataType)),
+          new StructType().add("m", dateMap), localDateToDays(day).toString,
+          Row(Map(day -> 2.5D))))
+    } else {
+      Nil
+    }) ++ (if (evalMode == EvalMode.ANSI) {
+      // Without ANSI, these key casts can return NULL, so they do not resolve.
+      Seq(
+        (Literal.create(Map(1.2D -> 1, 1.7D -> 2), MapType(DoubleType, IntegerType)),
+          MapType(IntegerType, IntegerType), "1", Map(1 -> 2)),
+        (Literal.create(Map("01" -> 1, "1" -> 2), MapType(StringType, IntegerType)),
+          MapType(IntegerType, IntegerType), "1", Map(1 -> 2)))
+    } else {
+      Nil
+    })
+    lossyCasts.foreach { case (input, to, duplicateKey, lastWin) =>
+      withClue(s"${input.dataType.sql} to ${to.sql}: ") {
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+          checkErrorInExpression[SparkRuntimeException](
+            cast(input, to, UTC_OPT),
+            condition = "DUPLICATED_MAP_KEY",
+            parameters = Map(
+              "key" -> duplicateKey,
+              "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+        }
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+          checkEvaluation(cast(input, to, UTC_OPT), lastWin)
+        }
+        withSQLConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+          val legacyMap = cast(input, to, UTC_OPT).eval() match {
+            case m: MapData => m
+            case a: ArrayData => a.getMap(0)
+            case r: InternalRow => r.getMap(0)
+          }
+          assert(legacyMap.numElements() == 2)
+        }
+      }
+    }
+
+    // A lossy key cast whose keys stay distinct keeps every entry.
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(
+        cast(Literal.create(Map(1.5D -> 1, 2.5D -> 2)), MapType(FloatType, IntegerType)),
+        Map(1.5F -> 1, 2.5F -> 2))
+    }
+  }
+
+  test("map key casts that can merge distinct keys") {
+    val oneToOne = Seq(
+      IntegerType -> LongType,
+      ByteType -> ShortType,
+      ShortType -> FloatType,
+      IntegerType -> DoubleType,
+      FloatType -> DoubleType,
+      LongType -> DecimalType(20, 0),
+      DecimalType(10, 2) -> DecimalType(12, 3),
+      IntegerType -> StringType,
+      BooleanType -> StringType,
+      StringType("UTF8_LCASE") -> StringType,
+      ArrayType(IntegerType) -> ArrayType(LongType),
+      new StructType().add("a", IntegerType) -> new StructType().add("b", LongType))
+    oneToOne.foreach { case (from, to) =>
+      assert(!mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
+    }
+    val lossy = Seq(
+      DoubleType -> IntegerType,
+      LongType -> IntegerType,
+      LongType -> DoubleType,
+      IntegerType -> FloatType,
+      DecimalType(10, 2) -> DecimalType(10, 1),
+      StringType -> IntegerType,
+      StringType -> StringType("UTF8_LCASE"),
+      IntegerType -> StringType("UTF8_LCASE"),
+      TimestampType -> DateType,
+      DateType -> TimestampType,
+      TimestampType -> TimestampNTZType,
+      DayTimeIntervalType(DAY, SECOND) -> DayTimeIntervalType(DAY),
+      ArrayType(DoubleType) -> ArrayType(IntegerType),
+      new StructType().add("a", IntegerType).add("b", DoubleType) ->
+        new StructType().add("a", LongType).add("b", IntegerType))
+    lossy.foreach { case (from, to) =>
+      assert(mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
     }
   }
 

@@ -827,6 +827,32 @@ object Cast extends QueryErrorsBase {
 
   def resolvableNullability(from: Boolean, to: Boolean): Boolean = !from || to
 
+  /**
+   * Returns whether casting map keys from `from` to `to` can turn distinct keys into equal ones,
+   * e.g. DOUBLE to INT turns 1.2 and 1.7 into 1, so the cast map has to apply
+   * `spark.sql.mapKeyDedupPolicy`. Conservative: returns false only for casts known to be
+   * one-to-one, as a false positive only costs the duplicate-key check.
+   */
+  def mapKeyCastMayMergeKeys(from: DataType, to: DataType): Boolean = (from, to) match {
+    case _ if from == to => false
+    case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
+      mapKeyCastMayMergeKeys(fromElement, toElement)
+    case (StructType(fromFields), StructType(toFields)) =>
+      fromFields.length != toFields.length || fromFields.zip(toFields).exists {
+        case (fromField, toField) => mapKeyCastMayMergeKeys(fromField.dataType, toField.dataType)
+      }
+    // A collation without binary equality makes distinct strings equal, and CHAR/VARCHAR
+    // constraints pad or truncate.
+    case (_, s: StringType) if !s.supportsBinaryEquality || s.constraint != NoConstraint => true
+    case (_: StringType | BooleanType | _: IntegralType, _: StringType) => false
+    case (fromType: IntegralType, toType: IntegralType) => fromType.defaultSize > toType.defaultSize
+    case (ByteType | ShortType, FloatType | DoubleType) => false
+    case (IntegerType | FloatType, DoubleType) => false
+    case (fromType @ (_: IntegralType | _: DecimalType), toType: DecimalType) =>
+      !toType.isWiderThan(fromType)
+    case _ => true
+  }
+
   // A cast from VARIANT returns NULL for a struct field whose key is missing, and for an array
   // element or map value whose JSON value is null, unless that element or value is itself a
   // VARIANT, which holds a variant null instead. So, as `resolvableNullability` does for a
@@ -1801,13 +1827,25 @@ case class Cast(
     })
   }
 
+  // Whether a map cast rebuilds its result to apply `spark.sql.mapKeyDedupPolicy`, as the key
+  // cast can turn distinct keys into equal ones.
+  private[this] def castMapDeduplicatesKeys(from: MapType, to: MapType): Boolean =
+    !SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS) &&
+      Cast.mapKeyCastMayMergeKeys(from.keyType, to.keyType)
+
   private[this] def castMap(from: MapType, to: MapType): Any => Any = {
     val keyCast = castArray(from.keyType, to.keyType)
     val valueCast = castArray(from.valueType, to.valueType)
+    val deduplicateKeys = castMapDeduplicatesKeys(from, to)
     buildCast[MapData](_, map => {
       val keys = keyCast(map.keyArray()).asInstanceOf[ArrayData]
       val values = valueCast(map.valueArray()).asInstanceOf[ArrayData]
-      new ArrayBasedMapData(keys, values)
+      if (deduplicateKeys) {
+        // A fresh builder per map, as a `from` that fails leaves the builder unusable.
+        new ArrayBasedMapBuilder(to.keyType, to.valueType).from(keys, values)
+      } else {
+        new ArrayBasedMapData(keys, values)
+      }
     })
   }
 
@@ -3102,6 +3140,16 @@ case class Cast(
     val convertedValues = ctx.freshVariable("convertedValues", ArrayType(to.valueType))
     val convertedValuesNull = ctx.freshVariable("convertedValuesNull", BooleanType)
 
+    val buildMap = if (castMapDeduplicatesKeys(from, to)) {
+      val builderClass = classOf[ArrayBasedMapBuilder].getName
+      val toKeyType = ctx.addReferenceObj("toKeyType", to.keyType, classOf[DataType].getName)
+      val toValueType =
+        ctx.addReferenceObj("toValueType", to.valueType, classOf[DataType].getName)
+      s"new $builderClass($toKeyType, $toValueType).from($convertedKeys, $convertedValues)"
+    } else {
+      s"new $mapClass($convertedKeys, $convertedValues)"
+    }
+
     (c, evPrim, evNull) =>
       code"""
         final ArrayData $keys = $c.keyArray();
@@ -3111,7 +3159,7 @@ case class Cast(
         ${castCode(ctx, values, FalseLiteral,
           convertedValues, convertedValuesNull, ArrayType(to.valueType), valuesCast)}
 
-        $evPrim = new $mapClass($convertedKeys, $convertedValues);
+        $evPrim = $buildMap;
       """
   }
 
