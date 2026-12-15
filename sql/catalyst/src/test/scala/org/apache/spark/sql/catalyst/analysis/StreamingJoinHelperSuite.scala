@@ -376,16 +376,22 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     import StreamingJoinHelper.evictionValue
     def nanos(micros: Long): Literal =
       Literal(TimestampNanosVal.fromParts(micros, 0.toShort), TimestampNTZNanosType(9))
-    // In -08:00 the largest value lies above the range, and in +09:00 the smallest below it.
+    // In -08:00 the largest value lies above the range, and in +09:00 the smallest below it,
+    // for a nanosecond and a microsecond TIMESTAMP_NTZ alike.
     Seq(
       (nanos(Long.MaxValue), "-08:00", Long.MaxValue),
       (nanos(Long.MinValue), "+09:00", Long.MinValue),
-      (nanos(0L), "-08:00", 8L * 3600 * 1000000)).foreach { case (value, zone, expected) =>
+      (nanos(0L), "-08:00", 8L * 3600 * 1000000),
+      (Literal(Long.MaxValue, TimestampNTZType), "-08:00", Long.MaxValue),
+      (Literal(Long.MinValue, TimestampNTZType), "+09:00", Long.MinValue),
+      (Literal(0L, TimestampNTZType), "-08:00", 8L * 3600 * 1000000)
+    ).foreach { case (value, zone, expected) =>
       val cast = Cast(value, TimestampType, Some(zone), EvalMode.ANSI)
       assert(evictionValue(cast).eval() === expected, s"$value $zone")
     }
-    assert(evictionValue(Cast(Literal(null, TimestampNTZNanosType(9)), TimestampType,
-      Some("-08:00"), EvalMode.ANSI)).eval() === null)
+    Seq(Literal(null, TimestampNTZNanosType(9)), Literal(null, TimestampNTZType)).foreach { v =>
+      assert(evictionValue(Cast(v, TimestampType, Some("-08:00"), EvalMode.ANSI)).eval() === null)
+    }
     // A cast in TRY mode is read as it is: NULL for a value beyond the range.
     val tryCast = Cast(Literal(Int.MaxValue, DateType), TimestampType, Some("UTC"), EvalMode.TRY)
     assert(evictionValue(tryCast) == tryCast)
