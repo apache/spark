@@ -39,6 +39,8 @@ class PartitionedTablePerfStatsSuite
 
   override def afterEach(): Unit = {
     super.afterEach()
+    hiveContext.sparkSession.conf.unset(
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key)
     FileStatusCache.resetForTesting()
   }
 
