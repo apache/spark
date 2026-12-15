@@ -17,6 +17,10 @@
 
 package org.apache.spark.sql.streaming
 
+import java.io.File
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
+
 import org.apache.hadoop.fs.Path
 import org.scalatest.Tag
 
@@ -685,7 +689,31 @@ class StreamingOuterJoinV4Suite
     withTempDir { checkpoint =>
       val resource = getClass.getResource(
         "/structured-streaming/checkpoint-version-4.3.0-window-watermark-join-v4-end-first/").toURI
-      Utils.copyDirectory(new java.io.File(resource), checkpoint)
+      Utils.copyDirectory(new File(resource), checkpoint)
+      // The bundled operator metadata names its state schema file under the placeholder directory
+      // /checkpoint. Point it at the schema file of the copy, so that the restart checks the state
+      // against the Spark 4.3.0 schema.
+      val root = new Path(checkpoint.toURI).toString.stripSuffix("/")
+      val bundledSchema =
+        s"$root/state/0/_stateSchema/default/0_f594a6a0-bed7-4176-a7ac-f935c6fef388"
+      val metadataDir = new File(checkpoint, "state/0/_metadata/v2")
+      def metadataFiles: Seq[File] =
+        metadataDir.listFiles().filter(f => f.isFile && !f.getName.startsWith(".")).toSeq
+      metadataFiles.foreach { file =>
+        val metadata = new String(Files.readAllBytes(file.toPath), UTF_8)
+        val updated = metadata.replace("file:/checkpoint/", s"$root/")
+        assert(updated != metadata, s"No state schema file is named in $file")
+        Files.write(file.toPath, updated.getBytes(UTF_8))
+      }
+      // Each operator metadata file names exactly the bundled state schema file.
+      def assertBundledSchema(): Unit = metadataFiles.foreach { file =>
+        val metadata = new String(Files.readAllBytes(file.toPath), UTF_8)
+        val schemaFiles = """"stateSchemaFilePaths":\[([^\]]*)\]""".r
+          .findAllMatchIn(metadata).flatMap(_.group(1).split(",")).map(_.trim.stripPrefix("\"")
+          .stripSuffix("\"")).toSeq
+        assert(schemaFiles == Seq(bundledSchema), s"$file names $schemaFiles")
+      }
+      assertBundledSchema()
       val leftInput = MemoryStream[(Int, Int)]
       val rightInput = MemoryStream[(Int, Int)]
       def side(input: MemoryStream[(Int, Int)], p: String): DataFrame = {
@@ -714,7 +742,10 @@ class StreamingOuterJoinV4Suite
           val metadata = q.offsetLog.getLatest().get._2.metadataOpt.get
           assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key)
             .contains("false"))
-        })
+        },
+        StopStream)
+      // The restart kept the bundled schema, as the state is unchanged since Spark 4.3.0.
+      assertBundledSchema()
     }
   }
 }
