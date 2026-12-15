@@ -34,7 +34,7 @@ import org.apache.spark.api.python.PythonFunction.PythonAccumulator
 import org.apache.spark.connect.proto
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connect.IllegalStateErrors
 import org.apache.spark.sql.connect.common.InvalidPlanInput
@@ -58,7 +58,9 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     extends Logging {
 
   // Cache which stores recently resolved logical plans to improve the performance of plan analysis.
-  // Only plans that explicitly specify "cachePlan = true" in transformRelation will be cached.
+  // A plan is cached once it is analyzed (see `cacheAnalyzedPlan`), so later requests that contain
+  // the same relation reuse it instead of analyzing it again. Plans that are already analyzed when
+  // they are transformed are cached by `usePlanCache` if "cachePlan = true".
   // Analyzing a large plan may be expensive, and it is not uncommon to build the plan step-by-step
   // with several analysis during the process. This cache aids the recursive analysis process by
   // memorizing `LogicalPlan`s which may be a sub-tree in a subsequent plan.
@@ -608,10 +610,16 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
    * Transform a relation into a logical plan, using the plan cache if enabled. The plan cache is
    * enable only if `spark.connect.session.planCache.maxSize` is greater than zero AND
    * `spark.connect.session.planCache.enabled` is true.
+   *
+   * A plan that is not analyzed yet is not cached here, except for a `Read.DataSource`, whose
+   * transformation already resolves the data source. Call `cacheAnalyzedPlan` once the plan is
+   * analyzed, so that later requests reuse the analyzed plan instead of analyzing it again.
+   *
    * @param rel
    *   The relation to transform.
    * @param cachePlan
-   *   Whether to cache the result logical plan.
+   *   Whether the result logical plan may be cached: it is cached here if it is already analyzed,
+   *   and the caller is expected to cache it with `cacheAnalyzedPlan` otherwise.
    * @param transform
    *   Function to transform the relation into a logical plan.
    * @return
@@ -619,42 +627,66 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
    */
   private[connect] def usePlanCache(rel: proto.Relation, cachePlan: Boolean)(
       transform: proto.Relation => LogicalPlan): LogicalPlan = {
-    val planCacheEnabled = Option(session)
-      .forall(_.sessionState.conf.getConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED, true))
-    // We only cache plans that have a plan ID.
-    val hasPlanId = rel.hasCommon && rel.getCommon.hasPlanId
-
     // Always cache a `Read.DataSource` to avoid re-analyzing the same `DataSource` twice.
     lazy val alwaysCacheDataSourceReadsEnabled = Option(session)
       .forall(_.conf.get(Connect.CONNECT_ALWAYS_CACHE_DATA_SOURCE_READS_ENABLED, true))
     lazy val isDataSourceRead = rel.hasRead && rel.getRead.hasDataSource
 
-    def getPlanCache(rel: proto.Relation): Option[LogicalPlan] =
-      planCache match {
-        case Some(cache) if planCacheEnabled && hasPlanId =>
-          Option(cache.getIfPresent(rel)) match {
-            case Some(plan) =>
-              logDebug(s"Using cached plan for relation '$rel': $plan")
-              Some(plan)
-            case None => None
-          }
-        case _ => None
-      }
-    def putPlanCache(rel: proto.Relation, plan: LogicalPlan): Unit =
-      planCache match {
-        case Some(cache) if planCacheEnabled && hasPlanId =>
-          cache.put(rel, plan)
-        case _ =>
-      }
-
-    getPlanCache(rel)
-      .getOrElse({
-        val plan = transform(rel)
-        if (cachePlan || (alwaysCacheDataSourceReadsEnabled && isDataSourceRead)) {
-          putPlanCache(rel, plan)
+    val cachedPlan = planCache match {
+      case Some(cache) if canCachePlan(rel) =>
+        Option(cache.getIfPresent(rel)).map { plan =>
+          logDebug(s"Using cached plan for relation '$rel': $plan")
+          plan
         }
-        plan
-      })
+      case _ => None
+    }
+    cachedPlan.getOrElse {
+      val plan = transform(rel)
+      if ((cachePlan && plan.analyzed) ||
+        (alwaysCacheDataSourceReadsEnabled && isDataSourceRead)) {
+        planCache.filter(_ => canCachePlan(rel)).foreach(_.put(rel, plan))
+      }
+      plan
+    }
+  }
+
+  /**
+   * Caches the analyzed plan of `rel`, so that later requests that contain `rel` reuse it instead
+   * of analyzing it again. The first analyzed plan stays: an existing entry is not replaced. Does
+   * nothing if the plan cache is disabled, `rel` has no plan ID, `analyzedPlan` is not analyzed,
+   * or it contains a command, which must not run again when the plan is reused.
+   *
+   * Like a DataFrame in classic Spark, the reused plan is the one resolved when the DataFrame was
+   * first analyzed: later changes to the catalog are not reflected. A new DataFrame gets a new
+   * plan ID and is analyzed again.
+   *
+   * @param rel
+   *   The relation that was transformed into the plan before it was analyzed.
+   * @param analyzedPlan
+   *   The analyzed plan.
+   */
+  private[connect] def cacheAnalyzedPlan(rel: proto.Relation, analyzedPlan: LogicalPlan): Unit = {
+    planCache match {
+      case Some(cache)
+          if canCachePlan(rel) && analyzedPlan.analyzed &&
+            !analyzedPlan.exists(_.isInstanceOf[Command]) =>
+        // Analysis can replace the root, so make sure it still carries the plan ID that columns
+        // of this DataFrame refer to.
+        if (analyzedPlan.getTagValue(LogicalPlan.PLAN_ID_TAG).isEmpty) {
+          analyzedPlan.setTagValue(LogicalPlan.PLAN_ID_TAG, rel.getCommon.getPlanId)
+        }
+        cache.asMap().putIfAbsent(rel, analyzedPlan)
+      case _ =>
+    }
+  }
+
+  /**
+   * Whether the plan of `rel` may be cached: the plan cache is enabled and `rel` has a plan ID.
+   */
+  private def canCachePlan(rel: proto.Relation): Boolean = {
+    val planCacheEnabled = Option(session)
+      .forall(_.sessionState.conf.getConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED, true))
+    planCacheEnabled && rel.hasCommon && rel.getCommon.hasPlanId
   }
 
   // For testing. Expose the plan cache for testing purposes.

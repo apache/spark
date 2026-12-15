@@ -79,12 +79,16 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
 
     request.getPlan.getOpTypeCase match {
       case proto.Plan.OpTypeCase.ROOT =>
+        val rel = request.getPlan.getRoot
         val dataframe =
           Dataset.ofRows(
             sessionHolder.session,
-            planner.transformRelation(request.getPlan.getRoot, cachePlan = true),
+            planner.transformRelation(rel, cachePlan = true),
             tracker,
             shuffleCleanupMode)
+        // Later requests that contain `rel`, e.g. the next action on this DataFrame or on a
+        // DataFrame built on it, reuse the analyzed plan instead of analyzing it again.
+        sessionHolder.cacheAnalyzedPlan(rel, dataframe.queryExecution.analyzed)
         responseObserver.onNext(createSchemaResponse(request.getSessionId, dataframe.schema))
         processAsArrowBatches(dataframe, responseObserver, executeHolder)
         responseObserver.onNext(MetricGenerator.createMetricsResponse(sessionHolder, dataframe))

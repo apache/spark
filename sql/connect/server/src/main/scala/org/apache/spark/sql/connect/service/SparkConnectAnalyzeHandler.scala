@@ -26,7 +26,6 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.BYTE_SIZE
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.encoders.RowEncoder
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
 import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, StorageLevelProtoConverter}
 import org.apache.spark.sql.connect.planner.SparkConnectPlanner
@@ -84,26 +83,29 @@ private[connect] class SparkConnectAnalyzeHandler(
             .getOrElse(log""))
     }
 
-    def transformRelation(rel: proto.Relation) = planner.transformRelation(rel, cachePlan = true)
-    def transformRelationPlan(plan: proto.Plan) = transformRelation(plan.getRoot)
-
-    def getDataFrameWithoutExecuting(rel: LogicalPlan): DataFrame = {
-      val qe = session.sessionState.executePlan(rel, CommandExecutionMode.SKIP)
-      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.analyzed.schema))
+    // Analyzes `rel` without executing it, and caches the analyzed plan so that later requests
+    // that contain `rel` do not analyze it again.
+    def getDataFrameWithoutExecuting(rel: proto.Relation): DataFrame = {
+      val plan = planner.transformRelation(rel, cachePlan = true)
+      val qe = session.sessionState.executePlan(plan, CommandExecutionMode.SKIP)
+      val df = new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.analyzed.schema))
+      sessionHolder.cacheAnalyzedPlan(rel, qe.analyzed)
+      df
     }
+    def getDataFrameWithoutExecutingPlan(plan: proto.Plan): DataFrame =
+      getDataFrameWithoutExecuting(plan.getRoot)
 
     request.getAnalyzeCase match {
       case proto.AnalyzePlanRequest.AnalyzeCase.SCHEMA =>
-        val rel = transformRelationPlan(request.getSchema.getPlan)
-        val schema = getDataFrameWithoutExecuting(rel).schema
+        val schema = getDataFrameWithoutExecutingPlan(request.getSchema.getPlan).schema
         builder.setSchema(
           proto.AnalyzePlanResponse.Schema
             .newBuilder()
             .setSchema(DataTypeProtoConverter.toConnectProtoType(schema))
             .build())
       case proto.AnalyzePlanRequest.AnalyzeCase.EXPLAIN =>
-        val rel = transformRelationPlan(request.getExplain.getPlan)
-        val queryExecution = getDataFrameWithoutExecuting(rel).queryExecution
+        val queryExecution =
+          getDataFrameWithoutExecutingPlan(request.getExplain.getPlan).queryExecution
         val explainString = request.getExplain.getExplainMode match {
           case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_SIMPLE =>
             queryExecution.explainString(SimpleMode)
@@ -124,8 +126,7 @@ private[connect] class SparkConnectAnalyzeHandler(
             .build())
 
       case proto.AnalyzePlanRequest.AnalyzeCase.TREE_STRING =>
-        val rel = transformRelationPlan(request.getTreeString.getPlan)
-        val schema = getDataFrameWithoutExecuting(rel).schema
+        val schema = getDataFrameWithoutExecutingPlan(request.getTreeString.getPlan).schema
         val treeString = if (request.getTreeString.hasLevel) {
           schema.treeString(request.getTreeString.getLevel)
         } else {
@@ -138,8 +139,7 @@ private[connect] class SparkConnectAnalyzeHandler(
             .build())
 
       case proto.AnalyzePlanRequest.AnalyzeCase.IS_LOCAL =>
-        val rel = transformRelationPlan(request.getIsLocal.getPlan)
-        val isLocal = getDataFrameWithoutExecuting(rel).isLocal
+        val isLocal = getDataFrameWithoutExecutingPlan(request.getIsLocal.getPlan).isLocal
         builder.setIsLocal(
           proto.AnalyzePlanResponse.IsLocal
             .newBuilder()
@@ -147,8 +147,8 @@ private[connect] class SparkConnectAnalyzeHandler(
             .build())
 
       case proto.AnalyzePlanRequest.AnalyzeCase.IS_STREAMING =>
-        val rel = transformRelationPlan(request.getIsStreaming.getPlan)
-        val isStreaming = getDataFrameWithoutExecuting(rel).isStreaming
+        val isStreaming =
+          getDataFrameWithoutExecutingPlan(request.getIsStreaming.getPlan).isStreaming
         builder.setIsStreaming(
           proto.AnalyzePlanResponse.IsStreaming
             .newBuilder()
@@ -156,8 +156,8 @@ private[connect] class SparkConnectAnalyzeHandler(
             .build())
 
       case proto.AnalyzePlanRequest.AnalyzeCase.INPUT_FILES =>
-        val rel = transformRelationPlan(request.getInputFiles.getPlan)
-        val inputFiles = getDataFrameWithoutExecuting(rel).inputFiles
+        val inputFiles =
+          getDataFrameWithoutExecutingPlan(request.getInputFiles.getPlan).inputFiles
         builder.setInputFiles(
           proto.AnalyzePlanResponse.InputFiles
             .newBuilder()
@@ -181,18 +181,15 @@ private[connect] class SparkConnectAnalyzeHandler(
             .build())
 
       case proto.AnalyzePlanRequest.AnalyzeCase.SAME_SEMANTICS =>
-        val targetRel = transformRelationPlan(request.getSameSemantics.getTargetPlan)
-        val otherRel = transformRelationPlan(request.getSameSemantics.getOtherPlan)
-        val target = getDataFrameWithoutExecuting(targetRel)
-        val other = getDataFrameWithoutExecuting(otherRel)
+        val target = getDataFrameWithoutExecutingPlan(request.getSameSemantics.getTargetPlan)
+        val other = getDataFrameWithoutExecutingPlan(request.getSameSemantics.getOtherPlan)
         builder.setSameSemantics(
           proto.AnalyzePlanResponse.SameSemantics
             .newBuilder()
             .setResult(target.sameSemantics(other)))
 
       case proto.AnalyzePlanRequest.AnalyzeCase.SEMANTIC_HASH =>
-        val rel = transformRelationPlan(request.getSemanticHash.getPlan)
-        val semanticHash = getDataFrameWithoutExecuting(rel)
+        val semanticHash = getDataFrameWithoutExecutingPlan(request.getSemanticHash.getPlan)
           .semanticHash()
         builder.setSemanticHash(
           proto.AnalyzePlanResponse.SemanticHash
@@ -200,8 +197,7 @@ private[connect] class SparkConnectAnalyzeHandler(
             .setResult(semanticHash))
 
       case proto.AnalyzePlanRequest.AnalyzeCase.PERSIST =>
-        val rel = transformRelation(request.getPersist.getRelation)
-        val target = getDataFrameWithoutExecuting(rel)
+        val target = getDataFrameWithoutExecuting(request.getPersist.getRelation)
         if (request.getPersist.hasStorageLevel) {
           target.persist(
             StorageLevelProtoConverter.toStorageLevel(request.getPersist.getStorageLevel))
@@ -211,8 +207,7 @@ private[connect] class SparkConnectAnalyzeHandler(
         builder.setPersist(proto.AnalyzePlanResponse.Persist.newBuilder().build())
 
       case proto.AnalyzePlanRequest.AnalyzeCase.UNPERSIST =>
-        val rel = transformRelation(request.getUnpersist.getRelation)
-        val target = getDataFrameWithoutExecuting(rel)
+        val target = getDataFrameWithoutExecuting(request.getUnpersist.getRelation)
         if (request.getUnpersist.hasBlocking) {
           target.unpersist(request.getUnpersist.getBlocking)
         } else {
@@ -221,8 +216,7 @@ private[connect] class SparkConnectAnalyzeHandler(
         builder.setUnpersist(proto.AnalyzePlanResponse.Unpersist.newBuilder().build())
 
       case proto.AnalyzePlanRequest.AnalyzeCase.GET_STORAGE_LEVEL =>
-        val rel = transformRelation(request.getGetStorageLevel.getRelation)
-        val target = getDataFrameWithoutExecuting(rel)
+        val target = getDataFrameWithoutExecuting(request.getGetStorageLevel.getRelation)
         val storageLevel = target.storageLevel
         builder.setGetStorageLevel(
           proto.AnalyzePlanResponse.GetStorageLevel
