@@ -32,8 +32,8 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{
-  ArrayType, BooleanType, Decimal, DoubleType, IntegerType, LongType, MapType, StringType,
-  StructField, StructType}
+  ArrayType, BooleanType, CalendarIntervalType, Decimal, DoubleType, FloatType, IntegerType,
+  LongType, MapType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.CalendarInterval
 
 /**
@@ -490,6 +490,22 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
       withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
         checkAnswer(spark.range(1).selectExpr(tryCast), Row(Map(9007199254740992.0D -> 2)))
         checkAnswer(spark.range(1).selectExpr(s"count($tryCast)"), Row(1L))
+      }
+    }
+  }
+
+  test("map casts whose keys are not orderable keep the keys as they are") {
+    val interval = new CalendarInterval(0, 1, 0)
+    val fromKey = new StructType().add("x", DoubleType).add("i", CalendarIntervalType)
+    val toKey = new StructType().add("x", FloatType).add("i", CalendarIntervalType)
+    val df = spark.createDataFrame(
+      spark.sparkContext.parallelize(Seq(Row(Map(Row(1.5D, interval) -> 1)))),
+      new StructType().add("m", MapType(fromKey, IntegerType)))
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        checkAnswer(
+          df.select(col("m").cast(MapType(toKey, IntegerType))),
+          Row(Map(Row(1.5F, interval) -> 1)))
       }
     }
   }

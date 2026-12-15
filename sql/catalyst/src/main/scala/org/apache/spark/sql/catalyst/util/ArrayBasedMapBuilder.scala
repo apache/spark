@@ -21,6 +21,7 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.OrderUtils
 import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -153,4 +154,15 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
    * Returns the current size of the map which is going to be produced by the current builder.
    */
   def size: Int = keys.size
+}
+
+object ArrayBasedMapBuilder {
+  /**
+   * Whether the builder can compare keys of `keyType`: it hashes the keys of an atomic type, an
+   * interval or NULL, and orders the other ones, e.g. a struct, which needs them to be orderable.
+   */
+  def supportsKeyType(keyType: DataType): Boolean = keyType match {
+    case _: AtomicType | _: CalendarIntervalType | _: NullType => true
+    case _ => OrderUtils.isOrderable(keyType)
+  }
 }

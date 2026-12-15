@@ -22,6 +22,7 @@ import scala.reflect.ClassTag
 import org.apache.spark.{SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.UTC_OPT
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -95,6 +96,39 @@ class TryCastSuite extends CastWithAnsiOnSuite {
     assert(Cast.canTryCast(
       ArrayType(MapType(IntegerType, IntegerType, false), false),
       ArrayType(MapType(LongType, IntegerType, false), false)))
+    // Also below the outermost slot.
+    assert(!Cast.canTryCast(
+      ArrayType(ArrayType(mapOfLongKeys, false), false),
+      ArrayType(ArrayType(mapOfDoubleKeys, false), true)))
+    assert(!Cast.canTryCast(
+      new StructType().add("a", ArrayType(mapOfLongKeys, false)),
+      new StructType().add("a", ArrayType(mapOfDoubleKeys, false))))
+    assert(!Cast.canTryCast(
+      MapType(IntegerType, MapType(IntegerType, mapOfLongKeys, false), false),
+      MapType(IntegerType, MapType(IntegerType, mapOfDoubleKeys, false), true)))
+    // Keys that are not orderable are kept as they are, so the cast can not fail.
+    val structKeys = MapType(
+      new StructType().add("x", LongType).add("i", CalendarIntervalType), IntegerType, false)
+    val castStructKeys = MapType(
+      new StructType().add("x", DoubleType).add("i", CalendarIntervalType), IntegerType, false)
+    assert(Cast.canTryCast(ArrayType(structKeys, false), ArrayType(castStructKeys, false)))
+  }
+
+  test("TRY_CAST of nested maps that fail on a duplicate map key") {
+    val mapOfLongKeys = MapType(LongType, IntegerType, false)
+    val mapOfDoubleKeys = MapType(DoubleType, IntegerType, false)
+    // BIGINT to DOUBLE rounds 2^53 + 1 to 2^53.
+    val input = Literal.create(
+      Seq(Seq(Map((1L << 53) -> 1, ((1L << 53) + 1) -> 2))),
+      ArrayType(ArrayType(mapOfLongKeys, false), false))
+    assert(!cast(input, ArrayType(ArrayType(mapOfDoubleKeys, false), true)).resolved)
+    val toType = ArrayType(ArrayType(mapOfDoubleKeys, true), true)
+    val tryCast = cast(input, toType)
+    assert(tryCast.resolved && tryCast.nullable)
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      // TRY_CAST returns NULL for the map that fails, also below the outermost slot.
+      checkEvaluation(tryCast, Seq(Seq(null)))
+    }
   }
 
   test("print string") {

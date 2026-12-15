@@ -220,7 +220,27 @@ object Cast extends QueryErrorsBase {
   // If the target data type is a complex type which can't have Null values, we should guarantee
   // that the casting between the element types won't produce Null results.
   def canTryCast(from: DataType, to: DataType): Boolean =
-    !tryCastPutsFileInNotNullSlot(from, to) && canTryCastInternal(from, to)
+    !tryCastPutsFileInNotNullSlot(from, to) &&
+      !tryCastPutsDuplicateKeyMapInNotNullSlot(from, to) && canTryCastInternal(from, to)
+
+  // Under TRY, a map cast that fails on a duplicate map key returns NULL for the array element,
+  // map value or struct field that holds the map, so such a cast cannot fill a slot that is not
+  // nullable, at any depth. A map key cannot hold a map.
+  private def tryCastPutsDuplicateKeyMapInNotNullSlot(from: DataType, to: DataType): Boolean =
+    (from, to) match {
+      case (ArrayType(fromType, _), ArrayType(toType, toNull)) =>
+        (!toNull && mayFailOnDuplicateMapKey(fromType, toType)) ||
+          tryCastPutsDuplicateKeyMapInNotNullSlot(fromType, toType)
+      case (MapType(_, fromValue, _), MapType(_, toValue, toNull)) =>
+        (!toNull && mayFailOnDuplicateMapKey(fromValue, toValue)) ||
+          tryCastPutsDuplicateKeyMapInNotNullSlot(fromValue, toValue)
+      case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+        fromFields.zip(toFields).exists { case (fromField, toField) =>
+          (!toField.nullable && mayFailOnDuplicateMapKey(fromField.dataType, toField.dataType)) ||
+            tryCastPutsDuplicateKeyMapInNotNullSlot(fromField.dataType, toField.dataType)
+        }
+      case _ => false
+    }
 
   // Under TRY, a struct without a uri casts to a NULL FILE, so a FILE cast from a struct cannot
   // fill a slot that is not nullable, at any depth. `forceNullable` does not say so, as the other
@@ -281,14 +301,14 @@ object Cast extends QueryErrorsBase {
   private def canTryCastInternal(from: DataType, to: DataType): Boolean = (from, to) match {
     case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
       canCast(fromType, toType) &&
-        resolvableNullability(fn || tryCastForceNullable(fromType, toType), tn)
+        resolvableNullability(fn || forceNullable(fromType, toType), tn)
 
     case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
       !castsToFile(fromKey, toKey) &&
         canCast(fromKey, toKey) &&
         (!forceNullable(fromKey, toKey)) &&
         canCast(fromValue, toValue) &&
-        resolvableNullability(fn || tryCastForceNullable(fromValue, toValue), tn)
+        resolvableNullability(fn || forceNullable(fromValue, toValue), tn)
 
     case (StructType(fromFields), StructType(toFields)) =>
       fromFields.length == toFields.length &&
@@ -296,18 +316,13 @@ object Cast extends QueryErrorsBase {
           case (fromField, toField) =>
             canCast(fromField.dataType, toField.dataType) &&
               resolvableNullability(
-                fromField.nullable || tryCastForceNullable(fromField.dataType, toField.dataType),
+                fromField.nullable || forceNullable(fromField.dataType, toField.dataType),
                 toField.nullable)
         }
 
     case _ =>
       Cast.canAnsiCast(from, to)
   }
-
-  // Whether TRY_CAST can return NULL for a non-null array element, map value or struct field:
-  // interpreted TRY_CAST returns NULL for the one that fails, e.g. on a duplicate map key.
-  private def tryCastForceNullable(from: DataType, to: DataType): Boolean =
-    forceNullable(from, to) || mayFailOnDuplicateMapKey(from, to)
 
   /**
    * A tag to identify if a CAST added by the table insertion resolver.
@@ -859,6 +874,15 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
+   * Returns whether a map cast whose keys are cast from `fromKey` to `toKey` rebuilds the map to
+   * apply `spark.sql.mapKeyDedupPolicy`: the key cast can merge distinct keys, and
+   * [[ArrayBasedMapBuilder]] can compare the keys. It cannot compare keys that are not orderable,
+   * e.g. a struct with an interval, which the cast keeps as they are, as before.
+   */
+  def mapCastDeduplicatesKeys(fromKey: DataType, toKey: DataType): Boolean =
+    mapKeyCastMayMergeKeys(fromKey, toKey) && ArrayBasedMapBuilder.supportsKeyType(toKey)
+
+  /**
    * Returns whether a cast can fail on a duplicate map key: it casts a map, at any nesting level,
    * whose key cast can merge distinct keys. TRY_CAST returns NULL for such a failure, also when
    * the cast is otherwise an up-cast, e.g. MAP<BIGINT, INT> to MAP<DOUBLE, INT>. This does not
@@ -867,7 +891,7 @@ object Cast extends QueryErrorsBase {
    */
   def mayFailOnDuplicateMapKey(from: DataType, to: DataType): Boolean = (from, to) match {
     case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
-      mapKeyCastMayMergeKeys(fromKey, toKey) || mayFailOnDuplicateMapKey(fromValue, toValue)
+      mapCastDeduplicatesKeys(fromKey, toKey) || mayFailOnDuplicateMapKey(fromValue, toValue)
     case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
       mayFailOnDuplicateMapKey(fromElement, toElement)
     case (StructType(fromFields), StructType(toFields)) =>
@@ -1856,7 +1880,7 @@ case class Cast(
   // cast can turn distinct keys into equal ones.
   private[this] def castMapDeduplicatesKeys(from: MapType, to: MapType): Boolean =
     !SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS) &&
-      Cast.mapKeyCastMayMergeKeys(from.keyType, to.keyType)
+      Cast.mapCastDeduplicatesKeys(from.keyType, to.keyType)
 
   private[this] def castMap(from: MapType, to: MapType): Any => Any = {
     val keyCast = castArray(from.keyType, to.keyType)

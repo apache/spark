@@ -42,7 +42,7 @@ import org.apache.spark.sql.types.DataTypeTestUtils.{dayTimeIntervalTypes, yearM
 import org.apache.spark.sql.types.DayTimeIntervalType.{DAY, HOUR, MINUTE, SECOND}
 import org.apache.spark.sql.types.UpCastRule.numericPrecedence
 import org.apache.spark.sql.types.YearMonthIntervalType.{MONTH, YEAR}
-import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
+import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String}
 import org.apache.spark.util.ThreadUtils
 
 /**
@@ -577,7 +577,8 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
         MapType(DoubleType, IntegerType), (1L << 53).toDouble.toString,
         Map((1L << 53).toDouble -> 2))
     ) ++ (if (evalMode != EvalMode.TRY) {
-      // Interpreted TRY_CAST returns NULL for the failing array element or struct field only.
+      // TRY_CAST returns NULL for the failing array element or struct field only, see
+      // TryCastSuite.
       Seq(
         (Literal(new GenericArrayData(Array(timestamps.value)), ArrayType(timestamps.dataType)),
           ArrayType(dateMap), localDateToDays(day).toString, Seq(Map(day -> 2.5D))),
@@ -625,6 +626,23 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       checkEvaluation(
         cast(Literal.create(Map(1.5D -> 1, 2.5D -> 2)), MapType(FloatType, IntegerType)),
         Map(1.5F -> 1, 2.5F -> 2))
+    }
+  }
+
+  test("cast from map whose keys are not orderable") {
+    // ArrayBasedMapBuilder can not compare a struct with an interval, so the cast keeps the keys
+    // as they are, as before.
+    val fromKey = new StructType().add("x", DoubleType).add("i", CalendarIntervalType)
+    val toKey = new StructType().add("x", FloatType).add("i", CalendarIntervalType)
+    assert(mapKeyCastMayMergeKeys(fromKey, toKey) && !mapCastDeduplicatesKeys(fromKey, toKey))
+    val interval = new CalendarInterval(0, 1, 0)
+    val input = Literal.create(Map(Row(1.5D, interval) -> 1), MapType(fromKey, IntegerType))
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(cast(input, MapType(toKey, IntegerType)), Map(Row(1.5F, interval) -> 1))
+      checkEvaluation(
+        cast(Literal(new GenericArrayData(Array(input.value)), ArrayType(input.dataType)),
+          ArrayType(MapType(toKey, IntegerType))),
+        Seq(Map(Row(1.5F, interval) -> 1)))
     }
   }
 
