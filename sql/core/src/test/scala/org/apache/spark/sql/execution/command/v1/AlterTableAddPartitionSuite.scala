@@ -17,11 +17,13 @@
 
 package org.apache.spark.sql.execution.command.v1
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.PartitionsAlreadyExistException
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils.DEFAULT_PARTITION_NAME
 import org.apache.spark.sql.execution.command
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 
 /**
  * This base suite contains unified tests for the `ALTER TABLE .. ADD PARTITION` command that
@@ -183,4 +185,25 @@ trait AlterTableAddPartitionSuiteBase extends command.AlterTableAddPartitionSuit
  * The class contains tests for the `ALTER TABLE .. ADD PARTITION` command to check
  * V1 In-Memory table catalog.
  */
-class AlterTableAddPartitionSuite extends AlterTableAddPartitionSuiteBase with CommandSuiteBase
+class AlterTableAddPartitionSuite extends AlterTableAddPartitionSuiteBase with CommandSuiteBase {
+  test("SPARK-62815: reject a NULL partition value for a NOT NULL partition column") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (c INT, p INT NOT NULL) $defaultUsing PARTITIONED BY (p)")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        Seq("NULL", s"'$DEFAULT_PARTITION_NAME'").foreach { value =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              sql(s"ALTER TABLE $t ADD PARTITION (p = $value)")
+            },
+            condition = "NOT_NULL_ASSERT_VIOLATION",
+            parameters = Map("walkedTypePath" -> "\np\n"))
+        }
+      }
+      checkPartitions(t)
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+        sql(s"ALTER TABLE $t ADD PARTITION (p = NULL)")
+      }
+      checkPartitions(t, Map("p" -> DEFAULT_PARTITION_NAME))
+    }
+  }
+}

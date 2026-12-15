@@ -45,7 +45,7 @@ import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, TableC
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.connector.catalog.SupportsNamespaces._
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.errors.QueryExecutionErrors.hiveTableWithAnsiIntervalsError
+import org.apache.spark.sql.errors.QueryExecutionErrors.{hiveTableWithAnsiIntervalsError, notNullAssertViolation}
 import org.apache.spark.sql.execution.datasources.{DataSource, DataSourceUtils, FileFormat, HadoopFsRelation, LogicalRelationWithTable}
 import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.internal.{HiveSerDe, SQLConf}
@@ -546,6 +546,10 @@ case class AlterTableAddPartitionCommand(
       CatalogTablePartition(normalizedSpec, table.storage.copy(
         locationUri = location.map(CatalogUtils.stringToURI)))
     }
+    DDLUtils.verifyNotNullPartitionColumns(
+      sparkSession, table, parts.flatMap(_.spec.collect {
+        case (k, null | ExternalCatalogUtils.DEFAULT_PARTITION_NAME) => k
+      }).toSet)
 
     // Hive metastore may not have enough memory to handle millions of partitions in single RPC.
     // Also the request to metastore times out when adding lot of partitions in one shot.
@@ -604,6 +608,10 @@ case class AlterTableRenamePartitionCommand(
       table.partitionSchema,
       table.identifier.quotedString,
       sparkSession.sessionState.conf.resolver)
+    DDLUtils.verifyNotNullPartitionColumns(
+      sparkSession, table, normalizedNewPartition.collect {
+        case (k, null | ExternalCatalogUtils.DEFAULT_PARTITION_NAME) => k
+      }.toSet)
 
     catalog.renamePartitions(
       tableName, Seq(normalizedOldPartition), Seq(normalizedNewPartition))
@@ -733,6 +741,18 @@ case class RepairTableCommand(
         } finally {
           evalPool.shutdown()
         }
+      val notNullColumns = table.partitionSchema.filterNot(_.nullable).map(_.name).toSet
+      val nullValueColumns = partitionSpecsAndLocs.flatMap { case (spec, _) =>
+        val columns = spec.collect {
+          case (k, ExternalCatalogUtils.DEFAULT_PARTITION_NAME) if notNullColumns(k) => k
+        }
+        if (columns.isEmpty || catalog.listPartitionNames(table.identifier, Some(spec)).nonEmpty) {
+          Nil
+        } else {
+          columns
+        }
+      }.toSet
+      DDLUtils.verifyNotNullPartitionColumns(spark, table, nullValueColumns)
       val total = partitionSpecsAndLocs.length
       logInfo(log"Found ${MDC(LogKeys.NUM_PARTITIONS, total)} partitions " +
         log"in ${MDC(LogKeys.PATH, root)}")
@@ -991,6 +1011,20 @@ object DDLUtils extends Logging {
     if (!table.tracksPartitionsInCatalog && isDatasourceTable(table)) {
       throw QueryCompilationErrors.actionNotAllowedOnTableSincePartitionMetadataNotStoredError(
         action, tableName)
+    }
+  }
+
+  /**
+   * Throws an error if a NULL partition value is given to a partition column that the table
+   * reads as NOT NULL, unless the store assignment policy is LEGACY.
+   */
+  def verifyNotNullPartitionColumns(
+      spark: SparkSession, table: CatalogTable, nullValueColumns: Set[String]): Unit = {
+    if (spark.sessionState.conf.storeAssignmentPolicy != SQLConf.StoreAssignmentPolicy.LEGACY &&
+        table.partitionSchema.exists(f => !f.nullable && nullValueColumns.contains(f.name))) {
+      spark.table(table.identifier.quotedString).schema
+        .find(f => !f.nullable && nullValueColumns.contains(f.name))
+        .foreach(f => throw notNullAssertViolation(s"\n${f.name}\n"))
     }
   }
 
