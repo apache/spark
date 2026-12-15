@@ -9969,6 +9969,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS =
+    buildConf("spark.sql.legacy.allowSubqueryInCallArguments")
+      .internal()
+      .doc("When true (legacy behavior), a scalar subquery or an uncorrelated EXISTS subquery in " +
+        "an argument of a CALL statement is accepted, and the procedure is invoked if the " +
+        "optimizer folds the argument into a constant, as it does for a one-row subquery such " +
+        "as (SELECT 5). When false, any subquery in an argument of a CALL statement fails the " +
+        "analysis.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val SCALAR_SUBQUERY_ALLOW_GROUP_BY_COLUMN_EQUAL_TO_CONSTANT =
     buildConf("spark.sql.analyzer.scalarSubqueryAllowGroupByColumnEqualToConstant")
       .internal()
