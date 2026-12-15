@@ -31,7 +31,7 @@ import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ResolveDeduplicate, V2Reference}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos, Multiply}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
@@ -321,19 +321,40 @@ class MicroBatchExecution(
       withDedupKeys(analyzedPlan)
     }
 
+    // SPARK-60178: whether chains of inexact Add and Multiply re-associate decides which of their
+    // results subexpression elimination and aggregation share, and so the keys and values in the
+    // state. Each operator captured it from the session that analyzed the query, so a restored
+    // query gets the value pinned in its offset log, and a new query the one it will pin.
+    val reassociateInexactArithmetic = initialLatestOffsetSeq.flatMap { case (_, offsetSeq) =>
+      offsetSeq.metadataOpt.flatMap { metadata =>
+        OffsetSeqMetadata.readValueOpt(metadata, SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC)
+          .map(_.toBoolean)
+      }
+    }.getOrElse(streamConf.getConf(SQLConf.LEGACY_REASSOCIATE_INEXACT_ARITHMETIC))
+    val analyzedPlanForStream = planWithDedupKeys.transformAllExpressionsWithSubqueries {
+      case a: Add if a.evalContext.reassociateInexactArithmetic != reassociateInexactArithmetic =>
+        a.copy(evalContext =
+          a.evalContext.withReassociateInexactArithmetic(reassociateInexactArithmetic))
+      case m: Multiply
+          if m.evalContext.reassociateInexactArithmetic != reassociateInexactArithmetic =>
+        m.copy(evalContext =
+          m.evalContext.withReassociateInexactArithmetic(reassociateInexactArithmetic))
+    }
+
     // Before any source is created, so that a lookup join that cannot be planned stops the query
     // with no source to stop.
-    ExternalLookupJoinStartupCheck(sparkSessionForStream, planWithDedupKeys,
+    ExternalLookupJoinStartupCheck(sparkSessionForStream, analyzedPlanForStream,
       initialLatestOffsetSeq.flatMap(_._2.metadataOpt), triggerClock.getTimeMillis())
     // Before any source is created, so that a join that the check rejects stops the query at once.
     watermarkDirectionCheckedAtStart = StreamStreamJoinWatermarkDirectionStartupCheck(
-      sparkSessionForStream, planWithDedupKeys, initialLatestOffsetSeq.flatMap(_._2.metadataOpt),
-      triggerClock.getTimeMillis())
+      sparkSessionForStream, analyzedPlanForStream,
+      initialLatestOffsetSeq.flatMap(_._2.metadataOpt), triggerClock.getTimeMillis())
 
     import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
     lazy val columnsAndFiltersOfSources = StreamingV2ScanPushDown.columnsAndFiltersOfSources(
-      sparkSessionForStream, planWithDedupKeys, initialLatestOffsetSeq.flatMap(_._2.metadataOpt))
-    val _logicalPlan = planWithDedupKeys.transform {
+      sparkSessionForStream, analyzedPlanForStream,
+      initialLatestOffsetSeq.flatMap(_._2.metadataOpt))
+    val _logicalPlan = analyzedPlanForStream.transform {
       case streamingRelation @ StreamingRelation(
           dataSourceV1, sourceName, output, sourceIdentifyingName) =>
         toExecutionRelationMap.getOrElseUpdate(streamingRelation, {
