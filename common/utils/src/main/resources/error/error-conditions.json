@@ -9627,6 +9627,11 @@
           "The ANALYZE TABLE command does not support views."
         ]
       },
+      "ARCHIVE_WITH_DATA_SOURCE_V2" : {
+        "message" : [
+          "Reading the archive file <path> with the data source V2 implementation of <format>. Add <format> to <config> to read it with the data source V1 implementation."
+        ]
+      },
       "ASOF_JOIN" : {
         "message" : [
           "SQL ASOF JOIN syntax. Set <config> to true to enable it."

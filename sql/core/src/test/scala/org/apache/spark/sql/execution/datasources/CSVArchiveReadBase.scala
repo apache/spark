@@ -26,7 +26,7 @@ import org.apache.hadoop.fs.{FSDataInputStream, Path, RawLocalFileSystem}
 import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StringType, StructType}
 
@@ -139,20 +139,13 @@ trait CSVArchiveReadBase extends ArchiveReadSuiteBase {
     }
   }
 
-  test("CSV: the DSv2 path refuses to infer a schema for an archive (UNABLE_TO_INFER_SCHEMA)") {
-    // Forcing csv off the V1 source list routes the archive read through the DSv2 CSVTable, which
-    // cannot read archives and must fail with UNABLE_TO_INFER_SCHEMA, not parse raw bytes.
+  test("SPARK-62907: the DSv2 CSV source rejects an archive read with the " +
+      "singleVariantColumn option") {
+    // Like a given schema, the option makes the VARIANT schema without reading any file.
     withArchiveFile() { archive =>
       writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
-      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
-        val e = intercept[AnalysisException] {
-          spark.read.options(readOptions).option("inferSchema", "true")
-            .format(format).load(archive.getCanonicalPath)
-        }
-        assert(e.getCondition == "UNABLE_TO_INFER_SCHEMA",
-          s"expected UNABLE_TO_INFER_SCHEMA on the DSv2 path, " +
-            s"got ${e.getCondition}: ${e.getMessage}")
-      }
+      checkArchiveRejectedByDataSourceV2(
+        spark.read.options(readOptions).option("singleVariantColumn", "v"), archive, archive)
     }
   }
 }

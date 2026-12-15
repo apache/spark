@@ -46,9 +46,12 @@ trait XMLArchiveReadBase extends ArchiveReadSuiteBase {
 
   override protected def supportsDecompressionCodec: Boolean = true
 
+  // XML has only the V1 file source, so it skips the shared DSv2 test.
+  override protected def hasDataSourceV2: Boolean = false
+
   // XML infers from record content, unions fields across inputs by name, and represents nested
   // elements as structs, so it keeps all three `supports*` defaults (inference, schema-merge,
-  // complex types) and runs the full shared test set. Inference needs no trigger option, so
+  // complex types) and runs the shared tests they gate. Inference needs no trigger option, so
   // `inferenceOptions` keeps its empty default.
 
   /** Raw XML bytes, for tests that need precise control over the record layout. */

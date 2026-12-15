@@ -22,7 +22,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{NullType, StringType}
 
@@ -277,20 +277,17 @@ trait JSONArchiveReadBase extends ArchiveReadSuiteBase {
     }
   }
 
-  test("JSON: the DSv2 path refuses to infer a schema for an archive (UNABLE_TO_INFER_SCHEMA)") {
-    // Forcing json off the v1 source list routes the archive read through the DSv2 JsonTable, which
-    // cannot read archives and must fail with UNABLE_TO_INFER_SCHEMA, not parse raw bytes.
-    withArchiveFile() { archive =>
-      writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
-      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
-        val e = intercept[AnalysisException] {
-          spark.read.options(readOptions).format(format).load(archive.getCanonicalPath)
+  Seq("singleVariantColumn" -> "v", "explodeEmbeddedArray" -> "Records").foreach {
+    case (option, value) =>
+      test(s"SPARK-62907: the DSv2 JSON source rejects an archive read with the $option option") {
+        // Like a given schema, the option makes the VARIANT schema without reading any file.
+        withArchiveFile() { archive =>
+          writeArchive(archive, Seq(entryName(0) -> jsonBytes(
+            """{"Records": [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]}""")))
+          checkArchiveRejectedByDataSourceV2(
+            spark.read.options(readOptions).option(option, value), archive, archive)
         }
-        assert(e.getCondition == "UNABLE_TO_INFER_SCHEMA",
-          s"expected UNABLE_TO_INFER_SCHEMA on the DSv2 path, got " +
-            s"${e.getCondition}: ${e.getMessage}")
       }
-    }
   }
 }
 
