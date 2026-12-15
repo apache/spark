@@ -41,17 +41,18 @@ import org.apache.parquet.format.{PageType, Util}
 import org.apache.parquet.hadoop._
 import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.io.ParquetDecodingException
-import org.apache.parquet.io.api.Binary
+import org.apache.parquet.io.api.{Binary, RecordConsumer}
 import org.apache.parquet.schema.{MessageType, MessageTypeParser}
+import org.mockito.Mockito.mock
 import org.scalatest.concurrent.{Signaler, ThreadSignaler}
 import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, TestUtils}
+import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, SparkRuntimeException, TestUtils}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, GenericInternalRow, UnsafeRow}
-import org.apache.spark.sql.catalyst.util.{DateTimeConstants, DateTimeUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeConstants, DateTimeUtils, GenericArrayData}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.localTime
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
@@ -1809,6 +1810,35 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
       spark.range(1).select(from_json(lit(jsonData), jsonSchema) as "input")
         .write.parquet(file.getAbsolutePath)
       checkAnswer(spark.read.parquet(file.getAbsolutePath), Seq(Row(Row(1, null, "foo"))))
+    }
+  }
+
+  test("SPARK-62912: Fail to write a NULL value to a non-nullable field") {
+    Seq(false, true).foreach { legacyFormat =>
+      Seq(
+        (StructField("v", IntegerType, nullable = false), null, "\nv\n"),
+        (StructField("v", new StructType().add("x", IntegerType, nullable = false)),
+          InternalRow(null), "\nv\nx\n"),
+        (StructField("v", ArrayType(IntegerType, containsNull = false)),
+          new GenericArrayData(Array[Any](null)), "\nv\nelement\n"),
+        (StructField("v", MapType(IntegerType, IntegerType, valueContainsNull = false)),
+          ArrayBasedMapData(Array[Any](1), Array[Any](null)), "\nv\nvalue\n")
+      ).foreach { case (field, value, walkedTypePath) =>
+        val conf = spark.sessionState.newHadoopConf()
+        ParquetWriteSupport.setSchema(new StructType(Array(field)), conf)
+        conf.set(SQLConf.PARQUET_WRITE_LEGACY_FORMAT.key, legacyFormat.toString)
+        conf.set(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key, "TIMESTAMP_MICROS")
+        conf.set(SQLConf.PARQUET_FIELD_ID_WRITE_ENABLED.key, "false")
+        conf.set(SQLConf.PARQUET_ANNOTATE_VARIANT_LOGICAL_TYPE.key, "false")
+        val support = new ParquetWriteSupport
+        support.init(conf)
+        // The write fails within the record, so it needs no real Parquet output.
+        support.prepareForWrite(mock(classOf[RecordConsumer]))
+        checkError(
+          exception = intercept[SparkRuntimeException](support.write(InternalRow(value))),
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> walkedTypePath))
+      }
     }
   }
 
