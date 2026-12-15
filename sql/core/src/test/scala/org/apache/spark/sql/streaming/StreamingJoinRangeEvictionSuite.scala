@@ -956,8 +956,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
 
   // In state format 4, the extra conjunct gives the right input a value predicate on rightTime, so
   // that the right joiner asks for the offsets of a range scan. That solve skips both bounds, the
-  // first because its non-foldable interval may add months and the second because it casts an
-  // event time, so the joiner reads every stored left row of the key.
+  // first because its length, a per-row day-time interval, is not known in advance and the
+  // second because it casts an event time, so the joiner reads every stored left row of the key.
   for {
     bound <- Seq("leftTime > rightTime + rightDelay",
       "CAST(leftTime AS BIGINT) + leftOffset > CAST(rightTime AS BIGINT)")
@@ -1451,8 +1451,10 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   }
 
   // The left input is bounded only through leftEnd, a number of seconds that eviction cannot
-  // evaluate as a time, either directly or through arithmetic inside a cast. The left row
-  // (1, leftTime 100 s, leftEnd 2000 s) still matches the right row at 460 s.
+  // evaluate as a time, either directly or through arithmetic inside a cast, plus the optional
+  // `otherBound`, which a test appends to the condition as it is, such as a bound on leftTime
+  // through a unix time function. The left row (1, leftTime 100 s, leftEnd 2000 s) still matches
+  // the right row at 460 s.
   private def joinBoundedThroughNumber(bound: String, joinType: String, otherBound: String = "")
       : (MemoryStream[(Int, Long, Long)], MemoryStream[(Int, Long)], DataFrame) = {
     val leftInput = MemoryStream[(Int, Long, Long)]
