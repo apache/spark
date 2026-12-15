@@ -1228,9 +1228,11 @@ class SessionCatalog(
       case other => throw SparkException.internalError("Unexpected ViewSchemaMode")
     }
     // TODO: views stored before SPARK-60876 can lack the CHAR/VARCHAR type of an outer column
-    // returned by a subquery. The stored metadata wins here until their schemas are migrated,
-    // except in TYPE EVOLUTION: `ViewResolution.withQueryCharVarcharTypes` takes the CHAR/VARCHAR
-    // type from the resolved query column and keeps the rest of the stored metadata.
+    // returned by a subquery, and views stored before SPARK-62512 can lack the CHAR/VARCHAR type
+    // of a column that has a comment in the CREATE VIEW column list. The stored metadata wins here
+    // until their schemas are migrated, except in TYPE EVOLUTION:
+    // `ViewResolution.withQueryCharVarcharTypes` takes the CHAR/VARCHAR type from the resolved
+    // query column and keeps the rest of the stored metadata.
     Alias(cast, toField.name)(explicitMetadata = Some(toField.metadata))
   }
   private def fromCatalogTable(metadata: CatalogTable, isTempView: Boolean): View = {
@@ -1920,6 +1922,15 @@ class SessionCatalog(
       function = function,
       applySessionOverrides = false,
       alwaysSetAnsiValue = true)
+    // Except that, like for the body of a view or a SQL table function, an explicit setting of the
+    // caller decides how its colon paths decode escapes, since they record the Variant path mode
+    // when they are parsed.
+    val callerConf = SQLConf.get
+    if (callerConf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION) &&
+        callerConf.contains(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key)) {
+      conf.setConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL,
+        callerConf.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL))
+    }
     SQLConf.withExistingConf(conf) {
       val inputParam = function.inputParam
       val returnType = function.getScalarFuncReturnType

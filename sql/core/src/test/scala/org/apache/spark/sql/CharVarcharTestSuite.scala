@@ -1625,7 +1625,10 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
         val recursive = "WITH RECURSIVE r(s, n) AS (SELECT s, CAST(0 AS BIGINT) FROM t1 " +
           "UNION ALL SELECT t2.s, 1 FROM t2 JOIN r ON r.n < 1) SELECT s FROM r"
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             assert(declared(union) === Seq(Some("struct<x:varchar(10)>"), None), singlePass)
           }
         }
@@ -3091,13 +3094,14 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
   }
 
   test("SPARK-58802: single-pass resolver agrees with fixed-point under standardSemantics") {
-    // Dual run defaults to on under tests, but pin it explicitly so this coverage cannot be
-    // silently lost: the HybridAnalyzer compares output schema and normalized plan across the
+    // Pin dual run explicitly so this coverage cannot be silently lost: the HybridAnalyzer
+    // compares output schema and normalized plan across the
     // two analyzers and fails with HYBRID_ANALYZER_EXCEPTION on any divergence. Resolver has no
     // Char/Varchar-specific logic; it inherits Expression.dataType and shared TypeCoercion, so
     // this matrix is the proof that least common type, CAST, and promotion stay aligned.
     withSQLConf(
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
         SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
         SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
