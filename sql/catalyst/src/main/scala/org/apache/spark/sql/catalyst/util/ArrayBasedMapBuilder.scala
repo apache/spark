@@ -39,18 +39,7 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
     def hashMap = new java.util.HashMap[Any, Int]()
     def treeMap = new java.util.TreeMap[Any, Int](TypeUtils.getInterpretedOrdering(keyType))
 
-    keyType match {
-      // StringType binary equality support implies hashing support
-      case s: StringType if s.supportsBinaryEquality => hashMap
-      case _: StringType => treeMap
-      // Binary type data is `byte[]`, which can't use `==` to check equality.
-      case _: BinaryType => treeMap
-      case _: AtomicType | _: CalendarIntervalType | _: NullType => hashMap
-      case _ =>
-        // for complex types, use interpreted ordering to be able to compare unsafe data with safe
-        // data, e.g. UnsafeRow vs GenericInternalRow.
-        treeMap
-    }
+    if (ArrayBasedMapBuilder.hashesKeys(keyType)) hashMap else treeMap
   }
 
   // TODO: specialize it
@@ -157,12 +146,22 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
 }
 
 object ArrayBasedMapBuilder {
-  /**
-   * Whether the builder can compare keys of `keyType`: it hashes the keys of an atomic type, an
-   * interval or NULL, and orders the other ones, e.g. a struct, which needs them to be orderable.
-   */
-  def supportsKeyType(keyType: DataType): Boolean = keyType match {
+  // Whether the builder finds duplicate keys of `keyType` by hashing; otherwise it orders them.
+  private def hashesKeys(keyType: DataType): Boolean = keyType match {
+    // StringType binary equality support implies hashing support
+    case s: StringType => s.supportsBinaryEquality
+    // Binary type data is `byte[]`, which can't use `==` to check equality.
+    case _: BinaryType => false
     case _: AtomicType | _: CalendarIntervalType | _: NullType => true
-    case _ => OrderUtils.isOrderable(keyType)
+    // for complex types, use interpreted ordering to be able to compare unsafe data with safe
+    // data, e.g. UnsafeRow vs GenericInternalRow.
+    case _ => false
   }
+
+  /**
+   * Whether the builder can compare keys of `keyType`. It orders the keys it does not hash, which
+   * fails for keys that are not orderable, e.g. a struct with a CALENDAR INTERVAL.
+   */
+  def supportsKeyType(keyType: DataType): Boolean =
+    hashesKeys(keyType) || OrderUtils.isOrderable(keyType)
 }

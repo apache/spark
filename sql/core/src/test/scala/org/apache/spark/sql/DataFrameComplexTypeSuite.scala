@@ -21,7 +21,7 @@ import java.sql.{Date, Timestamp}
 
 import scala.reflect.runtime.universe.TypeTag
 
-import org.apache.spark.SparkRuntimeException
+import org.apache.spark.{SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.catalyst.DefinedByConstructorParams
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
@@ -490,6 +490,28 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
       withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
         checkAnswer(spark.range(1).selectExpr(tryCast), Row(Map(9007199254740992.0D -> 2)))
         checkAnswer(spark.range(1).selectExpr(s"count($tryCast)"), Row(1L))
+      }
+    }
+  }
+
+  test("store assignment of a map whose key cast merges distinct keys") {
+    // INSERT casts the keys and values and rebuilds the map with MapFromArrays, which applies
+    // spark.sql.mapKeyDedupPolicy, also with the legacy config.
+    withTable("t") {
+      sql("CREATE TABLE t (m MAP<INT, INT>) USING parquet")
+      val insert = "INSERT INTO t SELECT map(1.2D + id, 1, 1.7D, 2) FROM range(1)"
+      withSQLConf(
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+        SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+        val e = intercept[Exception](sql(insert))
+        assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).exists {
+          case st: SparkThrowable => st.getCondition == "DUPLICATED_MAP_KEY"
+          case _ => false
+        }, e)
+      }
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+        sql(insert)
+        checkAnswer(spark.table("t"), Row(Map(1 -> 2)))
       }
     }
   }

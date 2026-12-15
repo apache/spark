@@ -634,7 +634,7 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     // as they are, as before.
     val fromKey = new StructType().add("x", DoubleType).add("i", CalendarIntervalType)
     val toKey = new StructType().add("x", FloatType).add("i", CalendarIntervalType)
-    assert(mapKeyCastMayMergeKeys(fromKey, toKey) && !mapCastDeduplicatesKeys(fromKey, toKey))
+    assert(mapKeyCastMayMergeKeys(fromKey, toKey) && !mapKeyCastNeedsDeduplication(fromKey, toKey))
     val interval = new CalendarInterval(0, 1, 0)
     val input = Literal.create(Map(Row(1.5D, interval) -> 1), MapType(fromKey, IntegerType))
     withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
