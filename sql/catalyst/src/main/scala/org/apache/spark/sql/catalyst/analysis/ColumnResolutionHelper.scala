@@ -317,15 +317,14 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       val resolved = ColumnResolutionHelper.outerReferenceSources(outerPlan.get).iterator
         .flatMap(_.resolveChildren(nameParts, conf.resolver))
         .nextOption()
-      outerPlan.get match {
-        case UnresolvedHaving(_, _: Aggregate) =>
-          resolved.map {
-            case alias: Alias =>
-              wrapOuterReference(alias.child)
-            case other => wrapOuterReference(other)
-          }
-        case _ =>
-          resolved.map(wrapOuterReference)
+      if (ColumnResolutionHelper.aggregateOfOuterPlan(outerPlan.get).isDefined) {
+        resolved.map {
+          case alias: Alias =>
+            wrapOuterReference(alias.child)
+          case other => wrapOuterReference(other)
+        }
+      } else {
+        resolved.map(wrapOuterReference)
       }
     } catch {
       case ae: AnalysisException =>
@@ -981,12 +980,23 @@ object ColumnResolutionHelper {
 
   /**
    * Returns the plans against whose children `resolveOuterRef` resolves a name of a subquery of
-   * `outerPlan`. A subquery in HAVING can reference grouping expressions and aggregate functions,
-   * so it resolves a name against the input of the aggregate first, and then against its output;
-   * `ResolveAggregateFunctions` pushes them down to the aggregate later, like `resolveColumns`.
+   * `outerPlan`. A subquery in HAVING, or in ORDER BY over an aggregate, can reference grouping
+   * expressions and aggregate functions, so it resolves a name against the input of the aggregate
+   * first, and then against the children of `outerPlan`; `ResolveAggregateFunctions` pushes them
+   * down to the aggregate later, like `resolveColumns` and `resolveColWithAgg`.
    */
-  def outerReferenceSources(outerPlan: LogicalPlan): Seq[LogicalPlan] = outerPlan match {
-    case having @ UnresolvedHaving(_, aggregate: Aggregate) => Seq(aggregate, having)
-    case other => Seq(other)
+  def outerReferenceSources(outerPlan: LogicalPlan): Seq[LogicalPlan] =
+    aggregateOfOuterPlan(outerPlan).toSeq :+ outerPlan
+
+  /**
+   * Returns the aggregate whose input a subquery of `outerPlan` can reference: the aggregate of
+   * HAVING, or the aggregate below ORDER BY, which `ResolveAggregateFunctions` pushes the sort
+   * order down to.
+   */
+  def aggregateOfOuterPlan(outerPlan: LogicalPlan): Option[Aggregate] = outerPlan match {
+    case UnresolvedHaving(_, aggregate: Aggregate) => Some(aggregate)
+    case Sort(_, _, aggregate: Aggregate, _) => Some(aggregate)
+    case Sort(_, _, Filter(_, aggregate: Aggregate), _) => Some(aggregate)
+    case _ => None
   }
 }
